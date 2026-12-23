@@ -54,6 +54,33 @@ pub fn base_cmd(cmd: &str, env: &[(String, String)], cwd: &Path) -> Command {
     c
 }
 
+fn pair_diff_lines(old_s: &str, new_s: &str) -> (usize, usize) {
+    if old_s.is_empty() && new_s.is_empty() { return (0, 0); }
+    let old_lines: Vec<&str> = old_s.lines().collect();
+    let new_lines: Vec<&str> = new_s.lines().collect();
+    let mut pre = 0usize;
+    while pre < old_lines.len() && pre < new_lines.len() && old_lines[pre] == new_lines[pre] { pre += 1; }
+    let mut suf = 0usize;
+    while pre + suf < old_lines.len() && pre + suf < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suf] == new_lines[new_lines.len() - 1 - suf] { suf += 1; }
+    (new_lines.len().saturating_sub(pre + suf), old_lines.len().saturating_sub(pre + suf))
+}
+
+fn diff_line_counts(args: &Value) -> (usize, usize) {
+    fn str_of(v: &Value) -> &str { v.as_str().unwrap_or("") }
+    if let Some(arr) = args["Edits"].as_array().or_else(|| args["edits"].as_array()) {
+        return arr.iter().fold((0, 0), |(a, r), e| {
+            let old_s = [str_of(&e["Target"]), str_of(&e["old_string"]), str_of(&e["TargetContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
+            let new_s = [str_of(&e["Replacement"]), str_of(&e["new_string"]), str_of(&e["ReplacementContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
+            let (da, dr) = pair_diff_lines(old_s, new_s);
+            (a + da, r + dr)
+        });
+    }
+    let old_s = [str_of(&args["Target"]), str_of(&args["old_string"]), str_of(&args["TargetContent"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
+    let new_s = [str_of(&args["Replacement"]), str_of(&args["new_string"]), str_of(&args["ReplacementContent"]), str_of(&args["Content"]), str_of(&args["content"])].into_iter().find(|x| !x.is_empty()).unwrap_or("");
+    pair_diff_lines(old_s, new_s)
+}
+
 fn text_of(v: &Value) -> String {
     match v {
         Value::String(t) => t.clone(),
@@ -67,11 +94,19 @@ pub fn parse_json_text(raw: &str) -> Result<Value, String> {
     if let Ok(v) = serde_json::from_str::<Value>(t) {
         return Ok(v);
     }
-    if let Some(rest) = t.strip_prefix("```") {
+    if let Some(start) = t.find("```") {
+        let rest = &t[start + 3..];
         let body = rest.split_once('\n').map(|(_, b)| b).unwrap_or(rest);
-        if let Ok(v) = serde_json::from_str::<Value>(body.rsplit_once("```").map(|(b, _)| b).unwrap_or(body).trim())
-        {
+        let inside = body.split("```").next().unwrap_or(body).trim();
+        if let Ok(v) = serde_json::from_str::<Value>(inside) {
             return Ok(v);
+        }
+    }
+    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
+        if b > a {
+            if let Ok(v) = serde_json::from_str::<Value>(&t[a..=b]) {
+                return Ok(v);
+            }
         }
     }
     serde_json::from_str::<Value>(t).map_err(|e| {
@@ -143,6 +178,7 @@ pub struct StreamParser {
     session: String,
     bash: HashMap<String, String>,
     subagents: HashMap<String, String>,
+    step_seq: u64,
 }
 
 fn file_change_summary(it: &Value) -> String {
@@ -273,7 +309,15 @@ impl StreamParser {
                     }
                 }
             }
-            "turn.failed" => out.push(Ev::Error(s(&m["error"]["message"]))),
+            "turn.failed" => {
+                // Codex sometimes wraps the provider's JSON error in a string.
+                // Surface its message instead of a payload hidden by task previews.
+                let raw = s(&m["error"]["message"]);
+                let message = serde_json::from_str::<Value>(&raw).ok()
+                    .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+                    .filter(|msg| !msg.trim().is_empty());
+                out.push(Ev::Error(message.unwrap_or(raw)));
+            }
             "system" if m["subtype"] == "init" => self.session(m["session_id"].as_str(), &mut out),
             "assistant" if m["parent_tool_use_id"].is_null() => {
                 for b in m["message"]["content"].as_array().into_iter().flatten() {
@@ -295,7 +339,16 @@ impl StreamParser {
                             self.bash.insert(text_of(&b["id"]), text_of(&i["command"]));
                         }
                         ("tool_use", "Edit" | "Write" | "MultiEdit") => {
-                            out.push(Ev::Log("files", text_of(&i["file_path"])))
+                            let path = text_of(&i["file_path"]);
+                            let (add, rem) = diff_line_counts(i);
+                            let kind = if b["name"] == "Write" { "create" } else { "edit" };
+                            out.push(Ev::Log("files", json!({"path": path, "kind": kind, "added": add, "removed": rem}).to_string()));
+                        }
+                        ("tool_use", "Read" | "Grep" | "Glob") => {
+                            let target = ["file_path", "pattern", "path"].iter().map(|k| s(&i[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                            let mut a = serde_json::Map::new();
+                            if !target.is_empty() { a.insert("path".into(), json!(short(&target, 160))); }
+                            out.push(Ev::Log("tool-item", json!({"id": text_of(&b["id"]), "tool": s(&b["name"]).to_ascii_lowercase(), "arguments": Value::Object(a), "status": "completed"}).to_string()));
                         }
                         ("tool_use", "WebSearch") => out.push(Ev::Log("search", text_of(&i["query"]))),
                         ("tool_use", "Agent" | "Task") => {
@@ -351,33 +404,110 @@ impl StreamParser {
             }
             "" => match m["event"].as_str().unwrap_or("") {
                 "init" => self.session(m["conversation_id"].as_str(), &mut out),
-                "step_update" if m["step_update"]["state"] == "DONE" => {
+                "step_update" => {
                     let su = &m["step_update"];
-                    match su["step_type"].as_str().unwrap_or("") {
-                        "run_command" => out.push(Ev::Command {
-                            text: format!("$ {}", s(&su["command"])),
-                            failed: su["exit_code"].as_i64().is_some_and(|c| c != 0),
-                        }),
-                        "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
-                            out.push(Ev::Log("files", s(&su["path"])))
+                    let state = s(&su["state"]);
+                    let stype_raw = s(&su["step_type"]);
+                    let stype = stype_raw.to_ascii_lowercase();
+                    let tinfo = if su["tool_info"].is_object() { &su["tool_info"] } else { &Value::Null };
+                    let tname = ["tool_name", "tool", "name"].iter().map(|k| s(&su[*k]))
+                        .chain(["name", "tool_name"].iter().map(|k| s(&tinfo[*k])))
+                        .find(|v| !v.is_empty()).unwrap_or_default();
+                    let args = if tinfo["parameters"].is_object() { &tinfo["parameters"] }
+                        else if tinfo["arguments"].is_object() { &tinfo["arguments"] }
+                        else if su["arguments"].is_object() { &su["arguments"] }
+                        else if su["args"].is_object() { &su["args"] }
+                        else { su };
+                    let res = if tinfo.is_object() { tinfo }
+                        else if su["result"].is_object() { &su["result"] }
+                        else { su };
+                    let is_agy_sub = matches!(stype.as_str(), "invoke_subagent" | "subagent" | "sub_agent" | "send_message")
+                        || matches!(tname.as_str(), "invoke_subagent" | "send_message" | "manage_subagents");
+                    if is_agy_sub {
+                        let parent_id = self.session.trim();
+                        let res_text = ["output", "response", "text", "content"].iter().map(|k| text_of(&res[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                        let parsed_cid = serde_json::from_str::<Value>(&res_text).ok().and_then(|v| {
+                            ["conversationId", "conversation_id", "subagent_conversation_id"].iter().map(|k| s(&v[*k])).find(|x| !x.is_empty() && x != parent_id)
+                        }).unwrap_or_default();
+                        let cid = ["subagent_conversation_id", "conversationId", "conversation_id", "recipient", "Recipient", "id"]
+                            .iter().map(|k| s(&res[*k])).chain(["Recipient", "recipient", "conversationId", "conversation_id"].iter().map(|k| s(&args[*k])))
+                            .chain(std::iter::once(parsed_cid))
+                            .find(|v| !v.trim().is_empty() && v.trim() != parent_id)
+                            .unwrap_or_default();
+                        if !cid.is_empty() {
+                            let role = ["Role", "role", "TypeName", "type_name", "name"].iter().map(|k| s(&args[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                            let prompt = short(["Prompt", "prompt", "Message", "message"].iter().map(|k| s(&args[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default().trim(), 320);
+                            let name = self.subagents.entry(cid.clone()).or_insert_with(|| {
+                                if !role.is_empty() { short(&role, 72) }
+                                else if !prompt.is_empty() { short(prompt.lines().next().unwrap_or(&prompt), 72) }
+                                else { format!("Subagent {}", short(&cid, 10)) }
+                            }).clone();
+                            let st = if state == "DONE" { subagent_status(&s(&res["status"])) } else { "working" };
+                            let sum = ["summary", "output", "response", "text", "message"].iter().map(|k| text_of(&res[*k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                            out.push(Ev::Log("subagent", json!({"id":cid,"tool":if tname.is_empty() { stype_raw } else { tname },"name":name,"status":st,"prompt":prompt,"summary":short(sum.trim(), 360)}).to_string()));
                         }
-                        "thinking" | "thought" => {
-                            let t = ["thinking", "thought", "text", "message"]
-                                .into_iter()
-                                .map(|k| text_of(&su[k]))
-                                .find(|v| !v.trim().is_empty())
-                                .unwrap_or_default();
-                            if !t.is_empty() {
-                                out.push(Ev::Log("thinking", t));
+                    } else if matches!(state.as_str(), "DONE" | "ERROR") {
+                        let tool_key = if !tname.is_empty() { tname.as_str() } else { stype_raw.as_str() };
+                        self.step_seq += 1;
+                        let step_id = ["step_id", "id"].iter().map(|k| s(&su[*k])).find(|v| !v.is_empty())
+                            .unwrap_or_else(|| format!("{tool_key}-{}", su["step_index"].as_i64().unwrap_or(self.step_seq as i64)));
+                        let is_err = state == "ERROR" || su["exit_code"].as_i64().is_some_and(|c| c != 0) || res["error"].is_object();
+                        let raw_out = ["output", "stdout", "result", "text"].iter().map(|k| text_of(&res[*k]))
+                            .chain(std::iter::once(s(&res["error"]["message"])))
+                            .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                        match tool_key {
+                            "run_command" => {
+                                let cmd = ["CommandLine", "command", "toolSummary"].iter().map(|k| s(&args[*k]))
+                                    .chain(["command", "CommandLine", "summary", "title"].iter().map(|k| s(&su[*k])))
+                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                if !cmd.is_empty() {
+                                    let body = if raw_out.is_empty() { format!("$ {}", short(&cmd, 600)) } else { format!("$ {}\n{}", short(&cmd, 600), short(&raw_out, 12_000)) };
+                                    out.push(Ev::Command { text: body, failed: is_err });
+                                } else {
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":"run_command","arguments":args,"output":short(&raw_out, 12_000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                }
                             }
-                        }
-                        _ => {
-                            let thought = ["thinking", "thought"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
-                            if !thought.is_empty() { out.push(Ev::Log("thinking", thought)); }
-                            let stype = su["step_type"].as_str().unwrap_or("").to_ascii_lowercase();
-                            if !stype.contains("tool") && !stype.contains("command") && !stype.contains("file") {
-                                let resp = ["response", "assistant_response", "message", "text"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
-                                if !resp.is_empty() && ended(&resp).is_none() { out.push(Ev::Text(resp)); }
+                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+                                let path = ["Path", "path", "TargetFile", "file_path"].iter().map(|k| s(&args[*k]))
+                                    .chain(["path", "Path", "TargetFile", "summary", "title"].iter().map(|k| s(&su[*k])))
+                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                let (add, rem) = diff_line_counts(args);
+                                let kind = if tool_key.starts_with("write") { "create" } else { "edit" };
+                                if !path.is_empty() {
+                                    out.push(Ev::Log("files", json!({"path": path, "kind": kind, "added": add, "removed": rem, "output": short(&raw_out, 2000)}).to_string()));
+                                } else {
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":{"added":add,"removed":rem},"output":short(&raw_out, 2000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                }
+                            }
+                            "read_file" | "view_file" | "search_web" | "grep_search" | "find_by_name" | "list_dir" => {
+                                let target = ["Path", "path", "file_path", "query", "Query", "Pattern", "SearchPath", "DirectoryPath", "summary", "title"].iter().map(|k| s(&args[*k]))
+                                    .chain(["path", "query", "summary", "title"].iter().map(|k| s(&su[*k])))
+                                    .find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                let mut arg_obj = serde_json::Map::new();
+                                if !target.is_empty() { arg_obj.insert("path".into(), json!(short(&target, 240))); }
+                                if let Some(sl) = args["StartLine"].as_i64() { arg_obj.insert("start_line".into(), json!(sl)); }
+                                if let Some(el) = args["EndLine"].as_i64() { arg_obj.insert("end_line".into(), json!(el)); }
+                                out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tool_key,"arguments":Value::Object(arg_obj),"output":short(&raw_out, 6000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                            }
+                            "thinking" | "thought" => {
+                                let t = ["thinking", "thought", "text", "message"]
+                                    .into_iter()
+                                    .map(|k| text_of(&su[k]))
+                                    .find(|v| !v.trim().is_empty())
+                                    .unwrap_or_default();
+                                if !t.is_empty() {
+                                    out.push(Ev::Log("thinking", t));
+                                }
+                            }
+                            _ => {
+                                let thought = ["thinking", "thought"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                if !thought.is_empty() { out.push(Ev::Log("thinking", thought)); }
+                                if stype == "tool" && !tname.is_empty() && tname != "call_mcp_tool" && tname != "finish" {
+                                    out.push(Ev::Log("tool-item", json!({"id":step_id,"tool":tname,"arguments":args,"output":short(&raw_out, 6000),"status":if is_err { "failed" } else { "completed" }}).to_string()));
+                                } else if !stype.contains("tool") && !stype.contains("command") && !stype.contains("file") {
+                                    let resp = ["response", "assistant_response", "message", "text"].into_iter().map(|k| text_of(&su[k])).find(|v| !v.trim().is_empty()).unwrap_or_default();
+                                    if !resp.is_empty() && ended(&resp).is_none() { out.push(Ev::Text(resp)); }
+                                }
                             }
                         }
                     }
@@ -412,8 +542,9 @@ impl StreamParser {
 }
 
 fn plan_err(who: &str, out: &str, err: &str, e: String) -> String {
-    if out.trim().is_empty() && !err.trim().is_empty() {
-        format!("{who} failed: {}", err.trim())
+    let err_t = err.trim();
+    if !err_t.is_empty() && (out.trim().is_empty() || e == "empty planner answer") {
+        format!("{who} failed: {}", short(err_t, 200))
     } else {
         e
     }
@@ -429,10 +560,39 @@ pub struct PlanOpts<'a> {
     pub read_only: bool,
 }
 
+fn extract_attachment_paths(prompt: &str, input: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut imgs: Vec<PathBuf> = Vec::new();
+    let mut add = |raw: &str| {
+        let p = PathBuf::from(raw.trim().trim_matches('"').trim_matches('\''));
+        if !p.is_file() { return; }
+        if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+            let pb = parent.to_path_buf();
+            if !dirs.contains(&pb) { dirs.push(pb); }
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "heif" | "bmp") && !imgs.contains(&p) {
+            imgs.push(p);
+        }
+    };
+    for text in [prompt, input] {
+        for line in text.lines() {
+            if let Some(rest) = line.trim().strip_prefix("Attachment:") { add(rest); }
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(input) {
+        for path in v["EXPLICIT_OWNER_COMMITMENTS"]["attached_files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            add(path);
+        }
+    }
+    (dirs, imgs)
+}
+
 pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(Value, Option<Value>), String> {
     let (prompt, schema, input, mcp_url, selection, timeout_secs, read_only) =
         (o.prompt, o.schema, o.input, o.mcp_url, o.selection, o.timeout_secs, o.read_only);
     let sf = state.join(format!("plan-schema-{}.json", unique_tag()));
+    let (att_dirs, att_imgs) = extract_attachment_paths(prompt, input);
     match eng {
         Engine::Claude { cmd, env } => {
             let mut c = base_cmd(cmd, env, cwd);
@@ -454,9 +614,13 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
                 NO_HOOKS,
             ]);
             if read_only {
-                c.args(["--tools", ""]);
+                let needs_read = !att_dirs.is_empty() || input.contains("Attachment:") || prompt.contains("ATTACHED OWNER IMAGES/FILES");
+                c.args(["--tools", if needs_read { "Read" } else { "" }]);
             } else {
                 c.args(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
+            }
+            for d in &att_dirs {
+                c.args(["--add-dir", &d.to_string_lossy()]);
             }
             if let Some(u) = mcp_url {
                 c.args(["--mcp-config", &json!({"mcpServers":{"hive":{"type":"http","url":u}}}).to_string()]);
@@ -486,6 +650,12 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
                 c.args(["--sandbox", "read-only"]);
             } else {
                 c.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            for d in &att_dirs {
+                c.args(["--add-dir", &d.to_string_lossy()]);
+            }
+            for img in &att_imgs {
+                c.args(["-i", &img.to_string_lossy()]);
             }
             if let Some(u) = mcp_url {
                 c.args([
@@ -519,6 +689,9 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             let mut c = base_cmd(cmd, &e, cwd);
             c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands", "--model", selection.0]);
             if super::agy_needs_effort_flag(selection.0) { c.args(["--effort", selection.1]); }
+            for d in &att_dirs {
+                c.args(["--add-dir", &d.to_string_lossy()]);
+            }
             c.args(["--print", &short(&format!("{prompt}\n\n{input}"), 110_000)]);
             if !read_only {
                 c.arg("--dangerously-skip-permissions");
@@ -572,35 +745,74 @@ fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String),
 fn extract_plan(r: &Value, key: &str) -> Result<(Value, Option<Value>), String> {
     let usage = usage_obj(&r["usage"]);
     if r["structured_output"].is_object() {
-        Ok((r["structured_output"].clone(), usage))
-    } else {
-        parse_json_text(&text_of(&r[key])).map(|v| (v, usage))
+        return Ok((r["structured_output"].clone(), usage));
     }
+    let mut last_err = None;
+    for k in [key, "response", "result", "output", "data", "text", "message"] {
+        let v = &r[k];
+        if v.is_object() {
+            return Ok((v.clone(), usage));
+        }
+        let txt = text_of(v);
+        if !txt.trim().is_empty() {
+            match parse_json_text(&txt) {
+                Ok(parsed) => return Ok((parsed, usage)),
+                Err(e) => {
+                    if last_err.is_none() { last_err = Some(e); }
+                }
+            }
+        }
+    }
+    if r.is_object() && r["status"].is_null() && r["type"].is_null() && r["is_error"].is_null() && r["error"].is_null() && r.as_object().is_some_and(|o| !o.is_empty()) {
+        return Ok((r.clone(), usage));
+    }
+    Err(last_err.unwrap_or_else(|| "empty planner answer".into()))
 }
 
 pub fn parse_agy_plan(out: &str) -> Result<(Value, Option<Value>), String> {
     let t = out.trim();
-    let r: Value = serde_json::from_str(t).or_else(|_| {
-        t.lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
-            .ok_or_else(|| format!("Antigravity said: {t}"))
-    })?;
-    let st = s(&r["status"]);
-    if !st.is_empty() && st != "SUCCESS" {
-        let msg = s(&r["error"]);
-        return Err(format!("planner error: {}", if msg.is_empty() { st } else { msg }));
+    if t.is_empty() {
+        return Err("empty planner answer".into());
     }
-    extract_plan(&r, "response")
+    let mut candidates: Vec<Value> = Vec::new();
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        candidates.push(v);
+    } else {
+        for l in t.lines().rev() {
+            if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                candidates.push(v);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return parse_json_text(t).map(|v| (v, None)).map_err(|_| format!("Antigravity said: {}", short(t, 240)));
+    }
+    let mut last_err = "empty planner answer".to_string();
+    for r in &candidates {
+        let st = s(&r["status"]);
+        if !st.is_empty() && st != "SUCCESS" {
+            let msg = s(&r["error"]);
+            return Err(format!("planner error: {}", if msg.is_empty() { st } else { msg }));
+        }
+        match extract_plan(r, "response") {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 pub fn parse_claude_plan(out: &str) -> Result<(Value, Option<Value>), String> {
     let t = out.trim();
+    if t.is_empty() {
+        return Err("empty planner answer".into());
+    }
     let parsed: Value = serde_json::from_str(t).or_else(|_| {
         t.lines()
             .rev()
             .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(|v| v["type"] == "result"))
-            .ok_or_else(|| format!("Claude Code said: {t}"))
+            .or_else(|| t.lines().rev().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()))
+            .ok_or_else(|| format!("Claude Code said: {}", short(t, 240)))
     })?;
     let r = match &parsed {
         Value::Array(items) => {
@@ -623,9 +835,31 @@ impl Hive {
             self.log(agent, tid, 0, "model input", &text);
             return;
         }
+        // Reserve the agent's running slot synchronously before spawning the launch thread so rapid
+        // back-to-back launches (e.g. grant + message) cannot race and spawn duplicate child processes.
+        let slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+        let prev = self.running.lock().unwrap().insert(agent, slot.clone());
+        if let Some(old_slot) = prev {
+            if let Some(mut child) = old_slot.lock().unwrap().take() {
+                child.kill().ok();
+                child.wait().ok();
+            }
+        }
         let me = self.clone();
         std::thread::spawn(move || {
-            if let Err(e) = me.run_worker_turn(agent, &text) {
+            if let Err(e) = me.run_worker_turn(agent, &text, slot.clone()) {
+                let still_current = {
+                    let mut running = me.running.lock().unwrap();
+                    if running.get(&agent).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                        running.remove(&agent);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !still_current {
+                    return;
+                }
                 let tid = me
                     .db
                     .get("select task_id from agents where id=?", args!(agent))
@@ -642,7 +876,11 @@ impl Hive {
         });
     }
 
-    fn run_worker_turn(self: &Arc<Self>, agent: i64, text: &str) -> Result<(), String> {
+    fn run_worker_turn(self: &Arc<Self>, agent: i64, text: &str, slot: Arc<Mutex<Option<std::process::Child>>>) -> Result<(), String> {
+        let still_active = || self.running.lock().unwrap().get(&agent).is_some_and(|cur| Arc::ptr_eq(cur, &slot));
+        if !still_active() {
+            return Ok(());
+        }
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
@@ -655,7 +893,12 @@ impl Hive {
                     let mut m = self.evidence.lock().unwrap();
                     let ev = m.entry(agent).or_default();
                     if ev.base_head.is_none() {
-                        ev.base_head = Some(sha);
+                        ev.base_head = Some(sha.clone());
+                    }
+                    if ev.protected_baseline.is_none() {
+                        let base_ref = ev.base_head.as_deref().unwrap_or(&sha);
+                        ev.protected_baseline = Some(Self::snapshot_protected_files(&cwd, base_ref));
+                        ev.had_baseline_diff = !hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref).is_empty();
                     }
                 }
             }
@@ -681,6 +924,33 @@ impl Hive {
             self.log(agent, tid, 0, "session input", &s);
             s
         };
+        let turn_text = if !fresh { self.with_followup_rules(&task, &sys, text) } else { text.to_string() };
+        if !self.is_stub() && agent > 0 && tid > 0 {
+            let req = self.db.get("select context, text from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
+            let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
+            let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
+                || !s(&ctx["handoff_from"]).trim().is_empty()
+                || s(&a["role"]) == "subagent";
+            let is_bg = super::gates::is_bg_service_task(&task, &ctx);
+            if !is_subagent && !is_bg {
+                let has_checklist = self
+                    .db
+                    .get(
+                        "select 1 from tasks where request_id=? and mode='checklist' limit 1",
+                        args!(task["request_id"].clone()),
+                    )
+                    .is_some();
+                let candidate = if fresh && !has_checklist {
+                    super::gates::extract_substantive_owner_prompt(&s(&task["quote"]), false)
+                        .or_else(|| super::gates::extract_substantive_owner_prompt(&s(&req["text"]), false))
+                } else {
+                    super::gates::extract_substantive_owner_prompt(text, true)
+                };
+                if let Some(preview) = candidate {
+                    self.evidence.lock().unwrap().entry(agent).or_default().needs_add_task = Some(preview);
+                }
+            }
+        }
         self.log(agent, tid, 0, "model input", text);
         self.db
             .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, model, effort, now(), agent));
@@ -716,7 +986,7 @@ impl Hive {
                 if !fresh {
                     c.args(["--resume", &thread]);
                 }
-                (c, text.to_string())
+                (c, turn_text)
             }
             Engine::Codex { cmd, env } => {
                 std::fs::write(&schema_file, end_schema().to_string()).ok();
@@ -743,10 +1013,10 @@ impl Hive {
                 ]);
                 if fresh {
                     c.args(["-C", &cwd.to_string_lossy(), "-"]);
-                    (c, format!("{sys}\n\n{text}"))
+                    (c, format!("{sys}\n\n{turn_text}"))
                 } else {
                     c.args([&thread, "-"]);
-                    (c, text.to_string())
+                    (c, turn_text)
                 }
             }
             Engine::Antigravity { cmd, env } => {
@@ -759,29 +1029,67 @@ impl Hive {
                 if !fresh {
                     c.args(["--conversation", &thread]);
                 }
-                let body = if rollover { format!("Context rolled over cleanly to a fresh thread — check saved Hive objects/memory/files and continue without duplicating saved items.\n\n{text}") } else { text.to_string() };
-                let msg = if fresh { format!("{sys}\n\n{body}") } else { body };
-                c.args(["--print", &short(&msg, 110_000)]);
+                let body = if rollover { format!("Context rolled over cleanly to a fresh thread — check saved Hive objects/memory/files and continue without duplicating saved items.\n\n{turn_text}") } else { turn_text };
+                let msg = if fresh {
+                    // Always preserve the full latest owner turn (`body`); trim only excess historical `sys` prefix when hitting argv size limits.
+                    let max_total = 110_000usize;
+                    let body_len = body.chars().count();
+                    let sys_budget = max_total.saturating_sub(body_len.min(95_000) + 4);
+                    let sys_fit = if sys.chars().count() > sys_budget { short(&sys, sys_budget) } else { sys.clone() };
+                    let body_fit = if body_len > max_total.saturating_sub(sys_fit.chars().count() + 4) {
+                        short(&body, max_total.saturating_sub(sys_fit.chars().count() + 4))
+                    } else {
+                        body
+                    };
+                    format!("{sys_fit}\n\n{body_fit}")
+                } else {
+                    short(&body, 110_000)
+                };
+                c.args(["--print", &msg]);
                 (c, String::new())
             }
         };
-        let mut child = cmd.spawn().map_err(|e| {
-            self.mcp.lock().unwrap().remove(&token);
-            std::fs::remove_file(&schema_file).ok();
-            if let Some(h) = &agy_home {
+        let cleanup = |tok: &str, sf: &PathBuf, ah: &Option<PathBuf>| {
+            self.mcp.lock().unwrap().remove(tok);
+            std::fs::remove_file(sf).ok();
+            if let Some(h) = ah {
                 std::fs::remove_dir_all(h).ok();
             }
+        };
+        if !still_active() {
+            cleanup(&token, &schema_file, &agy_home);
+            return Ok(());
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            cleanup(&token, &schema_file, &agy_home);
             format!("couldn't start {}: {e}", Self::engine_id(&eng))
         })?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let stdin_opt = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let stderr_opt = child.stderr.take();
+        let orphan = {
+            let running = self.running.lock().unwrap();
+            if running.get(&agent).is_some_and(|cur| Arc::ptr_eq(cur, &slot)) {
+                *slot.lock().unwrap() = Some(child);
+                None
+            } else {
+                Some(child)
+            }
+        };
+        if let Some(mut orphan) = orphan {
+            orphan.kill().ok();
+            orphan.wait().ok();
+            cleanup(&token, &schema_file, &agy_home);
+            return Ok(());
+        }
+        if let Some(mut stdin) = stdin_opt {
             if !prompt.is_empty() {
                 std::thread::spawn(move || {
                     stdin.write_all(prompt.as_bytes()).ok();
                 });
             }
         }
-        let stdout = child.stdout.take().unwrap();
-        let stderr_join = child.stderr.take().map(|err| {
+        let stderr_join = stderr_opt.map(|err| {
             std::thread::spawn(move || {
                 use std::io::Read;
                 let mut buf = Vec::new();
@@ -789,8 +1097,6 @@ impl Hive {
                 String::from_utf8_lossy(&buf).trim().to_string()
             })
         });
-        let slot = Arc::new(Mutex::new(Some(child)));
-        self.running.lock().unwrap().insert(agent, slot.clone());
         let mut parser = StreamParser::default();
         let mut err_msg: Option<String> = None;
         let mut raw_out = String::new();
@@ -811,7 +1117,9 @@ impl Hive {
                     Ev::Text(t) => {
                         let (clean, end_json) = crate::hive::split_trailing_end_turn(&t);
                         if let Some(j) = end_json {
-                            self.last.lock().unwrap().insert(agent, j);
+                            let mut last = self.last.lock().unwrap();
+                            let merged = merge_end_turn(last.get(&agent).map(String::as_str), &j);
+                            last.insert(agent, merged);
                         }
                         if !clean.is_empty() {
                             let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(tid)).map(|r| s(&r["text"])).unwrap_or_default();
@@ -874,4 +1182,70 @@ impl Hive {
         Ok(())
     }
 
+}
+
+fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
+    let Some(prev_str) = prev else { return next.to_string(); };
+    let (Ok(pv), Ok(mut nv)) = (serde_json::from_str::<Value>(prev_str), serde_json::from_str::<Value>(next)) else {
+        return next.to_string();
+    };
+    if let (Some(po), Some(no)) = (pv.as_object(), nv.as_object_mut()) {
+        let next_has_opts = no.get("options").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        if !next_has_opts {
+            if let Some(opts) = po.get("options").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                no.insert("options".into(), opts.clone());
+            }
+        }
+        if no.get("human_required").and_then(Value::as_bool) != Some(true)
+            && po.get("human_required").and_then(Value::as_bool) == Some(true)
+        {
+            no.insert("human_required".into(), json!(true));
+        }
+        return nv.to_string();
+    }
+    next.to_string()
+}
+
+#[cfg(test)]
+mod plan_parse_tests {
+    use super::*;
+
+    #[test]
+    fn merge_end_turn_preserves_mcp_options_and_goal_cmd_ignores_quotes() {
+        let mcp_end = json!({"done":false,"reply":"Pick one","outcome":"Ready","why":"Needs choice","need":"Pick","options":[{"label":"A","recommended":true}],"human_required":true}).to_string();
+        let finish_json = json!({"done":false,"reply":"Pick one","outcome":"Ready","why":"Needs choice","need":"Pick"}).to_string();
+        let merged: Value = serde_json::from_str(&merge_end_turn(Some(&mcp_end), &finish_json)).unwrap();
+        assert_eq!(merged["options"][0]["label"], "A");
+        assert_eq!(merged["human_required"], true);
+        assert!(Hive::has_goal_command("/goal ship this"));
+        assert!(Hive::has_goal_command("note\n  /GOAL keep working"));
+        assert!(!Hive::has_goal_command("> because gates.rs restricted failover to /goal tasks\nWe gotta fix this"));
+        assert!(!Hive::has_goal_command("Can you explain how /goal works?"));
+    }
+
+    #[test]
+    fn parse_plan_handles_prose_fences_object_responses_and_trailing_events() {
+        let wrapped = "Updated your schedule:\n```json\n{\"coach_reply\":\"Done\",\"blocks\":[]}\n```\nHope that helps!";
+        assert_eq!(parse_json_text(wrapped).unwrap()["coach_reply"], "Done");
+        let obj_resp = r#"{"status":"SUCCESS","response":{"coach_reply":"Direct object","blocks":[]}}"#;
+        assert_eq!(parse_agy_plan(obj_resp).unwrap().0["coach_reply"], "Direct object");
+        let ndjson = "{\"status\":\"SUCCESS\",\"response\":\"{\\\"coach_reply\\\":\\\"Earlier line\\\"}\"}\n{\"status\":\"SUCCESS\",\"usage\":{\"total_tokens\":42}}";
+        assert_eq!(parse_agy_plan(ndjson).unwrap().0["coach_reply"], "Earlier line");
+    }
+
+    #[test]
+    fn extract_attachment_paths_finds_images_and_parent_dirs() {
+        let dir = std::env::temp_dir().join(format!("hive-att-test-{}", unique_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("note1.png");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&img, b"png").unwrap();
+        std::fs::write(&txt, b"txt").unwrap();
+        let prompt = format!("Attachment: {}\nAttachment: /nonexistent/file.png", img.display());
+        let input = json!({"EXPLICIT_OWNER_COMMITMENTS":{"attached_files":[img.to_string_lossy(), txt.to_string_lossy()]}}).to_string();
+        let (dirs, imgs) = extract_attachment_paths(&prompt, &input);
+        assert_eq!(dirs, vec![dir.clone()]);
+        assert_eq!(imgs, vec![img]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
