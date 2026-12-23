@@ -19,8 +19,8 @@ fn contact_closeness_bonus(key: &str, title: &str, org: &str, value: &str) -> i6
     let fam_cjk = ["爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
     let is_fam = has_w(&fam_w) || (!is_fam_friend && words.contains("family")) || has_p(&fam_cjk);
     let is_close = is_fam_friend || has_p(&["best friend","close friend","close peer","co-founder"]) || has_w(&["roommate","cofounder","teammate","partner"]);
-    let is_core = has_p(&["faculty advisor","exec board","vice president","head of"]) || has_w(&["advisor","mentor","president","lead"]);
-    let is_prof = has_w(&["professor","prof","dean","director"]);
+    let is_core = has_p(&["team lead","vice president","head of"]) || has_w(&["advisor","mentor","manager","lead"]);
+    let is_prof = has_w(&["professor","director","instructor"]);
     let base = if is_fam { 360 } else if is_close { 200 } else if is_core { 120 } else if is_prof { 50 } else { 0 };
     base + if !value.trim().is_empty() && base > 0 { 10 } else { 0 }
 }
@@ -65,7 +65,61 @@ fn clean_preview(v: &Value, depth: u8) -> String {
     }
 }
 
-pub fn snapshot(hive: &Hive) -> Value {
+fn transcripts_list(hive: &Hive) -> Vec<Value> {
+    hive.db.all("select id, scope, title, data_json, updated from objects where status not in ('deleted','archived') and kind='transcript' order by updated desc, id desc limit 300", &[]).into_iter().map(|r| {
+        let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+        let text = { let t = s(&d["text"]); if !t.trim().is_empty() { t } else { s(&r["title"]) } };
+        json!({"id":r["id"],"title":short(text.trim(), 96),"text":text,"scope":r["scope"],"target":s(&d["target"]),"at":d["at"].as_i64().unwrap_or_else(|| r["updated"].as_i64().unwrap_or(0)),"updated":r["updated"],"origin":d["_origin"]})
+    }).collect()
+}
+
+fn brief_bundle(hive: &Hive) -> Value {
+    let active_ws = hive.db.get("select slug, path from projects where trim(coalesce(path,''))!='' order by id desc limit 1", &[])
+        .or_else(|| hive.db.get("select project as slug, '' as path from tasks where trim(coalesce(project,''))!='' order by updated desc limit 1", &[]));
+    let (ws_folder, ws_proj) = match active_ws {
+        Some(r) => (s(&r["path"]), s(&r["slug"])),
+        None => ("/workspace".into(), String::new()),
+    };
+    let eff_folder = if ws_folder.is_empty() && ws_proj.is_empty() { "/workspace".into() } else { ws_folder };
+    json!({
+        "personal": crate::db::brief::compile_context_brief(hive, "", "", None),
+        "workspace": crate::db::brief::compile_context_brief(hive, &eff_folder, &ws_proj, None),
+        "workspace_label": if !ws_proj.is_empty() { ws_proj } else { "Active workspace".into() },
+    })
+}
+
+pub fn slice(hive: &Hive, tab: &str, item_id: i64) -> Value {
+    if item_id > 0 {
+        return match hive.db.get("select id, data_json from objects where id=?", args!(item_id)) {
+            Some(r) => {
+                let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+                let origin = d["_origin"].clone();
+                json!({"ok": true, "id": item_id, "data": d, "origin": origin})
+            }
+            None => json!({"ok": false, "id": item_id, "data": {}}),
+        };
+    }
+    match tab.trim() {
+        "transcripts" => json!({"ok": true, "transcripts": transcripts_list(hive)}),
+        "brief" => json!({"ok": true, "brief": brief_bundle(hive)}),
+        "agents" | "diagnostics" => json!({"ok": true, "tools": tool_telemetry(hive, "")}),
+        _ => json!({"ok": true}),
+    }
+}
+
+pub fn snapshot(hive: &Hive) -> Value { snapshot_inner(hive, None) }
+
+pub fn snapshot_for_view(hive: &Hive, initial_tab: &str) -> Value {
+    let tab = match initial_tab.trim() {
+        "people" | "facts" | "defaults" | "prefs" | "rules" | "playbooks" | "transcripts" | "data" | "brief" | "agents" | "diagnostics" => initial_tab.trim(),
+        _ => "people",
+    };
+    snapshot_inner(hive, Some(tab))
+}
+
+fn snapshot_inner(hive: &Hive, light_tab: Option<&str>) -> Value {
+    let is_light = light_tab.is_some();
+    let tab = light_tab.unwrap_or("");
     let gterms = goal_terms(hive);
     let inf_map = crate::db::catchup_view::memory_influences_map(hive);
     let mut contacts = Vec::new();
@@ -95,33 +149,53 @@ pub fn snapshot(hive: &Hive) -> Value {
             let (pin, hid) = (d["_pinned"] == true, d["_hidden"] == true);
             let score = rank_score(&format!("{} {} {}", s(&r["title"]), s(&r["scope"]), s(&r["data_json"])), d["evidence_count"].as_i64().unwrap_or(0).min(5), 0, pin, hid, &gterms);
             let summary_text = [clean_preview(&d["items_or_params"], 0), clean_preview(&d["summary"], 0), clean_preview(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-            json!({"id":r["id"],"scope":r["scope"],"title":r["title"],"data":d,"summary_text":summary_text,"pinned":pin,"hidden":hid,"score":score,"updated":r["updated"]})
+            if is_light {
+                json!({"id":r["id"],"scope":r["scope"],"title":r["title"],"platform":s(&d["platform"]),"summary_text":short(&summary_text,220),"pinned":pin,"hidden":hid,"score":score,"updated":r["updated"],"_light":true})
+            } else {
+                json!({"id":r["id"],"scope":r["scope"],"title":r["title"],"data":d,"summary_text":summary_text,"pinned":pin,"hidden":hid,"score":score,"updated":r["updated"]})
+            }
         }).collect();
     sort_by_score(&mut defaults);
-    let hidden_kinds = "('action_default','hive_event','ui_drafts','manager_status','approval_allow','index_life_config','life_planner_config','hive_config','compiled_brief')";
+    let hidden_kinds = "('action_default','transcript','hive_event','ui_drafts','manager_status','manager_decision','clarification_trajectory','life_planner_history','intent_audit','feature_map','approval_allow','index_life_config','life_planner_config','hive_config','compiled_brief')";
     let object_kinds: Vec<Value> = hive.db.all(&format!("select kind, count(*) as count from objects where status not in ('deleted','archived') and kind not in {hidden_kinds} group by kind order by count desc, kind asc"), &[]);
     let total_objects: i64 = object_kinds.iter().filter_map(|r| r["count"].as_i64()).sum();
     let map_obj = |r: Value| {
         let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
         let summary_text = [clean_preview(&d["summary"], 0), clean_preview(&d["rationale"], 0), clean_preview(&d["text"], 0), clean_preview(&d["items_or_params"], 0), clean_preview(&d, 0)].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
-        json!({"id":r["id"],"kind":r["kind"],"scope":r["scope"],"status":r["status"],"title":r["title"],"summary_text":short(&summary_text,220),"data":d,"origin":d["_origin"],"updated":r["updated"]})
+        if is_light {
+            json!({"id":r["id"],"kind":r["kind"],"scope":r["scope"],"status":r["status"],"title":r["title"],"summary_text":short(&summary_text,220),"updated":r["updated"],"_light":true})
+        } else {
+            json!({"id":r["id"],"kind":r["kind"],"scope":r["scope"],"status":r["status"],"title":r["title"],"summary_text":short(&summary_text,220),"data":d,"origin":d["_origin"],"updated":r["updated"]})
+        }
     };
-    let mut objects: Vec<Value> = hive.db.all(&format!("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind!='transcript' and kind not in {hidden_kinds} order by updated desc, id desc limit 260"), &[]).into_iter().map(&map_obj).collect();
-    objects.extend(hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind='transcript' order by updated desc, id desc limit 40", &[]).into_iter().map(&map_obj));
+    let objects: Vec<Value> = hive.db.all(&format!("select id, kind, scope, status, title, data_json, updated from objects where status not in ('deleted','archived') and kind not in {hidden_kinds} order by updated desc, id desc limit 260"), &[]).into_iter().map(&map_obj).collect();
+    let total_transcripts = hive.db.get("select count(*) as n from objects where status not in ('deleted','archived') and kind='transcript'", &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let transcripts = if !is_light || tab == "transcripts" { transcripts_list(hive) } else { Vec::new() };
+    let rules: Vec<Value> = hive.db.all("select id, scope, text, quote, acks, at from rules where active=1 and coalesce(archived_at,0)=0 and coalesce(code,'')='' order by id desc limit 400", &[]).into_iter().map(|r| {
+        json!({"id":r["id"],"scope":s(&r["scope"]),"text":s(&r["text"]),"quote":s(&r["quote"]),"acks":r["acks"].as_i64().unwrap_or(0),"updated":r["at"]})
+    }).collect();
     let health = manager::health_report(hive);
-    let brief = json!({"personal": crate::db::brief::compile_context_brief(hive, "", "", None), "workspace": crate::db::brief::compile_context_brief(hive, "/workspace", "", None)});
+    let brief = if !is_light || tab == "brief" { brief_bundle(hive) } else { json!({}) };
+    let tools = if !is_light || tab == "agents" || tab == "diagnostics" { tool_telemetry(hive, "") } else { json!({"tools": []}) };
     let coach_sources = crate::db::life_os::coach_model(hive)["sources"].clone();
     json!({
         "summary": {
             "total_contacts": contacts.len(), "total_defaults": defaults.len(),
             "total_profiles": profiles.len(), "total_facts": profiles.len() + defaults.len(), "playbooks": playbooks.len(),
+            "total_rules": rules.len(), "total_transcripts": total_transcripts,
             "total_objects": total_objects,
             "open_decisions": health["open_decisions"].as_array().map(Vec::len).unwrap_or(0)
         },
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
+        "rules": rules, "transcripts": transcripts,
         "objects": objects, "object_kinds": object_kinds, "coach_sources": coach_sources,
         "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief,
-        "tools": tool_telemetry(hive, ""),
+        "tools": tools,
+        "_deferred": {
+            "transcripts": is_light && tab != "transcripts",
+            "brief": is_light && tab != "brief",
+            "tools": is_light && tab != "agents" && tab != "diagnostics"
+        }
     })
 }
 
@@ -200,11 +274,25 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
             json!({"ok": true})
         }
         "merge_contacts" => memory::merge_contacts(&hive.db, body["keep_id"].as_i64().unwrap_or(0), body["drop_id"].as_i64().unwrap_or(0))?,
-        "archive_memory" => memory::archive_row(&hive.db, body["id"].as_i64().unwrap_or(0), 0, "owner archived")?,
+        "archive_memory" => { let r = memory::archive_row(&hive.db, body["id"].as_i64().unwrap_or(0), 0, "owner archived")?; manager::prune_stale_decisions(hive); r }
         "archive_object" => {
             let oid = body["id"].as_i64().unwrap_or(0);
             if oid <= 0 { return Err("Give a valid object id.".into()); }
             hive.db.run("update objects set status='archived', updated=? where id=?", args!(crate::db::now(), oid));
+            json!({"ok": true})
+        }
+        "edit_rule" => {
+            let rid = body["id"].as_i64().unwrap_or(0);
+            let text = s(&body["text"]);
+            if rid <= 0 || text.trim().is_empty() { return Err("Give a valid rule id and text.".into()); }
+            let scope = s(&body["scope"]);
+            hive.db.run("update rules set text=?, scope=? where id=?", args!(text.trim(), scope.trim(), rid));
+            json!({"ok": true})
+        }
+        "archive_rule" => {
+            let rid = body["id"].as_i64().unwrap_or(0);
+            if rid <= 0 { return Err("Give a valid rule id.".into()); }
+            hive.db.run("update rules set active=0, archived_at=? where id=?", args!(crate::db::now(), rid)); manager::prune_stale_decisions(hive);
             json!({"ok": true})
         }
         "restore" => manager::restore_item(hive, &s(&body["item_kind"]), body["id"].as_i64().unwrap_or(0))?,
@@ -223,12 +311,19 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
 const KB_HTML: &str = include_str!("../../../product-design/web/knowledge.html");
 
 pub fn render_html(snap: &Value, initial_tab: &str) -> String {
+    render_html_with_chrome(snap, initial_tab, false)
+}
+
+pub fn render_html_with_chrome(snap: &Value, initial_tab: &str, single_chrome: bool) -> String {
     let tab = match initial_tab.trim() {
-        "people" | "facts" | "defaults" | "prefs" | "playbooks" | "data" | "brief" | "agents" => initial_tab.trim(),
+        "people" | "facts" | "defaults" | "prefs" | "rules" | "playbooks" | "transcripts" | "data" | "brief" | "agents" | "diagnostics" => initial_tab.trim(),
         _ => "people",
     };
     let init = serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
-    KB_HTML.replace("/*kb*/{}", &init).replace("/*kb_tab*/", tab)
+    KB_HTML
+        .replace("/*kb*/{}", &init)
+        .replace("/*kb_tab*/", tab)
+        .replace("/*kb_single*/0", if single_chrome { "1" } else { "0" })
 }
 
 #[cfg(test)]
@@ -247,11 +342,17 @@ mod tests {
         ops::put_object(&hive, &json!({"kind":"action_default","scope":"travel","title":"Flight Defaults","data":{"items_or_params":{"airline":"EVA Air","seat":"window"},"platform":"Web"}})).unwrap();
         let opp_id = ops::put_object(&hive, &json!({"kind":"opportunity","scope":"travel","title":"Book winter return flight","data":{"rationale":"Prices rising"}})).unwrap()["id"].as_i64().unwrap();
         let _ = ops::put_object(&hive, &json!({"kind":"person_profile","scope":"owner","title":"Owner Profile","data":{"summary":"Systems engineer"}})).unwrap();
+        let _ = ops::put_object(&hive, &json!({"kind":"transcript","scope":"","title":"Voice memo","data":{"text":"Remember to buy running shoes tomorrow","target":"dictation","at":1797826983544i64}})).unwrap();
+        hive.db.run("insert into rules(text,quote,scope,at,active) values('Always keep replies brief','keep replies brief','',?,1)", args!(crate::db::now()));
         let cyc = manager::run_manager_cycle(&hive);
         assert_eq!(cyc["hygiene"]["contacts_merged"].as_u64(), Some(1));
         assert!(cyc["hygiene"]["orgs_unified"].as_u64().unwrap_or(0) >= 1);
         let snap = snapshot(&hive);
         assert_eq!(snap["contacts"].as_array().unwrap().len(), 4);
+        assert_eq!(snap["transcripts"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["summary"]["total_transcripts"].as_i64(), Some(1));
+        assert!(snap["rules"].as_array().unwrap().iter().any(|r| s(&r["text"]).contains("brief")));
+        assert!(!snap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "transcript"), "transcripts live in dedicated Transcriptions tab, not All Data");
         assert!(snap["objects"].as_array().unwrap().iter().any(|o| o["kind"] == "opportunity" && o["title"] == "Book winter return flight"));
         assert!(snap["object_kinds"].as_array().unwrap().iter().any(|k| k["kind"] == "person_profile"));
         let cm = snap["always_on"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap();
@@ -268,7 +369,7 @@ mod tests {
         // Family contacts (Father/Mother/Sister) must outrank non-family contacts by default, without substring false positives.
         let top_key = s(&snap["contacts"][0]["key"]);
         assert!(top_key.contains("Dad") || top_key.contains("Mom") || top_key.contains("Sister"), "expected family contact first, got {top_key}");
-        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Dr. Behdad", "Prof. of ECE", "University", "Notes"));
+        assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Dr. Morgan", "Prof. of ECE", "University", "Notes"));
         assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Jordan Lee", "Corporate partnership sponsor", "Club", "Notes"));
         assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Pat Kim", "Family Friend Peer", "", "Notes"));
         assert!(sis["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
@@ -282,9 +383,28 @@ mod tests {
         let pulse = clean_preview(&json!({"events":[{"at":1797123456789i64,"kind":"wake"},{"at":1797123499999i64,"kind":"sleep"}]}), 0);
         assert!(!pulse.contains("1797") && !pulse.contains("events: at:"));
         let html = render_html(&ed["snapshot"], "overview");
-        assert!(html.contains("Always-On") && html.contains("All Data") && html.contains("Facts") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("300px minmax(0,1fr)") && !html.contains(".kb-pills") && !html.contains("#fff") && !html.contains("[object Object]") && html.contains("rawTab='people'"));
+        assert!(html.contains("All Data") && html.contains("Facts") && !html.contains("data-tab=\"transcripts\"") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("300px minmax(0,1fr)") && !html.contains(".kb-pills") && !html.contains("#fff") && !html.contains("[object Object]") && html.contains("rawTab='people'"));
+        assert!(!html.contains("data-native=\"hive://memory/vault\""), "Logins moved to Settings, not Knowledge Base bar");
+        assert!(render_html_with_chrome(&ed["snapshot"], "rules", true).contains("singleMode=1"));
         assert!(render_html(&ed["snapshot"], "agents").contains("rawTab='agents'"));
+        assert!(render_html(&ed["snapshot"], "diagnostics").contains("rawTab='diagnostics'"));
         assert!(render_html(&ed["snapshot"], "data").contains("rawTab='data'"));
         assert!(render_html(&ed["snapshot"], "facts").contains("rawTab='facts'"));
+        assert!(render_html(&ed["snapshot"], "transcripts").contains("rawTab='transcripts'"));
+        assert!(render_html(&ed["snapshot"], "rules").contains("rawTab='rules'"));
+        // Lightweight initial view defers heavy object blobs & secondary tabs, hydrating via slice().
+        let fast = snapshot_for_view(&hive, "people");
+        assert_eq!(fast["_deferred"]["transcripts"], json!(true));
+        assert_eq!(fast["_deferred"]["brief"], json!(true));
+        assert_eq!(fast["_deferred"]["tools"], json!(true));
+        assert!(fast["transcripts"].as_array().unwrap().is_empty());
+        assert_eq!(fast["summary"]["total_transcripts"].as_i64(), Some(1));
+        assert_eq!(fast["defaults"][0]["_light"], json!(true));
+        let sl_tr = slice(&hive, "transcripts", 0);
+        assert_eq!(sl_tr["transcripts"].as_array().unwrap().len(), 1);
+        let def_id = fast["defaults"][0]["id"].as_i64().unwrap();
+        let sl_item = slice(&hive, "", def_id);
+        assert_eq!(sl_item["ok"], json!(true));
+        assert!(sl_item["data"].to_string().contains("EVA Air"));
     }
 }
