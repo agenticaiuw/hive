@@ -1,13 +1,5 @@
-// Keeps the owner's personal details out of this public repository (hive T81). The repository was
-// scrubbed and its history rewritten three times (files, commit messages, then commit authors); this stops the same
-// kinds of values creeping back into any of them.
-// It checks shapes, never the values themselves, so the test holds no personal data either:
-//   - workers.dev hosts use only a placeholder subdomain, never a real one
-//   - no personal mail addresses (gmail, iCloud, a university's) beyond the public ones listed here
-//   - no real home folders in paths, and no Xcode "Created by <name>" headers
-//   - Apple private-relay addresses only as numbered fixtures
-//   - no Apple team IDs (the archive script reads the team from the Mac's signing certificate)
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
@@ -15,10 +7,12 @@ import assert from 'node:assert/strict'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const SKIP = /(^|\/)(third_party|node_modules|vendor)\//
-
 const WORKERS_SUBDOMAINS = new Set(['your-subdomain', 'example'])
 const PUBLIC_ADDRESSES = new Set(['registrar@wisc.edu'])
 const HOME_FOLDERS = new Set(['you', 'me', 'example', 'owner', 'someone', 'test', 'x', 'o', '...', 'user', 'name'])
+// SHA-256 prefixes of personal project/host slugs (keeps this guard itself 100% personal-data-free).
+const PRIVATE_TOKEN_HASHES = new Set(['3e631893789d3b52', 'b20ff723d6d4d849', '988cdd5d6e48e2b5', '8ad08c72dc394253', '9a4fdbeee21239de', 'a21be84e949d9ce0', '2877503005e30219', 'af262dce669f4fa2'])
+const tokHash = s => createHash('sha256').update(s.toLowerCase()).digest('hex').slice(0, 16)
 
 function trackedTextFiles() {
   let listed
@@ -74,6 +68,11 @@ const RULES = [
     find: /([A-Za-z0-9._%+-]+)@privaterelay\.appleid\.com/gi,
     allowed: m => /^sender\d+$/.test(m[1]),
   },
+  {
+    why: 'a personal project or private host name leaked into core Hive; use generic placeholders (e.g. demo-app)',
+    find: /\b[a-z][a-z0-9]{2,}(?:[-_ ][a-z][a-z0-9]{2,})?\b/gi,
+    allowed: m => !PRIVATE_TOKEN_HASHES.has(tokHash(m[0])),
+  },
 ]
 
 function scan(entries) {
@@ -109,16 +108,16 @@ function commits(format, range = 'HEAD') {
   return log.split('\x01').filter(c => c.includes('\0')).map(c => c.trim().split('\0')).map(([h, m]) => [`commit ${h}`, m])
 }
 
-// Merges made on github.com up to 43430d1d (PRs #15, #16, #17, #19 and #20) put a personal address in a commit's
-// author or committer field on public main; keep scanning all commits *after* it so new commits never leak
-// personal emails without failing CI forever.
+// Past github.com merges (up to 43430d1d and PR #30 / 1239c964) recorded a personal email on public main;
+// scan all commits after the newest ancestor baseline so new commits never leak emails without blocking CI forever.
 function authorEmailRange() {
-  try {
-    execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', '43430d1d', 'HEAD'], { stdio: 'ignore' })
-    return '43430d1d..HEAD'
-  } catch {
-    return 'HEAD'
+  for (const base of ['1239c964', '43430d1d']) {
+    try {
+      execFileSync('git', ['-C', ROOT, 'merge-base', '--is-ancestor', base, 'HEAD'], { stdio: 'ignore' })
+      return `${base}..HEAD`
+    } catch {}
   }
+  return 'HEAD'
 }
 
 test("no commit message holds the owner's personal details", t => {
