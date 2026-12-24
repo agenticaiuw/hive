@@ -84,7 +84,7 @@ PROTOS
     -target "$target" -sdk "$sdk_path" \
     -Xfrontend -emit-const-values-path -Xfrontend "$as_out/App.swiftconstvalues" \
     -Xfrontend -const-gather-protocols-file -Xfrontend "$proto_file" \
-    automation/phone/ios/ui/App.swift \
+    automation/phone/ios/ui/App.swift automation/phone/ios/ui/Pairing.swift \
     -framework UIKit -framework SwiftUI -framework Foundation -framework WebKit \
     -framework AppIntents -framework AVFoundation -framework Speech -framework AudioToolbox \
     -framework UserNotifications -framework CoreText \
@@ -303,7 +303,7 @@ sign_and_pack() {
     codesign --verify --deep --strict "$app"; mkdir -p target/pages
     printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>%s/Hive.ipa</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>%s</string><key>bundle-version</key><string>%s</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict></dict></array></dict></plist>\n' "$site" "$id" "$bld" > target/pages/manifest.plist
     printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","sidestore_source":"%s/source.json","devices":%s}\n' "$ver" "$bld" "$site" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
-    printf '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hive for iPhone</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#14110f;color:#f6f1e6;font:500 16px/1.5 -apple-system,sans-serif;padding:24px}.c{max-width:360px;width:100%%;background:#1c1916;border:1px solid #2d2924;border-radius:18px;padding:24px;text-align:center}a.b{display:block;margin-top:16px;padding:12px 18px;border-radius:99px;background:#f0b43a;color:#1d1404;font-weight:600;text-decoration:none}a.s{display:block;margin-top:12px;color:#b5ada2;font-size:13px}</style><div class="c"><h2 style="margin:0 0 6px">Hive for iPhone</h2><div style="color:#b5ada2;font-size:13px">Build %s (%s)</div><a class="b" href="itms-services://?action=download-manifest&amp;url=%s/manifest.plist">Install / Update Hive</a><a class="s" href="%s/source.json">SideStore source JSON</a></div>\n' "$bld" "$ver" "$site" "$site" > target/pages/index.html
+    printf '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hive for iPhone</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0f12;color:#f3f4f6;font:500 16px/1.5 -apple-system,sans-serif;padding:24px}.c{max-width:360px;width:100%%;background:#15171c;border:1px solid #23262f;border-radius:18px;padding:24px;text-align:center}a.b{display:block;margin-top:16px;padding:12px 18px;border-radius:99px;background:#5b9bf8;color:#07101e;font-weight:600;text-decoration:none}a.s{display:block;margin-top:12px;color:#9ca3af;font-size:13px}</style><div class="c"><h2 style="margin:0 0 6px">Hive for iPhone</h2><div style="color:#9ca3af;font-size:13px">Build %s (%s)</div><a class="b" href="itms-services://?action=download-manifest&amp;url=%s/manifest.plist">Install / Update Hive</a><a class="s" href="%s/source.json">SideStore source JSON</a></div>\n' "$bld" "$ver" "$site" "$site" > target/pages/index.html
   fi
   (cd "$out" && rm -f ../Hive.ipa && zip -qry ../Hive.ipa Payload) && echo target/Hive.ipa
   if [ -d target/pages ]; then
@@ -311,7 +311,7 @@ sign_and_pack() {
     [ -f target/Hive-Unsigned.ipa ] && cp target/Hive-Unsigned.ipa target/pages/ || true
     usize=$(stat -f%z target/Hive-Unsigned.ipa 2>/dev/null || stat -c%s target/Hive-Unsigned.ipa 2>/dev/null || echo 0)
     udate=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over HTTPS via Cloudflare Edge or your local network. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#E5A93B","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
+    printf '{"name":"Hive","identifier":"app.hive.source","subtitle":"Open-source personal agents across your devices","sourceURL":"%s/source.json","apps":[{"name":"Hive","bundleIdentifier":"%s","developerName":"Agentic AI UW","subtitle":"Personal agents across computer, phone, and browser","localizedDescription":"Self-hosted personal agents connected over HTTPS via Cloudflare Edge or your local network. Self-sign with your own free Apple ID via SideStore or AltStore — no device registration required.","tintColor":"#5B9BF8","versions":[{"version":"1.0.%s","date":"%s","localizedDescription":"Build %s (%s)","downloadURL":"https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Unsigned.ipa","size":%s,"minOSVersion":"18.0"}]}]}\n' "$site" "$id" "$bld" "$udate" "$bld" "$ver" "$usize" > target/pages/source.json
   fi
 }
 
@@ -335,6 +335,9 @@ dress() {
   for p in $1/Info.plist $1/PlugIns/*.xctest/Info.plist; do plutil -replace CFBundleIdentifier -string $id $p; done
   for p in $1/Info.plist $1/PlugIns/*.appex/Info.plist; do [ -f "$p" ] && { plutil -replace CFBundleVersion -string $build $p; plutil -replace CFBundleShortVersionString -string "1.0.$build" $p; }; done
   plutil -replace CFBundleDisplayName -string Hive $1/Info.plist; plutil -replace UILaunchScreen -json '{}' $1/Info.plist; plutil -replace HiveVersion -string $version $1/Info.plist
+  plutil -replace CFBundleURLTypes -json "[{\"CFBundleTypeRole\":\"Editor\",\"CFBundleURLName\":\"$id\",\"CFBundleURLSchemes\":[\"hive\"]}]" $1/Info.plist
+  plutil -replace NSAppTransportSecurity -json '{"NSAllowsLocalNetworking":true}' $1/Info.plist
+  plutil -replace UIUserInterfaceStyle -string Dark $1/Info.plist
   sips -z 120 120 product-design/icon.png --out $1/AppIcon60x60@2x.png >/dev/null; cp product-design/icon.png $1/AppIcon60x60@3x.png
   plutil -replace CFBundleIcons -json '{"CFBundlePrimaryIcon":{"CFBundleIconFiles":["AppIcon60x60"]}}' $1/Info.plist
   find $1 -name '*.framework' -o -name '*.xctest' -o -name '*.dylib' | sort -r | xargs -I{} codesign -f -s - --timestamp=none {} 2>/dev/null

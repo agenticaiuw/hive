@@ -120,15 +120,20 @@ static uint16_t pairingPort(void) {
 
 @implementation HiveLauncher
 - (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o { self.backgroundTask = UIBackgroundTaskInvalid; [HiveDashboard show]; [HiveLink.shared start]; return YES; }
+- (BOOL)application:(UIApplication *)a openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)o { return [HiveLink.shared handleOpenURL:url]; }
 - (UISceneConfiguration *)application:(UIApplication *)a configurationForConnectingSceneSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o {
+    for (UIOpenURLContext *ctx in o.URLContexts) { [HiveLink.shared handleOpenURL:ctx.URL]; }
     UISceneConfiguration *c = [[UISceneConfiguration alloc] initWithName:@"Hive" sessionRole:s.role]; c.delegateClass = self.class; return c;
+}
+- (void)scene:(UIScene *)s openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    for (UIOpenURLContext *ctx in URLContexts) { [HiveLink.shared handleOpenURL:ctx.URL]; }
 }
 - (void)endBg { if (self.backgroundTask != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:self.backgroundTask]; self.backgroundTask = UIBackgroundTaskInvalid; } }
 - (void)keepBg { if (self.backgroundTask == UIBackgroundTaskInvalid) self.backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Hive Phone Control" expirationHandler:^{ [self endBg]; }]; }
 - (void)applicationWillResignActive:(UIApplication *)a { [self keepBg]; }
 - (void)sceneWillResignActive:(UIScene *)s { [(HiveLauncher *)UIApplication.sharedApplication.delegate keepBg]; }
-- (void)applicationDidBecomeActive:(UIApplication *)a { [self endBg]; [self start]; }
-- (void)sceneDidBecomeActive:(UIScene *)s { HiveLauncher *a = (HiveLauncher *)UIApplication.sharedApplication.delegate; [a endBg]; [a start]; }
+- (void)applicationDidBecomeActive:(UIApplication *)a { [self endBg]; [HiveLink.shared appDidBecomeActive]; [self start]; }
+- (void)sceneDidBecomeActive:(UIScene *)s { HiveLauncher *a = (HiveLauncher *)UIApplication.sharedApplication.delegate; [a endBg]; [HiveLink.shared appDidBecomeActive]; [a start]; }
 
 - (void)start {
     if (self.started) return;

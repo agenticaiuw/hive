@@ -66,6 +66,15 @@ final class HivePhone: XCTestCase {
         XCTAssertEqual(p?.url, edge)
         XCTAssertEqual(p?.label, "hive-edge.example.workers.dev")
         XCTAssertNil(Pairing.checked(["url": "ws://hive.example.com/phone/device", "token": tok]))
+        XCTAssertEqual(Pairing.parseTicket("hive://connect?ticket=https%3A%2F%2Fhive-edge.example.workers.dev%23deep123"), Ticket(url: edge, code: "deep123"))
+        XCTAssertTrue(Pairing.isLegacyPeerURL("iroh:14f25afd0000") && Pairing.isLegacyPeerURL("hive://short#code") && !Pairing.isLegacyPeerURL(edge))
+        XCTAssertTrue(Pairing.isLoopbackURL("http://127.0.0.1:8790") && Pairing.isLoopbackURL("http://localhost:8790") && !Pairing.isLoopbackURL(edge))
+        XCTAssertNil(Pairing.checked(["url": "http://127.0.0.1:8790", "token": tok], allowLoopback: false))
+        XCTAssertEqual(Pairing.canonicalURL(fromStatus: 410, headers: [:], body: ["moved_to": "https://moved.example.workers.dev"], currentURL: edge, allowLoopback: false), "https://moved.example.workers.dev")
+        XCTAssertEqual(Pairing.canonicalURL(fromStatus: 200, headers: ["X-Hive-Edge-URL": edge], body: [:], currentURL: "http://192.168.1.5:8790", allowLoopback: false), edge)
+        XCTAssertEqual(Pairing.canonicalURL(fromStatus: 200, headers: [:], body: ["address": edge], currentURL: "http://192.168.1.5:8790", allowLoopback: false), edge)
+        XCTAssertNil(Pairing.canonicalURL(fromStatus: 200, headers: [:], body: ["address": "http://127.0.0.1:8790"], currentURL: edge, allowLoopback: false))
+        verifyPairingStoreMigration(edge: edge, tok: tok)
         let sid = call("GET", "/status")["sessionId"] as? String ?? ""
         XCTAssertFalse(sid.isEmpty)
         XCTAssertGreaterThan((Data(base64Encoded: call("GET", "/screenshot")["value"] as? String ?? "") ?? Data()).count, 24)
@@ -103,6 +112,42 @@ final class HivePhone: XCTestCase {
         Probe.tapReload(); spin(1); note("after a tap on Reload")
         XCTAssertEqual(Dashboard.taps, 1, "Hive's window didn't take the tap")
     }
+
+    private func verifyPairingStoreMigration(edge: String, tok: String) {
+        final class MemKC: PairingKeychain {
+            var map: [String: Data] = [:]
+            func read(account: String) -> Data? { map[account] }
+            func write(_ data: Data, account: String) { map[account] = data }
+            func delete(account: String) { map.removeValue(forKey: account) }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hive-pair-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("phone-relay.json")
+        let suite = "hive.test.\(UUID().uuidString)", defs = UserDefaults(suiteName: suite)!
+        defer { defs.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: dir) }
+        let kc = MemKC(), store = PairingStore(savedFile: file, defaults: defs, keychain: kc, allowLoopback: false)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // 1. Legacy iroh payload with no HTTPS fallback clears dead file, preserves token, and flags .legacyIroh.
+        try? safeJSONData(["endpointId": String(repeating: "a", count: 64), "token": tok])?.write(to: file)
+        let r1 = store.loadAndMigrate()
+        XCTAssertNil(r1.pairing); XCTAssertEqual(r1.migrationReason, .legacyIroh); XCTAssertEqual(r1.preservedToken, tok)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        // 2. Save HTTPS Edge URL + token -> survives Documents wipe via Keychain/UserDefaults.
+        store.save(Pairing(url: edge, token: tok))
+        try? FileManager.default.removeItem(at: file)
+        let r2 = store.loadAndMigrate()
+        XCTAssertEqual(r2.pairing, Pairing(url: edge, token: tok)); XCTAssertNil(r2.migrationReason)
+        // 3. Overwriting Documents with 127.0.0.1 on physical device auto-recovers saved HTTPS Edge URL + fresh token.
+        let tok2 = String(repeating: "b", count: 44)
+        try? safeJSONData(["url": "http://127.0.0.1:8790", "token": tok2])?.write(to: file)
+        let r3 = store.loadAndMigrate()
+        XCTAssertEqual(r3.pairing, Pairing(url: edge, token: tok2)); XCTAssertNil(r3.migrationReason)
+        // 4. Legacy iroh file auto-migrates immediately when Managed App Config supplies an HTTPS Edge URL.
+        store.clear(); kc.map.removeAll(); defs.removeObject(forKey: PairingStore.edgeKey)
+        defs.set(["edge_url": edge], forKey: PairingStore.managedKey)
+        try? safeJSONData(["url": "iroh:14f25afd0000", "token": tok])?.write(to: file)
+        let r4 = store.loadAndMigrate()
+        XCTAssertEqual(r4.pairing, Pairing(url: edge, token: tok)); XCTAssertNil(r4.migrationReason)
+    }
 }
 
 final class Runner {
@@ -119,7 +164,7 @@ final class Runner {
             let (m, p, b, r) = queue.removeFirst(); failure = nil; inCall = true
             var (st, val) = answer(m, p, b); inCall = false
             if let f = failure, st < 400 { (st, val) = Runner.fail(500, "unknown error", f) }
-            let p: [String: Any] = ["value": val, "sessionId": session]; r(st, String(decoding: (JSONSerialization.isValidJSONObject(p) ? (try? JSONSerialization.data(withJSONObject: p)) : nil) ?? Data(), as: UTF8.self))
+            let payload: [String: Any] = ["value": val, "sessionId": session]; r(st, safeJSONString(payload) ?? "")
         }
         busy = false
     }
