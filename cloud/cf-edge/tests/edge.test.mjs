@@ -211,6 +211,8 @@ test('HTTP-over-WebSocket host tunnel forwards Hive API calls, chunks large bodi
       hostWs.send(JSON.stringify({ type: 'http_res_chunk', id: m.id, data_b64: Buffer.from('cloudflare-edge').toString('base64') }));
       hostWs.send(JSON.stringify({ type: 'http_res_end', id: m.id }));
     } else if (m.type === 'http_req' && m.path === '/api/apps') hostWs.send(JSON.stringify({ type: 'http_res', id: m.id, status: 200, headers: { 'content-type': 'application/json' }, body_b64: Buffer.from('{"source":"hive-host"}').toString('base64') }));
+    else if (m.type === 'http_req' && m.path === '/app/airpods-hifi-audio') hostWs.send(JSON.stringify({ type: 'http_res', id: m.id, status: 200, headers: { 'content-type': 'text/html; charset=utf-8' }, body_b64: Buffer.from('<h1>AirPods Hi-Fi Audio</h1>').toString('base64') }));
+    else if (m.type === 'http_req' && m.method === 'DELETE' && m.path === '/api/apps/airpods-hifi-audio') hostWs.send(JSON.stringify({ type: 'http_res', id: m.id, status: 200, headers: { 'content-type': 'application/json' }, body_b64: Buffer.from('{"ok":true,"deleted_on_host":true}').toString('base64') }));
   };
   const r1 = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/state?v=1', { headers: { authorization: 'Bearer hive-device-tok' } }), env);
   assert.equal(r1.status, 200); assert.equal(r1.headers.get('etag'), '"e1"'); assert.deepEqual(await r1.json(), { ok: true, auth: 'Bearer hive-device-tok' });
@@ -218,6 +220,10 @@ test('HTTP-over-WebSocket host tunnel forwards Hive API calls, chunks large bodi
   assert.equal(await rBig.text(), 'hello cloudflare-edge');
   const rApps = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/apps', { headers: { authorization: 'Bearer hive-device-tok' } }), env);
   assert.equal((await rApps.json()).source, 'hive-host');
+  const rHostApp = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/app/airpods-hifi-audio', { headers: { authorization: 'Bearer hive-device-tok' } }), env);
+  assert.equal(rHostApp.status, 200); assert.match(await rHostApp.text(), /AirPods Hi-Fi Audio/);
+  const rHostDel = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/apps/airpods-hifi-audio', { method: 'DELETE', headers: { authorization: 'Bearer hive-device-tok' } }), env);
+  assert.equal(rHostDel.status, 200); assert.equal((await rHostDel.json()).deleted_on_host, true);
   hostWs.onPeerMessage = () => {};
   const inflight = handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/node/poll'), env);
   hostWs.close();

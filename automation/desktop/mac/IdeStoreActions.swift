@@ -1005,6 +1005,18 @@ extension IdeStore {
             }
             return
         }
+        if task == -3, let slug = activeAppSlug, !slug.isEmpty {
+            let ep = "/api/apps/\(slug)/\(type == "state" ? "state" : "action")"
+            Task {
+                if let r = await api("POST", ep, body: body, timeout: 30) as? [String: Any],
+                   type != "state", let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 {
+                    activeAppSlug = nil; open(task: tid); refreshState()
+                } else if type != "state" {
+                    refreshState()
+                }
+            }
+            return
+        }
         if type == "state", task > 0 {
             queuePendingViewState(taskId: task, patch: body)
             Task { await flushPendingViewState(taskId: task) }

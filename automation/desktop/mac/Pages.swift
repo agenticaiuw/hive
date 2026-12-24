@@ -798,13 +798,13 @@ struct AppsPage: View {
             Button("Remove extension", role: .destructive) { s.deleteRule(r.id) }
         }
     }
-    @State private var appLoading = false
+    @State private var appLoading = false; @State private var appError = ""; @State private var appReload: Int64 = 1
     var body: some View {
         if let slug = s.activeAppSlug {
             let app = s.apps.first(where: { $0.slug == slug })
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Button { s.activeAppSlug = nil } label: {
+                    Button { s.activeAppSlug = nil; appError = "" } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                             Text("Apps").font(inter(13, .medium))
@@ -821,11 +821,21 @@ struct AppsPage: View {
                     }
                 }.padding(.horizontal, 16).padding(.vertical, 10)
                 Hair()
-                TaskDashboard(id: -3, version: 1, customPath: "/app/\(slug)", loading: $appLoading)
-                    .id(slug)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Ink.bg)
-                    .overlay { if appLoading { Spinner() } }
+                TaskDashboard(id: -3, version: appReload, customPath: "/app/\(slug)", loading: $appLoading, onFailed: { appError = $0 })
+                    .id(slug).onChange(of: slug) { _, _ in appError = "" }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
+                    .overlay {
+                        if !appError.isEmpty {
+                            VStack(spacing: 10) {
+                                Text("Couldn’t load \(app?.name ?? slug)").font(inter(14, .semibold)).foregroundStyle(Ink.text)
+                                Text(appError).font(inter(12.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
+                                HStack(spacing: 8) {
+                                    Button("Retry") { appError = ""; appReload += 1 }.buttonStyle(Pill(primary: true))
+                                    Button("Open in Browser ↗") { s.openAppInBrowser(slug) }.buttonStyle(Pill())
+                                }
+                            }.padding(24)
+                        } else if appLoading { Spinner() }
+                    }
             }
         } else {
         PageColumn(maxWidth: 920) {

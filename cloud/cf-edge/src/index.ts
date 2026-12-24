@@ -33,7 +33,7 @@ export async function handleEdgeRequest(req: Request, env: EdgeEnv): Promise<Res
     p === '/ws/host' || p === '/ws/client' || p === '/api/status' || p === '/api/publish' ||
     (p === '/api/marketplace/publish' && method === 'POST') ||
     (p.startsWith('/api/marketplace/bundles/') && method === 'DELETE') ||
-    (p.startsWith('/api/apps/') && method === 'DELETE') || (p === '/api/apps' && !hasAuthHdr);
+    (p.startsWith('/api/apps/') && method === 'DELETE' && !hasAuthHdr) || (p === '/api/apps' && !hasAuthHdr);
   if (requiresEdgeAuth && !isAuthorized(req, env)) {
     return attachCors(jsonRes({ error: 'Unauthorized: provide valid EDGE_TOKEN.' }, 401), req);
   }

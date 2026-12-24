@@ -512,9 +512,8 @@ struct TaskDashboard: NSViewRepresentable {
                 guard !Task.isCancelled, let self, let view, key == self.shown else { return }
                 guard let data = result, !data.isEmpty else {
                     if self.html.isEmpty {
-                        self.shown = ""
                         let msg = IdeStore.shared.lastFailure.isEmpty ? "The page took too long or couldn’t be reached." : IdeStore.shared.lastFailure
-                        if id == 0 { self.plannerFailed?() } else if id > 0 { self.onEmpty?(); self.onFailed?(msg) } else { self.onFailed?(msg) }
+                        if id == 0 { self.shown = ""; self.plannerFailed?() } else if id > 0 { self.onEmpty?(); self.onFailed?(msg) } else { self.onFailed?(msg) }
                     }
                     self.reveal(view); return
                 }

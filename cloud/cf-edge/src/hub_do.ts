@@ -326,7 +326,11 @@ export class HiveEdgeHubDO {
       return jsonRes({ ok: true, slug: app.slug, title: app.title, version: app.version, public: app.is_public, url: `/app/${app.slug}`, ws_url: `/app/${app.slug}/ws`, export_url: `/api/export/${app.slug}`, d1_synced: Boolean(this.env.DB), r2_synced: Boolean(this.env.ASSETS) });
     }
     const delMatch = p.match(/^\/api\/apps\/([a-z0-9-]+)$/);
-    if (delMatch && method === 'DELETE') { await this.deleteApp(delMatch[1]); return jsonRes({ ok: true, slug: delMatch[1], deleted: true }); }
+    if (delMatch && method === 'DELETE') {
+      if (isAuthorized(req, this.env)) { await this.deleteApp(delMatch[1]); return jsonRes({ ok: true, slug: delMatch[1], deleted: true }); }
+      if (this.socketsForTag('host').length > 0) return this.forwardHttpToHost(req);
+      return jsonRes({ error: 'Unauthorized: provide valid EDGE_TOKEN.' }, 401);
+    }
     const exportMatch = p.match(/^\/api\/export\/([a-z0-9-]+)$/);
     if (exportMatch && method === 'GET') {
       const app = await this.getApp(exportMatch[1]); if (!app) return jsonRes({ error: `Published app "${exportMatch[1]}" not found.` }, 404);
@@ -346,7 +350,11 @@ export class HiveEdgeHubDO {
     }
     const appStateMatch = p.match(/^\/app\/([a-z0-9-]+)\/state$/);
     if (appStateMatch) {
-      const slug = appStateMatch[1], app = await this.getApp(slug); if (!app) return jsonRes({ error: `App "${slug}" not found.` }, 404);
+      const slug = appStateMatch[1], app = await this.getApp(slug);
+      if (!app) {
+        if (this.socketsForTag('host').length > 0) return this.forwardHttpToHost(req);
+        return jsonRes({ error: `App "${slug}" not found.` }, 404);
+      }
       if (!app.is_public && !isAuthorized(req, this.env)) return jsonRes({ error: 'Unauthorized' }, 401);
       if (method === 'GET') return jsonRes({ ok: true, slug, version: app.version, state: app.state, peers: this.socketsForTag(`room:${slug}`).length });
       if (method === 'POST') {
@@ -359,7 +367,11 @@ export class HiveEdgeHubDO {
     }
     const appMatch = p.match(/^\/app\/([a-z0-9-]+)$/);
     if (appMatch && method === 'GET') {
-      const slug = appMatch[1], app = await this.getApp(slug); if (!app) return jsonRes({ error: `App "${slug}" not found.` }, 404);
+      const slug = appMatch[1], app = await this.getApp(slug);
+      if (!app) {
+        if (this.socketsForTag('host').length > 0) return this.forwardHttpToHost(req);
+        return jsonRes({ error: `App "${slug}" not found.` }, 404);
+      }
       if (!app.is_public && !isAuthorized(req, this.env)) return jsonRes({ error: 'Unauthorized' }, 401);
       return new Response(injectEdgeRuntime(app.html, app), { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': this.env.PUBLIC_APP_CSP || DEFAULT_CSP, 'x-content-type-options': 'nosniff', 'cache-control': 'no-cache' } });
     }
