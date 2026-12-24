@@ -64,7 +64,7 @@ pub fn start_tunnel(hive: Arc<Hive>, handler: Arc<dyn Fn(Req) -> Res + Send + Sy
         headers.entry("cache-control".into()).or_insert_with(|| "no-store".into());
         let mut body = res.body;
         maybe_gzip_edge_res(res.status, &mut headers, &mut body);
-        EdgeHttpRes { status: res.status, headers, body }
+        EdgeHttpRes { status: res.status, headers, body, ws_upgrade: res.ws_upgrade }
     });
     let key = db_key(&hive.db);
     let gen = {
@@ -511,5 +511,75 @@ mod tests {
         let (mut sh, mut sb) = (HashMap::from([("content-type".into(), "image/png".into())]), vec![b'A'; 4096]);
         maybe_gzip_edge_res(200, &mut sh, &mut sb);
         assert!(!sh.contains_key("x-hive-edge-gzip") && sb.len() == 4096);
+    }
+
+    #[test]
+    fn edge_tunnel_relays_phone_device_ws_auth_and_disconnect() {
+        let (hive, tok, dir) = test_hive();
+        let phone_tok = "valid-phone-token-0123456789abcdef0123456789abcdef";
+        std::fs::write(dir.join("phone-token"), phone_tok).unwrap();
+        let h = hive.clone();
+        start_tunnel(hive.clone(), Arc::new(move |r| crate::api::handle(&h, r)));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let p_tok = phone_tok.to_string();
+        let srv = std::thread::spawn(move || {
+            fn send_txt(s: &mut std::net::TcpStream, txt: &str) {
+                let (b, mut out) = (txt.as_bytes(), vec![0x81u8]);
+                if b.len() < 126 { out.push(b.len() as u8); } else { out.push(126); out.extend_from_slice(&(b.len() as u16).to_be_bytes()); }
+                out.extend_from_slice(b); s.write_all(&out).unwrap(); s.flush().unwrap();
+            }
+            fn recv_json(rd: &mut impl Read) -> Value {
+                let mut hdr = [0u8; 2]; rd.read_exact(&mut hdr).unwrap();
+                let len: usize = match hdr[1] & 0x7f { 126 => { let mut x = [0u8; 2]; rd.read_exact(&mut x).unwrap(); u16::from_be_bytes(x) as usize } 127 => { let mut x = [0u8; 8]; rd.read_exact(&mut x).unwrap(); u64::from_be_bytes(x) as usize } n => n as usize };
+                let mut mask = [0u8; 4]; rd.read_exact(&mut mask).unwrap();
+                let mut data = vec![0u8; len]; rd.read_exact(&mut data).unwrap();
+                for (i, byte) in data.iter_mut().enumerate() { *byte ^= mask[i & 3]; }
+                serde_json::from_slice(&data).unwrap()
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut rd = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut ws_key) = (String::new(), String::new());
+            rd.read_line(&mut first).unwrap();
+            loop {
+                let mut l = String::new(); rd.read_line(&mut l).unwrap();
+                if l.trim().is_empty() { break; }
+                if let Some((k, v)) = l.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("sec-websocket-key") { ws_key = v.trim().into(); }
+                }
+            }
+            let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", hive_protocol::p2p::ws_accept_key(&ws_key));
+            stream.write_all(resp.as_bytes()).unwrap(); stream.flush().unwrap();
+
+            // 1. Unauthorized /phone/device -> 401 "Invalid iPhone key."
+            send_txt(&mut stream, &json!({"type":"ws_open","id":"bad-1","path":"/phone/device","headers":{}}).to_string());
+            let bad = recv_json(&mut rd);
+            assert_eq!((bad["type"].as_str(), bad["id"].as_str(), bad["status"].as_u64()), (Some("ws_open_res"), Some("bad-1"), Some(401)));
+            let bad_body = String::from_utf8(hive_protocol::b64::decode(bad["body_b64"].as_str().unwrap()).unwrap()).unwrap();
+            assert!(bad_body.contains("Invalid iPhone key."), "unexpected 401 body: {bad_body}");
+            assert!(!hive_phone::connected());
+
+            // 2. Valid /phone/device -> 101 + hive_phone::connected() == true + initial update frame
+            send_txt(&mut stream, &json!({"type":"ws_open","id":"ok-1","path":"/phone/device","headers":{"authorization":format!("Bearer {p_tok}"),"x-hive-version":"dev","x-hive-build":"7"}}).to_string());
+            let ok = recv_json(&mut rd);
+            assert_eq!((ok["type"].as_str(), ok["id"].as_str(), ok["status"].as_u64()), (Some("ws_open_res"), Some("ok-1"), Some(101)));
+            assert!(hive_phone::connected(), "phone must be connected immediately once 101 is returned");
+            let upd = recv_json(&mut rd);
+            assert_eq!((upd["type"].as_str(), upd["id"].as_str()), (Some("ws_msg"), Some("ok-1")));
+            assert_eq!(serde_json::from_str::<Value>(upd["data"].as_str().unwrap()).unwrap(), json!({"update": null}));
+
+            // 3. Clean disconnect -> hive_phone::connected() returns false immediately
+            send_txt(&mut stream, &json!({"type":"ws_close","id":"ok-1"}).to_string());
+            let t0 = std::time::Instant::now();
+            while hive_phone::connected() && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!hive_phone::connected(), "phone must disconnect cleanly on ws_close");
+        });
+        assert_eq!(crate::api::handle(&hive, req("POST", "/api/edge/config", &tok, json!({"enabled": true, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "phone-relay-tok"}))).status, 200);
+        srv.join().unwrap();
+        assert_eq!(crate::api::handle(&hive, req("POST", "/api/edge/config", &tok, json!({"enabled": false}))).status, 200);
+        tunnel_mgr().lock().unwrap().remove(&db_key(&hive.db));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

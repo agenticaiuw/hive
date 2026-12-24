@@ -109,6 +109,7 @@ pub mod http {
         pub headers: Vec<(String, String)>,
         pub body: Vec<u8>,
         pub upgrade: Option<Box<dyn FnOnce(TcpStream) + Send>>,
+        pub ws_upgrade: Option<Box<dyn FnOnce(hive_protocol::p2p::EdgeWsBridge) + Send>>,
     }
 
     impl Req {
@@ -128,7 +129,7 @@ pub mod http {
 
     impl Res {
         pub fn new(status: u16, ctype: &str, body: impl Into<Vec<u8>>) -> Res {
-            Res { status, ctype: ctype.into(), headers: vec![], body: body.into(), upgrade: None }
+            Res { status, ctype: ctype.into(), headers: vec![], body: body.into(), upgrade: None, ws_upgrade: None }
         }
         pub fn json(value: &serde_json::Value) -> Res {
             Res::new(200, "application/json", value.to_string())

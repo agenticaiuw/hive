@@ -11,9 +11,10 @@ export interface DurableObjectNamespaceLike { idFromName(name: string): unknown;
 export interface EdgeEnv { HIVE_HUB: DurableObjectNamespaceLike; EDGE_TOKEN?: string; DB?: D1DatabaseLike; ASSETS?: R2BucketLike; HIVE_EDGE_MODE?: string; PUBLIC_APP_CSP?: string; }
 export interface AppRecord { slug: string; title: string; description: string; html: string; state: Record<string, unknown>; version: number; is_public: boolean; updated_at: number; }
 export interface MarketplaceAddonMeta { slug: string; title: string; description: string; kind: string; category: string; tags: string[]; oss_engines: string[]; author: string; repo_url: string; preview_url: string; how_to_use: string; tweakable: boolean; votes: number; sha256: string; url: string; updated_at: number; }
-interface SocketMeta { kind: 'host' | 'client' | 'room'; deviceId: string; name: string; platform: string; slug?: string; connectedAt: number; }
+interface SocketMeta { kind: 'host' | 'client' | 'room' | 'tunnel'; deviceId: string; name: string; platform: string; slug?: string; wsId?: string; path?: string; connectedAt: number; }
 interface PendingHttp { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; status?: number; headers?: Record<string, string>; chunks?: Uint8Array[]; }
-const HTTP_CHUNK_BYTES = 512 * 1024, HTTP_TIMEOUT_MS = 75_000, MAX_APP_BYTES = 2 * 1024 * 1024;
+interface PendingWsOpen { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; reqUpgrade: boolean; path: string; }
+const HTTP_CHUNK_BYTES = 512 * 1024, WS_TEXT_INLINE_BYTES = 350 * 1024, HTTP_TIMEOUT_MS = 75_000, WS_OPEN_TIMEOUT_MS = 15_000, MAX_APP_BYTES = 2 * 1024 * 1024;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DEFAULT_CSP = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data:; form-action 'none'";
 function bytesToBase64(bytes: Uint8Array): string { if (!bytes.length) return ''; let bin = ''; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(bin); }
@@ -195,7 +196,7 @@ export async function buildPortableBundle(app: AppRecord): Promise<Record<string
 }
 export class HiveEdgeHubDO {
   private ctx: DurableObjectStateLike; private env: EdgeEnv; private schemaReady = false;
-  private localSockets = new Map<EdgeWebSocket, SocketMeta>(); private pendingRpc = new Map<string, EdgeWebSocket>(); private pendingHttp = new Map<string, PendingHttp>();
+  private localSockets = new Map<EdgeWebSocket, SocketMeta>(); private pendingRpc = new Map<string, EdgeWebSocket>(); private pendingHttp = new Map<string, PendingHttp>(); private pendingWsOpen = new Map<string, PendingWsOpen>(); private pendingWsChunks = new Map<string, Uint8Array[]>();
   constructor(ctx: DurableObjectStateLike, env: EdgeEnv) { this.ctx = ctx; this.env = env; }
   private ensureSchema(): void {
     if (this.schemaReady || !this.ctx.storage.sql) return;
@@ -226,12 +227,40 @@ export class HiveEdgeHubDO {
     else if (this.ctx.storage.list) { for (const app of (await this.ctx.storage.list<AppRecord>({ prefix: 'app:' })).values()) out.push({ slug: app.slug, title: app.title, description: app.description, version: app.version, is_public: app.is_public, updated_at: app.updated_at, peers: this.socketsForTag(`room:${app.slug}`).length }); }
     return out;
   }
-  private recordDevice(meta: SocketMeta): void { this.ensureSchema(); if (!this.ctx.storage.sql || meta.kind === 'room') return; this.ctx.storage.sql.exec('INSERT INTO edge_devices (id, role, name, platform, connected_at, last_seen) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role=excluded.role, name=excluded.name, platform=excluded.platform, last_seen=excluded.last_seen', meta.deviceId, meta.kind, meta.name, meta.platform, meta.connectedAt, Date.now()); }
-  private socketsForTag(tag: string): EdgeWebSocket[] { return this.ctx.getWebSockets ? this.ctx.getWebSockets(tag) : Array.from(this.localSockets.entries()).filter(([, m]) => (m.kind === 'room' ? `room:${m.slug || ''}` : m.kind) === tag).map(([ws]) => ws); }
+  private recordDevice(meta: SocketMeta): void { this.ensureSchema(); if (!this.ctx.storage.sql || meta.kind === 'room' || meta.kind === 'tunnel') return; this.ctx.storage.sql.exec('INSERT INTO edge_devices (id, role, name, platform, connected_at, last_seen) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET role=excluded.role, name=excluded.name, platform=excluded.platform, last_seen=excluded.last_seen', meta.deviceId, meta.kind, meta.name, meta.platform, meta.connectedAt, Date.now()); }
+  private socketsForTag(tag: string): EdgeWebSocket[] {
+    if (this.ctx.getWebSockets) return this.ctx.getWebSockets(tag);
+    return Array.from(this.localSockets.entries()).filter(([, m]) => {
+      if (tag === 'tunnel') return m.kind === 'tunnel';
+      if (tag.startsWith('tun:')) return m.kind === 'tunnel' && `tun:${m.wsId || ''}` === tag;
+      return (m.kind === 'room' ? `room:${m.slug || ''}` : m.kind) === tag;
+    }).map(([ws]) => ws);
+  }
   private socketMeta(ws: EdgeWebSocket): SocketMeta | null { return this.localSockets.get(ws) || ((ws.deserializeAttachment?.() as SocketMeta | null) ?? null); }
   private sendJson(ws: EdgeWebSocket, payload: unknown): boolean { try { ws.send(JSON.stringify(payload)); return true; } catch { return false; } }
   private lastHostSeen(): number { this.ensureSchema(); return this.ctx.storage.sql ? Number(this.ctx.storage.sql.exec("SELECT max(last_seen) AS ls FROM edge_devices WHERE role = 'host'").toArray()[0]?.ls || 0) : 0; }
   private finishHttp(id: string, res: Response): void { const p = this.pendingHttp.get(id); if (!p) return; clearTimeout(p.timer); this.pendingHttp.delete(id); p.resolve(res); }
+  private finishWsOpen(id: string, res: Response): void { const p = this.pendingWsOpen.get(id); if (!p) return; clearTimeout(p.timer); this.pendingWsOpen.delete(id); p.resolve(res); }
+  private sendWsTextToHost(host: EdgeWebSocket, id: string, raw: string | ArrayBuffer): boolean {
+    const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length <= WS_TEXT_INLINE_BYTES) return this.sendJson(host, { type: 'ws_msg', id, data: text });
+    let ok = this.sendJson(host, { type: 'ws_msg_start', id });
+    for (let off = 0; ok && off < bytes.length; off += HTTP_CHUNK_BYTES) ok = this.sendJson(host, { type: 'ws_msg_chunk', id, data_b64: bytesToBase64(bytes.subarray(off, off + HTTP_CHUNK_BYTES)) });
+    return ok ? this.sendJson(host, { type: 'ws_msg_end', id }) : false;
+  }
+  private async forwardWsToHost(req: Request): Promise<Response> {
+    const hosts = this.socketsForTag('host');
+    if (!hosts.length) { const lastSeen = this.lastHostSeen(), ago = lastSeen > 0 ? ` (last seen ${Math.max(1, Math.round((Date.now() - lastSeen) / 1000))}s ago)` : ''; return jsonRes({ error: `Host computer is offline${ago}. Waiting for host to reconnect.`, host_offline: true, edge_online: true, last_seen: lastSeen }, 503); }
+    const host = hosts[hosts.length - 1], url = new URL(req.url), headers: Record<string, string> = {};
+    for (const [k, v] of req.headers.entries()) { const lk = k.toLowerCase(); if (lk !== 'host' && lk !== 'connection' && lk !== 'content-length' && lk !== 'accept-encoding' && !lk.startsWith('cf-') && !lk.startsWith('x-forwarded-')) headers[lk] = v; }
+    const id = crypto.randomUUID(), path = `${url.pathname}${url.search}`, reqUpgrade = (req.headers.get('upgrade') || '').toLowerCase() === 'websocket';
+    return await new Promise<Response>((resolve) => {
+      const timer = setTimeout(() => { this.sendJson(host, { type: 'ws_close', id }); this.finishWsOpen(id, jsonRes({ error: 'Host timed out answering WebSocket upgrade.', host_timeout: true, edge_online: true }, 504)); }, WS_OPEN_TIMEOUT_MS);
+      this.pendingWsOpen.set(id, { resolve, timer, reqUpgrade, path });
+      if (!this.sendJson(host, { type: 'ws_open', id, path, headers })) this.finishWsOpen(id, jsonRes({ error: 'Host connection dropped while opening WebSocket.', host_offline: true, edge_online: true }, 503));
+    });
+  }
   private async buildHttpResponse(status: number, headersObj: unknown, body: Uint8Array | string): Promise<Response> {
     const headers = new Headers(); let edgeGzip = false;
     if (headersObj && typeof headersObj === 'object') for (const [k, v] of Object.entries(headersObj as Record<string, unknown>)) { const lk = k.toLowerCase(); if (typeof v === 'string') { if (lk === 'x-hive-edge-gzip' && v === '1') { edgeGzip = true; continue; } if (lk !== 'content-length' && lk !== 'transfer-encoding' && lk !== 'connection' && lk !== 'content-encoding') headers.set(k, v); } }
@@ -252,17 +281,22 @@ export class HiveEdgeHubDO {
       if (!ok) this.finishHttp(id, jsonRes({ error: 'Host connection dropped while sending request.', host_offline: true, edge_online: true }, 503));
     });
   }
-  private acceptSocket(meta: SocketMeta, tag: string): Response {
+  private acceptSocket(meta: SocketMeta, tag: string, extraTags: string[] = []): Response {
     const PairCtor = (globalThis as Record<string, any>).WebSocketPair; if (!PairCtor) return jsonRes({ error: 'WebSocketPair unavailable in this runtime' }, 501);
     if (meta.kind === 'host') for (const old of this.socketsForTag('host')) if (this.socketMeta(old)?.deviceId === meta.deviceId) { try { old.close(1000, 'replaced'); } catch {} this.localSockets.delete(old); }
     const pair = new PairCtor(), [client, server]: [EdgeWebSocket, EdgeWebSocket] = [pair[0], pair[1]];
     this.localSockets.set(server, meta); server.serializeAttachment?.(meta);
-    if (this.ctx.acceptWebSocket) this.ctx.acceptWebSocket(server, [tag, `dev:${meta.deviceId}`]);
+    if (this.ctx.acceptWebSocket) this.ctx.acceptWebSocket(server, [tag, `dev:${meta.deviceId}`, ...extraTags]);
     else { server.accept?.(); server.addEventListener?.('message', (ev: any) => { void this.webSocketMessage(server, ev?.data ?? ''); }); server.addEventListener?.('close', () => { void this.webSocketClose(server); }); server.addEventListener?.('error', () => { void this.webSocketClose(server); }); }
     this.recordDevice(meta); return wsUpgradeResponse(client);
   }
   async webSocketMessage(ws: EdgeWebSocket, raw: string | ArrayBuffer): Promise<void> {
     const meta = this.socketMeta(ws); if (!meta) return;
+    if (meta.kind === 'tunnel' && meta.wsId) {
+      const hosts = this.socketsForTag('host');
+      if (!hosts.length || !this.sendWsTextToHost(hosts[hosts.length - 1], meta.wsId, raw)) { try { ws.close(1001, 'host offline'); } catch {} }
+      return;
+    }
     let msg: Record<string, any>;
     try { msg = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder().decode(raw)); } catch { this.sendJson(ws, { type: 'error', error: 'Invalid JSON frame' }); return; }
     if (msg.type === 'ping') { this.sendJson(ws, { type: 'pong', ts: msg.ts ?? Date.now(), edge_ts: Date.now() }); return; }
@@ -278,6 +312,32 @@ export class HiveEdgeHubDO {
       else if (msg.type === 'http_res_start' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) { p.status = Number(msg.status || 200); p.headers = safeJsonObject(msg.headers) as Record<string, string>; p.chunks = []; } }
       else if (msg.type === 'http_res_chunk' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p?.chunks && typeof msg.data_b64 === 'string') p.chunks.push(base64ToBytes(msg.data_b64)); }
       else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), await this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []))); }
+      else if (msg.type === 'ws_open_res' && msg.id) {
+        const id = String(msg.id), status = Number(msg.status || 401), pending = this.pendingWsOpen.get(id);
+        if (!pending) { if (status === 101) this.sendJson(ws, { type: 'ws_close', id }); return; }
+        if (status !== 101) { this.finishWsOpen(id, await this.buildHttpResponse(status, msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''))); }
+        else if (!pending.reqUpgrade) { this.sendJson(ws, { type: 'ws_close', id }); this.finishWsOpen(id, jsonRes({ error: 'WebSocket upgrade required.' }, 426, { upgrade: 'websocket' })); }
+        else { this.finishWsOpen(id, this.acceptSocket({ kind: 'tunnel', wsId: id, deviceId: id, name: 'phone', platform: 'ios', path: pending.path, connectedAt: Date.now() }, 'tunnel', [`tun:${id}`])); }
+      }
+      else if (msg.type === 'ws_msg' && msg.id && typeof msg.data === 'string') {
+        const id = String(msg.id), targets = this.socketsForTag(`tun:${id}`);
+        if (!targets.length) this.sendJson(ws, { type: 'ws_close', id });
+        else { try { targets[0].send(msg.data); } catch { try { targets[0].close(1011, 'send failed'); } catch {} this.sendJson(ws, { type: 'ws_close', id }); } }
+      }
+      else if (msg.type === 'ws_msg_start' && msg.id) { this.pendingWsChunks.set(String(msg.id), []); }
+      else if (msg.type === 'ws_msg_chunk' && msg.id && typeof msg.data_b64 === 'string') { const arr = this.pendingWsChunks.get(String(msg.id)); if (arr) arr.push(base64ToBytes(msg.data_b64)); }
+      else if (msg.type === 'ws_msg_end' && msg.id) {
+        const id = String(msg.id), parts = this.pendingWsChunks.get(id); this.pendingWsChunks.delete(id);
+        if (parts) {
+          const text = new TextDecoder().decode(concatBytes(parts)), targets = this.socketsForTag(`tun:${id}`);
+          if (!targets.length) this.sendJson(ws, { type: 'ws_close', id });
+          else { try { targets[0].send(text); } catch { try { targets[0].close(1011, 'send failed'); } catch {} this.sendJson(ws, { type: 'ws_close', id }); } }
+        }
+      }
+      else if (msg.type === 'ws_close' && msg.id) {
+        const id = String(msg.id); this.pendingWsChunks.delete(id);
+        for (const t of this.socketsForTag(`tun:${id}`)) { try { t.close(1000, 'closed by host'); } catch {} this.localSockets.delete(t); }
+      }
       else if (msg.type === 'rpc_res' && msg.id) { const target = this.pendingRpc.get(String(msg.id)); if (target) { this.pendingRpc.delete(String(msg.id)); this.sendJson(target, msg); } }
       else if (msg.type === 'event') { const tid = typeof msg.target === 'string' ? msg.target : ''; for (const c of this.socketsForTag('client')) if (!tid || this.socketMeta(c)?.deviceId === tid) this.sendJson(c, msg); }
       return;
@@ -298,9 +358,17 @@ export class HiveEdgeHubDO {
   async webSocketClose(ws: EdgeWebSocket): Promise<void> {
     const meta = this.socketMeta(ws); this.localSockets.delete(ws);
     for (const [id, waiting] of this.pendingRpc.entries()) if (waiting === ws) this.pendingRpc.delete(id);
+    if (meta?.kind === 'tunnel' && meta.wsId) {
+      this.pendingWsChunks.delete(meta.wsId);
+      for (const h of this.socketsForTag('host')) this.sendJson(h, { type: 'ws_close', id: meta.wsId });
+      return;
+    }
     if (meta?.kind === 'host' && this.socketsForTag('host').filter((h) => h !== ws).length === 0) {
       const lastSeen = this.lastHostSeen();
       for (const id of Array.from(this.pendingHttp.keys())) this.finishHttp(id, jsonRes({ error: 'Host disconnected — reconnecting…', host_offline: true, edge_online: true, last_seen: lastSeen }, 503));
+      for (const id of Array.from(this.pendingWsOpen.keys())) this.finishWsOpen(id, jsonRes({ error: 'Host disconnected — reconnecting…', host_offline: true, edge_online: true, last_seen: lastSeen }, 503));
+      this.pendingWsChunks.clear();
+      for (const t of this.socketsForTag('tunnel')) { try { t.close(1001, 'host disconnected'); } catch {} this.localSockets.delete(t); }
     }
     if (meta?.kind === 'room' && meta.slug) {
       const peers = this.socketsForTag(`room:${meta.slug}`).filter((p) => p !== ws);
@@ -312,7 +380,7 @@ export class HiveEdgeHubDO {
     const url = new URL(req.url), p = url.pathname, method = req.method.toUpperCase();
     if (p === '/health' && method === 'GET') { const hosts = this.socketsForTag('host'); return jsonRes({ ok: true, service: 'hive-edge', transport: 'cloudflare-edge', mode: this.env.HIVE_EDGE_MODE || 'single-path', free_tier: true, sqlite_do: Boolean(this.ctx.storage.sql), d1_bound: Boolean(this.env.DB), r2_bound: Boolean(this.env.ASSETS), host_online: hosts.length > 0, hosts_connected: hosts.length, last_host_seen: this.lastHostSeen() }); }
     if ((p === '/ws/host' || p === '/ws/client') && method === 'GET') { const kind: 'host' | 'client' = p === '/ws/host' ? 'host' : 'client'; return this.acceptSocket({ kind, deviceId: url.searchParams.get('device') || `${kind}-${crypto.randomUUID().slice(0, 8)}`, name: url.searchParams.get('name') || kind, platform: url.searchParams.get('platform') || 'unknown', connectedAt: Date.now() }, kind); }
-    if (p === '/api/status' && method === 'GET') { const hosts = this.socketsForTag('host').map((w) => this.socketMeta(w)).filter(Boolean), clients = this.socketsForTag('client').map((w) => this.socketMeta(w)).filter(Boolean), apps = await this.listApps(); return jsonRes({ ok: true, service: 'hive-edge', mode: this.env.HIVE_EDGE_MODE || 'single-path', sqlite_do: Boolean(this.ctx.storage.sql), d1_bound: Boolean(this.env.DB), r2_bound: Boolean(this.env.ASSETS), hosts_connected: hosts.length, clients_connected: clients.length, hosts, clients, apps_count: apps.length, last_host_seen: this.lastHostSeen() }); }
+    if (p === '/api/status' && method === 'GET') { const hosts = this.socketsForTag('host').map((w) => this.socketMeta(w)).filter(Boolean), clients = this.socketsForTag('client').map((w) => this.socketMeta(w)).filter(Boolean), tunnels = this.socketsForTag('tunnel').map((w) => this.socketMeta(w)).filter(Boolean), apps = await this.listApps(); return jsonRes({ ok: true, service: 'hive-edge', mode: this.env.HIVE_EDGE_MODE || 'single-path', sqlite_do: Boolean(this.ctx.storage.sql), d1_bound: Boolean(this.env.DB), r2_bound: Boolean(this.env.ASSETS), hosts_connected: hosts.length, clients_connected: clients.length, tunnels_connected: tunnels.length, hosts, clients, apps_count: apps.length, last_host_seen: this.lastHostSeen() }); }
     if (p.startsWith('/api/marketplace/')) { const mRes = await handleMarketplaceRequest(req, this.env, this.ctx.storage.sql); if (mRes) return mRes; }
     if (p === '/api/apps' && method === 'GET' && isAuthorized(req, this.env)) return jsonRes({ ok: true, apps: await this.listApps() });
     if (p === '/api/publish' && method === 'POST') {
@@ -376,6 +444,9 @@ export class HiveEdgeHubDO {
       }
       if (!app.is_public && !isAuthorized(req, this.env)) return jsonRes({ error: 'Unauthorized' }, 401);
       return new Response(injectEdgeRuntime(app.html, app), { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': this.env.PUBLIC_APP_CSP || DEFAULT_CSP, 'x-content-type-options': 'nosniff', 'cache-control': 'no-cache' } });
+    }
+    if (method === 'GET' && (p === '/phone/device' || (req.headers.get('upgrade') || '').toLowerCase() === 'websocket')) {
+      return this.forwardWsToHost(req);
     }
     return this.forwardHttpToHost(req);
   }

@@ -6,8 +6,18 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct EdgeHttpReq { pub method: String, pub path: String, pub headers: HashMap<String, String>, pub body: Vec<u8> }
 
-#[derive(Clone, Debug)]
-pub struct EdgeHttpRes { pub status: u16, pub headers: HashMap<String, String>, pub body: Vec<u8> }
+/// Bidirectional text-message bridge for a WebSocket upgraded over the Cloudflare Edge host tunnel.
+pub struct EdgeWsBridge {
+    pub rx: std::sync::mpsc::Receiver<String>,
+    pub tx: std::sync::mpsc::Sender<String>,
+}
+
+pub struct EdgeHttpRes {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub ws_upgrade: Option<Box<dyn FnOnce(EdgeWsBridge) + Send>>,
+}
 
 /// Parses `https://` / `wss://` / `http://` / `ws://` worker URL into `(use_tls, host, port, base_path)`.
 pub fn parse_edge_url(raw: &str) -> Result<(bool, String, u16, String), String> {
@@ -71,7 +81,9 @@ mod runtime {
     use tokio_rustls::TlsConnector;
 
     const EDGE_CHUNK_BYTES: usize = 450 * 1024;
+    const EDGE_WS_TEXT_INLINE: usize = 350 * 1024;
     const EDGE_MAX_FRAME: usize = 4 * 1024 * 1024;
+    type WsSessions = Arc<std::sync::Mutex<HashMap<String, std::sync::mpsc::Sender<String>>>>;
 
     pub struct EdgeHostHandle { online: Arc<AtomicBool>, stop: Option<oneshot::Sender<()>> }
     impl EdgeHostHandle {
@@ -135,7 +147,7 @@ mod runtime {
 
     fn dispatch_edge_http(id: String, req: super::EdgeHttpReq, handler: Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>, tx: async_mpsc::Sender<(u8, Vec<u8>)>) {
         tokio::spawn(async move {
-            let res = tokio::task::spawn_blocking(move || handler(req)).await.unwrap_or_else(|_| super::EdgeHttpRes { status: 500, headers: HashMap::new(), body: br#"{"error":"host handler failed"}"#.to_vec() });
+            let res = tokio::task::spawn_blocking(move || handler(req)).await.unwrap_or_else(|_| super::EdgeHttpRes { status: 500, headers: HashMap::new(), body: br#"{"error":"host handler failed"}"#.to_vec(), ws_upgrade: None });
             let hdrs: serde_json::Map<String, serde_json::Value> = res.headers.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
             if res.body.len() <= EDGE_CHUNK_BYTES {
                 let _ = tx.send((0x1, serde_json::json!({ "type": "http_res", "id": id, "status": res.status, "headers": hdrs, "body_b64": crate::b64::encode(&res.body) }).to_string().into_bytes())).await;
@@ -149,7 +161,80 @@ mod runtime {
         });
     }
 
-    fn handle_edge_text(txt: &str, pending: &mut HashMap<String, super::EdgeHttpReq>, handler: &Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>, tx: &async_mpsc::Sender<(u8, Vec<u8>)>) {
+    fn send_edge_ws_text_blocking(tx: &async_mpsc::Sender<(u8, Vec<u8>)>, id: &str, text: String) -> bool {
+        if text.len() <= EDGE_WS_TEXT_INLINE {
+            return tx.blocking_send((0x1, serde_json::json!({ "type": "ws_msg", "id": id, "data": text }).to_string().into_bytes())).is_ok();
+        }
+        if tx.blocking_send((0x1, serde_json::json!({ "type": "ws_msg_start", "id": id }).to_string().into_bytes())).is_err() { return false; }
+        for ch in text.as_bytes().chunks(EDGE_CHUNK_BYTES) {
+            if tx.blocking_send((0x1, serde_json::json!({ "type": "ws_msg_chunk", "id": id, "data_b64": crate::b64::encode(ch) }).to_string().into_bytes())).is_err() { return false; }
+        }
+        tx.blocking_send((0x1, serde_json::json!({ "type": "ws_msg_end", "id": id }).to_string().into_bytes())).is_ok()
+    }
+
+    fn dispatch_edge_ws_open(
+        id: String, path: String, headers: HashMap<String, String>,
+        handler: Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>,
+        tx: async_mpsc::Sender<(u8, Vec<u8>)>, sessions: WsSessions,
+    ) {
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || handler(super::EdgeHttpReq { method: "GET".into(), path, headers, body: Vec::new() }))
+                .await
+                .unwrap_or_else(|_| super::EdgeHttpRes { status: 500, headers: HashMap::new(), body: br#"{"error":"host handler failed"}"#.to_vec(), ws_upgrade: None });
+            if res.status == 101 {
+                if let Some(on_open) = res.ws_upgrade {
+                    let ((in_tx, in_rx), (out_tx, out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
+                    let inserted = {
+                        let mut g = sessions.lock().unwrap();
+                        if g.len() < 32 { g.insert(id.clone(), in_tx); true } else { false }
+                    };
+                    if !inserted {
+                        let _ = tx.send((0x1, serde_json::json!({ "type": "ws_open_res", "id": id, "status": 503, "headers": { "content-type": "application/json" }, "body_b64": crate::b64::encode(br#"{"error":"too many tunneled sockets"}"#) }).to_string().into_bytes())).await;
+                        return;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || on_open(super::EdgeWsBridge { rx: in_rx, tx: out_tx })).await;
+                    if tx.send((0x1, serde_json::json!({ "type": "ws_open_res", "id": id, "status": 101 }).to_string().into_bytes())).await.is_err() {
+                        sessions.lock().unwrap().remove(&id);
+                        return;
+                    }
+                    let (tx_out, sessions_out, id_out) = (tx.clone(), sessions.clone(), id.clone());
+                    let _ = std::thread::Builder::new().name("hive-edge-ws-out".into()).spawn(move || {
+                        while let Ok(msg) = out_rx.recv() {
+                            if !send_edge_ws_text_blocking(&tx_out, &id_out, msg) { break; }
+                        }
+                        sessions_out.lock().unwrap().remove(&id_out);
+                        let _ = tx_out.try_send((0x1, serde_json::json!({ "type": "ws_close", "id": id_out }).to_string().into_bytes()));
+                    });
+                    return;
+                }
+            }
+            let hdrs: serde_json::Map<String, serde_json::Value> = res.headers.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
+            let _ = tx.send((0x1, serde_json::json!({ "type": "ws_open_res", "id": id, "status": res.status, "headers": hdrs, "body_b64": crate::b64::encode(&res.body) }).to_string().into_bytes())).await;
+        });
+    }
+
+    fn deliver_edge_ws_msg(id: &str, text: String, sessions: &WsSessions, tx: &async_mpsc::Sender<(u8, Vec<u8>)>) {
+        let dead = {
+            let g = sessions.lock().unwrap();
+            match g.get(id) {
+                Some(in_tx) => in_tx.send(text).is_err(),
+                None => true,
+            }
+        };
+        if dead {
+            sessions.lock().unwrap().remove(id);
+            let _ = tx.try_send((0x1, serde_json::json!({ "type": "ws_close", "id": id }).to_string().into_bytes()));
+        }
+    }
+
+    fn handle_edge_text(
+        txt: &str,
+        pending: &mut HashMap<String, super::EdgeHttpReq>,
+        ws_chunks: &mut HashMap<String, Vec<u8>>,
+        ws_sessions: &WsSessions,
+        handler: &Arc<dyn Fn(super::EdgeHttpReq) -> super::EdgeHttpRes + Send + Sync>,
+        tx: &async_mpsc::Sender<(u8, Vec<u8>)>,
+    ) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) else { return };
         match v["type"].as_str().unwrap_or("") {
             "ping" => { let _ = tx.try_send((0x1, serde_json::json!({ "type": "pong", "ts": v["ts"] }).to_string().into_bytes())); }
@@ -163,6 +248,27 @@ mod runtime {
                 if let (Some(req), Some(chunk)) = (pending.get_mut(id), crate::b64::decode(b64)) { if req.body.len() + chunk.len() <= 64 * 1024 * 1024 { req.body.extend_from_slice(&chunk); } }
             },
             "http_req_end" => if let Some(id) = v["id"].as_str() { if let Some(req) = pending.remove(id) { dispatch_edge_http(id.into(), req, handler.clone(), tx.clone()); } },
+            "ws_open" => if let Some(id) = v["id"].as_str() {
+                dispatch_edge_ws_open(id.into(), v["path"].as_str().unwrap_or("/").into(), json_headers(&v["headers"]), handler.clone(), tx.clone(), ws_sessions.clone());
+            },
+            "ws_msg" => if let (Some(id), Some(data)) = (v["id"].as_str(), v["data"].as_str()) {
+                deliver_edge_ws_msg(id, data.into(), ws_sessions, tx);
+            },
+            "ws_msg_start" => if let Some(id) = v["id"].as_str() {
+                if ws_chunks.len() < 32 { ws_chunks.insert(id.into(), Vec::new()); }
+            },
+            "ws_msg_chunk" => if let (Some(id), Some(b64)) = (v["id"].as_str(), v["data_b64"].as_str()) {
+                if let (Some(buf), Some(chunk)) = (ws_chunks.get_mut(id), crate::b64::decode(b64)) { if buf.len() + chunk.len() <= 32 * 1024 * 1024 { buf.extend_from_slice(&chunk); } }
+            },
+            "ws_msg_end" => if let Some(id) = v["id"].as_str() {
+                if let Some(buf) = ws_chunks.remove(id) {
+                    if let Ok(text) = String::from_utf8(buf) { deliver_edge_ws_msg(id, text, ws_sessions, tx); }
+                }
+            },
+            "ws_close" => if let Some(id) = v["id"].as_str() {
+                ws_chunks.remove(id);
+                ws_sessions.lock().unwrap().remove(id);
+            },
             _ => {}
         }
     }
@@ -199,7 +305,7 @@ mod runtime {
         let (tx, mut rx) = async_mpsc::channel::<(u8, Vec<u8>)>(256);
         let mut seed = u64::from_le_bytes(nonce[16..24].try_into().unwrap()) | 1;
         let writer = tokio::spawn(async move { while let Some((op, data)) = rx.recv().await { if write_ws_frame(&mut wr, op, &data, &mut seed).await.is_err() { break; } } });
-        let (mut frag, mut pending, mut last_rx, mut ping_tick, mut stopped) = (None, HashMap::new(), Instant::now(), tokio::time::interval(Duration::from_secs(10)), false);
+        let (mut frag, mut pending, mut ws_chunks, ws_sessions, mut last_rx, mut ping_tick, mut stopped) = (None, HashMap::new(), HashMap::new(), Arc::new(std::sync::Mutex::new(HashMap::new())), Instant::now(), tokio::time::interval(Duration::from_secs(10)), false);
         ping_tick.tick().await;
         loop {
             tokio::select! {
@@ -208,12 +314,13 @@ mod runtime {
                 msg = read_ws_msg(&mut rd, &mut frag) => match msg {
                     Ok(WsMsg::Ping(p)) => { last_rx = Instant::now(); let _ = tx.try_send((0xA, p)); }
                     Ok(WsMsg::Pong) => last_rx = Instant::now(),
-                    Ok(WsMsg::Text(t)) => { last_rx = Instant::now(); handle_edge_text(&t, &mut pending, &handler, &tx); }
-                    Ok(WsMsg::Bin(b)) => { last_rx = Instant::now(); if let Ok(t) = String::from_utf8(b) { handle_edge_text(&t, &mut pending, &handler, &tx); } }
+                    Ok(WsMsg::Text(t)) => { last_rx = Instant::now(); handle_edge_text(&t, &mut pending, &mut ws_chunks, &ws_sessions, &handler, &tx); }
+                    Ok(WsMsg::Bin(b)) => { last_rx = Instant::now(); if let Ok(t) = String::from_utf8(b) { handle_edge_text(&t, &mut pending, &mut ws_chunks, &ws_sessions, &handler, &tx); } }
                     Ok(WsMsg::Close) | Err(_) => break,
                 }
             }
         }
+        ws_sessions.lock().unwrap().clear();
         online.store(false, Ordering::Relaxed); drop(tx);
         let _ = tokio::time::timeout(Duration::from_millis(300), writer).await;
         Ok(stopped)
@@ -306,9 +413,63 @@ mod tests {
             loop { let f = srv_recv(&mut rd); match f["type"].as_str().unwrap_or("") { "http_res_chunk" => got.extend_from_slice(&crate::b64::decode(f["data_b64"].as_str().unwrap()).unwrap()), "http_res_end" => break, other => panic!("unexpected frame {other}") } }
             assert_eq!(got.len(), 500_000); assert!(got.starts_with(b"big-upload"));
         });
-        let handler = std::sync::Arc::new(|req: EdgeHttpReq| if req.path == "/api/ping" { EdgeHttpRes { status: 200, headers: HashMap::from([("content-type".into(), "text/plain".into())]), body: format!("pong:{}", req.headers.get("x-test").cloned().unwrap_or_default()).into_bytes() } } else { let mut body = req.body; body.resize(500_000, b'Z'); EdgeHttpRes { status: 201, headers: HashMap::from([("content-type".into(), "application/octet-stream".into())]), body } });
+        let handler = std::sync::Arc::new(|req: EdgeHttpReq| if req.path == "/api/ping" { EdgeHttpRes { status: 200, headers: HashMap::from([("content-type".into(), "text/plain".into())]), body: format!("pong:{}", req.headers.get("x-test").cloned().unwrap_or_default()).into_bytes(), ws_upgrade: None } } else { let mut body = req.body; body.resize(500_000, b'Z'); EdgeHttpRes { status: 201, headers: HashMap::from([("content-type".into(), "application/octet-stream".into())]), body, ws_upgrade: None } });
         let handle = spawn_edge_host(format!("http://127.0.0.1:{port}"), "test-edge-secret".into(), "vm-test".into(), handler);
         let t0 = std::time::Instant::now(); while !handle.is_online() && t0.elapsed() < std::time::Duration::from_secs(5) { std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert!(handle.is_online()); srv.join().unwrap(); drop(handle);
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn edge_host_ws_tunnel_roundtrip_and_chunking() {
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader, Read, Write};
+        fn srv_send(s: &mut std::net::TcpStream, txt: &str) {
+            let (b, mut f) = (txt.as_bytes(), vec![0x81u8]);
+            if b.len() < 126 { f.push(b.len() as u8); } else if b.len() <= 65535 { f.push(126); f.extend_from_slice(&(b.len() as u16).to_be_bytes()); } else { f.push(127); f.extend_from_slice(&(b.len() as u64).to_be_bytes()); }
+            f.extend_from_slice(b); s.write_all(&f).unwrap(); s.flush().unwrap();
+        }
+        fn srv_recv(r: &mut impl Read) -> Value {
+            let mut h = [0u8; 2]; r.read_exact(&mut h).unwrap();
+            let len: usize = match h[1] & 0x7f { 126 => { let mut b = [0u8; 2]; r.read_exact(&mut b).unwrap(); u16::from_be_bytes(b) as usize } 127 => { let mut b = [0u8; 8]; r.read_exact(&mut b).unwrap(); u64::from_be_bytes(b) as usize } n => n as usize };
+            let mut mask = [0u8; 4]; r.read_exact(&mut mask).unwrap(); let mut data = vec![0u8; len]; r.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() { *b ^= mask[i & 3]; }
+            serde_json::from_slice(&data).unwrap()
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap(); let mut rd = BufReader::new(stream.try_clone().unwrap());
+            let (mut req_line, mut ws_key) = (String::new(), String::new());
+            rd.read_line(&mut req_line).unwrap();
+            loop { let mut l = String::new(); rd.read_line(&mut l).unwrap(); if l.trim().is_empty() { break; } if let Some((k, v)) = l.split_once(':') { if k.trim().eq_ignore_ascii_case("sec-websocket-key") { ws_key = v.trim().into(); } } }
+            stream.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws_accept_key(&ws_key)).as_bytes()).unwrap(); stream.flush().unwrap();
+            // 1. Rejected upgrade -> 401
+            srv_send(&mut stream, &json!({ "type": "ws_open", "id": "t-bad", "path": "/phone/device", "headers": {} }).to_string());
+            let r_bad = srv_recv(&mut rd); assert_eq!((r_bad["type"].as_str(), r_bad["id"].as_str(), r_bad["status"].as_u64()), (Some("ws_open_res"), Some("t-bad"), Some(401)));
+            // 2. Accepted upgrade -> 101 + inline & chunked roundtrip
+            srv_send(&mut stream, &json!({ "type": "ws_open", "id": "t-ok", "path": "/phone/device", "headers": { "authorization": "Bearer ok" } }).to_string());
+            let r_ok = srv_recv(&mut rd); assert_eq!((r_ok["type"].as_str(), r_ok["id"].as_str(), r_ok["status"].as_u64()), (Some("ws_open_res"), Some("t-ok"), Some(101)));
+            srv_send(&mut stream, &json!({ "type": "ws_msg", "id": "t-ok", "data": "ping-phone" }).to_string());
+            let m1 = srv_recv(&mut rd); assert_eq!((m1["type"].as_str(), m1["id"].as_str(), m1["data"].as_str()), (Some("ws_msg"), Some("t-ok"), Some("echo:ping-phone")));
+            // Large chunked inbound -> large chunked outbound
+            let big = "X".repeat(400_000);
+            srv_send(&mut stream, &json!({ "type": "ws_msg_start", "id": "t-ok" }).to_string());
+            srv_send(&mut stream, &json!({ "type": "ws_msg_chunk", "id": "t-ok", "data_b64": crate::b64::encode(&big.as_bytes()[..200_000]) }).to_string());
+            srv_send(&mut stream, &json!({ "type": "ws_msg_chunk", "id": "t-ok", "data_b64": crate::b64::encode(&big.as_bytes()[200_000..]) }).to_string());
+            srv_send(&mut stream, &json!({ "type": "ws_msg_end", "id": "t-ok" }).to_string());
+            let st = srv_recv(&mut rd); assert_eq!((st["type"].as_str(), st["id"].as_str()), (Some("ws_msg_start"), Some("t-ok")));
+            let mut out = Vec::new();
+            loop { let f = srv_recv(&mut rd); match f["type"].as_str().unwrap_or("") { "ws_msg_chunk" => out.extend_from_slice(&crate::b64::decode(f["data_b64"].as_str().unwrap()).unwrap()), "ws_msg_end" => break, o => panic!("unexpected {o}") } }
+            assert_eq!(out.len(), 400_005); assert!(out.starts_with(b"echo:"));
+            srv_send(&mut stream, &json!({ "type": "ws_close", "id": "t-ok" }).to_string());
+        });
+        let handler = std::sync::Arc::new(|req: EdgeHttpReq| {
+            if req.headers.get("authorization").map(String::as_str) != Some("Bearer ok") {
+                return EdgeHttpRes { status: 401, headers: HashMap::from([("content-type".into(), "application/json".into())]), body: br#"{"error":"Invalid iPhone key."}"#.to_vec(), ws_upgrade: None };
+            }
+            EdgeHttpRes { status: 101, headers: HashMap::new(), body: Vec::new(), ws_upgrade: Some(Box::new(|b: EdgeWsBridge| { std::thread::spawn(move || { while let Ok(m) = b.rx.recv() { if b.tx.send(format!("echo:{m}")).is_err() { break; } } }); })) }
+        });
+        let handle = spawn_edge_host(format!("http://127.0.0.1:{port}"), "tok".into(), "vm-ws".into(), handler);
+        srv.join().unwrap(); drop(handle);
     }
 }

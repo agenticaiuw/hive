@@ -1,6 +1,6 @@
 //! iPhone node driver (hosted inside hive-server): WebSocket relay, WDA tools, pairing identity store, OTA updates.
 use hive_protocol::{n, s, tool};
-pub use link::{accept, connected, device};
+pub use link::{accept, connected, device, device_bridge};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -172,22 +172,28 @@ mod link {
         })
     }
 
-    pub fn device(mut conn: TcpStream, version: String, build: u64) {
-        let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
-        let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
-        let ours = move || LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me);
+    fn spawn_update_check(me: u64, tell: Sender<String>, version: String, build: u64) {
         std::thread::spawn(move || {
             let mut told = None;
-            while ours() {
+            while LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me) {
                 let link = crate::update(&version, build);
                 if told.as_ref() != Some(&link) {
-                    tell.send(json!({"update":link}).to_string()).ok();
+                    if tell.send(json!({"update":link}).to_string()).is_err() {
+                        break;
+                    }
                     told = Some(link);
                 }
                 std::thread::sleep(Duration::from_secs(60));
             }
         });
+    }
+
+    pub fn device(mut conn: TcpStream, version: String, build: u64) {
+        let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
+        let tell = out.clone();
+        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
+        let ours = move || LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me);
+        spawn_update_check(me, tell, version, build);
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
         let (mut buf, mut msg, mut heard, mut chunk) = (Vec::new(), Vec::new(), Instant::now(), vec![0u8; 64 << 10]);
         let _ = (|| -> Result<(), String> {
@@ -229,6 +235,39 @@ mod link {
         if g.as_ref().is_some_and(|l| l.id == me) {
             *g = None;
         }
+    }
+
+    /// Registers an Edge-tunneled iPhone WebSocket bridge synchronously (so `connected()` is true
+    /// before the 101 upgrade completes) and forwards JSON text messages bidirectionally until close.
+    pub fn device_bridge(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64) {
+        let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
+        let tell = out.clone();
+        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
+        spawn_update_check(me, tell, version, build);
+        let (edge_rx, edge_tx) = (bridge.rx, bridge.tx);
+        std::thread::spawn(move || {
+            while let Ok(t) = out_rx.recv() {
+                if edge_tx.send(t).is_err() {
+                    break;
+                }
+            }
+            let mut g = LINK.lock().unwrap();
+            if g.as_ref().is_some_and(|l| l.id == me) {
+                *g = None;
+            }
+        });
+        std::thread::spawn(move || {
+            while let Ok(t) = edge_rx.recv() {
+                if !LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me) {
+                    break;
+                }
+                answer(t.as_bytes());
+            }
+            let mut g = LINK.lock().unwrap();
+            if g.as_ref().is_some_and(|l| l.id == me) {
+                *g = None;
+            }
+        });
     }
 
     fn answer(text: &[u8]) {
@@ -290,12 +329,14 @@ mod link {
     #[cfg(test)]
     mod tests {
         use super::*;
+        static LINK_TEST_GUARD: Mutex<()> = Mutex::new(());
         #[test]
         fn accepts_the_rfc_example() {
             assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         }
         #[test]
         fn passes_calls_to_the_phone_and_back() {
+            let _guard = LINK_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap();
             std::thread::spawn(move || device(l.accept().unwrap().0, "dev".into(), 0));
@@ -339,6 +380,34 @@ mod link {
             assert_eq!(caller.join().unwrap().unwrap(), (200, "{\"value\":{\"ready\":true}}".to_string()));
             send(&mut phone, 9, b"hi");
             assert_eq!(read(&mut phone).1, 10);
+            drop(phone);
+            let t0 = Instant::now();
+            while connected() && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!connected());
+        }
+        #[test]
+        fn device_bridge_connects_roundtrips_and_disconnects_cleanly() {
+            let _guard = LINK_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
+            device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0);
+            assert!(connected(), "connected() must be true immediately after device_bridge registers");
+            let first: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+            assert_eq!(first, json!({"update": null}));
+            let caller = std::thread::spawn(|| call("GET", "/status", "", 5));
+            let asked: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+            assert_eq!((asked["method"].as_str(), asked["path"].as_str()), (Some("GET"), Some("/status")));
+            in_tx
+                .send(json!({ "id": asked["id"], "status": 200, "body": "{\"value\":{\"ready\":true}}" }).to_string())
+                .unwrap();
+            assert_eq!(caller.join().unwrap().unwrap(), (200, "{\"value\":{\"ready\":true}}".to_string()));
+            drop(in_tx);
+            let t0 = Instant::now();
+            while connected() && t0.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!connected(), "connected() must return to false immediately on bridge close");
         }
         #[test]
         fn reads_masked_frames_whole_or_waits() {

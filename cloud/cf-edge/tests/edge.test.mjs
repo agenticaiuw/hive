@@ -360,3 +360,92 @@ test('HiveEdgeHubDO transparently decompresses x-hive-edge-gzip tunnel responses
   const text = await res.text();
   assert.equal(text, rawJson); assert.deepEqual(JSON.parse(text), payload);
 });
+
+test('/phone/device WebSocket relay enforces host auth (401), tunnels bidirectional + chunked frames, and handles clean close', async () => {
+  const { env } = createTestEnv('phone-edge-tok');
+  // 1. Offline host -> 503
+  const offRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', { headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key' } }), env);
+  assert.equal(offRes.status, 503); assert.equal((await offRes.json()).host_offline, true);
+
+  // Connect host tunnel
+  const hostWs = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-phone&name=host&platform=linux', { headers: { authorization: 'Bearer phone-edge-tok' } }), env)).webSocket;
+  const hostEvents = [];
+  let activePhoneId = null;
+  const rxChunks = new Map();
+  hostWs.onPeerMessage = (raw) => {
+    const m = JSON.parse(raw);
+    hostEvents.push(m);
+    if (m.type === 'ws_open') {
+      if (m.headers?.authorization !== 'Bearer valid-phone-key') {
+        hostWs.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 401, headers: { 'content-type': 'application/json' }, body_b64: Buffer.from(JSON.stringify({ error: 'Invalid iPhone key.' })).toString('base64') }));
+      } else {
+        activePhoneId = m.id;
+        hostWs.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 101 }));
+      }
+    } else if (m.type === 'ws_msg') {
+      hostWs.send(JSON.stringify({ type: 'ws_msg', id: m.id, data: JSON.stringify({ echo: JSON.parse(m.data) }) }));
+    } else if (m.type === 'ws_msg_start') {
+      rxChunks.set(m.id, []);
+    } else if (m.type === 'ws_msg_chunk') {
+      rxChunks.get(m.id)?.push(Buffer.from(m.data_b64, 'base64'));
+    } else if (m.type === 'ws_msg_end') {
+      const full = Buffer.concat(rxChunks.get(m.id) || []).toString('utf8');
+      rxChunks.delete(m.id);
+      hostWs.send(JSON.stringify({ type: 'ws_msg', id: m.id, data: JSON.stringify({ big_len: full.length }) }));
+    }
+  };
+
+  // 2. Missing / bad phone token -> 401 without upgrading
+  const badRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', { headers: { upgrade: 'websocket', authorization: 'Bearer wrong-key' } }), env);
+  assert.equal(badRes.status, 401);
+  assert.deepEqual(await badRes.json(), { error: 'Invalid iPhone key.' });
+  assert.equal(badRes.webSocket, undefined);
+
+  // 3. Valid token without Upgrade: websocket -> 426 + host receives ws_close cleanup
+  const noUpRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', { headers: { authorization: 'Bearer valid-phone-key' } }), env);
+  assert.equal(noUpRes.status, 426);
+  assert.ok(hostEvents.some((e) => e.type === 'ws_close' && e.id === activePhoneId));
+
+  // 4. Valid token + Upgrade: websocket -> 101 + headers forwarded + bidirectional roundtrip
+  const okRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', {
+    headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key', 'x-hive-version': '1.2.3', 'x-hive-build': '42' },
+  }), env);
+  assert.equal(okRes.status, 101);
+  const openEvt = hostEvents.filter((e) => e.type === 'ws_open').at(-1);
+  assert.equal(openEvt.path, '/phone/device');
+  assert.equal(openEvt.headers['x-hive-version'], '1.2.3');
+  assert.equal(openEvt.headers['x-hive-build'], '42');
+  const phoneWs = okRes.webSocket;
+  const st = await (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/status', { headers: { authorization: 'Bearer phone-edge-tok' } }), env)).json();
+  assert.equal(st.tunnels_connected, 1);
+
+  // Small text/JSON frame roundtrip
+  phoneWs.send(JSON.stringify({ id: '7', status: 200, body: '{"ready":true}' }));
+  assert.deepEqual(phoneWs.popJson(), { echo: { id: '7', status: 200, body: '{"ready":true}' } });
+
+  // Large (>350 KiB) chunked frame phone -> host -> phone
+  const bigStr = JSON.stringify({ id: '8', status: 200, body: 'A'.repeat(420_000) });
+  phoneWs.send(bigStr);
+  assert.deepEqual(phoneWs.popJson(), { big_len: bigStr.length });
+
+  // Large chunked frame host -> phone
+  const hugeFromHost = JSON.stringify({ id: '9', payload: 'B'.repeat(400_000) });
+  const rawBytes = Buffer.from(hugeFromHost, 'utf8');
+  hostWs.send(JSON.stringify({ type: 'ws_msg_start', id: activePhoneId }));
+  hostWs.send(JSON.stringify({ type: 'ws_msg_chunk', id: activePhoneId, data_b64: rawBytes.subarray(0, 200_000).toString('base64') }));
+  hostWs.send(JSON.stringify({ type: 'ws_msg_chunk', id: activePhoneId, data_b64: rawBytes.subarray(200_000).toString('base64') }));
+  hostWs.send(JSON.stringify({ type: 'ws_msg_end', id: activePhoneId }));
+  assert.equal(phoneWs.popJson().payload.length, 400_000);
+
+  // Clean phone disconnect -> host receives ws_close
+  phoneWs.close();
+  assert.ok(hostEvents.some((e) => e.type === 'ws_close' && e.id === activePhoneId));
+
+  // Host disconnect closes active tunneled phone sockets
+  const okRes2 = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', {
+    headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key' },
+  }), env);
+  assert.equal(okRes2.status, 101);
+  hostWs.close();
+  assert.equal(okRes2.webSocket.closed, true);
+});
