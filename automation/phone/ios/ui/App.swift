@@ -493,6 +493,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { changed() } }
     @objc public var control = "" { didSet { changed() } }
     private(set) var update: URL?, latestInstallURL: URL?
+    private var lastUpdateCheckAt: Date = .distantPast
 #endif
     private(set) var pairing: Pairing?, wsConnected = false, httpConnected = false, hostOffline = false, refused = false, pairNote = "", migrationReason: PairingMigrationReason?
     private var wsSession: URLSession?, httpSession: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false, probeGen = 0, infoCheckedFor: String?
@@ -534,7 +535,13 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         }
     }
 
-    @objc public func appDidBecomeActive() { syncManagedConfig(); guard pairing != nil else { return }; retry = 0; retryNow(); probeServerNow() }
+    @objc public func appDidBecomeActive() {
+        syncManagedConfig()
+#if !HIVE_APPSTORE
+        if Date().timeIntervalSince(lastUpdateCheckAt) > 300 { checkPublishedUpdate() }
+#endif
+        guard pairing != nil else { return }; retry = 0; retryNow(); probeServerNow()
+    }
     @discardableResult @objc public func handleOpenURL(_ url: URL) -> Bool {
         let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let t = Pairing.parseTicket(raw), !t.code.isEmpty || hasPreservedToken else { return false }
@@ -547,6 +554,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
 #if !HIVE_APPSTORE
     func checkPublishedUpdate(_ completion: ((URL?) -> Void)? = nil) {
+        lastUpdateCheckAt = Date()
         guard let url = URL(string: "https://agenticaiuw.github.io/hive/phone.json") else { completion?(nil); return }
         let cur = Int((Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "") ?? 0
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
