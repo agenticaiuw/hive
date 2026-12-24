@@ -110,7 +110,8 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     ? `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM</span><i class="pill done">Connected</i></div>`
     : `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM (Free on Oracle)</span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="deployOracleVm()">Deploy to Oracle</button><details class="ov-menu"><summary aria-label="Cloud VM actions">•••</summary><div class="ov-pop"><button type="button" ${pairTicket ? '' : 'disabled'} onclick="copyOracleRetry();this.closest('details').open=false">Copy retry script</button></div></details></div>`;
   const pairTxt = pairTicket ? (pairRevealed ? pairTicket : 'https://••••#••••') : (pairNote || 'Generating pairing link…');
-  const pair = `<div class="label">Pair Devices &amp; Cloud Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Pairing link<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTxt)}</small></span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><details class="ov-menu"><summary aria-label="Pairing options">•••</summary><div class="ov-pop"><button type="button" ${pairTicket ? '' : 'disabled'} onclick="toggleRevealPair();this.closest('details').open=false">${pairRevealed ? 'Hide link' : 'Reveal link'}</button><button type="button" onclick="loadPairTicket(true);this.closest('details').open=false">Generate new code</button></div></details></div>${vmRow}</div>`;
+  latestPairTicket = String(pairTicket || ''); syncOpenPairQrDialog();
+  const pair = `<div class="label">Pair Devices &amp; Cloud Server</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 10.5a3.5 3.5 0 0 0 5 0l2-2a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M10.5 7.5a3.5 3.5 0 0 0-5 0l-2 2a3.5 3.5 0 0 0 5 5l1-1"/></svg><span>Pairing link<br><small style="font-family:var(--mono);word-break:break-all">${esc(pairTxt)}</small></span><button type="button" class="btn primary" ${pairTicket ? '' : 'disabled'} onclick="window.__hiveShowPairQr?.()">QR Code</button><button type="button" class="btn" ${pairTicket ? '' : 'disabled'} onclick="copyPairTicket()">Copy link</button><details class="ov-menu"><summary aria-label="Pairing options">•••</summary><div class="ov-pop"><button type="button" ${pairTicket ? '' : 'disabled'} onclick="toggleRevealPair();this.closest('details').open=false">${pairRevealed ? 'Hide link' : 'Reveal link'}</button><button type="button" onclick="loadPairTicket(true);this.closest('details').open=false">Generate new code</button></div></details></div>${vmRow}</div>`;
   const ruleCount = (state.rules || []).filter(r => !String(r.code || '').trim()).length;
   const agentBehavior = `<div class="label">Agent Rules, Context &amp; Playbooks</div><div class="card">`
     + `<div class="app-row"><button type="button" class="app-row-main" onclick="openSingleKbDialog('rules','Agent Rules')"><span class="app-ico"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 5h12M3 9h9M3 13h11"/></svg></span><span class="app-row-body"><strong>Agent Rules${ruleCount ? ` (${ruleCount})` : ''}</strong><small>Standing instructions and boundaries followed across sessions</small></span><small style="color:var(--faint)">›</small></button></div>`
@@ -905,3 +906,65 @@ export function showConfirmOverlay({ title, body, confirmLabel, onConfirm, esc }
   document.addEventListener('keydown', onKey);
   document.body.append(scrim);
 }
+
+// Offline ISO/IEC 18004 QR Code (Byte mode, EC M, v1-14) + SVG modal for Devices & Pairing.
+const QR_EXP = new Uint8Array(512), QR_LOG = new Uint8Array(256);
+for (let i = 0, x = 1; i < 255; i++) { QR_EXP[i] = QR_EXP[i + 255] = x; QR_LOG[x] = i; x = (x << 1) ^ (x & 128 ? 0x11d : 0); }
+const QR_M = [null, [26, 10, 1], [44, 16, 1], [70, 26, 1], [100, 18, 2], [134, 24, 2], [172, 16, 4], [196, 18, 4], [242, 22, 4], [292, 22, 5], [346, 26, 5], [404, 30, 5], [466, 22, 8], [532, 22, 9], [581, 24, 9]];
+const QR_MASKS = [(r, c) => (r + c) % 2 === 0, r => r % 2 === 0, (r, c) => c % 3 === 0, (r, c) => (r + c) % 3 === 0, (r, c) => (((r / 2) | 0) + ((c / 3) | 0)) % 2 === 0, (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0, (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0, (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0];
+const qrMul = (a, b) => (a && b) ? QR_EXP[QR_LOG[a] + QR_LOG[b]] : 0;
+export function encodeQrMatrix(text) {
+  const bytes = new TextEncoder().encode(String(text || '').trim());
+  const ver = bytes.length ? QR_M.findIndex((m, v) => v > 0 && bytes.length * 8 <= (m[0] - m[1] * m[2]) * 8 - (v < 10 ? 12 : 20)) : -1;
+  if (ver < 1) return null;
+  const [totCw, ecLen, nBlk] = QR_M[ver], dataCw = totCw - ecLen * nBlk, size = ver * 4 + 17, bits = [];
+  const push = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  push(4, 4); push(bytes.length, ver < 10 ? 8 : 16); bytes.forEach(b => push(b, 8));
+  push(0, Math.min(4, dataCw * 8 - bits.length)); while (bits.length % 8) bits.push(0);
+  const raw = []; for (let i = 0; i < bits.length; i += 8) { let v = 0; for (let j = 0; j < 8; j++) v = (v << 1) | bits[i + j]; raw.push(v); }
+  for (let pad = 0; raw.length < dataCw; pad ^= 1) raw.push(pad ? 0x11 : 0xec);
+  let gen = [1]; for (let i = 0; i < ecLen; i++) { const n = new Array(gen.length + 1).fill(0); gen.forEach((g, j) => { n[j] ^= g; n[j + 1] ^= qrMul(g, QR_EXP[i]); }); gen = n; }
+  gen = gen.slice(1);
+  const shortN = nBlk - (totCw % nBlk), shortD = ((totCw / nBlk) | 0) - ecLen, dBlks = [], eBlks = [], cw = [];
+  for (let b = 0, off = 0; b < nBlk; b++) {
+    const len = shortD + (b >= shortN ? 1 : 0), blk = raw.slice(off, off + len), rem = new Uint8Array(ecLen); off += len;
+    for (const x of blk) { const f = x ^ rem[0]; rem.copyWithin(0, 1); rem[ecLen - 1] = 0; for (let i = 0; i < ecLen; i++) rem[i] ^= qrMul(gen[i], f); }
+    dBlks.push(blk); eBlks.push(rem);
+  }
+  for (let i = 0; i <= shortD; i++) for (const blk of dBlks) if (i < blk.length) cw.push(blk[i]);
+  for (let i = 0; i < ecLen; i++) for (const blk of eBlks) cw.push(blk[i]);
+  const mod = Array.from({ length: size }, () => new Uint8Array(size)), fn = Array.from({ length: size }, () => new Uint8Array(size));
+  const setFn = (x, y, v) => { if (x >= 0 && y >= 0 && x < size && y < size) { mod[y][x] = v ? 1 : 0; fn[y][x] = 1; } };
+  const finder = (ox, oy) => { for (let dy = -1; dy <= 7; dy++) for (let dx = -1; dx <= 7; dx++) { const d = Math.max(Math.abs(dx - 3), Math.abs(dy - 3)); setFn(ox + dx, oy + dy, d !== 2 && d !== 4); } };
+  finder(0, 0); finder(size - 7, 0); finder(0, size - 7);
+  for (let i = 8; i < size - 8; i++) { setFn(i, 6, !(i & 1)); setFn(6, i, !(i & 1)); }
+  if (ver > 1) { const n = ((ver / 7) | 0) + 2, step = Math.ceil((ver * 4 + 4) / (2 * n - 2)) * 2, pos = [6]; for (let p = size - 7; pos.length < n; p -= step) pos.splice(1, 0, p); for (const cy of pos) for (const cx of pos) if (!((cx === 6 && cy === 6) || (cx === 6 && cy === size - 7) || (cx === size - 7 && cy === 6))) for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) setFn(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1); }
+  const drawFmt = m => { let rem = m; for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537); const fb = ((m << 10) | rem) ^ 0x5412; for (let i = 0; i <= 5; i++) setFn(8, i, (fb >>> i) & 1); setFn(8, 7, (fb >>> 6) & 1); setFn(8, 8, (fb >>> 7) & 1); setFn(7, 8, (fb >>> 8) & 1); for (let i = 9; i < 15; i++) setFn(14 - i, 8, (fb >>> i) & 1); for (let i = 0; i < 8; i++) setFn(size - 1 - i, 8, (fb >>> i) & 1); for (let i = 8; i < 15; i++) setFn(8, size - 15 + i, (fb >>> i) & 1); setFn(8, size - 8, 1); };
+  drawFmt(0);
+  if (ver >= 7) { let rem = ver; for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25); const vb = (ver << 12) | rem; for (let i = 0; i < 18; i++) { const b = (vb >>> i) & 1, a = size - 11 + (i % 3), c = (i / 3) | 0; setFn(a, c, b); setFn(c, a, b); } }
+  for (let right = size - 1, bi = 0; right >= 1; right -= 2) { if (right === 6) right = 5; const up = (((right + 1) & 2) === 0); for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) { const x = right - j, y = up ? size - 1 - v : v; if (!fn[y][x]) { mod[y][x] = bi < cw.length * 8 ? (cw[bi >>> 3] >>> (7 - (bi & 7))) & 1 : 0; bi++; } } }
+  let best = 0, bestScore = 1e9;
+  const apply = m => { const f = QR_MASKS[m]; for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && f(y, x)) mod[y][x] ^= 1; drawFmt(m); };
+  for (let m = 0; m < 8; m++) { apply(m); let score = 0, dark = 0; for (let y = 0; y < size; y++) { let rh = 1, rv = 1; for (let x = 0; x < size; x++) { dark += mod[y][x]; if (x > 0) { if (mod[y][x] === mod[y][x - 1]) rh++; else { if (rh >= 5) score += rh - 2; rh = 1; } if (mod[x][y] === mod[x - 1][y]) rv++; else { if (rv >= 5) score += rv - 2; rv = 1; } } if (x + 1 < size && y + 1 < size && mod[y][x] === mod[y][x + 1] && mod[y][x] === mod[y + 1][x] && mod[y][x] === mod[y + 1][x + 1]) score += 3; } if (rh >= 5) score += rh - 2; if (rv >= 5) score += rv - 2; } score += Math.abs(Math.round((dark * 20) / (size * size)) - 10) * 10; if (score < bestScore) { bestScore = score; best = m; } apply(m); }
+  apply(best); return mod;
+}
+export function renderQrSvg(text, px = 228) {
+  const mod = encodeQrMatrix(text); if (!mod) return '';
+  const n = mod.length, q = 4, total = n + q * 2; let d = '';
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (mod[y][x]) d += `M${x + q},${y + q}h1v1h-1z`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" role="img" aria-label="Pairing QR code"><rect width="${total}" height="${total}" fill="#ffffff"/><path fill="#0d0f13" d="${d}"/></svg>`;
+}
+let latestPairTicket = '';
+function syncOpenPairQrDialog() { const box = globalThis.document?.getElementById('hive-pair-qr-box'); if (box && latestPairTicket) box.innerHTML = renderQrSvg(latestPairTicket, 228); }
+export function showPairQrDialog(ticket = latestPairTicket) {
+  const val = String(ticket || latestPairTicket || '').trim(); if (!val || typeof document === 'undefined') return;
+  document.getElementById('hive-pair-qr-dlg')?.remove();
+  const d = document.createElement('dialog'); d.id = 'hive-pair-qr-dlg';
+  d.style.cssText = 'max-width:340px;width:90vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:0;overflow:hidden';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">Pair iPhone</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><div style="padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px"><div id="hive-pair-qr-box" style="background:#ffffff;padding:10px;border-radius:12px;line-height:0">${renderQrSvg(val, 228)}</div><div style="font-size:13px;color:var(--muted)">Scan with Hive on iPhone</div><div style="display:flex;gap:8px;justify-content:center;width:100%"><button type="button" class="btn primary" id="hive-qr-copy">Copy link</button><button type="button" class="btn" id="hive-qr-new">New code</button></div></div>`;
+  d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d);
+  d.querySelector('#hive-qr-copy').onclick = e => { const b = e.currentTarget; if (typeof window.copyPairTicket === 'function') window.copyPairTicket(); else navigator.clipboard?.writeText(latestPairTicket || val); b.textContent = 'Copied'; setTimeout(() => { if (b.isConnected) b.textContent = 'Copy link'; }, 1800); };
+  d.querySelector('#hive-qr-new').onclick = () => window.loadPairTicket?.(true);
+  d.showModal();
+}
+if (typeof globalThis !== 'undefined') globalThis.__hiveShowPairQr = () => showPairQrDialog(latestPairTicket);

@@ -1,6 +1,6 @@
-//! Self-hosted Hive Autopilot engine: Apple MDM, Declarative Device Management (DDM),
+//! Built-in optional Hive Server Autopilot engine: Apple MDM, Declarative Device Management (DDM),
 //! North Pole Security Santa Sync (FAA + CEL + netd telemetry), and pure-Rust CRX3 hosting.
-//! Zero Cloudflare dependencies; runs directly inside `hive-server`.
+//! Runs directly inside `hive-server` when a device is not already managed by an external MDM add-on.
 pub mod profiles;
 
 use crate::args;
@@ -533,7 +533,8 @@ pub fn supervision_benefits_summary() -> Value {
                 "Optional root helper (app.hive.rootd) & North Pole Santa kernel file/execution guardrails"
             ],
             "limits": [
-                "One-time Screen Recording & Mic consent still required by Apple; SecurityAgent dialogs keep kernel Secure Event Input."
+                "One-time Screen Recording & Mic consent still required by Apple; SecurityAgent dialogs keep kernel Secure Event Input.",
+                "Apple allows one MDM server per device. If your iPhone/Mac is already managed by an external MDM add-on, manage it there instead of enrolling here."
             ]
         },
         "ios_supervised": {
@@ -541,12 +542,13 @@ pub fn supervision_benefits_summary() -> Value {
             "wipe_required": true,
             "wipe_note": "Apple requires a one-time Apple Configurator backup → erase → restore on personal phones. Completely optional.",
             "benefits": [
-                "Zero-paste HTTPS auto-pairing on launch #1 via Managed App Configuration",
+                "Zero-paste HTTPS auto-pairing (via Managed App Config) on launch #1",
                 "Pre-authorized loopback VPN tunnel with zero Face ID / Passcode VPN prompt",
                 "Safari Web Extension auto-enabled (AlwaysOn, all sites) via Apple DDM",
-                "Silent background OTA updates (for Apple Developer-signed builds), live app discovery & remote wake when evicted"
+                "Live app discovery & remote wake when evicted; silent MDM app updates require Ad Hoc/Enterprise or App Store/TestFlight signing; Apple Development builds update via in-app 1-tap OTA."
             ],
             "limits": [
+                "Apple allows one MDM server per device. If your iPhone/Mac is already managed by an external MDM add-on, manage it there instead of enrolling here.",
                 "Free Apple IDs still require SideStore (Apple validates code signing even under MDM). Closed-app wake word uses iOS Vocal Shortcuts."
             ]
         }
@@ -649,5 +651,16 @@ mod tests {
         assert_eq!(res["ok"], true);
         let count: i64 = db.get("select count(*) as c from santa_rules", &[]).unwrap()["c"].as_i64().unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn supervision_guide_states_https_pairing_single_mdm_and_ios_signing_rules() {
+        let guide = supervision_benefits_summary().to_string();
+        assert!(guide.contains("Zero-paste HTTPS auto-pairing (via Managed App Config)"));
+        assert!(guide.contains("Apple allows one MDM server per device."));
+        assert!(guide.contains("Ad Hoc/Enterprise or App Store/TestFlight signing"));
+        assert!(guide.contains("in-app 1-tap OTA"));
+        assert!(!guide.contains("Zero-paste P2P"));
+        assert!(!guide.contains("Zero Cloudflare"));
     }
 }

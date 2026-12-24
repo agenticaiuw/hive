@@ -145,6 +145,7 @@ info = {
     "LSRequiresIPhoneOS": True,
     "MinimumOSVersion": "18.0",
     "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+    "NSCameraUsageDescription": "Hive uses the camera to scan the pairing QR code from your computer.",
     "NSLocalNetworkUsageDescription": "Hive connects directly to your Hive Server over HTTPS or your local Wi-Fi network.",
     "NSMicrophoneUsageDescription": "Hive listens for the wake word 'hive' when hands-free voice control is enabled.",
     "NSSpeechRecognitionUsageDescription": "Hive recognizes the wake word 'hive' and your spoken commands on-device.",
@@ -301,7 +302,7 @@ sign_and_pack() {
       codesign -f -s "$HIVE_IOS_IDENTITY" --timestamp=none --entitlements "$out/profiles/$bid.entitlements" "$b"
     done
     codesign --verify --deep --strict "$app"; mkdir -p target/pages
-    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>%s/Hive.ipa</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>%s</string><key>bundle-version</key><string>%s</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict></dict></array></dict></plist>\n' "$site" "$id" "$bld" > target/pages/manifest.plist
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict><key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>%s/Hive.ipa?b=%s</string></dict></array><key>metadata</key><dict><key>bundle-identifier</key><string>%s</string><key>bundle-version</key><string>1.0.%s</string><key>kind</key><string>software</string><key>title</key><string>Hive</string></dict></dict></array></dict></plist>\n' "$site" "$bld" "$id" "$bld" > target/pages/manifest.plist
     printf '{"version":"%s","build":%s,"install":"itms-services://?action=download-manifest&url=%s/manifest.plist","sidestore_source":"%s/source.json","devices":%s}\n' "$ver" "$bld" "$site" "$site" "$(cat "$out/profiles/devices.json")" > target/pages/phone.json
     printf '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hive for iPhone</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e0f12;color:#f3f4f6;font:500 16px/1.5 -apple-system,sans-serif;padding:24px}.c{max-width:360px;width:100%%;background:#15171c;border:1px solid #23262f;border-radius:18px;padding:24px;text-align:center}a.b{display:block;margin-top:16px;padding:12px 18px;border-radius:99px;background:#5b9bf8;color:#07101e;font-weight:600;text-decoration:none}a.s{display:block;margin-top:12px;color:#9ca3af;font-size:13px}</style><div class="c"><h2 style="margin:0 0 6px">Hive for iPhone</h2><div style="color:#9ca3af;font-size:13px">Build %s (%s)</div><a class="b" href="itms-services://?action=download-manifest&amp;url=%s/manifest.plist">Install / Update Hive</a><a class="s" href="%s/source.json">SideStore source JSON</a></div>\n' "$bld" "$ver" "$site" "$site" > target/pages/index.html
   fi
@@ -404,6 +405,7 @@ ditto target/HivePhone/HiveSafari.appex $app/PlugIns/HiveSafari.appex
 plutil -replace UIFileSharingEnabled -bool true $app/Info.plist
 plutil -replace NSLocalNetworkUsageDescription -string "Hive connects to this iPhone's developer services and offers pairing in Developer Mode." $app/Info.plist
 plutil -replace NSBonjourServices -json '["_remotepairing._tcp","_remotepairing-pairable-host._tcp"]' $app/Info.plist
+plutil -replace NSCameraUsageDescription -string "Hive uses the camera to scan the pairing QR code from your computer." $app/Info.plist
 plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact wake word 'hive' when hands-free voice control is enabled." $app/Info.plist
 plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
 plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist

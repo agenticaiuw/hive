@@ -64,7 +64,7 @@ final class PairingStore {
     }
     func loadManaged(fallbackToken: String? = nil) -> Pairing? {
         guard let cfg = defaults.dictionary(forKey: Self.managedKey), let tok = validTok(cfg["token"] as? String) ?? validTok(fallbackToken) else { return nil }
-        for k in ["edge_url", "url", "server", "ticket"] {
+        for k in ["edge_url", "server_url", "url", "server", "ticket"] {
             if let raw = cfg[k] as? String, let t = Pairing.parseTicket(raw), Pairing.isUsableURL(t.url, allowLoopback: allowLoopback) { return Pairing(url: t.url, token: tok) }
         }
         return nil
@@ -88,6 +88,7 @@ final class PairingStore {
         if filePairing == nil, reason == nil, let du = defaults.string(forKey: Self.urlKey) {
             if Pairing.isLegacyPeerURL(du) { reason = .legacyIroh } else if !allowLoopback && Pairing.isLoopbackURL(du) { reason = .unreachableLoopback }
         }
+        if let d = keychain.read(account: "active"), let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let kt = validTok(obj["token"] as? String) { tokens.append(kt) }
         if let t = loadPreservedToken() { tokens.append(t) }
         let preserved = tokens.first; if let preserved { savePreservedToken(preserved) }
         if let m = loadManaged(fallbackToken: preserved), filePairing == nil || (m.url.lowercased().hasPrefix("https://") && filePairing?.url.lowercased().hasPrefix("https://") == false) {
@@ -99,7 +100,7 @@ final class PairingStore {
         if let reason {
             try? FileManager.default.removeItem(at: savedFile)
             if let du = defaults.string(forKey: Self.urlKey), Pairing.isLegacyPeerURL(du) || (!allowLoopback && Pairing.isLoopbackURL(du)) { defaults.removeObject(forKey: Self.urlKey) }
-            let note = reason == .legacyIroh ? "Legacy peer link retired — reconnect with your Cloudflare Edge HTTPS link." : "Local 127.0.0.1 unreachable on iPhone — reconnect with your Cloudflare Edge HTTPS link."
+            let note = reason == .legacyIroh ? "Connection expired — pair again." : "Server unreachable — pair again."
             return PairingLoadResult(pairing: nil, migrationReason: reason, preservedToken: preserved, note: note)
         }
         return PairingLoadResult(pairing: nil, migrationReason: nil, preservedToken: preserved, note: nil)

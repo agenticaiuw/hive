@@ -990,7 +990,7 @@ struct AppsPage: View {
 struct DevicesPage: View {
     @ObservedObject var s: IdeStore
     @ObservedObject private var wake = MacWakeWordListener.shared
-    @State private var voice = IdeStore.shared.voiceSettings; @State private var savingVoice = false; @State private var revealPair = false; @State private var showChanges = false
+    @State private var voice = IdeStore.shared.voiceSettings; @State private var savingVoice = false; @State private var revealPair = false; @State private var showChanges = false; @State private var showPairQr = false
     @State private var showAddLogin = false; @State private var credQuery = ""; @State private var loginSite = ""; @State private var loginUser = ""; @State private var loginPass = ""
     @State private var savingLogin = false; @State private var showMacPw = false; @State private var macPw = ""
     private func navRow(_ sym: String, _ title: String, _ detail: String, badge: String = "", action: @escaping () -> Void) -> some View {
@@ -1128,7 +1128,7 @@ struct DevicesPage: View {
                     SectionLabel(text: "Pair Devices & Cloud Server").padding(.leading, -6)
                     Card {
                         devRow("link", "Pairing link", s.pairTicket.isEmpty ? "Generating pairing link…" : (revealPair ? s.pairTicket : "https://••••#••••"), monoDetail: true) {
-                            Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
+                            Button("QR Code") { showPairQr = true }.buttonStyle(Pill(primary: true)).disabled(s.pairTicket.isEmpty); Button("Copy link") { s.copyPairTicket() }.buttonStyle(Pill()).disabled(s.pairTicket.isEmpty)
                             OverflowMenuButton(help: "Pairing link options") { close in
                                 DarkPopoverRow(title: revealPair ? "Hide link" : "Reveal link", icon: revealPair ? "eye.slash" : "eye", disabled: s.pairTicket.isEmpty) { close(); revealPair.toggle() }
                                 DarkPopoverRow(title: "Generate new code", icon: "arrow.clockwise") { close(); s.loadPairTicket(rotate: true) }
@@ -1414,7 +1414,7 @@ struct DevicesPage: View {
         }
         .onAppear { s.refreshMacUpdateAvailability(); s.scanHarnesses(); s.loadChangelog(); s.refreshProviders(); Task { voice = await s.loadVoiceSettings() }; if s.expandSavedLogins { s.settingsTab = "rules" } }
         .overlay {
-            if let ov = s.settingsOverlay {
+            if showPairQr { QrPairingModal(s: s) { showPairQr = false } } else if let ov = s.settingsOverlay {
                 ModalBackdrop(onDismiss: { s.settingsOverlay = nil }) {
                     VStack(spacing: 0) {
                         HStack(spacing: 10) {

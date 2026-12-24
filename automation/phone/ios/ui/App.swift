@@ -15,7 +15,7 @@ private enum HiveTheme {
     static func ui(_ h: UInt32) -> UIColor { UIColor(red: CGFloat(h >> 16 & 255) / 255, green: CGFloat(h >> 8 & 255) / 255, blue: CGFloat(h & 255) / 255, alpha: 1) }
     static func color(_ h: UInt32) -> Color { Color(red: Double(h >> 16 & 255) / 255, green: Double(h >> 8 & 255) / 255, blue: Double(h & 255) / 255) }
     // Hive Obsidian-Blue palette (matches product-design/web/app.css & DesignSystem.swift; zero yellow).
-    static let bgHex: UInt32 = 0x0E0F12, surfaceHex: UInt32 = 0x15171C, lineHex: UInt32 = 0x23262F, strongHex: UInt32 = 0x353A47
+    static let bgHex: UInt32 = 0x0D0F13, surfaceHex: UInt32 = 0x15171C, lineHex: UInt32 = 0x23262F, strongHex: UInt32 = 0x353A47
     static let fgHex: UInt32 = 0xF3F4F6, mutedHex: UInt32 = 0x9CA3AF, faintHex: UInt32 = 0x6B7280, accentHex: UInt32 = 0x5B9BF8, onAccentHex: UInt32 = 0x07101E, alertHex: UInt32 = 0xF08A6C
     static let bg = color(bgHex), card = color(surfaceHex), line = color(lineHex), fg = color(fgHex), muted = color(mutedHex), accent = color(accentHex), onAccent = color(onAccentHex), alert = color(alertHex)
 }
@@ -79,18 +79,21 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
     static func preview() {
         guard let d = dashboard, Link.shared.pairing == nil else { return }
+        d.previewing = true; d.pairOverlay.isHidden = true
         d.page = "loading the probe's page"
-        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><style>:root{color-scheme:dark;font-family:system-ui;background:#0e0f12;color:#f3f4f6}</style><h1>Hive</h1><p>The probe's page, in Hive's web view.</p>", baseURL: nil)
+        d.web.loadHTMLString("<meta name=viewport content='width=device-width'><style>:root{color-scheme:dark;font-family:system-ui;background:#0d0f13;color:#f3f4f6}</style><h1>Hive</h1><p>The probe's page, in Hive's web view.</p>", baseURL: nil)
     }
 #endif
 
     private let status = UILabel(), actions = UIStackView()
-    private let connectBtn = UIButton(type: .system), retryBtn = UIButton(type: .system), safari = UIButton(type: .system), voice = UIButton(type: .system)
-    private let reconnectCard = UIView(), reconnectTitle = UILabel(), reconnectBody = UILabel(), reconnectBtn = UIButton(type: .system)
+    private let retryBtn = UIButton(type: .system), safari = UIButton(type: .system), voice = UIButton(type: .system)
+    private let pairOverlay = UIView(), pairCard = UIView(), pairTitle = UILabel(), pairSub = UILabel(), pairStatus = UILabel()
+    private let scanBtn = UIButton(type: .system), pasteBtn = UIButton(type: .system)
 #if !HIVE_APPSTORE
     private let control = UILabel(), card = UIView(), install = UIButton(type: .system)
+    private var previewing = false
 #else
-    private let editionBtn = UIButton(type: .system), editionCard = UIView(), editionLabel = UILabel(), editionMore = UIButton(type: .system)
+    private let editionBtn = UIButton(type: .system)
 #endif
     private var loadFailed = false, retryWork: DispatchWorkItem?, lastOnline = false
     private lazy var web: WKWebView = {
@@ -122,9 +125,19 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         let ps = weight == .bold ? "Inter-Bold" : (weight == .semibold ? "Inter-SemiBold" : (weight == .medium ? "Inter-Medium" : "Inter-Regular"))
         return UIFont(name: ps, size: size) ?? UIFont(descriptor: UIFontDescriptor(fontAttributes: [.family: "Inter", .traits: [UIFontDescriptor.TraitKey.weight: weight]]), size: size)
     }
-    private static func pill(_ b: UIButton, _ title: String, primary: Bool) {
+    static func card(_ v: UIView, _ content: UIView, radius: CGFloat = 16, padV: CGFloat = 12, padH: CGFloat = 14) {
+        v.backgroundColor = surface; v.layer.cornerRadius = radius; v.layer.borderWidth = 1; v.layer.borderColor = line.cgColor
+        content.translatesAutoresizingMaskIntoConstraints = false; v.addSubview(content)
+        NSLayoutConstraint.activate([content.topAnchor.constraint(equalTo: v.topAnchor, constant: padV), content.bottomAnchor.constraint(equalTo: v.bottomAnchor, constant: -padV),
+            content.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: padH), content.trailingAnchor.constraint(equalTo: v.trailingAnchor, constant: -padH)])
+    }
+    static func label(_ l: UILabel, _ size: CGFloat, _ weight: UIFont.Weight = .regular, _ color: UIColor, center: Bool = false, lines: Int = 2) {
+        l.font = font(size, weight); l.textColor = color; l.numberOfLines = lines; if center { l.textAlignment = .center }
+    }
+    static func pill(_ b: UIButton, _ title: String, primary: Bool, symbol: String? = nil, heightInset: CGFloat = 9) {
         var c = primary ? UIButton.Configuration.filled() : UIButton.Configuration.bordered()
-        c.title = title; c.cornerStyle = .capsule; c.contentInsets = NSDirectionalEdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16)
+        c.title = title; c.cornerStyle = .capsule; c.imagePadding = 8; c.contentInsets = NSDirectionalEdgeInsets(top: heightInset, leading: 18, bottom: heightInset, trailing: 18)
+        if let symbol { c.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)) }
         c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { var a = $0; a.font = font(15, .semibold); return a }
         c.baseBackgroundColor = primary ? accent : surface; c.baseForegroundColor = primary ? onAccent : text
         if !primary { c.background.strokeColor = strong; c.background.strokeWidth = 1 }
@@ -138,9 +151,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     public override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark; view.backgroundColor = Dashboard.bg
-        status.numberOfLines = 0; status.font = Dashboard.font(13)
-        Dashboard.pill(connectBtn, "Connect to Hive", primary: true)
-        connectBtn.addAction(UIAction { [weak self] _ in self?.promptConnect() }, for: .touchUpInside)
+        status.numberOfLines = 1; status.lineBreakMode = .byTruncatingTail; status.font = Dashboard.font(13)
         Dashboard.pill(retryBtn, "Retry", primary: false)
         retryBtn.addAction(UIAction { [weak self] _ in guard let self else { return }; self.loadFailed = false; self.shown = nil; Link.shared.retryNow(); self.refresh() }, for: .touchUpInside)
         var r = UIButton.Configuration.plain()
@@ -156,54 +167,45 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #endif
             self?.showVoiceMenu()
         }, for: .touchUpInside)
-        reconnectTitle.numberOfLines = 0; reconnectTitle.font = Dashboard.font(15.5, .semibold); reconnectTitle.textColor = Dashboard.text
-        reconnectBody.numberOfLines = 0; reconnectBody.font = Dashboard.font(13.5); reconnectBody.textColor = Dashboard.muted
-        Dashboard.pill(reconnectBtn, "Reconnect to Hive", primary: true)
-        reconnectBtn.addAction(UIAction { [weak self] _ in self?.oneTapReconnect() }, for: .touchUpInside)
-        let rcStack = UIStackView(arrangedSubviews: [reconnectTitle, reconnectBody, reconnectBtn])
-        rcStack.axis = .vertical; rcStack.spacing = 10; rcStack.translatesAutoresizingMaskIntoConstraints = false
-        reconnectCard.backgroundColor = Dashboard.surface; reconnectCard.layer.cornerRadius = 16; reconnectCard.layer.borderWidth = 1; reconnectCard.layer.borderColor = Dashboard.strong.cgColor
-        reconnectCard.addSubview(rcStack)
-        NSLayoutConstraint.activate([rcStack.topAnchor.constraint(equalTo: reconnectCard.topAnchor, constant: 14), rcStack.bottomAnchor.constraint(equalTo: reconnectCard.bottomAnchor, constant: -14),
-            rcStack.leadingAnchor.constraint(equalTo: reconnectCard.leadingAnchor, constant: 14), rcStack.trailingAnchor.constraint(equalTo: reconnectCard.trailingAnchor, constant: -14)])
+
+        let qrGlyph = UIImageView(image: UIImage(systemName: "qrcode.viewfinder", withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .medium)))
+        qrGlyph.tintColor = Dashboard.accent; qrGlyph.contentMode = .scaleAspectFit
+        Dashboard.label(pairTitle, 21, .semibold, Dashboard.text, center: true, lines: 1); Dashboard.label(pairSub, 14, .regular, Dashboard.muted, center: true); Dashboard.label(pairStatus, 13, .regular, Dashboard.alert, center: true); pairStatus.isHidden = true
+        Dashboard.pill(scanBtn, "Scan QR Code", primary: true, symbol: "qrcode.viewfinder", heightInset: 13); scanBtn.addAction(UIAction { [weak self] _ in self?.presentQRScanner() }, for: .touchUpInside)
+        Dashboard.pill(pasteBtn, "Paste Link", primary: false, symbol: "doc.on.clipboard", heightInset: 12); pasteBtn.addAction(UIAction { [weak self] _ in self?.pasteOrPromptLink() }, for: .touchUpInside)
+        let pairBtns = UIStackView(arrangedSubviews: [scanBtn, pasteBtn]); pairBtns.axis = .vertical; pairBtns.spacing = 10
+        let pairStack = UIStackView(arrangedSubviews: [qrGlyph, pairTitle, pairSub, pairStatus, pairBtns])
+        pairStack.axis = .vertical; pairStack.spacing = 10; pairStack.setCustomSpacing(20, after: pairSub); pairStack.setCustomSpacing(16, after: pairStatus)
+        Dashboard.card(pairCard, pairStack, radius: 20, padV: 26, padH: 22); pairCard.translatesAutoresizingMaskIntoConstraints = false
+        pairOverlay.backgroundColor = Dashboard.bg; pairOverlay.translatesAutoresizingMaskIntoConstraints = false; pairOverlay.addSubview(pairCard)
+        let cardW = pairCard.widthAnchor.constraint(equalTo: pairOverlay.widthAnchor, constant: -48); cardW.priority = .defaultHigh
+        NSLayoutConstraint.activate([pairCard.centerXAnchor.constraint(equalTo: pairOverlay.centerXAnchor), pairCard.centerYAnchor.constraint(equalTo: pairOverlay.centerYAnchor, constant: -20), pairCard.widthAnchor.constraint(lessThanOrEqualToConstant: 340), cardW])
 #if !HIVE_APPSTORE
-        Dashboard.pill(install, "Update Hive", primary: false)
-        install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
-        for b in [install, connectBtn, retryBtn, safari, voice] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        Dashboard.pill(install, "Update Hive", primary: false); install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
+        for b in [install, retryBtn, safari, voice] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
         let top = UIStackView(arrangedSubviews: [status, voice, safari]); top.alignment = .center; top.spacing = 8
-        for v in [connectBtn, retryBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
-        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; control.translatesAutoresizingMaskIntoConstraints = false
-        card.backgroundColor = Dashboard.surface; card.layer.cornerRadius = 16; card.layer.borderWidth = 1; card.layer.borderColor = Dashboard.line.cgColor; card.addSubview(control)
-        NSLayoutConstraint.activate([control.topAnchor.constraint(equalTo: card.topAnchor, constant: 12), control.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
-            control.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14), control.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14)])
-        let bar = UIStackView(arrangedSubviews: [top, actions, reconnectCard, card]); bar.axis = .vertical; bar.spacing = 8
+        for v in [retryBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
+        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; Dashboard.card(card, control)
+        let bar = UIStackView(arrangedSubviews: [top, actions, card]); bar.axis = .vertical; bar.spacing = 8
 #else
         r.image = UIImage(systemName: "info.circle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
-        editionBtn.configuration = r; editionBtn.accessibilityLabel = "App Store Edition"
-        editionBtn.addAction(UIAction { [weak self] _ in self?.showEditionSheet() }, for: .touchUpInside)
-        for b in [connectBtn, retryBtn, safari, voice, editionBtn] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        editionBtn.configuration = r; editionBtn.accessibilityLabel = "App Store Edition"; editionBtn.addAction(UIAction { [weak self] _ in self?.showEditionSheet() }, for: .touchUpInside)
+        for b in [retryBtn, safari, voice, editionBtn] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
         let top = UIStackView(arrangedSubviews: [status, voice, safari, editionBtn]); top.alignment = .center; top.spacing = 8
-        for v in [connectBtn, retryBtn, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
-        editionLabel.numberOfLines = 0; editionLabel.font = Dashboard.font(13.5); editionLabel.textColor = Dashboard.muted
-        editionLabel.text = "Hive App Store Edition includes your dashboard, Safari extension, and Vocal Shortcuts over direct HTTPS with zero Developer Mode or VPN setup."
-        Dashboard.pill(editionMore, "Edition & Setup", primary: false)
-        editionMore.addAction(UIAction { [weak self] _ in self?.showEditionSheet() }, for: .touchUpInside)
-        let editionRow = UIStackView(arrangedSubviews: [editionMore, UIView()]); editionRow.spacing = 8
-        let editionStack = UIStackView(arrangedSubviews: [editionLabel, editionRow]); editionStack.axis = .vertical; editionStack.spacing = 10; editionStack.translatesAutoresizingMaskIntoConstraints = false
-        editionCard.backgroundColor = Dashboard.surface; editionCard.layer.cornerRadius = 16; editionCard.layer.borderWidth = 1; editionCard.layer.borderColor = Dashboard.line.cgColor; editionCard.addSubview(editionStack)
-        NSLayoutConstraint.activate([editionStack.topAnchor.constraint(equalTo: editionCard.topAnchor, constant: 12), editionStack.bottomAnchor.constraint(equalTo: editionCard.bottomAnchor, constant: -12),
-            editionStack.leadingAnchor.constraint(equalTo: editionCard.leadingAnchor, constant: 14), editionStack.trailingAnchor.constraint(equalTo: editionCard.trailingAnchor, constant: -14)])
-        let bar = UIStackView(arrangedSubviews: [top, actions, reconnectCard, editionCard]); bar.axis = .vertical; bar.spacing = 8
+        for v in [retryBtn, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
+        let bar = UIStackView(arrangedSubviews: [top, actions]); bar.axis = .vertical; bar.spacing = 8
 #endif
         status.isUserInteractionEnabled = true
         status.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(onTapStatus)))
         web.navigationDelegate = self; web.uiDelegate = self; web.isOpaque = false; web.backgroundColor = .clear; web.scrollView.backgroundColor = .clear
         web.scrollView.alwaysBounceHorizontal = false; web.scrollView.showsHorizontalScrollIndicator = false
-        for v in [bar, web] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
+        for v in [bar, web, pairOverlay] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
         let g = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([bar.topAnchor.constraint(equalTo: g.topAnchor), bar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16),
-            bar.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16), web.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4),
-            web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor), web.bottomAnchor.constraint(equalTo: g.bottomAnchor)])
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: g.topAnchor), bar.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 16), bar.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -16),
+            web.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4), web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor), web.bottomAnchor.constraint(equalTo: g.bottomAnchor),
+            pairOverlay.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 4), pairOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor), pairOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor), pairOverlay.bottomAnchor.constraint(equalTo: g.bottomAnchor),
+        ])
         NotificationCenter.default.addObserver(forName: Link.changed, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
         refresh()
     }
@@ -218,22 +220,23 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         return nil
     }
 
-    private func oneTapReconnect() {
-        if let clip = clipboardTicket(), Pairing.parseTicket(clip)?.code.isEmpty == false {
-            Link.shared.pair(ticket: clip)
-            return
-        }
-        promptConnect()
+    private func presentQRScanner() {
+        guard presentedViewController == nil else { return }
+        let scanner = QrScannerViewController(
+            onScanned: { [weak self] t in self?.dismiss(animated: true) { Link.shared.pair(ticket: t) } },
+            onPasteFallback: { [weak self] in self?.dismiss(animated: true) { self?.pasteOrPromptLink() } }
+        )
+        scanner.modalPresentationStyle = .fullScreen; present(scanner, animated: true)
     }
+
+    private func pasteOrPromptLink() { if let clip = clipboardTicket() { Link.shared.pair(ticket: clip) } else { promptConnect() } }
 
     private func promptConnect() {
         guard presentedViewController == nil else { return }
-        let msg = Link.shared.hasPreservedToken
-            ? "Open Hive on your Mac → Settings → Devices and copy your Cloudflare Edge link (https://…#code or https://…)."
-            : "Open Hive on your Mac → Settings → Devices and copy your Cloudflare Edge pairing link (https://…#code)."
-        let a = UIAlertController(title: Link.shared.needsReconnect ? "Reconnect to Hive" : "Connect to Hive", message: msg, preferredStyle: .alert)
+        let title = Link.shared.needsReconnect ? "Reconnect to Hive" : "Pair with Hive"
+        let a = UIAlertController(title: title, message: "Paste your pairing link.", preferredStyle: .alert)
         a.addTextField { tf in
-            tf.placeholder = "https://hive-edge.your-subdomain.workers.dev#code"
+            tf.placeholder = "https://…#code"
             tf.autocorrectionType = .no; tf.autocapitalizationType = .none; tf.keyboardType = .URL
             if let clip = self.clipboardTicket() { tf.text = clip }
             else if let edge = Pairing.loadLastEdgeURL() { tf.text = edge }
@@ -384,31 +387,39 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
     private func refresh() {
         let link = Link.shared
+        let showPairUI = !link.connected && (link.pairing == nil || link.needsReconnect)
+#if !HIVE_APPSTORE
+        let hidePairOverlay = !showPairUI || previewing
+#else
+        let hidePairOverlay = !showPairUI
+#endif
+        pairOverlay.isHidden = hidePairOverlay
+        if !hidePairOverlay {
+            pairTitle.text = link.reconnectTitle
+            pairSub.text = link.reconnectGuidance
+            let showNote = !link.pairNote.isEmpty && !link.isSilentMigrationNote
+            pairStatus.isHidden = !showNote
+            pairStatus.text = showNote ? link.pairNote : nil
+            pairStatus.textColor = link.pairingInProgress ? Dashboard.accent : Dashboard.alert
+            scanBtn.isEnabled = !link.pairingInProgress
+            pasteBtn.isEnabled = !link.pairingInProgress
+        }
         let friendlyLabel: String = {
+            if !hidePairOverlay { return "" }
             guard link.connected else { return link.summary }
             let raw = link.pairing?.label ?? ""
-            return raw.isEmpty ? "Hive Connected" : raw
+            return raw.isEmpty ? "Hive" : raw
         }()
         status.text = friendlyLabel; status.textColor = link.connected ? Dashboard.faint : (link.refused ? Dashboard.alert : Dashboard.muted)
         let listening = WakeWordListener.shared.active
         voice.configuration?.image = UIImage(systemName: listening ? "mic.fill" : "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
         voice.configuration?.baseForegroundColor = listening ? Dashboard.accent : Dashboard.muted
-        let showCard = link.needsReconnect && !link.connected
-        reconnectCard.isHidden = !showCard
-        if showCard {
-            reconnectTitle.text = link.reconnectTitle
-            reconnectBody.text = link.reconnectGuidance
-            reconnectBtn.configuration?.title = link.pairing == nil && link.migrationReason == nil ? "Connect to Hive" : "Reconnect to Hive"
-        }
-        connectBtn.isHidden = link.connected || showCard
-        connectBtn.configuration?.title = link.needsReconnect ? "Reconnect to Hive" : (link.pairing == nil ? "Connect to Hive" : "Switch Server")
-        retryBtn.isHidden = !loadFailed
+        retryBtn.isHidden = !loadFailed || !hidePairOverlay
 #if !HIVE_APPSTORE
-        install.isHidden = link.update == nil; actions.isHidden = connectBtn.isHidden && retryBtn.isHidden && install.isHidden
+        install.isHidden = link.update == nil; actions.isHidden = retryBtn.isHidden && install.isHidden
         control.text = link.control; card.isHidden = link.calls != nil || link.control.isEmpty
 #else
-        actions.isHidden = connectBtn.isHidden && retryBtn.isHidden
-        editionCard.isHidden = link.pairing != nil || showCard
+        actions.isHidden = retryBtn.isHidden
 #endif
         pushIOSAppInfo()
         let becameOnline = link.connected && !lastOnline
@@ -423,9 +434,9 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loadFailed = false; retryWork?.cancel(); retryWork = nil; retryBtn.isHidden = true
 #if !HIVE_APPSTORE
-        actions.isHidden = connectBtn.isHidden && retryBtn.isHidden && install.isHidden
+        actions.isHidden = retryBtn.isHidden && install.isHidden
 #else
-        actions.isHidden = connectBtn.isHidden && retryBtn.isHidden
+        actions.isHidden = retryBtn.isHidden
 #endif
         page = "loaded \(webView.url?.host ?? "the probe's page")"
         pushIOSAppInfo()
@@ -473,8 +484,8 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     private func failed(_ e: Error) {
         if (e as NSError).code == NSURLErrorCancelled { return }
         shown = nil; loadFailed = true; page = "failed: \(e.localizedDescription)"
-        status.text = "Reconnecting to Hive… (\(e.localizedDescription))"; status.textColor = Dashboard.alert
-        retryBtn.isHidden = false; actions.isHidden = false
+        status.text = "Reconnecting…"; status.textColor = Dashboard.alert
+        retryBtn.isHidden = !pairOverlay.isHidden; actions.isHidden = retryBtn.isHidden
         retryWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.loadFailed else { return }
@@ -482,6 +493,63 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         }
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+}
+
+private final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onScanned: (String) -> Void, onPasteFallback: () -> Void
+    private let session = AVCaptureSession(), queue = DispatchQueue(label: "app.hive.qr"), hint = UILabel(), fbCard = UIView(), fbMsg = UILabel(), settingsBtn = UIButton(type: .system)
+    private var preview: AVCaptureVideoPreviewLayer?, configured = false, handled = false
+    init(onScanned: @escaping (String) -> Void, onPasteFallback: @escaping () -> Void) { self.onScanned = onScanned; self.onPasteFallback = onPasteFallback; super.init(nibName: nil, bundle: nil) }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override func viewDidLoad() {
+        super.viewDidLoad(); overrideUserInterfaceStyle = .dark; view.backgroundColor = HiveTheme.ui(HiveTheme.bgHex)
+        let title = UILabel(); title.text = "Scan QR Code"; Dashboard.label(title, 17, .semibold, HiveTheme.ui(HiveTheme.fgHex), lines: 1)
+        let close = UIButton(type: .system); Dashboard.pill(close, "Cancel", primary: false, heightInset: 7); close.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.dismiss(animated: true) }, for: .touchUpInside)
+        let header = UIStackView(arrangedSubviews: [title, UIView(), close]); header.alignment = .center
+        let box = UIView(); box.layer.cornerRadius = 20; box.layer.borderWidth = 2.5; box.layer.borderColor = HiveTheme.ui(HiveTheme.accentHex).cgColor; box.isUserInteractionEnabled = false
+        hint.text = "Point at the QR code in Settings → Devices."; Dashboard.label(hint, 14, .medium, HiveTheme.ui(HiveTheme.fgHex), center: true)
+        let pasteFooter = UIButton(type: .system); Dashboard.pill(pasteFooter, "Paste Link", primary: false, heightInset: 10); pasteFooter.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
+        let footer = UIStackView(arrangedSubviews: [hint, pasteFooter]); footer.axis = .vertical; footer.alignment = .center; footer.spacing = 14
+        Dashboard.label(fbMsg, 14.5, .regular, HiveTheme.ui(HiveTheme.mutedHex), center: true, lines: 3)
+        let fbPaste = UIButton(type: .system); Dashboard.pill(fbPaste, "Paste Link", primary: true, heightInset: 11); fbPaste.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
+        var sc = UIButton.Configuration.plain(); sc.title = "Open Settings"; sc.baseForegroundColor = HiveTheme.ui(HiveTheme.accentHex); settingsBtn.configuration = sc
+        settingsBtn.addAction(UIAction { _ in if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }, for: .touchUpInside)
+        let fbStack = UIStackView(arrangedSubviews: [fbMsg, fbPaste, settingsBtn]); fbStack.axis = .vertical; fbStack.alignment = .center; fbStack.spacing = 12
+        Dashboard.card(fbCard, fbStack, radius: 18, padV: 22, padH: 20); fbCard.isHidden = true
+        for v in [box, header, footer, fbCard] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
+        let g = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([header.topAnchor.constraint(equalTo: g.topAnchor, constant: 12), header.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 20), header.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
+            box.centerXAnchor.constraint(equalTo: view.centerXAnchor), box.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -20), box.widthAnchor.constraint(equalToConstant: 240), box.heightAnchor.constraint(equalToConstant: 240),
+            footer.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24), footer.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24), footer.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -28),
+            fbCard.centerXAnchor.constraint(equalTo: view.centerXAnchor), fbCard.centerYAnchor.constraint(equalTo: view.centerYAnchor), fbCard.widthAnchor.constraint(lessThanOrEqualToConstant: 320), fbCard.leadingAnchor.constraint(greaterThanOrEqualTo: g.leadingAnchor, constant: 24)])
+        let fail = { (m: String, cfg: Bool) in box.isHidden = true; footer.isHidden = true; self.fbMsg.text = m; self.settingsBtn.isHidden = !cfg; self.fbCard.isHidden = false }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: startSession(onFail: fail)
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in DispatchQueue.main.async { ok ? self?.startSession(onFail: fail) : fail("Camera access is off. Enable it in Settings or paste your link.", true) } }
+        default: fail("Camera access is off. Enable it in Settings or paste your link.", true)
+        }
+    }
+    override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); preview?.frame = view.bounds }
+    override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); stopSession() }
+    private func startSession(onFail: (String, Bool) -> Void) {
+        guard !configured else { queue.async { if !self.session.isRunning { self.session.startRunning() } }; return }
+        guard let dev = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: dev), session.canAddInput(input) else { return onFail("Camera unavailable. Paste your pairing link instead.", false) }
+        let out = AVCaptureMetadataOutput(); guard session.canAddOutput(out) else { return onFail("Camera unavailable. Paste your pairing link instead.", false) }
+        session.beginConfiguration(); session.addInput(input); session.addOutput(out); out.setMetadataObjectsDelegate(self, queue: .main)
+        if out.availableMetadataObjectTypes.contains(.qr) { out.metadataObjectTypes = [.qr] }; session.commitConfiguration(); configured = true
+        let l = AVCaptureVideoPreviewLayer(session: session); l.videoGravity = .resizeAspectFill; l.frame = view.bounds; view.layer.insertSublayer(l, at: 0); preview = l
+        queue.async { [weak self] in self?.session.startRunning() }
+    }
+    private func stopSession() { queue.async { [weak self] in guard let self, self.session.isRunning else { return }; self.session.stopRunning() } }
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        guard !handled else { return }
+        for obj in metadataObjects {
+            guard let code = obj as? AVMetadataMachineReadableCodeObject, code.type == .qr, let raw = code.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            if let t = Pairing.parseTicket(raw), (raw.lowercased().hasPrefix("hive://") || !t.code.isEmpty || Link.shared.hasPreservedToken) { handled = true; UINotificationFeedbackGenerator().notificationOccurred(.success); stopSession(); onScanned(raw); return }
+            hint.text = "Not a Hive pairing QR code."; hint.textColor = HiveTheme.ui(HiveTheme.alertHex)
+        }
     }
 }
 
@@ -503,13 +571,10 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     var connected: Bool { wsConnected || (httpConnected && !hostOffline && !refused) }
     var needsReconnect: Bool { migrationReason != nil || refused }
     var hasPreservedToken: Bool { Pairing.loadPreservedToken() != nil }
-    var reconnectTitle: String { migrationReason == .legacyIroh ? "Reconnect to Cloudflare Edge" : (migrationReason == .unreachableLoopback ? "Local Address Unreachable" : (refused ? "Reconnect to Hive" : "Connect to Hive")) }
-    var reconnectGuidance: String {
-        let kept = hasPreservedToken ? " Saved device credentials were preserved." : ""
-        if migrationReason == .legacyIroh { return "Hive replaced legacy peer-to-peer (iroh:) links with Cloudflare Edge HTTPS. Open Hive on your Mac → Settings → Devices, copy your Cloudflare Edge link (https://…#code), and tap below.\(kept)" }
-        if migrationReason == .unreachableLoopback { return "A local 127.0.0.1 address only works on your Mac. Open Hive on your Mac → Settings → Devices, copy your Cloudflare Edge link (https://…#code), and tap below.\(kept)" }
-        return refused ? "Your Hive Server rejected this phone’s key after an upgrade or reset. Copy a fresh Cloudflare Edge link (https://…#code) from Mac Settings → Devices." : "Open Hive on your Mac → Settings → Devices and copy your Cloudflare Edge link (https://…#code)."
-    }
+    var pairingInProgress: Bool { busy }
+    var isSilentMigrationNote: Bool { migrationReason != nil && (pairNote == "Connection expired — pair again." || pairNote == "Server unreachable — pair again.") }
+    var reconnectTitle: String { needsReconnect ? "Reconnect to Hive" : "Pair with Hive" }
+    var reconnectGuidance: String { "Open Settings → Devices on your computer." }
     var dashboardURL: URL? {
         guard let p = pairing, let base = activeBase else { return nil }
         return URL(string: "\(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/#key=\(p.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? p.token)")
@@ -580,12 +645,12 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     private func pair(ticket raw: String, redirectsLeft: Int) {
         guard !busy else { return }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if Pairing.isLegacyPeerURL(trimmed) { pairNote = "Legacy iroh/peer links are retired. Paste your Cloudflare Edge https://…#code link from Mac Settings → Devices."; changed(); return }
-        guard let t = Pairing.parseTicket(trimmed) else { pairNote = "Paste a valid Cloudflare Edge https://…#<code> link from Hive → Settings → Devices."; changed(); return }
-        guard Pairing.isUsableURL(t.url), let base = URL(string: t.url) else { pairNote = "127.0.0.1 only works on your Mac. Paste your Cloudflare Edge https://…#<code> link from Settings → Devices."; changed(); return }
+        if Pairing.isLegacyPeerURL(trimmed) { pairNote = "Link expired — scan a new QR code."; changed(); return }
+        guard let t = Pairing.parseTicket(trimmed) else { pairNote = "Invalid pairing link."; changed(); return }
+        guard Pairing.isUsableURL(t.url), let base = URL(string: t.url) else { pairNote = "Local address isn’t reachable from iPhone."; changed(); return }
         let existingTok = t.code.isEmpty ? (pairing?.token ?? Pairing.loadPreservedToken()) : nil
-        if t.code.isEmpty && existingTok == nil { pairNote = "Include the #code from Hive → Settings → Devices (https://…#code)."; changed(); return }
-        busy = true; pairNote = t.code.isEmpty ? "Reconnecting with saved credentials…" : "Connecting via HTTPS…"; changed()
+        if t.code.isEmpty && existingTok == nil { pairNote = "Link is missing a pairing code."; changed(); return }
+        busy = true; pairNote = t.code.isEmpty ? "Reconnecting…" : "Pairing…"; changed()
         var r = URLRequest(url: base.appendingPathComponent(t.code.isEmpty ? "api/login" : "api/pair/phone")); r.httpMethod = "POST"; r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let tok = existingTok { r.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization"); r.httpBody = safeJSONData(["token": tok]) }
         else { r.httpBody = safeJSONData(["code": t.code, "kind": "phone", "name": UIDevice.current.name]) }
@@ -593,11 +658,11 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         URLSession(configuration: cfg).dataTask(with: r) { [weak self] data, res, err in
             DispatchQueue.main.async {
                 guard let self else { return }; self.busy = false
-                if let err { self.pairNote = "Couldn't reach Hive Server: \(err.localizedDescription)"; self.changed(); return }
+                if let err { self.pairNote = "Couldn’t reach server: \(err.localizedDescription)"; self.changed(); return }
                 let http = res as? HTTPURLResponse, st = http?.statusCode ?? 0, obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
                 if st == 410, redirectsLeft > 0, let next = Pairing.canonicalURL(fromStatus: st, headers: http?.allHeaderFields ?? [:], body: obj, currentURL: t.url) { self.pair(ticket: t.code.isEmpty ? next : "\(next)#\(t.code)", redirectsLeft: redirectsLeft - 1); return }
                 let tok = existingTok ?? (obj["token"] as? String ?? "")
-                guard st == 200, tok.count >= 40 else { self.pairNote = t.code.isEmpty ? "Paste the full https://…#code link from Mac Settings → Devices." : ((obj["error"] as? String) ?? "Hive Server refused pairing (HTTP \(st))."); self.changed(); return }
+                guard st == 200, tok.count >= 40 else { self.pairNote = t.code.isEmpty ? "Scan a fresh QR code or paste your link." : ((obj["error"] as? String) ?? "Pairing failed (HTTP \(st))."); self.changed(); return }
                 let found = Pairing(url: Pairing.canonicalURL(fromStatus: st, headers: http?.allHeaderFields ?? [:], body: obj, currentURL: t.url) ?? t.url, token: tok)
                 found.save(); self.migrationReason = nil; self.pairNote = ""; self.adopt(found)
             }
@@ -623,7 +688,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         guard socket == nil, let p = pairing else { return }
         guard Pairing.isUsableURL(p.url), let base = p.baseURL else {
             let boot = Pairing.loadAndMigrate(); if let recovered = boot.pairing, recovered != p { adopt(recovered); return }
-            pairing = nil; migrationReason = boot.migrationReason ?? .unreachableLoopback; pairNote = boot.note ?? "Reconnect with your Cloudflare Edge HTTPS link."; changed(); return
+            pairing = nil; migrationReason = boot.migrationReason ?? .unreachableLoopback; pairNote = boot.note ?? "Pair again to reconnect."; changed(); return
         }
         activeBase = base; changed(); probeServerNow()
         if wsSession == nil { let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30; wsSession = URLSession(configuration: cfg, delegate: self, delegateQueue: .main) }
@@ -724,12 +789,11 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     private func changed() { NotificationCenter.default.post(name: Link.changed, object: nil) }
     var summary: String {
         if !pairNote.isEmpty { return pairNote }
-        if migrationReason == .legacyIroh { return "Legacy peer link retired — reconnect via Cloudflare Edge." }
-        if migrationReason == .unreachableLoopback { return "Local 127.0.0.1 unreachable — reconnect via Cloudflare Edge." }
-        guard let p = pairing else { return "Tap Connect to Hive and paste your Cloudflare Edge link from Settings → Devices." }
-        if refused { return "\(p.label) turned this phone down. Tap Reconnect to Hive with a fresh link." }
-        if hostOffline { return "Waiting for your Mac Hive to finish restarting…" }
-        return connected ? "Connected to \(p.label)." : "Connecting to \(p.label)…"
+        if migrationReason != nil { return "Connection expired — pair again." }
+        guard let p = pairing else { return "Not paired" }
+        if refused { return "Session expired — pair again." }
+        if hostOffline { return "Waiting for your computer…" }
+        return connected ? p.label : "Connecting…"
     }
 
     private func reconnect(_ ws: URLSessionWebSocketTask) {

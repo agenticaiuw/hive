@@ -43,13 +43,17 @@ struct AutopilotOverlayContent: View {
                     ], "One-time Screen Recording/Mic consent & SecurityAgent Secure Event Input remain Apple-enforced.")
                     Hair()
                     tierRow("Supervised iPhone / iPad (Optional)", "1-Time Backup & Restore", false, [
-                        "Zero-paste P2P auto-pairing, silent loopback VPN, Safari DDM AlwaysOn, live app discovery & remote wake",
-                        "Silent background OTA updates for Apple Developer-signed builds",
+                        "Zero-paste HTTPS auto-pairing (via Managed App Config), silent loopback VPN, Safari DDM AlwaysOn, live app discovery & remote wake",
+                        "Silent MDM app updates require Ad Hoc/Enterprise or App Store/TestFlight signing; Apple Development builds update via in-app 1-tap OTA.",
                     ], "Optional power tier via Apple Configurator. Free Apple IDs stay on SideStore; closed-app wake word uses Vocal Shortcuts.")
                 }
-                SectionLabel(text: "Self-Hosted Config (Zero Cloudflare)").padding(.leading, -6)
+                SectionLabel(text: "Built-In Server MDM Config (Optional)").padding(.leading, -6)
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
+                        Text("Apple allows one MDM server per device. If your iPhone/Mac is already managed by an external MDM add-on, manage it there instead of enrolling here.")
+                            .font(inter(12))
+                            .foregroundStyle(Ink.faint)
+                            .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 10) {
                             Field(prompt: "Server hostname (e.g. hive.yourdomain.com)", text: $host)
                             Field(prompt: "Apple Developer Team ID (optional)", text: $teamId).frame(width: 240)
