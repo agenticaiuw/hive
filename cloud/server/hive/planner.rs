@@ -61,16 +61,41 @@ impl Hive {
     }
 
     pub fn history(&self, query: &str, project: &str, before: i64, limit: i64) -> Vec<Value> {
-        self.db.all(
-            "select r.id,r.at,r.node,r.text,(select json_group_array(json_object('id',t.id,'title',t.title,'project',t.project,'status',t.status,'outcome',t.outcome)) from tasks t where t.request_id=r.id) as tasks \
-            from requests r where r.id<? and (instr(lower(r.text),lower(?))>0 or exists (select 1 from log l where l.request_id=r.id and l.who='owner' and instr(lower(l.text),lower(?))>0) or exists (select 1 from tasks t join log l on l.task_id=t.id where t.request_id=r.id and l.who='owner' and instr(lower(l.text),lower(?))>0)) \
-            and (?='' or exists (select 1 from tasks t where t.request_id=r.id and t.project=?)) order by r.id desc limit ?",
-            args!(before, query, query, query, project, project, limit.clamp(1, 20)),
-        ).into_iter().map(|mut r| {
-            r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
-            r["followups"] = json!(self.db.all("select id,task_id,at,text from log where request_id=? and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=? and l.who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
-            r
-        }).collect()
+        let cap = limit.clamp(1, 20) as usize;
+        let ids_col = |sql: &str, a: &[Value], col: &str| -> Vec<i64> { self.db.all(sql, a).into_iter().filter_map(|r| r[col].as_i64()).collect() };
+        let proj_ids: Option<HashSet<i64>> = (!project.is_empty()).then(|| ids_col("select distinct request_id from tasks where project=? and request_id>0 and request_id<?", args!(project, before), "request_id").into_iter().collect());
+        if proj_ids.as_ref().is_some_and(HashSet::is_empty) { return vec![]; }
+        let mut ids: Vec<i64> = if query.is_empty() {
+            proj_ids.as_ref().map(|s| s.iter().copied().collect()).unwrap_or_else(|| ids_col("select id from requests where id<? order by id desc limit ?", args!(before, cap as i64), "id"))
+        } else {
+            let mut cands: HashSet<i64> = ids_col("select id from requests where id<? and instr(lower(text),lower(?))>0 order by id desc limit 200", args!(before, query), "id").into_iter().collect();
+            cands.extend(ids_col("select distinct request_id from log where who='owner' and request_id>0 and request_id<? and instr(lower(text),lower(?))>0", args!(before, query), "request_id"));
+            let tids = ids_col("select distinct task_id from log where who='owner' and task_id>0 and instr(lower(text),lower(?))>0", args!(query), "task_id");
+            for chunk in tids.chunks(200) {
+                let sql = format!("select distinct request_id from tasks where id in ({}) and request_id>0 and request_id<?", vec!["?"; chunk.len()].join(","));
+                let mut p: Vec<Value> = chunk.iter().map(|&id| json!(id)).collect();
+                p.push(json!(before));
+                cands.extend(ids_col(&sql, &p, "request_id"));
+            }
+            if let Some(set) = &proj_ids { cands.retain(|id| set.contains(id)); }
+            cands.into_iter().collect()
+        };
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        ids.dedup();
+        let mut out = Vec::with_capacity(cap);
+        for chunk in ids.chunks(200) {
+            let need = cap - out.len();
+            if need == 0 { break; }
+            let sql = format!("select r.id,r.at,r.node,r.text,(select json_group_array(json_object('id',t.id,'title',t.title,'project',t.project,'status',t.status,'outcome',t.outcome)) from tasks t where t.request_id=r.id) as tasks from requests r where r.id in ({}) order by r.id desc limit ?", vec!["?"; chunk.len()].join(","));
+            let mut p: Vec<Value> = chunk.iter().map(|&id| json!(id)).collect();
+            p.push(json!(need as i64));
+            for mut r in self.db.all(&sql, &p) {
+                r["tasks"] = serde_json::from_str(&s(&r["tasks"])).unwrap_or(json!([]));
+                r["followups"] = json!(self.db.all("select id,task_id,at,text from log where request_id=? and who='owner' union select l.id,l.task_id,l.at,l.text from tasks t join log l on l.task_id=t.id where t.request_id=? and l.who='owner' order by id desc limit 20", args!(r["id"].clone(), r["id"].clone())));
+                out.push(r);
+            }
+        }
+        out
     }
 
     pub(crate) fn planner_input(&self, req: &Value) -> String {

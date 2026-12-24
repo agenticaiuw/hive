@@ -35,6 +35,18 @@ fn apply_tunnel_config(db: &Db, cfg: &EdgeConfig) {
     m.active = Some((cfg.worker_url.clone(), cfg.edge_token.clone(), h));
 }
 
+fn maybe_gzip_edge_res(status: u16, headers: &mut HashMap<String, String>, body: &mut Vec<u8>) {
+    if status != 200 || body.len() < 2048 || headers.contains_key("content-encoding") { return; }
+    let ct = headers.get("content-type").map(|v| v.to_ascii_lowercase()).unwrap_or_default();
+    if !(ct.starts_with("application/json") || ct.contains("+json") || ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.contains("svg")) { return; }
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 4), flate2::Compression::fast());
+    if std::io::Write::write_all(&mut enc, body).is_ok() {
+        if let Ok(gz) = enc.finish() {
+            if gz.len() + 64 < body.len() { *body = gz; headers.insert("x-hive-edge-gzip".into(), "1".into()); }
+        }
+    }
+}
+
 pub fn start_tunnel(hive: Arc<Hive>, handler: Arc<dyn Fn(Req) -> Res + Send + Sync>) {
     let id_path = hive.state.join("edge-host-id");
     let device_id = std::fs::read_to_string(&id_path).ok().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| {
@@ -46,11 +58,13 @@ pub fn start_tunnel(hive: Arc<Hive>, handler: Arc<dyn Fn(Req) -> Res + Send + Sy
         let (raw_path, qs) = r.path.split_once('?').unwrap_or((&r.path, ""));
         let query = qs.split('&').filter(|p| !p.is_empty()).map(|p| { let (k, v) = p.split_once('=').unwrap_or((p, "")); (decode(k), decode(v)) }).collect();
         let res = handler(Req { method: r.method, path: decode(raw_path), query, headers: r.headers, body: r.body, peer: "cf-edge".into() });
-        let mut headers = HashMap::with_capacity(res.headers.len() + 2);
+        let mut headers = HashMap::with_capacity(res.headers.len() + 3);
         headers.insert("content-type".into(), res.ctype);
         for (k, v) in res.headers { headers.insert(k.to_ascii_lowercase(), v); }
         headers.entry("cache-control".into()).or_insert_with(|| "no-store".into());
-        EdgeHttpRes { status: res.status, headers, body: res.body }
+        let mut body = res.body;
+        maybe_gzip_edge_res(res.status, &mut headers, &mut body);
+        EdgeHttpRes { status: res.status, headers, body }
     });
     let key = db_key(&hive.db);
     let gen = {
@@ -483,5 +497,19 @@ mod tests {
         assert!(!tunnel_online(&hive.db));
         tunnel_mgr().lock().unwrap().remove(&db_key(&hive.db));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edge_tunnel_gzips_large_compressible_responses() {
+        let raw = json!({"ok": true, "items": (0..120).map(|i| json!({"id": i, "title": format!("Item #{i}")})).collect::<Vec<_>>()}).to_string();
+        let (mut h, mut b) = (HashMap::from([("content-type".into(), "application/json".into())]), raw.as_bytes().to_vec());
+        maybe_gzip_edge_res(200, &mut h, &mut b);
+        assert!(h.get("x-hive-edge-gzip").map(String::as_str) == Some("1") && b.len() + 64 < raw.len());
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(b.as_slice()).read_to_string(&mut out).unwrap();
+        assert_eq!(out, raw);
+        let (mut sh, mut sb) = (HashMap::from([("content-type".into(), "image/png".into())]), vec![b'A'; 4096]);
+        maybe_gzip_edge_res(200, &mut sh, &mut sb);
+        assert!(!sh.contains_key("x-hive-edge-gzip") && sb.len() == 4096);
     }
 }

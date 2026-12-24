@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use crate::tools;
 mod state;
 #[cfg(test)] use state::subagent_tail_activity;
-use state::{handle_autonomy, handle_state, handle_state_popup, provider_quotas, subagent_history, task_subagents};
+use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, provider_quotas, subagent_history, task_subagents};
 
 const DASHBOARD: &str = include_str!("../../../product-design/web/index.html");
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
@@ -107,7 +107,7 @@ fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
     hive.start_phone();
     Ok((url, key))
 }
-fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(code, &e) } }
+pub(super) fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(code, &e) } }
 
 fn audit_folder(hive: &Hive, folder: &str, project: &str) -> Option<String> {
     let f = folder.trim();
@@ -630,26 +630,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Ok(v) => Res::json(&v),
             Err(e) => Res::err(if e == "No such task." { 404 } else { 400 }, &e),
         },
-        ("POST", ["api", "tasks"]) => {
-            let req_id = b["request"].as_i64().unwrap_or(0);
-            if let Some(items) = b["tasks"].as_array() {
-                let (mut ids, mut created) = (Vec::new(), Vec::new());
-                for item in items {
-                    let title = s(&item["title"]).trim().to_string();
-                    if title.is_empty() { continue; }
-                    let mut m = item.clone();
-                    for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "replaces", "depends_on"] { if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); } }
-                    if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
-                    let tid = match hive.try_add_task(req_id, &m) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
-                    ops::sync_external_folder(hive, tid, req_id);
-                    ids.push(tid); created.push(json!({"id": tid, "title": title}));
-                }
-                if ids.is_empty() { return Res::err(400, "Give at least one task with a title."); }
-                Res::json(&json!({"id": ids[0], "ids": ids, "tasks": created}))
-            } else {
-                ok_or(hive.try_add_task(req_id, &b).map(|id| { ops::sync_external_folder(hive, id, req_id); json!({"id": id}) }), 400)
-            }
-        }
+        ("GET", ["api", "owner-tasks"]) => handle_owner_tasks(hive),
+        ("POST", ["api", "tasks"]) => handle_post_tasks(hive, &b),
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
         ("POST", ["api", "tasks", _, "message"]) => {
             let tid = id(2);
@@ -719,7 +701,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             ok_or(hive.end_task(tid, &payload).map(|()| {
                 let ts = now();
                 if payload["done"] == true {
-                    hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(ts, ts, tid));
+                    hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(ts, tid));
                     hive.bump();
                 } else {
                     let (out, out_html, out_diff) = (s(&payload["outcome"]).trim().to_string(), s(&payload["outcome_html"]).trim().to_string(), s(&payload["outcome_diff"]).trim().to_string());
@@ -771,19 +753,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Err(e) => Res::err(404, &e),
         },
         ("POST", ["api", "tasks", _, "catchup", "action"]) => ok_or(crate::db::catchup_view::handle_catchup_action(hive, id(2), &b), 400),
-        ("POST", ["api", "tasks", _, "start"]) => {
-            let tid = id(2);
-            let ts = now();
-            let est = b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
-            if hive.db.get("select id from tasks where id=?", args!(tid)).is_none() { return Res::err(404, "No such task."); }
-            hive.db.run(
-                "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?",
-                args!(ts, est, est, ts, tid),
-            );
-            let _ = hive.start_now(tid);
-            hive.bump();
-            Res::json(&json!({"ok":true,"task":tid,"started_at":ts}))
-        }
+        ("POST", ["api", "tasks", _, "start"]) => handle_start_task(hive, id(2), &b),
+        ("POST", ["api", "tasks", _, "complete"]) => handle_complete_task(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("GET", ["api", "tasks", _, "context"]) => task_context(hive, id(2), req.q("q"), req.q("limit").parse().unwrap_or(8)),

@@ -377,3 +377,131 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     hive.tool_inner("end_tasks", &json!({"task":rec_id,"done":true,"outcome":"Left sidebar fixed."}), nt_aid, nt_tid).unwrap();
     assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Left sidebar fixed."})).is_ok());
 }
+
+#[test]
+fn autonomous_marketplace_discovery_install_and_use_interface() {
+    use std::io::{Read, Write};
+    let hive = make_test_hive();
+    assert!(hive.db.get("select slug from apps where slug='rich-email-editor'", &[]).is_none(), "precondition: rich-email-editor must be Discover-only");
+    let ui_schema = super::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "ui").unwrap();
+    let ui_desc = s(&ui_schema["description"]);
+    assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && ui_desc.contains("use_interface"));
+    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
+
+    let editor_html = r#"<!doctype html><meta charset="utf-8"><title>Rich Email & Newsletter Editor</title><div id="toolbar"><button data-cmd="ul">Bullets</button><button data-cmd="ol">Numbered</button></div><div id="editor" contenteditable="true"></div><script>window.hive.setState({ready:true});window.hive.action;</script>"#;
+    let bundle_json = json!({
+        "format": "hive-addon-v1",
+        "app": {
+            "slug": "rich-email-editor", "title": "Rich Email & Newsletter Editor",
+            "description": "Reusable obsidian-dark rich email and newsletter editor with bullet lists and previews.",
+            "kind": "interface", "category": "writing",
+            "tags": ["email", "newsletter", "editor", "rich-text", "bullets", "composer", "draft", "writing", "mail"],
+            "oss_engines": ["HTML5 ContentEditable", "Markdown/HTML Serializer"],
+            "author": "Hive Community", "tweakable": true, "html": editor_html
+        },
+        "rules": [], "permissions": []
+    }).to_string();
+    let bundle_sha = crate::api::hash(&bundle_json);
+    let index_json = json!({
+        "ok": true,
+        "addons": [{
+            "slug": "rich-email-editor", "title": "Rich Email & Newsletter Editor",
+            "description": "Reusable obsidian-dark rich email and newsletter editor with bullet lists and previews.",
+            "kind": "interface", "category": "writing",
+            "tags": ["email", "newsletter", "editor", "rich-text", "bullets", "composer", "draft", "writing", "mail"],
+            "oss_engines": ["HTML5 ContentEditable", "Markdown/HTML Serializer"],
+            "url": "/api/marketplace/bundles/rich-email-editor",
+            "sha256": bundle_sha, "votes": 12
+        }]
+    }).to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (idx_body, bnd_body) = (index_json.clone(), bundle_json.clone());
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = done_flag.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
+                    let _ = st.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+                    let mut buf = [0u8; 4096];
+                    let n = st.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/api/marketplace/bundles/rich-email-editor") { &bnd_body } else { &idx_body };
+                    let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = st.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    crate::edge::save_config(&hive.db, &json!({"enabled": false, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "tok"})).unwrap();
+    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Email task','mac','{}','done',?)", args!(now()));
+    let tid = hive.add_task(req_id, &json!({"title":"Email session","quote":"draft newsletter","nodes":["vm"],"mode":"direct"}));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Email session','working',?,?)", args!(tid, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+
+    // 1. Autonomous Discover suggestion on email editor / newsletter prompt.
+    let email_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Build an email editor","quote":"draft a newsletter email with bullets"}), aid, tid).unwrap())).unwrap();
+    let hint = s(&email_add["marketplace_hint"]);
+    assert!(hint.contains("Matching Marketplace Discover add-on: `rich-email-editor`") && hint.contains("ui(action=\"install_addon\", slug=\"rich-email-editor\")") && hint.contains("ui(action=\"use_interface\", slug=\"rich-email-editor\""), "expected Discover hint, got: {email_add}");
+
+    // 2. Zero false-positive suggestions on routine unrelated coding tasks.
+    let rust_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Fix Rust compiler error in parser","quote":"fix Rust compiler error in parser"}), aid, tid).unwrap())).unwrap();
+    assert!(rust_add.get("marketplace_hint").is_none(), "routine coding task must not trigger add-on suggestion: {rust_add}");
+
+    // 3. Explicit search_addons finds rich-email-editor in Discover.
+    let found: Value = serde_json::from_str(&s(&hive.tool_inner("ui", &json!({"action":"search_addons","query":"email editor"}), aid, tid).unwrap())).unwrap();
+    assert!(found["addons"].as_array().unwrap().iter().any(|a| a["slug"] == "rich-email-editor"), "search_addons must return rich-email-editor: {found}");
+
+    // 4. install_addon requires 1-click approval, executes directly with SHA-256 verification once approved, and installs into apps.
+    let inst_err = hive.tool_inner("ui", &json!({"action":"install_addon","slug":"rich-email-editor"}), aid, tid).unwrap_err();
+    assert!(inst_err.contains("Blocked one-way door") && inst_err.contains("approval="), "got: {inst_err}");
+    let apr_id = inst_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
+    assert_eq!(dec["direct_exec"], json!(true));
+    assert!(
+        hive.wait_until(4000, || hive.db.get("select slug from apps where slug='rich-email-editor'", &[])).is_some(),
+        "approved direct_exec install_addon must install rich-email-editor into apps with SHA-256 verification"
+    );
+
+    // 5. use_interface mounts the installed rich editor with pre-filled state.
+    let init_state = json!({"subject":"Launch Update","to":"team@example.org","body_md":"- First bullet\n- Second bullet"});
+    let mount = s(&hive.tool_inner("ui", &json!({"action":"use_interface","slug":"rich-email-editor","state":init_state}), aid, tid).unwrap());
+    assert!(mount.contains("rich-email-editor") && mount.contains("window.hive.action"), "got: {mount}");
+    let view_row = hive.db.get("select view_html, view_state from tasks where id=?", args!(tid)).unwrap();
+    assert!(s(&view_row["view_html"]).contains("data-cmd=\"ul\"") && s(&view_row["view_html"]).contains("Rich Email & Newsletter Editor"));
+    let vst: Value = serde_json::from_str(&s(&view_row["view_state"])).unwrap();
+    assert_eq!((&vst["subject"], &vst["to"], &vst["body_md"]), (&json!("Launch Update"), &json!("team@example.org"), &json!("- First bullet\n- Second bullet")));
+
+    // 6. Now that it's installed, future add_tasks suggests reusing the installed interface directly.
+    let reused_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Draft another newsletter email","quote":"compose newsletter email"}), aid, tid).unwrap())).unwrap();
+    assert!(s(&reused_add["marketplace_hint"]).contains("Matching installed Hive interface: `rich-email-editor`"), "expected installed hint, got: {reused_add}");
+
+    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn history_matches_request_owner_logs_project_and_cursor() {
+    let hive = make_test_hive();
+    for (id, text, proj) in [(1, "Deploy Widget alpha", "alpha"), (2, "Metrics check", "alpha"), (3, "Queue refactor", "alpha"), (4, "Worker note", "alpha"), (5, "Deploy Widget beta", "beta"), (6, "Latest general", "gamma")] {
+        hive.db.run("insert into requests(id,at,node,text) values(?,?,'mac',?)", args!(id, id * 1000, text));
+        hive.db.run("insert into tasks(id,request_id,project,title,status) values(?,?,?,?,'done')", args!(id, id, proj, format!("Task {id}")));
+    }
+    for (req_id, task_id, who, text) in [(2, 0, "owner", "Direct deploy widget"), (0, 3, "owner", "Task DEPLOY WIDGET"), (4, 4, "worker", "deploy widget worker"), (999, 0, "owner", "deploy widget orphan")] {
+        hive.db.run("insert into log(request_id,task_id,who,at,text) values(?,?,?,1,?)", args!(req_id, task_id, who, text));
+    }
+    let ids = |rows: Vec<Value>| rows.into_iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>();
+    let all = hive.history("deploy widget", "", i64::MAX, 10);
+    assert_eq!((all[1]["tasks"][0]["id"].as_i64(), all[1]["followups"][0]["task_id"].as_i64()), (Some(3), Some(3)));
+    assert_eq!((ids(all), ids(hive.history("deploy widget", "", i64::MAX, 1))), (vec![5, 3, 2, 1], vec![5]));
+    assert_eq!((ids(hive.history("DEPLOY WIDGET", "alpha", i64::MAX, 10)), ids(hive.history("deploy widget", "alpha", 3, 10))), (vec![3, 2, 1], vec![2, 1]));
+    assert_eq!((ids(hive.history("", "", i64::MAX, 3)), ids(hive.history("", "alpha", 4, 10))), (vec![6, 5, 4], vec![3, 2, 1]));
+    assert!(hive.history("absent", "", i64::MAX, 10).is_empty() && hive.history("deploy widget", "gamma", i64::MAX, 10).is_empty());
+}

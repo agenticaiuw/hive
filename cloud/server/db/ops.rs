@@ -721,7 +721,9 @@ pub fn publish_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
 /// Collective wisdom first: entries whose name, tags, category or engines match the query outrank a mention in the
 /// description, and community votes order the rest. Each entry comes back with its full metadata.
 pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
-    let terms: Vec<String> = query.to_ascii_lowercase().split_whitespace().map(String::from).collect();
+    let terms: Vec<String> = query.to_ascii_lowercase().split_whitespace()
+        .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-').to_string())
+        .filter(|t| !t.is_empty()).collect();
     let text = |it: &Value, keys: &[&str]| keys.iter().map(|k| it[*k].to_string()).collect::<String>().to_ascii_lowercase();
     let mut ranked: Vec<(i64, i64, Value)> = items
         .into_iter()
@@ -736,6 +738,70 @@ pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
         .collect();
     ranked.sort_by_key(|(hits, votes, _)| std::cmp::Reverse((*hits, *votes)));
     ranked.into_iter().map(|r| r.2).collect()
+}
+
+fn cached_marketplace_index(hive: &Hive) -> Vec<Value> {
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool, Vec<Value>)>>> = OnceLock::new();
+    let regs = marketplace_urls(hive);
+    let mut out = if regs.is_empty() { Vec::new() } else {
+        let (key, cache) = (regs.join("|"), CACHE.get_or_init(|| Mutex::new(HashMap::new())));
+        let cached = cache.lock().unwrap().get(&key).and_then(|(at, ok, v)| (at.elapsed() < Duration::from_secs(if *ok { 60 } else { 15 })).then(|| v.clone()));
+        if let Some(v) = cached { v } else {
+            let (mut fetched, mut seen, mut any_ok) = (Vec::new(), HashSet::new(), false);
+            for reg_url in &regs {
+                if let Some(v) = ureq::get(reg_url).timeout(Duration::from_millis(1200)).call().ok().and_then(|r| r.into_string().ok()).and_then(|b| serde_json::from_str::<Value>(&b).ok()) {
+                    any_ok = true;
+                    for mut it in v["addons"].as_array().cloned().or_else(|| v.as_array().cloned()).unwrap_or_default() {
+                        let slug = s(&it["slug"]).trim().to_ascii_lowercase();
+                        if slug.is_empty() || !seen.insert(slug) { continue; }
+                        if let Some(u) = it["url"].as_str().filter(|x| !x.trim().is_empty()) { it["url"] = json!(crate::db::builtin_apps::resolve_registry_url(reg_url, u)); }
+                        if s(&it["registry"]).is_empty() { it["registry"] = json!(reg_url); }
+                        fetched.push(it);
+                    }
+                }
+            }
+            let mut g = cache.lock().unwrap();
+            let final_v = if any_ok || !g.contains_key(&key) { fetched } else { g.get(&key).map(|e| e.2.clone()).unwrap_or_default() };
+            g.insert(key, (Instant::now(), any_ok, final_v.clone()));
+            final_v
+        }
+    };
+    let mut seen: HashSet<String> = out.iter().map(|it| s(&it["slug"]).trim().to_ascii_lowercase()).collect();
+    for b in crate::db::builtin_apps::discover_catalog(hive.repo.as_deref()) { let slug = s(&b["slug"]).trim().to_ascii_lowercase(); if !slug.is_empty() && seen.insert(slug) { out.push(b); } }
+    out
+}
+
+/// Fast, principled Marketplace discovery helper for `add_tasks`: extracts salient domain terms,
+/// matches installed apps and the cached/live Marketplace index, and returns at most 2 high-precision hints.
+pub fn suggest_matching_addons(hive: &Hive, texts: &[String]) -> Vec<String> {
+    const STOP: &[&str] = &["the","and","for","with","this","that","from","into","have","your","need","want","make","build","create","fix","bug","error","test","tests","add","update","edit","file","files","code","change","check","run","use","using","help","please","just","like","can","you","our","all","new","get","set","let","put","show","open","work","task","app","tool","rust","python","swift","script","compiler","parser","function","module","server","client","api","json","html","css","repo","git","branch","commit","push","pull","merge","issue","line","lines","log","logs","data","type","value","name","list","item","items","mode","view","page","panel","button","click","bar","tab","window","user","owner","agent","hive","local","remote","about","also","then","when","what","how","why","should","would","could","before","after","more","some","only","very","still","already","prompt"];
+    let tok = |raw: &str| -> Vec<String> { raw.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 3).map(String::from).collect() };
+    fn sing(w: &str) -> &str { if w.len() >= 5 && !w.ends_with("ss") { w.strip_suffix('s').unwrap_or(w) } else { w } }
+    let hit = |q: &str, c: &str| q == c || sing(q) == sing(c) || (q.len() >= 6 && c.len() >= 6 && q.as_bytes()[..6] == c.as_bytes()[..6]);
+    let mut q_terms = Vec::new();
+    for t in texts { for w in tok(t) { if !STOP.contains(&w.as_str()) && !q_terms.contains(&w) { q_terms.push(w); } } }
+    if q_terms.is_empty() { return Vec::new(); }
+    let installed = list_apps(hive);
+    let inst_slugs: HashSet<String> = installed.iter().map(|a| s(&a["slug"]).trim().to_ascii_lowercase()).collect();
+    let (mut cands, mut seen) = (installed, inst_slugs.clone());
+    for it in cached_marketplace_index(hive) { let slug = s(&it["slug"]).trim().to_ascii_lowercase(); if !slug.is_empty() && seen.insert(slug) { cands.push(it); } }
+    let mut scored: Vec<(i64, usize, i64, bool, String, String)> = cands.into_iter().filter_map(|it| {
+        let slug = s(&it["slug"]).trim().to_string();
+        if slug.is_empty() || slug == "parakeet-voice" || s(&it["kind"]).eq_ignore_ascii_case("system") { return None; }
+        let title = { let t = s(&it["title"]).trim().to_string(); if t.is_empty() { slug.clone() } else { t } };
+        let (st_t, tg_t, ds_t) = (tok(&format!("{slug} {title}")), tok(&format!("{} {} {}", it["tags"], s(&it["category"]), it["oss_engines"])), tok(&s(&it["description"])));
+        let (mut st_h, mut tg_h, mut ds_h) = (0usize, 0usize, 0usize);
+        for q in &q_terms { if st_t.iter().any(|c| hit(q, c)) { st_h += 1; } else if tg_t.iter().any(|c| hit(q, c)) { tg_h += 1; } else if ds_t.iter().any(|c| hit(q, c)) { ds_h += 1; } }
+        let (hi_h, score) = (st_h + tg_h, (st_h * 4 + tg_h * 3 + ds_h) as i64);
+        (hi_h >= 2 || (st_h >= 1 && score >= 6)).then(|| (score, hi_h, it["votes"].as_i64().unwrap_or(0), inst_slugs.contains(&slug.to_ascii_lowercase()), slug, title))
+    }).collect();
+    scored.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+    scored.into_iter().take(2).map(|(_, _, _, is_inst, slug, title)| if is_inst {
+        format!("Matching installed Hive interface: `{slug}` ({title}) — reuse via ui(action=\"use_interface\", slug=\"{slug}\", state=...) instead of hand-coding a custom UI.")
+    } else {
+        format!("Matching Marketplace Discover add-on: `{slug}` ({title}) — install via ui(action=\"install_addon\", slug=\"{slug}\") then mount with ui(action=\"use_interface\", slug=\"{slug}\", state=...) instead of hand-coding a custom UI.")
+    }).collect()
 }
 
 fn parakeet_html() -> &'static str {

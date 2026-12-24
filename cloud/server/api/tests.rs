@@ -1232,34 +1232,19 @@ fn state_marks_incremental_index_checklist_subtasks_as_system_service() {
 fn state_nests_monitor_tasks_under_parent_via_monitor_task_context() {
     let (hive, state) = test_hive("monitor-nesting", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
-    let get_j = |path: &str, q: &[(&str, &str)]| -> Value {
-        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], b"", "127.0.0.1"));
-        assert_eq!(r.status, 200);
-        serde_json::from_slice(&r.body).unwrap()
-    };
+    let get_j = |path: &str, q: &[(&str, &str)]| -> Value { let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], b"", "127.0.0.1")); assert_eq!(r.status, 200); serde_json::from_slice(&r.body).unwrap() };
     let ts = crate::db::now();
     let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Build demo app','{}','direct','')", args!(ts));
     let parent_tid = hive.add_task(p_req, &json!({"title":"Demo worker session","project":"demo-app","status":"needs"}));
     hive.db.run("update tasks set status='needs', why='Paused', need='Confirm next step', updated=? where id=?", args!(ts, parent_tid));
-    let mon_req = hive.db.run(
-        "insert into requests(at,node,agent,text,context,status,reply) values(?,?,'','Watchdog check-in',?,'planned','')",
-        args!(ts, format!("monitor:#{parent_tid}"), json!({"monitor_task": parent_tid, "reason": "needs"}).to_string()),
-    );
+    let mon_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'','Watchdog check-in',?,'planned','')", args!(ts, format!("monitor:#{parent_tid}"), json!({"monitor_task": parent_tid, "reason": "needs"}).to_string()));
     let mon_tid = hive.add_task(mon_req, &json!({"title":"Demo worker session","project":"demo-app","status":"working"}));
     hive.db.run("update tasks set status='working', updated=? where id=?", args!(ts, mon_tid));
-
-    let st = get_j("/api/state", &[]);
-    let tasks = st["tasks"].as_array().unwrap();
-    assert_eq!(tasks.iter().find(|t| t["id"] == parent_tid).unwrap()["parent_task_id"], json!(0));
-    assert_eq!(tasks.iter().find(|t| t["id"] == mon_tid).unwrap()["parent_task_id"], json!(parent_tid));
-
-    let pop = get_j("/api/state", &[("view", "popup")]);
-    let pop_tasks = pop["tasks"].as_array().unwrap();
-    assert!(pop_tasks.iter().any(|t| t["id"] == parent_tid), "parent should appear in popup");
-    assert!(!pop_tasks.iter().any(|t| t["id"] == mon_tid), "monitor helper must not duplicate as top-level popup session: {pop_tasks:?}");
-
-    let detail = get_j(&format!("/api/tasks/{parent_tid}"), &[]);
-    assert!(detail["subagents"].as_array().unwrap().iter().any(|x| x["kind"] == "child_task" && x["task_id"] == mon_tid));
+    let tasks = get_j("/api/state", &[])["tasks"].as_array().unwrap().clone();
+    assert_eq!((&tasks.iter().find(|t| t["id"] == parent_tid).unwrap()["parent_task_id"], &tasks.iter().find(|t| t["id"] == mon_tid).unwrap()["parent_task_id"]), (&json!(0), &json!(parent_tid)));
+    let pop_tasks = get_j("/api/state", &[("view", "popup")])["tasks"].as_array().unwrap().clone();
+    assert!(pop_tasks.iter().any(|t| t["id"] == parent_tid) && !pop_tasks.iter().any(|t| t["id"] == mon_tid), "monitor helper must not duplicate in popup: {pop_tasks:?}");
+    assert!(get_j(&format!("/api/tasks/{parent_tid}"), &[])["subagents"].as_array().unwrap().iter().any(|x| x["kind"] == "child_task" && x["task_id"] == mon_tid));
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -1274,36 +1259,19 @@ fn orphaned_working_worker_and_null_thread_resume_reconcile_cleanly() {
     let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Demo worker','Run demo job','[\"vm\"]','normal','working',?,'Running',?,?,'direct')", args!(req_id, aid, stale, stale));
     hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
     let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Verify demo step','step','[\"vm\"]','normal','working',?,'Running',?,?,'checklist')", args!(req_id, aid, stale, crate::db::now()));
-    // External session with NULL thread must not be spawned by resume_working or paused as an orphaned managed worker.
     let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(0,'claude','external','claude:ext-1','working',NULL,?,?)", args!(stale, stale));
     let ext_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(0,'demo-app','External CLI','cli','[\"mac\"]','normal','working',?,'Active',?,?,'external')", args!(ext_aid, stale, stale));
     hive.db.run("update agents set task_id=? where id=?", args!(ext_tid, ext_aid));
-
-    // 1. Startup resume_working recovers working managed workers even when thread IS NULL.
     hive.resume_working();
-    let resumed_logs = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid));
-    assert!(resumed_logs.iter().any(|r| s(&r["text"]).contains("Hive restarted while you were working")), "thread=NULL worker must be resumed on startup: {resumed_logs:?}");
-    assert!(hive.db.all("select text from log where agent_id=? and who='model input'", args!(ext_aid)).is_empty(), "external session must not be resumed by resume_working");
-
-    // 2. First orphan tick auto-resumes once via spawn_turn when worker is stale (>2m) and absent from hive.running.
+    assert!(hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid)).iter().any(|r| s(&r["text"]).contains("Hive restarted while you were working")) && hive.db.all("select text from log where agent_id=? and who='model input'", args!(ext_aid)).is_empty());
     hive.db.run("update tasks set updated=? where id=?", args!(stale, tid));
     hive.tick();
-    let rec_logs = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid));
-    assert!(rec_logs.iter().any(|r| s(&r["text"]).contains("Hive recovered this session after an unexpected worker interruption")), "first orphan tick must auto-resume once: {rec_logs:?}");
-    assert_eq!(hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"], "working");
-
-    // 3. Second orphan tick pauses cleanly (needs + agent idle + checklist subtasks idle) instead of looping forever.
+    assert!(hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(aid, tid)).iter().any(|r| s(&r["text"]).contains("Hive recovered this session after an unexpected worker interruption")) && hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"] == "working");
     hive.db.run("update tasks set updated=? where id=?", args!(stale, tid));
     hive.tick();
     let t_after = hive.db.get("select status, needs_is_error, why, need from tasks where id=?", args!(tid)).unwrap();
-    assert_eq!(t_after["status"], "needs");
-    assert_eq!(t_after["needs_is_error"], 1);
-    assert_eq!(t_after["why"], "Worker stopped unexpectedly and is no longer running.");
-    assert_eq!(t_after["need"], "Reply to resume or drop this session.");
-    assert_eq!(hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"], "idle");
-    assert_eq!(hive.db.get("select status from tasks where id=?", args!(ck_tid)).unwrap()["status"], "idle", "working checklist subtasks must be idled when orphaned worker pauses");
-
-    // 4. Orphaned checklist subtasks whose agent's primary task is already terminal/paused reconcile to idle.
+    assert_eq!((&t_after["status"], &t_after["needs_is_error"], &t_after["why"], &t_after["need"]), (&json!("needs"), &json!(1), &json!("Worker stopped unexpectedly and is no longer running."), &json!("Reply to resume or drop this session.")));
+    assert_eq!((&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"], &hive.db.get("select status from tasks where id=?", args!(ck_tid)).unwrap()["status"]), (&json!("idle"), &json!("idle")));
     let done_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Finished worker','done',?,?)", args!(stale, stale));
     let done_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Finished root','done','[\"vm\"]','normal','done',?,?,?,'direct')", args!(done_aid, stale, stale));
     hive.db.run("update agents set task_id=? where id=?", args!(done_tid, done_aid));
@@ -1320,21 +1288,13 @@ fn subagent_handoff_preserves_parent_needs_and_idle_agent_rebinds_root_task() {
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','App audit','idle',?,?)", args!(ts, ts));
     let root_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,why,need,progress,at,updated,mode) values(0,'demo-app','Fix release','fix','[\"vm\"]','normal','needs',?,'Verified blockers','Choose release strategy','[blocked] Choose release strategy',?,?,'direct')", args!(aid, ts, ts));
     let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Checklist step','step','[\"vm\"]','normal','idle',?,?,?,'checklist')", args!(aid, ts, ts));
-    // Agent task_id points to checklist subtask while root task is awaiting owner input (`needs`).
     hive.db.run("update agents set task_id=? where id=?", args!(ck_tid, aid));
-
-    // 1. Subagent handoff must log the completion without wiping parent's `needs`, `why`, or `need` or dropping it to `queued`.
     hive.message_task(root_tid, 0, "Subagent #99 finished: Full Safari audit done", "handoff").unwrap();
     let after_handoff = hive.db.get("select status, why, need from tasks where id=?", args!(root_tid)).unwrap();
     assert_eq!((&after_handoff["status"], &after_handoff["why"], &after_handoff["need"]), (&json!("needs"), &json!("Verified blockers"), &json!("Choose release strategy")));
     assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(root_tid)).iter().any(|r| s(&r["text"]).contains("Full Safari audit done")));
-
-    // 2. Owner reply to root_tid while idle agent's task_id points at checklist subtask must rebind agent.task_id and resume (not trap in `queued`).
     hive.message_task(root_tid, 0, "Go with option 1", "owner").unwrap();
-    assert_eq!(hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"], "working");
-    assert_eq!(hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"], root_tid);
-
-    // 3. Any stale unscheduled `queued` task whose agent is idle (even when a.task_id != t.id) reconciles to `idle`.
+    assert_eq!((&hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"], &hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"]), (&json!("working"), &json!(root_tid)));
     let idle_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Idle worker','idle',?,?)", args!(ts, ts));
     let idle_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Idle checklist','step','[\"vm\"]','normal','idle',?,?,?,'checklist')", args!(idle_aid, ts, ts));
     let q_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo-app','Stuck queued','q','[\"vm\"]','normal','queued',?,?,?,'direct')", args!(idle_aid, ts, ts));
@@ -1421,38 +1381,23 @@ fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
 fn external_approval_endpoint_creates_dedups_polls_decides_and_honors_policies() {
     let (hive, state) = test_hive("ext-approvals", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
-    let call = |m: &str, p: &str, body: Value| {
-        let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
-        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1"));
-        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
-    };
+    let call = |m: &str, p: &str, body: Value| { let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() }; let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1")); (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null)) };
     let tid = hive.add_task(0, &json!({"title":"Ext Approve Test","quote":"Test","mode":"external","agent":"antigravity:ext-apr-sess"}));
     assert!(tid > 0);
-    let payload = json!({
-        "session": "ext-apr-sess",
-        "tool": "shell",
-        "action": "destructive_shell",
-        "summary": "Delete /important-dir permanently",
-        "detail": "rm -rf /important-dir",
-        "payload_hash": "hash-ext-1"
-    });
+    let payload = json!({"session":"ext-apr-sess","tool":"shell","action":"destructive_shell","summary":"Delete /important-dir permanently","detail":"rm -rf /important-dir","payload_hash":"hash-ext-1"});
     let (st1, a1) = call("POST", "/api/approvals", payload.clone());
     assert_eq!((st1, a1["status"].clone(), a1["tool"].clone(), a1["task_id"].as_i64()), (200, json!("pending"), json!("mac_shell"), Some(tid)));
     let apr_id = s(&a1["id"]);
-    let (st2, a2) = call("POST", "/api/approvals", payload.clone());
+    let (st2, a2) = call("POST", "/api/approvals", payload);
     assert_eq!((st2, s(&a2["id"])), (200, apr_id.clone()));
     hive.reconcile_statuses();
-    let (st_get, polled) = call("GET", &format!("/api/approvals/{apr_id}"), Value::Null);
-    assert_eq!((st_get, polled["status"].clone()), (200, json!("pending")));
-    let (st_den, _) = call("POST", &format!("/api/approvals/{apr_id}/decide"), json!({"action":"deny","comment":"Use Trash instead"}));
-    assert_eq!(st_den, 200);
+    assert_eq!(call("GET", &format!("/api/approvals/{apr_id}"), Value::Null).1["status"], json!("pending"));
+    assert_eq!(call("POST", &format!("/api/approvals/{apr_id}/decide"), json!({"action":"deny","comment":"Use Trash instead"})).0, 200);
     let (st_get2, polled2) = call("GET", &format!("/api/approvals/{apr_id}"), Value::Null);
     assert_eq!((st_get2, polled2["status"].clone(), polled2["comment"].clone()), (200, json!("denied"), json!("Use Trash instead")));
-    let (st_pol, _) = call("POST", "/api/approvals/policy", json!({"tool":"mac_shell","action":"restart_hive","allow":true}));
-    assert_eq!(st_pol, 200);
+    assert_eq!(call("POST", "/api/approvals/policy", json!({"tool":"mac_shell","action":"restart_hive","allow":true})).0, 200);
     let (st_auto, auto_v) = call("POST", "/api/approvals", json!({"session":"antigravity:ext-apr-sess","tool":"shell","action":"restart_hive","summary":"Restart Hive","detail":"sh package.sh mac-install","payload_hash":"hash-restart"}));
-    assert_eq!((st_auto, auto_v["status"].clone(), auto_v["always_allowed"].clone()), (200, json!("approved"), json!(true)));
-    assert_eq!(call("GET", "/api/approvals/apr-missing", Value::Null).0, 404);
+    assert_eq!((st_auto, auto_v["status"].clone(), auto_v["always_allowed"].clone(), call("GET", "/api/approvals/apr-missing", Value::Null).0), (200, json!("approved"), json!(true), 404));
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -1460,19 +1405,10 @@ fn external_approval_endpoint_creates_dedups_polls_decides_and_honors_policies()
 fn external_end_endpoint_enforces_pause_options_saves_outcome_and_falls_back_to_agent_log() {
     let (hive, state) = test_hive("pause-parity", true);
     let auth = format!("Bearer {}", new_token(&hive, "test"));
-    let call = |m: &str, p: &str, body: Value| {
-        let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
-        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1"));
-        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
-    };
-    let (t1, t2, t3) = (
-        hive.add_task(0, &json!({"title":"Proposal review","mode":"external","agent":"antigravity:p-parity"})),
-        hive.add_task(0, &json!({"title":"Prereq build","mode":"external","agent":"antigravity:p-parity"})),
-        hive.add_task(0, &json!({"title":"Downstream task","mode":"external","agent":"antigravity:p-parity"})),
-    );
+    let call = |m: &str, p: &str, body: Value| { let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() }; let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1")); (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null)) };
+    let (t1, t2, t3) = (hive.add_task(0, &json!({"title":"Proposal review","mode":"external","agent":"antigravity:p-parity"})), hive.add_task(0, &json!({"title":"Prereq build","mode":"external","agent":"antigravity:p-parity"})), hive.add_task(0, &json!({"title":"Downstream task","mode":"external","agent":"antigravity:p-parity"})));
     let (st_bad, err_bad) = call("POST", &format!("/api/tasks/{t1}/end"), json!({"done":false,"why":"Need sign-off","need":"Approve plan?"}));
-    assert_eq!(st_bad, 400);
-    assert!(s(&err_bad["error"]).contains("clickable options") && s(&err_bad["error"]).contains("outcome"));
+    assert!(st_bad == 400 && s(&err_bad["error"]).contains("clickable options") && s(&err_bad["error"]).contains("outcome"));
     let full_plan = format!("## Proposal Plan\n\n{}", "Detailed migration step and verification checklist. ".repeat(70).trim());
     assert_eq!(call("POST", &format!("/api/tasks/{t1}/end"), json!({"done":false,"why":"Ready for review","need":"Approve plan?","outcome":full_plan,"options":[{"label":"Approve & proceed"},{"label":"Adjust scope"}]})).0, 200);
     let (st_out, out_v) = call("GET", &format!("/api/tasks/{t1}/outcome"), Value::Null);
@@ -1485,5 +1421,57 @@ fn external_end_endpoint_enforces_pause_options_saves_outcome_and_falls_back_to_
     let long_log = format!("## Legacy Full Proposal\n\n{}", "Complete plan detail line for owner review. ".repeat(75).trim());
     hive.log(aid, legacy, 0, "agent", &long_log);
     assert_eq!(s(&call("GET", &format!("/api/tasks/{legacy}/outcome"), Value::Null).1["outcome"]), long_log);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
+    let (hive, state) = test_hive("unified-task-graph", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Value| { let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() }; let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1")); (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null)) };
+    let (s_a, v_a) = call("POST", "/api/tasks", json!({"title":"Draft release notes","mode":"external","agent":"antigravity:g1","project":"demo-graph","estimated_mins":10}));
+    let (tid_a, (s_b, v_b)) = (v_a["id"].as_i64().unwrap(), call("POST", "/api/tasks", json!({"title":"Review release notes","assignee":"owner","estimated_mins":20,"due_at":"2026-12-28T17:00:00Z","depends_on":[v_a["id"]],"project":"demo-graph"})));
+    let (tid_b, (s_c, v_c)) = (v_b["id"].as_i64().unwrap(), call("POST", "/api/tasks", json!({"title":"Publish release","assignee":"agent","depends_on":[v_b["id"]],"project":"demo-graph"})));
+    let tid_c = v_c["id"].as_i64().unwrap();
+    assert_eq!((s_a, s_b, s_c), (200, 200, 200));
+    let b0 = hive.db.get("select status, assignee, agent_id, estimated_mins, due_at, started_at from tasks where id=?", args!(tid_b)).unwrap();
+    assert_eq!((s(&b0["status"]), s(&b0["assignee"]), b0["agent_id"].is_null(), b0["estimated_mins"].as_i64(), b0["due_at"].as_i64().unwrap_or(0) > 0, b0["started_at"].as_i64()), ("waiting_on".into(), "owner".into(), true, Some(20), true, Some(0)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "waiting_on");
+    let ot0 = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().clone();
+    let ot0_b = ot0.iter().find(|t| t["id"] == tid_b).unwrap();
+    assert_eq!((&ot0_b["unblocked"], &ot0_b["estimated_mins"], &ot0_b["depends_on"], &ot0_b["project"], &ot0_b["has_view"]), (&json!(false), &json!(20), &json!([tid_a]), &json!("demo-graph"), &json!(false)));
+    assert!(crate::db::life_os::planner_state(&hive)["owner_tasks"].as_array().unwrap().iter().all(|t| t["task_id"] != tid_b));
+    assert_eq!(call("POST", &format!("/api/tasks/{tid_a}/end"), json!({"done":true,"outcome":"Draft complete"})).0, 200);
+    let a_done = hive.db.get("select status, started_at, completed_at from tasks where id=?", args!(tid_a)).unwrap();
+    assert!(s(&a_done["status"]) == "done" && a_done["started_at"].as_i64().unwrap_or(0) > 0 && a_done["completed_at"].as_i64().unwrap_or(0) > 0);
+    hive.tick();
+    let b1 = hive.db.get("select status, agent_id from tasks where id=?", args!(tid_b)).unwrap();
+    assert_eq!((s(&b1["status"]), b1["agent_id"].is_null()), ("open".into(), true));
+    let ot1_b = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
+    assert_eq!((&ot1_b["status"], &ot1_b["unblocked"], &ot1_b["estimated_mins"]), (&json!("open"), &json!(true), &json!(20)));
+    assert!(crate::db::life_os::planner_state(&hive)["owner_tasks"].as_array().unwrap().iter().any(|t| t["task_id"] == tid_b && t["estimated_mins"] == 20));
+    let st_b = call("GET", "/api/state", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
+    let out_b = call("GET", &format!("/api/tasks/{tid_b}/outcome"), Value::Null).1;
+    assert_eq!((&st_b["assignee"], st_b["due_at"].as_i64().unwrap_or(0) > 0, &out_b["assignee"], out_b["due_at"].as_i64().unwrap_or(0) > 0), (&json!("owner"), true, &json!("owner"), true));
+    let (sc_b, comp_b) = call("POST", &format!("/api/tasks/{tid_b}/complete"), json!({"outcome":"Approved release notes"}));
+    assert_eq!((sc_b, &comp_b["ok"], &comp_b["id"], &comp_b["unblocked"]), (200, &json!(true), &json!(tid_b), &json!([tid_c])));
+    let b2 = hive.db.get("select status, completed_at, reviewed_at from tasks where id=?", args!(tid_b)).unwrap();
+    assert!(s(&b2["status"]) == "done" && b2["completed_at"].as_i64().unwrap_or(0) > 0 && b2["reviewed_at"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_c)).unwrap()["status"]), "open");
+    assert!(hive.db.get("select 1 from log where task_id=? and who='tool-item' and text like '%complete_task%'", args!(tid_b)).is_some());
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Timing','working',1,1)", &[]);
+    let root = hive.add_task(0, &json!({"title":"Timing Root","mode":"direct"}));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
+    let ck_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Human check","assignee":"owner","estimated_mins":15},{"title":"Follow-up step","after":0}]}), aid, root).unwrap())).unwrap();
+    let (ck_o, ck_a) = (ck_add["tasks"][0]["id"].as_i64().unwrap(), ck_add["tasks"][1]["id"].as_i64().unwrap());
+    assert_eq!((&ck_add["tasks"][0]["status"], hive.db.get("select started_at from tasks where id=?", args!(ck_o)).unwrap()["started_at"].as_i64()), (&json!("open"), Some(0)));
+    let started_v: Value = serde_json::from_str(&s(&hive.tool_inner("start_tasks", &json!({"task":ck_o,"estimated_mins":25}), aid, root).unwrap())).unwrap();
+    assert!(started_v["started"][0]["started_at"].as_i64().unwrap_or(0) > 0 && started_v["started"][0]["estimated_mins"] == 25);
+    let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified by owner"}), aid, root).unwrap();
+    let ck_done = hive.db.get("select started_at, completed_at from tasks where id=?", args!(ck_o)).unwrap();
+    assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "working");
+    let (_, mkt_res) = call("POST", "/api/tasks", json!({"title":"Trim video clips in media studio","quote":"trim video and edit audio clips"}));
+    let (_, rust_res) = call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"}));
+    assert!(s(&mkt_res["marketplace_hint"]).contains("media-studio") && rust_res.get("marketplace_hint").is_none());
     std::fs::remove_dir_all(state).ok();
 }

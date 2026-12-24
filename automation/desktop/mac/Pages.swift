@@ -182,22 +182,34 @@ struct AgentsPage: View {
     static func isReviewablePending(_ t: TaskItem) -> Bool {
         (t.status == "idle" || t.status == "open" || t.status == "waiting_on" || t.status == "queued") && !isScheduled(t)
     }
-    static func homeGroups(_ sessions: [BoardSession]) -> (needs: [BoardSession], working: [BoardSession], readyToReview: [BoardSession], pinned: [BoardSession], scheduled: [BoardSession], paused: [BoardSession], archivedDone: [BoardSession]) {
-        var needs: [BoardSession] = [], working: [BoardSession] = [], ready: [BoardSession] = [], pinned: [BoardSession] = [], sched: [BoardSession] = [], paused: [BoardSession] = [], done: [BoardSession] = []
+    static func homeGroups(_ sessions: [BoardSession]) -> (agents: [BoardSession], scheduled: [BoardSession], paused: [BoardSession], archivedDone: [BoardSession]) {
+        var agents: [BoardSession] = [], sched: [BoardSession] = [], paused: [BoardSession] = [], done: [BoardSession] = []
         for sess in sessions {
             let t = sess.focus
-            if t.status == "needs" { needs.append(sess); continue }
-            if t.isBackgroundService { continue }
-            if t.status == "working" { working.append(sess) }
-            else if t.status == "done" {
-                if !isSessionReviewed(t) { ready.append(sess) } else if sess.pinned { pinned.append(sess) } else { done.append(sess) }
+            if t.isBackgroundService && t.status != "needs" { continue }
+            if t.status == "needs" || t.status == "working" || sess.pinned || sess.hasUnread {
+                agents.append(sess)
+            } else if t.status == "done" {
+                done.append(sess)
             } else if IdeStore.pending.contains(t.status) {
-                if isScheduled(t) { sched.append(sess) }
-                else if isReviewablePending(t) && !isSessionReviewed(t) { ready.append(sess) }
-                else if sess.pinned { pinned.append(sess) } else { paused.append(sess) }
-            } else if sess.pinned { pinned.append(sess) }
+                if isScheduled(t) { sched.append(sess) } else { paused.append(sess) }
+            }
         }
-        return (needs, working, ready, pinned, sched, paused, done)
+        func rank(_ s: BoardSession) -> Int {
+            if s.pinned { return 0 }
+            if s.focus.status == "needs" { return 1 }
+            if s.focus.status == "working" { return 2 }
+            return 3
+        }
+        agents.sort { a, b in
+            let ra = rank(a), rb = rank(b)
+            if ra != rb { return ra < rb }
+            let ua = a.tasks.map(\.updated).max() ?? a.focus.updated
+            let ub = b.tasks.map(\.updated).max() ?? b.focus.updated
+            if ua != ub { return ua > ub }
+            return a.focus.id > b.focus.id
+        }
+        return (agents, sched, paused, done)
     }
     private func scheduleLabel(_ t: TaskItem) -> String {
         let p = t.progress.replacingOccurrences(of: #"^\[(?:scheduled|queued)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,8 +226,7 @@ struct AgentsPage: View {
     }
     var body: some View {
         let g = Self.homeGroups(HomeComposer.visibleSessions(s.sessions))
-        let needs = g.needs, working = g.working, readyToReview = g.readyToReview, pinnedAgents = g.pinned
-        let scheduled = g.scheduled, paused = g.paused, archivedDone = g.archivedDone
+        let agents = g.agents, scheduled = g.scheduled, paused = g.paused, archivedDone = g.archivedDone
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HomeComposer(s: s)
@@ -237,29 +248,19 @@ struct AgentsPage: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                     .padding(.top, 4)
                 }
-                if !s.approvals.isEmpty || !needs.isEmpty {
-                    SectionLabel(text: "Ready for you")
+                if !s.approvals.isEmpty {
                     ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
-                    ForEach(needs) { agentRow($0.focus) }
                 }
                 lifePlanCard
-                if !working.isEmpty {
-                    SectionLabel(text: "Active Now")
-                    ForEach(working) { agentRow($0.focus) }
-                }
-                if !readyToReview.isEmpty {
-                    SectionLabel(text: "Ready to Review")
-                    ForEach(readyToReview) { agentRow($0.focus, review: true) }
-                }
-                if !pinnedAgents.isEmpty {
-                    SectionLabel(text: "Pinned Agents")
-                    ForEach(pinnedAgents) { pinnedRow($0.focus) }
+                if !agents.isEmpty {
+                    SectionLabel(text: "Agents")
+                    ForEach(agents) { agentRow($0) }
                 }
                 if !s.alwaysOnAgents.isEmpty {
                     SectionLabel(text: "Always-On Agents")
                     systemServices
                 }
-                if s.approvals.isEmpty && needs.isEmpty && working.isEmpty && readyToReview.isEmpty && pinnedAgents.isEmpty && s.alwaysOnAgents.isEmpty {
+                if s.approvals.isEmpty && agents.isEmpty && s.alwaysOnAgents.isEmpty {
                     Text("No active tasks").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
                 digestFooter(scheduled: scheduled, paused: paused, done: archivedDone)
@@ -450,36 +451,6 @@ struct AgentsPage: View {
         }
     }
 
-    private func pinnedRow(_ t: TaskItem) -> some View {
-        HStack(spacing: 10) {
-            Button { s.open(task: t.id) } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "pin.fill").font(.system(size: 10.5)).foregroundStyle(Ink.honey)
-                    SessionBadge(tag: s.sessionTag(for: t), size: 13.5).fixedSize()
-                    Text(t.displayTitle).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                    if t.status == "waiting_on" { Tag(text: "Up next", color: Ink.muted, fill: Ink.hover).fixedSize() }
-                    Spacer(minLength: 6)
-                    OriginBadge(task: t).fixedSize()
-                    Text(IdeStore.ago(s.now, t.updated)).font(inter(12)).foregroundStyle(Ink.faint).fixedSize()
-                }.padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 10).contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).help("Open reusable agent")
-            OverflowMenuButton(help: "Pinned agent actions") { close in
-                DarkPopoverRow(title: "Open", icon: "arrow.up.right") { close(); s.open(task: t.id) }
-                DarkPopoverRow(title: "Change folder…", icon: "folder") { close(); s.rebindSessionFolder(t) }
-                DarkPopoverRow(title: "Stage in Life Coach", icon: "calendar.badge.plus") { close(); s.stageThoughtToCoach(t) }
-                Hair().padding(.vertical, 2); DarkPopoverRow(title: "Unpin from Home", icon: "pin.slash") { close(); s.setPinned(t, pinned: false) }
-                if t.status != "dropped" {
-                    DarkPopoverRow(title: "Retire session…", icon: "archivebox", destructive: true) { close(); s.retireTask(t.id, title: t.displayTitle) }
-                }
-            }.padding(.trailing, 8)
-        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line).allowsHitTesting(false))
-        .contextMenu {
-            Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
-            Button("Unpin from Home", systemImage: "pin.slash") { s.setPinned(t, pinned: false) }; Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
-            if t.status != "dropped" { Divider(); Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } }
-        }
-    }
-
     static func homeRowContent(for t: TaskItem) -> (heading: String, detail: String) {
         let heading = t.displayTitle
         let clean: (String) -> String = {
@@ -496,15 +467,23 @@ struct AgentsPage: View {
         return (heading, detail)
     }
 
-    private func agentRow(_ t: TaskItem, review: Bool = false) -> some View {
-        let needs = t.status == "needs", upNext = t.status == "waiting_on"
+    private func agentRow(_ sess: BoardSession) -> some View {
+        let t = sess.focus, needs = t.status == "needs", working = t.status == "working", upNext = t.status == "waiting_on"
         let row = Self.homeRowContent(for: t), heading = row.heading, context = row.detail
-        let count = s.children(of: t).count
-        return HStack(spacing: 10) {
+        let count = s.children(of: t).count, unread = sess.unreadCount
+        let latest = sess.tasks.map(\.updated).max() ?? t.updated
+        let canMarkReviewed = sess.hasUnread && !working && !needs
+        let markAllReviewed = {
+            for item in sess.tasks where IdeStore.isPanelTaskUnread(item) || (item.id == t.id && !Self.isSessionReviewed(item)) {
+                s.setTaskReviewed(item, reviewed: true, silent: true)
+            }
+        }
+        return HStack(spacing: 8) {
             Button { if let rid = HomeComposer.linkedRealIds[t.id] { s.open(task: rid) } else if !HomeComposer.isOptimistic(t.id) { s.open(task: t.id) } } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        if t.status == "working" { Spinner() }
+                        if sess.pinned { Image(systemName: "pin.fill").font(.system(size: 10.5)).foregroundStyle(Ink.honey) }
+                        if working { Spinner() }
                         if needs { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
                         if upNext { Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Ink.muted) }
                         SessionBadge(tag: s.sessionTag(for: t), size: 13.5).fixedSize()
@@ -512,27 +491,37 @@ struct AgentsPage: View {
                             .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         if upNext { Tag(text: "Up next", color: Ink.muted, fill: Ink.hover).fixedSize() }
                         Spacer(minLength: 6)
+                        if unread > 0 { Tag(text: "\(unread) unread", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                         if count > 0 { Text(count == 1 ? "1 subagent" : "\(count) subagents").font(inter(12)).foregroundStyle(Ink.muted).fixedSize() }
                         OriginBadge(task: t).fixedSize()
-                        Text(IdeStore.ago(s.now, t.updated)).font(inter(12)).foregroundStyle(Ink.muted).fixedSize()
+                        Text(IdeStore.ago(s.now, latest)).font(inter(12)).foregroundStyle(Ink.muted).fixedSize()
                     }
                     if !context.isEmpty && context != heading {
                         Text(context).font(inter(12.5)).foregroundStyle(Ink.muted)
                             .lineLimit(needs ? 2 : 1).fixedSize(horizontal: false, vertical: true)
-                            .padding(.leading, needs ? 13 : 0)
+                            .padding(.leading, needs && !sess.pinned ? 13 : 0)
                     }
                 }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 14).padding(.trailing, review ? 0 : 14).padding(.vertical, 12).contentShape(Rectangle())
-            }.buttonStyle(HandPlain()).help(review && t.status == "done" ? "Review in Workspace" : "Open Workspace")
-            if review {
-                Button(t.status == "done" ? "Review ›" : "Open ›") { s.open(task: t.id) }.buttonStyle(Pill()).padding(.trailing, 12)
+                    .padding(.leading, 14).padding(.trailing, HomeComposer.isOptimistic(t.id) ? 14 : 4).padding(.vertical, 11).contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).help("Open Workspace")
+            if !HomeComposer.isOptimistic(t.id) {
+                OverflowMenuButton(help: "Agent actions") { close in
+                    if canMarkReviewed { DarkPopoverRow(title: "Mark reviewed", icon: "checkmark") { close(); markAllReviewed() } }
+                    DarkPopoverRow(title: "Change folder…", icon: "folder") { close(); s.rebindSessionFolder(t) }
+                    DarkPopoverRow(title: sess.pinned ? "Unpin from Home" : "Pin to Home", icon: sess.pinned ? "pin.slash" : "pin") { close(); s.setPinned(t, pinned: !sess.pinned) }
+                    DarkPopoverRow(title: "Stage in Life Coach", icon: "calendar.badge.plus") { close(); s.stageThoughtToCoach(t) }
+                    if t.status != "dropped" {
+                        Hair().padding(.vertical, 2)
+                        DarkPopoverRow(title: "Retire session…", icon: "archivebox", destructive: true) { close(); s.retireTask(t.id, title: t.displayTitle) }
+                    }
+                }.padding(.trailing, 8)
             }
         }.background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line).allowsHitTesting(false))
         .contextMenu {
             if !HomeComposer.isOptimistic(t.id) {
-                if review { Button("Mark reviewed", systemImage: "checkmark") { s.setTaskReviewed(t, reviewed: true) } }
+                if canMarkReviewed { Button("Mark reviewed", systemImage: "checkmark") { markAllReviewed() } }
                 Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
-                Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
+                Button(sess.pinned ? "Unpin from Home" : "Pin to Home", systemImage: sess.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !sess.pinned) }
                 Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
                 if t.status != "dropped" { Divider(); Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } }
             }

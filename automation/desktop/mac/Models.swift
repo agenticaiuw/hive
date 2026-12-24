@@ -636,6 +636,10 @@ struct BoardSession: Identifiable {
     var id: String { focus.groupKey }
     var title: String { focus.displayTitle }
     var pinned: Bool { tasks.contains { $0.pinned } }
+    @MainActor var unreadCount: Int { tasks.filter(IdeStore.isPanelTaskUnread).count }
+    @MainActor var hasUnread: Bool {
+        unreadCount > 0 || (IdeStore.pending.contains(focus.status) && !AgentsPage.isScheduled(focus) && !AgentsPage.isSessionReviewed(focus))
+    }
     init(_ group: [TaskItem]) {
         tasks = group
         let primary = group.filter { $0.mode != "checklist" }

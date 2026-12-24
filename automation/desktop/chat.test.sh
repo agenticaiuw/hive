@@ -616,7 +616,7 @@ struct ChatTests {
         precondition(TaskDashboard.revealFallbackMs(for: 0) == 400 && TaskDashboard.revealFallbackMs(for: 42) == 300, "Cold Life Coach reveal fallback must be 400ms (not 1200ms)")
         TaskDashboard.evictCachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA)
         precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == nil && TaskDashboard.cachedHTML(for: lifeSchedPath, id: 0, serverBase: srvA) == nil)
-        // Home grouping: unscheduled idle/open/waiting_on sessions stay visible in Ready to Review until reviewed, never duplicated across Pinned/Paused, while scheduled stays in Digest -> Scheduled.
+        // Consolidated Home grouping: ONE unified Agents list ordered Pinned / Needs / Working / Unread, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
         let extIdle = TaskItem(id: 2101, title: "Verify turn", status: "idle", project: "demo", need: "", updated: 6000, sessionTitle: "External Session", progress: "Finished turn and verified tests", mode: "external", agentRole: "external", agentName: "antigravity:conv-idle", reviewedAt: 0)
         let extOpen = TaskItem(id: 2102, title: "Open task", status: "open", project: "demo", need: "", updated: 5900, sessionTitle: "Open Session", progress: "Awaiting follow-up", reviewedAt: 0)
         let extWait = TaskItem(id: 2103, title: "Queued step", status: "waiting_on", project: "demo", need: "", updated: 5800, sessionTitle: "Up Next Session", progress: "Waiting on prerequisite", reviewedAt: 0)
@@ -625,29 +625,35 @@ struct ChatTests {
         let pinnedIdle = TaskItem(id: 2106, title: "Pinned helper", status: "idle", project: "demo", need: "", updated: 5500, reviewedAt: 0, pinned: true)
         let doneUnrev = TaskItem(id: 2107, title: "Done build", status: "done", project: "demo", need: "", updated: 5400, outcome: "Build passed", reviewedAt: 0)
         let doneRev = TaskItem(id: 2108, title: "Old build", status: "done", project: "demo", need: "", updated: 5300, outcome: "Archived", reviewedAt: 5300)
+        let needsItem = TaskItem(id: 2109, title: "Clarify deploy", status: "needs", project: "demo", need: "Pick target", updated: 5200, reviewedAt: 0)
+        let workingItem = TaskItem(id: 2110, title: "Running suite", status: "working", project: "demo", need: "", updated: 5100, progress: "Running tests", reviewedAt: 0)
+        // Regression: done session whose focus task IS reviewed (reviewedAt == updated), but has 2 older unread done checklist tasks.
+        let focusRev = TaskItem(id: 2111, title: "Checklist session", status: "done", project: "demo", need: "", updated: 5350, outcome: "All steps finished", mode: "direct", agentId: 77, reviewedAt: 5350)
+        let olderUnread1 = TaskItem(id: 2112, title: "Older step 1", status: "done", project: "demo", need: "", updated: 5320, outcome: "Step 1 done", mode: "checklist", agentId: 77, reviewedAt: 0)
+        let olderUnread2 = TaskItem(id: 2113, title: "Older step 2", status: "done", project: "demo", need: "", updated: 5310, outcome: "Step 2 done", mode: "checklist", agentId: 77, reviewedAt: 0)
         let homeStore = IdeStore(defaults: defaults, startPolling: false)
-        homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev]
+        homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev, needsItem, workingItem, focusRev, olderUnread1, olderUnread2]
         let g1 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g1.readyToReview.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107], "Unreviewed idle/open/waiting_on and done sessions must surface in Ready to Review: \(g1.readyToReview.map(\.focus.id))")
-        precondition(g1.paused.isEmpty, "Unreviewed idle/open/waiting_on sessions must not be buried or duplicated in Paused")
-        precondition(g1.pinned.isEmpty, "Unreviewed pinned idle session must not duplicate across Ready to Review and Pinned Agents")
+        precondition(g1.agents.map(\.focus.id) == [2106, 2109, 2110, 2101, 2102, 2103, 2107, 2111], "Unified Agents must order Pinned / Needs / Working / Unread (newest first within ties): \(g1.agents.map(\.focus.id))")
+        let hiddenCheckSess = g1.agents.first { $0.focus.id == 2111 }
+        precondition(hiddenCheckSess != nil && hiddenCheckSess!.unreadCount == 2 && hiddenCheckSess!.hasUnread, "Reviewed focus session with 2 older unread checklist tasks must stay in Agents with unreadCount == 2")
+        precondition(!g1.archivedDone.contains { $0.focus.id == 2111 } && g1.archivedDone.map(\.focus.id) == [2108], "Sessions with unreadCount > 0 must NEVER hide in Digest -> Finished")
+        precondition(g1.paused.isEmpty, "Unreviewed idle/open/waiting_on sessions must not be buried in Paused")
         precondition(g1.scheduled.map(\.focus.id) == [2104, 2105], "Scheduled sessions must remain in Digest -> Scheduled")
-        precondition(g1.archivedDone.map(\.focus.id) == [2108])
         let rowContent = AgentsPage.homeRowContent(for: extIdle)
         precondition(rowContent.heading == "External Session" && rowContent.detail == "Finished turn and verified tests", "Idle row must show sessionTitle and latest progress summary")
         // Simply opening an idle session must NOT mark it reviewed or hide it from Home.
         homeStore.open(task: extIdle.id)
-        precondition(AgentsPage.homeGroups(homeStore.sessions).readyToReview.contains { $0.focus.id == 2101 }, "Clicking into an idle session must keep it visible in Ready to Review")
-        // Marking reviewed moves unpinned idle to Paused and pinned idle to Pinned Agents without duplication; newer activity surfaces it again.
+        precondition(AgentsPage.homeGroups(homeStore.sessions).agents.contains { $0.focus.id == 2101 }, "Clicking into an idle session must keep it visible in Agents")
+        // Marking reviewed moves unpinned idle (with unreadCount == 0) to Paused while pinned idle stays in Agents without duplication; newer activity surfaces it again.
         homeStore.tasks[0].reviewedAt = 6000
         homeStore.tasks[5].reviewedAt = 5500
         let g2 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(!g2.readyToReview.contains { $0.focus.id == 2101 } && !g2.readyToReview.contains { $0.focus.id == 2106 })
+        precondition(!g2.agents.contains { $0.focus.id == 2101 } && g2.agents.contains { $0.focus.id == 2106 })
         precondition(g2.paused.map(\.focus.id) == [2101], "Reviewed unpinned idle session must move cleanly to Digest -> Paused")
-        precondition(g2.pinned.map(\.focus.id) == [2106], "Reviewed pinned idle session must appear only in Pinned Agents")
         homeStore.tasks[0].updated = 7000
         let g3 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g3.readyToReview.contains { $0.focus.id == 2101 } && g3.paused.isEmpty, "New turn activity (updated > reviewedAt) must resurface idle session in Ready to Review")
+        precondition(g3.agents.contains { $0.focus.id == 2101 } && g3.paused.isEmpty, "New turn activity (updated > reviewedAt) must resurface idle session in Agents")
         // Instant optimistic Home session + attachment title stripping:
         precondition(HomeComposer.optimisticTitle("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]\n\nCheck the weekly slides", files: [tmpImg], project: "demo") == "Check the weekly slides")
         precondition(HomeComposer.optimisticTitle("[Image 1: a.png] [File: b.pdf] Compare both", files: [tmpImg], project: "demo") == "Compare both")
@@ -660,25 +666,25 @@ struct ChatTests {
         optStore.tasks = [TaskItem(id: 300, title: "Older", status: "done", project: "demo", need: "", updated: 1000, reviewedAt: 1000)]
         let optId = HomeComposer.beginOptimisticSession(in: optStore, text: "[Image 1: shot.png]\n\nInspect homepage layout", files: [tmpImg], folder: "/Users/you/demo-app", project: "demo-app")
         precondition(HomeComposer.isOptimistic(optId), "Optimistic home session must use negative temp ID")
-        let optActive = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working
-        precondition(optActive.count == 1 && optActive[0].focus.id == optId && optActive[0].focus.displayTitle == "Inspect homepage layout" && optActive[0].focus.progress == "Uploading attachments…", "Home submit must surface instantly in Active Now with clean stripped title")
+        let optActive = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents
+        precondition(optActive.count == 1 && optActive[0].focus.id == optId && optActive[0].focus.displayTitle == "Inspect homepage layout" && optActive[0].focus.progress == "Uploading attachments…", "Home submit must surface instantly in Agents with clean stripped title")
         precondition(optStore.sessionTag(for: optActive[0].focus)?.name == "demo-app", "Optimistic session must resolve folder badge immediately")
         // Stale /api/state poll overwriting optStore.tasks mid-upload must NOT erase the optimistic card.
         optStore.tasks = [TaskItem(id: 300, title: "Older", status: "done", project: "demo", need: "", updated: 1000, reviewedAt: 1000)]
-        precondition(AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working.map(\.focus.id) == [optId], "Stale state poll must not wipe in-flight optimistic Home session")
+        precondition(AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents.map(\.focus.id) == [optId], "Stale state poll must not wipe in-flight optimistic Home session")
         // Once server returns real ID, loadedTask populates immediately and visibleSessions deduplicates as soon as realId enters tasks.
         optStore.selectedChat = 301
         HomeComposer.finishOptimisticSession(in: optStore, tempId: optId, ok: true, maxIdBefore: 300)
         precondition(optStore.loadedTask?.id == 301 && optStore.loadedTask?.displayTitle == "Inspect homepage layout" && HomeComposer.linkedRealIds[optId] == 301)
         optStore.tasks.append(TaskItem(id: 301, title: "Inspect homepage layout", status: "working", project: "demo-app", need: "", updated: 2000))
-        let deduped = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working
+        let deduped = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents
         precondition(deduped.map(\.focus.id) == [301], "Real server task arriving must immediately deduplicate optimistic entry: \(deduped.map(\.focus.id))")
         // Failed send must immediately remove optimistic card.
         let failId = HomeComposer.beginOptimisticSession(in: optStore, text: "Will fail", files: [], folder: "", project: "")
         precondition(optStore.localSessions[failId]?.task.progress == "Starting…")
         HomeComposer.finishOptimisticSession(in: optStore, tempId: failId, ok: false, maxIdBefore: 301)
         precondition(optStore.localSessions[failId] == nil && HomeComposer.linkedRealIds[failId] == nil, "Failed Home send must clear optimistic entry immediately")
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, Home Ready-to-Review grouping, and instant optimistic Home sessions)")
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, and instant optimistic Home sessions)")
     }
 }
 SWIFT
@@ -701,6 +707,7 @@ grep -q 'seg("Your Apps"' automation/desktop/mac/Pages.swift && ! grep -q 'Butto
 grep -q 'pendingAttachments: \[PendingAttachmentItem\]' automation/desktop/mac/Composer.swift && grep -q 'resolve-event' automation/desktop/mac/RuntimeSync.swift || { echo "FAIL: Multi-image FIFO attachment queue and generalized approval resolve-event must be wired in Mac app" >&2; exit 1; }
 ! grep -q 'Text("← Hive")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'readUnreadAloud()' automation/desktop/mac/Workspace.swift && grep -q 'coachPendingQuote' automation/desktop/mac/Pages.swift && grep -q 'coachPendingQuote' automation/desktop/mac/IdeStoreActions.swift || { echo "FAIL: Single back-arrow nav, single Listen button, or Coach inline quote wiring missing in Mac app" >&2; exit 1; }
 grep -q 'class MacTtsPlaybackDelegate' automation/desktop/mac/RuntimeSync.swift && grep -q 'stopReadAloud()' automation/desktop/mac/HiveIDE.swift && grep -q 'Read aloud voice (Kokoro TTS)' automation/desktop/mac/Pages.swift && grep -q 'pendingTtsDownload' automation/desktop/mac/HiveIDE.swift && grep -q 'queueSubmit' automation/desktop/mac/Composer.swift && grep -q 'queuedMessages' automation/desktop/mac/IdeStore.swift && grep -q 'Reconnect to Cloud VM' automation/desktop/mac/HiveIDE.swift && grep -q 'retryConnection()' automation/desktop/mac/HiveIDE.swift && grep -q 'Reconnect to Cloud VM' automation/desktop/windows/HiveIDE.Pages.cs && grep -q 'if let t, t.status != "dropped"' automation/desktop/mac/HiveIDE.swift && grep -q 'if t.status != "dropped"' automation/desktop/mac/Pages.swift && ! grep -q 'Keep unread' automation/desktop/mac/TaskOutcomes.swift && grep -q 'Mark unread' automation/desktop/mac/TaskOutcomes.swift && grep -q 'inferredProvider' automation/desktop/mac/Composer.swift && grep -q '"waiting_on"' automation/desktop/mac/IdeStore.swift || { echo "FAIL: Mac UI/TTS/retire/provider/waiting_on/instant-read guards missing" >&2; exit 1; }
+grep -q 'SectionLabel(text: "Agents")' automation/desktop/mac/Pages.swift && ! grep -q 'SectionLabel(text: "Ready for you")' automation/desktop/mac/Pages.swift && ! grep -q 'SectionLabel(text: "Active Now")' automation/desktop/mac/Pages.swift && ! grep -q 'SectionLabel(text: "Ready to Review")' automation/desktop/mac/Pages.swift && ! grep -q 'SectionLabel(text: "Pinned Agents")' automation/desktop/mac/Pages.swift && ! grep -q 'func pinnedRow(' automation/desktop/mac/Pages.swift || { echo "FAIL: Mac Home must consolidate into ONE Agents section without fragmented section labels or pinnedRow" >&2; exit 1; }
 if [ "$(uname -s)" = "Darwin" ]; then
     swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
     "$testdir/chat-tests"

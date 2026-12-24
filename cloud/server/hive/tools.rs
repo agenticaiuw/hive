@@ -479,6 +479,9 @@ impl Hive {
                     preview = lines.join("\n");
                 }
             }
+            if preview.is_empty() && act == "install_addon" {
+                preview = format!("Install Marketplace add-on: {} (SHA-256 verified).", s(&a["slug"]));
+            }
             if preview.is_empty() && matches!(act, "outbound_message" | "publish_action") {
                 let parts: Vec<String> = [
                     ("To", s(&a["to"])),
@@ -767,7 +770,7 @@ impl Hive {
 
     fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
-        let is_meta_tool = matches!(name, "add_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "life_coach" | "launch_agent");
+        let is_meta_tool = matches!(name, "add_tasks" | "start_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "life_coach" | "launch_agent");
         if !is_meta_tool && agent > 0 && task > 0 {
             if let Some(preview) = self.evidence.lock().unwrap().get(&agent).and_then(|e| e.needs_add_task.clone()) {
                 return Err(format!("Hive task tracker: call `add_tasks` FIRST to record the owner's latest request (\"{preview}\") in this session's Tasks ledger before running `{name}`."));
@@ -896,17 +899,20 @@ impl Hive {
                 }
                 let mut specs: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
                 if specs.is_empty() && !s(&a["title"]).trim().is_empty() {
-                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"]}));
+                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"]}));
                 }
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
                 let pending_fu = self.evidence.lock().unwrap().get(&agent).map(|e| e.pending_follows_up).unwrap_or(0);
                 let ts = now();
                 let mut created = Vec::new();
                 let mut batch_ids: Vec<i64> = Vec::new();
+                let mut discover_texts: Vec<String> = Vec::new();
                 for spec in specs {
                     let title = short(s(&spec["title"]).trim(), 160);
                     if title.is_empty() { batch_ids.push(0); continue; }
                     let quote = s(&spec["quote"]);
+                    discover_texts.push(title.clone());
+                    if !quote.trim().is_empty() { discover_texts.push(quote.clone()); }
                     let mut dep_ids: Vec<i64> = Vec::new();
                     let push_dep = |list: &mut Vec<i64>, id: i64| { if id > 0 && !list.contains(&id) { list.push(id); } };
                     if let Some(n) = spec["depends_on"].as_i64() { push_dep(&mut dep_ids, n); }
@@ -945,10 +951,14 @@ impl Hive {
                             })
                             .unwrap_or(follows_up_id)
                     } else { 0 };
-                    let init_status = if unmet_dep { "open" } else { "working" };
+                    let assignee = Self::normalize_assignee(&spec["assignee"]);
+                    let est_mins = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
+                    let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
+                    let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } } else if unmet_dep { "open" } else { "working" };
+                    let init_started = if assignee == "owner" || unmet_dep { 0 } else { ts };
                     let tid = self.db.run(
-                        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1)",
-                        args!(parent["request_id"].as_i64().unwrap_or(0), s(&parent["project"]), title.clone(), quote, s(&parent["nodes"]), init_status, agent, if unmet_dep { "Waiting on prerequisite task(s)" } else { "" }, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"])),
+                        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
+                        args!(parent["request_id"].as_i64().unwrap_or(0), s(&parent["project"]), title.clone(), quote, s(&parent["nodes"]), init_status, agent, if unmet_dep { "Waiting on prerequisite task(s)" } else { "" }, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"]), assignee, due_at, est_mins, init_started),
                     );
                     if follows_up_id > 0 && thread_root_id == follows_up_id {
                         self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, follows_up_id));
@@ -958,7 +968,9 @@ impl Hive {
                         let note = format!("Superseded by [task #{tid}](hive://task/{tid}): {title}");
                         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and agent_id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id, agent));
                     }
-                    let mut entry = json!({"id": tid, "title": title, "status": init_status});
+                    let mut entry = json!({"id": tid, "title": title, "status": init_status, "assignee": assignee});
+                    if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); }
+                    if due_at > 0 { entry["due_at"] = json!(due_at); }
                     if !dep_ids.is_empty() { entry["depends_on"] = json!(dep_ids); }
                     if follows_up_id > 0 { entry["follows_up_id"] = json!(follows_up_id); entry["thread_root_id"] = json!(thread_root_id); }
                     created.push(entry);
@@ -976,11 +988,14 @@ impl Hive {
                 ).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 self.bump();
                 let mut resp = json!({"ok": true, "tasks": created, "rules": saved_rules});
+                let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
+                if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 if open_indep >= 3 {
                     resp["tip"] = json!(format!("You now have {open_indep} independent open tracks — proactively call `spawn_subagent(title, prompt)` for read-only research, audits, or verification tracks so they run in parallel without waiting for the owner to ask."));
                 }
                 return Ok(json!(resp.to_string()));
             }
+            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|v| json!(v.to_string())),
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
                 let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
@@ -1040,24 +1055,15 @@ impl Hive {
                         let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
                         let prog = format!("[done] {}", short(summary_src, 240));
                         self.db.run(
-                            "update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', updated=? where id=?",
-                            args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, tid),
+                            "update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?",
+                            args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, ts, tid),
                         );
                         self.close_agent_tabs(tid);
                         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
                             crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
                         }
-                        // Unblock any dependent checklist tasks in this session whose prerequisites are now all done.
-                        for dep_row in self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and mode='checklist' and status in ('open','waiting_on') and (coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2)", args!(agent)) {
-                            let did = dep_row["id"].as_i64().unwrap_or(0);
-                            let mut reqs: Vec<i64> = serde_json::from_str::<Vec<i64>>(&s(&dep_row["depends_on_json"])).unwrap_or_default();
-                            let d0 = dep_row["depends_on"].as_i64().unwrap_or(0);
-                            if d0 > 0 && !reqs.contains(&d0) { reqs.push(d0); }
-                            if !reqs.is_empty() && reqs.iter().all(|&pid| self.db.get("select status from tasks where id=?", args!(pid)).is_some_and(|r| s(&r["status"]) == "done")) {
-                                self.db.run("update tasks set status='working', progress='', updated=? where id=? and status in ('open','waiting_on')", args!(ts, did));
-                            }
-                        }
-                        closed.push(json!({"id": tid, "status": "done"}));
+                        let unblocked = self.unblock_dependents(tid);
+                        closed.push(if unblocked.is_empty() { json!({"id": tid, "status": "done"}) } else { json!({"id": tid, "status": "done", "unblocked": unblocked}) });
                     } else {
                         let mut deps = Self::parse_depends_on(&item["depends_on"]);
                         for d in Self::parse_depends_on(&item["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }

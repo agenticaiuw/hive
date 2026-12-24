@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
 import { handleEdgeRequest, HiveEdgeHubDO } from '../src/index.ts';
@@ -341,4 +342,21 @@ test('marketplace falls back cleanly to DO SQLite when D1 and R2 are unbound', a
   const del = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/marketplace/bundles/clip-pad', { method: 'DELETE', headers: { authorization: 'Bearer do-tok' } }), env);
   assert.equal(del.status, 200); assert.equal((await del.json()).storage, 'do-sqlite');
   assert.equal((await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/marketplace/bundles/clip-pad'), env)).status, 404);
+});
+
+test('HiveEdgeHubDO transparently decompresses x-hive-edge-gzip tunnel responses and strips the internal header', async () => {
+  const { env } = createTestEnv('gz-tok');
+  const hostWs = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-gz&name=host&platform=linux', { headers: { authorization: 'Bearer gz-tok' } }), env)).webSocket;
+  const payload = { ok: true, items: Array.from({ length: 120 }, (_, i) => ({ id: i + 1, title: `Task #${i + 1}`, status: 'open' })) };
+  const rawJson = JSON.stringify(payload), gzBuf = zlib.gzipSync(Buffer.from(rawJson, 'utf8'));
+  assert.ok(gzBuf.length + 64 < rawJson.length);
+  hostWs.onPeerMessage = (raw) => {
+    const m = JSON.parse(raw);
+    if (m.type === 'http_req' && m.path === '/api/state') hostWs.send(JSON.stringify({ type: 'http_res', id: m.id, status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'x-hive-edge-gzip': '1', 'x-custom': 'ok' }, body_b64: gzBuf.toString('base64') }));
+  };
+  const res = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/state', { headers: { authorization: 'Bearer hive-device-tok' } }), env);
+  assert.equal(res.status, 200); assert.equal(res.headers.get('x-hive-edge-gzip'), null); assert.equal(res.headers.get('content-encoding'), null);
+  assert.equal(res.headers.get('content-type'), 'application/json; charset=utf-8'); assert.equal(res.headers.get('x-custom'), 'ok');
+  const text = await res.text();
+  assert.equal(text, rawJson); assert.deepEqual(JSON.parse(text), payload);
 });
