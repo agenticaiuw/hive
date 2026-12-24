@@ -492,39 +492,104 @@ async function run(c, call) {
   await api(c, '/api/node/result', { id: call.id, result }).catch(() => {});
   reapAgentTabs(c).catch(() => {});
 }
-let running = false, offline = false;
-async function loop() {
-  if (running) return; running = true; let retry = false;
+const KEEPALIVE_ALARM = 'hive-keepalive', POLL_TIMEOUT_MS = 55_000, POLL_STALE_MS = POLL_TIMEOUT_MS + 5_000;
+const HELLO_TIMEOUT_MS = 15_000, HELLO_INTERVAL_MS = 45_000, FAST_RETRY_MS = 1_000, MAX_RETRY_MS = 15_000;
+let running = false, offline = false, lastHelloAt = 0, pollStartedAt = 0, loopGen = 0, retryDelay = 0;
+let activePoll = null, retryTimer = null, helloInFlight = null, alarmReady = false;
+const isTransientError = (e) => !e || e.timedOut || e.pollTimeout || e.aborted || e.name === 'TimeoutError' || e.name === 'AbortError'
+  || (Number(e.status) ? [408, 502, 503, 504, 520, 521, 522, 523, 524].includes(Number(e.status)) : !/\b(400|401|403|404|410)\b/.test(String(e.message || e)));
+const ensureKeepaliveAlarm = () => { try { chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }); alarmReady = true; } catch {} };
+async function sendHello(c, { force = false } = {}) {
+  if (!c) return false;
+  if (!force && lastHelloAt > 0 && Date.now() - lastHelloAt < HELLO_INTERVAL_MS) return true;
+  if (helloInFlight) return helloInFlight;
+  const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '', brands = typeof navigator !== 'undefined' ? navigator.userAgentData?.brands : null;
+  const ios = c.platform === 'ios' || /iPhone|iPad/.test(ua);
+  const engine = c.engine || (!brands?.length && /Safari/.test(ua) && !/Chrom/.test(ua) ? 'safari' : 'chromium');
+  const payload = { id: c.id, kind: 'browser', name: c.name, engine, platform: ios ? 'ios' : 'desktop', locks: ios ? ['phone:touch'] : [], version: chrome.runtime?.getManifest?.()?.version || '2.0.3', notes: ios ? NOTES + ' This is mobile Safari. Use phone_open_app to open Safari if iOS has suspended the extension. Coordinate with the phone agent before native touch; both share the phone.' : NOTES, tools: TOOLS };
+  helloInFlight = api(c, '/api/node/hello', payload, 'POST', { timeout: HELLO_TIMEOUT_MS }).then(() => { lastHelloAt = Date.now(); offline = false; return true; }).finally(() => { helloInFlight = null; });
+  return helloInFlight;
+}
+async function pollNext(c, timeoutMs = POLL_TIMEOUT_MS) {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  activePoll = ac; pollStartedAt = Date.now(); let timer, onAbort;
   try {
-    let hello = 0;
-    for (let c = await conf(); c; c = await conf()) {
-      if (Date.now() - hello > 60_000) {
-        const ios = c.platform === 'ios' || /iPhone|iPad/.test(navigator.userAgent);
-        const engine = c.engine || (!navigator.userAgentData?.brands?.length && /Safari/.test(navigator.userAgent) && !/Chrom/.test(navigator.userAgent) ? 'safari' : 'chromium');
-        await api(c, '/api/node/hello', { id: c.id, kind: 'browser', name: c.name, engine, platform: ios ? 'ios' : 'desktop', locks: ios ? ['phone:touch'] : [], version: chrome.runtime.getManifest().version, notes: ios ? NOTES + ' This is mobile Safari. Use phone_open_app to open Safari if iOS has suspended the extension. Coordinate with the phone agent before native touch; both share the phone.' : NOTES, tools: TOOLS });
-        hello = Date.now();
-      }
+    const req = api(c, `/api/node/next?id=${encodeURIComponent(c.id)}`, undefined, 'GET', { timeout: timeoutMs, signal: ac?.signal });
+    req.catch(() => {});
+    const guard = new Promise((_, rej) => {
+      timer = setTimeout(() => { const err = Object.assign(new Error(`Poll timed out after ${Math.round(timeoutMs / 1000)}s`), { name: 'TimeoutError', timedOut: true, pollTimeout: true }); try { ac?.abort(err); } catch {} rej(err); }, timeoutMs);
+      if (ac?.signal) { onAbort = () => rej(ac.signal.reason instanceof Error ? ac.signal.reason : Object.assign(new Error('Poll aborted'), { name: 'AbortError', aborted: true })); ac.signal.addEventListener('abort', onAbort, { once: true }); }
+    });
+    return await Promise.race([req, guard]);
+  } finally {
+    clearTimeout(timer); if (ac?.signal && onAbort) ac.signal.removeEventListener('abort', onAbort);
+    if (activePoll === ac) { activePoll = null; pollStartedAt = 0; }
+  }
+}
+const scheduleRetry = (ms) => { if (retryTimer) clearTimeout(retryTimer); retryTimer = setTimeout(() => { retryTimer = null; loop(); }, Math.max(0, ms)); };
+async function loop() {
+  if (running) return;
+  if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  running = true; const myGen = ++loopGen; let nextDelay = -1;
+  try {
+    for (let c = await conf(); c && loopGen === myGen; c = await conf()) {
+      await sendHello(c); if (loopGen !== myGen) break;
       offline = false;
-      const call = await api(c, `/api/node/next?id=${encodeURIComponent(c.id)}`);
+      const call = await pollNext(c); if (loopGen !== myGen) break;
+      retryDelay = 0;
       if (call) run(c, call);
       reapAgentTabs(c).catch(() => {});
     }
   } catch (e) {
-    console.warn('Hive:', e.message); offline = true;
-    const c = await conf(); if (c && await reconnectLocal(c).catch(() => null)) { offline = false; retry = true; }
-  } finally { running = false; }
-  if (retry) loop();
+    if (loopGen === myGen) {
+      console.warn('Hive:', e?.message || e); offline = true; lastHelloAt = 0;
+      const c = await conf().catch(() => null);
+      if (c && loopGen === myGen) {
+        if (e?.pollTimeout) { retryDelay = 0; nextDelay = 50; }
+        else {
+          const healed = await reconnectLocal(c).catch(() => null);
+          if (loopGen === myGen) {
+            if (healed && (healed.server !== c.server || healed.token !== c.token)) { offline = false; retryDelay = 0; nextDelay = 0; }
+            else { if (healed) offline = false; retryDelay = retryDelay ? Math.min(retryDelay * 2, MAX_RETRY_MS) : (healed || isTransientError(e) ? FAST_RETRY_MS : 3_000); nextDelay = retryDelay; }
+          }
+        }
+      }
+    }
+  } finally { if (loopGen === myGen) { running = false; activePoll = null; pollStartedAt = 0; } }
+  if (nextDelay >= 0 && loopGen === myGen) scheduleRetry(nextDelay);
+}
+function wakeLoop({ heartbeat = false, restart = false } = {}) {
+  if (!alarmReady) ensureKeepaliveAlarm();
+  if (running) {
+    const stale = pollStartedAt > 0 && Date.now() - pollStartedAt > POLL_STALE_MS;
+    if (restart || stale) {
+      const prev = activePoll; loopGen += 1; running = false; activePoll = null; pollStartedAt = 0; lastHelloAt = 0;
+      try { prev?.abort(Object.assign(new Error(restart ? 'Config updated' : 'Stale poll reset'), { name: 'AbortError', aborted: true })); } catch {}
+      loop(); return;
+    }
+    if (heartbeat && Date.now() - lastHelloAt >= HELLO_INTERVAL_MS) conf().then((c) => c && sendHello(c)).catch(() => {});
+    return;
+  }
+  loop();
 }
 const reapNow = (force = false) => conf().then((c) => reapAgentTabs(c, { force })).catch(() => {});
-chrome.alarms.create('hive', { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); reapNow(true); });
-chrome.runtime.onStartup?.addListener(() => { here(); loop(); pending(); flushIdeaQueue(); reapNow(true); });
-chrome.storage.onChanged.addListener((ch) => { if (ch.hive?.newValue) { loop(); flushIdeaQueue(); } if (ch.joining?.newValue) pending(); });
+const wakeAll = () => { here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
+ensureKeepaliveAlarm();
+chrome.alarms?.onAlarm?.addListener?.((a) => { if (!a?.name || a.name === KEEPALIVE_ALARM || a.name === 'hive') wakeAll(); });
+chrome.runtime?.onStartup?.addListener?.(() => { ensureKeepaliveAlarm(); wakeAll(); });
+chrome.runtime?.onInstalled?.addListener?.(() => { chrome.alarms?.clear?.('hive'); ensureKeepaliveAlarm(); wakeAll(); });
+chrome.tabs?.onActivated?.addListener?.(() => wakeLoop());
+chrome.tabs?.onUpdated?.addListener?.(() => wakeLoop());
+chrome.windows?.onFocusChanged?.addListener?.(() => wakeLoop());
+chrome.storage?.onChanged?.addListener?.((ch) => {
+  if (ch.hive?.newValue) { const changed = ch.hive.newValue.server !== ch.hive.oldValue?.server || ch.hive.newValue.token !== ch.hive.oldValue?.token; if (changed) lastHelloAt = 0; wakeLoop({ restart: changed }); flushIdeaQueue(); }
+  if (ch.joining?.newValue) pending();
+});
 setInterval(() => { if (agentTabs.size) reapNow(false); }, REAP_INTERVAL_MS);
-loop();
+wakeLoop();
 async function here() {
   const c = await conf(); if (!c) { await joinLocal().catch(() => {}); return; }
-  if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; loop(); }
+  if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; lastHelloAt = 0; wakeLoop(); }
 }
 here();
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
@@ -612,7 +677,7 @@ async function pageCode(url) {
   cache.set(key, { at: Date.now(), code }); return code;
 }
 chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => {
-  if (frameId) return; loop();
+  if (frameId) return; wakeLoop();
   for (const { css, js, redirect } of await pageCode(url)) {
     if (redirect?.from && redirect?.to && new URL(url).pathname === redirect.from) {
       const cur = await chrome.tabs.get(tabId).catch(() => null);

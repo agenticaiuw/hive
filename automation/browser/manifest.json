@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hive",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "This browser as a Hive device: Hive's agents can use it, the owner's site rules apply on every page, and any page can ask Hive.",
   "minimum_chrome_version": "135",
   "icons": { "16": "icon.png", "32": "icon.png", "48": "icon.png", "128": "icon.png" },

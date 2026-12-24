@@ -196,6 +196,7 @@ mkdir -p "$new/Contents/Resources/Fonts"
 cp automation/desktop/windows/fonts/Inter-*.ttf "$new/Contents/Resources/Fonts/" 2>/dev/null || true
 mkdir -p "$new/Contents/Resources/browser-ext"
 cp -R automation/browser/. product-design/web/chat.js product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/SPECS.md"
+python3 -c 'import json,pathlib,re,sys; p=pathlib.Path(sys.argv[1]); m=re.search(r"^\d+\.\d+\.(\d+)",sys.argv[2]); n=max(3,int(m.group(1)) if m else int(sys.argv[3] or 0)); d=json.loads(p.read_text("utf-8")); d["version"]=f"2.0.{n}"; p.write_text(json.dumps(d,indent=2)+"\n","utf-8")' "$ext/Contents/Resources/manifest.json" "$ver" "$base_n"
 cp -R "$ext/Contents/Resources/." "$new/Contents/Resources/browser-ext/"
 plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"
 echo 'import Foundation' >"$tmp/Safari.swift"

@@ -15,7 +15,7 @@ const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ fetch } = {}) {
   const stored = {};
   const lib = vm.runInNewContext(`${hiveSrc}\n({ LOCAL, api, directFetch, parseTicket, serverLabel, joinTicket, joinLocal, reconnectLocal })`, {
-    URL, URLSearchParams, Response, AbortSignal, JSON, crypto, fetch,
+    URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
       storage: { local: { get: async () => stored, set: async (o) => Object.assign(stored, o) } },
@@ -728,4 +728,118 @@ test('popup task cards support compact and older server responses', async () => 
   assert.equal(legacy.children[1].children[1].textContent, 'latest visible');
   assert.equal(empty.children[1].children.length, 1);
   assert.equal(elements.workBox.hidden, false);
+});
+
+function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async () => null, pollTimeoutMs = 40, helloIntervalMs = 50, fastRetryMs = 20 } = {}) {
+  const src = code('worker.js');
+  const start = src.indexOf("const KEEPALIVE_ALARM = 'hive-keepalive'"), end = src.indexOf('\nchrome.runtime.onMessage.addListener(', start);
+  assert.ok(start >= 0 && end > start, 'keepalive block must exist in worker.js');
+  const slice = src.slice(start, end)
+    .replace('POLL_TIMEOUT_MS = 55_000', `POLL_TIMEOUT_MS = ${pollTimeoutMs}`)
+    .replace('HELLO_INTERVAL_MS = 45_000', `HELLO_INTERVAL_MS = ${helloIntervalMs}`)
+    .replace('FAST_RETRY_MS = 1_000', `FAST_RETRY_MS = ${fastRetryMs}`);
+  let currentConf = initialConf;
+  const alarmsCreated = [], alarmsCleared = [], listeners = {}, timers = new Set();
+  const trackTimeout = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
+  const trackClear = (id) => { timers.delete(id); clearTimeout(id); };
+  const chrome = {
+    alarms: { create: (n, i) => alarmsCreated.push([n, i]), clear: (n) => alarmsCleared.push(n), onAlarm: { addListener: (fn) => { listeners.onAlarm = fn; } } },
+    runtime: { getManifest: () => ({ version: '2.0.3' }), onStartup: { addListener: (fn) => { listeners.onStartup = fn; } }, onInstalled: { addListener: (fn) => { listeners.onInstalled = fn; } } },
+    tabs: { onActivated: { addListener: (fn) => { listeners.tabsActivated = fn; } }, onUpdated: { addListener: (fn) => { listeners.tabsUpdated = fn; } } },
+    windows: { onFocusChanged: { addListener: (fn) => { listeners.winFocusChanged = fn; } } },
+    storage: { onChanged: { addListener: (fn) => { listeners.storageChanged = fn; } } },
+  };
+  const ctx = vm.runInNewContext(
+    `${slice}\n({ getState: () => ({ running, offline, lastHelloAt, pollStartedAt, activePoll }), setState: (p) => { if ('pollStartedAt' in p) pollStartedAt = p.pollStartedAt; }, wakeLoop })`,
+    {
+      chrome, AbortController, AbortSignal, Date, console: { warn: () => {} },
+      navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15' },
+      setTimeout: trackTimeout, clearTimeout: trackClear, setInterval: () => 0,
+      REAP_INTERVAL_MS: 10_000, TOOLS: [], NOTES: 'test', agentTabs: new Map(),
+      conf: async () => currentConf, api, reconnectLocal, joinLocal: async () => null,
+      run: () => {}, reapAgentTabs: async () => [], pending: () => {}, flushIdeaQueue: () => {},
+    },
+  );
+  return {
+    ctx, listeners, alarmsCreated, alarmsCleared, setConf: (c) => { currentConf = c; },
+    dispose: () => { currentConf = null; try { ctx.getState().activePoll?.abort(); } catch {} for (const id of [...timers]) clearTimeout(id); timers.clear(); },
+  };
+}
+
+test('manifest.json has alarms permission & version 2.0.3, worker.js has zero windows.create, and package.sh stamps Safari manifest version', () => {
+  const manifest = JSON.parse(code('manifest.json')), workerCode = code('worker.js'), pkgSh = readFileSync(`${__dirname}/../desktop/package.sh`, 'utf8');
+  assert.ok(manifest.permissions.includes('alarms') && manifest.version === '2.0.3');
+  assert.ok(!/chrome\.windows\??\.(?:create|update)\b/.test(workerCode) && !/tabs\.update\([^)]*active:\s*true/.test(workerCode));
+  assert.ok(/POLL_TIMEOUT_MS = 55_000/.test(workerCode) && /HELLO_INTERVAL_MS = 45_000/.test(workerCode));
+  assert.ok(pkgSh.includes('d["version"]=f"2.0.{n}"') && pkgSh.includes('$ext/Contents/Resources/manifest.json'));
+});
+
+test('chrome.alarms keepalive registers hive-keepalive & wake listeners, restarts loop on alarm wake, and refreshes hello during idle poll', async () => {
+  const calls = []; let releasePoll = null;
+  const h = makeKeepaliveHarness({
+    pollTimeoutMs: 500, helloIntervalMs: 30,
+    api: async (_c, path) => { calls.push(path); if (path === '/api/node/hello') return { ok: true }; if (path.startsWith('/api/node/next')) return new Promise((r) => { releasePoll = () => r(null); }); return null; },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(plain(h.alarmsCreated), [['hive-keepalive', { periodInMinutes: 0.5 }]]);
+    assert.ok(h.listeners.onAlarm && h.listeners.onStartup && h.listeners.onInstalled && h.listeners.tabsActivated && h.listeners.tabsUpdated && h.listeners.winFocusChanged);
+    assert.equal(h.ctx.getState().running, false);
+    h.setConf({ id: 'browser-test', name: 'Safari', server: 'https://edge.example.workers.dev', token: 'tok' });
+    h.listeners.onAlarm({ name: 'hive-keepalive' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.ctx.getState().running, true);
+    assert.deepEqual([calls.filter((p) => p === '/api/node/hello').length, calls.filter((p) => p.startsWith('/api/node/next')).length], [1, 1]);
+    h.listeners.tabsActivated(); h.listeners.tabsUpdated(); h.listeners.winFocusChanged();
+    assert.equal(h.alarmsCreated.length, 1, 'tab/focus wake events must not reset alarm countdown');
+    await new Promise((r) => setTimeout(r, 40));
+    h.listeners.onAlarm({ name: 'hive-keepalive' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([calls.filter((p) => p === '/api/node/hello').length, calls.filter((p) => p.startsWith('/api/node/next')).length], [2, 1]);
+    h.listeners.onInstalled(); assert.ok(h.alarmsCleared.includes('hive'));
+  } finally { if (releasePoll) releasePoll(); h.dispose(); }
+});
+
+test('AbortController hung-poll timeout, 502/503/504 fast reconnect, and stale-poll wake recover without wedging running=true', async () => {
+  let seenSignal = null;
+  const { lib } = hive({
+    fetch: async (url, init) => {
+      if (url.endsWith('/hang')) { seenSignal = init.signal; return new Promise(() => {}); }
+      return new Response('Bad Gateway', { status: 502, headers: { 'content-type': 'text/plain' } });
+    },
+  });
+  await assert.rejects(() => lib.api({ server: 'https://edge.example.workers.dev', token: 'tok' }, '/hang', undefined, 'GET', { timeout: 30 }), (e) => e.name === 'TimeoutError' && e.timedOut === true);
+  assert.equal(seenSignal?.aborted, true);
+  await assert.rejects(() => lib.api({ server: 'https://edge.example.workers.dev', token: 'tok' }, '/err'), (e) => e.status === 502);
+
+  const events = []; let nextAttempt = 0, firstSignal = null, fourthSignal = null;
+  const h = makeKeepaliveHarness({
+    initialConf: { id: 'browser-safari', name: 'Safari', server: 'https://edge.example.workers.dev', token: 'tok' },
+    pollTimeoutMs: 60, helloIntervalMs: 500, fastRetryMs: 20,
+    api: async (_c, path, _b, _m, opts) => {
+      events.push(path);
+      if (path === '/api/node/hello') return { ok: true };
+      if (path.startsWith('/api/node/next')) {
+        nextAttempt += 1;
+        if (nextAttempt === 1) { firstSignal = opts?.signal; return new Promise(() => {}); }
+        if (nextAttempt === 2) throw Object.assign(new Error('Hive answered 503'), { status: 503 });
+        if (nextAttempt === 3) return null;
+        if (nextAttempt === 4) { fourthSignal = opts?.signal; return new Promise(() => {}); }
+        return new Promise(() => {});
+      }
+      return null;
+    },
+  });
+  try {
+    for (let i = 0; i < 60 && nextAttempt < 4; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(firstSignal?.aborted, true); assert.ok(nextAttempt === 4 && events.filter((p) => p === '/api/node/hello').length >= 3);
+    assert.equal(h.ctx.getState().running, true); assert.equal(fourthSignal?.aborted, false);
+    h.ctx.setState({ pollStartedAt: Date.now() - 120_000 });
+    h.listeners.winFocusChanged();
+    for (let i = 0; i < 20 && nextAttempt < 5; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fourthSignal?.aborted, true); assert.ok(nextAttempt >= 5 && h.ctx.getState().running === true);
+    h.setConf(null); h.ctx.getState().activePoll?.abort();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(h.ctx.getState().running, false);
+  } finally { h.dispose(); }
 });

@@ -26,32 +26,51 @@ export function serverLabel(server) {
   try { return new URL(server).hostname; } catch { return s; }
 }
 
-export async function directFetch(server, path, { timeout, ...init } = {}) {
+export async function directFetch(server, path, { timeout, signal, ...init } = {}) {
+  const ms = Number(timeout) > 0 ? Number(timeout) : 40_000, ac = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer, onAbort, timedOut = false;
   try {
-    const r = await fetch(server.replace(/\/+$/, '') + path, { ...init, credentials: 'omit', signal: AbortSignal.timeout(timeout || 40_000) });
-    return { status: r.status, headers: Object.fromEntries(r.headers), body: await r.text() };
-  } catch (e) { return { error: String(e?.message || e) }; }
+    const reqSignal = ac ? ac.signal : (signal || AbortSignal?.timeout?.(ms));
+    const done = fetch(server.replace(/\/+$/, '') + path, { ...init, credentials: 'omit', ...(reqSignal ? { signal: reqSignal } : {}) })
+      .then(async (r) => ({ status: r.status, headers: Object.fromEntries(r.headers), body: await r.text() }));
+    if (!ac || typeof setTimeout !== 'function') return await done;
+    done.catch(() => {});
+    const raced = new Promise((_, rej) => {
+      const fail = (err, to) => { timedOut = timedOut || to; try { ac.abort(err); } catch {} rej(err); };
+      timer = setTimeout(() => fail(Object.assign(new Error(`Request timed out after ${Math.round(ms / 1000)}s`), { name: 'TimeoutError', timedOut: true }), true), ms);
+      if (signal) {
+        const abort = () => fail(signal.reason instanceof Error ? signal.reason : new Error('Request aborted'), false);
+        if (signal.aborted) abort(); else { onAbort = abort; signal.addEventListener('abort', onAbort, { once: true }); }
+      }
+    });
+    return await Promise.race([done, raced]);
+  } catch (e) {
+    return { error: String(e?.message || e), timedOut: Boolean(timedOut || e?.name === 'TimeoutError' || e?.timedOut), aborted: Boolean(signal?.aborted) };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
-async function request(server, path, { signal, ...init } = {}) {
+async function request(server, path, init = {}) {
   const r = await directFetch(server, path, init);
-  if (r?.error) throw new Error(r.error);
+  if (r?.error) throw Object.assign(new Error(r.error), r.timedOut ? { name: 'TimeoutError', timedOut: true } : {}, r.aborted ? { aborted: true } : {});
   return new Response(r.status === 204 ? null : r.body, { status: r.status, headers: r.headers });
 }
 
-export async function api(c, path, body, method) {
+export async function api(c, path, body, method, opts = {}) {
   const r = await request(c.server, path, {
     method: method || (body === undefined ? 'GET' : 'POST'),
     headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(40_000),
+    timeout: opts?.timeout || 40_000, signal: opts?.signal,
   });
   if (r.status === 204) return null;
   const j = await r.json().catch(() => ({}));
   if (r.status === 410 && j.moved_to) {
     await chrome.storage.local.set({ joining: j.moved_to, pairNote: 'Your Hive Server moved. Paste its new pairing link if needed.' });
   }
-  if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j.error || `Hive answered ${r.status}`), { status: r.status });
   return j;
 }
 
