@@ -363,6 +363,20 @@ fn bloat_guard_blocks_uncommitted_file_growing_over_1500_lines() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn glob_matches_top_level_comma_separated_patterns() {
+    assert!(glob_matches("*.css,*.html,*.swift,*.kt,*.cs", "automation/desktop/mac/Pages.swift"));
+    assert!(glob_matches("*.css,*.html,*.swift,*.kt,*.cs", "product-design/web/app.css"));
+    assert!(glob_matches("*runner.rs,*lib.rs,*chat.js", "cloud/lib.rs"));
+    assert!(!glob_matches("*.css,*.html,*.swift", "cloud/lib.rs"));
+    // High-consequence global negative guardrails must never be pruned just because acks == 0.
+    let rules = vec![
+        json!({"id": 297, "scope": "", "exposures": 80, "acks": 0, "text": "Never require human approval for deleting temporary/scratch files, and always route external publish actions through Hive's floating approval gate."}),
+    ];
+    let (_, ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 1400);
+    assert_eq!(ids, vec![297]);
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

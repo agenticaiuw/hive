@@ -80,20 +80,23 @@ fn glob_matches_bounded(glob: &str, path: &str, budget: &mut usize) -> bool {
     let g = glob.trim();
     if g.is_empty() || g == "*" { return true; }
     if path.trim().is_empty() { return false; }
-    for part in split_top_level(g, '|') {
-        if *budget == 0 { return false; }
-        let part = part.trim();
-        if let Some((l, r)) = find_balanced_brace(part) {
-            let (pre, inner, suf) = (&part[..l], &part[l + 1..r], &part[r + 1..]);
-            for opt in split_top_level(inner, ',') {
-                for alt in split_top_level(opt, '|') {
-                    if *budget == 0 { return false; }
-                    *budget -= 1;
-                    if glob_matches_bounded(&format!("{pre}{}{suf}", alt.trim()), path, budget) { return true; }
+    for pipe_part in split_top_level(g, '|') {
+        for part in split_top_level(pipe_part, ',') {
+            if *budget == 0 { return false; }
+            let part = part.trim();
+            if part.is_empty() { continue; }
+            if let Some((l, r)) = find_balanced_brace(part) {
+                let (pre, inner, suf) = (&part[..l], &part[l + 1..r], &part[r + 1..]);
+                for opt in split_top_level(inner, ',') {
+                    for alt in split_top_level(opt, '|') {
+                        if *budget == 0 { return false; }
+                        *budget -= 1;
+                        if glob_matches_bounded(&format!("{pre}{}{suf}", alt.trim()), path, budget) { return true; }
+                    }
                 }
+            } else if glob_atom(part, path) {
+                return true;
             }
-        } else if glob_atom(part, path) {
-            return true;
         }
     }
     false
@@ -430,8 +433,9 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
         let acks = r["acks"].as_f64().unwrap_or(0.0);
         let ov = r["overrides"].as_f64().unwrap_or(0.0);
         let util = ((acks + 1.0) / (exps + 5.0)).clamp(0.12, 1.0) * (1.0 - (ov * 0.35).min(0.8));
-        if sc_str.is_empty() && exps >= 15.0 && acks <= 0.0 && rel < 0.32 { return None; }
-        let s = scope_weight(sc_str) * 0.75 + consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")) * 0.55 + rel * 3.4 + util * 0.9;
+        let cw = consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or(""));
+        if sc_str.is_empty() && cw < 1.4 && exps >= 15.0 && acks <= 0.0 && rel < 0.32 { return None; }
+        let s = scope_weight(sc_str) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9;
         Some((((s * 1000.0) as i64), id, r))
     }).collect();
     scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));

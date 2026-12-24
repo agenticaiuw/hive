@@ -106,7 +106,7 @@
       "summary": "Never call raw JSONSerialization.data(withJSONObject:) directly in Swift (uncatchable ObjC NSInvalidArgumentException crashes actors); use safeJSONData/safeJSONString.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/*.swift"
+        "diff_glob": "automation/**/*.swift"
       },
       "check": {
         "kind": "diff_ban",
@@ -120,7 +120,7 @@
       "summary": "Never concatenate separate UI labels, stats, or actions with middle-dot (·) separators.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "product-design/web/*.{html,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift"
+        "diff_glob": "product-design/web/*.{html,js}|automation/desktop/mac/*.swift|automation/phone/ios/ui/*.swift|automation/desktop/windows/*.cs"
       },
       "check": {
         "kind": "diff_ban",
@@ -165,7 +165,7 @@
       "summary": "Confirmation buttons must state their exact verb+target consequence, never bare OK/Confirm/Proceed.",
       "when": {
         "events": ["stop", "pre_commit", "ci"],
-        "diff_glob": "automation/desktop/mac/Approvals*.swift|cloud/server/db/approvals.rs|product-design/web/*.{html,js}"
+        "diff_glob": "automation/desktop/mac/Approvals*.swift|automation/desktop/windows/*.cs|cloud/server/db/approvals.rs|product-design/web/*.{html,js}"
       },
       "check": {
         "kind": "diff_ban",
@@ -178,14 +178,14 @@
       "id": "hive.file-size-and-suppression-budget",
       "severity": "block",
       "exempt_tag": true,
-      "summary": "Keep modules cohesive (<=2,000 LOC, warn >1,000 LOC) and never add lint or dead_code suppressions.",
+      "summary": "Keep modules cohesive (<=1,500 LOC, warn >1,000 LOC) and never add lint or dead_code suppressions.",
       "when": {
         "events": ["pre_tool", "stop", "pre_commit", "ci"],
         "diff_glob": "**/*.{rs,swift,cs,kt,js,mjs,cjs,ts,tsx,py}"
       },
       "check": {
         "kind": "file_budget",
-        "max_file_loc": 2000,
+        "max_file_loc": 1500,
         "warn_file_loc": 1000,
         "ban_suppressions": ["#[allow(dead_code)]", "eslint-disable", "@ts-ignore", "@ts-nocheck", "# type: ignore", "# noqa"]
       }
