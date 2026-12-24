@@ -803,7 +803,11 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     let v0 = hive.state_ver(); call_j("GET", "/api/inbox", &[("session","wait-sess"),("peek","1"),("provider","antigravity"),("model","gemini-4-neon"),("effort","xhigh")], Value::Null);
     let v1 = hive.state_ver(); call_j("GET", "/api/inbox", &[("session","wait-sess"),("peek","1"),("provider","antigravity"),("model","gemini-4-neon"),("effort","xhigh")], Value::Null);
     let wt = hive.db.get("select provider, model, effort, agent_id from tasks where id=?", args!(wait_tid)).unwrap(); let wa = hive.db.get("select model, effort from agents where id=?", args!(wt["agent_id"].clone())).unwrap();
-    assert!(v1 > v0 && hive.state_ver() == v1 && (s(&wt["provider"]), s(&wt["model"]), s(&wt["effort"]), s(&wa["model"]), s(&wa["effort"])) == ("antigravity".into(), "gemini-4-neon".into(), "xhigh".into(), "gemini-4-neon".into(), "xhigh".into())); std::fs::remove_dir_all(state).ok();
+    assert!(v1 > v0 && hive.state_ver() == v1 && (s(&wt["provider"]), s(&wt["model"]), s(&wt["effort"]), s(&wa["model"]), s(&wa["effort"])) == ("antigravity".into(), "gemini-4-neon".into(), "xhigh".into(), "gemini-4-neon".into(), "xhigh".into()));
+    let key_tok = auth.strip_prefix("Bearer ").unwrap();
+    let f_redir = handle(&hive, req("GET", "/api/files/home-prototype-1.html", &[("key", key_tok)], &[], &[], "127.0.0.1"));
+    assert_eq!((f_redir.status, f_redir.headers.iter().any(|(k, v)| k == "Location" && v == "/api/files/home-prototype-1.html"), f_redir.headers.iter().any(|(k, _)| k == "Set-Cookie")), (302, true, true));
+    std::fs::remove_dir_all(state).ok();
 }
 
 #[test]

@@ -836,10 +836,11 @@ function openPanelTask(id) {
 }
 function followUpPanelTask(id) {
   const item = byId.get(Number(id)); if (!item) return;
-  const num = Number(item.id), exists = replyTargets.some(x => x.id === num);
-  replyTargets = exists ? replyTargets.filter(x => x.id !== num) : [...replyTargets, { id: num, title: item.title || `Task #${num}` }];
-  renderReplyBanner(); renderObjectiveDash();
-  if (!exists) { const box = $('#prompt'); if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); } }
+  const num = Number(item.id), title = item.title || `Task #${num}`, tag = `> Follow up on “${title}”`, box = $('#prompt');
+  const exists = replyTargets.some(x => x.id === num) || Boolean(box?.value.includes(tag));
+  replyTargets = exists ? replyTargets.filter(x => x.id !== num) : [...replyTargets, { id: num, title }];
+  if (box) { box.value = exists ? box.value.replace(tag + '\n\n', '').replace(tag + ' ', '').replace(tag, '').trimStart() : (box.value.trim() ? `${box.value.trimEnd()}\n${tag} ` : `${tag} `); saveDraft(draftKey(), box.value); grow(); if (!exists) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); } }
+  renderObjectiveDash();
 }
 Object.assign(window, { followUpPanelTask, readUnreadAloud: () => readAloud.readUnread(), speakTaskOutcome: id => readAloud.speakTask(id), stopReadAloud: () => readAloud.stop(), testReadAloud: () => readAloud.speakText('Hive Read Aloud is ready. Press Stop or Escape anytime.', 'Voice test'), installTtsModel, cancelQueuedMsg, sendQueuedMsgNow });
 window.applyTaskSetting = async (k, v, extra, tid) => { try { const r = await api('/api/settings/apply', { key: k, value: v, ...(extra ? { extra } : {}) }); if (r?.summary) note(r.summary); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
@@ -1393,7 +1394,7 @@ document.addEventListener('keydown', e => {
   if (view === 'chat' && openPanelTaskId) {
     const k = e.key.toLowerCase();
     if (mod && !e.shiftKey && k === 'l') { e.preventDefault(); readAloud.speakTask(openPanelTaskId); return; }
-    if (mod && e.shiftKey && k === 'r') { e.preventDefault(); followUpPanelTask(openPanelTaskId); return; }
+    if (mod && !e.shiftKey && k === 'r') { e.preventDefault(); followUpPanelTask(openPanelTaskId); return; }
     const tag = (e.target?.tagName || '').toLowerCase();
     if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !['input', 'textarea', 'select'].includes(tag) && !e.target?.isContentEditable) {
       const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), idx = list.findIndex(x => Number(x.id) === openPanelTaskId);

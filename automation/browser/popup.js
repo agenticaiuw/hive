@@ -2,7 +2,7 @@
 import { api, conf, directFetch, joinLocal, reconnectLocal, serverLabel } from './hive.js';
 import { MAX_ATTACHMENT, sendsOnEnter } from './chat.js';
 const $ = (id) => document.getElementById(id);
-const DRAFT_KEY = 'popupDraft', DRAFT_FILES_KEY = 'popupDraftFiles', MAX_DRAFT_BYTES = 2 * 1024 * 1024;
+const DRAFT_KEY = 'popupDraft', DRAFT_FILES_KEY = 'popupDraftFiles', LAST_ASK_KEY = 'popupLastAsk', MAX_DRAFT_BYTES = 2 * 1024 * 1024;
 
 function readComposerText(el) {
   if (!el) return '';
@@ -337,20 +337,63 @@ async function show() {
   $('text').focus?.();
   $('ask').onclick = (e) => { if (e.target === $('ask')) $('text').focus(); };
   $('attach').onclick = () => $('files').click();
-  async function waitReply(reqId) {
+  const renderLastAsk = (rec) => {
+    const box = $('askBox'), body = $('askBody'), lbl = $('askLabel');
+    if (!box || !body) return;
+    if (!rec || !rec.id || (Date.now() - (rec.at || 0)) > 86_400_000) { box.hidden = true; body.replaceChildren(); return; }
+    const pending = !rec.status || rec.status === 'new' || rec.status === 'planning';
+    if (lbl) lbl.textContent = pending ? 'Working on your question…' : 'Latest answer';
+    body.replaceChildren();
+    if (rec.text) body.append(Object.assign(document.createElement('small'), { textContent: [...String(rec.text)].slice(0, 120).join('') }));
+    const msg = pending ? 'Waiting for Hive… (safe to close this popup)' : (rec.reply || 'Hive finished.');
+    const re = /(https?:\/\/[^\s<>()]+[^\s<>().,;:'"!?\]])/g;
+    let lastIdx = 0, m;
+    while ((m = re.exec(msg))) {
+      if (m.index > lastIdx) body.append(document.createTextNode(msg.slice(lastIdx, m.index)));
+      const a = document.createElement('a'); a.href = m[1]; a.textContent = m[1]; a.target = '_blank'; a.rel = 'noopener';
+      body.append(a); lastIdx = m.index + m[1].length;
+    }
+    if (lastIdx < msg.length) body.append(document.createTextNode(msg.slice(lastIdx)));
+    box.hidden = false;
+  };
+  if ($('askDismiss')) $('askDismiss').onclick = async () => {
+    pollReq = 0; await chrome.storage.local.remove(LAST_ASK_KEY).catch(() => {}); renderLastAsk(null);
+  };
+  async function syncLastAsk(rec, poll = false) {
+    if (!rec?.id) return;
+    renderLastAsk(rec);
+    const res = await api(c, `/api/requests/${rec.id}`).catch(() => null);
+    const st = res?.request?.status;
+    if (st && st !== 'new' && st !== 'planning') {
+      const doneRec = { ...rec, status: st, reply: res.request.reply || 'Hive finished.' };
+      await chrome.storage.local.set({ [LAST_ASK_KEY]: doneRec }).catch(() => {});
+      renderLastAsk(doneRec);
+      const ids = (res.tasks || []).map((t) => t.id);
+      if (ids.length) { await chrome.storage.local.set({ last: ids }); work(c); }
+    } else if (poll) {
+      pollReq = rec.id; waitReply(rec.id, rec);
+    }
+  }
+  async function waitReply(reqId, baseRec = null) {
     for (let i = 0; i < 180 && pollReq === reqId; i++) {
       await new Promise(res => setTimeout(res, 2000));
       if (pollReq !== reqId) return;
       const res = await api(c, `/api/requests/${reqId}`).catch(() => null);
       const st = res?.request?.status;
       if (st && st !== 'new' && st !== 'planning') {
-        $('reply').textContent = res.request.reply || 'Hive finished.';
+        const reply = res.request.reply || 'Hive finished.';
+        const saved = { ...(baseRec || {}), id: reqId, at: baseRec?.at || Date.now(), status: st, reply };
+        await chrome.storage.local.set({ [LAST_ASK_KEY]: saved }).catch(() => {});
+        $('reply').textContent = '';
+        renderLastAsk(saved);
         const ids = (res.tasks || []).map((t) => t.id);
         if (ids.length) { await chrome.storage.local.set({ last: ids }); work(c); }
         return;
       }
     }
   }
+  const { [LAST_ASK_KEY]: prevAsk } = await chrome.storage.local.get(LAST_ASK_KEY).catch(() => ({}));
+  if (prevAsk?.id && (Date.now() - (prevAsk.at || 0)) <= 86_400_000) syncLastAsk(prevAsk, true);
   $('ask').onsubmit = async (e) => {
     e.preventDefault(); const draft = composer.readText(), batch = composer.snapshot(); if (sending || (!draft.trim() && !batch.length)) return;
     sending = true; $('send').disabled = true; $('reply').textContent = batch.length ? 'Uploading…' : 'Sending…';
@@ -358,8 +401,12 @@ async function show() {
       const text = [draft.trim(), await composer.uploadText(batch)].filter(Boolean).join('\n\n');
       const r = await api(c, '/api/requests', { text, node: `${c.name} (browser)`, context: { browser: c.id, ...(site ? { site, url: tab.url, title: tab.title } : {}) } });
       composer.clearSent(batch, draft);
-      $('reply').textContent = 'Sent to Hive — working…';
-      if (r.id) { pollReq = r.id; waitReply(r.id); }
+      $('reply').textContent = '';
+      if (r.id) {
+        const rec = { id: r.id, text: draft.trim(), at: Date.now(), status: 'planning', reply: '' };
+        await chrome.storage.local.set({ [LAST_ASK_KEY]: rec }).catch(() => {});
+        renderLastAsk(rec); pollReq = r.id; waitReply(r.id, rec);
+      }
     } catch (err) { $('reply').textContent = err.message; }
     finally { sending = false; $('send').disabled = false; }
   };

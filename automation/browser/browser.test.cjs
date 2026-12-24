@@ -897,3 +897,9 @@ test('AbortController hung-poll timeout, 502/503/504 fast reconnect, and stale-p
     assert.equal(h.ctx.getState().running, false);
   } finally { h.dispose(); }
 });
+
+test('popup persists Ask Hive direct replies across close/reopen with clickable URLs and dismiss button', () => {
+  const html = code('popup.html'), js = code('popup.js');
+  assert.ok(html.includes('id="askBox"') && html.includes('id="askBody"') && html.includes('id="askDismiss"'), 'popup.html must provide persistent Latest answer card with dismiss button');
+  assert.ok(js.includes("LAST_ASK_KEY = 'popupLastAsk'") && js.includes('syncLastAsk(prevAsk, true)') && js.includes('renderLastAsk(') && js.includes("a.target = '_blank'"), 'popup.js must persist, resume, and render clickable direct Ask Hive replies across popup close/reopen');
+});

@@ -976,6 +976,7 @@ impl Hive {
         if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return Err("already_seen"); }
         let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return Err("unsupported"); };
         if !matches!(cli, "claude" | "codex" | "agy") { return Err("unsupported"); }
+        let sid = agent_name.split_once(':').map(|(_, id)| id.trim()).unwrap_or("");
         let folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
             .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
             .and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
@@ -983,14 +984,18 @@ impl Hive {
         let local_bin = local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }));
         let res = if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
             if cli == "agy" && !Self::agy_cli_signed_in(&bin) { Err("agy_not_signed_in") }
+            else if cli == "agy" && !sid.is_empty() && !Command::new(&bin).args(["conversations", "list", "--limit", "0"]).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(sid)) { Err("agy_desktop_session") }
             else if Self::run_local_cli_resume(&bin, &args_vec, Path::new(&cwd)) { Ok(()) } else { Err("failed") }
         } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(node_online) {
             let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
-            let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
-            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || { echo HIVE_ERR:AGY_NOT_SIGNED_IN; exit 1; }; " } else { "" };
+            let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; i=0; while [ $i -lt 25 ]; do sleep 0.1; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\"; exit $? ;; esac; i=$((i+1)); done; exit 0)"));
+            let auth_guard = if cli == "agy" {
+                format!("agy login --status >/dev/null 2>&1 || {{ echo HIVE_ERR:AGY_NOT_SIGNED_IN; exit 1; }}; agy conversations list --limit 0 2>/dev/null | grep -Fq {} || {{ echo HIVE_ERR:AGY_DESKTOP_SESSION; exit 1; }}; ", Self::shell_quote(sid))
+            } else { String::new() };
             let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || {{ echo HIVE_ERR:CLI_MISSING; exit 1; }}; {auth_guard}{checked}", Self::shell_quote(cli));
-            match self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20) {
+            match self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 18}), 0, 24) {
                 Ok(v) if v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0") => Ok(()),
+                Ok(v) if s(&v["text"]).contains("HIVE_ERR:AGY_DESKTOP_SESSION") => Err("agy_desktop_session"),
                 Ok(v) if s(&v["text"]).contains("HIVE_ERR:AGY_NOT_SIGNED_IN") || s(&v["text"]).trim_start().starts_with("exit 126") => Err("agy_not_signed_in"),
                 Ok(v) if s(&v["text"]).contains("HIVE_ERR:CLI_MISSING") || s(&v["text"]).trim_start().starts_with("exit 127") => Err("cli_missing"),
                 _ => Err("failed"),
@@ -1003,16 +1008,22 @@ impl Hive {
     pub(crate) fn report_external_resume_failure(&self, agent_name: &str, task_id: i64, msg_id: i64, reason: &str) -> bool {
         if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
         let Some(row) = self.db.get("select agent_id, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task_id)) else { return false; };
-        let st = s(&row["status"]);
-        let has_unmet_deps = !self.unresolved_deps(&self.task_deps(&row)).is_empty();
-        if st == "waiting_on" || has_unmet_deps || !matches!(st.as_str(), "working" | "open") {
-            if let Some(aid) = row["agent_id"].as_i64().filter(|&a| a > 0) {
-                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), aid));
-                self.bump();
+        let (aid, st, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), now());
+        if reason == "agy_desktop_session" {
+            if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
+            let last_hive = self.db.get("select text from log where task_id=? and who='hive' order by id desc limit 1", args!(task_id)).map(|r| s(&r["text"])).unwrap_or_default();
+            if !last_hive.contains("Antigravity Desktop") {
+                self.log(aid, task_id, 0, "hive", "Saved your message in Hive for Antigravity Desktop. Antigravity Desktop conversations can’t be woken remotely by CLI — open Antigravity to deliver saved messages automatically on your next turn.");
             }
+            self.bump();
             return false;
         }
-        let (aid, ts) = (row["agent_id"].as_i64().unwrap_or(0), now());
+        let has_unmet_deps = !self.unresolved_deps(&self.task_deps(&row)).is_empty();
+        if st == "waiting_on" || has_unmet_deps || !matches!(st.as_str(), "working" | "open") {
+            if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
+            self.bump();
+            return false;
+        }
         let harness = agent_name.split_once(':').map(|(p, _)| match p { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", _ => p }).unwrap_or("External agent");
         let (why, need) = match reason {
             "agy_not_signed_in" => (

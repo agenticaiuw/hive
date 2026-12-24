@@ -126,6 +126,7 @@ struct TaskItem: Identifiable, Equatable {
     var checkedAt: Int64 = 0
     var checkedLogId = 0
     var unreadUpdates = 0
+    var pendingInboxCount = 0
     var pinned = false
     var outcomeComplete = false
     var hasOutcomeHtml = false

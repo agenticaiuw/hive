@@ -547,6 +547,8 @@ export function renderRichOutcomeHtml(raw, esc) {
       `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${href.replace(/'/g, '&#39;')}')">${lbl} ›</a>`);
     out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
       `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
+    out = out.replace(/\[([^\]]+)\]\((\/(?:api|app)\/[^)\s]+)\)/g, (_, lbl, href) =>
+      `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
     return out;
   };
   const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');

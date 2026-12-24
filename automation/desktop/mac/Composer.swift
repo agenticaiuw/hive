@@ -105,12 +105,34 @@ final class InlineFileAttachment: NSTextAttachment {
     required init?(coder: NSCoder) { self.path = ""; self.isFolder = false; super.init(coder: coder) }
 }
 
+final class FollowUpAttachment: NSTextAttachment {
+    let taskId: Int; let title: String
+    init(taskId: Int, title: String) {
+        self.taskId = taskId; self.title = title
+        super.init(data: nil, ofType: nil)
+        let shown = title.isEmpty ? "Task" : QuotePreviewFormat.middleEllipsis(title, maxChars: 28)
+        attachmentCell = InlinePillAttachmentCell(style: .element, prefix: "↩", body: shown, maxWidth: 240)
+    }
+    required init?(coder: NSCoder) { self.taskId = 0; self.title = ""; super.init(coder: coder) }
+}
+
 final class ChatTextView: NSTextView {
     static let quoteStart: Character = "\u{E000}", quoteEnd: Character = "\u{E001}"
     static let elemStart: Character = "\u{E002}", elemEnd: Character = "\u{E003}"
     static let imgStart: Character = "\u{E004}", imgEnd: Character = "\u{E005}"
     static let fileStart: Character = "\u{E006}", fileEnd: Character = "\u{E007}"
     static let folderStart: Character = "\u{E008}", folderEnd: Character = "\u{E009}"
+    static let followUpStart: Character = "\u{E00A}", followUpEnd: Character = "\u{E00B}"
+    static func followUpToken(id: Int, title: String) -> String {
+        let clean = title.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: String(followUpStart), with: "").replacingOccurrences(of: String(followUpEnd), with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(followUpStart)\(id)|\(clean)\(followUpEnd)"
+    }
+    static func parseFollowUpPayload(_ raw: String) -> (id: Int, title: String)? {
+        let parts = raw.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first, let id = Int(first), id > 0 else { return nil }
+        let ttl = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return (id, ttl.isEmpty ? "Task" : ttl)
+    }
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
     var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
     private var lastReportedVisualContent = false
@@ -169,6 +191,7 @@ final class ChatTextView: NSTextView {
             else if let el = attrs[.attachment] as? ElementAttachment { out += "\(Self.elemStart)\(el.ref.encodedPayload)\(Self.elemEnd)" }
             else if let im = attrs[.attachment] as? InlineImageAttachment { out += "\(Self.imgStart)\(im.path)\(Self.imgEnd)" }
             else if let fi = attrs[.attachment] as? InlineFileAttachment { out += fi.isFolder ? "\(Self.folderStart)\(fi.path)\(Self.folderEnd)" : "\(Self.fileStart)\(fi.path)\(Self.fileEnd)" }
+            else if let fu = attrs[.attachment] as? FollowUpAttachment { out += Self.followUpToken(id: fu.taskId, title: fu.title) }
             else { out += (ts.string as NSString).substring(with: sub).replacingOccurrences(of: "\u{FFFC}", with: "") }
         }
         return out
@@ -185,6 +208,8 @@ final class ChatTextView: NSTextView {
                 out += "[Image \(im.index): \((im.path as NSString).lastPathComponent)]"
             } else if let fi = attrs[.attachment] as? InlineFileAttachment {
                 out += fi.path
+            } else if let fu = attrs[.attachment] as? FollowUpAttachment {
+                out += "> Follow up on “\(fu.title)”"
             } else {
                 out += (ts.string as NSString).substring(with: sub).replacingOccurrences(of: "\u{FFFC}", with: "")
             }
@@ -195,7 +220,7 @@ final class ChatTextView: NSTextView {
         guard let ts = textStorage else { return string }
         return encodedSubtext(in: NSRange(location: 0, length: ts.length))
     }
-    static let tokenPairs: [Character: Character] = [quoteStart: quoteEnd, elemStart: elemEnd, imgStart: imgEnd, fileStart: fileEnd, folderStart: folderEnd]
+    static let tokenPairs: [Character: Character] = [quoteStart: quoteEnd, elemStart: elemEnd, imgStart: imgEnd, fileStart: fileEnd, folderStart: folderEnd, followUpStart: followUpEnd]
     static func scanEncoded(_ encoded: String, onToken: (Character, String) -> Void, onText: (String) -> Void) {
         var i = encoded.startIndex
         while i < encoded.endIndex {
@@ -218,6 +243,7 @@ final class ChatTextView: NSTextView {
             case Self.imgStart where !val.isEmpty: attr.append(Self.imageAttributed(val, base: baseAttributes))
             case Self.fileStart where !val.isEmpty: attr.append(Self.fileAttributed(val, isFolder: false, base: baseAttributes))
             case Self.folderStart where !val.isEmpty: attr.append(Self.fileAttributed(val, isFolder: true, base: baseAttributes))
+            case Self.followUpStart: if let fu = Self.parseFollowUpPayload(val) { attr.append(Self.followUpAttributed(id: fu.id, title: fu.title, base: baseAttributes)) }
             default: break
             }
         }, onText: { attr.append(NSAttributedString(string: $0, attributes: baseAttributes)) })
@@ -333,6 +359,7 @@ final class ChatTextView: NSTextView {
     }
     private static func imageAttributed(_ path: String, index: Int = 1, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineImageAttachment(path: path, index: index), tip: "Image \(index) — \((path as NSString).lastPathComponent) (Click to view)", base: base) }
     private static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineFileAttachment(path: path, isFolder: isFolder), tip: path, base: base) }
+    private static func followUpAttributed(id: Int, title: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(FollowUpAttachment(taskId: id, title: title), tip: "Follow up on “\(title)”", base: base) }
     private func attachmentAt(_ windowPoint: NSPoint) -> NSTextAttachment? {
         guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return nil }
         let pt = convert(windowPoint, from: nil)
@@ -741,10 +768,18 @@ struct Composer: View {
             case ChatTextView.imgStart: addURL(v); imgCount += 1; sections.append("[Image \(imgCount): \((v as NSString).lastPathComponent)]")
             case ChatTextView.fileStart: addURL(v); sections.append("[File: \((v as NSString).lastPathComponent)]")
             case ChatTextView.folderStart where !v.isEmpty: folder = v
+            case ChatTextView.followUpStart: if let fu = ChatTextView.parseFollowUpPayload(raw) { sections.append("> Follow up on “\(fu.title)”") }
             default: break
             }
         }, onText: { let body = $0.trimmingCharacters(in: .whitespacesAndNewlines); if !body.isEmpty { sections.append(body) } })
         return (sections.joined(separator: "\n\n"), urls, folder)
+    }
+    static func extractFollowUpIds(_ encoded: String) -> [Int] {
+        var ids: [Int] = []
+        ChatTextView.scanEncoded(encoded, onToken: { ch, raw in
+            if ch == ChatTextView.followUpStart, let fu = ChatTextView.parseFollowUpPayload(raw), !ids.contains(fu.id) { ids.append(fu.id) }
+        }, onText: { _ in })
+        return ids
     }
     static func formatInlineMessage(_ encoded: String) -> String { extractInlineAttachments(encoded).text }
     static func formatMessage(draft: String, quotes: [String]) -> String {
@@ -757,7 +792,7 @@ struct Composer: View {
         return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
     }
     @discardableResult private func send(_ overrideText: String? = nil, queue: Bool = false) -> Bool {
-        let raw = overrideText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
+        let raw = overrideText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), fuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
         let uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
         var composed = parsed.text
         if let dir = parsed.folder, !dir.isEmpty {
@@ -776,7 +811,7 @@ struct Composer: View {
         s.clearDraftNow(dk); selectedOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
-            let ok = await s.send(composed, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id)
+            let ok = await s.send(composed, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if answeredClarifyKey == submittedKey { answeredClarifyKey = prevAnswered }
@@ -801,21 +836,6 @@ struct Composer: View {
         }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
     }
     private func queueInlineURL(_ url: URL) { localAttachSeq += 1; pendingAttachments.append(PendingAttachmentItem(id: 100_000 + localAttachSeq, url: url)) }
-    private var followUpBanner: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Image(systemName: "arrowshape.turn.up.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey)
-                Text("Following up").font(inter(11.5)).foregroundStyle(Ink.muted)
-                ForEach(s.replyTargets) { target in
-                    HStack(spacing: 5) {
-                        Text(target.title.isEmpty ? "Task #\(target.id)" : target.title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                        Button { s.removeFollowUp(id: target.id) } label: { Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 16, height: 16) }.buttonStyle(HandPlain()).handCursor().help("Remove from follow-up")
-                    }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
-                }
-                if s.replyTargets.count > 1 { Button("Clear all") { s.clearFollowUp() }.font(inter(11.5)).foregroundStyle(Ink.muted).buttonStyle(HandPlain()).handCursor().padding(.leading, 4) }
-            }.padding(.horizontal, 10).padding(.vertical, 6)
-        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35)))
-    }
     private func chooseFiles() {
         let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true; panel.prompt = "Attach"
         panel.begin { response in
@@ -937,8 +957,18 @@ struct Composer: View {
                     .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.38)))
             }
             VoiceStatus(target: .composer)
+            if !isCoach, let t = s.task, t.agentRole == "external", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
+                HStack(spacing: 10) {
+                    Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(t.pendingInboxCount) saved message\(t.pendingInboxCount == 1 ? "" : "s") waiting in Hive for \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
+                        Text("Open \(t.harness) to deliver automatically on your next turn.").font(inter(12)).foregroundStyle(Ink.muted)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName) }.buttonStyle(Pill(primary: true)).fixedSize()
+                }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
+            }
             if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }
-            if !s.replyTargets.isEmpty { followUpBanner }
             VStack(spacing: 4) {
                 if !files.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {

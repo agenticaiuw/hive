@@ -634,16 +634,16 @@ struct TaskOutcomeWorkspaceView: View {
                     }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).padding(.horizontal, 10).frame(height: 28)
                         .background(s.ttsSpeaking ? Ink.alertBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(s.ttsSpeaking ? Ink.alertLine : Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
-                let isQueued = s.replyTargets.contains { $0.id == item.id }
+                let isQueued = s.isFollowUpQueued(item.id)
                 Button { s.toggleFollowUp(task: item) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: isQueued ? "checkmark" : "arrowshape.turn.up.left").font(.system(size: 10.5, weight: .semibold))
                         Text(isQueued ? "In prompt" : "Follow up").font(inter(12, .semibold))
-                        Text("⇧⌘R").font(mono(9.5)).foregroundStyle(isQueued ? Ink.honey : Ink.faint)
+                        Text("⌘R").font(mono(9.5)).foregroundStyle(isQueued ? Ink.honey : Ink.faint)
                             .padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4))
                     }.foregroundStyle(isQueued ? Ink.honey : Ink.text).padding(.horizontal, 10).frame(height: 28)
                         .background(isQueued ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isQueued ? Ink.honey.opacity(0.5) : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("r", modifiers: [.command, .shift]).help("Add or remove this task in your next prompt (⇧⌘R)")
+                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("r", modifiers: .command).help("Add or remove this task inline in your next prompt (⌘R)")
                 if isDone || isNeeds {
                     Button {
                         if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }

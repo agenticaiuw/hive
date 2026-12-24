@@ -401,7 +401,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     let file_pass = matches!((m, parts.as_slice()), ("GET", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
     // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
     // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
-    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"]) {
+    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..]) {
         return Res::new(302, "text/plain", "").header("Location", &req.path).header("Set-Cookie", &session_cookie(req.q("key")));
     }
     if !(file_pass || authed(hive, &req)) {

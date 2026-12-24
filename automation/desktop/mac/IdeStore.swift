@@ -230,7 +230,7 @@ final class IdeStore: ObservableObject {
         defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
         guard syncSelection else { return }
         // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
-        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart)
+        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart) || text.contains(ChatTextView.followUpStart)
         guard !hasLocalInline else { return }
         dirtyDraftKeys.insert(k)
         defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
@@ -294,7 +294,7 @@ final class IdeStore: ObservableObject {
         guard syncSelection, !dirtyDraftKeys.isEmpty else { return }
         for k in Array(dirtyDraftKeys) {
             let txt = uiDrafts[k] ?? ""
-            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart)
+            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart) || txt.contains(ChatTextView.followUpStart)
             if hasLocalInline { dirtyDraftKeys.remove(k); continue }
             let ts = uiDraftTimestamps[k] ?? Int64(Date().timeIntervalSince1970 * 1000)
             if await api("POST", "/api/drafts", body: ["key": k, "text": txt, "client_ts": ts], idempotent: true) != nil {
@@ -841,6 +841,7 @@ final class IdeStore: ObservableObject {
                             checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
                             checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,
                             unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0,
+                            pendingInboxCount: (r["pending_inbox_count"] as? NSNumber)?.intValue ?? 0,
                             pinned: ((r["pinned"] as? NSNumber)?.intValue ?? 0) != 0 || (r["pinned"] as? Bool) == true,
                             outcomeComplete: (r["outcome_complete"] as? Bool) == true,
                             hasOutcomeHtml: ((r["has_outcome_html"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_html"] as? Bool) == true,

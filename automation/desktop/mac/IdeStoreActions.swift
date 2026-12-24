@@ -141,12 +141,19 @@ extension IdeStore {
             )
         }
     }
+    func isFollowUpQueued(_ taskId: Int) -> Bool {
+        Composer.extractFollowUpIds(input).contains(taskId) || replyTargets.contains { $0.id == taskId }
+    }
     func toggleFollowUp(task item: TaskItem) {
-        if let idx = replyTargets.firstIndex(where: { $0.id == item.id }) {
-            replyTargets.remove(at: idx)
+        let token = ChatTextView.followUpToken(id: item.id, title: item.title)
+        if input.contains(token) {
+            input = input.replacingOccurrences(of: "\(token) ", with: "").replacingOccurrences(of: token, with: "").trimmingCharacters(in: .whitespaces)
         } else {
-            replyTargets.append(ReplyTargetChip(id: item.id, title: item.title))
+            let trimmed = input.trimmingCharacters(in: .whitespaces)
+            input = trimmed.isEmpty ? "\(token) " : "\(trimmed) \(token) "
+            NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil)
         }
+        replyTargets.removeAll { $0.id == item.id }
     }
     func removeFollowUp(id: Int) {
         replyTargets.removeAll { $0.id == id }
@@ -222,12 +229,30 @@ extension IdeStore {
             }
         }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
+        if let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) { NSWorkspace.shared.open(srvURL); return }
         if let fileURL = Self.localFileURL(for: target), FileManager.default.fileExists(atPath: fileURL.path) {
             let ext = fileURL.pathExtension.lowercased()
             let openDirectly: Set<String> = ["html", "htm", "png", "jpg", "jpeg", "webp", "gif", "svg", "pdf", "mp4", "mov", "m4a", "wav", "mp3", "md", "txt", "json"]
             if openDirectly.contains(ext) { NSWorkspace.shared.open(fileURL) }
             else { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
             return
+        }
+    }
+    nonisolated static func serverFileURL(for target: String, base: String, token: String) -> URL? {
+        let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (t.hasPrefix("/api/") || t.hasPrefix("/app/")), !base.isEmpty else { return nil }
+        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let sep = t.contains("?") ? "&" : "?"
+        let encKey = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        return URL(string: "\(cleanBase)\(t)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")")
+    }
+    func openExternalApp(for agentName: String) {
+        let low = agentName.lowercased()
+        let appPaths = low.hasPrefix("antigravity:") ? ["/Applications/Antigravity.app"] : (low.hasPrefix("claude:") ? ["/Applications/Claude.app", "/System/Applications/Utilities/Terminal.app"] : ["/Applications/Codex.app", "/System/Applications/Utilities/Terminal.app"])
+        if let found = appPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: found), configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            flash("Open your external app to continue this session.")
         }
     }
     nonisolated static func localFileURL(for target: String) -> URL? {
@@ -427,7 +452,7 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = []) async -> Bool {
         if page == .coach {
             return await sendToCoach(draft, files: files)
         }
@@ -495,12 +520,13 @@ extension IdeStore {
                 ok = await api("POST", "/api/tasks/\(cid)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId], timeout: 30, idempotent: true)
             } else if let tid {
                 let fus = replyTargets
-                let fuId = fus.first?.id ?? 0
+                let fuId = followUpIds.first ?? fus.first?.id ?? 0
                 let prefix = fus.map { "> Follow up on “\($0.title)”" }.joined(separator: "\n")
                 let msgText = (!fus.isEmpty && !text.contains("Follow up on ")) ? "\(prefix)\n\n\(text)" : text
                 var mb: [String: Any] = ["text": msgText, "client_msg_id": clientMsgId]; if m == "plan" { mb["mode"] = "plan" }; if queue { mb["queue"] = true }
+                if fuId > 0 { mb["follows_up_task_id"] = fuId }
+                for fid in followUpIds { if let idx = tasks.firstIndex(where: { $0.id == fid && $0.status == "needs" }) { tasks[idx].status = "working" } }
                 if !fus.isEmpty {
-                    if fuId > 0 { mb["follows_up_task_id"] = fuId }
                     for target in fus {
                         if let idx = tasks.firstIndex(where: { $0.id == target.id && $0.status == "needs" }) { tasks[idx].status = "working" }
                     }
