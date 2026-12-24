@@ -601,6 +601,7 @@ struct ComposerDecisionCard: View {
         return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : ""
     }
     private var hasExtra: Bool { !distinctWhy.isEmpty || task.decisionPrompt.count > 92 }
+
     var body: some View {
         if task.clarifyOptions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
@@ -828,6 +829,17 @@ struct Composer: View {
         }
     }
 
+    static func externalWakeActionKind(for t: TaskItem, localAgySignedIn: Bool) -> String {
+        guard t.agentRole == "external", t.effectiveNeedsIsError else { return "" }
+        let combined = "\(t.why) \(t.need)"
+        let mentionsAgy = t.agentName.hasPrefix("antigravity:") || combined.localizedCaseInsensitiveContains("antigravity") || combined.localizedCaseInsensitiveContains("agy")
+        let mentionsWake = combined.localizedCaseInsensitiveContains("Saved your reply in Hive") || combined.localizedCaseInsensitiveContains("Retry wake") || combined.localizedCaseInsensitiveContains("wake this idle")
+        if mentionsAgy && (!localAgySignedIn || combined.localizedCaseInsensitiveContains("signed in") || combined.localizedCaseInsensitiveContains("Sign in to Antigravity")) {
+            return "agy_sign_in"
+        }
+        return mentionsWake ? "retry_wake" : ""
+    }
+
     var body: some View {
         if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
             Button("Reply in Workspace") { s.sessionTab = .workspace }.buttonStyle(Pill(primary: true))
@@ -900,6 +912,18 @@ struct Composer: View {
                             } else {
                                 HStack(spacing: 6) {
                                     Button("Continue") { s.updateTaskConfig(provider: shownProviderId, resume: true) }.buttonStyle(Pill(primary: true))
+                                }.padding(.top, 2)
+                            }
+                        } else {
+                            let ext = Self.externalWakeActionKind(for: t, localAgySignedIn: s.localAgySignedIn)
+                            if !ext.isEmpty {
+                                HStack(spacing: 8) {
+                                    if ext == "agy_sign_in" || !s.localAgySignedIn {
+                                        Button { s.signInLocalAgyCli() } label: { HStack(spacing: 6) { if s.signingInLocalAgy { Spinner() }; Text(s.signingInLocalAgy ? "Waiting for browser sign-in…" : "Sign in to Antigravity") } }
+                                            .buttonStyle(Pill(primary: true)).disabled(s.signingInLocalAgy)
+                                    }
+                                    Button { s.retryExternalWakes() } label: { HStack(spacing: 6) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }
+                                        .buttonStyle(Pill(primary: ext == "retry_wake" && s.localAgySignedIn)).disabled(s.retryingExternalWakes || s.signingInLocalAgy)
                                 }.padding(.top, 2)
                             }
                         }
@@ -1040,6 +1064,7 @@ struct CodebaseAuditView: View {
         }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading)
         .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
     }
+
     var body: some View {
         PageColumn(maxWidth: 780) {
             Card {
@@ -1085,6 +1110,7 @@ struct CodebaseAuditView: View {
 struct TerminalPane: View {
     @ObservedObject var s: IdeStore
     @FocusState private var focus: Bool
+
     var body: some View {
         VStack(spacing: 0) {
             Hair()

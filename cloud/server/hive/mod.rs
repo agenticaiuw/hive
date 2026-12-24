@@ -987,12 +987,12 @@ impl Hive {
         } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(node_online) {
             let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
             let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
-            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || exit 126; " } else { "" };
-            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {auth_guard}{checked}", Self::shell_quote(cli));
+            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || { echo HIVE_ERR:AGY_NOT_SIGNED_IN; exit 1; }; " } else { "" };
+            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || {{ echo HIVE_ERR:CLI_MISSING; exit 1; }}; {auth_guard}{checked}", Self::shell_quote(cli));
             match self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20) {
                 Ok(v) if v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0") => Ok(()),
-                Ok(v) if s(&v["text"]).trim_start().starts_with("exit 126") => Err("agy_not_signed_in"),
-                Ok(v) if s(&v["text"]).trim_start().starts_with("exit 127") => Err("cli_missing"),
+                Ok(v) if s(&v["text"]).contains("HIVE_ERR:AGY_NOT_SIGNED_IN") || s(&v["text"]).trim_start().starts_with("exit 126") => Err("agy_not_signed_in"),
+                Ok(v) if s(&v["text"]).contains("HIVE_ERR:CLI_MISSING") || s(&v["text"]).trim_start().starts_with("exit 127") => Err("cli_missing"),
                 _ => Err("failed"),
             }
         } else { Err("offline") };
@@ -1002,14 +1002,22 @@ impl Hive {
 
     pub(crate) fn report_external_resume_failure(&self, agent_name: &str, task_id: i64, msg_id: i64, reason: &str) -> bool {
         if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
-        let Some(row) = self.db.get("select agent_id, status from tasks where id=?", args!(task_id)) else { return false; };
-        if !matches!(s(&row["status"]).as_str(), "working" | "open") { return false; }
+        let Some(row) = self.db.get("select agent_id, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task_id)) else { return false; };
+        let st = s(&row["status"]);
+        let has_unmet_deps = !self.unresolved_deps(&self.task_deps(&row)).is_empty();
+        if st == "waiting_on" || has_unmet_deps || !matches!(st.as_str(), "working" | "open") {
+            if let Some(aid) = row["agent_id"].as_i64().filter(|&a| a > 0) {
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), aid));
+                self.bump();
+            }
+            return false;
+        }
         let (aid, ts) = (row["agent_id"].as_i64().unwrap_or(0), now());
         let harness = agent_name.split_once(':').map(|(p, _)| match p { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", _ => p }).unwrap_or("External agent");
         let (why, need) = match reason {
             "agy_not_signed_in" => (
-                "Saved your reply in Hive, but local `agy` CLI isn’t signed in on your Mac so Hive couldn’t wake this idle Antigravity session automatically.",
-                "Run `agy login` once in Terminal on your Mac so Hive can wake idle Antigravity sessions automatically (or send a message directly in Antigravity to trigger your saved reply).",
+                "Saved your reply in Hive, but Antigravity CLI on your Mac isn’t signed in yet so Hive couldn’t wake this idle session automatically.",
+                "Click Sign in to Antigravity below once (one-time browser sign-in) and Hive will automatically wake this session and deliver your saved reply.",
             ),
             "cli_missing" => (
                 "Saved your reply in Hive, but the external CLI wasn’t found on your Mac so Hive couldn’t wake this idle session automatically.",
@@ -1017,7 +1025,7 @@ impl Hive {
             ),
             _ => (
                 "Saved your reply in Hive, but Hive couldn’t wake this idle external session automatically (Mac node offline or CLI exited).",
-                "Reconnect your Mac node or continue directly in the external app to deliver your saved reply.",
+                "Click Retry wake below once your Mac is connected, or send a message directly in the external app to deliver your saved reply.",
             ),
         };
         let prog = format!("[blocked] {need}");
@@ -1026,5 +1034,30 @@ impl Hive {
         self.log(aid, task_id, 0, "hive", &format!("Couldn’t wake {harness}: {why} {need}"));
         self.bump();
         true
+    }
+
+    pub fn retry_pending_external_wakes(self: &Arc<Self>) -> Value {
+        let cutoff = now() - 86_400_000;
+        let rows = self.db.all(
+            "select m.id as mid, m.to_agent as aid, m.to_task as tid, m.text, a.name as aname from messages m join agents a on a.id=m.to_agent left join tasks t on t.id=m.to_task where m.seen=0 and m.kind='inbox' and (a.role='external' or a.kind='claude') and (m.at>=? or (t.status='needs' and coalesce(t.needs_is_error,0)=1 and coalesce(t.why,'') like 'Saved your reply in Hive%')) order by m.id desc limit 24",
+            args!(cutoff),
+        );
+        let (mut woken, mut failed, mut seen_agents) = (0usize, 0usize, std::collections::HashSet::new());
+        for r in rows {
+            let (mid, aid, tid, txt, aname) = (r["mid"].as_i64().unwrap_or(0), r["aid"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), s(&r["text"]), s(&r["aname"]));
+            if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) { continue; }
+            match self.try_resume_external_cli_detail(&aname, tid, mid, &txt) {
+                Ok(()) => {
+                    woken += 1;
+                    let ts = now();
+                    self.db.run("update agents set status='working', updated=? where id=?", args!(ts, aid));
+                    self.db.run("update tasks set status='working', needs_is_error=0, why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and needs_is_error=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(ts, aid));
+                }
+                Err("already_seen") => {}
+                Err(_) => { failed += 1; }
+            }
+        }
+        if woken > 0 { self.bump(); }
+        json!({"ok": true, "woken": woken, "pending": failed})
     }
 }

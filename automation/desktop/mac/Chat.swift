@@ -1314,6 +1314,7 @@ struct ChatView: View {
     @State private var opened: Set<Int> = []
     @State private var following = true
     @State private var showAgentChatReplies = false
+    @State private var visibleCount = 35
 
     private enum Row: Identifiable {
         case message(ChatEntry), steps(Int, [ChatEntry])
@@ -1351,9 +1352,9 @@ struct ChatView: View {
 
     var body: some View {
         let list = rows, focusedId = focusTarget(in: list, lid: s.focusLogId)
+        let shown = (list.count > visibleCount && focusedId == nil) ? Array(list.suffix(visibleCount)) : list
         ScrollViewReader { proxy in
           ScrollView {
-            // Use eager VStack (bounded to the 120-row tail window) so macOS 15 never hits the blank-screen LazyVStack + defaultScrollAnchor bug.
             VStack(alignment: .leading, spacing: 16) {
                 if let t = s.task, !t.proofStrip.items.isEmpty {
                     HStack(spacing: 12) {
@@ -1379,18 +1380,16 @@ struct ChatView: View {
                             .font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
                     }
                 }
-                if s.hasOlder {
+                if s.hasOlder || shown.count < list.count {
                     HStack {
                         Spacer()
-                        if s.loadingOlder {
-                            HStack(spacing: 6) { Spinner(); Text("Loading earlier logs…").font(inter(12)).foregroundStyle(Ink.faint) }
-                        } else {
-                            Button("Load earlier logs") { s.loadOlder() }.buttonStyle(Pill())
-                        }
+                        if shown.count < list.count { Button("Show earlier logs (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill()) }
+                        else if s.loadingOlder { HStack(spacing: 6) { Spinner(); Text("Loading earlier logs…").font(inter(12)).foregroundStyle(Ink.faint) } }
+                        else { Button("Load earlier logs") { s.loadOlder() }.buttonStyle(Pill()) }
                         Spacer()
                     }.padding(.bottom, 4)
                 }
-                ForEach(list) { row in
+                ForEach(shown) { row in
                     let isFocused = focusedId == row.id
                     Group { switch row {
                     case .message(let e):
@@ -1462,7 +1461,7 @@ struct ChatView: View {
           }
           .onChange(of: s.ownerSendRevision) { _, _ in following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           .onChange(of: s.selectedChat) { _, _ in
-              opened = []; following = s.focusLogId <= 0
+              opened = []; visibleCount = 35; following = s.focusLogId <= 0
               if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
           }
           .onAppear {

@@ -1356,7 +1356,9 @@ fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
     let _other_msg = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Follow-up on different task',0)", args!(ts + 10, aid, tid));
     assert_eq!(call("POST", &format!("/api/tasks/{tid_done}/review"), &[], json!({"reviewed":true})).0, 200);
     assert_eq!(call("POST", &format!("/api/tasks/{tid_needs}/review"), &[], json!({"reviewed":true})).0, 200);
-    hive.db.run("delete from messages where to_task=? and text='Follow-up on different task'", args!(tid));
+    let _needs_msg = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Unanswered reply on needs task',0)", args!(ts + 12, aid, tid_needs));
+    assert_eq!(call("POST", &format!("/api/tasks/{tid_needs}/review"), &[], json!({"reviewed":true})).0, 200);
+    hive.db.run("delete from messages where to_task in (?,?) and text in ('Follow-up on different task','Unanswered reply on needs task')", args!(tid, tid_needs));
 
     // 3. External CLI resume never marks messages.seen=1 when launch fails (local or remote), and marks seen=1 on verified success.
     assert!(!Hive::run_local_cli_resume(std::path::Path::new("/nonexistent/hive-cli"), &[], &state));

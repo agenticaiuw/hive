@@ -710,26 +710,25 @@ struct ChatTests {
         let homeStore = IdeStore(defaults: defaults, startPolling: false)
         homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev, needsItem, workingItem, focusRev, olderUnread1, olderUnread2]
         let g1 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g1.agents.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107, 2111, 2109, 2110], "Unified Agents must sort strictly by most recently updated activity descending (R381): \(g1.agents.map(\.focus.id))")
+        precondition(g1.agents.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107, 2111, 2108, 2109, 2110], "Unified Agents must sort strictly by recency descending and keep read (0 unread) sessions visible (R381/R383): \(g1.agents.map(\.focus.id))")
         let hiddenCheckSess = g1.agents.first { $0.focus.id == 2111 }
         precondition(hiddenCheckSess != nil && hiddenCheckSess!.unreadCount == 2 && hiddenCheckSess!.hasUnread, "Reviewed focus session with 2 older unread checklist tasks must stay in Agents with unreadCount == 2")
-        precondition(!g1.archivedDone.contains { $0.focus.id == 2111 } && g1.archivedDone.map(\.focus.id) == [2108], "Sessions with unreadCount > 0 must NEVER hide in Digest -> Finished")
-        precondition(g1.paused.isEmpty, "Unreviewed idle/open/waiting_on sessions must not be buried in Paused")
-        precondition(g1.scheduled.map(\.focus.id) == [2104, 2105], "Scheduled sessions must remain in Digest -> Scheduled")
+        precondition(g1.scheduled.map(\.focus.id) == [2104, 2105], "Only scheduled sessions belong in Digest -> Scheduled")
         let rowContent = AgentsPage.homeRowContent(for: extIdle)
         precondition(rowContent.heading == "External Session" && rowContent.detail == "Finished turn and verified tests", "Idle row must show sessionTitle and latest progress summary")
-        // Simply opening an idle session must NOT mark it reviewed or hide it from Home.
+        // Marking sessions read (0 unread) keeps them visible in recency order on Home (R383) instead of making them disappear.
         homeStore.open(task: extIdle.id)
-        precondition(AgentsPage.homeGroups(homeStore.sessions).agents.contains { $0.focus.id == 2101 }, "Clicking into an idle session must keep it visible in Agents")
-        // Marking reviewed moves unpinned idle (with unreadCount == 0) to Paused while pinned idle stays in Agents without duplication; newer activity surfaces it again.
         homeStore.tasks[0].reviewedAt = 6000
         homeStore.tasks[5].reviewedAt = 5500
         let g2 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(!g2.agents.contains { $0.focus.id == 2101 } && g2.agents.contains { $0.focus.id == 2106 })
-        precondition(g2.paused.map(\.focus.id) == [2101], "Reviewed unpinned idle session must move cleanly to Digest -> Paused")
+        precondition(g2.agents.contains { $0.focus.id == 2101 } && g2.agents.contains { $0.focus.id == 2106 } && g2.agents.contains { $0.focus.id == 2108 }, "Read (0 unread) sessions must remain visible in recency-ordered Agents")
         homeStore.tasks[0].updated = 7000
         let g3 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g3.agents.contains { $0.focus.id == 2101 } && g3.paused.isEmpty, "New turn activity (updated > reviewedAt) must resurface idle session in Agents")
+        precondition(g3.agents.first?.focus.id == 2101, "New turn activity must lift session to the top of Agents")
+        let agyWakeErr = TaskItem(id: 22781, title: "Wake err", status: "needs", project: "hive", need: "Click Sign in to Antigravity below", updated: 1, why: "Saved your reply in Hive, but Antigravity CLI on your Mac isn’t signed in yet", mode: "external", agentRole: "external", agentName: "antigravity:conv-1", needsIsError: true)
+        let genericWakeErr = TaskItem(id: 22782, title: "Wake err 2", status: "needs", project: "hive", need: "Click Retry wake below", updated: 1, why: "Saved your reply in Hive, but Hive couldn’t wake this idle external session", mode: "external", agentRole: "external", agentName: "codex:t1", needsIsError: true)
+        let normalErr = TaskItem(id: 22783, title: "Normal err", status: "needs", project: "hive", need: "Retry", updated: 1, why: "429 quota", agentRole: "worker", needsIsError: true)
+        precondition(Composer.externalWakeActionKind(for: agyWakeErr, localAgySignedIn: false) == "agy_sign_in" && Composer.externalWakeActionKind(for: agyWakeErr, localAgySignedIn: true) == "agy_sign_in" && Composer.externalWakeActionKind(for: genericWakeErr, localAgySignedIn: true) == "retry_wake" && Composer.externalWakeActionKind(for: normalErr, localAgySignedIn: false) == "", "External wake error banner must surface 1-click Antigravity sign-in or Retry wake CTA")
         // Instant optimistic Home session + attachment title stripping:
         precondition(HomeComposer.optimisticTitle("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]\n\nCheck the weekly slides", files: [tmpImg], project: "demo") == "Check the weekly slides")
         precondition(HomeComposer.optimisticTitle("[Image 1: a.png] [File: b.pdf] Compare both", files: [tmpImg], project: "demo") == "Compare both")
@@ -743,18 +742,18 @@ struct ChatTests {
         let optId = HomeComposer.beginOptimisticSession(in: optStore, text: "[Image 1: shot.png]\n\nInspect homepage layout", files: [tmpImg], folder: "/Users/you/demo-app", project: "demo-app")
         precondition(HomeComposer.isOptimistic(optId), "Optimistic home session must use negative temp ID")
         let optActive = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents
-        precondition(optActive.count == 1 && optActive[0].focus.id == optId && optActive[0].focus.displayTitle == "Inspect homepage layout" && optActive[0].focus.progress == "Uploading attachments…", "Home submit must surface instantly in Agents with clean stripped title")
+        precondition(optActive.map(\.focus.id) == [optId, 300] && optActive[0].focus.displayTitle == "Inspect homepage layout" && optActive[0].focus.progress == "Uploading attachments…", "Home submit must surface instantly at the top of Agents with clean stripped title")
         precondition(optStore.sessionTag(for: optActive[0].focus)?.name == "demo-app", "Optimistic session must resolve folder badge immediately")
         // Stale /api/state poll overwriting optStore.tasks mid-upload must NOT erase the optimistic card.
         optStore.tasks = [TaskItem(id: 300, title: "Older", status: "done", project: "demo", need: "", updated: 1000, reviewedAt: 1000)]
-        precondition(AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents.map(\.focus.id) == [optId], "Stale state poll must not wipe in-flight optimistic Home session")
+        precondition(AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents.map(\.focus.id) == [optId, 300], "Stale state poll must not wipe in-flight optimistic Home session")
         // Once server returns real ID, loadedTask populates immediately and visibleSessions deduplicates as soon as realId enters tasks.
         optStore.selectedChat = 301
         HomeComposer.finishOptimisticSession(in: optStore, tempId: optId, ok: true, maxIdBefore: 300)
         precondition(optStore.loadedTask?.id == 301 && optStore.loadedTask?.displayTitle == "Inspect homepage layout" && HomeComposer.linkedRealIds[optId] == 301)
         optStore.tasks.append(TaskItem(id: 301, title: "Inspect homepage layout", status: "working", project: "demo-app", need: "", updated: 2000))
         let deduped = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).agents
-        precondition(deduped.map(\.focus.id) == [301], "Real server task arriving must immediately deduplicate optimistic entry: \(deduped.map(\.focus.id))")
+        precondition(deduped.map(\.focus.id) == [301, 300], "Real server task arriving must immediately deduplicate optimistic entry: \(deduped.map(\.focus.id))")
         // Failed send must immediately remove optimistic card.
         let failId = HomeComposer.beginOptimisticSession(in: optStore, text: "Will fail", files: [], folder: "", project: "")
         precondition(optStore.localSessions[failId]?.task.progress == "Starting…")

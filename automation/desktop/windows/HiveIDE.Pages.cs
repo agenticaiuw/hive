@@ -276,8 +276,6 @@ public sealed partial class MainWindow {
                 || (t.Status == "queued" && (t.Progress.Contains("queued on always-on", StringComparison.OrdinalIgnoreCase)
                     || t.Progress.Contains("auto-retry", StringComparison.OrdinalIgnoreCase)
                     || t.Need.Contains("auto-resum", StringComparison.OrdinalIgnoreCase))));
-        static bool IsSessionReviewed(TaskItem t) => t.ReviewedAt > 0 && t.ReviewedAt >= t.Updated;
-        static bool IsReviewablePending(TaskItem t) => (t.Status is "idle" or "open" or "waiting_on" or "queued") && !IsScheduled(t);
         var live = BoardTasks.ToList();
         var liveIds = live.Select(t => t.Id).ToHashSet();
         var sessionGroups = live
@@ -326,15 +324,12 @@ public sealed partial class MainWindow {
         }
         var allSessions = sessions[0].Concat(sessions[1]).Concat(sessions[2]).Concat(sessions[3]).Concat(sessions[4].Where(t => t.Status == "waiting_on")).ToList();
         var agents = new List<(TaskItem Task, int Unread, long Latest)>();
-        var scheduled = new List<TaskItem>(); var paused = new List<TaskItem>(); var finished = new List<TaskItem>();
+        var scheduled = new List<TaskItem>();
         foreach (var t in allSessions) {
+            if (t.Status == "dropped") continue;
             var unread = UnreadFor(t);
-            var hasUnread = unread > 0 || (IsReviewablePending(t) && !IsSessionReviewed(t));
-            if (t.Status is "needs" or "working" || hasUnread) agents.Add((t, unread, LatestFor(t)));
-            else if (t.Status == "done") finished.Add(t);
-            else if (t.Status is "idle" or "open" or "queued" or "waiting_on") {
-                if (IsScheduled(t)) scheduled.Add(t); else paused.Add(t);
-            }
+            if (t.Status is "idle" or "open" or "queued" or "waiting_on" && IsScheduled(t) && unread == 0) scheduled.Add(t);
+            else agents.Add((t, unread, LatestFor(t)));
         }
         agents = agents.OrderByDescending(a => a.Latest).ThenByDescending(a => a.Task.Id).ToList();
         var running = _localThreads.Where(l => l.Running).ToList();
@@ -382,26 +377,15 @@ public sealed partial class MainWindow {
             _pageStack.Children.Add(CardBox(svcRows));
         }
         if (_approvals.Count == 0 && agents.Count == 0 && running.Count == 0 && _alwaysOn.Count == 0) _pageStack.Children.Add(Lbl("No active agents", Faint, 12.5, m: new(10, 14, 0, 0)));
-        if (scheduled.Count + paused.Count + finished.Count == 0) return;
-        var parts = new[] { scheduled.Count > 0 ? $"{scheduled.Count} scheduled" : "", paused.Count > 0 ? $"{paused.Count} paused" : "", finished.Count > 0 ? $"{finished.Count} finished" : "" }.Where(x => x.Length > 0);
+        if (scheduled.Count == 0) return;
         var line = Row(0, 0, 0, 0);
-        foreach (var part in parts) line.Children.Add(Lbl(part, Faint, 12.5, m: new(0, 0, 10, 0)));
+        line.Children.Add(Lbl($"{scheduled.Count} scheduled", Faint, 12.5, m: new(0, 0, 10, 0)));
         line.Children.Add(Lbl(_digestOpen ? "Digest ▴" : "Digest ▾", Muted, 12.5, true));
         var toggle = Plain(line, () => { _digestOpen = !_digestOpen; RenderPage(); return Task.CompletedTask; }, pad: new(8, 5, 8, 5));
         toggle.HorizontalAlignment = HorizontalAlignment.Left; toggle.Margin = new(4, 24, 0, 6); _pageStack.Children.Add(toggle);
         if (!_digestOpen) return;
         var rows = new StackPanel { Margin = new(4) };
         foreach (var t in scheduled) { var acts = Row(6, 0, 4, 0); var res = Pill("Run now", () => ResumeTaskAsync(t.Id)); res.Margin = new(0, 0, 6, 0); AddChildren(acts, res, Pill("Done", () => SettleTaskAsync(t.Id))); rows.Children.Add(DockPair(acts, Dock.Right, taskRow(t, "scheduled" + (t.Updated > 0 ? " " + Ago(_now, t.Updated) : "")))); }
-        foreach (var t in paused) {
-            var acts = Row(6, 0, 4, 0);
-            if (IsReviewablePending(t) && IsSessionReviewed(t)) { var ret = Pill("Return to review", async () => { await ApiAsync("POST", $"/api/tasks/{t.Id}/review", new { reviewed = false }); await RefreshStateAsync(); }); ret.Margin = new(0, 0, 6, 0); acts.Children.Add(ret); }
-            var res = Pill("Resume", () => ResumeTaskAsync(t.Id)); res.Margin = new(0, 0, 6, 0); AddChildren(acts, res, Pill("Done", () => SettleTaskAsync(t.Id)));
-            rows.Children.Add(DockPair(acts, Dock.Right, taskRow(t, t.Status + (t.Updated > 0 ? " " + Ago(_now, t.Updated) : ""))));
-        }
-        foreach (var t in finished) {
-            var restore = Pill("Return to review", async () => { await ApiAsync("POST", $"/api/tasks/{t.Id}/review", new { reviewed = false }); await RefreshStateAsync(); });
-            rows.Children.Add(DockPair(restore, Dock.Right, taskRow(t, Ago(_now, t.Updated))));
-        }
         _pageStack.Children.Add(CardBox(rows));
     }
 

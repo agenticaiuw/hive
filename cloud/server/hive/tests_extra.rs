@@ -586,9 +586,42 @@ fn idle_external_resume_failure_surfaces_needs_and_log_instead_of_fake_working()
     let a = hive.db.get("select status from agents where id=?", args!(aid)).unwrap();
     let lg = hive.db.get("select who, text from log where task_id=? and who='hive' order by id desc limit 1", args!(tid)).unwrap();
     assert_eq!((s(&t["status"]), t["needs_is_error"].as_i64(), s(&a["status"])), ("needs".into(), Some(1), "idle".into()));
-    assert!(s(&t["need"]).contains("agy login") && s(&lg["text"]).contains("agy login"));
+    assert!(s(&t["need"]).contains("Sign in to Antigravity") && s(&lg["text"]).contains("Sign in to Antigravity"));
     hive.db.run("update tasks set status='working' where id=?", args!(tid));
     hive.db.run("update messages set seen=1 where id=?", args!(mid));
     assert!(!hive.report_external_resume_failure("antigravity:conv-wake", tid, mid, "agy_not_signed_in"));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]), "working");
+
+    // Regression: replying to or failing to wake an external session MUST NEVER corrupt a waiting_on prerequisite task into needs/idle.
+    let pre = hive.add_task(0, &json!({"title":"Owner draft prerequisite","mode":"checklist","agent":"antigravity:conv-wake","assignee":"owner"}));
+    let dep = hive.add_task(0, &json!({"title":"Send after approval","mode":"checklist","agent":"antigravity:conv-wake","depends_on":[pre]}));
+    hive.db.run("update tasks set status='waiting_on' where id=?", args!(dep));
+    let dep_mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(2,0,0,?,?,'inbox',1,'From owner: quick note',0)", args!(aid, dep));
+    assert!(!hive.report_external_resume_failure("antigravity:conv-wake", dep, dep_mid, "agy_not_signed_in"));
+    let dep_row = hive.db.get("select status, needs_is_error, why from tasks where id=?", args!(dep)).unwrap();
+    assert_eq!((s(&dep_row["status"]), dep_row["needs_is_error"].as_i64().unwrap_or(0)), ("waiting_on".into(), 0));
+    assert!(hive.message_task_with_followup(dep, 0, "another note", "owner", 0).is_ok());
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(dep)).unwrap()["status"]), "waiting_on");
+    let retried = hive.retry_pending_external_wakes();
+    assert_eq!(retried["ok"], json!(true));
+}
+
+#[test]
+fn large_local_transcript_initial_load_seeks_tail_and_caps_rows() {
+    let dir = std::env::temp_dir().join(format!("hive-tr-tail-{}", now()));
+    let logs = dir.join(".gemini/antigravity/brain/conv-tail/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let p = logs.join("transcript.jsonl");
+    let mut buf = String::new();
+    let pad = "x".repeat(400);
+    for i in 1..=2000usize {
+        buf.push_str(&format!("{{\"type\":\"USER_INPUT\",\"content\":\"msg {i} {pad}\"}}\n"));
+    }
+    assert!(buf.len() > 700_000);
+    std::fs::write(&p, &buf).unwrap();
+    let (off, rows) = hive_protocol::read_local_transcript_delta(&dir, "antigravity:conv-tail", 1, 0, 0).expect("delta");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(rows.len() <= 120 && !rows.is_empty(), "expected tail cap <= 120 rows, got {}", rows.len());
+    assert_eq!(off, buf.len() as u64);
+    assert!(rows.last().unwrap()["text"].as_str().unwrap().contains("msg 2000"));
 }

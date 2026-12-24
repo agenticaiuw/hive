@@ -1394,7 +1394,7 @@ struct ObjectiveDashboardView: View {
                             Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
                         } else if !s.loadingChat && !t.workspaceDecision {
                             Text(t.status == "working" ? "Waiting for a reply…" : t.displayTitle).font(inter(15, .medium)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                            Button("Open Logs") { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }.buttonStyle(Pill())
+                            Button("Open Logs") { s.sessionTab = .activity; s.refreshChat() }.buttonStyle(Pill())
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

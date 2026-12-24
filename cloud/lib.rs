@@ -1392,11 +1392,14 @@ pub fn read_local_transcript_delta(home: &std::path::Path, agent_name: &str, tas
     let (kind, path) = find_local_transcript(home, agent_name)?;
     let len = std::fs::metadata(&path).ok()?.len();
     let (mut off, mut next_id) = if len < byte_offset { (0, 0) } else { (byte_offset, start_id) };
+    let tail_cap = off == 0 && len > 524_288;
+    if tail_cap { off = len - 524_288; }
     let mut rows = Vec::new();
     if len > off {
         let mut f = std::fs::File::open(&path).ok()?;
         let _ = f.seek(SeekFrom::Start(off));
         let (mut r, mut line, mut parsed) = (BufReader::new(f), String::new(), Vec::new());
+        if tail_cap { off += r.read_line(&mut line).unwrap_or(0) as u64; line.clear(); }
         while r.read_line(&mut line).unwrap_or(0) > 0 && line.ends_with('\n') {
             off += line.len() as u64;
             parsed.clear();
@@ -1408,6 +1411,7 @@ pub fn read_local_transcript_delta(home: &std::path::Path, agent_name: &str, tas
             line.clear();
         }
     }
+    if tail_cap && rows.len() > 120 { rows.drain(..rows.len() - 120); }
     Some((off, rows))
 }
 

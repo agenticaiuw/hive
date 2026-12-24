@@ -417,25 +417,16 @@ export function createOptimisticHomeStore() {
   };
 }
 
-export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
-  const aps = state.approvals || [], agents = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
-  const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on' || t.status === 'queued') && !isScheduled(t, now);
-  const sessionReviewed = t => !t ? true : (t.status === 'done' ? Boolean(isReviewed(t)) : (Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated || 0)));
+export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
+  const aps = state.approvals || [], agents = [], scheduled = [], now = state.now || Date.now();
   const unreadCount = ts => { const c = ts.filter(x => x.mode === 'checklist'); return (c.length ? c : ts).reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0); };
   const maxRecent = ts => ts.reduce((m, x) => Math.max(m, recent(x) || 0), 0);
   for (const ts of sessions) {
     const t = ts[0];
-    if (isBgSvc(t) && t.status !== 'needs') continue;
+    if ((isBgSvc(t) && t.status !== 'needs') || t.status === 'dropped') continue;
     const unread = unreadCount(ts), pinned = ts.some(x => x.pinned);
-    const hasUnread = unread > 0 || (reviewablePending(t) && !sessionReviewed(t));
-    if (t.status === 'needs' || t.status === 'working' || pinned || hasUnread) {
-      agents.push({ ts, t, unread, pinned, latest: maxRecent(ts) });
-    } else if (t.status === 'done') {
-      done.push(ts);
-    } else if (waiting(t)) {
-      if (isScheduled(t, now)) scheduled.push(ts);
-      else paused.push(ts);
-    }
+    if (waiting(t) && isScheduled(t, now) && !pinned && unread === 0) scheduled.push(ts);
+    else agents.push({ ts, t, unread, pinned, latest: maxRecent(ts) });
   }
   agents.sort((a, b) => b.latest - a.latest || (Number(b.t.id) || 0) - (Number(a.t.id) || 0));
   const clean = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').replace(/\s+/g, ' ').trim();
@@ -458,13 +449,10 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     const clickAttr = t._optimistic ? ' aria-busy="true"' : ` onclick="openChat(${t.id})"`;
     return `<button class="agent ${esc(t.status)}"${clickAttr}><span>${lead}${projLead(t)}<b>${esc(title)}</b>${upNext}${unreadBadge}${originPill(t)}${when(latest)}</span>${context && context !== title ? `<small${subSt}>${esc(context)}</small>` : ''}</button>`;
   };
-  const digestRow = ([t], sched = false) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}${sched ? `<i class="pill working">${esc(fmtSchedule(t, now))}</i>` : ''}${when(recent(t))}</span>${!sched && t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}<small style="color:var(--faint)">${esc(metaLine(t))}</small></button>`
-    + `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop">${waiting(t) ? `${!sched && reviewablePending(t) && sessionReviewed(t) ? `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>` : ''}<button type="button" onclick="resumeTask(${t.id});this.closest('details').open=false">${sched ? 'Run now' : 'Resume'}</button><button type="button" onclick="closeSession(this,${t.id})">Mark done</button>` : `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>`}</div></details></div>`;
-  const summaryParts = [scheduled.length && `${scheduled.length} scheduled`, paused.length && `${paused.length} paused`, done.length && `${done.length} finished`].filter(Boolean);
-  const digest = !summaryParts.length ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open"><span style="display:inline-flex;gap:12px">${summaryParts.map(x => `<span>${x}</span>`).join('')}</span><span class="end" style="display:inline-flex;align-items:center;gap:5px">Digest <i style="display:inline-flex"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></i></span></summary>`
-    + (scheduled.length ? `<div class="label">Scheduled</div><div class="card">${scheduled.map(ts => digestRow(ts, true)).join('')}</div>` : '')
-    + (paused.length ? `<div class="label">Paused</div><div class="card">${paused.map(ts => digestRow(ts, false)).join('')}</div>` : '')
-    + (done.length ? `<div class="label">Finished</div><div class="card">${done.map(ts => digestRow(ts, false)).join('')}</div>` : '') + '</details>';
+  const digestRow = ([t]) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}<i class="pill working">${esc(fmtSchedule(t, now))}</i>${when(recent(t))}</span><small style="color:var(--faint)">${esc(metaLine(t))}</small></button>`
+    + `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop"><button type="button" onclick="resumeTask(${t.id});this.closest('details').open=false">Run now</button><button type="button" onclick="closeSession(this,${t.id})">Mark done</button></div></details></div>`;
+  const digest = !scheduled.length ? '' : `<details class="digest"${digestOpen ? ' open' : ''}><summary onclick="digestOpen=!this.parentNode.open"><span>${scheduled.length} scheduled</span><span class="end" style="display:inline-flex;align-items:center;gap:5px">Digest <i style="display:inline-flex"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></i></span></summary>`
+    + `<div class="label">Scheduled</div><div class="card">${scheduled.map(ts => digestRow(ts)).join('')}</div></details>`;
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last ${ago(now, a.last_run_at)}` : 'Active', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? plural(a.open_gaps, 'open gap') : '', a.summary || ''].filter(Boolean).join(' — ');
     const click = a.id === 'orchestrator' ? 'openOrchestrator()' : (a.active_task_id > 0 ? `openChat(${a.active_task_id})` : `openAlwaysOn()`);

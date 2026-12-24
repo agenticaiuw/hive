@@ -1037,9 +1037,12 @@ impl Hive {
         let was_needs = s(&task["status"]) == "needs";
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
             let (was_idle, ts) = (matches!(s(&a["status"]).as_str(), "idle" | "done"), now());
+            let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
             self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
-            let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle','waiting_on')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle','waiting_on')" };
-            self.db.run(sql, args!(ts, task_id));
+            if !has_unmet {
+                let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
+                self.db.run(sql, args!(ts, task_id));
+            }
             if from == "owner" { self.db.run("update tasks set reviewed_at=0, updated=? where id=?", args!(ts, task_id)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
@@ -1109,6 +1112,7 @@ impl Hive {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn try_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> bool {
         self.try_resume_external_cli_detail(agent_name, task_id, msg_id, msg).is_ok()
     }

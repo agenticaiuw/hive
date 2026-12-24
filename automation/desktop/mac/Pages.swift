@@ -179,29 +179,20 @@ struct AgentsPage: View {
             || (t.status == "queued" && (t.progress.localizedCaseInsensitiveContains("queued on always-on") || t.progress.localizedCaseInsensitiveContains("auto-retry") || t.need.localizedCaseInsensitiveContains("auto-resum")))
     }
     static func isSessionReviewed(_ t: TaskItem) -> Bool { t.reviewedAt > 0 && t.reviewedAt >= t.updated }
-    static func isReviewablePending(_ t: TaskItem) -> Bool {
-        (t.status == "idle" || t.status == "open" || t.status == "waiting_on" || t.status == "queued") && !isScheduled(t)
-    }
-    static func homeGroups(_ sessions: [BoardSession]) -> (agents: [BoardSession], scheduled: [BoardSession], paused: [BoardSession], archivedDone: [BoardSession]) {
-        var agents: [BoardSession] = [], sched: [BoardSession] = [], paused: [BoardSession] = [], done: [BoardSession] = []
+    static func homeGroups(_ sessions: [BoardSession]) -> (agents: [BoardSession], scheduled: [BoardSession]) {
+        var agents: [BoardSession] = [], sched: [BoardSession] = []
         for sess in sessions {
             let t = sess.focus
             if t.isBackgroundService && t.status != "needs" { continue }
-            if t.status == "needs" || t.status == "working" || sess.pinned || sess.hasUnread {
-                agents.append(sess)
-            } else if t.status == "done" {
-                done.append(sess)
-            } else if IdeStore.pending.contains(t.status) {
-                if isScheduled(t) { sched.append(sess) } else { paused.append(sess) }
-            }
+            if t.status == "dropped" { continue }
+            if isScheduled(t) && t.status != "needs" && !sess.pinned && !sess.hasUnread { sched.append(sess) }
+            else { agents.append(sess) }
         }
         agents.sort { a, b in
-            let ua = a.tasks.map(\.updated).max() ?? a.focus.updated
-            let ub = b.tasks.map(\.updated).max() ?? b.focus.updated
-            if ua != ub { return ua > ub }
-            return a.focus.id > b.focus.id
+            let ua = a.tasks.map(\.updated).max() ?? a.focus.updated, ub = b.tasks.map(\.updated).max() ?? b.focus.updated
+            return ua != ub ? ua > ub : a.focus.id > b.focus.id
         }
-        return (agents, sched, paused, done)
+        return (agents, sched)
     }
     private func scheduleLabel(_ t: TaskItem) -> String {
         let p = t.progress.replacingOccurrences(of: #"^\[(?:scheduled|queued)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,7 +209,7 @@ struct AgentsPage: View {
     }
     var body: some View {
         let g = Self.homeGroups(HomeComposer.visibleSessions(s.sessions))
-        let agents = g.agents, scheduled = g.scheduled, paused = g.paused, archivedDone = g.archivedDone
+        let agents = g.agents, scheduled = g.scheduled
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 HomeComposer(s: s)
@@ -255,7 +246,7 @@ struct AgentsPage: View {
                 if s.approvals.isEmpty && agents.isEmpty && s.alwaysOnAgents.isEmpty {
                     Text("No active tasks").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
-                digestFooter(scheduled: scheduled, paused: paused, done: archivedDone)
+                digestFooter(scheduled: scheduled)
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity)
         }.scrollIndicators(.never)
@@ -371,74 +362,49 @@ struct AgentsPage: View {
         }
     }
 
-    @ViewBuilder private func digestFooter(scheduled: [BoardSession], paused: [BoardSession], done: [BoardSession]) -> some View {
-        let parts = [scheduled.isEmpty ? nil : "\(scheduled.count) scheduled", paused.isEmpty ? nil : "\(paused.count) paused", done.isEmpty ? nil : "\(done.count) finished"].compactMap { $0 }
-        if !parts.isEmpty {
+    @ViewBuilder private func digestFooter(scheduled: [BoardSession]) -> some View {
+        if !scheduled.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 Hair()
                 Button { digest.toggle() } label: {
                     HStack(spacing: 12) {
-                        ForEach(parts, id: \.self) { part in
-                            Text(part).font(inter(12.5)).foregroundStyle(Ink.faint)
-                        }
+                        Text("\(scheduled.count) scheduled").font(inter(12.5)).foregroundStyle(Ink.faint)
                         Spacer()
                         HStack(spacing: 5) {
                             Text("Digest").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
-                            Image(systemName: digest ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
+                            Image(systemName: digest ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
                         }
                     }.padding(.vertical, 12).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
-                if digest {
-                    if !scheduled.isEmpty { SectionLabel(text: "Scheduled"); ForEach(scheduled) { digestRow($0.focus, kind: "scheduled") } }
-                    if !paused.isEmpty { SectionLabel(text: "Paused"); ForEach(paused) { digestRow($0.focus, kind: "paused") } }
-                    if !done.isEmpty { SectionLabel(text: "Finished"); ForEach(done) { digestRow($0.focus, kind: "done") } }
-                }
+                if digest { SectionLabel(text: "Scheduled"); ForEach(scheduled) { digestRow($0.focus) } }
             }.padding(.top, 24)
         }
     }
 
-    private func digestRow(_ t: TaskItem, kind: String) -> some View {
-        let sched = kind == "scheduled", paused = kind == "paused", upNext = t.status == "waiting_on"
-        let canRestore = kind == "done" || (paused && Self.isReviewablePending(t) && Self.isSessionReviewed(t))
-        let unmetDeps = upNext ? t.dependsOn.compactMap { did in s.tasks.first(where: { $0.id == did && $0.status != "done" })?.title } : []
-        let upNextPreview = unmetDeps.isEmpty ? t.progress : "Up next · after \(unmetDeps.joined(separator: ", "))"
-        let preview = sched ? scheduleLabel(t) : (upNext ? upNextPreview : ([t.outcome, paused ? t.need : "", paused ? t.progress : ""].first { !$0.isEmpty } ?? ""))
+    private func digestRow(_ t: TaskItem) -> some View {
+        let preview = scheduleLabel(t)
         return HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 7) {
-                        SessionBadge(tag: s.sessionTag(for: t), size: 13).fixedSize()
-                        Text(t.displayTitle).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                        if sched { Tag(text: scheduleLabel(t), color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                        else if upNext { Tag(text: "Up next", color: Ink.muted, fill: Ink.hover).fixedSize() }
-                        Spacer(minLength: 6)
-                        OriginBadge(task: t).fixedSize()
-                        Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
-                    }
-                    if !sched && !preview.isEmpty { Text(preview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1) }
+                HStack(spacing: 7) {
+                    SessionBadge(tag: s.sessionTag(for: t), size: 13).fixedSize()
+                    Text(t.displayTitle).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                    Tag(text: preview, color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                    Spacer(minLength: 6)
+                    OriginBadge(task: t).fixedSize()
+                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             OverflowMenuButton(help: "Session actions") { close in
-                if canRestore { DarkPopoverRow(title: "Return to review", icon: "arrow.uturn.backward") { close(); s.restoreReview(t) } }
-                if sched || paused {
-                    DarkPopoverRow(title: sched ? "Run now" : "Resume", icon: "play") { close(); s.resumeTask(t.id) }
-                    DarkPopoverRow(title: "Mark done", icon: "checkmark.circle") { close(); s.settleTask(t.id) }
-                }
+                DarkPopoverRow(title: "Run now", icon: "play") { close(); s.resumeTask(t.id) }
+                DarkPopoverRow(title: "Mark done", icon: "checkmark.circle") { close(); s.settleTask(t.id) }
                 DarkPopoverRow(title: "Change folder…", icon: "folder") { close(); s.rebindSessionFolder(t) }
                 DarkPopoverRow(title: t.pinned ? "Unpin from Home" : "Pin to Home", icon: t.pinned ? "pin.slash" : "pin") { close(); s.setPinned(t, pinned: !t.pinned) }
-                DarkPopoverRow(title: "Stage in Life Coach", icon: "calendar.badge.plus") { close(); s.stageThoughtToCoach(t) }
-                if t.status != "dropped" {
-                    Hair().padding(.vertical, 2)
-                    DarkPopoverRow(title: "Retire session…", icon: "archivebox", destructive: true) { close(); s.retireTask(t.id, title: t.displayTitle) }
-                }
+                if t.status != "dropped" { Hair().padding(.vertical, 2); DarkPopoverRow(title: "Retire session…", icon: "archivebox", destructive: true) { close(); s.retireTask(t.id, title: t.displayTitle) } }
             }
         }.padding(.horizontal, 10).contextMenu {
-            if canRestore { Button("Return to review") { s.restoreReview(t) } }
-            if sched || paused { Button(sched ? "Run now" : "Resume") { s.resumeTask(t.id) }; Button("Mark done") { s.settleTask(t.id) } }
+            Button("Run now") { s.resumeTask(t.id) }; Button("Mark done") { s.settleTask(t.id) }
             Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
             Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
-            Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
             if t.status != "dropped" { Divider(); Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } }
         }
     }
@@ -1191,6 +1157,9 @@ struct DevicesPage: View {
                                     if !h.installed { Text("Not installed").font(inter(12.5)).foregroundStyle(Ink.faint) }
                                     if h.mcp { Tag(text: "MCP configured", color: Ink.muted, fill: Ink.hover) }
                                     if h.hooks { Tag(text: "Hooks configured", color: Ink.muted, fill: Ink.hover) }
+                                    if h.id == "antigravity" && h.installed && !s.localAgySignedIn {
+                                        Button(s.signingInLocalAgy ? "Signing in…" : "Sign in CLI") { s.signInLocalAgyCli() }.buttonStyle(Pill(primary: true)).disabled(s.signingInLocalAgy)
+                                    }
                                     if h.installed && (!h.mcp || !h.hooks) { Button(h.mcp ? "Wire hooks" : "Connect") { s.scanHarnesses(connect: h.id) }.buttonStyle(Pill()).disabled(s.connectingHarnesses) }
                                 }.padding(.horizontal, 14).frame(height: 48)
                             }

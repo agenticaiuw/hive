@@ -735,7 +735,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let Some(row) = hive.db.get("select status, updated, mode, agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "Unknown task."); };
             let (is_checklist, st, aid) = (row["mode"] == "checklist", s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0));
             let allow_status = matches!(st.as_str(), "done" | "needs" | "idle" | "open" | "waiting_on" | "queued");
-            if reviewed && (!allow_status || (st != "done" && hive.has_unanswered_owner_messages(tid, aid)) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
+            if reviewed && (!allow_status || (!matches!(st.as_str(), "done" | "needs") && hive.has_unanswered_owner_messages(tid, aid)) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
                 return Res::err(409, "This result changed. Review it again.");
             }
             let v = if reviewed { row["updated"].as_i64().unwrap_or(1).max(1) } else { 0 };
@@ -748,6 +748,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             hive.bump();
             Res::json(&json!({"ok":true,"reviewed_at":v}))
         }
+        ("POST", ["api", "external", "retry-wakes"]) => Res::json(&hive.retry_pending_external_wakes()),
         ("GET", ["api", "tasks", _, "catchup", "view"]) => match crate::db::catchup_view::catchup_snapshot(hive, id(2)) {
             Ok(mut snap) => {
                 let tid = id(2);

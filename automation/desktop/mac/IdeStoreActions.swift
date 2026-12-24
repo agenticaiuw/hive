@@ -858,13 +858,60 @@ extension IdeStore {
             recordOptimisticUnread(t.id, nowMs: wall)
         }
         Task {
-            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true) as? [String: Any]
+            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true, silent: silent) as? [String: Any]
             if r?["ok"] as? Bool != true {
                 if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
                 if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
                 if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
             }
             refreshState()
+        }
+    }
+    func refreshLocalAgyAuth() {
+        let pe = loginPath, me = self
+        Task.detached(priority: .utility) {
+            let ok = Self.findCli("agy", pathEnv: pe).map { Self.runSync($0, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0 } ?? true
+            await MainActor.run { if me.localAgySignedIn != ok { me.localAgySignedIn = ok } }
+        }
+    }
+    func signInLocalAgyCli() {
+        guard !signingInLocalAgy else { return }
+        let pe = loginPath, me = self
+        guard let agy = Self.findCli("agy", pathEnv: pe) else { flash("Antigravity CLI wasn’t found on this Mac."); return }
+        signingInLocalAgy = true; statusNote = "Opening Antigravity sign-in in your browser…"
+        Task.detached(priority: .userInitiated) {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: agy); p.arguments = ["login"]; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+            p.environment = ProcessInfo.processInfo.environment.merging(["PATH": pe]) { _, v in v }
+            p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else {
+                await MainActor.run { me.signingInLocalAgy = false; me.statusNote = ""; me.flash("Couldn’t launch Antigravity sign-in.") }; return
+            }
+            var ok = false
+            for _ in 0..<100 {
+                try? await Task.sleep(for: .milliseconds(1200))
+                ok = Self.runSync(agy, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0
+                if ok || !p.isRunning { break }
+            }
+            if p.isRunning && ok { p.terminate() }
+            let signedIn = ok
+            await MainActor.run {
+                me.signingInLocalAgy = false; me.localAgySignedIn = signedIn; me.statusNote = ""
+                if signedIn { me.flash("Antigravity signed in — waking waiting sessions…"); me.retryExternalWakes() }
+                else { me.flash("Antigravity sign-in didn’t finish yet. Try again when ready.") }
+            }
+        }
+    }
+    func retryExternalWakes() {
+        guard !retryingExternalWakes else { return }
+        retryingExternalWakes = true; statusNote = "Waking waiting sessions…"
+        Task {
+            defer { retryingExternalWakes = false }
+            refreshLocalAgyAuth()
+            let r = await api("POST", "/api/external/retry-wakes", body: [:], timeout: 30) as? [String: Any]
+            statusNote = ""
+            let woken = (r?["woken"] as? NSNumber)?.intValue ?? 0, pending = (r?["pending"] as? NSNumber)?.intValue ?? 0
+            flash(woken > 0 ? "Woke \(woken) waiting session\(woken == 1 ? "" : "s")." : (pending > 0 ? (!localAgySignedIn ? "Sign in to Antigravity first." : "Couldn’t wake yet — check Mac connection.") : "No waiting sessions left to wake."))
+            refreshState(); refreshChat()
         }
     }
     func pauseTask(_ id: Int) {

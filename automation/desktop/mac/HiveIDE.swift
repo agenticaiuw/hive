@@ -356,7 +356,7 @@ struct TopBar: View {
                 }
                 HStack(spacing: 2) {
                     tabButton("Workspace", on: s.sessionTab == .workspace || s.sessionTab == .tasks) { s.sessionTab = .workspace }
-                    tabButton("Logs", on: s.sessionTab == .activity) { s.sessionTab = .activity; if s.log.isEmpty { s.refreshChat() } }
+                    tabButton("Logs", on: s.sessionTab == .activity) { s.sessionTab = .activity; s.refreshChat() }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             } else if s.page == .coach {
                 HStack(spacing: 2) {
