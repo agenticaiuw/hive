@@ -280,7 +280,7 @@ struct OutboundPreview: Equatable {
 }
 
 struct ApprovalItem: Identifiable, Equatable {
-    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon", "outbound_message", "publish_action", "restart_hive", "one_way_door"]
+    static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon", "publish_addon", "outbound_message", "publish_action", "restart_hive", "one_way_door"]
     let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
     let taskTitle: String, detail: String?, previewHtml: String; let canAlwaysAllow: Bool
     let directExec: Bool; let directExecSilent: Bool
@@ -302,6 +302,7 @@ struct ApprovalItem: Identifiable, Equatable {
             case "restart_hive": return "Restart & Install Now"
             case "rename_session": return "Rename now"
             case "install_addon": return "Install now"
+            case "publish_addon": return "Publish now"
             case "git_push": return "Push now"
             default: return "Run now"
             }
@@ -320,6 +321,7 @@ struct ApprovalItem: Identifiable, Equatable {
             case "restart_hive": return "Runs the install script immediately and relaunches Hive (no extra agent turn)."
             case "rename_session": return "Renames this session immediately (no extra agent turn)."
             case "install_addon": return "Installs this add-on immediately."
+            case "publish_addon": return "Publishes the sanitized add-on bundle to your live Marketplace immediately."
             case "git_push": return "Runs this git push immediately."
             default:
                 return directExecSilent

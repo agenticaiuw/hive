@@ -502,7 +502,7 @@ export function approvalPrimaryAction(a, hasEdits) {
   const act = String(a.action || '').trim().toLowerCase(), isOut = act === 'outbound_message' || act === 'publish_action' || a.tool === 'publish_approval' || Boolean(String(a.preview_html || '').trim());
   if (isOut) return hasEdits ? { label: 'Send edited', note: 'Sends your edited text to the agent to deliver verbatim.' } : (a.direct_exec ? { label: 'Send now', note: 'Sends/publishes this exact content immediately.' } : { label: 'Approve & send', note: 'Lets the agent send/publish this exact content.' });
   if (a.direct_exec && !hasEdits) {
-    const map = { restart_hive: ['Restart & Install Now', 'Runs the install script immediately and relaunches Hive (no extra agent turn).'], rename_session: ['Rename now', 'Renames this session immediately (no extra agent turn).'], install_addon: ['Install now', 'Installs this add-on immediately.'], git_push: ['Push now', 'Runs this git push immediately.'] };
+    const map = { restart_hive: ['Restart & Install Now', 'Runs the install script immediately and relaunches Hive (no extra agent turn).'], rename_session: ['Rename now', 'Renames this session immediately (no extra agent turn).'], install_addon: ['Install now', 'Installs this add-on immediately.'], publish_addon: ['Publish now', 'Publishes the sanitized add-on bundle to your live Marketplace immediately.'], git_push: ['Push now', 'Runs this git push immediately.'] };
     if (map[act]) return { label: map[act][0], note: map[act][1] };
     return { label: 'Run now', note: a.direct_exec_silent ? 'Runs this exact script immediately (no extra agent turn).' : 'Runs this exact script immediately, then reports the output to the agent.' };
   }

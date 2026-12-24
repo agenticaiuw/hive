@@ -618,3 +618,10 @@ test('empty activity recovers from connection errors and reflects planner status
   await poll([]);
   assert.match(stats.html, /class="typing"/);
 });
+
+test('approvalPrimaryAction shows Publish now for direct-exec publish_addon approvals', async () => {
+  const { approvalPrimaryAction } = await load();
+  const act = approvalPrimaryAction({ tool: 'ui', action: 'publish_addon', direct_exec: true }, false);
+  assert.equal(act.label, 'Publish now');
+  assert.match(act.note, /Marketplace/i);
+});

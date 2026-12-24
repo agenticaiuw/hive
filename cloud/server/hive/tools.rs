@@ -152,7 +152,14 @@ impl Hive {
             "launch_agent" => self.launch_agent_tool(a, 0),
             "schedule_task" => self.schedule_task_tool(a, 0),
             "life_coach" => crate::db::life_coach_ext::run_life_coach_tool(self, a),
-            "ui" => self.run_ui_tool(a, a["task"].as_i64().unwrap_or(0)),
+            "ui" => {
+                let tid = a["task"].as_i64().unwrap_or(0);
+                if matches!(s(&a["action"]).trim(), "install_addon" | "publish_addon") {
+                    self.tool_inner_opts("ui", a, 0, tid, false).map(|v| if v.is_string() { s(&v) } else { v.to_string() })
+                } else {
+                    self.run_ui_tool(a, tid)
+                }
+            }
             _ => Err(format!("Orchestrator agent cannot invoke tool '{name}'; delegate device execution to a worker.")),
         };
         match res {
@@ -278,6 +285,9 @@ impl Hive {
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
             return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
         }
+        if name == "ui" && s(&a["action"]).trim() == "publish_addon" {
+            return Some(("publish_addon", format!("Publish Hive add-on '{}' to Marketplace (PII-scrubbed bundle).", s(&a["slug"]))));
+        }
         if name == "rename_session" {
             let next = hive_protocol::short(s(&a["title"]).trim(), 90);
             if !next.is_empty() {
@@ -398,6 +408,8 @@ impl Hive {
             let mut summary = summary;
             let mut preview = s(&a["preview"]).trim().to_string();
             let preview_html = s(&a["preview_html"]);
+            let mut target_app = s(&a["target_app"]);
+            let mut target_url = s(&a["target_url"]);
             if name == "rename_session" {
                 let target_tid = a["task"].as_i64().unwrap_or(0);
                 let old = if target_tid > 0 {
@@ -419,6 +431,18 @@ impl Hive {
             if preview.is_empty() && act == "install_addon" {
                 preview = format!("Install Marketplace add-on: {} (SHA-256 verified).", s(&a["slug"]));
             }
+            if act == "publish_addon" {
+                match ops::publish_addon_preview(self, &s(&a["slug"])) {
+                    Ok((p, app, url)) => {
+                        if preview.is_empty() { preview = p; }
+                        if target_app.trim().is_empty() { target_app = app; }
+                        if target_url.trim().is_empty() { target_url = url; }
+                    }
+                    Err(e) => {
+                        if preview.is_empty() { preview = format!("Publish Marketplace add-on '{}': {e}", s(&a["slug"])); }
+                    }
+                }
+            }
             if preview.is_empty() && matches!(act, "outbound_message" | "publish_action") {
                 let parts: Vec<String> = [
                     ("To", s(&a["to"])),
@@ -428,7 +452,7 @@ impl Hive {
                 ].into_iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("{k}: {}", v.trim())).collect();
                 if !parts.is_empty() { preview = short(&parts.join("\n"), 6000); }
             }
-            return Some((act, summary, s(&a["target_app"]), s(&a["target_url"]), preview, preview_html));
+            return Some((act, summary, target_app, target_url, preview, preview_html));
         }
         if name == "browser_click" {
             let tab = a["tab"].as_i64().unwrap_or(0);
@@ -1350,6 +1374,26 @@ impl Hive {
         }
     }
 
+    /// Run a gated `ui` tool action (such as `publish_addon`) for an external connected harness through the same one-way-door approval gate as native Hive workers.
+    pub fn run_gated_ui_action(self: &Arc<Self>, args: &Value, session: &str, task_hint: i64) -> Result<Value, String> {
+        let sname = session.trim();
+        let (aid, resolved_tid) = if sname.is_empty() {
+            (0, 0)
+        } else {
+            ops::resolve_active_session_task(self, sname)
+                .map(|(tid, aid)| (aid, tid))
+                .or_else(|| ops::resolve_session_agent(self, sname))
+                .unwrap_or((0, 0))
+        };
+        let tid = if task_hint > 0 { task_hint } else { resolved_tid };
+        let res = self.tool_inner_opts("ui", args, aid, tid, false)?;
+        if let Some(txt) = res.as_str() {
+            Ok(serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({"ok": true, "text": txt})))
+        } else {
+            Ok(res)
+        }
+    }
+
     fn run_ui_tool(&self, a: &Value, task_id: i64) -> Result<String, String> {
         match s(&a["action"]).trim() {
             "task_view" => {
@@ -1361,13 +1405,15 @@ impl Hive {
             "kit_guide" => Ok(ops::KIT_GUIDE.into()),
             "use_interface" => ops::use_interface(self, task_id, &s(&a["slug"]), &a["state"]),
             "publish_app" => ops::save_app(self, a).map(|v| format!("Published app '{}' at /app/{}. Share via Hive → Apps.", s(&v["title"]), s(&v["slug"]))),
+            "update_app_meta" => ops::update_app_meta(self, &s(&a["slug"]), a).map(|v| v.to_string()),
             "publish_workspace_addon" => ops::publish_sanitized_workspace(self, task_id, &s(&a["title"]), &s(&a["description"])).map(|v| v.to_string()),
+            "publish_addon" => ops::publish_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "list_apps" => Ok(serde_json::to_string(&ops::list_apps(self)).unwrap_or_default()),
             "export_addon" => ops::export_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "search_addons" => Ok(ops::search_addons(self, &s(&a["query"])).to_string()),
             "install_addon" => ops::install_addon(self, &s(&a["slug"])).map(|v| v.to_string()),
             "settings_catalog" => Ok(crate::db::settings_catalog::catalog(self).to_string()),
-            other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|publish_app|publish_workspace_addon|list_apps|export_addon|search_addons|install_addon|settings_catalog).")),
+            other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|publish_app|update_app_meta|publish_workspace_addon|publish_addon|list_apps|export_addon|search_addons|install_addon|settings_catalog).")),
         }
     }
 

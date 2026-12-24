@@ -604,20 +604,53 @@ fn app_row(mut row: Value) -> Value {
     row
 }
 
-/// Save a mini-app or interface from `{slug, title, description, html}` plus any marketplace metadata; a re-publish keeps the metadata it doesn't restate.
+/// Save a mini-app or interface from `{slug, title, description, html}` plus any marketplace metadata;
+/// updating an existing app preserves omitted HTML, title, description, and unstated metadata.
 pub fn save_app(hive: &Hive, app: &Value) -> Result<Value, String> {
-    let (slug, html) = (clean_slug(&s(&app["slug"]))?, s(&app["html"]));
+    let slug = clean_slug(&s(&app["slug"]))?;
+    let existing = hive.db.get("select title,description,html,meta from apps where slug=?", args!(slug.clone()));
+    let html = match app.get("html") {
+        None | Some(Value::Null) => existing.as_ref().map(|r| s(&r["html"])).unwrap_or_default(),
+        Some(_) => s(&app["html"]),
+    };
     if html.trim().is_empty() || html.len() > 1024 * 1024 {
         return Err("Give non-empty app HTML under 1 MB.".into());
     }
-    let title = Some(s(&app["title"])).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| slug.clone());
-    let known = hive.db.get("select meta from apps where slug=?", args!(slug.clone())).and_then(|r| serde_json::from_str(&s(&r["meta"])).ok()).unwrap_or(Value::Null);
+    let title = Some(s(&app["title"])).filter(|t| !t.trim().is_empty())
+        .or_else(|| existing.as_ref().map(|r| s(&r["title"])).filter(|t| !t.trim().is_empty()))
+        .unwrap_or_else(|| slug.clone());
+    let desc = match app.get("description") {
+        Some(Value::String(d)) => d.trim().to_string(),
+        _ => existing.as_ref().map(|r| s(&r["description"])).unwrap_or_default(),
+    };
+    let known = existing.as_ref().and_then(|r| serde_json::from_str(&s(&r["meta"])).ok()).unwrap_or(Value::Null);
     hive.db.run(
         "insert into apps(slug,title,description,html,meta,updated) values(?,?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,meta=excluded.meta,updated=excluded.updated",
-        args!(slug.clone(), title.trim(), s(&app["description"]).trim(), html, Value::Object(addon_meta(app, &known)).to_string(), now()),
+        args!(slug.clone(), title.trim(), desc, html, Value::Object(addon_meta(app, &known)).to_string(), now()),
     );
     hive.bump();
-    Ok(list_apps(hive).into_iter().find(|a| a["slug"] == slug.as_str()).unwrap_or(json!({})))
+    Ok(hive.db.get("select slug,title,description,version,updated,meta from apps where slug=?", args!(slug)).map(app_row).unwrap_or(json!({})))
+}
+
+/// Update only title, description, and marketplace metadata of an existing local app without touching its HTML or state.
+pub fn update_app_meta(hive: &Hive, slug_raw: &str, patch: &Value) -> Result<Value, String> {
+    let slug = clean_slug(slug_raw)?;
+    let existing = hive.db.get("select title,description,meta from apps where slug=?", args!(slug.clone()))
+        .ok_or_else(|| format!("no app '{slug}'"))?;
+    let title = Some(s(&patch["title"])).filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| s(&existing["title"]));
+    let desc = match patch.get("description") {
+        Some(Value::String(d)) => d.trim().to_string(),
+        _ => s(&existing["description"]),
+    };
+    let known = serde_json::from_str(&s(&existing["meta"])).unwrap_or(Value::Null);
+    let meta = Value::Object(addon_meta(patch, &known)).to_string();
+    hive.db.run(
+        "update apps set title=?, description=?, meta=?, updated=? where slug=?",
+        args!(title.trim(), desc, meta, now(), slug.clone()),
+    );
+    hive.bump();
+    Ok(hive.db.get("select slug,title,description,version,updated,meta from apps where slug=?", args!(slug)).map(app_row).unwrap_or(json!({})))
 }
 
 pub fn list_apps(hive: &Hive) -> Vec<Value> {
@@ -713,9 +746,49 @@ pub fn search_addons(hive: &Hive, query: &str) -> Value {
     let (registries, items) = crate::db::builtin_apps::search_registries(hive, query);
     json!({"registry": registries.first().cloned().unwrap_or_default(), "registries": registries, "addons": rank_addons(items, query)})
 }
-/// Export a sanitized PII-free bundle via `export_addon` and publish it to the owner's Cloudflare Edge Marketplace.
+/// Build a human-readable approval preview for publishing a sanitized local app bundle to Cloudflare Edge Marketplace.
+pub fn publish_addon_preview(hive: &Hive, slug_raw: &str) -> Result<(String, String, String), String> {
+    let bundle = export_addon(hive, slug_raw)?;
+    let app = &bundle["app"];
+    let slug = s(&app["slug"]);
+    let cfg = crate::edge::load_config(&hive.db);
+    let endpoint = if cfg.worker_url.is_empty() { "(Cloudflare Edge Worker URL not configured)".into() } else { format!("{}/api/marketplace/publish", cfg.worker_url) };
+    let target_url = if cfg.worker_url.is_empty() { String::new() } else { format!("{}/api/marketplace/bundles/{slug}", cfg.worker_url) };
+    let mut lines = vec![
+        format!("Registry: {endpoint}"),
+        format!("Slug: {slug}"),
+        format!("Title: {}", s(&app["title"])),
+        format!("Kind: {} · Category: {}", s(&app["kind"]), s(&app["category"])),
+    ];
+    for (lbl, k) in [("Author", "author"), ("Repo URL", "repo_url"), ("Preview URL", "preview_url"), ("Description", "description")] {
+        let v = s(&app[k]);
+        if !v.trim().is_empty() { lines.push(format!("{lbl}: {}", v.trim())); }
+    }
+    let tags: Vec<&str> = app["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !tags.is_empty() { lines.push(format!("Tags: {}", tags.join(", "))); }
+    let html_len = s(&app["html"]).len();
+    let sha = s(&bundle["sha256"]);
+    let redacted = bundle["redacted_count"].as_u64().unwrap_or(0);
+    lines.push(format!("Bundle: {html_len} bytes HTML · SHA-256 {} · {redacted} PII item(s) scrubbed (private app state & personal project rules excluded)", short(&sha, 16)));
+    Ok((lines.join("\n"), "Hive Marketplace".into(), target_url))
+}
+
+fn marketplace_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool, Vec<Value>)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool, Vec<Value>)>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Export a sanitized PII-free bundle via `export_addon` (excluding private app state and personal project rules)
+/// and publish it to the owner's Cloudflare Edge Marketplace.
 pub fn publish_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
-    crate::db::builtin_apps::post_marketplace_publish(hive, &export_addon(hive, slug)?)
+    let mut bundle = export_addon(hive, slug)?;
+    if let Some(m) = bundle.as_object_mut() {
+        m.remove("demo_state");
+        m.insert("rules".into(), json!([]));
+    }
+    let out = crate::db::builtin_apps::post_marketplace_publish(hive, &bundle)?;
+    marketplace_cache().lock().unwrap().clear();
+    Ok(out)
 }
 
 /// Collective wisdom first: entries whose name, tags, category or engines match the query outrank a mention in the
@@ -741,11 +814,10 @@ pub fn rank_addons(items: Vec<Value>, query: &str) -> Vec<Value> {
 }
 
 fn cached_marketplace_index(hive: &Hive) -> Vec<Value> {
-    use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool, Vec<Value>)>>> = OnceLock::new();
+    use std::time::{Duration, Instant};
     let regs = marketplace_urls(hive);
     let mut out = if regs.is_empty() { Vec::new() } else {
-        let (key, cache) = (regs.join("|"), CACHE.get_or_init(|| Mutex::new(HashMap::new())));
+        let (key, cache) = (regs.join("|"), marketplace_cache());
         let cached = cache.lock().unwrap().get(&key).and_then(|(at, ok, v)| (at.elapsed() < Duration::from_secs(if *ok { 60 } else { 15 })).then(|| v.clone()));
         if let Some(v) = cached { v } else {
             let (mut fetched, mut seen, mut any_ok) = (Vec::new(), HashSet::new(), false);
@@ -1329,10 +1401,12 @@ fn sanitize_demo_value(key: &str, v: &Value, redacted: &mut usize) -> Value {
             if crate::memory::looks_like_secret(&k, txt) { *redacted += 1; return json!("[demo-placeholder]"); }
             let (clean, hits) = scrub_pii_counted(txt);
             if hits > 0 { *redacted += hits; }
+            let low = txt.to_ascii_lowercase();
             let demo = if k.contains("email") { Some("demo@example.com") }
                 else if k.contains("phone") || k.contains("tel") { Some("555-0100") }
                 else if k.contains("address") || k.contains("street") { Some("123 Demo St") }
                 else if k.contains("path") || k.contains("home") || k.contains("dir") { Some("~/demo") }
+                else if k.contains("worker") || k.contains("endpoint") || k.contains("webhook") || k.contains("base_url") || k.contains("api_url") || low.contains(".workers.dev") || low.contains(".pages.dev") { Some("https://demo.example.com") }
                 else if matches!(k.as_str(), "owner" | "user" | "username" | "author" | "contact" | "person" | "recipient" | "from" | "to") { Some("Demo User") }
                 else if k.contains("location") || k.contains("city") { Some("Demo City") }
                 else { None };

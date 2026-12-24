@@ -347,7 +347,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 req.headers.get("x-hive-version").cloned().unwrap_or_default(),
                 req.headers.get("x-hive-build").and_then(|v| v.parse().ok()).unwrap_or(0),
             );
+            let (ver_edge, bld_edge) = (ver.clone(), bld);
             res.upgrade = Some(Box::new(move |conn| hive_phone::device(conn, ver, bld)));
+            res.ws_upgrade = Some(Box::new(move |bridge| hive_phone::device_bridge(bridge, ver_edge, bld_edge)));
             return res;
         }
         ("POST", ["phone", "bootstrap", dev]) => {
@@ -813,7 +815,19 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }), 400)
         }
         ("GET", ["api", "addons", "marketplace"]) => Res::json(&ops::search_addons(hive, req.q("q"))),
-        ("POST", ["api", "addons", "publish"]) => ok_or(ops::publish_addon(hive, &s(&b["slug"])), 400),
+        ("POST", ["api", "addons", "publish"]) => {
+            let slug = s(&b["slug"]);
+            if b["gated"] == true {
+                let mut ui_args = json!({"action": "publish_addon", "slug": slug});
+                let aid = s(&b["approval_id"]);
+                if !aid.trim().is_empty() { ui_args["approval_id"] = json!(aid.trim()); }
+                ok_or(hive.run_gated_ui_action(&ui_args, &s(&b["session"]), b["task"].as_i64().unwrap_or(0)), 400)
+            } else {
+                ok_or(ops::publish_addon(hive, &slug).inspect(|_| {
+                    let _ = ops::resolve_matching_approvals(hive, "publish_addon", &format!("Owner published add-on {slug} to Marketplace"), &slug);
+                }), 400)
+            }
+        }
         ("POST", ["api", "addons", "install"]) => {
             let slug = s(&b["slug"]);
             ok_or(ops::install_addon(hive, &slug).inspect(|_| {
@@ -839,6 +853,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         },
         ("GET", ["api", "apps"]) => Res::json(&json!(ops::list_apps(hive))),
         ("POST", ["api", "apps"]) => ok_or(ops::save_app(hive, &b), 400),
+        ("PATCH", ["api", "apps", slug]) => ok_or(ops::update_app_meta(hive, slug, &b), 400),
         ("POST", ["api", "apps", "import"]) => ok_or(ops::import_addon(hive, &b), 400),
         ("DELETE", ["api", "apps", slug]) => { hive.db.run("delete from apps where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
         ("GET", ["api", "apps", slug, "export"]) => ok_or(ops::export_addon(hive, slug), 404),

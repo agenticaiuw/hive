@@ -85,7 +85,7 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
 }
 sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null) {
     public bool Rescue => Tool == "human_rescue";
-    public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "git_push" or "install_addon" or "outbound_message" or "one_way_door" or "rescue"));
+    public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "git_push" or "install_addon" or "publish_addon" or "outbound_message" or "one_way_door" or "rescue"));
 }
 sealed record DataOrigin(int TaskId, string SessionTitle, string Source, string Context, long RecordedAt) {
     public static readonly DataOrigin Empty = new(0, "", "", "", 0);

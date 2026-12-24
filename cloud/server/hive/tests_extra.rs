@@ -625,3 +625,98 @@ fn large_local_transcript_initial_load_seeks_tail_and_caps_rows() {
     assert_eq!(off, buf.len() as u64);
     assert!(rows.last().unwrap()["text"].as_str().unwrap().contains("msg 2000"));
 }
+
+#[test]
+fn metadata_only_app_updates_and_gated_marketplace_republish_work_end_to_end() {
+    use std::io::{Read, Write};
+    let hive = make_test_hive();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let published = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let pub_srv = published.clone();
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_srv = done_flag.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut st, _)) => {
+                    let _ = st.set_nonblocking(false);
+                    let _ = st.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+                    let (mut buf, mut ch) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(n) = st.read(&mut ch) {
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&ch[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = hdr.lines().find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                            }).unwrap_or(0);
+                            if buf.len() >= pos + 4 + cl { break; }
+                        }
+                    }
+                    let txt = String::from_utf8_lossy(&buf).to_string();
+                    pub_srv.lock().unwrap().push(txt);
+                    let resp = json!({"ok":true,"slug":"demo-app","sha256":"abc123","url":"/api/marketplace/bundles/demo-app","stripped_count":0}).to_string();
+                    let _ = st.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).as_bytes());
+                    let _ = st.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    crate::edge::save_config(&hive.db, &json!({"enabled": false, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "edge-tok"})).unwrap();
+    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Fix url','mac','{}','done',?)", args!(now()));
+    let tid = hive.add_task(req_id, &json!({"title":"Fix addon url","quote":"fix repo_url","nodes":["vm"],"mode":"direct"}));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Fix addon url','working',?,?)", args!(tid, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+
+    // Seed app with HTML, metadata, and private state.
+    let orig_html = "<!doctype html><html><body><h1>Demo App</h1></body></html>";
+    ops::save_app(&hive, &json!({
+        "slug": "demo-app", "title": "Demo App", "description": "Productivity workspace",
+        "kind": "addon", "category": "tools", "author": "Community",
+        "tags": ["tools", "demo"], "repo_url": "https://github.com/example/old-demo-app",
+        "html": orig_html
+    })).unwrap();
+    ops::update_app_state(&hive, "demo-app", &json!({"worker_url": "https://private.example"})).unwrap();
+    ops::add_rule(&hive, "Owner private positioning note", "private note", "project:demo-app").unwrap();
+
+    // 1. Metadata-only update via update_app_meta preserves HTML, state, and unstated metadata; rejects unknown slugs.
+    assert!(hive.tool_inner("ui", &json!({"action":"update_app_meta","slug":"missing-app","repo_url":"https://example.com"}), aid, tid).is_err());
+    let patched: Value = serde_json::from_str(&s(&hive.tool_inner("ui", &json!({"action":"update_app_meta","slug":"demo-app","repo_url":"https://github.com/example/demo-app"}), aid, tid).unwrap())).unwrap();
+    assert_eq!((&patched["repo_url"], &patched["title"], &patched["category"], &patched["author"]), (&json!("https://github.com/example/demo-app"), &json!("Demo App"), &json!("tools"), &json!("Community")));
+    let row = hive.db.get("select html, state_json from apps where slug='demo-app'", &[]).unwrap();
+    assert_eq!((s(&row["html"]).as_str(), s(&row["state_json"]).contains("private.example")), (orig_html, true));
+
+    // 2. publish_app without html updates an existing app in place, while brand-new apps without html still fail.
+    assert!(ops::save_app(&hive, &json!({"slug": "brand-new", "title": "Brand New"})).is_err());
+    let saved2 = ops::save_app(&hive, &json!({"slug": "demo-app", "author": "Demo Maintainer"})).unwrap();
+    assert_eq!((&saved2["author"], &saved2["repo_url"], &saved2["title"]), (&json!("Demo Maintainer"), &json!("https://github.com/example/demo-app"), &json!("Demo App")));
+    assert_eq!(s(&hive.db.get("select html from apps where slug='demo-app'", &[]).unwrap()["html"]), orig_html);
+
+    // 3. publish_addon is ASK_FIRST gated with rich preview (registry + repo_url) and cannot be always_allowed.
+    assert!(ops::ASK_FIRST.contains(&"publish_addon"));
+    assert!(ops::set_approval_policy(&hive, "ui", "publish_addon", true).is_err());
+    let pub_err = hive.tool_inner("ui", &json!({"action":"publish_addon","slug":"demo-app"}), aid, tid).unwrap_err();
+    assert!(pub_err.contains("Blocked one-way door") && pub_err.contains("approval="), "got: {pub_err}");
+    let apr_id = pub_err.split("approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    let apr = ops::get_approval(&hive, &apr_id).unwrap();
+    assert_eq!((&apr["action"], &apr["can_always_allow"], &apr["target_app"]), (&json!("publish_addon"), &json!(false), &json!("Hive Marketplace")));
+    let det = s(&apr["detail"]);
+    assert!(det.contains("https://github.com/example/demo-app") && det.contains("/api/marketplace/publish") && det.contains("SHA-256"), "unexpected preview: {det}");
+    assert!(!hive.run_orchestrator_tool("ui", &json!({"action":"publish_addon","slug":"demo-app"})).0, "orchestrator publish_addon must also require approval");
+
+    // 4. 1-click owner approval triggers direct_exec publishing the updated bundle to Edge Marketplace.
+    let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
+    assert_eq!(dec["direct_exec"], json!(true));
+    assert!(hive.wait_until(4000, || (!published.lock().unwrap().is_empty()).then_some(true)).is_some(), "direct_exec publish_addon must POST to Edge Marketplace");
+    let sent = published.lock().unwrap()[0].clone();
+    assert!(sent.contains("POST /api/marketplace/publish") && sent.contains("Authorization: Bearer edge-tok") && sent.contains("https://github.com/example/demo-app") && !sent.contains("private.example") && !sent.contains("Owner private positioning note"), "bad publish payload: {sent}");
+
+    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+}

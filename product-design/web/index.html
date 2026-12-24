@@ -329,7 +329,7 @@ function renderTop() {
   document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === activePane); b.setAttribute('aria-pressed', b.dataset.pane === activePane); });
 }
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
-const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon', 'outbound_message', 'publish_action', 'restart_hive', 'one_way_door']);
+const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon', 'publish_addon', 'outbound_message', 'publish_action', 'restart_hive', 'one_way_door']);
 const canAlwaysAllow = a => a?.can_always_allow != null ? Boolean(a.can_always_allow) : !ASK_FIRST.has(String(a?.action || '').trim().toLowerCase());
 const cleanApprovalSummary = s => String(s || '').trim().replace(/^Run on (?:Mac|Windows|VM):\s*/i, '');
 const openApprovalComments = new Set();

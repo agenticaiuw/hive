@@ -1159,7 +1159,12 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
         crate::edge::save_config(&hive.db, &json!({"enabled": false, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "edge-mkt-tok"})).unwrap();
         assert_eq!(crate::db::builtin_apps::marketplace_urls_from(&hive, None), vec![format!("http://127.0.0.1:{port}/api/marketplace/index.json")]);
         ops::save_app(&hive, &json!({"slug":"clip-kit","title":"Clip Kit","description":"By alice@example.com","html":"<main>Key sk-live9876543210abcd</main>"})).unwrap();
+        let patched_meta = call_j("PATCH", "/api/apps/clip-kit", &[], br#"{"repo_url":"https://github.com/example/clip-kit"}"#);
+        assert_eq!(patched_meta["repo_url"].as_str(), Some("https://github.com/example/clip-kit"));
+        assert_eq!(call("POST", "/api/addons/publish", &[], br#"{"slug":"clip-kit","gated":true}"#).status, 400);
+        assert!(ops::list_approvals(&hive, "pending").iter().any(|a| a["action"] == "publish_addon" && s(&a["detail"]).contains("https://github.com/example/clip-kit")));
         let pub_v = call_j("POST", "/api/addons/publish", &[], br#"{"slug":"clip-kit"}"#);
+        assert!(ops::list_approvals(&hive, "pending").iter().all(|a| a["action"] != "publish_addon"), "direct owner publish must auto-resolve pending publish_addon approvals");
         assert_eq!((pub_v["ok"].as_bool(), pub_v["slug"].as_str(), pub_v["sha256"].as_str(), pub_v["url"].as_str(), pub_v["stripped_count"].as_u64().unwrap_or(0) >= 3), (Some(true), Some("clip-kit"), Some(bsha.as_str()), Some(format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit").as_str()), true));
         assert!(call_j("GET", "/api/addons/marketplace", &[("q", "clip")], b"")["addons"].as_array().unwrap().iter().any(|a| a["slug"] == "clip-kit"));
         assert_eq!(ops::install_addon(&hive, &format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit")).unwrap()["app"]["slug"], "clip-kit");

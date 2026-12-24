@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub const ASK_FIRST: &[&str] = &[
-    "payment_card", "destructive_shell", "install_addon",
+    "payment_card", "destructive_shell", "install_addon", "publish_addon",
     "outbound_message", "publish_action", "one_way_door",
 ];
 
