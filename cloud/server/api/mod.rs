@@ -497,7 +497,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 hive.db.all("select * from tasks where status=? order by updated desc limit 200", args!(if req.q("status").is_empty() { "done" } else { req.q("status") }))
             };
             for r in &mut rows {
-                r["device"] = json!(task_device_label(r, &nodes));
+                r["device"] = json!(task_device_label(r, &nodes)); if by_session && r["assignee"].is_null() { r["assignee"] = hive.db.get("select coalesce(assignee,'agent') as a from tasks where id=?", args!(r["id"].as_i64().unwrap_or(0))).map_or(json!("agent"), |v| v["a"].clone()); }
                 if !by_session {
                     ops::enrich_task_deps(hive, r);
                     r["needs_is_error"] = json!(ops::is_needs_error_row(r));

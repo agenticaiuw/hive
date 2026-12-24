@@ -453,7 +453,7 @@ impl Hive {
         };
         if agent > 0 {
             let open_sub = self.db.all(
-                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and status in ('open','working','queued') order by id",
+                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by id",
                 args!(agent, task),
             );
             if !open_sub.is_empty() {
