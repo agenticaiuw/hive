@@ -421,7 +421,7 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
   const aps = state.approvals || [], agents = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
   const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on' || t.status === 'queued') && !isScheduled(t, now);
   const sessionReviewed = t => !t ? true : (t.status === 'done' ? Boolean(isReviewed(t)) : (Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated || 0)));
-  const unreadCount = ts => ts.reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0);
+  const unreadCount = ts => { const c = ts.filter(x => x.mode === 'checklist'); return (c.length ? c : ts).reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0); };
   const maxRecent = ts => ts.reduce((m, x) => Math.max(m, recent(x) || 0), 0);
   for (const ts of sessions) {
     const t = ts[0];

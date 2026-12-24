@@ -89,6 +89,8 @@ final class QuickBar: ObservableObject {
 
     weak var textField: ChatTextView?
     private var panel: EscapePanel?, host: NSHostingView<QuickBarView>?, fnDown: Date?, fnKeyHeld = false, fnShiftChord = false, pollTask: Task<Void, Never>?
+    var isPanelVisible: Bool { panel?.isVisible == true }
+    var panelWindow: NSWindow? { panel }
     private var globalMon: Any?, localMon: Any?, outsideLocalMon: Any?, outsideGlobalMon: Any?, eventTap: CFMachPort?, eventTapSource: CFRunLoopSource?, axTimer: Timer?
 
     func start() {
@@ -96,11 +98,11 @@ final class QuickBar: ObservableObject {
         purgeLegacySavedReply()
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localMon = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
-            let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
+            let (t, k, m, ts) = (e.type, e.keyCode, e.modifierFlags, e.timestamp)
             let swallow = MainActor.assumeIsolated {
                 guard let self else { return false }
                 if t == .flagsChanged, let tap = self.eventTap, CGEvent.tapIsEnabled(tap: tap) { return false }
-                return self.handle(type: t, keyCode: k, flags: m, local: true)
+                return self.handle(type: t, keyCode: k, flags: m, local: true, timestamp: ts)
             }
             return swallow ? nil : e
         }
@@ -127,7 +129,7 @@ final class QuickBar: ObservableObject {
                 let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
                 // Swallow bare fn tap release & active Esc so macOS never plays chimes or leaks Esc behind overlays.
-                if QuickBar.shared.handle(type: evType, keyCode: keyCode, flags: flags, local: false) { return nil }
+                if QuickBar.shared.handle(type: evType, keyCode: keyCode, flags: flags, local: false, timestamp: Double(event.timestamp) / 1e9) { return nil }
                 return Unmanaged.passUnretained(event)
             }
         }, userInfo: nil) {
@@ -136,9 +138,9 @@ final class QuickBar: ObservableObject {
             eventTap = tap; eventTapSource = source; return
         }
         globalMon = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
-            let (t, k, m) = (e.type, e.keyCode, e.modifierFlags)
+            let (t, k, m, ts) = (e.type, e.keyCode, e.modifierFlags, e.timestamp)
             guard let me = self else { return }
-            Task { @MainActor in _ = me.handle(type: t, keyCode: k, flags: m, local: false) }
+            Task { @MainActor in _ = me.handle(type: t, keyCode: k, flags: m, local: false, timestamp: ts) }
         }
     }
 
@@ -149,7 +151,7 @@ final class QuickBar: ObservableObject {
         return (nextFn, chord)
     }
 
-    private func handle(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, local: Bool) -> Bool {
+    private func handle(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, local: Bool, timestamp: TimeInterval? = nil) -> Bool {
         let fn = keyCode == 63 || keyCode == 179, shift = keyCode == 56 || keyCode == 60
         if type == .flagsChanged, fn || shift, flags.intersection([.command, .option, .control]).isEmpty {
             let st = Self.shouldTriggerFnShift(keyCode: keyCode, flags: flags, fnKeyHeld: fnKeyHeld)
@@ -167,7 +169,13 @@ final class QuickBar: ObservableObject {
         if type == .flagsChanged && !flags.contains(.function) { fnKeyHeld = false }
         fnDown = nil; fnShiftChord = false
         if type == .keyDown && VoiceEngine.isCancelKey(keyCode: keyCode, flags: flags) {
-            if VoiceEngine.shared.isActive { return VoiceEngine.shared.handleEscape() }
+            // Priority: always dismiss topmost floating overlay/popover/modal/QuickBar BEFORE cancelling active voice underneath.
+            if OverlayEscapeStack.shared.dismissTopmostOverlay(
+                quickBarVisible: panel?.isVisible == true, quickBarWindow: panel,
+                dismissQuickBar: { self.hide() }, voiceTarget: VoiceEngine.shared.target,
+                includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp
+            ) { return true }
+            if VoiceEngine.shared.isActive { return VoiceEngine.shared.handleEscape(includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp) }
             if panel?.isVisible == true { hide(); return true }
         }
         return false
@@ -179,7 +187,11 @@ final class QuickBar: ObservableObject {
         p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isFloatingPanel = true; p.hidesOnDeactivate = false; p.isOpaque = false
         p.backgroundColor = .clear; p.hasShadow = true; p.isMovable = true; p.isMovableByWindowBackground = true
-        p.onEscape = { [weak self] in self?.hide() }
+        p.onEscape = { [weak self] in
+            guard let self else { return }
+            if OverlayEscapeStack.shared.dismissTopmostOverlay(quickBarVisible: false, quickBarWindow: self.panel, dismissQuickBar: {}, voiceTarget: VoiceEngine.shared.target) { return }
+            self.hide()
+        }
         let hv = NSHostingView(rootView: QuickBarView(b: self)); p.contentView = hv
         panel = p; host = hv; return p
     }

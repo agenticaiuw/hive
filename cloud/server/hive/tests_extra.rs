@@ -505,3 +505,72 @@ fn history_matches_request_owner_logs_project_and_cursor() {
     assert_eq!((ids(hive.history("", "", i64::MAX, 3)), ids(hive.history("", "alpha", 4, 10))), (vec![6, 5, 4], vec![3, 2, 1]));
     assert!(hive.history("absent", "", i64::MAX, 10).is_empty() && hive.history("deploy widget", "gamma", i64::MAX, 10).is_empty());
 }
+
+#[test]
+fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
+    // 1. Schema & worker prompt coverage (within <4500B budget).
+    let wtools = super::tool_schema::worker(&[]);
+    let add_s = wtools.iter().find(|t| t["name"] == "add_tasks").expect("missing add_tasks");
+    let end_s = wtools.iter().find(|t| t["name"] == "end_tasks").expect("missing end_tasks");
+    assert!(s(&add_s["description"]).contains("writes") && s(&add_s["description"]).contains("waiting_on"));
+    assert!(add_s["inputSchema"]["properties"].get("writes").is_some() && add_s["inputSchema"]["properties"].get("reads").is_some());
+    let batch_props = &add_s["inputSchema"]["properties"]["tasks"]["items"]["properties"];
+    assert!(batch_props.get("writes").is_some() && batch_props.get("reads").is_some());
+    assert!(s(&end_s["description"]).contains("<details>"));
+    assert!(planner::WORKER.len() < 4500 && planner::WORKER.contains("writes") && planner::WORKER.contains("<details>"));
+
+    // 2. Footprint overlap normalization & boundary cases.
+    assert!(Hive::footprints_overlap("cloud/server/api/mod.rs", "cloud/server/api/mod.rs"));
+    assert!(Hive::footprints_overlap("cloud/server/api", "cloud/server/api/mod.rs"));
+    assert!(Hive::footprints_overlap("cloud/server/api/mod.rs", "cloud/server/api"));
+    assert!(!Hive::footprints_overlap("cloud/server/api", "cloud/server/api_v2/mod.rs"));
+    assert!(Hive::footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/mod.rs"));
+    assert!(!Hive::footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/readme.md"));
+    assert!(Hive::footprints_overlap("schema:tasks", "schema:tasks") && !Hive::footprints_overlap("schema:tasks", "schema:users"));
+
+    // 3. Batch add_tasks: overlapping writes auto-wire depends_on -> waiting_on; disjoint writes stay open.
+    let hive = make_test_hive();
+    let mk_sess = |folder: &str, name: &str| {
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values(?,'mac',?,'done',?)", args!(name, json!({"folder": folder}).to_string(), now()));
+        let tid = hive.add_task(req, &json!({"title": name, "quote": name, "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker',?,'working',?,?)", args!(tid, name, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+        (aid, tid)
+    };
+    let (aid1, root1) = mk_sess("/Users/you/demo_repo", "Session A");
+    let batch_raw = hive.tool_inner("add_tasks", &json!({"tasks": [
+        {"title": "Edit API router", "writes": ["./cloud/server/api/mod.rs"], "reads": ["cloud/server/db/mod.rs"]},
+        {"title": "Refactor API dir", "writes": ["/Users/you/demo_repo/cloud/server/api/"]},
+        {"title": "Update docs guide", "writes": ["docs/guide.md"]}
+    ]}), aid1, root1).unwrap();
+    let batch: Value = serde_json::from_str(&s(&batch_raw)).unwrap();
+    let (t0, t1, t2) = (batch["tasks"][0]["id"].as_i64().unwrap(), batch["tasks"][1]["id"].as_i64().unwrap(), batch["tasks"][2]["id"].as_i64().unwrap());
+    assert_eq!((&batch["tasks"][0]["status"], &batch["tasks"][0]["writes"], &batch["tasks"][0]["reads"]), (&json!("open"), &json!(["cloud/server/api/mod.rs"]), &json!(["cloud/server/db/mod.rs"])));
+    assert_eq!((&batch["tasks"][1]["status"], &batch["tasks"][1]["depends_on"], &batch["tasks"][1]["auto_depends_on"]), (&json!("waiting_on"), &json!([t0]), &json!([t0])));
+    assert!(s(&batch["tasks"][1]["auto_wired_reason"]).contains(&format!("#{t0}")) && batch["auto_wired"].as_array().is_some_and(|a| !a.is_empty()));
+    assert_eq!((&batch["tasks"][2]["status"], batch["tasks"][2].get("depends_on"), s(&hive.db.get("select status from tasks where id=?", args!(t2)).unwrap()["status"])), (&json!("open"), None, "open".into()));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t1)).unwrap()["status"]), "waiting_on");
+
+    // 4. Cross-session same-folder auto-wiring vs unrelated-folder isolation.
+    let (aid2, root2) = mk_sess("/Users/you/demo_repo", "Session B");
+    let peer: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Peer API edit", "writes": ["cloud/server/api/mod.rs"]}), aid2, root2).unwrap())).unwrap();
+    assert_eq!((&peer["tasks"][0]["status"], &peer["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t0, t1])));
+    let (aid3, root3) = mk_sess("/Users/you/other_repo", "Session C");
+    let other: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Other repo API edit", "writes": ["cloud/server/api/mod.rs"]}), aid3, root3).unwrap())).unwrap();
+    assert_eq!((&other["tasks"][0]["status"], other["tasks"][0].get("depends_on")), (&json!("open"), None));
+
+    // 5. Cross-call add_tasks against an already-open task auto-wires -> waiting_on, and end_tasks unblocks it.
+    let c1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Edit rules parser", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
+    let tid_a = c1["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!(&c1["tasks"][0]["status"], &json!("open"));
+    let c2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Refactor rules module", "writes": ["./cloud/rules"]}), aid1, root1).unwrap())).unwrap();
+    let tid_b = c2["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!((&c2["tasks"][0]["status"], &c2["tasks"][0]["depends_on"], &c2["tasks"][0]["auto_depends_on"]), (&json!("waiting_on"), &json!([tid_a]), &json!([tid_a])));
+    assert!(c2["auto_wired"].as_array().is_some_and(|a| a.iter().any(|x| s(x).contains(&format!("#{tid_a}")))));
+    let end_a: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": tid_a, "done": true, "outcome": "Updated rules parser cleanly.\n<details><summary>Details</summary>Verified edge cases.</details>"}), aid1, root1).unwrap())).unwrap();
+    assert_eq!(&end_a["updated"][0]["unblocked"], &json!([tid_b]));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_b)).unwrap()["status"]), "working");
+    hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Refactored rules module."}), aid1, root1).unwrap();
+    let c3: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Follow-up rules tweak", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
+    assert_eq!((&c3["tasks"][0]["status"], c3["tasks"][0].get("depends_on")), (&json!("open"), None));
+}

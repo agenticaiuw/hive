@@ -195,15 +195,103 @@ struct TaskStatus: View {
             fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
     }
 }
+/// Marker protocol for the active dictation pill so Escape overlay-priority checks never treat the pill itself as an overlay above dictation.
+protocol VoiceOverlayExemptPanel: AnyObject {}
+
+/// Centralized Escape priority stack: dismisses the topmost floating overlay/modal/popover/sheet/quick-panel first
+/// and consumes the key event without cancelling active voice recording or transcription underneath.
+@MainActor
+final class OverlayEscapeStack {
+    static let shared = OverlayEscapeStack()
+    private var modals: [(id: UUID, dismiss: () -> Void)] = []
+    private var lastHandledEventTimestamp: TimeInterval = -1
+    private init() {}
+
+    func registerModal(id: UUID, onDismiss: @escaping () -> Void) {
+        modals.removeAll { $0.id == id }
+        modals.append((id, onDismiss))
+    }
+    func unregisterModal(id: UUID) { modals.removeAll { $0.id == id } }
+    var hasRegisteredModal: Bool { !modals.isEmpty }
+    func wasEventAlreadyConsumed(_ timestamp: TimeInterval?) -> Bool {
+        guard let ts = timestamp, ts > 0 else { return false }
+        return abs(ts - lastHandledEventTimestamp) < 0.001
+    }
+    func markEventConsumed(_ timestamp: TimeInterval?) {
+        if let ts = timestamp, ts > 0 { lastHandledEventTimestamp = ts }
+    }
+
+    private static func isPopoverWindow(_ w: NSWindow) -> Bool {
+        String(describing: type(of: w)).contains("Popover")
+    }
+    private static func isSystemAuxPanel(_ w: NSWindow) -> Bool {
+        let name = String(describing: type(of: w))
+        return name.contains("StatusBar") || name.contains("ToolTip") || name.contains("Candidate") || name.contains("TUINS")
+            || w.alphaValue <= 0.01 || w.frame.width < 20 || w.frame.height < 20
+    }
+    private static func dismissWindow(_ w: NSWindow) {
+        if let parent = w.sheetParent { parent.endSheet(w) }
+        else if w.isSheet { w.close() }
+        else if isPopoverWindow(w) { w.cancelOperation(nil); if w.isVisible { w.performClose(nil) } }
+        else { w.cancelOperation(nil) }
+        if w.isVisible { w.orderOut(nil) }
+    }
+
+    @discardableResult
+    func dismissTopmostOverlay(
+        quickBarVisible: Bool,
+        quickBarWindow: NSWindow?,
+        dismissQuickBar: () -> Void,
+        voiceTarget: VoiceEngine.Target?,
+        includeInAppModals: Bool = true,
+        eventTimestamp: TimeInterval? = nil
+    ) -> Bool {
+        if wasEventAlreadyConsumed(eventTimestamp) { return true }
+        let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+        var seen: [ObjectIdentifier] = []
+        let candidates = (NSApp.orderedWindows + NSApp.windows).filter { w in
+            let oid = ObjectIdentifier(w)
+            guard w.isVisible, !seen.contains(oid) else { return false }
+            seen.append(oid); return true
+        }
+        // 1. Popovers and sheets sit visually topmost above everything.
+        if includeInAppModals, let top = candidates.first(where: { $0.isSheet || $0.sheetParent != nil || Self.isPopoverWindow($0) }) {
+            Self.dismissWindow(top); markEventConsumed(eventTimestamp); return true
+        }
+        // 2. Visible floating NSPanels (QuickBar when not the active voice host, lightboxes, previews, HUDs).
+        for w in candidates {
+            if w is VoiceOverlayExemptPanel { continue }
+            if let qb = quickBarWindow, w === qb {
+                if voiceTarget != .quickBar { dismissQuickBar(); markEventConsumed(eventTimestamp); return true }
+                continue
+            }
+            if w is NSPanel, !w.ignoresMouseEvents, !Self.isSystemAuxPanel(w), w.level.rawValue < statusLevel {
+                Self.dismissWindow(w); markEventConsumed(eventTimestamp); return true
+            }
+        }
+        if quickBarVisible && voiceTarget != .quickBar {
+            dismissQuickBar(); markEventConsumed(eventTimestamp); return true
+        }
+        // 3. Registered SwiftUI ModalBackdrop overlays (in-window modals).
+        if includeInAppModals, let modal = modals.popLast() {
+            modal.dismiss(); markEventConsumed(eventTimestamp); return true
+        }
+        return false
+    }
+}
+
 struct ModalBackdrop<Content: View>: View {
     let onDismiss: () -> Void
     @ViewBuilder let content: Content
+    @State private var modalId = UUID()
     var body: some View {
         ZStack {
             Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.68).ignoresSafeArea().contentShape(Rectangle()).onTapGesture(perform: onDismiss)
             content.clipShape(RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.line))
                 .shadow(color: .black.opacity(0.65), radius: 32, y: 14)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).onExitCommand(perform: onDismiss)
+        .onAppear { OverlayEscapeStack.shared.registerModal(id: modalId, onDismiss: onDismiss) }
+        .onDisappear { OverlayEscapeStack.shared.unregisterModal(id: modalId) }
     }
 }
 struct PageColumn<Content: View>: View {

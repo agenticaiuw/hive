@@ -1,6 +1,6 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
-const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it. Use rich Markdown (tables, clickable `[Label](hive://...)` links, rendered screenshots `![caption](/api/files/...)` for UI changes), optional `outcome_html` for dark-mode interactive widgets, and `outcome_diff` for unified git diffs (pass `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]` whenever an injected rule or memory actually changed your action; use `done=false, why, need` when blocked, when a multi-stage goal has a pending next stage or owner-only sign-in, OR when awaiting owner sign-off). Never expose raw internal IDs like `#88` or `R12` to the owner.";
+const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it. Lead `outcome` with 1–3 crisp sentences and fold deep tables/details under `<details><summary>Details</summary>...</details>` (use clickable `[Label](hive://...)` links, `![caption](/api/files/...)` screenshots for UI changes, optional `outcome_html` / `outcome_diff`, and `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]`; use `done=false, why, need` when blocked or awaiting sign-off). Never echo or duplicate Task outcomes into chat/Logs: once deliverables live in `end_tasks`, keep your visible chat reply to at most 1–2 short pointer lines (<=220 chars) and never expose raw internal IDs like `#88` or `R12`.";
 const RULE_CAPTURE: &str = "Save durable corrections in Hive via `add_tasks.rules` or `add_rule` and confirm the rule ID before writing local memory. Default to `folder:<cwd>` (project scope); use `scope=\"\"` ONLY for truly domain-independent principles that cannot conflict with other project types (e.g. games needing WASD), and ask the owner when global vs project scope is ambiguous. Skip one-offs, duplicates and secrets.";
 const MEMORY_INVARIANT: &str = "Save durable facts/contacts/playbooks via `memory` or `objects` (never secrets, logs, or `instruction_ledger`) and search them before asking.";
 pub fn urlencode(v: &str) -> String {
@@ -84,6 +84,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
 }
 pub mod hook_state;
 mod approvals;
+pub mod read_set;
 pub mod connect {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -323,6 +324,7 @@ pub mod hook {
         match raw.trim() {
             "BeforeAgent" | "beforeSubmitPrompt" | "UserPromptSubmit" => "UserPromptSubmit",
             "BeforeTool" | "preToolUse" | "PreToolUse" => "PreToolUse",
+            "AfterTool" | "postToolUse" | "PostToolUse" => "PostToolUse",
             "PreCompress" | "PreCompact" => "PreCompact",
             "AfterAgent" | "stop" | "Stop" => "Stop",
             other => other,
@@ -528,11 +530,15 @@ pub mod hook {
     fn stop_msg_reply(agy: bool, msgs: &[&str]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
         let Some((step, reply)) = latest else { return };
+        let open_empty = open_tasks.as_array().is_some_and(Vec::is_empty);
+        // R326 parity: when all tasks are closed via end_tasks, do not echo a long chat wall back into Hive Logs.
+        if open_empty && reply.chars().count() > 280 { return; }
         let (prefix, val) = (format!("agy_reply:{session}="), format!("{step}:{:016x}", fnv1a(&reply)));
         if seen.has(&format!("{prefix}{val}")) { return; }
         let first_id = |v: &Value| v.as_array().and_then(|a| a.first()).and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
         let Some(tid) = first_id(open_tasks).or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| first_id(&v))) else { return };
-        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "agent", "text": hive_protocol::short(&reply, 6000)}))).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
+        let capped = if open_empty { hive_protocol::short(&reply, 280) } else { hive_protocol::short(&reply, 6000) };
+        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "agent", "text": capped}))).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
     }
     fn check_stop_inbox(hive: Hive, session: &str, agy: bool, mark_idle: bool) -> Option<Value> {
         if let Some(reply) = hive("GET", &inbox_url(session, agy, ""), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r))) { return Some(reply); }
@@ -558,6 +564,7 @@ pub mod hook {
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         let mut seen = SeenCache::load(seen_file);
         let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
+        let rs_path = super::read_set::path_for(seen_file);
         let (agy, session, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
         let delegated = root_session_id(e) != session || e["is_subagent"] == true
             || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != session)
@@ -676,8 +683,18 @@ pub mod hook {
                     }
                 }
             }
+            notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, !agy));
             if notes.is_empty() || agy { return None; }
             return emit(false, out_event, &notes.join("\n"));
+        }
+
+        if event == "PostToolUse" {
+            let notes = super::read_set::on_post_tool(&rs_path, session, &folder, e);
+            let tname = tool_name(e);
+            if !folder.is_empty() && matches!(tname, "edit_file" | "write_file" | "Edit" | "Write" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" | "apply_patch") {
+                let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}"));
+            }
+            return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
 
         if event == "Stop" {
@@ -685,7 +702,21 @@ pub mod hook {
             if delegated || e["continuationActive"] == true || e["stop_hook_active"] == true || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() { return None; }
             if let Err(reason) = super::preferences::check(&state_path, session) { return Some(json!({"decision":if agy { "continue" } else { "block" }, "reason":reason})); }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
-            if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, &mut seen, hive, v, super::detect_agy_latest_reply(session)); } }
+            let latest_reply = if agy { super::detect_agy_latest_reply(session) } else {
+                e["last_assistant_message"].as_str().or(e["transcript_last_reply"].as_str()).map(str::trim).filter(|s| !s.is_empty()).map(|s| (0i64, s.to_string()))
+            };
+            if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, &mut seen, hive, v, latest_reply.clone()); } }
+            // Deterministic R326 parity: flag long chat replies once when all agent deliverables are already in closed Task outcomes.
+            let agent_open: Vec<Value> = open_res.as_ref().ok().and_then(Value::as_array).cloned().unwrap_or_default().into_iter()
+                .filter(|t| t["assignee"].as_str() != Some("owner") && !matches!(t["status"].as_str(), Some("needs" | "waiting_on")) && t["blocked_by"].as_array().is_none_or(|b| b.is_empty()))
+                .collect();
+            if open_res.is_ok() && agent_open.is_empty() {
+                if let Some((step, ref rep)) = latest_reply {
+                    if rep.chars().count() > 500 && !seen.mark_once(&format!("r326:{session}:{step}:{:016x}", fnv1a(rep))) {
+                        hook_state::set_flag_val(&state_path, session, "r326_remind", true);
+                    }
+                }
+            }
             if hook_state::has_flag(&state_path, session, "paused_needs") {
                 if let Some(wake) = check_stop_inbox(hive, session, agy, true) { hook_state::set_flag_val(&state_path, session, "paused_needs", false); return Some(wake); }
                 return None;
@@ -693,7 +724,7 @@ pub mod hook {
             let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, session) } else { None };
             if pending_untracked.is_none() && hook_state::is_waiting_bg(&state_path, session) { return check_stop_inbox(hive, session, agy, true); }
             let list = match &open_res {
-                Ok(v) => open_task_lines(&v.as_array().cloned().unwrap_or_default().into_iter().filter(|t| !matches!(t["status"].as_str(), Some("needs" | "waiting_on")) && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).collect::<Vec<_>>()),
+                Ok(_) => open_task_lines(&agent_open),
                 Err(_) => hook_state::offline_open(&state_path, session),
             };
             if !list.is_empty() || pending_untracked.is_some() {
@@ -737,6 +768,8 @@ pub mod hook {
         if event == "SessionStart" {
             let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, if delegated { "" } else { session }, agy);
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
+            let c = super::read_set::format_contracts(&rs_path, &folder, 900);
+            if !c.is_empty() { out += &format!("{c}\n"); }
             if delegated { return emit(agy, out_event, &out); }
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
@@ -768,6 +801,13 @@ pub mod hook {
             if in_ws || !tl.is_empty() { out += &format!("Post-compaction recovery: finish all open tasks via `end_tasks`. {DONE_INVARIANT}\n"); }
             return emit(agy, out_event, &out);
         }
+        if matches!(event, "UserPromptSubmit" | "PreInvocation") {
+            for n in super::read_set::drain_peer_notices(&rs_path, session) { out += &format!("{n}\n"); }
+            if hook_state::has_flag(&state_path, session, "r326_remind") {
+                hook_state::set_flag_val(&state_path, session, "r326_remind", false);
+                out += "Hive [R326]: Last turn echoed long text in chat after closing tasks — put deliverables in `end_tasks` outcomes (1–3 sentences + `<details>`) and keep visible chat replies to <=1–2 pointer lines.\n";
+            }
+        }
         // Codex reports bypassPermissions for the owner's full-access chats too.
         let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{session}="), &format!("{:016x}", fnv1a(prompt))) {
@@ -776,6 +816,7 @@ pub mod hook {
             let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
             inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
             if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
+            if need_full { let c = super::read_set::format_contracts(&rs_path, &folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
             for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }

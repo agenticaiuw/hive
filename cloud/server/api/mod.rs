@@ -740,6 +740,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let v = if reviewed { row["updated"].as_i64().unwrap_or(1).max(1) } else { 0 };
             hive.db.run("update tasks set reviewed_at=? where id=?", args!(v, tid));
+            // When all visible checklist tasks in a session are now read, also mark the hidden parent container task read so Home never shows a phantom "1 unread".
+            if reviewed && is_checklist && aid > 0 {
+                let rem = hive.db.get("select 1 from tasks where agent_id=? and mode='checklist' and status in ('done','needs') and (coalesce(reviewed_at,0)=0 or reviewed_at<updated) limit 1", args!(aid)).is_some();
+                if !rem { hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),1) where agent_id=? and mode!='checklist' and status='done'", args!(aid)); }
+            }
             hive.bump();
             Res::json(&json!({"ok":true,"reviewed_at":v}))
         }

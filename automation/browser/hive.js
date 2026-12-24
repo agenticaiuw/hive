@@ -134,3 +134,149 @@ async function pair(server, code) {
   await chrome.storage.local.set(prev?.server === server ? { hive: c } : { hive: c, last: [] });
   return c;
 }
+
+export const HIVE_FAVICON_HREF = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
+
+// Self-contained page indicator (serialized via scripting.executeScript): consistent blue-hexagon favicon,
+// ● title prefix, throttled MutationObserver on <head> against SPA overwrites, blue viewport frame, and pill.
+export function badgeAgentPage(label, tabId, _grouped = false) {
+  if (window.__hiveAgentTakenOver) return;
+  const clean = String(label || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent', dotTag = '● ', legacyTag = '[Hive] ';
+  const stripTag = (t) => {
+    let s = String(t || '');
+    while (s.startsWith(dotTag) || s.startsWith(legacyTag)) s = s.startsWith(dotTag) ? s.slice(dotTag.length) : s.slice(legacyTag.length);
+    return s;
+  };
+  const favHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
+  const isIconLink = (l) => {
+    const r = String(l?.getAttribute?.('rel') || '').trim().toLowerCase();
+    return r !== 'hive-orig-icon' && /(?:^|[\s-])icon(?:$|[\s-])/.test(r);
+  };
+  const restoreHead = () => {
+    if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
+    window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+    document.getElementById?.('__hive_agent_favicon')?.remove?.();
+    for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) {
+      l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon');
+      l.removeAttribute?.('data-hive-orig-rel');
+    }
+    if (document.title && (document.title.startsWith(dotTag) || document.title.startsWith(legacyTag))) document.title = stripTag(document.title);
+  };
+  let busy = false, burst = 0, burstAt = 0;
+  const ensureTitle = () => {
+    if (window.__hiveAgentTakenOver) return;
+    const base = stripTag(document.title);
+    const next = base ? dotTag + base : `${dotTag}${clean}`;
+    if (document.title !== next) document.title = next;
+  };
+  const ensureFavicon = () => {
+    if (window.__hiveAgentTakenOver || !document.head) return;
+    let mine = document.getElementById?.('__hive_agent_favicon') || null;
+    let neutralized = 0;
+    for (const l of document.querySelectorAll?.('link[rel~="icon"],link[rel*="icon" i],link[rel="shortcut icon"],link[rel="mask-icon"]') || []) {
+      if (l === mine || !isIconLink(l)) continue;
+      if (!l.getAttribute('data-hive-orig-rel')) l.setAttribute('data-hive-orig-rel', l.getAttribute('rel') || 'icon');
+      l.setAttribute('rel', 'hive-orig-icon');
+      neutralized++;
+    }
+    if (!mine) {
+      mine = document.createElement('link');
+      mine.id = '__hive_agent_favicon';
+      mine.setAttribute('rel', 'icon');
+      mine.setAttribute('type', 'image/svg+xml');
+      mine.setAttribute('href', favHref);
+      document.head.append(mine);
+    } else {
+      if (mine.getAttribute('rel') !== 'icon') mine.setAttribute('rel', 'icon');
+      if (mine.getAttribute('type') !== 'image/svg+xml') mine.setAttribute('type', 'image/svg+xml');
+      if (mine.getAttribute('href') !== favHref) mine.setAttribute('href', favHref);
+      if (neutralized > 0 || mine.parentNode !== document.head) { mine.remove?.(); document.head.append(mine); }
+    }
+  };
+  const apply = () => {
+    if (busy || window.__hiveAgentTakenOver) return;
+    busy = true;
+    try { ensureTitle(); ensureFavicon(); window.__hiveTabTitleObs?.takeRecords?.(); } finally { busy = false; }
+  };
+  const isRelevant = (recs) => {
+    if (!Array.isArray(recs) || !recs.length) return true;
+    if (document.title && !document.title.startsWith(dotTag)) return true;
+    if (document.head && !document.getElementById?.('__hive_agent_favicon')) return true;
+    for (const r of recs) {
+      const t = r?.target, tag = t?.tagName?.toUpperCase?.() || '';
+      if (tag === 'TITLE' || tag === 'LINK' || t?.parentNode?.tagName?.toUpperCase?.() === 'TITLE') return true;
+      for (const n of r?.addedNodes || []) { const nt = n?.tagName?.toUpperCase?.() || ''; if (nt === 'TITLE' || nt === 'LINK') return true; }
+      for (const n of r?.removedNodes || []) { if (n?.id === '__hive_agent_favicon' || n?.tagName?.toUpperCase?.() === 'TITLE') return true; }
+    }
+    return false;
+  };
+  const onMutate = (recs) => {
+    if (busy || window.__hiveAgentTakenOver || !isRelevant(recs)) return;
+    const now = Date.now();
+    if (now - burstAt > 250) { burstAt = now; burst = 0; }
+    if (++burst <= 6 || typeof setTimeout !== 'function') { apply(); return; }
+    if (window.__hiveTabThrottleTimer) return;
+    window.__hiveTabThrottleTimer = setTimeout(() => { delete window.__hiveTabThrottleTimer; burst = 0; apply(); }, 150);
+  };
+  const cleanup = () => {
+    window.__hiveAgentTakenOver = true;
+    restoreHead();
+    for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.();
+  };
+  window.__hiveAgentCleanup = cleanup;
+  apply();
+  const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
+  if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
+    window.__hiveTabTitleObs?.disconnect?.();
+    window.__hiveTabTitleObs = new MutationObserver(onMutate);
+    window.__hiveTabObsTarget = obsTarget;
+    window.__hiveTabTitleObs.observe(obsTarget, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
+  }
+  const root = document.documentElement; if (!root) return;
+  if (!document.getElementById?.('__hive_agent_style')) {
+    const st = document.createElement('style'); st.id = '__hive_agent_style';
+    st.textContent = '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}';
+    (document.head || root).append(st);
+  }
+  if (!document.getElementById?.('__hive_agent_viewport_frame')) {
+    const frame = document.createElement('div'); frame.id = '__hive_agent_viewport_frame';
+    frame.setAttribute('aria-hidden', 'true');
+    frame.setAttribute('style', 'position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 0 3px rgba(91,155,248,0.72),inset 0 0 18px rgba(91,155,248,0.16);z-index:2147483646');
+    root.append(frame);
+  }
+  if (!document.getElementById?.('__hive_agent_top_bar')) {
+    const bar = document.createElement('div'); bar.id = '__hive_agent_top_bar';
+    bar.setAttribute('aria-hidden', 'true');
+    bar.setAttribute('style', 'position:fixed;top:0;left:0;right:0;height:2px;z-index:2147483647;pointer-events:none;background:linear-gradient(90deg,#3b82f6,#5b9bf8,#7ab0ff);box-shadow:0 0 10px rgba(91,155,248,.65),0 1px 4px rgba(91,155,248,.45)');
+    root.append(bar);
+  }
+  let el = document.getElementById?.('__hive_agent_tab_badge');
+  if (!el) {
+    el = document.createElement('div'); el.id = '__hive_agent_tab_badge';
+    el.setAttribute('style', 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;padding:5px 8px 5px 11px;border-radius:999px;background:rgba(17,19,23,.94);color:#f4f4f6;border:1px solid rgba(91,155,248,.42);box-shadow:0 8px 24px rgba(0,0,0,.5);font:500 12px/1 Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)');
+    const dot = document.createElement('span'); dot.setAttribute('style', 'width:7px;height:7px;border-radius:50%;background:#5b9bf8;flex:none;animation:__hivePulse 1.8s ease-in-out infinite');
+    const txt = document.createElement('span'); txt.className = '__hive_lbl'; txt.setAttribute('style', 'max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap');
+    const take = document.createElement('button'); take.type = 'button'; take.className = '__hive_takeover'; take.textContent = 'Take over';
+    take.setAttribute('title', 'Keep this tab and stop Hive from controlling or auto-closing it');
+    take.setAttribute('style', 'border:1px solid rgba(91,155,248,.4);background:rgba(91,155,248,.14);color:#7ab0ff;border-radius:999px;padding:3px 9px;font:600 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
+    take.onclick = () => { cleanup(); chrome.runtime?.sendMessage?.({ hiveAgentTab: 'takeover', tabId })?.catch?.(() => {}); };
+    const close = document.createElement('button'); close.type = 'button'; close.className = '__hive_close'; close.textContent = 'Close';
+    close.setAttribute('aria-label', 'Close agent tab');
+    close.setAttribute('style', 'border:0;background:transparent;color:#a1a1aa;border-radius:999px;padding:3px 6px;font:500 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
+    close.onclick = () => { chrome.runtime?.sendMessage?.({ hiveAgentTab: 'close', tabId })?.catch?.(() => {}); };
+    el.append(dot, txt, take, close); root.append(el);
+  }
+  const lbl = el.querySelector?.('.__hive_lbl'); if (lbl) lbl.textContent = clean && clean !== 'Hive Agent' ? `Hive: ${clean}` : 'Hive Agent';
+}
+
+export function unbadgeAgentPage() {
+  if (typeof window.__hiveAgentCleanup === 'function') { window.__hiveAgentCleanup(); return; }
+  window.__hiveAgentTakenOver = true;
+  if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
+  window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+  for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style', '__hive_agent_favicon']) document.getElementById?.(id)?.remove?.();
+  for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
+  let t = String(document.title || '');
+  while (t.startsWith('● ') || t.startsWith('[Hive] ')) t = t.startsWith('● ') ? t.slice(2) : t.slice(7);
+  if (document.title && document.title !== t) document.title = t;
+}

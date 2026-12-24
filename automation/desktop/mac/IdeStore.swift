@@ -525,9 +525,11 @@ final class IdeStore: ObservableObject {
             }
         }
         refreshState(); refreshChat()
+        var updTick = 0
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let me = self else { return }
-            Task { @MainActor in me.refreshState(); me.refreshChat() }
+            updTick += 1; let checkUpd = updTick % 5 == 0
+            Task { @MainActor in me.refreshState(); me.refreshChat(); if checkUpd { me.refreshMacUpdateAvailability() } }
         }
     }
 

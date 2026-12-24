@@ -467,6 +467,9 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   const tWorkEst = taskOutcomeWorkspaceHtml({ inspected: { id: 705, title: 'Sync', status: 'working', updated: 1000, estimated_mins: 10, started_at: 100_000 }, det: null, hasCanvas: false, kept: false, now: 280_000, ago: () => 'now', stepInfo: () => ({ label: '' }), esc });
   const tDoneOnly = taskOutcomeWorkspaceHtml({ inspected: { id: 706, title: 'Check', status: 'done', updated: 1000, started_at: 10_000, completed_at: 10_000 + 250_000 }, det: { outcome: 'Checked', updated: 1000 }, hasCanvas: false, kept: false, now: 300_000, ago: () => '1m', stepInfo: () => ({ label: '' }), esc });
   assert.ok(tDoneEst.includes('Est 15m / Took 11m 20s') && tWorkEst.includes('Est 10m / Elapsed 3m') && tDoneOnly.includes('Took 4m 10s'), 'taskOutcomeWorkspaceHtml must render compact Est/Took/Elapsed timing badge matching Mac');
+  const { renderRichOutcomeHtml: renderOutcomeDetails } = await import('../../product-design/web/chat.js');
+  const detHtml = renderOutcomeDetails('Lead sentence.\n\n<details><summary>Details</summary>\n- Bullet one\n</details>', esc);
+  assert.ok(detHtml.includes('<details class="outcome-details"') && detHtml.includes('<summary') && detHtml.includes('Details') && detHtml.includes('<li>Bullet one</li>') && !detHtml.includes('&lt;details&gt;'), 'renderRichOutcomeHtml must render native collapsible <details> without raw escaped tags');
   // Consolidated Home: ONE unified Agents list ordered Pinned / Needs / Working / Unread with per-session unread badges, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
   const { isReviewed: realIsReviewed } = await import('../../product-design/web/chat.js');
   const { isScheduled: realIsScheduled, fmtSchedule: realFmtSchedule } = await import('../../product-design/web/panels.js');

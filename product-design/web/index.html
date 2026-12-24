@@ -244,9 +244,8 @@ function groupSessions(tasks) {
 }
 const siblings = t => t && sessions.find(ts => ts.includes(t)) || [];
 function panelTasksFor(t) {
-  const ts = siblings(t);
-  const ck = ts.filter(x => x.mode === 'checklist');
-  return ck.length ? ck : (ts.length > 1 ? ts : []);
+  const ts = siblings(t), ck = ts.filter(x => x.mode === 'checklist');
+  return ck.length ? ck : (ts.length > 1 || (ts.length === 1 && !hasCanvas(t)) ? ts : []);
 }
 function syncComposer(forceOpen) {
   const ask = $('#ask'), fld = ($('#s-folder')?.value || '').trim();
@@ -298,14 +297,15 @@ function renderTop() {
   $('#search').hidden = !!(chat || viewingOrchestrator);
   if ($('#ask')) $('#ask').hidden = viewingOrchestrator;
   const decision = !!decTask, choice = currentChoice(decTask), answeredPlain = !!(focusT && answeredClarify.get(Number(focusT.id)) === clarifyKey(focusT));
-  const hideInWs = p === 'dashboard' && !!focusT?.has_view && !isErr && !focusT.need;
+  const hideInWs = p === 'dashboard' && !!focusT?.has_view && !isErr && !openPanelTaskId;
   const need = $('#need');
   need.hidden = !decision && (answeredPlain || hideInWs || !nt || !(focusT?.status === 'needs' || (focusT?.status === 'queued' && focusT?.why)));
   need.classList.toggle('err', isErr);
   if (!need.hidden) {
-    const html = decision ? decisionHtml(decTask, choice?.index, esc)
+    const rawHtml = decision ? decisionHtml(decTask, choice?.index, esc)
       : p === 'dashboard' && !isErr && focusT?.need ? `<strong>${esc(focusT.clarify?.question || focusT.need)}</strong>`
       : clarifyNeedsHtml(focusT, nt, esc, providers, p !== 'dashboard');
+    const html = (decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:12.5px;font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
     if (need.innerHTML !== html) need.innerHTML = html;
   }
   const replyInWorkspace = view === 'chat' && p !== 'dashboard' && focusT?.status === 'needs' && !isErr && !answeredPlain;
@@ -927,7 +927,7 @@ function renderObjectiveDash() {
     const saved = Number(readLastPanelTasks()[String(chat)] || 0);
     openPanelTaskId = pTasks.some(x => Number(x.id) === saved) ? saved : Number(pTasks[0].id);
     saveLastPanelTask(chat, openPanelTaskId);
-    const autoItem = byId.get(openPanelTaskId); if (autoItem?.mode === 'checklist' && isPanelTaskUnread(autoItem)) setPanelTaskReviewed(openPanelTaskId, true);
+    const autoItem = byId.get(openPanelTaskId); if (autoItem && isPanelTaskUnread(autoItem)) setPanelTaskReviewed(openPanelTaskId, true);
   }
   renderSubRail();
   const inspected = openPanelTaskId ? pTasks.find(x => Number(x.id) === openPanelTaskId) : null;

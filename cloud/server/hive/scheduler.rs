@@ -453,6 +453,15 @@ impl Hive {
         }).collect()
     }
 
+    pub(crate) fn dep_wait_label(&self, blocked_by: &[i64]) -> Option<String> {
+        if blocked_by.is_empty() { return None; }
+        let titles: Vec<String> = blocked_by.iter().filter_map(|&d| {
+            self.db.get("select title from tasks where id=?", args!(d)).map(|r| short(s(&r["title"]).trim(), 48)).filter(|t| !t.is_empty())
+        }).collect();
+        if titles.is_empty() { return Some("Waiting on prerequisite task".into()); }
+        Some(if titles.len() == 1 { format!("Waiting on {}", titles[0]) } else { format!("Waiting on {} (+{} more)", titles[0], titles.len() - 1) })
+    }
+
     pub(crate) fn has_dep_cycle(&self, task_id: i64, candidate_deps: &[i64]) -> bool {
         if task_id <= 0 {
             return false;
@@ -497,7 +506,11 @@ impl Hive {
             .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
             .unwrap_or(Value::Null);
         let mode = match s(&t["mode"]).trim() { "direct" => "direct", "external" => "external", _ => "worker" };
-        let ext_agent = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()).or_else(|| { let a = s(&t["agent"]); (!a.trim().is_empty()).then(|| a.trim().to_string()) });
+        let ext_agent = req_row.map(|r| s(&r["agent"])).filter(|x| !x.is_empty()).or_else(|| {
+            let a = s(&t["agent"]); let sess = s(&t["session"]);
+            let pick = if !a.trim().is_empty() { a.trim() } else { sess.trim() };
+            (!pick.is_empty()).then(|| pick.to_string())
+        });
         let model = { let m = s(&t["model"]); if !m.trim().is_empty() { m.trim().to_string() } else { s(&req_ctx["model"]).trim().to_string() } };
         let explicit_effort = {
             let e = s(&t["effort"]);
@@ -530,23 +543,29 @@ impl Hive {
         if !dep_ids.is_empty() && (dep_ids.contains(&next_tid) || self.has_dep_cycle(next_tid, &dep_ids)) {
             return Err("Dependency cycle rejected in depends_on.".into());
         }
-        let (every, dep, dep_json, cont, proj) = (
+        let (every, cont, proj) = (
             t["every"].as_i64().unwrap_or(0).max(0),
-            dep_ids.first().copied().unwrap_or(0),
-            if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() },
             t["continue_worker"].as_i64().or_else(|| t["continue_agent"].as_i64()).unwrap_or(0).max(0),
             s(&t["project"]).trim().to_string(),
         );
         ops::touch_project(self, &proj, &nodes);
         let (assignee, est_mins, ts) = (Self::normalize_assignee(&t["assignee"]), t["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080), now());
+        let (folder_norm, writes, reads) = (crate::db::canonical_folder(&s(&req_ctx["folder"])), Self::parse_footprints(&t["writes"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))), Self::parse_footprints(&t["reads"], &crate::db::canonical_folder(&s(&req_ctx["folder"]))));
+        if !writes.is_empty() {
+            let aid_hint = ext_agent.as_deref().map(|a| self.agent_for_session(a, 0)).unwrap_or(0);
+            for (otid, owrites) in self.active_write_footprints(aid_hint, &proj, &folder_norm) {
+                if otid > 0 && !dep_ids.contains(&otid) && writes.iter().any(|w| owrites.iter().any(|ow| Self::footprints_overlap(w, ow))) { dep_ids.push(otid); }
+            }
+        }
+        let (dep, dep_json) = (dep_ids.first().copied().unwrap_or(0), if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() });
         let due_at = Self::parse_schedule_ms(&t["due_at"], ts);
         let blocked_by = self.unresolved_deps(&dep_ids);
-        let wait_prog = (!blocked_by.is_empty()).then(|| format!("Waiting on {}", blocked_by.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ")));
+        let wait_prog = self.dep_wait_label(&blocked_by);
+        let bound_aid = ext_agent.as_deref().map(|req| self.agent_for_session(req, 0));
         let (init_status, init_agent, init_prog) = if assignee == "owner" {
-            if let Some(wp) = wait_prog { let p = s(&t["progress"]); ("waiting_on".to_string(), None, if p.trim().is_empty() { wp } else { p }) }
-            else { ("open".to_string(), None, s(&t["progress"])) }
-        } else if let Some(ref req) = ext_agent {
-            let aid = self.agent_for_session(req, 0);
+            if let Some(wp) = wait_prog { let p = s(&t["progress"]); ("waiting_on".to_string(), bound_aid, if p.trim().is_empty() { wp } else { p }) }
+            else { ("open".to_string(), bound_aid, s(&t["progress"])) }
+        } else if let Some(aid) = bound_aid {
             if let Some(wp) = wait_prog { ("waiting_on".to_string(), Some(aid), wp) } else { ("working".to_string(), Some(aid), String::new()) }
         } else if let Some(wp) = wait_prog {
             let p = s(&t["progress"]);
@@ -558,8 +577,9 @@ impl Hive {
         let (title_refined, init_started) = (t["title_refined"].as_i64().unwrap_or(0), if assignee != "owner" && init_status == "working" { ts } else { 0 });
         let tid = self.db.run(
             "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            args!(request, proj, s(&t["title"]), s(&t["quote"]), nodes, level, init_status, init_agent, init_prog, every, dep, dep_json, cont, ts, ts, prov, model, effort, mode, title_refined, assignee, due_at, est_mins, init_started),
+            args!(request, proj.clone(), s(&t["title"]), s(&t["quote"]), nodes, level, init_status, init_agent, init_prog, every, dep, dep_json, cont, ts, ts, prov, model, effort, mode, title_refined, assignee, due_at, est_mins, init_started),
         );
+        self.save_task_footprint((tid, init_agent.unwrap_or(0), ts), (&proj, &folder_norm), (&writes, &reads));
         if let Some(aid) = init_agent {
             self.db.run("update agents set task_id=? where id=?", args!(tid, aid));
             if !model.is_empty() || !explicit_effort.is_empty() {
@@ -669,9 +689,7 @@ impl Hive {
         let blocked_by = self.unresolved_deps(&req_deps);
         let delay_msg = if run_at > now_ms {
             Some(format!("[scheduled] Queued on always-on server (in {wait_mins}m{}{})", if repeat_mins > 0 { format!(", repeats every {repeat_mins}m") } else { String::new() }, if approved_draft { " · draft approved upfront" } else { "" }))
-        } else if !blocked_by.is_empty() {
-            Some(format!("Waiting on {}", blocked_by.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ")))
-        } else { None };
+        } else { self.dep_wait_label(&blocked_by) };
         let init_st = if !blocked_by.is_empty() { "waiting_on" } else if run_at > now_ms { "queued" } else { "open" };
         let mut tspec = json!({"title": title, "title_refined": i64::from(has_explicit_title), "quote": prompt.trim(), "project": proj, "nodes": nodes, "provider": provider, "model": model, "effort": effort, "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": init_st, "progress": delay_msg.clone().unwrap_or_default()});
         if !req_deps.is_empty() { tspec["depends_on"] = json!(req_deps); }

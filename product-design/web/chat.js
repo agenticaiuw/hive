@@ -563,8 +563,8 @@ export function renderRichOutcomeHtml(raw, esc) {
     }
     tbl = [];
   };
-  for (const line of lines) {
-    const t = line.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], t = line.trim();
     if (t.startsWith('```')) {
       flushList(); flushTable();
       if (inCode) {
@@ -576,6 +576,26 @@ export function renderRichOutcomeHtml(raw, esc) {
       continue;
     }
     if (inCode) { codeBuf.push(line); continue; }
+    if (/^<details\b[^>]*>/i.test(t)) {
+      flushList(); flushTable();
+      const inner = [t.replace(/^<details\b[^>]*>/i, '')];
+      let depth = 1;
+      if (/<\/details>/i.test(inner[0])) { inner[0] = inner[0].replace(/<\/details>[\s\S]*$/i, ''); depth = 0; }
+      while (depth > 0 && ++i < lines.length) {
+        const cur = lines[i];
+        if (/<details\b/i.test(cur)) depth++;
+        if (/<\/details>/i.test(cur)) {
+          depth--;
+          if (depth === 0) { const before = cur.replace(/<\/details>[\s\S]*$/i, ''); if (before.trim()) inner.push(before); break; }
+        }
+        inner.push(cur);
+      }
+      let body = inner.join('\n').trim(), sum = 'Details';
+      const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
+      if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
+      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc)}</div></details>`);
+      continue;
+    }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
     flushTable();
     const imgM = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);

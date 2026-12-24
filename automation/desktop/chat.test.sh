@@ -398,7 +398,58 @@ struct ChatTests {
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 1.0, transcribing: false, armed: false) == .cancel, "Short <3s recording cancels immediately on Esc")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: false) == .armConfirm, "Long >=3s recording must NOT silently discard on first accidental Esc")
         precondition(VoiceEngine.escapeOutcome(listeningSeconds: 41.0, transcribing: false, armed: true) == .cancel, "Second Esc within confirm window discards recording")
-        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: true) == .ignore, "Esc must NEVER abort active transcription")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: false) == .cancel, "Esc must cancel active transcription immediately (#2097)")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: true) == .cancel, "Esc must cancel active transcription regardless of armed flag")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: 1.0, transcribing: false, armed: false, hasFloatingOverlay: true) == .dismissOverlay, "Floating overlay above active recording must be dismissed first without cancelling voice")
+        precondition(VoiceEngine.escapeOutcome(listeningSeconds: nil, transcribing: true, armed: false, hasFloatingOverlay: true) == .dismissOverlay, "Floating overlay above active transcription must be dismissed first without cancelling voice")
+        // Silence detection (#2097): reject zero/low-energy/short/single-click clips before launching transcription while preserving soft real speech.
+        precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 0, count: 32_000)), "2s digital silence must be detected as silent")
+        precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 140, count: 32_000)), "2s low room-noise floor must be detected as silent")
+        precondition(VoiceEngine.isSilentAudio(samples: [Int16](repeating: 6000, count: 4_000)), "Short <0.35s tap must be detected as silent")
+        var clickOnly = [Int16](repeating: 60, count: 32_000)
+        for i in 1000..<1250 { clickOnly[i] = 2400 } // single <20ms click impulse
+        precondition(VoiceEngine.isSilentAudio(samples: clickOnly), "Single click impulse in silence must be detected as silent")
+        var softSpeech = [Int16](repeating: 40, count: 16_000)
+        for i in 2000..<6000 { softSpeech[i] = Int16(sin(Double(i) * 0.12) * 850.0) } // 250ms soft speech
+        precondition(!VoiceEngine.isSilentAudio(samples: softSpeech), "Real soft speech must NEVER be rejected as silent")
+        let shortCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 3.0)
+        let longCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 90.0)
+        precondition(shortCaps.noPartialSeconds <= 6.0 && shortCaps.maxSeconds <= 12.0 && longCaps.maxSeconds > shortCaps.maxSeconds, "Short clips must cap stall/overall timeouts (<=6s/12s) while longer clips scale safely")
+        // WAV file silence detection + Esc state transitions (.transcribing -> .idle) + overlay priority above active voice (#2097):
+        let silentWav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-silent-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: silentWav) }
+        var wavBytes = Data("RIFF".utf8)
+        var riffSize = UInt32(36 + 32_000 * 2).littleEndian; wavBytes.append(Data(bytes: &riffSize, count: 4))
+        wavBytes.append(Data("WAVEfmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian; wavBytes.append(Data(bytes: &fmtSize, count: 4))
+        var pcmFmt = UInt16(1).littleEndian, chs = UInt16(1).littleEndian; wavBytes.append(Data(bytes: &pcmFmt, count: 2)); wavBytes.append(Data(bytes: &chs, count: 2))
+        var sr16k = UInt32(16_000).littleEndian, byteRate = UInt32(32_000).littleEndian; wavBytes.append(Data(bytes: &sr16k, count: 4)); wavBytes.append(Data(bytes: &byteRate, count: 4))
+        var blockAlign = UInt16(2).littleEndian, bps = UInt16(16).littleEndian; wavBytes.append(Data(bytes: &blockAlign, count: 2)); wavBytes.append(Data(bytes: &bps, count: 2))
+        wavBytes.append(Data("data".utf8))
+        var dataSize = UInt32(32_000 * 2).littleEndian; wavBytes.append(Data(bytes: &dataSize, count: 4))
+        wavBytes.append(Data(count: 32_000 * 2))
+        try? wavBytes.write(to: silentWav)
+        precondition(VoiceEngine.isSilentAudio(wavURL: silentWav) && !VoiceEngine.hasSpeechEnergy(wavURL: silentWav), "Silent WAV file must short-circuit before transcription")
+        let ve = VoiceEngine(loadHistory: false)
+        let pendingTimeout = DispatchWorkItem {}
+        ve.setPhaseForControl(target: .composer, phase: .transcribing, pendingTimeout: pendingTimeout)
+        precondition(ve.phase == .transcribing && ve.isTranscribing && ve.isActive)
+        // Overlay priority: Esc while a modal/floating overlay is open above active transcription dismisses ONLY the overlay.
+        var overlayDismissed = 0
+        let modalId = UUID()
+        OverlayEscapeStack.shared.registerModal(id: modalId) { overlayDismissed += 1 }
+        precondition(ve.handleEscape(), "Esc with overlay open must consume key event")
+        precondition(overlayDismissed == 1 && ve.phase == .transcribing && ve.isTranscribing && !pendingTimeout.isCancelled, "First Esc must dismiss ONLY topmost overlay and keep active transcription untouched")
+        // Second Esc (no overlay remaining) cancels transcription immediately -> .idle and invalidates timeout work items.
+        precondition(ve.handleEscape(), "Esc with no overlay open must cancel active transcription")
+        precondition(ve.phase == .idle && ve.target == nil && !ve.isTranscribing && !ve.isRecording && !ve.isActive && pendingTimeout.isCancelled, "Esc during .transcribing must reset immediately to .idle and cancel timeouts")
+        // Same overlay priority for active recording (.listening) with a QuickBar floating overlay above it:
+        ve.setPhaseForControl(target: .superwhisper, phase: .listening(Date()))
+        var quickBarDismissed = 0
+        precondition(OverlayEscapeStack.shared.dismissTopmostOverlay(quickBarVisible: true, quickBarWindow: nil, dismissQuickBar: { quickBarDismissed += 1 }, voiceTarget: ve.target), "Open QuickBar above superwhisper recording must be dismissed first on Esc")
+        precondition(quickBarDismissed == 1 && ve.isListening && ve.isActive, "Dismissing accidental Fn+Shift QuickBar must NOT cancel underlying active recording")
+        ve.cancelAll()
+        precondition(ve.phase == .idle && ve.target == nil && !ve.isRecording, "cancelAll() must reset recording cleanly to .idle")
         precondition(QuickBar.resolveFnShift(visible: false, quickBarListening: false, anyListening: false) == .openAndListen, "1st Fn+Shift opens QuickBar and listens")
         precondition(QuickBar.resolveFnShift(visible: true, quickBarListening: true, anyListening: true) == .finishAndSubmit, "2nd Fn+Shift while QuickBar listens finishes and auto-submits")
         precondition(QuickBar.resolveFnShift(visible: true, quickBarListening: false, anyListening: true) == .stopDictation, "Fn+Shift while other dictation records must stop dictation, never hide QuickBar")
@@ -566,6 +617,9 @@ struct ChatTests {
         precondition(IdeStore.resolveLocalPath("/opt/hive", slug: "hive", home: "/Users/you", exists: { $0 == "/Users/you/hive" }) == "/Users/you/hive" && IdeStore.displayFolderPath("/opt/hive", slug: "hive", home: "/Users/you", exists: { $0 == "/Users/you/hive" }) == "~/hive")
         let diffBlocks = RichOutcomeParser.parse("```diff\ndiff --git a/foo.swift b/foo.swift\n--- a/foo.swift\n+++ b/foo.swift\n@@ -1 +1 @@\n-old\n+new\n```"), diffSecs = DiffParser.split("diff --git a/foo.swift b/foo.swift\n--- a/foo.swift\n+++ b/foo.swift\n@@ -1 +1 @@\n-old\n+new\n")
         precondition(diffBlocks.contains(where: { if case .diff = $0 { return true }; return false }) && diffSecs.count == 1 && diffSecs[0].path == "foo.swift" && diffSecs[0].added == 1 && diffSecs[0].removed == 1)
+        let detBlocks = RichOutcomeParser.parse("Lead summary.\n\n<details><summary>Evidence</summary>\n- Item A\n- Item B\n</details>")
+        precondition(detBlocks == [.document("Lead summary."), .collapsible("Evidence", "- Item A\n- Item B")], "RichOutcomeParser must parse <details><summary> into native collapsible sections without raw tags")
+        precondition(Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: true, activeOutcomeTaskId: nil) && !Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: true, activeOutcomeTaskId: 42) && !Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: false, activeOutcomeTaskId: nil), "Decision card must collapse over live HTML Workspace canvas and stay expanded on Task Outcomes")
         var queued = [1, 2, 3].map { PendingAttachmentItem(id: $0, url: URL(fileURLWithPath: "/tmp/\($0).png")) }; var lastId = 0, inserted: [String] = []
         for pa in queued where pa.id > lastId { lastId = max(lastId, pa.id); inserted.append(pa.url.lastPathComponent) }
         queued.removeAll { $0.id <= lastId }; precondition(inserted == ["1.png", "2.png", "3.png"] && queued.isEmpty)

@@ -284,7 +284,7 @@ public sealed partial class MainWindow {
             .Where(t => !(t.ParentTaskId > 0 && t.ParentTaskId != t.Id && liveIds.Contains(t.ParentTaskId) && t.Status != "needs"))
             .GroupBy(t => t.SessionKey)
             .ToDictionary(g => g.Key, g => g.ToList());
-        int UnreadFor(TaskItem t) => sessionGroups.TryGetValue(t.SessionKey, out var g) ? g.Count(IsPanelTaskUnread) : 0;
+        int UnreadFor(TaskItem t) { if (!sessionGroups.TryGetValue(t.SessionKey, out var g)) return 0; var c = g.Where(x => x.Mode == "checklist").ToList(); return (c.Count > 0 ? c : g).Count(IsPanelTaskUnread); }
         long LatestFor(TaskItem t) => sessionGroups.TryGetValue(t.SessionKey, out var g) ? g.Max(x => x.Updated) : t.Updated;
         Button taskRow(TaskItem t, string trail) {
             var meta = Row(8, 0, 0, 0);

@@ -291,6 +291,7 @@ enum RichOutcomeBlock: Equatable {
     case document(String)
     case diff(String)
     case image(String, String)
+    case collapsible(String, String)
 }
 
 enum RichOutcomeParser {
@@ -309,7 +310,10 @@ enum RichOutcomeParser {
         }
         let imgRe = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#)
         let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
-        for line in stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+        let allLines = stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var idx = 0
+        while idx < allLines.count {
+            let line = allLines[idx]; idx += 1
             let trim = line.trimmingCharacters(in: .whitespaces)
             if trim.hasPrefix("```") {
                 if inCode {
@@ -330,6 +334,39 @@ enum RichOutcomeParser {
                 continue
             }
             if inCode { codeLines.append(line); continue }
+            if let openRange = trim.range(of: #"^<details\b[^>]*>"#, options: [.regularExpression, .caseInsensitive]) {
+                flushDoc()
+                var innerLines = [String(trim[openRange.upperBound...])]
+                var depth = 1
+                if let closeR = innerLines[0].range(of: #"</details>"#, options: .caseInsensitive) {
+                    innerLines[0] = String(innerLines[0][..<closeR.lowerBound]); depth = 0
+                }
+                while depth > 0 && idx < allLines.count {
+                    let cur = allLines[idx]; idx += 1
+                    if cur.range(of: #"<details\b"#, options: .caseInsensitive) != nil { depth += 1 }
+                    if let closeR = cur.range(of: #"</details>"#, options: .caseInsensitive) {
+                        depth -= 1
+                        if depth == 0 {
+                            let before = String(cur[..<closeR.lowerBound])
+                            if !before.trimmingCharacters(in: .whitespaces).isEmpty { innerLines.append(before) }
+                            break
+                        }
+                    }
+                    innerLines.append(cur)
+                }
+                var body = innerLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                var summary = "Details"
+                if let sumRe = try? NSRegularExpression(pattern: #"<summary\b[^>]*>([\s\S]*?)</summary>"#, options: .caseInsensitive),
+                   let m = sumRe.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+                   let fullR = Range(m.range, in: body), let textR = Range(m.range(at: 1), in: body) {
+                    let s = String(body[textR]).replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { summary = s }
+                    body.removeSubrange(fullR)
+                    body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if !body.isEmpty { blocks.append(.collapsible(summary, body)) }
+                continue
+            }
             if let imgRe, let m = imgRe.firstMatch(in: trim, range: NSRange(trim.startIndex..., in: trim)),
                let r1 = Range(m.range(at: 1), in: trim), let r2 = Range(m.range(at: 2), in: trim) {
                 flushDoc()
@@ -449,6 +486,30 @@ struct DiffOutcomeView: View {
     }
 }
 
+private struct CollapsibleOutcomeSection: View {
+    let summary: String; let bodyMarkdown: String
+    let onQuote: (String) -> Void; let onOpenLink: (String) -> Void
+    @State private var open = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { open.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(open ? 90 : 0))
+                    Text(summary).font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+            if open {
+                Hair()
+                RichOutcomeView(markdown: bodyMarkdown, onQuote: onQuote, onOpenLink: onOpenLink)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Ink.card.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+    }
+}
+
 struct RichOutcomeView: View {
     let markdown: String
     let onQuote: (String) -> Void
@@ -471,6 +532,8 @@ struct RichOutcomeView: View {
                     .padding(8)
                     .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                case let .collapsible(summary, body):
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, onQuote: onQuote, onOpenLink: onOpenLink)
                 }
             }
         }

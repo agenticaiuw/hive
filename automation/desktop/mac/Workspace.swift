@@ -68,7 +68,7 @@ struct Workspace: View {
         ChatAttachments.attachFromItemProviders(providers, attach: { addInlineAttachment($0) }, failed: { s.statusNote = "Couldn't read dropped file" })
     }
     private func finishInspecting(_ oldId: Int?, in panelTasks: [TaskItem]) {
-        guard let oldId, let prev = panelTasks.first(where: { $0.id == oldId }) else { return }
+        guard let oldId, let prev = panelTasks.first(where: { $0.id == oldId }) ?? s.tasks.first(where: { $0.id == oldId }) else { return }
         if IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
             s.setTaskReviewed(prev, reviewed: true, silent: true)
         }
@@ -88,9 +88,9 @@ struct Workspace: View {
         let sessionKey = s.task?.groupKey ?? (s.selectedChat.map { "\($0)" } ?? "")
         let sessionTasks = s.task.flatMap { t in s.sessions.first { $0.id == t.groupKey }?.tasks } ?? []
         let checklistTasks = sessionTasks.filter { $0.mode == "checklist" }
-        let panelTasks = checklistTasks.isEmpty ? (sessionTasks.count > 1 ? sessionTasks : []) : checklistTasks
-        let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
         let hasCustomApp = s.task?.hasView ?? false
+        let panelTasks = checklistTasks.isEmpty ? ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : []) : checklistTasks
+        let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
         let taskFirstDefault = !panelTasks.isEmpty && !(hasCustomApp && showLiveApp)
         let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
         let activeTaskId = inspectedTaskId ?? (taskFirstDefault ? (rememberedId ?? sortedPanelTasks.first?.id) : nil)
@@ -174,12 +174,13 @@ struct Workspace: View {
                     s.rememberOpenedTask(lockId, forSession: sessionKey)
                 }
             }
-            .onChange(of: s.selectedChat) { _, _ in
-                finishInspecting(inspectedTaskId, in: panelTasks)
+            .onChange(of: s.selectedChat) { oldChat, _ in
+                finishInspecting(inspectedTaskId ?? oldChat, in: panelTasks)
                 inspectedTaskId = nil
                 showLiveApp = false
                 keepUnreadIds.removeAll()
             }
+            .onDisappear { finishInspecting(inspectedTaskId ?? s.selectedChat, in: panelTasks) }
             .onChange(of: subRailOpen) { _, isOpen in
                 if !isOpen { finishInspecting(inspectedTaskId, in: panelTasks) }
             }
@@ -293,6 +294,51 @@ private final class DropForwardingWebView: WKWebView {
             || board.canReadObject(forClasses: [NSFilePromiseReceiver.self, NSImage.self], options: nil)
             || board.availableType(from: Self.dropImageTypes) != nil
     }
+    private static func mimeType(for url: URL) -> String {
+        switch url.pathExtension.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "svg": return "image/svg+xml"
+        case "pdf": return "application/pdf"
+        case "txt", "md": return "text/plain"
+        default: return UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        }
+    }
+    private static func payloadForFile(_ url: URL) -> [String: Any]? {
+        guard let raw = try? Data(contentsOf: url), !raw.isEmpty, raw.count <= 12 * 1024 * 1024 else { return nil }
+        let ext = url.pathExtension.lowercased()
+        let (data, mime): (Data, String) = {
+            if ext == "heic" || ext == "tiff" || ext == "tif",
+               let img = NSImage(data: raw), let tiff = img.tiffRepresentation,
+               let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
+                return (png, "image/png")
+            }
+            return (raw, mimeType(for: url))
+        }()
+        return ["name": url.lastPathComponent, "mime": mime, "size": data.count, "dataUrl": "data:\(mime);base64,\(data.base64EncodedString())"]
+    }
+    private func routeDroppedFiles(_ files: [URL]) {
+        guard !files.isEmpty else { return }
+        let fallback = onDropFile
+        let probe = "Boolean(window.__hiveOnDrop || document.documentElement?.dataset?.hiveDropTarget === '1' || document.querySelector('[contenteditable=\"true\"],input[type=\"file\"],[data-hive-drop-target]'))"
+        evaluateJavaScript(probe) { [weak self] val, _ in
+            let pageHandles = (val as? Bool) ?? ((val as? NSNumber)?.boolValue ?? false)
+            guard let self, pageHandles else {
+                for u in files { fallback?(u) }
+                return
+            }
+            let items = files.compactMap(Self.payloadForFile)
+            guard !items.isEmpty, let jsArr = safeJSONString(items) else {
+                for u in files { fallback?(u) }
+                return
+            }
+            let js = "(()=>{const fs=\(jsArr);if(typeof window.__hiveOnDrop==='function'){try{if(window.__hiveOnDrop(fs)!==false)return true;}catch{}}window.dispatchEvent(new CustomEvent('hive:drop',{detail:{files:fs}}));return true;})()"
+            self.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         canAttach(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender)
     }
@@ -303,18 +349,17 @@ private final class DropForwardingWebView: WKWebView {
         canAttach(sender.draggingPasteboard) || super.prepareForDragOperation(sender)
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let onDropFile else { return super.performDragOperation(sender) }
+        guard onDropFile != nil else { return super.performDragOperation(sender) }
         let board = sender.draggingPasteboard
         if let urls = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.filter({ !$0.hasDirectoryPath }), !urls.isEmpty {
-            var any = false
-            for u in urls { if let saved = try? ChatAttachments.copy(u) { onDropFile(saved); any = true } }
-            if any { return true }
+            let saved = urls.compactMap { try? ChatAttachments.copy($0) }
+            if !saved.isEmpty { routeDroppedFiles(saved); return true }
         }
-        if ChatAttachments.receivePromises(board, attach: onDropFile, failed: { IdeStore.shared.statusNote = "Couldn't read dropped file" }) { return true }
-        if let png = board.data(forType: .png), !png.isEmpty, let saved = try? ChatAttachments.save(png, extension: "png") { onDropFile(saved); return true }
-        if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty, let saved = try? ChatAttachments.save(jpg, extension: "jpg") { onDropFile(saved); return true }
+        if ChatAttachments.receivePromises(board, attach: { [weak self] u in self?.routeDroppedFiles([u]) }, failed: { IdeStore.shared.statusNote = "Couldn't read dropped file" }) { return true }
+        if let png = board.data(forType: .png), !png.isEmpty, let saved = try? ChatAttachments.save(png, extension: "png") { routeDroppedFiles([saved]); return true }
+        if let jpg = board.data(forType: NSPasteboard.PasteboardType("public.jpeg")), !jpg.isEmpty, let saved = try? ChatAttachments.save(jpg, extension: "jpg") { routeDroppedFiles([saved]); return true }
         if let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]), let saved = try? ChatAttachments.save(png, extension: "png") {
-            onDropFile(saved); return true
+            routeDroppedFiles([saved]); return true
         }
         return super.performDragOperation(sender)
     }

@@ -1,5 +1,5 @@
 // Browser node worker: registers browser_* tools, executes agent tool calls, and applies site rules on page load.
-import { api, conf, joinLocal, joinTicket, reconnectLocal } from './hive.js';
+import { api, badgeAgentPage, conf, HIVE_FAVICON_HREF, joinLocal, joinTicket, reconnectLocal, unbadgeAgentPage } from './hive.js';
 
 const str = (d) => ({ type: 'string', description: d }), num = (d) => ({ type: 'number', description: d });
 const tool = (name, description, properties, required, extra) => ({ name, description, inputSchema: { type: 'object', properties, required }, ...extra });
@@ -117,10 +117,11 @@ async function captureVisible(t, required) {
 }
 
 const agentTabs = new Map();
-const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set();
+const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set(), controlledTabs = new Set(), lastMarkMeta = new Map();
 const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, MAX_TABS_PER_TASK = 4;
 let agentTabsLoaded = false, lastReapPoll = 0, reaping = false;
 const hasNativeTabGroups = () => typeof chrome.tabs?.group === 'function' && typeof chrome.tabGroups?.update === 'function';
+const isHiveFaviconUrl = (u) => typeof u === 'string' && (u === HIVE_FAVICON_HREF || (u.startsWith('data:image/svg+xml') && u.includes('%235b9bf8')));
 const cleanLabel = (v) => String(v || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent';
 const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)/i)?.[1]?.toLowerCase() || '';
 const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
@@ -130,7 +131,7 @@ const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
   : { label: cleanLabel(v), taskId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
 const isActiveAgentTab = (id) => { const m = agentTabs.get(id); return Boolean(m && !m.takenOver); };
 const isOwnerActiveTab = (cur) => Boolean(cur?.active);
-const dropAgentTab = (id) => { if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
+const dropAgentTab = (id) => { controlledTabs.delete(id); lastMarkMeta.delete(id); if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
 const syncAgentBadge = () => {
   let n = 0; for (const m of agentTabs.values()) if (!m.takenOver) n++;
   chrome.action?.setBadgeText?.({ text: n ? String(n) : '' })?.catch?.(() => {});
@@ -167,14 +168,18 @@ const touchAgentTab = (tabId, taskId = 0) => {
 };
 async function ensureHiveTabGroup(tabId, windowId) {
   if (!tabId || !hasNativeTabGroups()) return null;
-  const tab = windowId == null ? await chrome.tabs?.get?.(tabId)?.catch?.(() => null) : null;
+  const tab = await chrome.tabs?.get?.(tabId)?.catch?.(() => null);
   const wid = windowId ?? tab?.windowId, key = wid ?? 'default';
   const task = (groupLocks.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
     try {
       const existing = typeof chrome.tabGroups.query === 'function' ? (await chrome.tabGroups.query(wid != null ? { windowId: wid, title: 'Hive' } : { title: 'Hive' }).catch(() => []))?.[0] : null;
       const cand = existing?.id ?? (wid != null ? hiveGroupIds.get(wid) : undefined);
       if (cand != null) {
-        if (tab?.groupId === cand) { if (wid != null) hiveGroupIds.set(wid, cand); return cand; }
+        if (tab?.groupId === cand) {
+          if (wid != null) hiveGroupIds.set(wid, cand);
+          if (existing && (existing.color !== 'blue' || existing.title !== 'Hive')) await chrome.tabGroups.update(cand, { title: 'Hive', color: 'blue', collapsed: false }).catch(() => {});
+          return cand;
+        }
         try {
           const gid = (await chrome.tabs.group({ groupId: cand, tabIds: [tabId] })) ?? cand;
           if (wid != null) hiveGroupIds.set(wid, gid);
@@ -191,13 +196,34 @@ async function ensureHiveTabGroup(tabId, windowId) {
   groupLocks.set(key, task); task.finally(() => { if (groupLocks.get(key) === task) groupLocks.delete(key); });
   return task;
 }
-async function createBackgroundTab(url) {
+async function moveAdjacentToAgentTabs(tabId, windowId) {
+  if (!tabId || typeof chrome.tabs?.move !== 'function') return;
+  try {
+    let targetIndex = -1;
+    if (typeof chrome.tabs?.query === 'function') {
+      const list = (await chrome.tabs.query(windowId != null ? { windowId } : {}).catch(() => null)) || [];
+      let curIdx = null, maxAgentIdx = -1;
+      for (const t of list) {
+        if (typeof t?.index !== 'number' || !Number.isFinite(t.index)) continue;
+        if (t.id === tabId) { curIdx = t.index; continue; }
+        if (isActiveAgentTab(t.id) && t.index > maxAgentIdx) maxAgentIdx = t.index;
+      }
+      if (maxAgentIdx >= 0) targetIndex = curIdx != null && curIdx <= maxAgentIdx ? maxAgentIdx : maxAgentIdx + 1;
+    }
+    await chrome.tabs.move(tabId, { index: targetIndex });
+  } catch {}
+}
+async function createBackgroundTab(url, metaPatch = null) {
   const wins = await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null);
   const target = wins?.find((w) => w.state !== 'fullscreen') || wins?.[0];
   const tab = await chrome.tabs.create(target?.id != null ? { url, active: false, windowId: target.id } : { url, active: false });
-  const grouped = hasNativeTabGroups();
-  if (!grouped && tab?.id != null) await chrome.tabs?.move?.(tab.id, { index: -1 })?.catch?.(() => {});
-  return { tab, grouped, windowId: tab?.windowId ?? target?.id };
+  const grouped = hasNativeTabGroups(), wid = tab?.windowId ?? target?.id;
+  if (tab?.id != null) {
+    if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped });
+    if (grouped) await ensureHiveTabGroup(tab.id, wid);
+    else await moveAdjacentToAgentTabs(tab.id, wid);
+  }
+  return { tab, grouped, windowId: wid };
 }
 async function ensureControlGroup(tabId, taskId = 0) {
   const id = Number(tabId); if (!id || takenOverTabs.has(id)) return;
@@ -209,10 +235,10 @@ async function ensureControlGroup(tabId, taskId = 0) {
     if (hasNativeTabGroups()) { const gid = await ensureHiveTabGroup(id); if (gid != null && !m.grouped) { m.grouped = true; syncAgentTabs(); } }
     return;
   }
-  if (!hasNativeTabGroups()) return;
   const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null); if (!cur || cur.active) return;
-  const gid = await ensureHiveTabGroup(id, cur.windowId);
-  if (gid != null) await markAgentTab(id, 'Hive Agent', { windowId: cur.windowId, grouped: true, skipGroup: true }).catch(() => {});
+  controlledTabs.add(id);
+  const gid = hasNativeTabGroups() ? await ensureHiveTabGroup(id, cur.windowId) : null;
+  await markAgentTab(id, 'Hive Agent', { windowId: cur.windowId, grouped: gid != null, skipGroup: true }).catch(() => {});
 }
 chrome.tabs?.onRemoved?.addListener?.((id) => {
   takenOverTabs.delete(id);
@@ -224,97 +250,58 @@ chrome.tabs?.onCreated?.addListener?.(async (t) => {
   if (!t?.id || !t.openerTabId) return;
   await loadAgentTabs(); const p = agentTabs.get(t.openerTabId); if (!p || p.takenOver) return;
   const grouped = hasNativeTabGroups();
-  if (!grouped) await chrome.tabs?.move?.(t.id, { index: -1 })?.catch?.(() => {});
   trackAgentTab(t.id, { label: p.label, taskId: p.taskId, keepOpen: p.keepOpen, grouped });
+  if (!grouped) await moveAdjacentToAgentTabs(t.id, t.windowId);
   markAgentTab(t.id, p.label, { windowId: t.windowId, grouped }).catch(() => {});
 });
 chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
-  await loadAgentTabs(); const m = agentTabs.get(id); if (!m || m.takenOver) return;
-  const needTitle = !m.grouped && typeof ch?.title === 'string' && !ch.title.startsWith('● ');
-  if (ch?.status === 'loading' || ch?.status === 'complete' || needTitle) markAgentTab(id, m.label).catch(() => {});
+  await loadAgentTabs();
+  if (takenOverTabs.has(id)) return;
+  const m = agentTabs.get(id);
+  const active = m ? !m.takenOver : controlledTabs.has(id);
+  if (!active) return;
+  const statusHit = ch?.status === 'loading' || ch?.status === 'complete';
+  const titleHit = typeof ch?.title === 'string' && !ch.title.startsWith('● ');
+  const favHit = typeof ch?.favIconUrl === 'string' && ch.favIconUrl !== '' && !isHiveFaviconUrl(ch.favIconUrl);
+  if (!statusHit && !titleHit && !favHit) return;
+  const now = Date.now(), prev = lastMarkMeta.get(id);
+  if (ch?.status !== 'complete' && prev) {
+    if (favHit && !titleHit && !statusHit && prev.fav === ch.favIconUrl && now - prev.at < 1500) return;
+    if (!statusHit && now - prev.at < 200 && (!titleHit || prev.title === ch.title) && (!favHit || prev.fav === ch.favIconUrl)) return;
+  }
+  lastMarkMeta.set(id, {
+    at: now,
+    fav: favHit ? ch.favIconUrl : (ch?.status === 'complete' ? '' : (prev?.fav || '')),
+    title: titleHit ? ch.title : (ch?.status === 'complete' ? '' : (prev?.title || '')),
+  });
+  await markAgentTab(id, m?.label || 'Hive Agent').catch(() => {});
 });
-function badgeAgentPage(label, tabId, grouped = false) {
-  if (window.__hiveAgentTakenOver) return;
-  const clean = String(label || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent', dotTag = '● ', legacyTag = '[Hive] ';
-  const stripTag = (t) => (t?.startsWith(dotTag) ? t.slice(dotTag.length) : t?.startsWith(legacyTag) ? t.slice(legacyTag.length) : t);
-  const favHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
-  const restoreHead = () => {
-    window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
-    document.getElementById?.('__hive_agent_favicon')?.remove?.();
-    for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
-    if (document.title && (document.title.startsWith(dotTag) || document.title.startsWith(legacyTag))) document.title = stripTag(document.title);
-  };
-  let busy = false;
-  const ensureTitle = () => { if (!window.__hiveAgentTakenOver) { const base = stripTag(document.title); if (base) { if (document.title !== dotTag + base) document.title = dotTag + base; } else document.title = `${dotTag}${clean}`; } };
-  const ensureFavicon = () => {
-    if (window.__hiveAgentTakenOver || !document.head) return;
-    let mine = document.getElementById?.('__hive_agent_favicon') || null;
-    for (const l of document.querySelectorAll?.('link[rel~="icon"],link[rel="shortcut icon"],link[rel="mask-icon"]') || []) {
-      if (l === mine) continue;
-      if (!l.getAttribute('data-hive-orig-rel')) l.setAttribute('data-hive-orig-rel', l.getAttribute('rel') || 'icon');
-      l.setAttribute('rel', 'hive-orig-icon');
-    }
-    if (!mine) { mine = document.createElement('link'); mine.id = '__hive_agent_favicon'; mine.setAttribute('rel', 'icon'); mine.setAttribute('type', 'image/svg+xml'); mine.setAttribute('href', favHref); document.head.append(mine); }
-    else if (mine.getAttribute('href') !== favHref || mine.getAttribute('rel') !== 'icon') { mine.setAttribute('rel', 'icon'); mine.setAttribute('href', favHref); }
-  };
-  const apply = () => { if (busy || window.__hiveAgentTakenOver) return; busy = true; try { ensureTitle(); ensureFavicon(); } finally { busy = false; } };
-  const cleanup = () => { window.__hiveAgentTakenOver = true; restoreHead(); for (const id of ['__hive_agent_tab_badge', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.(); };
-  window.__hiveAgentCleanup = cleanup;
-  if (grouped) { restoreHead(); } else {
-    apply();
-    const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
-    if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
-      window.__hiveTabTitleObs?.disconnect?.(); window.__hiveTabTitleObs = new MutationObserver(apply); window.__hiveTabObsTarget = obsTarget;
-      window.__hiveTabTitleObs.observe(obsTarget, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
-    }
-  }
-  const root = document.documentElement; if (!root) return;
-  if (!document.getElementById?.('__hive_agent_style')) { const st = document.createElement('style'); st.id = '__hive_agent_style'; st.textContent = '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}'; (document.head || root).append(st); }
-  if (!document.getElementById?.('__hive_agent_top_bar')) { const bar = document.createElement('div'); bar.id = '__hive_agent_top_bar'; bar.setAttribute('style', 'position:fixed;top:0;left:0;right:0;height:2px;z-index:2147483647;pointer-events:none;background:linear-gradient(90deg,#3b82f6,#5b9bf8,#7ab0ff);box-shadow:0 0 10px rgba(91,155,248,.65),0 1px 4px rgba(91,155,248,.45)'); root.append(bar); }
-  let el = document.getElementById?.('__hive_agent_tab_badge');
-  if (!el) {
-    el = document.createElement('div'); el.id = '__hive_agent_tab_badge';
-    el.setAttribute('style', 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:inline-flex;align-items:center;gap:8px;padding:5px 8px 5px 11px;border-radius:999px;background:rgba(17,19,23,.94);color:#f4f4f6;border:1px solid rgba(91,155,248,.42);box-shadow:0 8px 24px rgba(0,0,0,.5);font:500 12px/1 Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)');
-    const dot = document.createElement('span'); dot.setAttribute('style', 'width:7px;height:7px;border-radius:50%;background:#5b9bf8;flex:none;animation:__hivePulse 1.8s ease-in-out infinite');
-    const txt = document.createElement('span'); txt.className = '__hive_lbl'; txt.setAttribute('style', 'max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap');
-    const take = document.createElement('button'); take.type = 'button'; take.className = '__hive_takeover'; take.textContent = 'Take over';
-    take.setAttribute('title', 'Keep this tab and stop Hive from controlling or auto-closing it');
-    take.setAttribute('style', 'border:1px solid rgba(91,155,248,.4);background:rgba(91,155,248,.14);color:#7ab0ff;border-radius:999px;padding:3px 9px;font:600 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
-    take.onclick = () => { cleanup(); chrome.runtime?.sendMessage?.({ hiveAgentTab: 'takeover', tabId })?.catch?.(() => {}); };
-    const close = document.createElement('button'); close.type = 'button'; close.className = '__hive_close'; close.textContent = 'Close';
-    close.setAttribute('aria-label', 'Close agent tab');
-    close.setAttribute('style', 'border:0;background:transparent;color:#a1a1aa;border-radius:999px;padding:3px 6px;font:500 11px/1.2 inherit;cursor:pointer;white-space:nowrap');
-    close.onclick = () => { chrome.runtime?.sendMessage?.({ hiveAgentTab: 'close', tabId })?.catch?.(() => {}); };
-    el.append(dot, txt, take, close); root.append(el);
-  }
-  const lbl = el.querySelector?.('.__hive_lbl'); if (lbl) lbl.textContent = clean && clean !== 'Hive Agent' ? `Hive: ${clean}` : 'Hive Agent';
-}
-function unbadgeAgentPage() {
-  if (typeof window.__hiveAgentCleanup === 'function') { window.__hiveAgentCleanup(); return; }
-  window.__hiveAgentTakenOver = true; window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
-  for (const id of ['__hive_agent_tab_badge', '__hive_agent_top_bar', '__hive_agent_style', '__hive_agent_favicon']) document.getElementById?.(id)?.remove?.();
-  for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
-  if (document.title?.startsWith('● ')) document.title = document.title.slice(2);
-  else if (document.title?.startsWith('[Hive] ')) document.title = document.title.slice(7);
-}
 async function markAgentTab(tabId, label, opts = {}) {
-  if (!tabId) return;
+  if (!tabId || takenOverTabs.has(tabId)) return;
   const meta = agentTabs.get(tabId); if (meta?.takenOver) return;
   const lbl = cleanLabel(label || meta?.label);
   let grouped = Boolean(opts.grouped && hasNativeTabGroups());
   if (hasNativeTabGroups() && !opts.skipGroup) grouped = (await ensureHiveTabGroup(tabId, opts.windowId)) != null;
+  if (takenOverTabs.has(tabId) || agentTabs.get(tabId)?.takenOver) return;
   if (meta && meta.grouped !== grouped) { meta.grouped = grouped; syncAgentTabs(); }
   if (chrome.scripting?.insertCSS) Promise.resolve(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' })).catch(() => {});
   if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped] })).catch(() => {});
 }
-async function takeoverAgentTab(tabId) {
+async function releaseAgentTab(tabId, { markTakenOver = true } = {}) {
   await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
-  takenOverTabs.add(id);
-  const m = agentTabs.get(id); if (m) { m.takenOver = true; syncAgentTabs(); }
+  controlledTabs.delete(id); lastMarkMeta.delete(id);
+  if (markTakenOver) takenOverTabs.add(id);
+  const m = agentTabs.get(id);
+  if (m) {
+    if (markTakenOver) m.takenOver = true;
+    if (![...agentTabs.values()].some((x) => !x.takenOver)) hiveGroupIds.clear();
+    syncAgentTabs();
+  }
   await chrome.tabs?.ungroup?.([id])?.catch?.(() => {});
   if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId: id }, func: unbadgeAgentPage })).catch(() => {});
   return Boolean(m);
 }
+const takeoverAgentTab = (tabId) => releaseAgentTab(tabId, { markTakenOver: true });
 async function closeAgentTabByUser(tabId) {
   await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
   await chrome.tabs.remove(id).catch(() => {});
@@ -350,7 +337,7 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
   if (reaping) return []; reaping = true;
   try {
     await loadAgentTabs();
-    const entries = [...agentTabs.entries()].filter(([, m]) => !m.takenOver && !m.keepOpen);
+    const entries = [...agentTabs.entries()].filter(([, m]) => !m.takenOver);
     if (!entries.length) return [];
     let working = null;
     if ((c || fetchWorking) && (force || now - lastReapPoll >= REAP_INTERVAL_MS)) {
@@ -361,11 +348,16 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
     }
     const closed = []; let dirty = false;
     for (const [id, meta] of entries) {
-      let shouldClose = now - (meta.lastUsedAt || meta.createdAt || 0) > IDLE_TAB_TTL_MS;
-      if (!shouldClose && working) {
-        if (meta.taskId > 0) { if (!working.some((t) => Number(t?.id) === meta.taskId)) shouldClose = true; }
-        else if (meta.label && meta.label !== 'Hive Agent') { const hit = working.find((t) => taskMatchesLabel(t, meta.label)); if (hit?.id) { meta.taskId = Number(hit.id); dirty = true; } else shouldClose = true; }
+      let taskDone = false;
+      if (working) {
+        if (meta.taskId > 0) { if (!working.some((t) => Number(t?.id) === meta.taskId)) taskDone = true; }
+        else if (meta.label && meta.label !== 'Hive Agent') { const hit = working.find((t) => taskMatchesLabel(t, meta.label)); if (hit?.id) { meta.taskId = Number(hit.id); dirty = true; } else taskDone = true; }
       }
+      if (meta.keepOpen) {
+        if (taskDone) await releaseAgentTab(id, { markTakenOver: true });
+        continue;
+      }
+      const shouldClose = taskDone || now - (meta.lastUsedAt || meta.createdAt || 0) > IDLE_TAB_TTL_MS;
       if (!shouldClose) { if (typeof chrome.tabs?.get === 'function' && !(await chrome.tabs.get(id).catch(() => null))) { dropAgentTab(id); dirty = true; } continue; }
       await chrome.tabs.remove(id).catch(() => {}); if (dropAgentTab(id)) { closed.push(id); dirty = true; }
     }
@@ -383,9 +375,8 @@ const RUN = {
     const label = cleanLabel(_owner_label), tid = Number(_task_id || task_id || taskId || 0) || 0, keepOpen = Boolean(keep_open);
     let openWinId, openGrouped = false;
     const bgCreate = async () => {
-      const res = await createBackgroundTab(url);
+      const res = await createBackgroundTab(url, { label, taskId: tid, keepOpen });
       openWinId = res.windowId; openGrouped = res.grouped;
-      if (res.tab?.id) trackAgentTab(res.tab.id, { label, taskId: tid, keepOpen, grouped: res.grouped });
       return res.tab;
     };
     let t;
@@ -690,7 +681,10 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => 
 const pageJs = async ({ tabId, frameId, url }) => {
   if (frameId) return;
   await loadAgentTabs();
-  const m = agentTabs.get(tabId); if (m && !m.takenOver) markAgentTab(tabId, m.label).catch(() => {});
+  if (!takenOverTabs.has(tabId)) {
+    const m = agentTabs.get(tabId);
+    if ((m && !m.takenOver) || (!m && controlledTabs.has(tabId))) markAgentTab(tabId, m?.label || 'Hive Agent').catch(() => {});
+  }
   for (const { js } of await pageCode(url)) if (js) runJs(tabId, js).catch((e) => console.warn('Hive rule:', e.message));
 };
 chrome.webNavigation.onCompleted.addListener(pageJs);

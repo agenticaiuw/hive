@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Hive desktop node & native IDE: runs macOS/Windows tools, menu bar + native IDE, and AI harness hooks/MCP.
 mod app_gen;
+#[path = "harness/checkpoints.rs"]
+pub mod checkpoints;
 mod harness;
 mod rootd;
 #[cfg(target_os = "macos")]
@@ -206,6 +208,10 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
+        Some("checkpoint") => match checkpoints::cli(&args[1..]) {
+            Ok(out) => if !out.is_empty() { println!("{out}"); },
+            Err(e) => fail(e),
+        },
         Some("check-bloat") => {
             let folder = std::env::current_dir().unwrap_or_else(|e| fail(e.to_string()));
             if let Some(reason) = hive_protocol::rules::bloat_report_staged(&folder.to_string_lossy()) { fail(reason); }
@@ -401,7 +407,7 @@ fn main() {
                 }
             }
         }
-        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
+        _ => fail("usage: hive [daemon [--background]] | hive local-start | hive doctor | hive join <ticket> | hive hook | hive mcp | hive checkpoint <snap|list|diff|restore> | hive detect | hive connect [claude|codex|antigravity|cursor|all]".into()),
     }
 }
 

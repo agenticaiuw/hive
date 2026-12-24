@@ -4,17 +4,18 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 const code = f => readFileSync(`${__dirname}/${f}`, 'utf8');
+const hiveSrc = code('hive.js').replace(/^export /gm, '');
+const hivePageFns = vm.runInNewContext(`${hiveSrc}\n({ HIVE_FAVICON_HREF, badgeAgentPage, unbadgeAgentPage })`, { URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, navigator: {}, chrome: { storage: { local: { get: async () => ({}), set: async () => {} } } } });
 const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
 const clipSrc = 'function clipPage(' + code('worker.js').split('function clipPage(')[1].split('try { chrome.contextMenus')[0];
-const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout });
+const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout, ...hivePageFns });
 const clipCtx = (chrome, api) => vm.runInNewContext(`const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;\nconst conf = async () => (await chrome.storage.local.get('hive')).hive;\n${clipSrc}\n({ clipPage, saveIdeaClip, flushIdeaQueue })`, { chrome, api, URL });
 const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
-const hiveSrc = code('hive.js').replace(/^export /gm, '');
 function hive({ fetch } = {}) {
   const stored = {};
-  const lib = vm.runInNewContext(`${hiveSrc}\n({ LOCAL, api, directFetch, parseTicket, serverLabel, joinTicket, joinLocal, reconnectLocal })`, {
+  const lib = vm.runInNewContext(`${hiveSrc}\n({ LOCAL, api, directFetch, parseTicket, serverLabel, joinTicket, joinLocal, reconnectLocal, HIVE_FAVICON_HREF, badgeAgentPage, unbadgeAgentPage })`, {
     URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, fetch,
     navigator: { userAgent: 'Chrome', userAgentData: { brands: [{ brand: 'Google Chrome' }] } },
     chrome: {
@@ -398,9 +399,9 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
     };
   }
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, markAgentTab, ensureHiveTabGroup, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
     {
-      api,
+      api, ...hivePageFns,
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
         storage, windows: windowsApi, tabs: tabsApi, ...(tabGroupsApi ? { tabGroups: tabGroupsApi } : {}),
@@ -440,8 +441,9 @@ test('browser_open never hijacks owner active/unowned tabs, uses obsidian blue b
   assert.doesNotMatch(workerCode, /Save to Hive Ideas/); assert.doesNotMatch(code('manifest.json'), /Save to Hive Ideas/); assert.doesNotMatch(code('hive.js'), /Hive → Devices/);
 });
 
-test('SPA title/favicon MutationObserver resists overwrites when ungrouped (clean ● dot), omits title prefix when grouped, and Take over / Close act cleanly', async () => {
+test('SPA title/favicon MutationObserver resists YouTube/X-style overwrites consistently (grouped & ungrouped), renders viewport border, and cleans up on Take over', async () => {
   const { ctx } = makeAgentTabHarness();
+  assert.ok(!/#(?:d99a26|f0b43a)|rgba\(240,\s*180,\s*58|color:\s*['"]yellow['"]/i.test(code('hive.js')), 'hive.js must use #5b9bf8 obsidian blue with zero yellow accents');
   const makePageDom = (title) => {
     const makeEl = (tag) => {
       const attrs = {};
@@ -459,8 +461,10 @@ test('SPA title/favicon MutationObserver resists overwrites when ungrouped (clea
         },
       };
     };
-    const head = makeEl('head'), root = makeEl('html'), origIcon = makeEl('link');
-    origIcon.setAttribute('rel', 'icon'); origIcon.setAttribute('href', 'https://mail.example/orig.ico'); head.append(origIcon); root.append(head);
+    const head = makeEl('head'), root = makeEl('html'), origIcon = makeEl('link'), appleIcon = makeEl('link');
+    origIcon.setAttribute('rel', 'icon'); origIcon.setAttribute('href', 'https://video.example/orig.ico');
+    appleIcon.setAttribute('rel', 'apple-touch-icon'); appleIcon.setAttribute('href', 'https://video.example/touch.png');
+    head.append(origIcon, appleIcon); root.append(head);
     const allNodes = (n, out = []) => { for (const c of n.childNodes || []) { out.push(c); allNodes(c, out); } return out; };
     const doc = {
       title, head, documentElement: root,
@@ -469,53 +473,84 @@ test('SPA title/favicon MutationObserver resists overwrites when ungrouped (clea
       querySelector: () => null,
       querySelectorAll: (sel) => allNodes(root).filter((n) => {
         if (sel.includes('data-hive-orig-rel')) return n.tagName === 'LINK' && n.getAttribute('data-hive-orig-rel') != null;
-        if (sel.includes('link[rel~="icon"]')) return n.tagName === 'LINK' && /\bicon\b|shortcut icon|mask-icon/.test(n.getAttribute('rel') || '');
+        if (sel.includes('link[rel~="icon"]')) return n.tagName === 'LINK' && /icon/i.test(n.getAttribute('rel') || '');
         return false;
       }),
     };
-    return { doc, head, origIcon, makeEl };
+    return { doc, head, origIcon, appleIcon, makeEl };
   };
-  // 1. Ungrouped fallback in a mixed window: uses clean '● ' marker (no '[Hive] ' spam) + blue favicon + bar + pill.
-  const { doc, head, origIcon, makeEl } = makePageDom('Inbox (3)');
-  const sent = []; let obsCb = null, obsDisconnected = false, obsTarget = null;
-  class FakeObserver { constructor(cb) { obsCb = cb; } observe(t) { obsTarget = t; } disconnect() { obsDisconnected = true; } }
+  // 1. Ungrouped (Safari) YouTube/X SPA simulation: blue-hexagon favicon + ● prefix + viewport border frame + pill + idempotent MutationObserver.
+  const { doc, head, origIcon, appleIcon, makeEl } = makePageDom('Playlists - YouTube');
+  const sent = []; let obsCb = null, obsDisconnected = false, obsTarget = null, obsCount = 0, takeRecordsCalls = 0;
+  class FakeObserver {
+    constructor(cb) { obsCb = cb; obsCount++; }
+    observe(t) { obsTarget = t; }
+    takeRecords() { takeRecordsCalls++; return []; }
+    disconnect() { obsDisconnected = true; }
+  }
+  const win = {};
   vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Safari Sweep', 200, false)`, {
-    window: {}, document: doc, MutationObserver: FakeObserver,
+    window: win, document: doc, MutationObserver: FakeObserver, setTimeout, clearTimeout,
     chrome: { runtime: { sendMessage: async (m) => { sent.push(m); } } },
   });
-  assert.equal(doc.title, '● Inbox (3)'); assert.ok(!doc.title.includes('[Hive]')); assert.equal(obsTarget, head);
+  // Re-running badgeAgentPage is idempotent (must not spawn duplicate MutationObservers).
+  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Safari Sweep', 200, false)`, {
+    window: win, document: doc, MutationObserver: FakeObserver, setTimeout, clearTimeout,
+    chrome: { runtime: { sendMessage: async (m) => { sent.push(m); } } },
+  });
+  assert.equal(obsCount, 1, 'MutationObserver installation must be idempotent');
+  assert.equal(doc.title, '● Playlists - YouTube'); assert.ok(!doc.title.includes('[Hive]')); assert.equal(obsTarget, head);
   assert.equal(origIcon.getAttribute('rel'), 'hive-orig-icon');
+  assert.equal(appleIcon.getAttribute('rel'), 'hive-orig-icon');
   const hiveFav = doc.getElementById('__hive_agent_favicon');
-  assert.ok(hiveFav && hiveFav.getAttribute('href').includes('%235b9bf8'), 'must inject crisp blue SVG Hive favicon');
-  const topBar = doc.getElementById('__hive_agent_top_bar'), pill = doc.getElementById('__hive_agent_tab_badge');
+  assert.ok(hiveFav && hiveFav.getAttribute('href') === ctx.HIVE_FAVICON_HREF, 'must inject consistent blue-hexagon SVG Hive favicon');
+  const frame = doc.getElementById('__hive_agent_viewport_frame'), topBar = doc.getElementById('__hive_agent_top_bar'), pill = doc.getElementById('__hive_agent_tab_badge');
+  assert.ok(frame && frame.getAttribute('style').includes('inset:0') && frame.getAttribute('style').includes('rgba(91,155,248,0.72)') && frame.getAttribute('style').includes('z-index:2147483646'));
   assert.ok(topBar && topBar.getAttribute('style').includes('height:2px') && topBar.getAttribute('style').includes('#5b9bf8'));
   assert.ok(pill && pill.getAttribute('style').includes('rgba(17,19,23,.94)') && !pill.getAttribute('style').includes('f0b43a'));
   assert.equal(pill.querySelector('.__hive_lbl').textContent, 'Hive: Safari Sweep');
-  // Simulate SPA overwriting title and injecting a new favicon.
-  doc.title = 'Inbox (4) - Mail';
-  const spaIcon = makeEl('link'); spaIcon.setAttribute('rel', 'shortcut icon'); spaIcon.setAttribute('href', '/unread4.ico'); head.append(spaIcon);
-  obsCb();
-  assert.equal(doc.title, '● Inbox (4) - Mail'); assert.equal(spaIcon.getAttribute('rel'), 'hive-orig-icon');
+  // Simulate YouTube/X SPA overwriting title, mutating existing icon rel, and injecting a new shortcut icon.
+  doc.title = 'History / X';
+  origIcon.setAttribute('rel', 'icon');
+  const spaIcon = makeEl('link'); spaIcon.setAttribute('rel', 'shortcut icon'); spaIcon.setAttribute('href', '/x-unread.ico'); head.append(spaIcon);
+  obsCb([{ target: spaIcon, addedNodes: [spaIcon], removedNodes: [] }]);
+  assert.equal(doc.title, '● History / X');
+  assert.equal(origIcon.getAttribute('rel'), 'hive-orig-icon');
+  assert.equal(spaIcon.getAttribute('rel'), 'hive-orig-icon');
   assert.equal(doc.getElementById('__hive_agent_favicon').getAttribute('rel'), 'icon');
-  // Close button messages worker; Take over strips all indicators, restores original favicon & title, and opts out.
+  assert.equal(head.childNodes[head.childNodes.length - 1].id, '__hive_agent_favicon', 'Hive favicon moves to end of <head> after neutralizing SPA icons');
+  assert.ok(takeRecordsCalls >= 2, 'apply() must drain self-mutations via takeRecords() to prevent loops');
+  // Close button messages worker; Take over strips viewport frame, pill, bar, favicon, disconnects observer, restores title & icons, and stops restoring on further SPA mutations.
   pill.querySelector('.__hive_close').onclick(); assert.deepEqual(plain(sent[0]), { hiveAgentTab: 'close', tabId: 200 });
   pill.querySelector('.__hive_takeover').onclick(); assert.deepEqual(plain(sent[1]), { hiveAgentTab: 'takeover', tabId: 200 });
-  assert.equal(obsDisconnected, true); assert.equal(doc.title, 'Inbox (4) - Mail');
-  assert.equal(origIcon.getAttribute('rel'), 'icon'); assert.equal(doc.getElementById('__hive_agent_tab_badge'), null);
-  assert.equal(doc.getElementById('__hive_agent_top_bar'), null); assert.equal(doc.getElementById('__hive_agent_favicon'), null);
-  // 2. Cleanly grouped (Chrome Tab Group or Safari agent window): zero title/favicon mutation, keeps blue top bar + pill.
+  assert.equal(obsDisconnected, true); assert.equal(doc.title, 'History / X');
+  assert.equal(origIcon.getAttribute('rel'), 'icon'); assert.equal(appleIcon.getAttribute('rel'), 'apple-touch-icon'); assert.equal(spaIcon.getAttribute('rel'), 'shortcut icon');
+  for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_favicon']) assert.equal(doc.getElementById(id), null);
+  doc.title = 'Subscriptions - YouTube';
+  const postTakeoverIcon = makeEl('link'); postTakeoverIcon.setAttribute('rel', 'icon'); postTakeoverIcon.setAttribute('href', '/yt.ico'); head.append(postTakeoverIcon);
+  obsCb();
+  assert.equal(doc.title, 'Subscriptions - YouTube', 'must stop restoring title after Take over');
+  assert.equal(postTakeoverIcon.getAttribute('rel'), 'icon', 'must stop neutralizing favicons after Take over');
+  // 2. Chrome grouped tab (grouped=true) & external harness (default label): 100% identical blue-hexagon favicon, ● prefix, MutationObserver, viewport frame, and pill.
   const gPage = makePageDom('Pull Requests');
-  let gObserved = false;
-  class NoObs { observe() { gObserved = true; } disconnect() {} }
-  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('Code Review', 201, true)`, {
-    window: {}, document: gPage.doc, MutationObserver: NoObs,
+  let gObserved = false, gObsCb = null, gDisconnected = false;
+  class GroupObs { constructor(cb) { gObsCb = cb; } observe() { gObserved = true; } takeRecords() { return []; } disconnect() { gDisconnected = true; } }
+  const gWin = {};
+  vm.runInNewContext(`(${ctx.badgeAgentPage.toString()})('', 201, true)`, {
+    window: gWin, document: gPage.doc, MutationObserver: GroupObs, setTimeout, clearTimeout,
     chrome: { runtime: { sendMessage: async () => {} } },
   });
-  assert.equal(gPage.doc.title, 'Pull Requests');
-  assert.equal(gPage.origIcon.getAttribute('rel'), 'icon');
-  assert.equal(gPage.doc.getElementById('__hive_agent_favicon'), null);
-  assert.equal(gObserved, false);
-  assert.ok(gPage.doc.getElementById('__hive_agent_top_bar') && gPage.doc.getElementById('__hive_agent_tab_badge'));
+  assert.equal(gPage.doc.title, '● Pull Requests');
+  assert.equal(gPage.origIcon.getAttribute('rel'), 'hive-orig-icon');
+  assert.equal(gPage.doc.getElementById('__hive_agent_favicon')?.getAttribute('href'), ctx.HIVE_FAVICON_HREF);
+  assert.equal(gObserved, true);
+  assert.ok(gPage.doc.getElementById('__hive_agent_viewport_frame') && gPage.doc.getElementById('__hive_agent_top_bar') && gPage.doc.getElementById('__hive_agent_tab_badge'));
+  assert.equal(gPage.doc.getElementById('__hive_agent_tab_badge').querySelector('.__hive_lbl').textContent, 'Hive Agent');
+  gPage.doc.title = 'Pull Requests · Updated'; gObsCb();
+  assert.equal(gPage.doc.title, '● Pull Requests · Updated');
+  vm.runInNewContext(`(${ctx.unbadgeAgentPage.toString()})()`, { window: gWin, document: gPage.doc, clearTimeout });
+  assert.equal(gDisconnected, true); assert.equal(gPage.doc.title, 'Pull Requests · Updated');
+  assert.equal(gPage.origIcon.getAttribute('rel'), 'icon'); assert.equal(gPage.doc.getElementById('__hive_agent_viewport_frame'), null);
 });
 
 test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on tabs.onUpdated, opt out on Take over, and auto-close on completion & 3m idle TTL', async () => {
@@ -527,10 +562,14 @@ test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on ta
   // 2. Child tab spawned via target="_blank" / openerTabId inherits task tracking and gets badged.
   h.tabs.set(205, { id: 205, windowId: 1, active: false, status: 'loading', title: 'Google Drive', url: 'https://drive.google.com/file/1', openerTabId: 200 });
   await h.listeners.created(h.tabs.get(205)); assert.equal(h.ctx.agentTabs.get(205).taskId, 42);
-  // 3. tabs.onUpdated re-injects badge on SPA title overwrite and ignores already-marked titles (no loop).
+  // 3. tabs.onUpdated re-injects badge on SPA title/favIconUrl overwrites & status=complete while ignoring our own ● title / Hive favicon and debouncing stale favIconUrl loops.
   const beforeScripts = h.scriptCalls.length;
   await h.listeners.updated(200, { title: '● Inbox' }); assert.equal(h.scriptCalls.length, beforeScripts);
-  await h.listeners.updated(200, { title: 'Inbox (5)' }); assert.equal(h.scriptCalls.length, beforeScripts + 1);
+  await h.listeners.updated(200, { favIconUrl: h.ctx.HIVE_FAVICON_HREF }); assert.equal(h.scriptCalls.length, beforeScripts);
+  await h.listeners.updated(200, { title: 'Playlists - YouTube' }); assert.equal(h.scriptCalls.length, beforeScripts + 1);
+  await h.listeners.updated(200, { favIconUrl: 'https://video.example/favicon.ico' }); assert.equal(h.scriptCalls.length, beforeScripts + 2);
+  await h.listeners.updated(200, { favIconUrl: 'https://video.example/favicon.ico' }); assert.equal(h.scriptCalls.length, beforeScripts + 2, 'repeated identical favIconUrl must be debounced against loops');
+  await h.listeners.updated(200, { status: 'complete' }); assert.equal(h.scriptCalls.length, beforeScripts + 3);
   // 4. Open a second tab for task 42 and Take it over + keep_open tab + label-only tab (current hive-server format).
   await h.ctx.RUN.browser_open({ url: 'https://discord.com/channels/1', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42 });
   await h.ctx.RUN.browser_open({ url: 'https://docs.example/keep', tab: 0, _owner_label: 'Safari Web & Cloud Delta Swe', _task_id: 42, keep_open: true });
@@ -545,9 +584,10 @@ test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on ta
   const t0 = Date.now();
   const c1 = await h.ctx.reapAgentTabs({}, { now: t0 + 15_000, force: true, fetchWorking: async () => [{ id: 42, title: 'Safari Web & Cloud Delta Sweep', status: 'working' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
   assert.deepEqual(plain(c1), []); assert.equal(h.ctx.agentTabs.get(labelOnlyId).taskId, 77);
-  // 6. Task 42 finishes (done/needs/failed/dropped) -> closes tab 200 & child 205, keeps takenOver (201), keepOpen (202), and active task 77 (203).
+  // 6. Task 42 finishes (done/needs/failed/dropped) -> closes tab 200 & child 205, releases keepOpen (202) cleanly without closing, keeps takenOver (201) and active task 77 (203).
   const c2 = await h.ctx.reapAgentTabs({}, { now: t0 + 30_000, force: true, fetchWorking: async () => [{ id: 42, status: 'needs' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
   assert.deepEqual(plain(c2).sort((a, b) => a - b), [200, 205]); assert.ok(h.tabs.has(discordId) && h.tabs.has(keepId) && h.tabs.has(labelOnlyId));
+  assert.ok(h.scriptCalls.some((c) => c.target?.tabId === keepId && c.func?.name === 'unbadgeAgentPage'), 'finishing a task must unbadge keep_open tabs');
   // 7. Safari restart simulation: fresh worker recovers tabs from local storage (no session storage), browser_read refreshes lastUsedAt, then >3m idle TTL reaps 203!
   const h2 = makeAgentTabHarness({ initialLocal: { hiveAgentTabs: h.localStore.hiveAgentTabs }, hasSession: false });
   for (const [id, url] of [[discordId, 'https://discord.com/channels/1'], [keepId, 'https://docs.example/keep'], [labelOnlyId, 'https://hub.example/tasks']]) h2.tabs.set(id, { id, windowId: 1, active: false, status: 'complete', title: 'T', url });
@@ -566,19 +606,23 @@ test('Chrome/Chromium native tabGroups groups multiple agent tabs and controlled
   const manifest = JSON.parse(code('manifest.json'));
   assert.ok(manifest.permissions.includes('tabGroups'), 'manifest.json must request tabGroups permission');
   const h = makeAgentTabHarness({ nativeTabGroups: true });
-  // Open two agent tabs (concurrently!) -> must share ONE blue "Hive" tab group.
+  // Open two agent tabs (concurrently, one standalone with label + one external harness without label) -> share ONE blue "Hive" tab group and identical badgeAgentPage indicator.
   await Promise.all([
     h.ctx.RUN.browser_open({ url: 'https://alpha.example', tab: 0, _owner_label: 'Research', _task_id: 11 }),
-    h.ctx.RUN.browser_open({ url: 'https://beta.example', tab: 0, _owner_label: 'Research', _task_id: 11 }),
+    h.ctx.RUN.browser_open({ url: 'https://beta.example', tab: 0 }),
   ]);
   assert.equal(h.groups.size, 1, 'concurrent agent opens in same window must share a single Hive group');
   const [gid, group] = [...h.groups.entries()][0];
   assert.deepEqual([group.title, group.color, group.collapsed], ['Hive', 'blue', false]);
   assert.equal(h.tabs.get(200).groupId, gid); assert.equal(h.tabs.get(201).groupId, gid);
   assert.ok(h.groupUpdates.some(([id, p]) => id === gid && p.title === 'Hive' && p.color === 'blue' && p.collapsed === false));
-  // Badge scripts received grouped=true (so no [Hive] title prefix spam!).
   const badgeCalls = h.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
   assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === true), 'natively grouped tabs must pass grouped=true to badgeAgentPage');
+  // Even on grouped Chrome tabs, SPA title/favicon updates re-apply the consistent Hive indicator.
+  const preSpa = h.scriptCalls.length;
+  await h.listeners.updated(200, { title: 'History / X' });
+  await h.listeners.updated(200, { favIconUrl: 'https://social.example/favicon.ico' });
+  assert.equal(h.scriptCalls.length, preSpa + 2);
   // Controlling an existing background tab (102) groups it into the same blue Hive group without making it closable; active owner tab (101) is untouched.
   await h.ctx.RUN.browser_click({ tab: 102, i: 1 });
   assert.equal(h.tabs.get(102).groupId, gid);
@@ -649,7 +693,7 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   vm.runInNewContext(`(${badgeCalls[0].func.toString()})(...args)`, { window: {}, document: doc, chrome: {}, args: badgeCalls[0].args });
   assert.equal(doc.title, '● Docs');
   assert.ok(doc.getElementById('__hive_agent_favicon')?.getAttribute('href')?.includes('%235b9bf8'));
-  assert.ok(doc.getElementById('__hive_agent_top_bar') && doc.getElementById('__hive_agent_tab_badge'));
+  assert.ok(doc.getElementById('__hive_agent_viewport_frame') && doc.getElementById('__hive_agent_top_bar') && doc.getElementById('__hive_agent_tab_badge'));
   // Active tab in ANY window is protected from overwrite/close; inactive agent tab updates & closes cleanly.
   fs.tabs.get(200).active = true;
   await assert.rejects(() => fs.ctx.RUN.browser_close({ tab: 200 }), /Refused to close owner tab/);
@@ -674,6 +718,16 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   assert.deepEqual(plain(multi.moved), [[200, { index: -1 }]]);
   const multiBadge = multi.scriptCalls.find((c) => c.func?.name === 'badgeAgentPage');
   assert.equal(multiBadge.args[2], false);
+  // 3. Safari adjacent tab-strip grouping: when numeric indices exist and owner opens a tab after Agent 1, Agent 2 moves directly next to Agent 1 without stealing focus.
+  const adj = makeAgentTabHarness({ hasSession: false });
+  adj.tabs.get(101).index = 0; adj.tabs.get(102).index = 1;
+  await adj.ctx.RUN.browser_open({ url: 'https://agent1.example', tab: 0, _owner_label: 'Sweep', _task_id: 23 });
+  adj.tabs.get(200).index = 2;
+  adj.tabs.set(103, { id: 103, windowId: 1, index: 3, active: false, status: 'complete', title: 'Owner Later Tab', url: 'https://owner.example' });
+  await adj.ctx.RUN.browser_open({ url: 'https://agent2.example', tab: 0, _owner_label: 'Sweep', _task_id: 23 });
+  assert.deepEqual(plain(adj.moved), [[200, { index: -1 }], [201, { index: 3 }]], 'second Safari agent tab must move adjacent to last active Hive agent tab (index 2 -> 3)');
+  assert.equal(adj.tabs.get(101).active, true);
+  assert.equal(adj.tabs.get(201).active, false);
 });
 
 test('auto-close cleanup closes task tabs via closeAllAgentTabs without closing taken-over user tabs or touching windows', async () => {

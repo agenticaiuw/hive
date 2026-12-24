@@ -337,7 +337,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
             let title = s(&item["title"]).trim().to_string();
             if title.is_empty() { continue; }
             let mut m = item.clone();
-            for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "replaces", "depends_on", "assignee", "due_at", "estimated_mins"] {
+            for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "session", "replaces", "depends_on", "assignee", "due_at", "estimated_mins", "writes", "reads"] {
                 if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); }
             }
             if m["quote"].is_null() { m["quote"] = json!(title.clone()); }

@@ -9,12 +9,7 @@ impl Hive {
     pub fn mcp(self: &Arc<Self>, token: &str, m: &Value) -> Result<Option<Value>, String> {
         let agent = self.mcp.lock().unwrap().get(token).copied().ok_or("no such agent")?;
         if agent == 0 {
-            return Ok(hive_protocol::mcp::answer(
-                m,
-                "",
-                || tools::orchestrator().iter().map(tools::for_mcp).collect(),
-                |n, a| self.run_orchestrator_tool(n, a),
-            ));
+            return Ok(hive_protocol::mcp::answer(m, "", || tools::orchestrator().iter().map(tools::for_mcp).collect(), |n, a| self.run_orchestrator_tool(n, a)));
         }
         let task = self.db.get("select t.* from agents a join tasks t on t.id=a.task_id where a.id=?", args!(agent)).unwrap_or(json!({}));
         let tid = task["id"].as_i64().unwrap_or(0);
@@ -32,24 +27,14 @@ impl Hive {
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
-            if name != "end_turn" {
-                return self.run_tool(name, a, agent, tid);
-            }
-            if !a["done"].is_boolean() {
-                return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]);
-            }
+            if name != "end_turn" { return self.run_tool(name, a, agent, tid); }
+            if !a["done"].is_boolean() { return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]); }
             if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
             let st = s(&a["session_title"]);
-            if !st.trim().is_empty() && tid > 0 {
-                ops::refine_initial_session_title(self, tid, &st);
-            }
-            self.last.lock().unwrap().insert(
-                agent,
-                json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"human_required":a["human_required"]})
-                    .to_string(),
-            );
+            if !st.trim().is_empty() && tid > 0 { ops::refine_initial_session_title(self, tid, &st); }
+            self.last.lock().unwrap().insert(agent, json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"human_required":a["human_required"]}).to_string());
             (true, "Recorded. End your turn now.".into(), vec![])
         }))
     }
@@ -108,43 +93,24 @@ impl Hive {
     }
     pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
         let (id, kind) = (s(&node["id"]), s(&node["kind"]));
-        if id == PHONE_ID && !hive_phone::connected() {
-            return Err("The iPhone is offline. Open Hive Phone first.".into());
-        }
-        let seen = || {
-            self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).unwrap_or(0)
-        };
-        let here = || {
-            let t = seen();
-            (t >= now() - 90_000).then_some(t)
-        };
+        if id == PHONE_ID && !hive_phone::connected() { return Err("The iPhone is offline. Open Hive Phone first.".into()); }
+        let seen = || self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).unwrap_or(0);
+        let here = || { let t = seen(); (t >= now() - 90_000).then_some(t) };
         if here().is_none() {
             let wait = if seen() >= now() - 300_000 { 30_000 } else { 0 };
             if wait == 0 || self.wait_until(wait, here).is_none() {
-                return Err(format!(
-                    "The owner's {kind} ({}) is offline, so {tool} can't run right now.",
-                    s(&node["name"])
-                ));
+                return Err(format!("The owner's {kind} ({}) is offline, so {tool} can't run right now.", s(&node["name"])));
             }
         }
-        let call = self.db.run(
-            "insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)",
-            args!(id, tool, args.clone(), agent, now()),
-        );
+        let call = self.db.run("insert into calls(node,tool,args,agent_id,at) values(?,?,?,?,?)", args!(id, tool, args.clone(), agent, now()));
         self.bump();
-        let done = self.wait_until(secs * 1000, || {
-            self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"]))
-        });
+        let done = self.wait_until(secs * 1000, || self.db.get("select result from calls where id=? and status='done'", args!(call)).map(|r| s(&r["result"])));
         self.db.run("update calls set args='{}' where id=?", args!(call));
         match done {
             Some(r) => Ok(serde_json::from_str(&r).unwrap_or(json!({ "text": r }))),
             None => {
                 self.db.run("update calls set status='timeout' where id=?", args!(call));
-                Err(if here().is_none() {
-                    format!("The {kind} went offline during {tool}: check, then try again.")
-                } else {
-                    format!("The {kind} didn't answer {tool} within {secs}s.")
-                })
+                Err(if here().is_none() { format!("The {kind} went offline during {tool}: check, then try again.") } else { format!("The {kind} didn't answer {tool} within {secs}s.") })
             }
         }
     }
@@ -205,44 +171,22 @@ impl Hive {
         match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
             Ok(v) => {
                 self.record_evidence(agent, false, &ev_cmd, None);
-                let images: Vec<String> = v["images"]
-                    .as_array()
-                    .map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
+                let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 for img in &images {
                     if let Some((hdr, enc)) = img.split_once(',') {
-                        let ext = match hdr {
-                            "data:image/png;base64" => "png",
-                            "data:image/jpeg;base64" => "jpg",
-                            "data:image/webp;base64" => "webp",
-                            _ => continue,
-                        };
+                        let ext = match hdr { "data:image/png;base64" => "png", "data:image/jpeg;base64" => "jpg", "data:image/webp;base64" => "webp", _ => continue };
                         if let Some(bytes) = b64::decode(enc) {
                             let p = self.save_file(&format!("{name}.{ext}"), &bytes, "agent");
-                            if let Some(fid) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').next())
-                            {
-                                self.log(
-                                    agent,
-                                    task,
-                                    0,
-                                    "image",
-                                    &json!({"url": format!("api/files/{fid}"), "tool": name}).to_string(),
-                                );
+                            if let Some(fid) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split('-').next()) {
+                                self.log(agent, task, 0, "image", &json!({"url": format!("api/files/{fid}"), "tool": name}).to_string());
                             }
                         }
                     }
                 }
                 let raw = if v.is_string() { s(&v) } else { s(&v["text"]) };
-                let mut text = if raw.chars().count() <= 6_000 {
-                    raw
-                } else {
+                let mut text = if raw.chars().count() <= 6_000 { raw } else {
                     let path = self.save_file(&format!("{name}-output.txt"), raw.as_bytes(), "tool");
-                    format!(
-                        "{}\n\n[Output truncated: full {} chars saved at {}.]",
-                        raw.chars().take(5_000).collect::<String>(),
-                        raw.chars().count(),
-                        path.display()
-                    )
+                    format!("{}\n\n[Output truncated: full {} chars saved at {}.]", raw.chars().take(5_000).collect::<String>(), raw.chars().count(), path.display())
                 };
                 if agent > 0 && task > 0 && name != "ui" {
                     let n = { let mut g = self.evidence.lock().unwrap(); let e = g.entry(agent).or_default(); e.calls_since_view += 1; e.calls_since_view };
@@ -261,17 +205,10 @@ impl Hive {
         }
     }
     fn require_node(&self, task: i64, node: &str) -> Result<(), String> {
-        if task <= 0 {
-            return Ok(());
-        }
-        let Some(trow) = self.db.get("select nodes from tasks where id=?", args!(task)) else {
-            return Ok(());
-        };
-        if self.task_kinds(&trow).iter().any(|k| k == node) {
-            Ok(())
-        } else {
-            Err(format!("Task #{task} is not granted node '{node}'. Call request_help(kind=\"capability\", node=\"{node}\", ...) to ask the orchestrator."))
-        }
+        if task <= 0 { return Ok(()); }
+        let Some(trow) = self.db.get("select nodes from tasks where id=?", args!(task)) else { return Ok(()); };
+        if self.task_kinds(&trow).iter().any(|k| k == node) { Ok(()) }
+        else { Err(format!("Task #{task} is not granted node '{node}'. Call request_help(kind=\"capability\", node=\"{node}\", ...) to ask the orchestrator.")) }
     }
     pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
         if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
@@ -738,6 +675,85 @@ impl Hive {
         res
     }
 
+    fn normalize_footprint(raw: &str, folder_norm: &str) -> String {
+        let t = raw.trim();
+        if t.is_empty() { return String::new(); }
+        if t == "." || t == "./" { return ".".into(); }
+        let mut n = hive_protocol::normalize_rel_path(t).to_ascii_lowercase();
+        if !folder_norm.is_empty() {
+            if n == folder_norm { return ".".into(); }
+            if let Some(rest) = n.strip_prefix(&format!("{folder_norm}/")) { n = rest.to_string(); }
+        }
+        n.trim_start_matches("./").trim_end_matches('/').to_string()
+    }
+
+    pub(super) fn parse_footprints(v: &Value, folder_norm: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let n = Self::normalize_footprint(raw, folder_norm);
+            if !n.is_empty() && !out.contains(&n) { out.push(n); }
+        };
+        if let Some(arr) = v.as_array() {
+            for x in arr { if let Some(raw) = x.as_str() { push(raw); } }
+        } else if let Some(raw) = v.as_str() {
+            push(raw);
+        }
+        out
+    }
+
+    pub(crate) fn footprints_overlap(a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() { return false; }
+        if a == b || matches!(a, "." | "*" | "**") || matches!(b, "." | "*" | "**") { return true; }
+        let is_prefix = |dir: &str, child: &str| child.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
+        if is_prefix(a, b) || is_prefix(b, a) { return true; }
+        let (ga, gb) = (a.contains(['*', '?', '{']), b.contains(['*', '?', '{']));
+        fn base_of(p: &str) -> &str { p.split(['*', '?', '{']).next().unwrap_or("").trim_end_matches('/') }
+        if ga && !gb {
+            let base = base_of(a);
+            return hive_protocol::rules::glob_matches(a, b) || (!base.is_empty() && (base == b || is_prefix(b, base)));
+        }
+        if gb && !ga {
+            let base = base_of(b);
+            return hive_protocol::rules::glob_matches(b, a) || (!base.is_empty() && (base == a || is_prefix(a, base)));
+        }
+        if ga && gb {
+            let (ba, bb) = (base_of(a), base_of(b));
+            return hive_protocol::rules::glob_matches(a, b) || hive_protocol::rules::glob_matches(b, a)
+                || (!ba.is_empty() && !bb.is_empty() && (is_prefix(ba, bb) || is_prefix(bb, ba)));
+        }
+        false
+    }
+
+    pub(super) fn active_write_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>)> {
+        let rows = self.db.all(
+            "select t.id, t.agent_id, t.project, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on') order by t.id asc",
+            &[],
+        );
+        let mut out = Vec::new();
+        for r in rows {
+            let tid = r["id"].as_i64().unwrap_or(0);
+            let row_aid = r["agent_id"].as_i64().unwrap_or(0);
+            let row_proj = s(&r["project"]);
+            let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
+            let row_folder = s(&data["folder"]);
+            let same_scope = row_aid == agent
+                || (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
+                || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
+            if !same_scope || tid <= 0 { continue; }
+            let writes: Vec<String> = data["writes"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect();
+            if !writes.is_empty() { out.push((tid, writes)); }
+        }
+        out
+    }
+
+    pub(super) fn save_task_footprint(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String])) {
+        if tid <= 0 || (writes.is_empty() && reads.is_empty()) { return; }
+        let scope = format!("task_footprint:{tid}");
+        let payload = json!({"task_id": tid, "agent_id": agent, "project": project, "folder": folder_norm, "writes": writes, "reads": reads}).to_string();
+        self.db.run("delete from objects where kind='hive_config' and scope=?", args!(scope.clone()));
+        self.db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('hive_config', ?, 'open', ?, ?, ?, ?)", args!(scope, format!("Footprint #{tid}"), payload, ts, ts));
+    }
+
     fn task_folder(&self, task: i64) -> String {
         if task <= 0 { return String::new(); }
         let row = self.db.get("select nodes, request_id from tasks where id=?", args!(task)).unwrap_or(json!({}));
@@ -899,14 +915,14 @@ impl Hive {
                 }
                 let mut specs: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
                 if specs.is_empty() && !s(&a["title"]).trim().is_empty() {
-                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"]}));
+                    specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"], "writes": a["writes"], "reads": a["reads"]}));
                 }
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
                 let pending_fu = self.evidence.lock().unwrap().get(&agent).map(|e| e.pending_follows_up).unwrap_or(0);
+                let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
+                let mut active_fps = self.active_write_footprints(agent, &parent_proj, &folder_norm);
                 let ts = now();
-                let mut created = Vec::new();
-                let mut batch_ids: Vec<i64> = Vec::new();
-                let mut discover_texts: Vec<String> = Vec::new();
+                let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for spec in specs {
                     let title = short(s(&spec["title"]).trim(), 160);
                     if title.is_empty() { batch_ids.push(0); continue; }
@@ -916,78 +932,86 @@ impl Hive {
                     let mut dep_ids: Vec<i64> = Vec::new();
                     let push_dep = |list: &mut Vec<i64>, id: i64| { if id > 0 && !list.contains(&id) { list.push(id); } };
                     if let Some(n) = spec["depends_on"].as_i64() { push_dep(&mut dep_ids, n); }
-                    else if let Some(arr) = spec["depends_on"].as_array() {
-                        for v in arr { if let Some(n) = v.as_i64() { push_dep(&mut dep_ids, n); } }
-                    }
-                    if let Some(idx) = spec["after"].as_u64() {
-                        if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); }
-                    } else if let Some(arr) = spec["after"].as_array() {
-                        for v in arr {
-                            if let Some(idx) = v.as_u64() {
-                                if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); }
+                    else if let Some(arr) = spec["depends_on"].as_array() { for v in arr { if let Some(n) = v.as_i64() { push_dep(&mut dep_ids, n); } } }
+                    if let Some(idx) = spec["after"].as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } }
+                    else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
+                    let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
+                    let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
+                    if !writes.is_empty() {
+                        for (other_tid, other_writes) in &active_fps {
+                            if *other_tid <= 0 || *other_tid == replaces_id { continue; }
+                            if let Some(hit) = writes.iter().find(|w| other_writes.iter().any(|ow| Self::footprints_overlap(w, ow))) {
+                                if !dep_ids.contains(other_tid) {
+                                    dep_ids.push(*other_tid);
+                                    auto_deps.push(*other_tid);
+                                    if !overlap_paths.contains(hit) { overlap_paths.push(hit.clone()); }
+                                }
                             }
                         }
                     }
                     let dep_primary = dep_ids.first().copied().unwrap_or(0);
                     let dep_json = if dep_ids.is_empty() { String::new() } else { serde_json::to_string(&dep_ids).unwrap_or_default() };
-                    let unmet_dep = dep_ids.iter().any(|&did| {
-                        self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done")
-                    });
+                    let unmet_dep = dep_ids.iter().any(|&did| self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done"));
                     let mut follows_up_id = spec["follows_up_id"].as_i64().unwrap_or(0);
-                    if follows_up_id <= 0 && pending_fu > 0 {
-                        follows_up_id = pending_fu;
-                    }
-                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep {
-                        follows_up_id = dep_primary;
-                    }
-                    if follows_up_id <= 0 {
-                        follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &quote);
-                    }
+                    if follows_up_id <= 0 && pending_fu > 0 { follows_up_id = pending_fu; }
+                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep { follows_up_id = dep_primary; }
+                    if follows_up_id <= 0 { follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &quote); }
                     let thread_root_id = if follows_up_id > 0 {
                         self.db.get("select id, coalesce(thread_root_id,0) as root from tasks where id=?", args!(follows_up_id))
-                            .map(|r| {
-                                let root = r["root"].as_i64().unwrap_or(0);
-                                if root > 0 { root } else { r["id"].as_i64().unwrap_or(follows_up_id) }
-                            })
+                            .map(|r| { let root = r["root"].as_i64().unwrap_or(0); if root > 0 { root } else { r["id"].as_i64().unwrap_or(follows_up_id) } })
                             .unwrap_or(follows_up_id)
                     } else { 0 };
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
                     let est_mins = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
-                    let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } } else if unmet_dep { "open" } else { "working" };
-                    let init_started = if assignee == "owner" || unmet_dep { 0 } else { ts };
+                    let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
+                        else if !auto_deps.is_empty() || (!writes.is_empty() && unmet_dep) { "waiting_on" }
+                        else if !writes.is_empty() || unmet_dep { "open" }
+                        else { "working" };
+                    let init_started = if init_status == "working" { ts } else { 0 };
+                    let auto_dep_lbl = auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                    let init_prog = if !auto_deps.is_empty() { format!("Waiting on {auto_dep_lbl} (overlapping writes: {})", short(&overlap_paths.join(", "), 120)) }
+                        else if unmet_dep { "Waiting on prerequisite task(s)".into() } else { String::new() };
                     let tid = self.db.run(
                         "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
-                        args!(parent["request_id"].as_i64().unwrap_or(0), s(&parent["project"]), title.clone(), quote, s(&parent["nodes"]), init_status, agent, if unmet_dep { "Waiting on prerequisite task(s)" } else { "" }, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"]), assignee, due_at, est_mins, init_started),
+                        args!(parent["request_id"].as_i64().unwrap_or(0), parent_proj.clone(), title.clone(), quote, s(&parent["nodes"]), init_status, agent, init_prog, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"]), assignee, due_at, est_mins, init_started),
                     );
                     if follows_up_id > 0 && thread_root_id == follows_up_id {
                         self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, follows_up_id));
                     }
+                    self.save_task_footprint((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads));
+                    if !writes.is_empty() { active_fps.push((tid, writes.clone())); }
                     batch_ids.push(tid);
                     if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
                         let note = format!("Superseded by [task #{tid}](hive://task/{tid}): {title}");
                         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and agent_id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id, agent));
+                        self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
+                        active_fps.retain(|(id, _)| *id != old_id);
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": init_status, "assignee": assignee});
                     if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); }
                     if due_at > 0 { entry["due_at"] = json!(due_at); }
                     if !dep_ids.is_empty() { entry["depends_on"] = json!(dep_ids); }
+                    if !writes.is_empty() { entry["writes"] = json!(writes); }
+                    if !reads.is_empty() { entry["reads"] = json!(reads); }
+                    if !auto_deps.is_empty() {
+                        let reason = format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes ({})", overlap_paths.join(", "));
+                        entry["auto_depends_on"] = json!(auto_deps);
+                        entry["auto_wired_reason"] = json!(reason);
+                        auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on after {auto_dep_lbl}: overlapping writes ({})", overlap_paths.join(", ")));
+                    }
                     if follows_up_id > 0 { entry["follows_up_id"] = json!(follows_up_id); entry["thread_root_id"] = json!(thread_root_id); }
                     created.push(entry);
                 }
                 if created.is_empty() { return Err("Each task needs a non-empty `title`.".into()); }
-                {
-                    let mut g = self.evidence.lock().unwrap();
-                    let ev = g.entry(agent).or_default();
-                    ev.needs_add_task = None;
-                    ev.pending_follows_up = 0;
-                }
+                { let mut g = self.evidence.lock().unwrap(); let ev = g.entry(agent).or_default(); ev.needs_add_task = None; ev.pending_follows_up = 0; }
                 let open_indep = self.db.get(
-                    "select count(*) as n from tasks where agent_id=? and mode='checklist' and status='working' and coalesce(depends_on,0)=0 and length(trim(coalesce(depends_on_json,'')))<=2",
+                    "select count(*) as n from tasks where agent_id=? and mode='checklist' and status in ('open','working') and coalesce(depends_on,0)=0 and length(trim(coalesce(depends_on_json,'')))<=2",
                     args!(agent),
                 ).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 self.bump();
                 let mut resp = json!({"ok": true, "tasks": created, "rules": saved_rules});
+                if !auto_wired_notes.is_empty() { resp["auto_wired"] = json!(auto_wired_notes); }
                 let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 if open_indep >= 3 {
@@ -1058,6 +1082,7 @@ impl Hive {
                             "update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?",
                             args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, ts, tid),
                         );
+                        self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
                         self.close_agent_tabs(tid);
                         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
                             crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
@@ -1115,94 +1140,35 @@ impl Hive {
                 }
                 return Ok(json!(ops::format_rules_organized(&rows)));
             }
-            "history" => {
-                return Ok(json!(serde_json::to_string(&self.history(
-                    &s(&a["query"]),
-                    &s(&a["project"]),
-                    a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX),
-                    10
-                ))
-                .unwrap()))
-            }
-            "memory" => {
-                let mut m = a.clone();
-                if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); }
-                return ops::memory(self, &m).map(|v| json!(v.to_string()));
-            }
-            "objects" => {
-                let mut m = a.clone();
-                if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); }
-                return self.run_objects_tool(&m).map(|v| json!(v));
-            }
+            "history" => return Ok(json!(serde_json::to_string(&self.history(&s(&a["query"]), &s(&a["project"]), a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX), 10)).unwrap())),
+            "memory" => { let mut m = a.clone(); if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); } return ops::memory(self, &m).map(|v| json!(v.to_string())); }
+            "objects" => { let mut m = a.clone(); if task > 0 && m.is_object() { m["_origin_task_id"] = json!(task); } return self.run_objects_tool(&m).map(|v| json!(v)); }
             "type_password" => {
                 let kind_raw = s(&a["kind"]).trim().to_ascii_lowercase();
                 let (site, user, tool, field) = (s(&a["site"]), s(&a["username"]), s(&a["tool"]), s(&a["field"]));
                 if kind_raw == "list" {
                     let all = crate::cred::list_safe()?;
                     let q = site.trim().to_ascii_lowercase();
-                    let filtered: Vec<Value> = if q.is_empty() {
-                        all.clone()
-                    } else {
-                        all.iter().filter(|e| {
-                            ["site", "url", "username", "label", "brand"].iter().any(|k| s(&e[*k]).to_ascii_lowercase().contains(&q))
-                        }).cloned().collect()
-                    };
-                    let total = filtered.len();
-                    let shown: Vec<Value> = filtered.into_iter().take(80).collect();
+                    let filtered: Vec<Value> = if q.is_empty() { all.clone() } else { all.iter().filter(|e| ["site", "url", "username", "label", "brand"].iter().any(|k| s(&e[*k]).to_ascii_lowercase().contains(&q))).cloned().collect() };
+                    let (total, shown): (usize, Vec<Value>) = (filtered.len(), filtered.into_iter().take(80).collect());
                     let extra = if total > shown.len() { format!(" Showing {} of {total}; pass site='<keyword>' to filter.", shown.len()) } else { String::new() };
-                    return Ok(json!(json!({
-                        "total": total,
-                        "credentials": shown,
-                        "note": format!("Secrets are never shown.{extra} Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{{\"tab\":T,\"i\":N,\"enter\":true}}').")
-                    }).to_string()));
+                    return Ok(json!(json!({"total": total, "credentials": shown, "note": format!("Secrets are never shown.{extra} Fill usernames normally, then blind-fill passwords via type_password(kind='login', site=..., username=..., tool='browser_type', args='{{\"tab\":T,\"i\":N,\"enter\":true}}').")}).to_string()));
                 }
-                let kind = match kind_raw.as_str() {
-                    "" | "login" => "login",
-                    "card" => "card",
-                    o => return Err(format!("kind must be 'list', 'login', or 'card', got '{o}'")),
-                };
-                if kind == "card" && field.trim().is_empty() {
-                    return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into());
-                }
-                if tool.is_empty() {
-                    return (if kind == "card" {
-                        crate::vm::type_card_field(&site, &field)
-                    } else {
-                        crate::vm::type_password(&site, &user)
-                    })
-                    .map(|m| json!(m));
-                }
-                let target = match tool.as_str() {
-                    "browser_type" => "browser_type_password",
-                    "mac_input" => "mac_type_password",
-                    "windows_input" => "windows_type_password",
-                    _ => return Err("tool must be browser_type, mac_input, or windows_input".into()),
-                };
-                let mut args = if a["args"].is_object() {
-                    a["args"].clone()
-                } else {
-                    serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({}))
-                };
-                for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] {
-                    args[k] = json!(v);
-                }
+                let kind = match kind_raw.as_str() { "" | "login" => "login", "card" => "card", o => return Err(format!("kind must be 'list', 'login', or 'card', got '{o}'")) };
+                if kind == "card" && field.trim().is_empty() { return Err("Give field (number | exp | cvv | zip | cardholder) when kind='card'.".into()); }
+                if tool.is_empty() { return (if kind == "card" { crate::vm::type_card_field(&site, &field) } else { crate::vm::type_password(&site, &user) }).map(|m| json!(m)); }
+                let target = match tool.as_str() { "browser_type" => "browser_type_password", "mac_input" => "mac_type_password", "windows_input" => "windows_type_password", _ => return Err("tool must be browser_type, mac_input, or windows_input".into()) };
+                let mut args = if a["args"].is_object() { a["args"].clone() } else { serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({})) };
+                for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] { args[k] = json!(v); }
                 let r = self.tool_inner_opts(target, &args, agent, task, check_node)?;
                 return Ok(if r["error"].is_null() {
-                    let base = format!(
-                        "Typed saved {kind} for {} with {tool}.",
-                        if site.is_empty() { "default" } else { &site }
-                    );
+                    let base = format!("Typed saved {kind} for {} with {tool}.", if site.is_empty() { "default" } else { &site });
                     let detail = s(&r["text"]);
                     json!(if detail.is_empty() || detail == "Typed password." { base } else { format!("{base} {detail}") })
-                } else {
-                    r
-                });
+                } else { r });
             }
             "lock" => return self.lock_files(&list(&a["files"]), agent),
-            "reinstall" => {
-                self.require_node(task, "hive")?;
-                return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message));
-            }
+            "reinstall" => { self.require_node(task, "hive")?; return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message)); }
             "add_rule" => {
                 let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { self.task_folder(task) } };
                 let (rid, _, note) = ops::add_rule_in_folder(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0))?;
@@ -1210,63 +1176,27 @@ impl Hive {
                 return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));
             }
             "page_code" => {
-                if check_node {
-                    self.require_node(task, "browser")?;
-                }
-                return ops::set_page_code(self, a["rule"].as_i64().unwrap_or(0), &s(&a["css"]), &s(&a["js"]))
-                    .map(|m| json!(m));
+                if check_node { self.require_node(task, "browser")?; }
+                return ops::set_page_code(self, a["rule"].as_i64().unwrap_or(0), &s(&a["css"]), &s(&a["js"])).map(|m| json!(m));
             }
             _ => {}
         }
-        if actor.role == Role::Orchestrator {
-            return Err(format!(
-                "Orchestrator agent cannot invoke execution tool '{name}'; dispatch a worker instead."
-            ));
-        }
+        if actor.role == Role::Orchestrator { return Err(format!("Orchestrator agent cannot invoke execution tool '{name}'; dispatch a worker instead.")); }
         let selected = a["browser"].as_str().filter(|id| !id.is_empty());
-        let internal_kind = match name {
-            "browser_type_password" => Some("browser"),
-            "mac_type_password" | "mac_hand_back" => Some("mac"),
-            "windows_type_password" => Some("windows"),
-            _ => None,
-        };
+        let internal_kind = match name { "browser_type_password" => Some("browser"), "mac_type_password" | "mac_hand_back" => Some("mac"), "windows_type_password" => Some("windows"), _ => None };
         let (node, decl) = if name.starts_with("browser_") {
-            let devices = self
-                .db
-                .all("select id, kind, name, seen, tools from nodes where kind='browser' order by seen desc", &[]);
-            let online: Vec<Value> =
-                devices.iter().filter(|n| n["seen"].as_i64().unwrap_or(0) > now() - 90_000).cloned().collect();
-            if selected.is_none() && online.len() > 1 {
-                return Err("Choose a browser device ID with browser_devices and pass browser on every call.".into());
-            }
+            let devices = self.db.all("select id, kind, name, seen, tools from nodes where kind='browser' order by seen desc", &[]);
+            let online: Vec<Value> = devices.iter().filter(|n| n["seen"].as_i64().unwrap_or(0) > now() - 90_000).cloned().collect();
+            if selected.is_none() && online.len() > 1 { return Err("Choose a browser device ID with browser_devices and pass browser on every call.".into()); }
             let pool = if selected.is_some() || online.is_empty() { devices } else { online };
-            pool.into_iter().filter(|n| selected.is_none_or(|id| n["id"] == id)).find_map(|n| {
-                list_values(&n["tools"])
-                    .into_iter()
-                    .find(|t| t["name"] == name)
-                    .or_else(|| internal_kind.map(|_| json!({})))
-                    .map(|t| (n, t))
-            })
+            pool.into_iter().filter(|n| selected.is_none_or(|id| n["id"] == id)).find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).or_else(|| internal_kind.map(|_| json!({}))).map(|t| (n, t)))
         } else if let Some(kind) = internal_kind {
-            self.db
-                .get(
-                    "select id, kind, name, seen, tools from nodes where kind=? order by seen desc limit 1",
-                    args!(kind),
-                )
-                .map(|n| {
-                    let d = list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).unwrap_or(json!({}));
-                    (n, d)
-                })
+            self.db.get("select id, kind, name, seen, tools from nodes where kind=? order by seen desc limit 1", args!(kind))
+                .map(|n| { let d = list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).unwrap_or(json!({})); (n, d) })
         } else {
-            self.db
-                .all(
-                    "select id, kind, coalesce(display_name,name) as name, seen, tools, coalesce(meta,'{}') as meta from nodes order by seen desc",
-                    &[],
-                )
-                .into_iter()
-                .find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).map(|t| (n.clone(), t)))
-        }
-        .ok_or(format!("Hive has no tool called {name}"))?;
+            self.db.all("select id, kind, coalesce(display_name,name) as name, seen, tools, coalesce(meta,'{}') as meta from nodes order by seen desc", &[])
+                .into_iter().find_map(|n| list_values(&n["tools"]).into_iter().find(|t| t["name"] == name).map(|t| (n.clone(), t)))
+        }.ok_or(format!("Hive has no tool called {name}"))?;
         if check_node {
             self.require_node(task, &s(&node["kind"]))?;
         }

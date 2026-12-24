@@ -506,11 +506,15 @@ final class ChatTextView: NSTextView {
         setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState()
     }
     override func cancelOperation(_ sender: Any?) {
+        if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return }
         if let onEscape { onEscape(); return }
         super.cancelOperation(sender)
     }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 && !hasMarkedText(), let onEscape { onEscape(); return }
+        if event.keyCode == 53 && !hasMarkedText() {
+            if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: event.timestamp) { return }
+            if let onEscape { onEscape(); return }
+        }
         if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
             if event.modifierFlags.contains(.shift) { insertNewline(nil) }
             else if event.isARepeat { return }
@@ -576,8 +580,9 @@ struct ChatEditor: NSViewRepresentable {
             parent.text = next
         }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cv = textView as? ChatTextView, let onEscape = cv.onEscape {
-                onEscape(); return true
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return true }
+                if let cv = textView as? ChatTextView, let onEscape = cv.onEscape { onEscape(); return true }
             }
             if commandSelector == #selector(NSResponder.insertNewline(_:)), let cv = textView as? ChatTextView, !cv.hasMarkedText(), !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) {
                 syncingFromTextView = true; parent.text = cv.encodedText; syncingFromTextView = false
@@ -657,12 +662,17 @@ struct Composer: View {
     private var home: Bool { !isCoach && s.selectedChat == nil && s.runTarget == "all" && !s.direct }
     @State private var selectedOption: ClarifyOption?
     @State private var answeredClarifyKey: String? = nil
+    @State private var expandDecisionOverCanvas = false
     static func clarifyKey(for t: TaskItem) -> String { "\(t.id)|\(t.decisionPrompt)|\(t.clarifyOptions.map(\.label).joined(separator: "\u{1F}"))" }
     static func activeDecision(dashboard: Bool, sessionTask: TaskItem?, selectedOutcomeTask: TaskItem?, allTasks: [TaskItem], answeredKey: String?) -> TaskItem? {
         guard dashboard, let t = selectedOutcomeTask ?? sessionTask, t.status == "needs", t.workspaceDecision, !t.effectiveNeedsIsError else { return nil }
         if t.clarifyTaskId > 0 && t.clarifyTaskId != t.id, allTasks.first(where: { $0.id == t.clarifyTaskId })?.status != "needs" { return nil }
         return answeredKey == clarifyKey(for: t) ? nil : t
     }
+    static func shouldCollapseDecisionOverCanvas(dashboard: Bool, sessionHasView: Bool, activeOutcomeTaskId: Int?) -> Bool {
+        dashboard && sessionHasView && activeOutcomeTaskId == nil
+    }
+    private var collapseDecisionOverCanvas: Bool { Self.shouldCollapseDecisionOverCanvas(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId) }
     private var focusedTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } ?? s.task }
     private var decision: TaskItem? { Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: answeredClarifyKey) }
     private var choice: ClarifyOption? {
@@ -847,8 +857,32 @@ struct Composer: View {
                     }.buttonStyle(HandPlain())
                 }
             } else if let t = decision {
-                ComposerDecisionCard(task: t, selection: $selectedOption)
-            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && t.need.isEmpty && !t.effectiveNeedsIsError) {
+                if collapseDecisionOverCanvas && !expandDecisionOverCanvas {
+                    Button { expandDecisionOverCanvas = true } label: {
+                        HStack(spacing: 8) {
+                            Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
+                            Text(t.decisionPrompt).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            Spacer(minLength: 6)
+                            Text(t.clarifyOptions.isEmpty ? "Reply" : "Options (\(t.clarifyOptions.count))").font(inter(11.5, .semibold)).foregroundStyle(Ink.honey)
+                            Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.38)))
+                        .contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                } else {
+                    VStack(alignment: .trailing, spacing: 4) {
+                        if collapseDecisionOverCanvas {
+                            Button { expandDecisionOverCanvas = false } label: {
+                                HStack(spacing: 4) { Text("Hide options").font(inter(11.5, .medium)); Image(systemName: "chevron.down").font(.system(size: 9.5, weight: .semibold)) }
+                                    .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
+                            }.buttonStyle(HandPlain()).handCursor()
+                        }
+                        ComposerDecisionCard(task: t, selection: $selectedOption)
+                    }
+                }
+            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError) {
                 let isErr = t.effectiveNeedsIsError
                 VStack(alignment: .leading, spacing: 6) {
                     if isErr {
@@ -920,8 +954,8 @@ struct Composer: View {
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
         .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.bottom, 16).frame(maxWidth: .infinity)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; selectedOption = nil; answeredClarifyKey = nil; imeMarked = false }
-        .onChange(of: focusedTask?.id) { _, _ in selectedOption = nil }
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; selectedOption = nil; answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = false }
+        .onChange(of: focusedTask?.id) { _, _ in selectedOption = nil; expandDecisionOverCanvas = false }
         .onChange(of: focusedTask?.status) { _, st in if st != "needs" { answeredClarifyKey = nil } }
         .onChange(of: focusedTask?.decisionPrompt) { _, _ in selectedOption = nil }
     }
