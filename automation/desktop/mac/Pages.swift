@@ -7,14 +7,9 @@ import UniformTypeIdentifiers
 // Hive: inline modeless composer at top, who needs you, who is working, ready to review, always-on, and Digest (Scheduled / Paused / Finished).
 struct HomeComposer: View {
     @ObservedObject var s: IdeStore
-    @State private var folder = ""; @State private var focused = false; @State private var imeMarked = false
-    @State private var focusToken = 0
-    @State private var noQuote: (id: Int, text: String)? = nil
-    @State private var noElement: (id: Int, ref: WorkspaceElementRef)? = nil
-    @State private var pendingAttachments: [PendingAttachmentItem] = []
-    @State private var attachSeq = 0
-    @State private var showModelPopover = false
-    @State private var showEffortPopover = false
+    @State private var folder = ""; @State private var focused = false; @State private var imeMarked = false; @State private var focusToken = 0
+    @State private var noQuote: (id: Int, text: String)? = nil; @State private var noElement: (id: Int, ref: WorkspaceElementRef)? = nil
+    @State private var pendingAttachments: [PendingAttachmentItem] = []; @State private var attachSeq = 0; @State private var showModelPopover = false; @State private var showEffortPopover = false
     private var inlineFolder: String { Composer.extractInlineAttachments(s.input).folder ?? folder }
     private var homeDraftKey: String { inlineFolder.isEmpty ? "chat:new" : "folder:\(inlineFolder)" }
     private var files: [URL] { s.files(for: homeDraftKey) }
@@ -22,65 +17,92 @@ struct HomeComposer: View {
     private var expanded: Bool { focused || imeMarked || !s.input.isEmpty || !files.isEmpty || !inlineFolder.isEmpty }
     private var choices: [ProviderInfo] { let r = s.providers.filter(\.signedIn); return r.isEmpty ? s.providers : r }
     private var folderSlug: String { inlineFolder.isEmpty ? "" : (s.projects.first { $0.path == inlineFolder }?.slug ?? (inlineFolder as NSString).lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-")) }
-    static func partitionPickedURLs(_ urls: [URL], isDirectory: (URL) -> Bool = { url in
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-    }) -> (folder: String?, files: [URL]) {
-        var pickedFolder: String?
-        var pickedFiles: [URL] = []
-        for url in urls {
-            if isDirectory(url) { pickedFolder = url.path }
-            else if !pickedFiles.contains(url) { pickedFiles.append(url) }
+    @MainActor private static var optimisticSeq = 0
+    @MainActor static var linkedRealIds: [Int: Int] = [:]
+    static func isOptimistic(_ id: Int) -> Bool { id <= -100_000 }
+    static func optimisticTitle(_ raw: String, files: [URL] = [], project: String = "") -> String {
+        let isImg: (String) -> Bool = { s in [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".tiff"].contains { s.lowercased().hasSuffix($0) } }
+        var fallback: String? = nil
+        let bump: (String) -> Void = { k in if fallback == nil || k == "Image attachment" { fallback = k } }
+        for ln in raw.components(separatedBy: .newlines) {
+            var cur = ln.trimmingCharacters(in: .whitespaces)
+            if cur.isEmpty { continue }
+            if cur.lowercased().hasPrefix("attachment:") { bump(isImg(cur) ? "Image attachment" : "File attachment"); continue }
+            while cur.hasPrefix("["), let end = cur.firstIndex(of: "]") {
+                let inner = cur[cur.index(after: cur.startIndex)..<end].trimmingCharacters(in: .whitespaces).lowercased()
+                guard inner.range(of: #"^(?:attachment(?=$|[: #\d])|(?:image|file)(?:\s*\d+)?(?::|$))"#, options: .regularExpression) != nil else { break }
+                bump((inner.hasPrefix("image") || isImg(inner)) ? "Image attachment" : "File attachment")
+                cur = String(cur[cur.index(after: end)...]).trimmingCharacters(in: CharacterSet(charactersIn: " \t-—·:"))
+            }
+            if !cur.isEmpty { let f = cur.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression); return f.count <= 60 ? f : String(f.prefix(59)) + "…" }
         }
+        return fallback ?? (!files.isEmpty ? (files.contains { isImg($0.lastPathComponent) } ? "Image attachment" : "File attachment") : (project.isEmpty ? "New session" : project))
+    }
+    @MainActor static func beginOptimisticSession(in s: IdeStore, text: String, files: [URL], folder: String, project: String) -> Int {
+        optimisticSeq += 1
+        let tid = -(100_000 + optimisticSeq), nowMs = Int64(Date().timeIntervalSince1970 * 1000), title = optimisticTitle(text, files: files, project: project)
+        s.localSessions[tid] = IdeStore.LocalSession(TaskItem(id: tid, title: title, status: "working", project: project, need: "", updated: nowMs, sessionTitle: title, progress: files.isEmpty ? "Starting…" : "Uploading attachments…", mode: "direct"), folder: folder, provider: s.provider)
+        return tid
+    }
+    @MainActor static func finishOptimisticSession(in s: IdeStore, tempId: Int, ok: Bool, maxIdBefore: Int) {
+        guard let pending = s.localSessions[tempId] else { return }
+        guard ok, !((s.selectedChat ?? 0) < 0 && s.selectedChat != tempId) else { linkedRealIds.removeValue(forKey: tempId); s.localSessions.removeValue(forKey: tempId); return }
+        let sid = s.selectedChat ?? 0, realId = (sid > maxIdBefore && !linkedRealIds.values.contains(sid)) ? sid : 0
+        pending.task.progress = "Starting…"; s.objectWillChange.send()
+        if realId > 0 {
+            linkedRealIds[tempId] = realId
+            if !s.tasks.contains(where: { $0.id == realId }) && s.loadedTask?.id != realId {
+                let t = pending.task
+                s.loadedTask = TaskItem(id: realId, title: t.title, status: "working", project: t.project, need: "", updated: t.updated, sessionTitle: t.sessionTitle, progress: "Starting…", mode: "direct")
+            }
+            if s.tasks.contains(where: { $0.id == realId }) { linkedRealIds.removeValue(forKey: tempId); s.localSessions.removeValue(forKey: tempId); return }
+        }
+        Task { @MainActor in
+            for i in 0..<40 {
+                if (realId > 0 ? s.tasks.contains { $0.id == realId } : s.tasks.contains { $0.id > maxIdBefore }) || s.localSessions[tempId] == nil { break }
+                if i == 1 || i == 6 { s.refreshState() }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            linkedRealIds.removeValue(forKey: tempId); s.localSessions.removeValue(forKey: tempId)
+        }
+    }
+    @MainActor static func visibleSessions(_ sessions: [BoardSession]) -> [BoardSession] {
+        guard !linkedRealIds.isEmpty else { return sessions }
+        let realIds = Set(sessions.lazy.flatMap { $0.tasks.lazy.map(\.id) }.filter { $0 > 0 })
+        return sessions.filter { linkedRealIds[$0.focus.id].map { !realIds.contains($0) } ?? true }
+    }
+    static func partitionPickedURLs(_ urls: [URL], isDirectory: (URL) -> Bool = { var d: ObjCBool = false; return FileManager.default.fileExists(atPath: $0.path, isDirectory: &d) && d.boolValue }) -> (folder: String?, files: [URL]) {
+        var pickedFolder: String?, pickedFiles: [URL] = []
+        for u in urls { if isDirectory(u) { pickedFolder = u.path } else if !pickedFiles.contains(u) { pickedFiles.append(u) } }
         return (pickedFolder, pickedFiles)
     }
-    private func queueInlineURL(_ url: URL) {
-        attachSeq += 1
-        pendingAttachments.append(PendingAttachmentItem(id: attachSeq, url: url))
-        focused = true
-    }
+    private func queueInlineURL(_ url: URL) { attachSeq += 1; pendingAttachments.append(PendingAttachmentItem(id: attachSeq, url: url)); focused = true }
     private func pickAttachments() {
-        let p = NSOpenPanel()
-        p.canChooseFiles = true
-        p.canChooseDirectories = true
-        p.allowsMultipleSelection = true
-        p.prompt = "Attach"
+        let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = true; p.allowsMultipleSelection = true; p.prompt = "Attach"
         p.begin { response in
             guard response == .OK else { return }
             for url in p.urls {
                 var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                    queueInlineURL(url)
-                } else if let copied = try? ChatAttachments.copy(url) {
-                    queueInlineURL(copied)
-                } else {
-                    queueInlineURL(url)
-                }
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue { queueInlineURL(url) }
+                else { queueInlineURL((try? ChatAttachments.copy(url)) ?? url) }
             }
         }
     }
     @discardableResult
     private func submit(_ overrideText: String? = nil) -> Bool {
-        let raw = overrideText ?? s.input, parsed = Composer.extractInlineAttachments(raw)
-        let batch = files, uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
-        let f = parsed.folder ?? folder
+        let raw = overrideText ?? s.input, parsed = Composer.extractInlineAttachments(raw), batch = files, uploadFiles = batch + parsed.files.filter { !batch.contains($0) }, f = parsed.folder ?? folder
         let slug = f.isEmpty ? "" : (s.projects.first { $0.path == f }?.slug ?? (f as NSString).lastPathComponent.lowercased().replacingOccurrences(of: " ", with: "-"))
         guard !parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || !f.isEmpty else { return false }
-        let composed = parsed.text
-        let dk = f.isEmpty ? "chat:new" : "folder:\(f)"
+        let composed = parsed.text, dk = f.isEmpty ? "chat:new" : "folder:\(f)", maxIdBefore = s.tasks.map(\.id).max() ?? 0
         s.selectedChat = nil; s.direct = true; s.attachedPath = f; s.runTarget = f.isEmpty ? "all" : "local"; s.selectedProject = slug
         s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
         s.clearDraftNow(dk); if dk != "chat:new" { s.clearDraftNow("chat:new") }
         s.setDraftFiles([], forKey: dk); folder = ""; focused = false; imeMarked = false
+        let tempId = Self.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: f, project: slug)
         Task {
-            if !(await s.send(composed, files: uploadFiles)) {
-                s.direct = false
-                s.restoreFailedDraft(raw, forKey: dk)
-                s.restoreFailedFiles(batch, forKey: dk)
-                if s.activeDraftKey == dk {
-                    folder = f
-                }
-            }
+            let ok = await s.send(composed, files: uploadFiles)
+            Self.finishOptimisticSession(in: s, tempId: tempId, ok: ok, maxIdBefore: maxIdBefore)
+            if !ok { s.direct = false; s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk); if s.activeDraftKey == dk { folder = f } }
         }
         return true
     }
@@ -191,7 +213,7 @@ struct AgentsPage: View {
         return p.isEmpty ? "Scheduled" : p
     }
     var body: some View {
-        let g = Self.homeGroups(s.sessions)
+        let g = Self.homeGroups(HomeComposer.visibleSessions(s.sessions))
         let needs = g.needs, working = g.working, readyToReview = g.readyToReview, pinnedAgents = g.pinned
         let scheduled = g.scheduled, paused = g.paused, archivedDone = g.archivedDone
         ScrollView {
@@ -479,7 +501,7 @@ struct AgentsPage: View {
         let row = Self.homeRowContent(for: t), heading = row.heading, context = row.detail
         let count = s.children(of: t).count
         return HStack(spacing: 10) {
-            Button { s.open(task: t.id) } label: {
+            Button { if let rid = HomeComposer.linkedRealIds[t.id] { s.open(task: rid) } else if !HomeComposer.isOptimistic(t.id) { s.open(task: t.id) } } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         if t.status == "working" { Spinner() }
@@ -507,11 +529,13 @@ struct AgentsPage: View {
             }
         }.background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line).allowsHitTesting(false))
         .contextMenu {
-            if review { Button("Mark reviewed", systemImage: "checkmark") { s.setTaskReviewed(t, reviewed: true) } }
-            Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
-            Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
-            Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
-            if t.status != "dropped" { Divider(); Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } }
+            if !HomeComposer.isOptimistic(t.id) {
+                if review { Button("Mark reviewed", systemImage: "checkmark") { s.setTaskReviewed(t, reviewed: true) } }
+                Button("Change folder…", systemImage: "folder") { s.rebindSessionFolder(t) }
+                Button(t.pinned ? "Unpin from Home" : "Pin to Home", systemImage: t.pinned ? "pin.slash" : "pin") { s.setPinned(t, pinned: !t.pinned) }
+                Button("Stage in Life Coach", systemImage: "calendar.badge.plus") { s.stageThoughtToCoach(t) }
+                if t.status != "dropped" { Divider(); Button("Retire", role: .destructive) { s.retireTask(t.id, title: t.displayTitle) } }
+            }
         }
     }
 }
@@ -707,17 +731,9 @@ struct KnowledgePage: View {
 // Unified Apps hub: Your Apps (installed, custom & browser site extensions) + Discover (built-in & marketplace).
 struct AppsPage: View {
     @ObservedObject var s: IdeStore
-    @State private var tab = 0
-    @State private var query = ""
-    @State private var selected: AppItem? = nil
-    @State private var selectedMod: RuleItem? = nil
-    @State private var showGenMacApp = false
-    @State private var genName = ""
-    @State private var genSummary = ""
-    @State private var genTemplate = "utility"
-    @State private var genBusy = false
-    @State private var genStatus = ""
-    @State private var genError = false
+    @State private var tab = 0; @State private var query = ""; @State private var selected: AppItem? = nil; @State private var selectedMod: RuleItem? = nil
+    @State private var showGenMacApp = false; @State private var genName = ""; @State private var genSummary = ""; @State private var genTemplate = "utility"
+    @State private var genBusy = false; @State private var genStatus = ""; @State private var genError = false
     private var browserMods: [RuleItem] { s.rules.filter(\.isExtension) }
     private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
     static func appIcon(for slug: String) -> String {
@@ -964,18 +980,9 @@ struct AppsPage: View {
 struct DevicesPage: View {
     @ObservedObject var s: IdeStore
     @ObservedObject private var wake = MacWakeWordListener.shared
-    @State private var voice = IdeStore.shared.voiceSettings
-    @State private var savingVoice = false
-    @State private var revealPair = false
-    @State private var showChanges = false
-    @State private var showAddLogin = false
-    @State private var credQuery = ""
-    @State private var loginSite = ""
-    @State private var loginUser = ""
-    @State private var loginPass = ""
-    @State private var savingLogin = false
-    @State private var showMacPw = false
-    @State private var macPw = ""
+    @State private var voice = IdeStore.shared.voiceSettings; @State private var savingVoice = false; @State private var revealPair = false; @State private var showChanges = false
+    @State private var showAddLogin = false; @State private var credQuery = ""; @State private var loginSite = ""; @State private var loginUser = ""; @State private var loginPass = ""
+    @State private var savingLogin = false; @State private var showMacPw = false; @State private var macPw = ""
     private func navRow(_ sym: String, _ title: String, _ detail: String, badge: String = "", action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {

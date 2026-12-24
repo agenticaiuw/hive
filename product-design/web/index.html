@@ -70,7 +70,7 @@
 </main>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }]) => {
+Promise.all([import('./chat.js'), import('./panels.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -169,7 +169,7 @@ async function retireTask(id) {
 }
 const hasCanvas = t => !!(t?.has_custom_view ?? t?.has_view);
 let staged = null;
-const answeredClarify = new Map(), readGuard = createOptimisticReadGuard();
+const answeredClarify = new Map(), readGuard = createOptimisticReadGuard(), optHome = createOptimisticHomeStore();
 const focusedNeedTask = () => (openPanelTaskId ? byId.get(openPanelTaskId) : null) || (chat ? task() : null);
 const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(chat ? task() : null, openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify) : null;
 const currentChoice = (t = activeDecision()) => staged && pane() === 'dashboard' && t?.workspace_decision && t.id === staged.task && staged.key === JSON.stringify([t.need, t.clarify]) ? staged : null;
@@ -190,6 +190,7 @@ const task = () => byId.get(chat), openChat = id => go('chat', id), restoreRevie
 };
 const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\[working\]\s*/i, '');
 function indexTasks() {
+  state.tasks = optHome.merge(state.tasks);
   for (const t of state.tasks) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
   readGuard.reconcile(state.tasks, state.now || Date.now());
   byId = new Map(state.tasks.map(t => [t.id, t])); sessions = groupSessions(state.tasks);
@@ -1337,12 +1338,14 @@ $('#ask').onsubmit = e => {
   box.value = ''; clearDraftNow(dk); files.clear(batch, dk); grow(); note(batch.length ? 'Uploading attachments…' : '');
   const clientMsgId = (crypto?.randomUUID ? crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   const isCoachSubmit = view === 'coach', flashSent = msg => { clearDraftNow(dk); note(msg); setTimeout(() => { if ($('#note')?.textContent === msg) note(''); }, 2200); };
+  const optTask = !isCoachSubmit && !target && (folder || view === 'agents') ? optHome.add({ draft, batch, folder, projects: state.projects }) : null;
+  if (optTask) { indexTasks(); renderTop(); if (view === 'agents') renderHome(); }
   sendQueue = sendQueue.then(async () => {
     try {
       const text = [draft.trim(), await files.text(batch)].filter(Boolean).join('\n\n');
       const webNode = /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard';
       if (isCoachSubmit) { await api('/api/life/action', { kind: 'coach_turn', instruction: text }, 'POST', { idempotent: true }); flashSent('Sent ✓'); refreshPlanner(); await tick(); return; }
-      if (!target && (folder || view === 'agents')) { const s = await api('/api/sessions', { prompt: text, project: '', folder, node: webNode, client_msg_id: clientMsgId, ...context }, 'POST', { idempotent: true }); $('#s-folder').value = ''; state.tasks.unshift(s); indexTasks(); return go('chat', s.id); }
+      if (!target && (folder || view === 'agents')) { const s = await api('/api/sessions', { prompt: text, project: '', folder, node: webNode, client_msg_id: clientMsgId, ...context }, 'POST', { idempotent: true }); const linked = optTask ? optHome.link(optTask.id, s) : s; $('#s-folder').value = ''; state.tasks = state.tasks.filter(t => t.id !== optTask?.id && t.id !== s.id); state.tasks.unshift(linked || s); indexTasks(); return go('chat', s.id); }
       if (option) await api(`/api/tasks/${answeredId || target}/clarify`, {option_index:picked.index,choice:option.label,detail:option.detail || '',note:text,client_msg_id:clientMsgId}, 'POST', { idempotent: true });
       else if (target) {
         const fus = [...replyTargets], fuId = fus[0]?.id || 0, prefix = fus.map(x => `> Follow up on “${x.title}”`).join('\n');
@@ -1354,6 +1357,7 @@ $('#ask').onsubmit = e => {
       } else { await api('/api/requests', { text, node: webNode, client_msg_id: clientMsgId, context }, 'POST', { idempotent: true }); }
       flashSent('Sent ✓'); await tick(); if (pane() === 'chat') await loadChat(true);
     } catch (err) {
+      if (optTask) { optHome.remove(optTask.id); state.tasks = state.tasks.filter(t => t.id !== optTask.id); indexTasks(); renderTop(); if (view === 'agents') renderHome(); }
       if (answeredId && answeredClarify.get(answeredId) === answeredKey) answeredClarify.delete(answeredId);
       if ((picked || answeredId) && chat === target && !staged) { staged = picked; renderTop(); }
       const merged = loadDraft(dk) ? `${draft}\n${loadDraft(dk)}` : draft;

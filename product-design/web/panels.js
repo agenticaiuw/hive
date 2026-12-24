@@ -314,6 +314,87 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   </div>`;
 }
 
+export function optimisticSessionTitle(raw, batch = [], folder = '') {
+  const isImg = s => /\.(?:png|jpe?g|webp|gif|heic|tiff)$/i.test(String(s || '').trim());
+  let fallback = '';
+  for (const ln of String(raw || '').split(/\r?\n/)) {
+    let t = ln.trim();
+    if (!t) continue;
+    if (/^attachment:/i.test(t)) {
+      const k = isImg(t) ? 'Image attachment' : 'File attachment';
+      if (!fallback || k === 'Image attachment') fallback = k;
+      continue;
+    }
+    while (t.startsWith('[')) {
+      const m = t.match(/^\[([^\]]+)\]\s*[-—·:\s]*/);
+      if (!m) break;
+      const inner = m[1].trim();
+      const isAtt = /^attachment(?=$|[: #\d])/i.test(inner);
+      const isTag = /^(?:image|file)(?:\s*\d+)?(?::|$)/i.test(inner);
+      if (!isAtt && !isTag) break;
+      const k = (/^image/i.test(inner) || isImg(inner)) ? 'Image attachment' : 'File attachment';
+      if (!fallback || k === 'Image attachment') fallback = k;
+      t = t.slice(m[0].length).trim();
+    }
+    if (t) {
+      const flat = t.replace(/\s+/g, ' ');
+      return flat.length <= 60 ? flat : `${flat.slice(0, 59)}…`;
+    }
+  }
+  if (fallback) return fallback;
+  if (batch?.length) return batch.some(x => x?.preview || isImg(x?.file?.name)) ? 'Image attachment' : 'File attachment';
+  const seg = String(folder || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+  return seg || 'New session';
+}
+
+export function createOptimisticHomeStore() {
+  let seq = 0;
+  const items = new Map();
+  return {
+    add({ draft, batch, folder, projects }) {
+      const id = -(100000 + ++seq), now = Date.now();
+      const f = String(folder || '').trim().replace(/[\\/]+$/, '');
+      const project = f ? (projects?.find(p => p.path === f)?.slug || f.split(/[\\/]/).pop()?.toLowerCase().replace(/\s+/g, '-') || '') : '';
+      const title = optimisticSessionTitle(draft, batch, f);
+      const task = {
+        id, title, session_title: title, status: 'working', project, mode: 'direct',
+        progress: batch?.length ? 'Uploading attachments…' : 'Starting…',
+        updated: now, at: now, _optimistic: true, _addedAt: now,
+      };
+      items.set(id, task);
+      return task;
+    },
+    link(tempId, real) {
+      items.delete(tempId);
+      if (!real?.id) return null;
+      const now = Date.now();
+      const task = {
+        ...real,
+        session_title: real.session_title || real.title || '',
+        status: real.status === 'open' && !real.run_at ? 'working' : (real.status || 'working'),
+        progress: real.progress || 'Starting…',
+        updated: real.updated || now,
+        at: real.at || now,
+        _addedAt: now,
+      };
+      items.set(task.id, task);
+      return task;
+    },
+    remove(id) { items.delete(id); },
+    merge(tasks) {
+      const list = Array.isArray(tasks) ? tasks : [];
+      if (!items.size) return list;
+      const ids = new Set(list.map(t => t.id)), extras = [];
+      const now = Date.now();
+      for (const [id, t] of items) {
+        if (ids.has(id) || now - (t._addedAt || 0) > (t._optimistic ? 60000 : 15000)) { items.delete(id); continue; }
+        extras.push(t);
+      }
+      return extras.length ? [...extras, ...list] : list;
+    },
+  };
+}
+
 export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
   const aps = state.approvals || [], needs = [], active = [], readyToReview = [], scheduled = [], paused = [], done = [], now = state.now || Date.now();
   const reviewablePending = t => !!t && (t.status === 'idle' || t.status === 'open' || t.status === 'waiting_on' || t.status === 'queued') && !isScheduled(t, now);
@@ -341,7 +422,8 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     const title = sessionTitle(t) || t.title || '', isN = t.status === 'needs';
     const nSub = clean(t.clarify?.question || t.need || t.why || ''), subSt = isN ? ' style="white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden"' : '';
     const context = isN ? (nSub.toLowerCase() === title.trim().toLowerCase() ? '' : nSub) : [t.progress, t.title].map(clean).find(x => x && !x.startsWith(title));
-    return `<button class="agent ${t.status}" onclick="openChat(${t.id})"><span>${isN ? '<i class="priority"></i>' : '<i class="spin"></i>'}${projLead(t)}<b>${esc(title)}</b>${originPill(t)}${when(recent(t))}</span>${context && context !== title ? `<small${subSt}>${esc(context)}</small>` : ''}</button>`;
+    const clickAttr = t._optimistic ? ' aria-busy="true"' : ` onclick="openChat(${t.id})"`;
+    return `<button class="agent ${t.status}"${clickAttr}><span>${isN ? '<i class="priority"></i>' : '<i class="spin"></i>'}${projLead(t)}<b>${esc(title)}</b>${originPill(t)}${when(recent(t))}</span>${context && context !== title ? `<small${subSt}>${esc(context)}</small>` : ''}</button>`;
   };
   const digestRow = ([t], sched = false) => `<div class="row session"><button onclick="openChat(${t.id})"><span class="session-head">${projLead(t)}<strong>${esc(sessionTitle(t))}</strong>${originPill(t)}${sched ? `<i class="pill working">${esc(fmtSchedule(t, now))}</i>` : ''}${when(recent(t))}</span>${!sched && t.outcome ? `<small>${esc(t.outcome.slice(0, 140))}</small>` : ''}<small style="color:var(--faint)">${esc(metaLine(t))}</small></button>`
     + `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop">${waiting(t) ? `${!sched && reviewablePending(t) && sessionReviewed(t) ? `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>` : ''}<button type="button" onclick="resumeTask(${t.id});this.closest('details').open=false">${sched ? 'Run now' : 'Resume'}</button><button type="button" onclick="closeSession(this,${t.id})">Mark done</button>` : `<button type="button" onclick="restoreReview(${t.id});this.closest('details').open=false">Return to review</button>`}</div></details></div>`;

@@ -648,7 +648,37 @@ struct ChatTests {
         homeStore.tasks[0].updated = 7000
         let g3 = AgentsPage.homeGroups(homeStore.sessions)
         precondition(g3.readyToReview.contains { $0.focus.id == 2101 } && g3.paused.isEmpty, "New turn activity (updated > reviewedAt) must resurface idle session in Ready to Review")
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, and Home Ready-to-Review grouping)")
+        // Instant optimistic Home session + attachment title stripping:
+        precondition(HomeComposer.optimisticTitle("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]\n\nCheck the weekly slides", files: [tmpImg], project: "demo") == "Check the weekly slides")
+        precondition(HomeComposer.optimisticTitle("[Image 1: a.png] [File: b.pdf] Compare both", files: [tmpImg], project: "demo") == "Compare both")
+        precondition(HomeComposer.optimisticTitle("Attachment: /var/lib/hive/files/9-pic.png\n\nFix header contrast", files: [tmpImg], project: "demo") == "Fix header contrast")
+        precondition(HomeComposer.optimisticTitle("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]", files: [tmpImg], project: "demo") == "Image attachment")
+        precondition(HomeComposer.optimisticTitle("[File: quarterly-notes.txt]", files: [tmpDoc], project: "demo") == "File attachment")
+        precondition(HomeComposer.optimisticTitle("", files: [tmpImg], project: "demo") == "Image attachment")
+        precondition(HomeComposer.optimisticTitle("[ImageMagick] resize bug", files: [], project: "") == "[ImageMagick] resize bug")
+        let optStore = IdeStore(defaults: defaults, startPolling: false)
+        optStore.tasks = [TaskItem(id: 300, title: "Older", status: "done", project: "demo", need: "", updated: 1000, reviewedAt: 1000)]
+        let optId = HomeComposer.beginOptimisticSession(in: optStore, text: "[Image 1: shot.png]\n\nInspect homepage layout", files: [tmpImg], folder: "/Users/you/demo-app", project: "demo-app")
+        precondition(HomeComposer.isOptimistic(optId), "Optimistic home session must use negative temp ID")
+        let optActive = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working
+        precondition(optActive.count == 1 && optActive[0].focus.id == optId && optActive[0].focus.displayTitle == "Inspect homepage layout" && optActive[0].focus.progress == "Uploading attachments…", "Home submit must surface instantly in Active Now with clean stripped title")
+        precondition(optStore.sessionTag(for: optActive[0].focus)?.name == "demo-app", "Optimistic session must resolve folder badge immediately")
+        // Stale /api/state poll overwriting optStore.tasks mid-upload must NOT erase the optimistic card.
+        optStore.tasks = [TaskItem(id: 300, title: "Older", status: "done", project: "demo", need: "", updated: 1000, reviewedAt: 1000)]
+        precondition(AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working.map(\.focus.id) == [optId], "Stale state poll must not wipe in-flight optimistic Home session")
+        // Once server returns real ID, loadedTask populates immediately and visibleSessions deduplicates as soon as realId enters tasks.
+        optStore.selectedChat = 301
+        HomeComposer.finishOptimisticSession(in: optStore, tempId: optId, ok: true, maxIdBefore: 300)
+        precondition(optStore.loadedTask?.id == 301 && optStore.loadedTask?.displayTitle == "Inspect homepage layout" && HomeComposer.linkedRealIds[optId] == 301)
+        optStore.tasks.append(TaskItem(id: 301, title: "Inspect homepage layout", status: "working", project: "demo-app", need: "", updated: 2000))
+        let deduped = AgentsPage.homeGroups(HomeComposer.visibleSessions(optStore.sessions)).working
+        precondition(deduped.map(\.focus.id) == [301], "Real server task arriving must immediately deduplicate optimistic entry: \(deduped.map(\.focus.id))")
+        // Failed send must immediately remove optimistic card.
+        let failId = HomeComposer.beginOptimisticSession(in: optStore, text: "Will fail", files: [], folder: "", project: "")
+        precondition(optStore.localSessions[failId]?.task.progress == "Starting…")
+        HomeComposer.finishOptimisticSession(in: optStore, tempId: failId, ok: false, maxIdBefore: 301)
+        precondition(optStore.localSessions[failId] == nil && HomeComposer.linkedRealIds[failId] == nil, "Failed Home send must clear optimistic entry immediately")
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, Home Ready-to-Review grouping, and instant optimistic Home sessions)")
     }
 }
 SWIFT

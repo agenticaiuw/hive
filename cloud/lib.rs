@@ -205,8 +205,52 @@ pub fn is_noisy_question_title(raw: &str) -> bool {
     l.is_empty() || l.contains("??") || (l.ends_with('?') && l.chars().count() < 24)
 }
 
+fn is_image_ext(low: &str) -> bool {
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".tiff"].iter().any(|e| low.ends_with(e))
+}
+
+fn strip_attachment_prefix(mut s: &str) -> (&str, Option<&'static str>) {
+    let mut fallback: Option<&'static str> = None;
+    loop {
+        let t = s.trim_start();
+        let Some(rest) = t.strip_prefix('[') else { break };
+        let closed = rest.find(']');
+        let inner = closed.map_or(rest, |e| &rest[..e]).trim();
+        let low = inner.to_ascii_lowercase();
+        let kind = ["image", "file", "attachment"].into_iter().find_map(|tag| {
+            let after = low.strip_prefix(tag)?;
+            if closed.is_none() && !after.contains(':') { return None; }
+            let ok = if tag == "attachment" {
+                after.is_empty() || after.starts_with([':', ' ', '#']) || after.starts_with(|c: char| c.is_ascii_digit())
+            } else {
+                let a = after.trim_start();
+                let digits = a.trim_start_matches(|c: char| c.is_ascii_digit());
+                a.is_empty() || a.starts_with(':') || (digits.len() < a.len() && (digits.is_empty() || digits.starts_with(':')))
+            };
+            ok.then_some(if tag == "image" || is_image_ext(&low) { "Image attachment" } else { "File attachment" })
+        });
+        let Some(k) = kind else { break };
+        if fallback.is_none() || k == "Image attachment" { fallback = Some(k); }
+        s = closed.map_or("", |e| rest[e + 1..].trim_start_matches([' ', '\t', '-', '—', '·', ':']));
+    }
+    (s.trim(), fallback)
+}
+
 pub fn derive_session_title(raw: &str, project: &str) -> String {
-    let line = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let mut line = "";
+    let mut att_fallback: Option<&'static str> = None;
+    for raw_line in raw.lines() {
+        let t = raw_line.trim();
+        if t.is_empty() { continue; }
+        if t.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("attachment:")) {
+            let k = if is_image_ext(&t.to_ascii_lowercase()) { "Image attachment" } else { "File attachment" };
+            if att_fallback.is_none() || k == "Image attachment" { att_fallback = Some(k); }
+            continue;
+        }
+        let (cleaned, fb) = strip_attachment_prefix(t);
+        if let Some(k) = fb { if att_fallback.is_none() || k == "Image attachment" { att_fallback = Some(k); } }
+        if !cleaned.is_empty() { line = cleaned; break; }
+    }
     let mut s = line.split_whitespace().collect::<Vec<_>>().join(" ");
     while let Some((cmd, tail)) = s.strip_prefix('/').and_then(|r| r.split_once(' ')) {
         if cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { s = tail.trim().into(); } else { break }
@@ -259,6 +303,9 @@ pub fn derive_session_title(raw: &str, project: &str) -> String {
             s = t.into();
             break;
         }
+    }
+    if s.is_empty() {
+        if let Some(fb) = att_fallback { return fb.into(); }
     }
     if s.is_empty() || (is_noisy_question_title(line) && !project.trim().is_empty()) {
         let p = project.split(['_', '-']).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); c.next().map(|h| format!("{}{}", h.to_ascii_uppercase(), c.as_str())).unwrap_or_default() }).collect::<Vec<_>>().join(" ");
@@ -1189,6 +1236,20 @@ pub mod sync {
             assert_eq!(crate::normalize_host("https://WWW.Example.com:8443/a?b=1"), "example.com");
             assert!(apply(Path::new("/tmp"), &json!({"branch": "--upload-pack=evil"})).is_err());
             assert!(apply(Path::new("/tmp"), &json!({"commit": "--hard"})).is_err());
+        }
+
+        #[test]
+        fn derive_session_title_strips_leading_attachment_markers() {
+            assert_eq!(crate::derive_session_title("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]\n\nHelp me review the weekly architecture slides", "demo"), "Review the weekly architecture slides");
+            assert_eq!(crate::derive_session_title("[Image 1: a.png] [Image 2: b.png] Compare these layouts", ""), "Compare these layouts");
+            assert_eq!(crate::derive_session_title("[File 1: spec.pdf]\n\nSummarize section three", ""), "Summarize section three");
+            assert_eq!(crate::derive_session_title("[Attachment: /var/lib/hive/files/9-pic.png]\n\nFix header contrast", ""), "Fix header contrast");
+            assert_eq!(crate::derive_session_title("Attachment: /var/lib/hive/files/9-pic.png\n\nUpdate footer spacing", ""), "Update footer spacing");
+            assert_eq!(crate::derive_session_title("[Image 1: Screenshot 2026-12-23 at 20.56.04.png]", "demo"), "Image attachment");
+            assert_eq!(crate::derive_session_title("[Image 1: Screenshot 2026-12-23 at 20.56.04 PM", "demo"), "Image attachment");
+            assert_eq!(crate::derive_session_title("[File: quarterly-notes.pdf]", ""), "File attachment");
+            assert_eq!(crate::derive_session_title("Attachment: /var/lib/hive/files/9-pic.png", ""), "Image attachment");
+            assert_eq!(crate::derive_session_title("[ImageMagick] crash on large png", ""), "[ImageMagick] crash on large png");
         }
     }
 }
