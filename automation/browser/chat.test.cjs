@@ -113,7 +113,17 @@ test('Knowledge Base renders free-form server categories without closed allowlis
   const drHtml = usageDrawerHtml({ id: 4, scope: '', text: 'Always verify', exposures: 12, acks: 3 }, [{ kind: 'influence', task_id: 9, session_title: 'Deploy', default_action: 'skip check', changed_to: 'ran full suite', at: 1000 }], false, 2000, () => '1s', () => 'Global', esc);
   assert.ok(drHtml.includes('Would have: skip check') && drHtml.includes('Changed to: ran full suite') && drHtml.includes('openChat(9)'));
   const infHtml = influenceMsgHtml({ text: JSON.stringify({ items: [{ kind: 'rule', id: 4, default_action: 'used stub', changed_to: 'verified live' }] }) }, esc);
-  assert.ok(infHtml.includes('Adjusted by 1 rule/memory') && !infHtml.includes('R4') && infHtml.includes('used stub') && infHtml.includes('verified live'));
+  assert.ok(infHtml.includes('Adjusted by 1 rule/memory') && !infHtml.includes('R4') && infHtml.includes('used stub') && infHtml.includes('verified live') && infHtml.includes("openHiveTarget('hive://settings?tab=rules')") && infHtml.includes('Open ›'));
+  const infRichHtml = influenceMsgHtml({
+    text: JSON.stringify({
+      items: [
+        { kind: 'rule', id: 12, title: 'Verify builds live', default_action: 'assumed green', changed_to: 'ran full suite' },
+        { kind: 'memory', id: 7, title: 'Preferred editor', default_action: 'used nano', changed_to: 'opened Neovim' },
+        { kind: 'memory', id: 8, default_action: 'used light theme', changed_to: 'kept dark theme' },
+      ],
+    }),
+  }, esc);
+  assert.ok(infRichHtml.includes('Adjusted by 3 rules & memories') && infRichHtml.includes('Verify builds live') && infRichHtml.includes('Preferred editor') && infRichHtml.includes('Knowledge Base') && infRichHtml.includes('Would have:') && infRichHtml.includes('Changed to:') && infRichHtml.includes("openHiveTarget('hive://settings?tab=rules')") && infRichHtml.includes("openHiveTarget('hive://knowledge?tab=facts')") && !infRichHtml.includes('R12') && !infRichHtml.includes('M7'));
 });
 
 test('Workspace keeps unread replies visible and Logs keep full two-way replies (R315)', async () => {

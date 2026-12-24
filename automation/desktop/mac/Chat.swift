@@ -1043,15 +1043,39 @@ struct MessageView: View, Equatable {
 struct InfluenceDisclosureView: View {
     let raw: String
     @State private var open = false
-    private struct Item: Identifiable { let id: String; let refId: Int; let kind, def, changed: String }
-    private var items: [Item] {
-        guard let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let arr = (o["items"] as? [[String: Any]]) ?? (o["influences"] as? [[String: Any]]) else { return [] }
+    @State private var expandedIds: Set<String> = []
+    struct Item: Identifiable, Equatable { let id: String; let refId: Int; let kind, title, def, changed: String; var quote = "" }
+
+    static func parseItems(_ raw: String) -> [Item] {
+        guard let d = raw.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let arr = (o["items"] as? [[String: Any]]) ?? (o["influences"] as? [[String: Any]]) else { return [] }
+        let str = { (x: [String: Any], k: String) in (x[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         return arr.enumerated().map { i, x in
-            Item(id: "\(i)-\(x["id"] ?? 0)", refId: (x["id"] as? NSNumber)?.intValue ?? 0, kind: (x["kind"] as? String) ?? "rule", def: (x["default_action"] as? String) ?? "", changed: (x["changed_to"] as? String) ?? "")
+            let k = str(x, "kind").lowercased()
+            return Item(id: "\(i)-\(x["id"] ?? 0)", refId: (x["id"] as? NSNumber)?.intValue ?? 0,
+                        kind: k.isEmpty ? "rule" : k, title: str(x, "title"), def: str(x, "default_action"),
+                        changed: str(x, "changed_to"), quote: str(x, "quote"))
         }.filter { !$0.def.isEmpty || !$0.changed.isEmpty }
     }
+
+    static func resolveDisplay(_ item: Item, rules: [RuleItem], facts: [Fact]) -> (title: String, detail: String, quote: String, target: String) {
+        let clean = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let fallback = clean(item.title)
+        if item.kind.lowercased() == "memory" {
+            let fact = item.refId > 0 ? (facts.first { $0.memId == item.refId } ?? facts.first { $0.memId == 0 && $0.id == item.refId }) : nil
+            let key = clean(fact?.key ?? "")
+            let title = !key.isEmpty ? key : (!fallback.isEmpty ? fallback : "Knowledge Base entry")
+            return (title, clean(fact?.value ?? ""), "", "hive://knowledge?tab=facts")
+        }
+        let rule = item.refId > 0 ? rules.first { $0.id == item.refId } : nil
+        let text = clean(rule?.text ?? "")
+        let title = !text.isEmpty ? text : (!fallback.isEmpty ? fallback : "Rule")
+        let detail = rule.map { let sc = clean($0.scope); return sc.isEmpty ? "Global" : sc } ?? ""
+        return (title, detail, clean(item.quote), "hive://settings?tab=rules")
+    }
+
     var body: some View {
-        let list = items
+        let list = Self.parseItems(raw)
         if !list.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Button { open.toggle() } label: {
@@ -1062,17 +1086,36 @@ struct InfluenceDisclosureView: View {
                     }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain())
                 if open {
-                    VStack(alignment: .leading, spacing: 7) {
+                    let rules = IdeStore.shared.rules, facts = IdeStore.shared.facts
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(list) { it in
+                            let info = Self.resolveDisplay(it, rules: rules, facts: facts)
+                            let expanded = expandedIds.contains(it.id)
+                            let isMem = it.kind == "memory"
                             HStack(alignment: .top, spacing: 8) {
-                                Tag(text: it.kind == "memory" ? "Knowledge Base" : "Rule", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
-                                VStack(alignment: .leading, spacing: 2) {
-                                    if !it.def.isEmpty { Text("Would have: \(it.def)").font(inter(11.5)).foregroundStyle(Ink.faint) }
-                                    if !it.changed.isEmpty { Text("Changed to: \(it.changed)").font(inter(12)).foregroundStyle(Ink.text) }
+                                Tag(text: isMem ? "Memory" : "Rule", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Button {
+                                        if expanded { expandedIds.remove(it.id) } else { expandedIds.insert(it.id) }
+                                    } label: {
+                                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                            Text(info.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).multilineTextAlignment(.leading)
+                                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(expanded ? 90 : 0))
+                                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain())
+                                    if expanded {
+                                        if !info.detail.isEmpty { Text(isMem ? info.detail : "Scope: \(info.detail)").font(inter(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                        if !info.quote.isEmpty { Text("“\(info.quote)”").font(inter(11)).foregroundStyle(Ink.faint).textSelection(.enabled) }
+                                    }
+                                    if !it.def.isEmpty { Text("Would have: \(it.def)").font(inter(11.5)).foregroundStyle(Ink.faint).textSelection(.enabled) }
+                                    if !it.changed.isEmpty { Text("Changed to: \(it.changed)").font(inter(12)).foregroundStyle(Ink.text).textSelection(.enabled) }
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(spacing: 6) {
+                                    Button("Open") { IdeStore.shared.openHiveTarget(info.target) }.buttonStyle(Pill()).fixedSize()
+                                    if !isMem && it.refId > 0 { Button("Not useful") { IdeStore.shared.overrideRule(it.refId) }.buttonStyle(Pill()).fixedSize() }
                                 }
-                                Spacer(minLength: 4)
-                                if it.kind != "memory" && it.refId > 0 { Button("Not useful") { IdeStore.shared.overrideRule(it.refId) }.buttonStyle(Pill()).fixedSize() }
                             }
+                            if it.id != list.last?.id { Hair() }
                         }
                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
                 }

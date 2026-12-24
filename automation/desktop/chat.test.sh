@@ -684,10 +684,27 @@ struct ChatTests {
         precondition(optStore.localSessions[failId]?.task.progress == "Starting…")
         HomeComposer.finishOptimisticSession(in: optStore, tempId: failId, ok: false, maxIdBefore: 301)
         precondition(optStore.localSessions[failId] == nil && HomeComposer.linkedRealIds[failId] == nil, "Failed Home send must clear optimistic entry immediately")
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, and instant optimistic Home sessions)")
+        // InfluenceDisclosureView: resolve full rule/memory titles, details, quotes, and bi-directional open targets (R262).
+        let infRaw = """
+        {"items":[{"kind":"rule","id":14,"title":"Short fallback","default_action":"Skipped suite","changed_to":"Ran full suite","quote":"always verify"},{"kind":"memory","id":22,"title":"editor_pref","default_action":"Opened nano","changed_to":"Opened Neovim"},{"kind":"rule","id":999,"title":"Archived guidance","default_action":"Default","changed_to":"Adjusted"},{"kind":"memory","id":998,"default_action":"Old","changed_to":"New"}]}
+        """
+        let infItems = InfluenceDisclosureView.parseItems(infRaw)
+        precondition(infItems.count == 4 && infItems[0].title == "Short fallback" && infItems[1].kind == "memory")
+        let infRules = [RuleItem(id: 14, text: "Always run full test suite before finishing", scope: "", code: "")]
+        let infFacts = [Fact(id: 0, memId: 22, section: "Facts", key: "preferred editor", value: "Neovim", group: "", origin: .empty)]
+        let rDisp = InfluenceDisclosureView.resolveDisplay(infItems[0], rules: infRules, facts: infFacts)
+        precondition(rDisp.title == "Always run full test suite before finishing" && rDisp.detail == "Global" && rDisp.quote == "always verify" && rDisp.target == "hive://settings?tab=rules")
+        let mDisp = InfluenceDisclosureView.resolveDisplay(infItems[1], rules: infRules, facts: infFacts)
+        precondition(mDisp.title == "preferred editor" && mDisp.detail == "Neovim" && mDisp.quote.isEmpty && mDisp.target == "hive://knowledge?tab=facts")
+        let rFb = InfluenceDisclosureView.resolveDisplay(infItems[2], rules: infRules, facts: infFacts)
+        precondition(rFb.title == "Archived guidance" && rFb.detail.isEmpty && rFb.target == "hive://settings?tab=rules")
+        let mFb = InfluenceDisclosureView.resolveDisplay(infItems[3], rules: infRules, facts: infFacts)
+        precondition(mFb.title == "Knowledge Base entry" && mFb.detail.isEmpty && mFb.target == "hive://knowledge?tab=facts")
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, and InfluenceDisclosureView bi-directional links)")
     }
 }
 SWIFT
+grep -q 'resolveDisplay' automation/desktop/mac/Chat.swift && grep -q 'openHiveTarget(info.target)' automation/desktop/mac/Chat.swift && grep -q 'expandedIds' automation/desktop/mac/Chat.swift || { echo "FAIL: InfluenceDisclosureView must resolve full titles, expand inline, and link via openHiveTarget" >&2; exit 1; }
 grep -q 'Window("Hive", id: "main")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'WindowGroup("Hive"' automation/desktop/mac/HiveIDE.swift && ! grep -q 'setActivationPolicy(.accessory)' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: HiveIDEApp must stay a .regular single-window app so macOS never opens Hive over fullscreen Spaces" >&2; exit 1; }
 grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Start indexing' automation/desktop/mac/Pages.swift && ! grep -q 'Deep (~3–6 hr)' automation/desktop/mac/Pages.swift && ! grep -q '10,000×' automation/desktop/mac/Pages.swift && ! grep -q 'CoALA/Letta' automation/desktop/mac/Pages.swift || { echo "FAIL: Index My Life must use a single clean start action without depth tiers or boilerplate KB subtitles" >&2; exit 1; }
 ! grep -q '\.sheet(' automation/desktop/mac/*.swift || { echo "FAIL: All Hive Desktop modals must use click-outside dismissible overlays (ModalBackdrop), never .sheet()" >&2; exit 1; }

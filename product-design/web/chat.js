@@ -343,10 +343,22 @@ export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc)
 
 export function influenceMsgHtml(r, esc) {
   let d = null; try { d = JSON.parse(r.text || ''); } catch {}
-  const items = Array.isArray(d?.items) ? d.items : (Array.isArray(d?.influences) ? d.influences : []);
+  const items = (Array.isArray(d?.items) ? d.items : (Array.isArray(d?.influences) ? d.influences : []))
+    .filter(i => i && (String(i.default_action || '').trim() || String(i.changed_to || '').trim()));
   if (!items.length) return '';
-  const rows = items.map(i => `<div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--line);font-size:12px"><b>${i.kind === 'memory' ? 'Knowledge Base' : 'Rule'}</b> <span style="color:var(--muted)">Would have:</span> ${esc(i.default_action || '')} <span style="color:var(--honey)">→</span> ${esc(i.changed_to || '')}</div>`).join('');
-  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${items.length} ${items.length === 1 ? 'rule/memory' : 'rules & memories'}</summary><div style="display:flex;flex-direction:column;gap:5px;padding-top:6px">${rows}</div></details>`;
+  const rows = items.map(i => {
+    const isMem = String(i.kind || '').toLowerCase() === 'memory';
+    const title = String(i.title || '').trim() || (isMem ? 'Knowledge Base' : 'Rule');
+    const target = isMem ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules';
+    const def = String(i.default_action || '').trim(), chg = String(i.changed_to || '').trim();
+    const diff = [
+      def ? `<span style="color:var(--muted)">Would have:</span> ${esc(def)}` : '',
+      chg ? `<span style="color:var(--honey)">${def ? '→ ' : ''}Changed to:</span> ${esc(chg)}` : '',
+    ].filter(Boolean).join(' ');
+    const openLink = `<a href="${target}" onclick="event.preventDefault();openHiveTarget('${target}')" style="flex:none;margin-left:auto;font:500 11.5px/1.3 var(--sans);color:var(--link);text-decoration:none;white-space:nowrap">Open ›</a>`;
+    return `<div style="padding:7px 9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:12px/1.45 var(--sans);white-space:normal;overflow:visible;display:flex;flex-direction:column;gap:3px"><div style="display:flex;align-items:baseline;gap:6px;font:12.5px/1.4 var(--sans);white-space:normal;overflow:visible"><i class="badge warn">${isMem ? 'Memory' : 'Rule'}</i><b style="color:var(--fg);font-weight:600;min-width:0;overflow-wrap:anywhere">${esc(title)}</b>${openLink}</div>${diff ? `<div style="font:12px/1.45 var(--sans);color:var(--fg);white-space:normal;overflow:visible">${diff}</div>` : ''}</div>`;
+  }).join('');
+  return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${items.length} ${items.length === 1 ? 'rule/memory' : 'rules & memories'}</summary><div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;white-space:normal;overflow:visible">${rows}</div></details>`;
 }
 
 export function auditPlanHtml(p, esc) {
