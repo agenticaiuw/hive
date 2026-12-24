@@ -90,7 +90,8 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     private let pairOverlay = UIView(), pairCard = UIView(), pairTitle = UILabel(), pairSub = UILabel(), pairStatus = UILabel()
     private let scanBtn = UIButton(type: .system), pasteBtn = UIButton(type: .system)
 #if !HIVE_APPSTORE
-    private let control = UILabel(), card = UIView(), install = UIButton(type: .system)
+    private let control = UILabel(), card = UIView(), install = UIButton(type: .system), phoneBtn = UIButton(type: .system)
+    private let controlRow = UIStackView(), enableControlBtn = UIButton(type: .system), dismissControlBtn = UIButton(type: .system)
     private var previewing = false
 #else
     private let editionBtn = UIButton(type: .system)
@@ -181,11 +182,19 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         let cardW = pairCard.widthAnchor.constraint(equalTo: pairOverlay.widthAnchor, constant: -48); cardW.priority = .defaultHigh
         NSLayoutConstraint.activate([pairCard.centerXAnchor.constraint(equalTo: pairOverlay.centerXAnchor), pairCard.centerYAnchor.constraint(equalTo: pairOverlay.centerYAnchor, constant: -20), pairCard.widthAnchor.constraint(lessThanOrEqualToConstant: 340), cardW])
 #if !HIVE_APPSTORE
+        r.image = UIImage(systemName: "iphone.radiowaves.left.and.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
+        phoneBtn.configuration = r; phoneBtn.accessibilityLabel = "Phone Control"
+        phoneBtn.addAction(UIAction { [weak self] _ in self?.showPhoneControlSheet() }, for: .touchUpInside)
         Dashboard.pill(install, "Update Hive", primary: false); install.addAction(UIAction { [weak self] _ in self?.updateHive() }, for: .touchUpInside)
-        for b in [install, retryBtn, safari, voice] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-        let top = UIStackView(arrangedSubviews: [status, voice, safari]); top.alignment = .center; top.spacing = 8
+        for b in [install, retryBtn, safari, voice, phoneBtn] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let top = UIStackView(arrangedSubviews: [status, phoneBtn, voice, safari]); top.alignment = .center; top.spacing = 8
         for v in [retryBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
-        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text; Dashboard.card(card, control)
+        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text
+        Dashboard.pill(enableControlBtn, "Enable", primary: true, heightInset: 7); enableControlBtn.addAction(UIAction { _ in Link.shared.requestPhoneControl() }, for: .touchUpInside)
+        Dashboard.pill(dismissControlBtn, "Not Now", primary: false, heightInset: 7); dismissControlBtn.addAction(UIAction { _ in Link.shared.dismissPhoneControlPrompt() }, for: .touchUpInside)
+        for v in [enableControlBtn, dismissControlBtn, UIView()] { controlRow.addArrangedSubview(v) }; controlRow.spacing = 8; controlRow.isHidden = true
+        let controlStack = UIStackView(arrangedSubviews: [control, controlRow]); controlStack.axis = .vertical; controlStack.spacing = 10
+        Dashboard.card(card, controlStack)
         let bar = UIStackView(arrangedSubviews: [top, actions, card]); bar.axis = .vertical; bar.spacing = 8
 #else
         r.image = UIImage(systemName: "info.circle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
@@ -275,12 +284,26 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     }
 
     private func openInstaller(_ url: URL) {
-        install.isEnabled = false; install.configuration?.showsActivityIndicator = true
+        install.isEnabled = false; install.configuration?.title = "Installing…"; install.configuration?.showsActivityIndicator = true
         UIApplication.shared.open(url, options: [:]) { [weak self] ok in
             guard let self else { return }
-            self.install.isEnabled = true; self.install.configuration?.showsActivityIndicator = false
-            self.showNotice(ok ? "Hive update" : "Couldn't open the installer", ok ? "Confirm Install in the iOS prompt, then reopen Hive when the download finishes." : "iOS couldn't open the Hive install link.")
+            if !ok {
+                self.install.isEnabled = true; self.install.configuration?.title = "Update Hive"; self.install.configuration?.showsActivityIndicator = false
+                self.showNotice("Couldn't open the installer", "iOS couldn't open the Hive install link.")
+                return
+            }
+            // Don't stack an overlapping UIAlertController over iOS's native "would like to install Hive" system sheet.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self else { return }
+                self.install.isEnabled = true; self.install.configuration?.title = "Update Hive"; self.install.configuration?.showsActivityIndicator = false
+            }
         }
+    }
+
+    private func showPhoneControlSheet() {
+        presentSheet(PhoneControlSheet(onStart: { [weak self] in
+            self?.dismiss(animated: true) { Link.shared.requestPhoneControl() }
+        }, onDismiss: { [weak self] in self?.dismiss(animated: true) }))
     }
 #else
     private func showEditionSheet() {
@@ -417,7 +440,10 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         retryBtn.isHidden = !loadFailed || !hidePairOverlay
 #if !HIVE_APPSTORE
         install.isHidden = link.update == nil; actions.isHidden = retryBtn.isHidden && install.isHidden
-        control.text = link.control; card.isHidden = link.calls != nil || link.control.isEmpty
+        let pcActive = link.calls != nil, pcStarting = link.phoneControlRequested && !pcActive
+        phoneBtn.configuration?.baseForegroundColor = pcActive ? Dashboard.accent : (pcStarting ? Dashboard.text : Dashboard.muted)
+        control.text = link.control; controlRow.isHidden = !link.phoneControlPrompted || pcActive
+        card.isHidden = pcActive || (link.control.isEmpty && !link.phoneControlPrompted)
 #else
         actions.isHidden = retryBtn.isHidden
 #endif
@@ -558,10 +584,28 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     static let changed = Notification.Name("hive.changed")
     static let protocolVersion = 1
 #if !HIVE_APPSTORE
-    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { changed() } }
+    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false }; changed() } }
     @objc public var control = "" { didSet { changed() } }
+    @objc public var onRequestPhoneControl: (() -> Void)?
+    static let autoStartControlKey = "HiveAutoStartPhoneControl"
+    private(set) var phoneControlRequested = false, phoneControlPrompted = false
     private(set) var update: URL?, latestInstallURL: URL?
     private var lastUpdateCheckAt: Date = .distantPast
+    var autoStartPhoneControl: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.autoStartControlKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.autoStartControlKey); changed() }
+    }
+    @objc public func requestPhoneControl() {
+        phoneControlPrompted = false; phoneControlRequested = true
+        if calls == nil && control.isEmpty { control = "Starting phone control…" }
+        changed()
+        onRequestPhoneControl?()
+    }
+    func dismissPhoneControlPrompt() {
+        phoneControlPrompted = false
+        if !phoneControlRequested { control = "" }
+        changed()
+    }
 #endif
     private(set) var pairing: Pairing?, wsConnected = false, httpConnected = false, hostOffline = false, refused = false, pairNote = "", migrationReason: PairingMigrationReason?
     private var wsSession: URLSession?, httpSession: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false, probeGen = 0, infoCheckedFor: String?
@@ -609,6 +653,14 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     }
     @discardableResult @objc public func handleOpenURL(_ url: URL) -> Bool {
         let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+#if !HIVE_APPSTORE
+        if url.scheme?.lowercased() == "hive" {
+            let host = (url.host ?? "").lowercased(), p = url.path.lowercased()
+            if host == "phone-control" || host == "automation" || p.contains("phone-control") || p.contains("automation") {
+                requestPhoneControl(); return true
+            }
+        }
+#endif
         guard let t = Pairing.parseTicket(raw), !t.code.isEmpty || hasPreservedToken else { return false }
         pair(ticket: raw); return true
     }
@@ -620,9 +672,11 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
 #if !HIVE_APPSTORE
     func checkPublishedUpdate(_ completion: ((URL?) -> Void)? = nil) {
         lastUpdateCheckAt = Date()
-        guard let url = URL(string: "https://agenticaiuw.github.io/hive/phone.json") else { completion?(nil); return }
+        guard let url = URL(string: "https://agenticaiuw.github.io/hive/phone.json?t=\(Int(Date().timeIntervalSince1970))") else { completion?(nil); return }
         let cur = Int((Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "") ?? 0
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
             guard let data, let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let raw = obj["install"] as? String, let u = URL(string: raw), u.scheme == "itms-services" else { DispatchQueue.main.async { completion?(nil) }; return }
             DispatchQueue.main.async { self?.latestInstallURL = u; if (obj["build"] as? Int ?? 0) > cur { self?.update = u }; self?.changed(); completion?(u) }
         }.resume()
@@ -840,7 +894,17 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         return reply(id, 501, safeJSONString(off) ?? "", ws)
 #else
         guard let calls else {
-            let off = ["value": ["error": "phone control is off", "message": control.isEmpty ? "Phone control is starting." : control]]
+            if autoStartPhoneControl && !phoneControlRequested { requestPhoneControl() }
+            else if !phoneControlRequested && !phoneControlPrompted {
+                phoneControlPrompted = true; control = "An agent requested Phone Control."
+                changed()
+                if UIApplication.shared.applicationState != .active {
+                    let c = UNMutableNotificationContent(); c.title = "Hive Phone Control"; c.body = "An agent wants to automate your iPhone. Open Hive to allow."
+                    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "hive.phone.control", content: c, trigger: nil))
+                }
+            }
+            let msg = phoneControlRequested ? (control.isEmpty ? "Phone control is starting on iPhone." : control) : "Phone control is paused on iPhone. Tap Phone Control in Hive (or run the Start Phone Control Shortcut) to enable it."
+            let off = ["value": ["error": "phone control is off", "message": msg]]
             return reply(id, 503, safeJSONString(off) ?? "", ws)
         }
         Link.performControl { [weak self] in calls(method, path, body) { [weak self] st, txt in self?.reply(id, st, txt, ws) } }
@@ -892,6 +956,19 @@ public struct StartHiveVoiceIntent: AppIntent {
         return .result(dialog: IntentDialog("Hive is listening."))
     }
 }
+#if !HIVE_APPSTORE
+public struct StartPhoneControlIntent: AppIntent {
+    public static var title: LocalizedStringResource = "Start Phone Control"
+    public static var description = IntentDescription("Enable on-demand Hive iPhone screen automation for the current session.")
+    public static var openAppWhenRun: Bool = true
+    public init() {}
+    @MainActor
+    public func perform() async throws -> some IntentResult & ProvidesDialog {
+        Link.shared.requestPhoneControl()
+        return .result(dialog: IntentDialog("Starting Hive Phone Control."))
+    }
+}
+#endif
 public struct HiveShortcuts: AppShortcutsProvider {
     public static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -906,8 +983,55 @@ public struct HiveShortcuts: AppShortcutsProvider {
             shortTitle: "Listen with Hive",
             systemImageName: "waveform.badge.mic"
         )
+#if !HIVE_APPSTORE
+        AppShortcut(
+            intent: StartPhoneControlIntent(),
+            phrases: ["Start phone control in \(.applicationName)", "Enable \(.applicationName) automation"],
+            shortTitle: "Start Phone Control",
+            systemImageName: "iphone.radiowaves.left.and.right"
+        )
+#endif
     }
 }
+
+#if !HIVE_APPSTORE
+private struct PhoneControlSheet: View {
+    let onStart: () -> Void
+    let onDismiss: () -> Void
+    @State private var autoStart = Link.shared.autoStartPhoneControl
+    private var active: Bool { Link.shared.calls != nil }
+    private var starting: Bool { Link.shared.phoneControlRequested && !active }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Phone Control").font(.system(size: 18, weight: .semibold)).foregroundStyle(HiveTheme.fg)
+                    Spacer()
+                    Button("Done", action: onDismiss).font(.system(size: 14, weight: .medium)).foregroundStyle(HiveTheme.muted)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(.system(size: 13, weight: .semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted)
+                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control.").font(.system(size: 13.5)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    if !active {
+                        Button(action: onStart) {
+                            HStack {
+                                Image(systemName: "iphone.radiowaves.left.and.right")
+                                Text(starting ? "Retry Phone Control" : "Start Phone Control").font(.system(size: 14.5, weight: .semibold))
+                            }.frame(maxWidth: .infinity).padding(.vertical, 12)
+                                .background(HiveTheme.accent, in: Capsule()).foregroundStyle(HiveTheme.onAccent)
+                        }
+                    }
+                    Toggle(isOn: $autoStart) {
+                        Text("Auto-start when an agent requests phone control").font(.system(size: 13.5)).foregroundStyle(HiveTheme.fg)
+                    }.tint(HiveTheme.accent).onChange(of: autoStart) { _, v in Link.shared.autoStartPhoneControl = v }
+                }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
+            }.padding(18)
+        }.background(HiveTheme.bg).preferredColorScheme(.dark)
+    }
+}
+#endif
 
 private struct VoiceWakeWordSheet: View {
     let onOpenVocalShortcuts: () -> Void

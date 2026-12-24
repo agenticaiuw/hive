@@ -75,6 +75,13 @@ final class HivePhone: XCTestCase {
         XCTAssertEqual(Pairing.canonicalURL(fromStatus: 200, headers: [:], body: ["address": edge], currentURL: "http://192.168.1.5:8790", allowLoopback: false), edge)
         XCTAssertNil(Pairing.canonicalURL(fromStatus: 200, headers: [:], body: ["address": "http://127.0.0.1:8790"], currentURL: edge, allowLoopback: false))
         verifyPairingStoreMigration(edge: edge, tok: tok)
+        var controlTriggered = 0
+        let prevHandler = Link.shared.onRequestPhoneControl
+        Link.shared.onRequestPhoneControl = { controlTriggered += 1 }
+        XCTAssertTrue(Link.shared.handleOpenURL(URL(string: "hive://phone-control")!))
+        XCTAssertTrue(Link.shared.handleOpenURL(URL(string: "hive://automation/start")!))
+        XCTAssertEqual(controlTriggered, 2)
+        Link.shared.onRequestPhoneControl = prevHandler
         let sid = call("GET", "/status")["sessionId"] as? String ?? ""
         XCTAssertFalse(sid.isEmpty)
         XCTAssertGreaterThan((Data(base64Encoded: call("GET", "/screenshot")["value"] as? String ?? "") ?? Data()).count, 24)
