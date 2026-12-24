@@ -221,9 +221,33 @@ extension IdeStore {
                 catchupTaskId = nil; open(task: tid, focusLogId: lid); return
             }
         }
-        if let url = URL(string: target), ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url); return }
-        let path = (target as NSString).expandingTildeInPath
-        if FileManager.default.fileExists(atPath: path) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]); return }
+        if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
+        if let fileURL = Self.localFileURL(for: target), FileManager.default.fileExists(atPath: fileURL.path) {
+            let ext = fileURL.pathExtension.lowercased()
+            let openDirectly: Set<String> = ["html", "htm", "png", "jpg", "jpeg", "webp", "gif", "svg", "pdf", "mp4", "mov", "m4a", "wav", "mp3", "md", "txt", "json"]
+            if openDirectly.contains(ext) { NSWorkspace.shared.open(fileURL) }
+            else { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+            return
+        }
+    }
+    nonisolated static func localFileURL(for target: String) -> URL? {
+        let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        if t.hasPrefix("hive:///") {
+            let raw = String(t.dropFirst("hive://".count))
+            let path = (raw.removingPercentEncoding ?? raw) as NSString
+            return URL(fileURLWithPath: path.expandingTildeInPath)
+        }
+        if t.hasPrefix("file://") {
+            if let u = URL(string: t), u.isFileURL { return u }
+            let raw = String(t.dropFirst("file://".count))
+            let path = (raw.removingPercentEncoding ?? raw) as NSString
+            return URL(fileURLWithPath: path.expandingTildeInPath)
+        }
+        if t.hasPrefix("/") || t.hasPrefix("~") {
+            return URL(fileURLWithPath: (t as NSString).expandingTildeInPath)
+        }
+        return nil
     }
     func open(task id: Int, focusLogId: Int = 0) {
         catchupTaskId = nil

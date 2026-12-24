@@ -607,31 +607,69 @@ enum HiveInstance {
     }
 }
 
+private final class MainWindowKeeper: NSObject, NSWindowDelegate {
+    weak var appDelegate: AppDelegate?
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if appDelegate?.allowFullQuit == true { return true }
+        sender.orderOut(nil)
+        return false
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Process?
+    private let windowKeeper = MainWindowKeeper()
+    weak var keptMainWindow: NSWindow?
     var allowFullQuit = false
     var suppressInitialWindow = HiveInstance.shouldStartInBackground(arguments: CommandLine.arguments)
     var openMainWindowAction: (() -> Void)?
 
-    private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] { NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain } }
-    func hideToMenuBar() { for w in mainWindows() { w.close() } }
+    private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] {
+        var list = NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain }
+        if let kept = keptMainWindow, kept != excluding, !list.contains(kept) { list.insert(kept, at: 0) }
+        return list
+    }
+    func attachMainWindow(_ w: NSWindow) {
+        keptMainWindow = w
+        windowKeeper.appDelegate = self
+        if w.delegate == nil || w.delegate === windowKeeper { w.delegate = windowKeeper }
+        Self.configureDesktopWindow(w)
+    }
+    func hideToMenuBar() { for w in mainWindows() { w.orderOut(nil) } }
     static func desktopCollectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
         current.subtracting([.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace, .stationary, .transient]).union([.managed, .fullScreenPrimary])
     }
     static func configureDesktopWindow(_ w: NSWindow) { w.collectionBehavior = desktopCollectionBehavior(from: w.collectionBehavior); w.level = .normal }
+    static func shouldReopenMainWindow(hasVisibleWindowsFlag: Bool, mainWindows: [(visible: Bool, miniaturized: Bool)]) -> Bool {
+        !hasVisibleWindowsFlag || !mainWindows.contains(where: { $0.visible && !$0.miniaturized })
+    }
     func showDesktopWindow() {
         suppressInitialWindow = false
         let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows]); NSApp.activate() }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            activate()
             let wins = self.mainWindows()
             if let existing = wins.first {
-                for extra in wins.dropFirst() { extra.close() }
-                Self.configureDesktopWindow(existing); activate(); existing.makeKeyAndOrderFront(nil)
+                for extra in wins.dropFirst() { extra.orderOut(nil) }
+                self.attachMainWindow(existing)
+                existing.alphaValue = 1
+                if existing.isMiniaturized { existing.deminiaturize(nil) }
+                existing.makeKeyAndOrderFront(nil)
+                activate()
             } else {
-                for w in NSApp.windows where !(w is NSPanel) && w.canBecomeMain { Self.configureDesktopWindow(w) }
                 self.openMainWindowAction?()
-                DispatchQueue.main.async { for w in self.mainWindows() { Self.configureDesktopWindow(w); w.makeKeyAndOrderFront(nil) }; activate() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self else { return }
+                    let opened = self.mainWindows()
+                    if let first = opened.first {
+                        self.attachMainWindow(first); first.alphaValue = 1
+                        if first.isMiniaturized { first.deminiaturize(nil) }
+                        first.makeKeyAndOrderFront(nil); activate()
+                    } else {
+                        self.openMainWindowAction?()
+                    }
+                }
             }
         }
     }
@@ -680,7 +718,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { if allowFullQuit { return .terminateNow }; hideToMenuBar(); return .terminateCancel }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if !flag { showDesktopWindow() }; return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        let states = mainWindows().map { (visible: $0.isVisible, miniaturized: $0.isMiniaturized) }
+        if Self.shouldReopenMainWindow(hasVisibleWindowsFlag: flag, mainWindows: states) { showDesktopWindow() }
+        return true
+    }
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let url = urls.first, url.scheme?.lowercased() == "hive" else { return }
         showDesktopWindow()
@@ -724,13 +766,12 @@ private struct QuietWindowSuppressor: NSViewRepresentable {
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
             guard let w = newWindow else { return }
-            AppDelegate.configureDesktopWindow(w)
+            delegate?.attachMainWindow(w)
             guard let d = delegate, d.suppressInitialWindow else { return }
             w.alphaValue = 0
             DispatchQueue.main.async {
                 guard d.suppressInitialWindow else { w.alphaValue = 1; return }
                 w.orderOut(nil)
-                w.close()
                 w.alphaValue = 1
             }
         }

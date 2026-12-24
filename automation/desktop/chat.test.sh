@@ -625,6 +625,23 @@ struct ChatTests {
             server: [["id": 100, "who": "owner", "text": "Expand catalog"], ["id": 101, "who": "owner", "text": "Clarification selected: Option 2\nAdditional owner note: no latin"], ["id": 102, "who": "hive", "text": "Couldn't wake Antigravity: run agy login"]]
         )
         precondition(merged.count == 4 && (merged[2]["text"] as? String)?.contains("Clarification selected: Option 2") == true && (merged[3]["who"] as? String) == "hive" && (merged[2]["id"] as? Int) == 1_000_000_101, "mergeLocalAndServerLogs must surface Hive clarify/owner/hive rows alongside local transcripts without duplicating local turns or colliding IDs")
+        // #2223/#2224/#2225: recursive bold+link + file:/// & hive:/// links, bulleted/local image resolution, and Dock reopen even when floating NSPanels exist:
+        let nestedMd = "- **[index.html](hive:///Users/you/previews/index.html)** — **Option 1 (`A`)** and [notes](file:///Users/you/notes.md)"
+        let nestedAttr = UnifiedMarkdownBuilder.build(nestedMd)
+        precondition(!nestedAttr.string.contains("hive:///") && !nestedAttr.string.contains("file:///") && !nestedAttr.string.contains("`A`") && nestedAttr.string.contains("index.html") && nestedAttr.string.contains("Option 1 (A)"), "UnifiedMarkdownBuilder must recursively parse links and inline code inside **bold**: \(nestedAttr.string)")
+        var foundLinkUrls: [String] = []
+        nestedAttr.enumerateAttribute(.link, in: NSRange(location: 0, length: nestedAttr.length)) { val, _, _ in
+            if let u = val as? URL { foundLinkUrls.append(u.absoluteString) }
+        }
+        precondition(foundLinkUrls.contains("hive:///Users/you/previews/index.html") && foundLinkUrls.contains("file:///Users/you/notes.md"), "Nested bold links and file:// links must retain clickable NSAttributedString .link attributes: \(foundLinkUrls)")
+        precondition(IdeStore.localFileURL(for: "hive:///Users/you/a%20b/index.html")?.path == "/Users/you/a b/index.html" && IdeStore.localFileURL(for: "file:///Users/you/notes.md")?.path == "/Users/you/notes.md" && IdeStore.localFileURL(for: "hive://task/42") == nil, "localFileURL must resolve hive:/// and file:// local paths without touching hive://task/ routes")
+        let bulletImgBlocks = RichOutcomeParser.parse("- ![Shot](/api/files/Users/you/shot.png)")
+        precondition(bulletImgBlocks == [.image("Shot", "/api/files/Users/you/shot.png")], "RichOutcomeParser must parse bullet-prefixed markdown images")
+        let srcMistaken = AttachmentPreview.resolvedSource(for: "/api/files/Users/you/shot.png")
+        let srcFile = AttachmentPreview.resolvedSource(for: "file:///Users/you/a%20b.png")
+        let srcEdge = AttachmentPreview.resolvedSource(for: "https://hive-edge.example.workers.dev/api/files/8540")
+        precondition(srcMistaken.localPath == "/Users/you/shot.png" && srcMistaken.apiPath == "/api/files/Users/you/shot.png" && srcFile.localPath == "/Users/you/a b.png" && srcEdge.apiPath == "/api/files/8540", "AttachmentPreview.resolvedSource must recover mistaken /api/files/Users/... paths, file:// URIs, and full Edge /api/files URLs")
+        precondition(AppDelegate.shouldReopenMainWindow(hasVisibleWindowsFlag: true, mainWindows: []) && AppDelegate.shouldReopenMainWindow(hasVisibleWindowsFlag: true, mainWindows: [(visible: false, miniaturized: false)]) && AppDelegate.shouldReopenMainWindow(hasVisibleWindowsFlag: true, mainWindows: [(visible: true, miniaturized: true)]) && !AppDelegate.shouldReopenMainWindow(hasVisibleWindowsFlag: true, mainWindows: [(visible: true, miniaturized: false)]), "Dock reopen must restore main Hive window even when macOS passes hasVisibleWindows=true due to floating HUD panels")
         var queued = [1, 2, 3].map { PendingAttachmentItem(id: $0, url: URL(fileURLWithPath: "/tmp/\($0).png")) }; var lastId = 0, inserted: [String] = []
         for pa in queued where pa.id > lastId { lastId = max(lastId, pa.id); inserted.append(pa.url.lastPathComponent) }
         queued.removeAll { $0.id <= lastId }; precondition(inserted == ["1.png", "2.png", "3.png"] && queued.isEmpty)

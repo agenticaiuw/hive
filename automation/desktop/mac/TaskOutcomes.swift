@@ -34,12 +34,13 @@ enum UnifiedMarkdownBuilder {
         return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil) -> NSMutableAttributedString {
+    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, depth: Int = 0) -> NSMutableAttributedString {
         let out = NSMutableAttributedString()
         var baseAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: color]
         if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
-        // Parse inline markdown: [label](url), `code`, **bold**, *italic*
-        let pattern = #"\[([^\]]+)\]\(((?:hive://|https?://)[^)\s]+)\)|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\n]+)\*"#
+        guard depth < 4 else { return NSMutableAttributedString(string: raw, attributes: baseAttrs) }
+        // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*
+        let pattern = #"\[([^\]]+)\]\(((?:hive://|file://|https?://|mailto:|/api/files/)[^)\s]+)\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
         guard let re = try? NSRegularExpression(pattern: pattern) else {
             return NSMutableAttributedString(string: raw, attributes: baseAttrs)
         }
@@ -52,24 +53,25 @@ enum UnifiedMarkdownBuilder {
             if m.range(at: 1).location != NSNotFound, m.range(at: 2).location != NSNotFound {
                 let lbl = ns.substring(with: m.range(at: 1))
                 let href = ns.substring(with: m.range(at: 2))
-                var a = baseAttrs
-                a[.foregroundColor] = linkColor
-                a[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                if let url = URL(string: href) { a[.link] = url }
-                out.append(NSAttributedString(string: lbl, attributes: a))
+                let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, depth: depth + 1)
+                let fullR = NSRange(location: 0, length: sub.length)
+                sub.addAttribute(.foregroundColor, value: linkColor, range: fullR)
+                sub.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullR)
+                if let url = URL(string: href) ?? href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) {
+                    sub.addAttribute(.link, value: url, range: fullR)
+                }
+                out.append(sub)
             } else if m.range(at: 3).location != NSNotFound {
                 var a = baseAttrs
                 a[.font] = monoFont
                 a[.backgroundColor] = codeBg
                 out.append(NSAttributedString(string: ns.substring(with: m.range(at: 3)), attributes: a))
             } else if m.range(at: 4).location != NSNotFound {
-                var a = baseAttrs
-                a[.font] = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
-                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 4)), attributes: a))
+                let boldF = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 4)), baseFont: boldF, color: color, paraStyle: paraStyle, depth: depth + 1))
             } else if m.range(at: 5).location != NSNotFound {
-                var a = baseAttrs
-                a[.font] = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
-                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 5)), attributes: a))
+                let italF = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 5)), baseFont: italF, color: color, paraStyle: paraStyle, depth: depth + 1))
             }
             cursor = m.range.location + m.range.length
         }
@@ -308,7 +310,7 @@ enum RichOutcomeParser {
             if !txt.isEmpty { blocks.append(.document(txt)) }
             docLines.removeAll()
         }
-        let imgRe = try? NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(([^)\s]+)\)$"#)
+        let imgRe = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$"#)
         let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
         let allLines = stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var idx = 0

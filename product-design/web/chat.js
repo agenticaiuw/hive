@@ -542,8 +542,8 @@ export function renderRichOutcomeHtml(raw, esc) {
   const inline = s => {
     let out = esc(s);
     out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
-    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/\[([^\]]+)\]\((hive:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
+    out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/)[^)\s]+)\)/g, (_, lbl, href) =>
       `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${href.replace(/'/g, '&#39;')}')">${lbl} ›</a>`);
     out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
       `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
@@ -598,7 +598,7 @@ export function renderRichOutcomeHtml(raw, esc) {
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
     flushTable();
-    const imgM = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    const imgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$/);
     if (imgM) {
       flushList();
       const cap = imgM[1], src = imgM[2];

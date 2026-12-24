@@ -355,12 +355,13 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             let close_one = |item: &Value| -> Result<i64, String> {
                 let tid = item["task"].as_i64().filter(|&n| n > 0).ok_or("give task as a positive number")?;
                 let done = item["done"] == true;
-                let outcome = item["outcome"].as_str().unwrap_or("");
+                let raw_outcome = item["outcome"].as_str().unwrap_or("");
                 let outcome_html = item["outcome_html"].as_str().unwrap_or("");
                 let outcome_diff = item["outcome_diff"].as_str().unwrap_or("");
-                if done && outcome.trim().is_empty() && outcome_html.trim().is_empty() && outcome_diff.trim().is_empty() {
+                if done && raw_outcome.trim().is_empty() && outcome_html.trim().is_empty() && outcome_diff.trim().is_empty() {
                     return Err(format!("Cannot mark task #{tid} done without a concrete `outcome`, `outcome_html`, or `outcome_diff` describing what has ALREADY been delivered, rendered, or verified."));
                 }
+                let outcome = upload_local_outcome_images(raw_outcome, hive);
                 let mut body = json!({"done":done,"outcome":outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
                 if !item["depends_on"].is_null() { body["depends_on"] = item["depends_on"].clone(); }
                 if item["options"].is_array() { body["options"] = item["options"].clone(); }
@@ -1242,4 +1243,64 @@ mod tests {
         let ui_desc = tools().into_iter().find(|t| t["name"] == "ui").unwrap()["description"].as_str().unwrap().to_string();
         assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && ui_desc.contains("use_interface"));
     }
+
+    #[test]
+    fn upload_local_outcome_images_rewrites_local_and_mistaken_api_paths() {
+        let dir = std::env::temp_dir().join(format!("hive-img-up-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let hive = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {
+            assert_eq!(m, "POST");
+            assert!(p.starts_with("/api/files?") && p.contains("shot.png") && b.unwrap()["data"].as_str().is_some_and(|s| !s.is_empty()));
+            Ok(json!({"path": "/var/lib/hive/files/9001-shot.png"}))
+        };
+        let md = format!("Done.\n![A](file://{})\n![B](/api/files{})\n![C](/api/files/77)", img.display(), img.display());
+        let out = upload_local_outcome_images(&md, &hive);
+        assert_eq!(out, "Done.\n![A](/api/files/9001)\n![B](/api/files/9001)\n![C](/api/files/77)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn upload_local_outcome_images(outcome: &str, hive: &dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>) -> String {
+    if !outcome.contains("![") { return outcome.to_string(); }
+    let mut out = String::with_capacity(outcome.len());
+    let mut rest = outcome;
+    while let Some(start) = rest.find("![") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(mid) = after.find("](") else { out.push_str(&rest[start..]); return out; };
+        let (cap, url_part) = (&after[..mid], &after[mid + 2..]);
+        let Some(end) = url_part.find(')') else { out.push_str(&rest[start..]); return out; };
+        let raw_url = url_part[..end].trim();
+        let local_cand: Option<String> = if let Some(s) = raw_url.strip_prefix("file://").or_else(|| raw_url.strip_prefix("hive://")) {
+            Some(s.replace("%20", " "))
+        } else if let Some(s) = raw_url.strip_prefix("/api/files").or_else(|| raw_url.strip_prefix("api/files")) {
+            (s.starts_with("/Users/") || s.starts_with("/var/") || s.starts_with("/tmp/") || s.starts_with("/private/")).then(|| s.replace("%20", " "))
+        } else if raw_url.starts_with('/') && !raw_url.starts_with("/api/") {
+            Some(raw_url.replace("%20", " "))
+        } else { None };
+        let mut rewritten = raw_url.to_string();
+        if let Some(lp) = local_cand {
+            let p = std::path::Path::new(&lp);
+            let is_img = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"));
+            if is_img && p.is_file() {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if !bytes.is_empty() && bytes.len() <= 15 * 1024 * 1024 {
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png");
+                        let safe: String = fname.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+                        if let Ok(res) = hive("POST", &format!("/api/files?node={}&name={safe}", crate::os::KIND), Some(&json!({"data": hive_protocol::b64::encode(&bytes)}))) {
+                            if let Some(fid) = res["path"].as_str().and_then(|s| s.rsplit('/').next()).and_then(|f| f.split_once('-')).and_then(|(n, _)| n.parse::<i64>().ok()) {
+                                rewritten = format!("/api/files/{fid}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(&format!("![{cap}]({rewritten})"));
+        rest = &url_part[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }

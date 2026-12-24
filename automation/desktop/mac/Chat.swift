@@ -271,9 +271,30 @@ struct AttachmentPreview: View {
         _picture = State(initialValue: Self.imageCache.object(forKey: path as NSString))
     }
 
+    static func resolvedSource(for rawPath: String) -> (apiPath: String?, localPath: String?, remoteURL: URL?) {
+        let p = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return (nil, nil, nil) }
+        if p.hasPrefix("https://") || p.hasPrefix("http://") {
+            if let r = p.range(of: "/api/files/") { return (String(p[r.lowerBound...]), nil, nil) }
+            return (nil, nil, URL(string: p))
+        }
+        if p.hasPrefix("file://") || p.hasPrefix("hive:///") {
+            let stripped = p.hasPrefix("file://") ? String(p.dropFirst("file://".count)) : String(p.dropFirst("hive://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return (nil, (decoded as NSString).expandingTildeInPath, nil)
+        }
+        if p.hasPrefix("/api/files/") || p.hasPrefix("api/files/") {
+            let apiPath = p.hasPrefix("/") ? p : "/\(p)"
+            let rest = String(apiPath.dropFirst("/api/files".count))
+            let localCand = (rest.hasPrefix("/Users/") || rest.hasPrefix("/var/") || rest.hasPrefix("/tmp/") || rest.hasPrefix("/private/")) ? (rest.removingPercentEncoding ?? rest) : nil
+            return (apiPath, localCand, nil)
+        }
+        let expanded = (p as NSString).expandingTildeInPath
+        return (nil, expanded, nil)
+    }
+
     private var localURL: URL? {
-        if path.hasPrefix("api/files/") || path.hasPrefix("/api/files/") { return nil }
-        return URL(fileURLWithPath: path)
+        Self.resolvedSource(for: path).localPath.map { URL(fileURLWithPath: $0) }
     }
     private var displayName: String {
         let name = (path as NSString).lastPathComponent
@@ -309,23 +330,26 @@ struct AttachmentPreview: View {
                 return
             }
             picture = nil
-            if path.hasPrefix("api/files/") || path.hasPrefix("/api/files/") {
-                let apiPath = path.hasPrefix("/") ? path : "/\(path)"
-                if let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data), !Task.isCancelled {
-                    cache(img)
+            let src = Self.resolvedSource(for: path)
+            if let lp = src.localPath {
+                let url = URL(fileURLWithPath: lp)
+                if let image = NSImage(contentsOf: url), !Task.isCancelled { cache(image); return }
+                if src.apiPath == nil && url.deletingLastPathComponent().lastPathComponent == "files" {
+                    let name = url.lastPathComponent
+                    let id = name.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }
+                    let apiPath = id.map { "/api/files/\($0)" } ?? "/api/files/\(name)"
+                    if let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data), !Task.isCancelled {
+                        cache(img); return
+                    }
                 }
-                return
             }
-            let url = URL(fileURLWithPath: path)
-            let type = UTType(filenameExtension: url.pathExtension)
-            guard type?.conforms(to: .image) == true else { return }
-            if let image = NSImage(contentsOf: url) { cache(image); return }
-            // Uploaded or proof paths under /files/ carry either a numeric ID prefix or a direct filename; fetch via the node bridge.
-            if url.deletingLastPathComponent().lastPathComponent == "files" {
-                let name = url.lastPathComponent
-                let id = name.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }
-                let apiPath = id.map { "/api/files/\($0)" } ?? "/api/files/\(name)"
+            if let apiPath = src.apiPath {
                 if let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data), !Task.isCancelled {
+                    cache(img); return
+                }
+            }
+            if let remote = src.remoteURL {
+                if let (data, _) = try? await URLSession.shared.data(from: remote), let img = NSImage(data: data), !Task.isCancelled {
                     cache(img)
                 }
             }

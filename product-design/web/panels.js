@@ -776,6 +776,10 @@ export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanne
   }
   const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
   if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
+  if (t.startsWith('hive:///') || t.startsWith('file://')) {
+    if (window.hive?.openNative) return void window.hive.openNative(t);
+    return void open(t.startsWith('hive:///') ? `file://${t.slice(7)}` : t, '_blank', 'noopener');
+  }
   if (/^https?:\/\//i.test(t)) open(t, '_blank', 'noopener');
 }
 

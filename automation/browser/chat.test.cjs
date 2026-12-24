@@ -470,6 +470,8 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   const { renderRichOutcomeHtml: renderOutcomeDetails } = await import('../../product-design/web/chat.js');
   const detHtml = renderOutcomeDetails('Lead sentence.\n\n<details><summary>Details</summary>\n- Bullet one\n</details>', esc);
   assert.ok(detHtml.includes('<details class="outcome-details"') && detHtml.includes('<summary') && detHtml.includes('Details') && detHtml.includes('<li>Bullet one</li>') && !detHtml.includes('&lt;details&gt;'), 'renderRichOutcomeHtml must render native collapsible <details> without raw escaped tags');
+  const lnkImgHtml = renderOutcomeDetails('- **[index.html](hive:///Users/you/index.html)** and [notes](file:///Users/you/n.md)\n- ![Preview](/api/files/42)', esc);
+  assert.ok(lnkImgHtml.includes('<strong><a href="hive:///Users/you/index.html"') && lnkImgHtml.includes('href="file:///Users/you/n.md"') && lnkImgHtml.includes('<img src="/api/files/42"'), 'renderRichOutcomeHtml must render bold hive:/// & file:// links and bulleted images');
   // Consolidated Home: ONE unified Agents list ordered Pinned / Needs / Working / Unread with per-session unread badges, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
   const { isReviewed: realIsReviewed } = await import('../../product-design/web/chat.js');
   const { isScheduled: realIsScheduled, fmtSchedule: realFmtSchedule } = await import('../../product-design/web/panels.js');
