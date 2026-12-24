@@ -336,8 +336,22 @@ fn session_naming_outbound_grants_and_native_task_gates() {
         e.edited = false;
     }
     let gate_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed read-only audit with zero edits."}));
-    std::fs::remove_dir_all(&dirty_dir).ok();
     assert!(gate_res.is_ok(), "read-only task (edited=false) in dirty repo must not be blocked by anti-bloat/diff gates: {gate_res:?}");
+
+    // 10b. Non-code / read-only task (ever_edited == false) must NOT be blocked when another concurrent agent commits large changes in the shared checkout.
+    let base_sha = String::from_utf8_lossy(&std::process::Command::new("git").args(["-C", &dirty_dir.to_string_lossy(), "rev-parse", "HEAD"]).output().unwrap().stdout).trim().to_string();
+    git_in(&["commit", "-q", "-m", "concurrent agent commit"]);
+    {
+        let mut ev = hive.evidence.lock().unwrap();
+        let e = ev.entry(ro_aid).or_default();
+        e.base_head = Some(base_sha);
+        e.had_baseline_diff = false;
+        e.ever_edited = false;
+        e.edited = false;
+    }
+    let concurrent_res = hive.check_completion_gates(ro_aid, ro_tid, &json!({"done": true, "outcome": "Completed non-code task with zero repo edits."}));
+    std::fs::remove_dir_all(&dirty_dir).ok();
+    assert!(concurrent_res.is_ok(), "non-code/read-only task must not be blocked by unrelated concurrent commit: {concurrent_res:?}");
 
     // 11. Native worker add_tasks/end_tasks/add_rule schema + checklist parity + completion gate + untruncated long owner messages.
     let wnames: Vec<String> = super::tool_schema::worker(&[]).into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();

@@ -530,6 +530,8 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_sensiti
     ops::record_context_inject(&hive, 1, 1, "task_start", &[r_db], "db rule");
     git(&["checkout", "--", "SPECS.md"]);
     std::fs::write(repo.join("cloud/server/auth.rs"), "// v2\n").unwrap();
+    hive.record_evidence(1, true, "", None);
+    hive.record_evidence(1, false, "cargo test", None);
     hive.last.lock().unwrap().insert(1, json!({"done":true,"outcome":"Updated auth.rs safely","why":"","need":""}).to_string());
     hive.after_turn(1, 1, "completed", None);
     assert_eq!(s(&hive.db.get("select status from tasks where id=1", &[]).unwrap()["status"]), "done");
@@ -554,6 +556,7 @@ fn db_open_creates_parent_dir_and_gates_block_protected_paths_and_verify_sensiti
         let mut ev = hive.evidence.lock().unwrap();
         let e = ev.entry(1).or_default();
         e.edited = false;
+        e.ever_edited = true;
         e.last_failed = None;
         e.base_head = Some(base_sha);
     }

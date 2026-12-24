@@ -910,12 +910,16 @@ impl Hive {
                 let mut msg = ops::report_progress(self, actor, &s(&a["phase"]), &s(&a["summary"]), &s(&a["blocker"]))?;
                 // Zero-token deterministic milestone diff-growth check (avoids per-edit token burn while catching bloat before done=true).
                 if task > 0 && !self.is_stub() {
-                    if let Some(trow) = self.db.get("select * from tasks where id=?", args!(task)) {
-                        let base_ref = self.evidence.lock().unwrap().get(&agent).and_then(|e| e.base_head.clone()).unwrap_or_else(|| "HEAD".into());
-                        let cwd = self.cwd(&trow);
-                        if cwd.join(".git").exists() {
-                            if let Some(bloat) = hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) {
-                                msg.push_str(&format!("\n[Milestone diff-growth notice (0 tokens): {}]", short(&bloat, 260)));
+                    let (ever_edited, edited, base_ref) = self.evidence.lock().unwrap().get(&agent)
+                        .map(|e| (e.ever_edited, e.edited, e.base_head.clone().unwrap_or_else(|| "HEAD".into())))
+                        .unwrap_or((false, false, "HEAD".into()));
+                    if ever_edited || edited {
+                        if let Some(trow) = self.db.get("select * from tasks where id=?", args!(task)) {
+                            let cwd = self.cwd(&trow);
+                            if cwd.join(".git").exists() {
+                                if let Some(bloat) = hive_protocol::rules::bloat_report_from(&cwd.to_string_lossy(), &base_ref, &[]) {
+                                    msg.push_str(&format!("\n[Milestone diff-growth notice (0 tokens): {}]", short(&bloat, 260)));
+                                }
                             }
                         }
                     }

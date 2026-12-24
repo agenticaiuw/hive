@@ -386,14 +386,19 @@ impl Hive {
             ev.ever_edited = true;
         } else if let Some(e) = failed {
             ev.last_failed = Some(e);
-        } else if hive_protocol::rules::is_verify_command(cmd) {
-            ev.last_failed = None; ev.edited = false;
-        } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
-            let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            let browser_recovered = prev.starts_with("browser_screenshot:") && matches!(cmd, "browser_js" | "browser_read" | "browser_verify");
-            browser_recovered || prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
-        }) {
-            ev.last_failed = None;
+        } else {
+            if is_git_mutating_command(cmd) {
+                ev.ever_edited = true;
+            }
+            if hive_protocol::rules::is_verify_command(cmd) {
+                ev.last_failed = None; ev.edited = false;
+            } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
+                let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                let browser_recovered = prev.starts_with("browser_screenshot:") && matches!(cmd, "browser_js" | "browser_read" | "browser_verify");
+                browser_recovered || prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
+            }) {
+                ev.last_failed = None;
+            }
         }
     }
 
@@ -441,10 +446,10 @@ impl Hive {
     }
 
     pub(super) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
-        let (edited, ever_edited, had_baseline_diff, base_head, protected_baseline) = {
+        let (edited, ever_edited, base_head, protected_baseline) = {
             let ev = self.evidence.lock().unwrap().get(&agent).cloned().unwrap_or_default();
             if let Some(hit) = gate_completion(end, &ev) { return Err(hit); }
-            (ev.edited, ev.ever_edited, ev.had_baseline_diff, ev.base_head, ev.protected_baseline)
+            (ev.edited, ev.ever_edited, ev.base_head, ev.protected_baseline)
         };
         if agent > 0 {
             let open_sub = self.db.all(
@@ -503,13 +508,10 @@ impl Hive {
             }
         }
         let (mut diff_stat, mut needs_review) = (String::new(), false);
-        let head_changed = is_git && base_head.as_deref().is_some_and(|b| {
-            Command::new("git").args(["-C", &cwd_str, "rev-parse", "HEAD"]).output().ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .is_some_and(|cur| !cur.is_empty() && cur != b)
-        });
-        // Skip bloat/diff/verifier checks for read-only tasks that started on a pre-existing dirty git tree and made zero edits/commits.
-        let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || head_changed || !had_baseline_diff);
+        // Skip bloat/diff/verifier checks for internal workers that made zero edits/commits in the repo
+        // (prevents unrelated concurrent commits or dirty edits in a shared checkout from blocking read-only or non-code tasks).
+        // External CLI sessions do not stream file-edit events into `self.evidence`, so keep diff gates active for them.
+        let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || is_external);
         if run_diff_gates {
             if !is_external {
                 let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref);
@@ -799,4 +801,23 @@ impl Hive {
         self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
     }
 
+}
+
+fn is_git_mutating_command(cmd: &str) -> bool {
+    let mut it = cmd.split_whitespace().peekable();
+    while let Some(tok) = it.next() {
+        if tok == "git" {
+            while let Some(&next) = it.peek() {
+                if matches!(next, "-C" | "-c" | "--git-dir" | "--work-tree") { it.next(); it.next(); }
+                else if next.starts_with('-') { it.next(); }
+                else {
+                    if matches!(next, "commit" | "apply" | "cherry-pick" | "merge" | "rebase" | "am" | "revert" | "rm" | "mv") {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
