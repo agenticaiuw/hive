@@ -133,6 +133,32 @@ struct TaskItem: Identifiable, Equatable {
     var dependsOn: [Int] = []
     var followsUpId = 0
     var threadRootId = 0
+    var estimatedMins = 0
+    var startedAt: Int64 = 0
+    var completedAt: Int64 = 0
+    static func formatDuration(_ secs: Int64) -> String {
+        let s = max(0, secs)
+        if s < 60 { return "\(s)s" }
+        let m = s / 60, rem = s % 60
+        if m < 60 { return rem > 0 ? "\(m)m \(rem)s" : "\(m)m" }
+        let h = m / 60, rm = m % 60
+        return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
+    }
+    func timingBadge(nowMs: Int64) -> String {
+        let est = estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : ""
+        let actual: String = {
+            if status == "done", startedAt > 0, completedAt >= startedAt {
+                return "Took \(Self.formatDuration((completedAt - startedAt) / 1000))"
+            }
+            if status == "working", startedAt > 0 {
+                let elapsed = max(0, nowMs - startedAt) / 1000
+                return "Elapsed \(Self.formatDuration(elapsed))"
+            }
+            return ""
+        }()
+        if !est.isEmpty && !actual.isEmpty { return "\(est) / \(actual)" }
+        return !actual.isEmpty ? actual : est
+    }
     var isExternalSession: Bool { agentRole == "external" || mode == "external" }
     var canRetire: Bool { status != "dropped" }
     var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }

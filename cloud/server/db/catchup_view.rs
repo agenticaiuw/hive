@@ -301,7 +301,7 @@ fn text_overlaps_heavily(a: &str, b: &str) -> bool {
 }
 
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
-    let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id from tasks where id=?", args!(tid))?;
+    let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at from tasks where id=?", args!(tid))?;
     let aid = row["agent_id"].as_i64().unwrap_or(0);
     let (created_at, updated_at, mode) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), s(&row["mode"]));
     let mut recalled: Vec<Value> = Vec::new();

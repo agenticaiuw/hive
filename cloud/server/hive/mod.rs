@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,7 @@ pub struct Hive {
     pub(crate) pending_restart: AtomicBool,
     pub(crate) reinstall_lock: Mutex<()>,
     pub(super) changed: (Mutex<u64>, Condvar),
+    state_ver: AtomicU64,
     pub(crate) mcp: Mutex<HashMap<String, i64>>,
     pub moved_to: Mutex<Option<String>>,
     model_cache: Mutex<HashMap<String, ModelCatalog>>,
@@ -381,6 +382,7 @@ impl Hive {
             pending_restart: AtomicBool::new(false),
             reinstall_lock: Mutex::new(()),
             changed: (Mutex::new(0), Condvar::new()),
+            state_ver: AtomicU64::new(0),
             mcp: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
             model_cache: Mutex::new(HashMap::new()),
@@ -416,7 +418,7 @@ impl Hive {
     }
 
     pub fn state_ver(&self) -> u64 {
-        *self.changed.0.lock().unwrap()
+        self.state_ver.load(Ordering::Acquire)
     }
 
     pub(super) fn is_stub(&self) -> bool {
@@ -456,8 +458,11 @@ impl Hive {
             "antigravity" => {
                 if !self.is_stub() {
                     if let Some(bin) = crate::setup::find_bin(&self.state, "antigravity") {
-                        if !cfg!(test) || bin.starts_with(&self.state) {
-                            out = discover_agy_models(Command::new(bin).envs(crate::setup::engine_env(&self.state, "antigravity")));
+                        let env = crate::setup::engine_env(&self.state, "antigravity");
+                        let signed_in = cfg!(test)
+                            || Command::new(&bin).args(["login", "--status"]).envs(env.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                        if signed_in && (!cfg!(test) || bin.starts_with(&self.state)) {
+                            out = discover_agy_models(Command::new(&bin).envs(env));
                         }
                     }
                 }
@@ -674,6 +679,12 @@ impl Hive {
     }
 
     pub fn bump(&self) {
+        self.state_ver.fetch_add(1, Ordering::Release);
+        *self.changed.0.lock().unwrap() += 1;
+        self.changed.1.notify_all();
+    }
+
+    pub fn bump_quiet(&self) {
         *self.changed.0.lock().unwrap() += 1;
         self.changed.1.notify_all();
     }
@@ -699,8 +710,10 @@ impl Hive {
 
     pub fn log(&self, agent: i64, task: i64, request: i64, who: &str, text: &str) {
         let t_now = now();
-        let body = if matches!(who, "owner" | "agent" | "tool-item" | "orchestrator input" | "session input" | "model input") {
+        let body = if matches!(who, "owner" | "agent" | "orchestrator input" | "session input" | "model input") {
             text.to_string()
+        } else if who == "tool-item" {
+            short(text, 12000)
         } else {
             short(text, 20000)
         };
@@ -708,10 +721,15 @@ impl Hive {
             "insert into log(at, agent_id, task_id, request_id, who, text) values(?,?,?,?,?,?)",
             args!(t_now, agent, task, request, who, body),
         );
+        let noisy = matches!(who, "tool-item" | "thinking" | "command" | "tool result" | "session input" | "model input" | "orchestrator input");
         if agent > 0 && task > 0 && matches!(who, "agent" | "thinking" | "command" | "tool-item" | "files" | "progress") {
-            self.db.run("update tasks set updated=? where id=? and status='working'", args!(t_now, task));
+            if noisy {
+                self.db.run("update tasks set updated=? where id=? and status='working' and coalesce(updated,0)<=?", args!(t_now, task, t_now - 15_000));
+            } else {
+                self.db.run("update tasks set updated=? where id=? and status='working'", args!(t_now, task));
+            }
         }
-        self.bump();
+        if noisy { self.bump_quiet(); } else { self.bump(); }
     }
 
     pub(crate) fn norm_hash(text: &str) -> String {

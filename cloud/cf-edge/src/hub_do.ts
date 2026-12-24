@@ -19,6 +19,7 @@ const DEFAULT_CSP = "default-src 'self' 'unsafe-inline' data: blob:; connect-src
 function bytesToBase64(bytes: Uint8Array): string { if (!bytes.length) return ''; let bin = ''; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(bin); }
 function base64ToBytes(b64: string): Uint8Array { if (!b64) return new Uint8Array(0); const bin = atob(b64), out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
 function concatBytes(parts: Uint8Array[]): Uint8Array { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let off = 0; for (const p of parts) { out.set(p, off); off += p.length; } return out; }
+async function gunzipBytes(bytes: Uint8Array): Promise<Uint8Array> { if (!bytes.length || typeof DecompressionStream === 'undefined') return bytes; try { const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')); return new Uint8Array(await new Response(stream).arrayBuffer()); } catch { return bytes; } }
 export function jsonRes(data: unknown, status = 200, extra?: Record<string, string>): Response { return new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...(extra || {}) } }); }
 export function cleanSlug(raw: string): string | null { const s = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63); return SLUG_RE.test(s) ? s : null; }
 export function timingSafeEqualStr(a: string, b: string): boolean { if (a.length !== b.length) return false; let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i); return diff === 0; }
@@ -231,10 +232,11 @@ export class HiveEdgeHubDO {
   private sendJson(ws: EdgeWebSocket, payload: unknown): boolean { try { ws.send(JSON.stringify(payload)); return true; } catch { return false; } }
   private lastHostSeen(): number { this.ensureSchema(); return this.ctx.storage.sql ? Number(this.ctx.storage.sql.exec("SELECT max(last_seen) AS ls FROM edge_devices WHERE role = 'host'").toArray()[0]?.ls || 0) : 0; }
   private finishHttp(id: string, res: Response): void { const p = this.pendingHttp.get(id); if (!p) return; clearTimeout(p.timer); this.pendingHttp.delete(id); p.resolve(res); }
-  private buildHttpResponse(status: number, headersObj: unknown, body: Uint8Array | string): Response {
-    const headers = new Headers();
-    if (headersObj && typeof headersObj === 'object') for (const [k, v] of Object.entries(headersObj as Record<string, unknown>)) { const lk = k.toLowerCase(); if (typeof v === 'string' && lk !== 'content-length' && lk !== 'transfer-encoding' && lk !== 'connection' && lk !== 'content-encoding') headers.set(k, v); }
-    return new Response(status === 204 || status === 304 ? null : body, { status, headers });
+  private async buildHttpResponse(status: number, headersObj: unknown, body: Uint8Array | string): Promise<Response> {
+    const headers = new Headers(); let edgeGzip = false;
+    if (headersObj && typeof headersObj === 'object') for (const [k, v] of Object.entries(headersObj as Record<string, unknown>)) { const lk = k.toLowerCase(); if (typeof v === 'string') { if (lk === 'x-hive-edge-gzip' && v === '1') { edgeGzip = true; continue; } if (lk !== 'content-length' && lk !== 'transfer-encoding' && lk !== 'connection' && lk !== 'content-encoding') headers.set(k, v); } }
+    const outBody = edgeGzip && body instanceof Uint8Array && status !== 204 && status !== 304 ? await gunzipBytes(body) : body;
+    return new Response(status === 204 || status === 304 ? null : outBody, { status, headers });
   }
   private async forwardHttpToHost(req: Request): Promise<Response> {
     const hosts = this.socketsForTag('host');
@@ -272,10 +274,10 @@ export class HiveEdgeHubDO {
     }
     if (meta.kind === 'host') {
       this.recordDevice(meta);
-      if (msg.type === 'http_res' && msg.id) { this.finishHttp(String(msg.id), this.buildHttpResponse(Number(msg.status || 200), msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''))); }
+      if (msg.type === 'http_res' && msg.id) { this.finishHttp(String(msg.id), await this.buildHttpResponse(Number(msg.status || 200), msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''))); }
       else if (msg.type === 'http_res_start' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) { p.status = Number(msg.status || 200); p.headers = safeJsonObject(msg.headers) as Record<string, string>; p.chunks = []; } }
       else if (msg.type === 'http_res_chunk' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p?.chunks && typeof msg.data_b64 === 'string') p.chunks.push(base64ToBytes(msg.data_b64)); }
-      else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []))); }
+      else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), await this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []))); }
       else if (msg.type === 'rpc_res' && msg.id) { const target = this.pendingRpc.get(String(msg.id)); if (target) { this.pendingRpc.delete(String(msg.id)); this.sendJson(target, msg); } }
       else if (msg.type === 'event') { const tid = typeof msg.target === 'string' ? msg.target : ''; for (const c of this.socketsForTag('client')) if (!tid || this.socketMeta(c)?.deviceId === tid) this.sendJson(c, msg); }
       return;

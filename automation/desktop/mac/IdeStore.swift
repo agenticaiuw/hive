@@ -840,7 +840,10 @@ final class IdeStore: ObservableObject {
                             hasOutcomeDiff: ((r["has_outcome_diff"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_diff"] as? Bool) == true,
                             dependsOn: depIds,
                             followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
-                            threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0
+                            threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
+                            estimatedMins: (r["estimated_mins"] as? NSNumber)?.intValue ?? 0,
+                            startedAt: (r["started_at"] as? NSNumber)?.int64Value ?? 0,
+                            completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0
                         )
                     }
                     if next.contains(where: { $0.codexThreadID != nil }) {

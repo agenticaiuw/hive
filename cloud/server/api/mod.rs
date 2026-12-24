@@ -26,10 +26,26 @@ pub fn random(n: usize) -> String { let mut b = vec![0u8; n]; ring::rand::Secure
 fn token(req: &Req) -> String { req.headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).map(String::from).or_else(|| req.cookie("hive")).unwrap_or_else(|| req.q("key").into()) }
 fn with_token_cache<R>(hive: &Hive, f: impl FnOnce(&crate::hive::TokenCache) -> R) -> R {
     let rev = hive.db.tokens_rev();
+    {
+        let tc = hive.token_cache.lock().unwrap();
+        if tc.rev == rev {
+            return f(&tc);
+        }
+    }
+    let rows = hive.db.all("select hash from tokens", &[]);
+    let mut hashes = std::collections::HashSet::with_capacity(rows.len());
+    let mut file_keys = std::collections::HashSet::with_capacity(rows.len());
+    for r in rows {
+        let h = s(&r["hash"]);
+        if !h.is_empty() {
+            file_keys.insert(file_key(&h));
+            hashes.insert(h);
+        }
+    }
     let mut tc = hive.token_cache.lock().unwrap();
     if tc.rev != rev {
-        tc.hashes.clear(); tc.file_keys.clear();
-        for r in hive.db.all("select hash from tokens", &[]) { let h = s(&r["hash"]); if !h.is_empty() { tc.file_keys.insert(file_key(&h)); tc.hashes.insert(h); } }
+        tc.hashes = hashes;
+        tc.file_keys = file_keys;
         tc.rev = rev;
     }
     f(&tc)
@@ -227,11 +243,22 @@ fn with_account_defaults(hive: &Hive, mut status: Value) -> Value {
 }
 
 pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
+    let t0 = std::time::Instant::now();
+    let log_req = format!("{} {}", req.method, req.path);
+    let is_long_poll = req.path == "/api/node/next"
+        || (req.path == "/api/inbox" && req.q("wait").parse::<u64>().unwrap_or(0) > 0)
+        || (req.path.starts_with("/api/apps/") && req.path.ends_with("/state") && req.q("after").parse::<i64>().unwrap_or(0) > 0)
+        || (req.path == "/api/requests" && req.q("wait") == "1")
+        || req.path == "/api/mcp";
     let ext_origin = req.headers.get("origin").filter(|o| {
         let l = o.to_ascii_lowercase();
         l.starts_with("safari-web-extension://") || l.starts_with("chrome-extension://") || l.starts_with("moz-extension://")
     }).cloned();
     let res = handle_inner(hive, req);
+    let ms = t0.elapsed().as_millis();
+    if !is_long_poll && ms >= 3000 {
+        eprintln!("slow http ({ms}ms): {log_req} -> {}", res.status);
+    }
     match ext_origin {
         Some(o) if !res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin")) => {
             res.header("Access-Control-Allow-Origin", &o).header("Vary", "Origin")
@@ -662,8 +689,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let p = if !prog.trim().is_empty() { ops::summary_text(&prog).to_owned() }
                 else if matches!(who.as_str(), "command" | "tool-item" | "tool") { String::new() }
                 else { hive_protocol::short(ops::summary_text(&txt), 240) };
-            if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(p, now(), tid)); }
-            else { hive.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
+            let ts = now();
+            if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(p, ts, ts, tid)); }
+            else { hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(ts, ts, tid)); }
             if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, updated=? where id=? and status='needs'", args!(now(), tid)); }
             if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
             if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
@@ -689,7 +717,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
             }
             ok_or(hive.end_task(tid, &payload).map(|()| {
-                if payload["done"] != true {
+                let ts = now();
+                if payload["done"] == true {
+                    hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(ts, ts, tid));
+                    hive.bump();
+                } else {
                     let (out, out_html, out_diff) = (s(&payload["outcome"]).trim().to_string(), s(&payload["outcome_html"]).trim().to_string(), s(&payload["outcome_diff"]).trim().to_string());
                     if !out.is_empty() || !out_html.is_empty() || !out_diff.is_empty() {
                         hive.db.run(
@@ -739,7 +771,19 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Err(e) => Res::err(404, &e),
         },
         ("POST", ["api", "tasks", _, "catchup", "action"]) => ok_or(crate::db::catchup_view::handle_catchup_action(hive, id(2), &b), 400),
-        ("POST", ["api", "tasks", _, "start"]) => ok_or(hive.start_now(id(2)).map(|()| json!({"ok":true})), 409),
+        ("POST", ["api", "tasks", _, "start"]) => {
+            let tid = id(2);
+            let ts = now();
+            let est = b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
+            if hive.db.get("select id from tasks where id=?", args!(tid)).is_none() { return Res::err(404, "No such task."); }
+            hive.db.run(
+                "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?",
+                args!(ts, est, est, ts, tid),
+            );
+            let _ = hive.start_now(tid);
+            hive.bump();
+            Res::json(&json!({"ok":true,"task":tid,"started_at":ts}))
+        }
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("GET", ["api", "tasks", _, "context"]) => task_context(hive, id(2), req.q("q"), req.q("limit").parse().unwrap_or(8)),
@@ -845,7 +889,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "apps", slug, "tweak"]) => ok_or(hive.tweak_app(slug), 404),
         ("GET", ["app", slug]) => match hive.db.get("select html, state_json from apps where slug=?", args!(slug)) {
             Some(r) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &s(&r["html"]), json!({"app":slug,"state":serde_json::from_str::<Value>(&s(&r["state_json"])).unwrap_or(json!({}))})))
-                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"),
+                .header("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: https: http://127.0.0.1:* http://localhost:*; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* wss: blob: data:; form-action 'none'"),
             None => Res::err(404, "No such app."),
         },
         ("GET", ["api", "drafts"]) => Res::json(&if req.q("with_ts") == "1" {

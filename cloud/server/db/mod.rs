@@ -31,6 +31,8 @@ create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
 create index if not exists log_task_who on log(task_id, who, id);
 create index if not exists log_who_id on log(who, id desc);
+create index if not exists log_at on log(at);
+create index if not exists log_who_at on log(who, at);
 create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
 create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
@@ -93,7 +95,7 @@ impl Db {
             std::fs::create_dir_all(p).ok();
         }
         let c = Connection::open(path).expect("open database");
-        c.execute_batch("pragma auto_vacuum=INCREMENTAL; pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
+        c.execute_batch("pragma auto_vacuum=INCREMENTAL; pragma journal_mode=wal; pragma synchronous=NORMAL; pragma busy_timeout=10000; pragma cache_size=-65536; pragma mmap_size=268435456; pragma temp_store=memory; pragma wal_autocheckpoint=4000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
         for sql in [
             "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''", "alter table approvals add column comment text default ''",
@@ -114,6 +116,7 @@ impl Db {
             "alter table tasks add column checked_at integer default 0", "alter table tasks add column checked_log_id integer default 0", "alter table tasks add column pinned integer default 0",
             "alter table tasks add column title_refined integer default 0", "alter table tasks add column outcome_html text default ''", "alter table tasks add column outcome_diff text default ''",
             "alter table tasks add column controls_json text default ''", "alter table tasks add column follows_up_id integer default 0", "alter table tasks add column thread_root_id integer default 0",
+            "alter table tasks add column estimated_mins integer default 0", "alter table tasks add column started_at integer default 0", "alter table tasks add column completed_at integer default 0",
             "alter table nodes add column meta text default '{}'",
         ] { c.execute_batch(sql).ok(); }
         // Migrate legacy passive injection counts from rules.hits into rules.exposures
@@ -151,9 +154,9 @@ impl Db {
         let mut readers = Vec::new();
         if path != ":memory:" && !path.is_empty() {
             let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            for _ in 0..4 {
+            for _ in 0..12 {
                 if let Ok(rc) = Connection::open_with_flags(path, flags) {
-                    rc.execute_batch("pragma busy_timeout=5000; pragma query_only=on; pragma temp_store=memory;").ok();
+                    rc.execute_batch("pragma busy_timeout=10000; pragma query_only=on; pragma temp_store=memory; pragma cache_size=-16384; pragma mmap_size=268435456;").ok();
                     readers.push(Mutex::new(rc));
                 }
             }
@@ -227,10 +230,19 @@ impl Db {
     }
 
     pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {
+        let t0 = std::time::Instant::now();
         let is_read = sql.trim_start().len() >= 6 && sql.trim_start()[..6].eq_ignore_ascii_case("select");
         let guard = if is_read && !self.readers.is_empty() {
-            let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % self.readers.len();
-            self.readers[idx].lock().unwrap()
+            let n = self.readers.len();
+            let start = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % n;
+            let mut acquired = None;
+            for off in 0..n {
+                if let Ok(g) = self.readers[(start + off) % n].try_lock() {
+                    acquired = Some(g);
+                    break;
+                }
+            }
+            acquired.unwrap_or_else(|| self.readers[start].lock().unwrap())
         } else {
             self.write.lock().unwrap()
         };
@@ -249,6 +261,10 @@ impl Db {
                 vec![]
             }
         };
+        let ms = t0.elapsed().as_millis();
+        if ms >= 1500 {
+            eprintln!("slow sql ({ms}ms): {}", hive_protocol::short(sql.trim(), 160));
+        }
         out
     }
 
@@ -257,9 +273,10 @@ impl Db {
     }
 
     pub fn run(&self, sql: &str, args: &[Value]) -> i64 {
+        let t0 = std::time::Instant::now();
         let c = self.write.lock().unwrap();
         let Ok(mut st) = c.prepare_cached(sql).map_err(|e| eprintln!("sql {sql}: {e}")) else { return 0 };
-        match st.execute(params_from_iter(args.iter().map(to_sql))) {
+        let res = match st.execute(params_from_iter(args.iter().map(to_sql))) {
             Ok(_) => {
                 if sql.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"tokens")) {
                     self.tokens_rev.fetch_add(1, Ordering::Release);
@@ -270,7 +287,12 @@ impl Db {
                 eprintln!("sql {sql}: {e}");
                 0
             }
+        };
+        let ms = t0.elapsed().as_millis();
+        if ms >= 1500 {
+            eprintln!("slow write ({ms}ms): {}", hive_protocol::short(sql.trim(), 160));
         }
+        res
     }
 
     pub fn vacuum_into(&self, path: &std::path::Path) -> Result<(), String> {
@@ -278,12 +300,22 @@ impl Db {
     }
 
     pub fn prune_ephemeral(&self) -> (usize, usize) {
-        let c = self.write.lock().unwrap();
         let ts = now();
-        let calls_del = c.execute("delete from calls where status not in ('queued','running') and at<?", rusqlite::params![ts - 86_400_000]).unwrap_or(0);
-        let _ = c.execute("update calls set result=substr(result,1,1024)||'...[pruned]' where status not in ('queued','sent','running') and at<? and length(coalesce(result,''))>65536", rusqlite::params![ts - 3_600_000]);
-        let logs_del = c.execute("delete from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input') and at<?", rusqlite::params![ts - 14 * 86_400_000]).unwrap_or(0);
-        let _ = c.execute_batch("pragma wal_checkpoint(TRUNCATE); pragma incremental_vacuum(2000);");
+        let calls_del = {
+            let c = self.write.lock().unwrap();
+            let d = c.execute("delete from calls where status not in ('queued','running') and at<?", rusqlite::params![ts - 86_400_000]).unwrap_or(0);
+            let _ = c.execute("update calls set result=substr(result,1,1024)||'...[pruned]' where status not in ('queued','sent','running') and at<? and length(coalesce(result,''))>65536", rusqlite::params![ts - 3_600_000]);
+            d
+        };
+        let logs_del = {
+            let c = self.write.lock().unwrap();
+            let _ = c.execute("update log set text=substr(text,1,4096)||'...[pruned]' where id in (select id from log where who='tool-item' and at<? and length(text)>16384 order by id asc limit 1000)", rusqlite::params![ts - 6 * 3_600_000]);
+            c.execute("delete from log where id in (select id from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input') and at<? order by id asc limit 5000)", rusqlite::params![ts - 14 * 86_400_000]).unwrap_or(0)
+        };
+        {
+            let c = self.write.lock().unwrap();
+            let _ = c.execute_batch("pragma wal_checkpoint(PASSIVE); pragma incremental_vacuum(200);");
+        }
         (calls_del, logs_del)
     }
 }

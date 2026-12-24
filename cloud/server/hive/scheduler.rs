@@ -1067,7 +1067,14 @@ impl Hive {
         }
     }
 
+    pub(crate) fn agy_cli_signed_in(bin: &Path) -> bool {
+        Command::new(bin).args(["login", "--status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
     pub(crate) fn run_local_cli_resume(bin: &Path, args_vec: &[String], cwd: &Path) -> bool {
+        if bin.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "agy" || n.eq_ignore_ascii_case("agy.exe")) && !Self::agy_cli_signed_in(bin) {
+            return false;
+        }
         let Ok(mut child) = Command::new(bin).args(args_vec).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false; };
         for _ in 0..5 {
             std::thread::sleep(Duration::from_millis(50));
@@ -1090,7 +1097,8 @@ impl Hive {
         } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(super::node_online) {
             let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
             let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
-            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {checked}", Self::shell_quote(cli));
+            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || exit 126; " } else { "" };
+            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {auth_guard}{checked}", Self::shell_quote(cli));
             self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20).is_ok_and(|v| v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0"))
         } else { false };
         if launched { self.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id)); }

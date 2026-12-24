@@ -364,6 +364,10 @@ extension IdeStore {
         let id = selectedChat ?? -(localSessions.count + 1)
         let thread = local ?? LocalSession(TaskItem(id: id, title: String(text.prefix(90)), status: "working", project: selectedProject, need: "", updated: 0, mode: "direct", device: Host.current().localizedName ?? "This Mac"), folder: folder, provider: provider)
         guard thread.process == nil else { flash("Wait for the current turn to finish."); return false }
+        if URL(fileURLWithPath: exe).lastPathComponent == "agy" && !Self.runSync(exe, ["login", "--status"], cwd: folder, pathEnv: loginPath).0 {
+            flash("Sign in to local agy CLI first (`agy login`) or reconnect to your Cloud VM.")
+            return false
+        }
         let process = Process(), pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: exe); process.currentDirectoryURL = URL(fileURLWithPath: folder)
         process.arguments = Self.localCliArgs(prov: thread.provider, text: text, cwd: folder, mode: mode, effort: effort, sid: thread.sid, model: model)
