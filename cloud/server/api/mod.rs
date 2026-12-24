@@ -670,7 +670,38 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             hive.bump();
             Res::json(&json!({"ok":true}))
         }
-        ("POST", ["api", "tasks", _, "end"]) => ok_or(hive.end_task(id(2), &b).map(|()| json!({"ok":true})), 400),
+        ("POST", ["api", "tasks", _, "end"]) => {
+            let tid = id(2);
+            let mut payload = b.clone();
+            if payload["done"] != true {
+                let mut deps = crate::hive::Hive::parse_depends_on(&payload["depends_on"]);
+                for d in crate::hive::Hive::parse_depends_on(&payload["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
+                let eff_deps = if !deps.is_empty() { deps } else { hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| hive.task_deps(&r)).unwrap_or_default() };
+                if hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
+                    match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
+                        Ok(opts) => { payload["options"] = json!(opts); }
+                        Err(e) => return Res::err(400, &e),
+                    }
+                }
+                let out_html = s(&payload["outcome_html"]);
+                if !out_html.trim().is_empty() {
+                    if let Err(e) = crate::db::view_guard::validate_outcome_html(&out_html) { return Res::err(400, &e); }
+                }
+            }
+            ok_or(hive.end_task(tid, &payload).map(|()| {
+                if payload["done"] != true {
+                    let (out, out_html, out_diff) = (s(&payload["outcome"]).trim().to_string(), s(&payload["outcome_html"]).trim().to_string(), s(&payload["outcome_diff"]).trim().to_string());
+                    if !out.is_empty() || !out_html.is_empty() || !out_diff.is_empty() {
+                        hive.db.run(
+                            "update tasks set outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end where id=?",
+                            args!(out.clone(), out, out_html.clone(), out_html, out_diff.clone(), out_diff, tid),
+                        );
+                        hive.bump();
+                    }
+                }
+                json!({"ok":true})
+            }), 400)
+        }
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
         ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
         ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task(id(2)).map(|()| json!({"ok":true})), 409),

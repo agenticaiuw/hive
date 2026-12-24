@@ -24,7 +24,7 @@ impl Hive {
             if let Some(p) = es["properties"].as_object_mut() {
                 p.insert("outcome".into(), json!({"type":"string","description":"Lead in the first <=12 words with the concrete verified deliverable/status (e.g. 'Uploaded all 3 episodes as unpublished drafts on Spotify'), NEVER chronological setup steps first."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
-                p.insert("options".into(), json!({"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object"}}));
+                p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }
             es["additionalProperties"] = json!(true);
@@ -743,17 +743,26 @@ impl Hive {
         if !f.is_empty() { f } else if self.task_kinds(&row).iter().any(|n| n == "hive") { self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() } else { String::new() }
     }
 
-    fn normalize_ask_options(raw: &Value) -> Result<Vec<Value>, String> {
-        let arr = raw.as_array().filter(|v| !v.is_empty() && v.len() <= 4).ok_or("Give 1-4 concrete `options` with non-empty `label`.")?;
+    fn normalize_options(raw: &Value, max: usize, err: &str, auto_rec: bool) -> Result<Vec<Value>, String> {
+        let arr = raw.as_array().filter(|v| !v.is_empty() && v.len() <= max).ok_or(err)?;
         let mut out = Vec::with_capacity(arr.len());
         for o in arr {
             let lbl = o.as_str().map(str::trim).unwrap_or_else(|| o["label"].as_str().unwrap_or("").trim());
-            if lbl.is_empty() { return Err("Each option needs a non-empty `label`.".into()); }
+            if lbl.is_empty() { return Err(err.into()); }
             let (det, tr) = (s(&o["detail"]).trim().to_string(), s(&o["tradeoff"]).trim().to_string());
             let detail = if det.is_empty() { tr } else if tr.is_empty() { det } else { format!("{det} — {tr}") };
             out.push(json!({"label": short(lbl, 120), "detail": short(&detail, 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}));
         }
+        if auto_rec && !out.iter().any(|o| o["recommended"] == true) { out[0]["recommended"] = json!(true); }
         Ok(out)
+    }
+
+    fn normalize_ask_options(raw: &Value) -> Result<Vec<Value>, String> {
+        Self::normalize_options(raw, 4, "Give 1-4 concrete `options` with non-empty `label`.", false)
+    }
+
+    pub(crate) fn normalize_pause_options(raw: &Value) -> Result<Vec<Value>, String> {
+        Self::normalize_options(raw, 5, "When pausing a task for owner approval or input (done=false without depends_on), provide 1-4 clickable options (one recommended: true) and put the full proposal/plan/details in outcome so the owner sees both complete context and clickable choices.", true)
     }
 
     fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
@@ -1039,26 +1048,45 @@ impl Hive {
                             crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
                         }
                         // Unblock any dependent checklist tasks in this session whose prerequisites are now all done.
-                        for dep_row in self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and mode='checklist' and status='open' and (coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2)", args!(agent)) {
+                        for dep_row in self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and mode='checklist' and status in ('open','waiting_on') and (coalesce(depends_on,0)>0 or length(trim(coalesce(depends_on_json,'')))>2)", args!(agent)) {
                             let did = dep_row["id"].as_i64().unwrap_or(0);
                             let mut reqs: Vec<i64> = serde_json::from_str::<Vec<i64>>(&s(&dep_row["depends_on_json"])).unwrap_or_default();
                             let d0 = dep_row["depends_on"].as_i64().unwrap_or(0);
                             if d0 > 0 && !reqs.contains(&d0) { reqs.push(d0); }
                             if !reqs.is_empty() && reqs.iter().all(|&pid| self.db.get("select status from tasks where id=?", args!(pid)).is_some_and(|r| s(&r["status"]) == "done")) {
-                                self.db.run("update tasks set status='working', progress='', updated=? where id=? and status='open'", args!(ts, did));
+                                self.db.run("update tasks set status='working', progress='', updated=? where id=? and status in ('open','waiting_on')", args!(ts, did));
                             }
                         }
                         closed.push(json!({"id": tid, "status": "done"}));
                     } else {
+                        let mut deps = Self::parse_depends_on(&item["depends_on"]);
+                        for d in Self::parse_depends_on(&item["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
+                        let eff_deps = if !deps.is_empty() { self.update_task_depends_on(tid, &json!(deps))? } else {
+                            self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| self.task_deps(&r)).unwrap_or_default()
+                        };
+                        let unresolved = self.unresolved_deps(&eff_deps);
+                        if !unresolved.is_empty() {
+                            let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                            let w = s(&item["why"]);
+                            let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
+                            self.db.run("update tasks set status='waiting_on', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
+                            ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
+                            closed.push(json!({"id": tid, "status": "waiting_on"}));
+                            continue;
+                        }
                         let (why, need) = (s(&item["why"]), s(&item["need"]));
                         if why.trim().is_empty() || need.trim().is_empty() {
                             return Err(format!("Give both `why` and `need` when pausing task #{tid}."));
                         }
+                        let opts = Self::normalize_pause_options(&item["options"])?;
+                        let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
+                        if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
-                        self.db.run("update tasks set status='needs', why=?, need=?, progress=?, updated=? where id=?", args!(why.trim(), need.trim(), prog, ts, tid));
-                        if item["options"].as_array().is_some_and(|o| !o.is_empty()) {
-                            ops::save_clarification(self, tid, why.trim(), need.trim(), &item["options"]);
-                        }
+                        self.db.run(
+                            "update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=?",
+                            args!(why.trim(), need.trim(), out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, ts, tid),
+                        );
+                        ops::save_clarification(self, tid, why.trim(), need.trim(), &json!(opts));
                         closed.push(json!({"id": tid, "status": "needs"}));
                     }
                 }

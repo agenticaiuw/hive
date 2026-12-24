@@ -233,14 +233,17 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
       ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
       : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)
     + `</div>`;
-  const stale = !inspected.outcome_complete && (!det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated)));
-  const fullOutcome = det?.outcome || inspected.outcome || '', fullHtml = String(det?.outcome_html || '').trim(), fullDiff = String(det?.outcome_diff || '').trim(), fullQuote = det?.quote || inspected.quote || '';
+  const detailOut = String(det?.outcome || '').trim(), itemOut = String(inspected.outcome || '').trim();
+  const detailMissing = !det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated));
+  const stale = (!inspected.outcome_complete || (isNeeds && !detailOut && !itemOut)) && detailMissing;
+  const fullOutcome = detailOut || (isNeeds && loading && !inspected.outcome_complete ? '' : itemOut), fullHtml = String(det?.outcome_html || '').trim(), fullDiff = String(det?.outcome_diff || '').trim(), fullQuote = det?.quote || inspected.quote || '';
   const fullWhy = det?.why || inspected.why || '', fullNeed = det?.need || inspected.need || '', stripB = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').trim();
   const normW = s => stripB(s).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[….]+$/g, '').trim();
-  const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || c.startsWith(r) || (c.length >= 20 && r.includes(c)) || (r.length >= 20 && c.includes(r))); }); };
-  const hasClarify = isNeeds && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question), cPrompt = String(inspected.clarify?.question || fullNeed || fullWhy || '').trim();
+  const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
+  const hasClarify = isNeeds && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question), cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
   const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
-  const bodyText = isDone ? fullOutcome : (isNeeds ? ([stripB(fullOutcome), stripB(inspected.progress)].find(x => x && !isDupW(x, [cNeed, cWhy, cPrompt])) || '') : (inspected.progress || fullOutcome));
+  const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
+  const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : (inspected.progress || fullOutcome));
   const depIds = parseDependsOn(det || inspected);
   const depHtml = depIds.length
     ? `<div class="dep-bar"><span>Depends on:</span>${depIds.map(did => {

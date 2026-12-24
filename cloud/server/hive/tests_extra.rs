@@ -12,7 +12,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     assert!(evs.iter().any(|e| matches!(e, super::runner::Ev::Log("files", raw) if serde_json::from_str::<Value>(raw).map(|v| v["path"] == "/opt/hive/cloud/rules/mod.rs" && v["added"] == 3 && v["removed"] == 2).unwrap_or(false))));
     let add_t = |t: &str, q: &str| serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":t,"quote":q}), nt_aid, nt_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
     let f1_id = add_t("Build multi-store release", "Build multi-store release");
-    hive.tool_inner("end_tasks", &json!({"task":f1_id,"done":false,"why":"Needs Apple sign-in","need":"Sign in to App Store Connect"}), nt_aid, nt_tid).unwrap();
+    hive.tool_inner("end_tasks", &json!({"task":f1_id,"done":false,"why":"Needs Apple sign-in","need":"Sign in to App Store Connect","options":[{"label":"Signed in — continue","recommended":true}]}), nt_aid, nt_tid).unwrap();
     assert_eq!(hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"], "needs");
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nGo ahead and start", "owner", f1_id).unwrap();
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));

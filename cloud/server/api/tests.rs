@@ -768,7 +768,8 @@ fn blocks_dns_rebinding_csrf_and_serves_approvals_and_receipts() {
     assert!(hive.db.get("select value from memory where tier='profile' and key='drawer_layout'", &[]).is_some_and(|r| s(&r["value"]).contains("collapsible pills")) && hive.db.get("select status from objects where kind='clarification_trajectory' and scope=?", args!(format!("task:{tel_tid}"))).is_some_and(|r| s(&r["status"]) == "resolved"));
     let (cl1, cl2) = (hive.add_task(0, &json!({"title":"C1","mode":"external","agent":"antigravity:cl-leak"})), hive.add_task(0, &json!({"title":"C2","mode":"external","agent":"antigravity:cl-leak"})));
     call_j("POST", &format!("/api/tasks/{cl1}/end"), &[], json!({"done":false,"why":"Pick","need":"Choose","options":[{"label":"A","recommended":true},{"label":"B"}]}));
-    call_j("POST", &format!("/api/tasks/{cl2}/end"), &[], json!({"done":false,"why":"Key","need":"Paste key"}));
+    assert_eq!(handle(&hive, req("POST", &format!("/api/tasks/{cl2}/end"), &[], &[("authorization", &auth)], br#"{"done":false,"why":"Key","need":"Paste key"}"#, "127.0.0.1")).status, 400);
+    hive.db.run("update tasks set status='needs', why='Key', need='Paste key' where id=?", args!(cl2));
     call_j("POST", &format!("/api/tasks/{cl1}/end"), &[], json!({"done":true,"outcome":"Done"}));
     let cl1_r = hive.db.get("select status, why, need from tasks where id=?", args!(cl1)).unwrap();
     let cl2_st = call_j("GET", "/api/state", &[], Value::Null)["tasks"].as_array().unwrap().iter().find(|t| t["id"] == cl2).unwrap().clone();
@@ -1452,5 +1453,37 @@ fn external_approval_endpoint_creates_dedups_polls_decides_and_honors_policies()
     let (st_auto, auto_v) = call("POST", "/api/approvals", json!({"session":"antigravity:ext-apr-sess","tool":"shell","action":"restart_hive","summary":"Restart Hive","detail":"sh package.sh mac-install","payload_hash":"hash-restart"}));
     assert_eq!((st_auto, auto_v["status"].clone(), auto_v["always_allowed"].clone()), (200, json!("approved"), json!(true)));
     assert_eq!(call("GET", "/api/approvals/apr-missing", Value::Null).0, 404);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn external_end_endpoint_enforces_pause_options_saves_outcome_and_falls_back_to_agent_log() {
+    let (hive, state) = test_hive("pause-parity", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Value| {
+        let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let (t1, t2, t3) = (
+        hive.add_task(0, &json!({"title":"Proposal review","mode":"external","agent":"antigravity:p-parity"})),
+        hive.add_task(0, &json!({"title":"Prereq build","mode":"external","agent":"antigravity:p-parity"})),
+        hive.add_task(0, &json!({"title":"Downstream task","mode":"external","agent":"antigravity:p-parity"})),
+    );
+    let (st_bad, err_bad) = call("POST", &format!("/api/tasks/{t1}/end"), json!({"done":false,"why":"Need sign-off","need":"Approve plan?"}));
+    assert_eq!(st_bad, 400);
+    assert!(s(&err_bad["error"]).contains("clickable options") && s(&err_bad["error"]).contains("outcome"));
+    let full_plan = format!("## Proposal Plan\n\n{}", "Detailed migration step and verification checklist. ".repeat(70).trim());
+    assert_eq!(call("POST", &format!("/api/tasks/{t1}/end"), json!({"done":false,"why":"Ready for review","need":"Approve plan?","outcome":full_plan,"options":[{"label":"Approve & proceed"},{"label":"Adjust scope"}]})).0, 200);
+    let (st_out, out_v) = call("GET", &format!("/api/tasks/{t1}/outcome"), Value::Null);
+    assert_eq!((st_out, s(&out_v["outcome"]), out_v["clarify"]["options"].as_array().map(Vec::len), out_v["clarify"]["options"][0]["recommended"].as_bool()), (200, full_plan, Some(2), Some(true)));
+    assert_eq!(call("POST", &format!("/api/tasks/{t3}/end"), json!({"done":false,"depends_on":[t2]})).0, 200);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t3)).unwrap()["status"]), "waiting_on");
+    let legacy = hive.add_task(0, &json!({"title":"Legacy paused","mode":"external","agent":"antigravity:p-legacy"}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(legacy)).unwrap()["agent_id"].as_i64().unwrap();
+    hive.db.run("update tasks set status='needs', outcome='', why='Need choice', need='Pick', progress='<input type=\"fil' where id=?", args!(legacy));
+    let long_log = format!("## Legacy Full Proposal\n\n{}", "Complete plan detail line for owner review. ".repeat(75).trim());
+    hive.log(aid, legacy, 0, "agent", &long_log);
+    assert_eq!(s(&call("GET", &format!("/api/tasks/{legacy}/outcome"), Value::Null).1["outcome"]), long_log);
     std::fs::remove_dir_all(state).ok();
 }

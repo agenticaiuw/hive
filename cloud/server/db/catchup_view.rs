@@ -361,6 +361,15 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     let follows_up = if follows_up_id > 0 {
         hive.db.get("select id, title, status, updated, coalesce(outcome,'') as outcome from tasks where id=?", args!(follows_up_id))
     } else { None };
+    let st = s(&row["status"]);
+    if s(&row["outcome"]).trim().is_empty() && matches!(st.as_str(), "needs" | "done") {
+        for lr in hive.db.all("select text from log where task_id=? and who in ('agent','done') order by id desc limit 10", args!(tid)) {
+            let raw = s(&lr["text"]);
+            let (clean, _) = crate::hive::split_trailing_end_turn(&raw);
+            if !clean.trim().is_empty() { row["outcome"] = json!(clean.trim()); break; }
+        }
+    }
+    if st == "needs" { row["clarify"] = ops::open_clarify_for(hive, tid); }
     ops::enrich_task_deps(hive, &mut row);
     let controls = crate::db::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
@@ -680,5 +689,43 @@ mod tests {
         assert_eq!((sub_snap["is_subagent"].as_bool(), sub_snap["has_unread"].as_bool(), sub_snap["queue"]["next_id"].as_i64()), (Some(true), Some(false), Some(0)));
         let adv = handle_catchup_action(&hive, tid, &json!({"kind":"mark_caught_up","advance":true})).unwrap();
         assert!(adv["next_task_id"].as_i64().unwrap_or(0) == 0 && adv["close"] == json!(true), "advancing past parent must never land on subagent: {adv}");
+    }
+
+    #[test]
+    fn end_tasks_pause_requires_options_persists_outcome_and_legacy_fallback_returns_full_proposal() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let rid = hive.db.run("insert into requests(text, node, context, status, at) values('Proposal','mac','{}','done',?)", args!(now()));
+        let root_tid = hive.add_task(rid, &json!({"title":"Session root","quote":"Proposal","nodes":["vm"],"mode":"direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(root_tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
+        let add_t = |title: &str| serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":title,"quote":title}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let (t_pause, t_prereq, t_dep) = (add_t("Review redesign plan"), add_t("Build API"), add_t("Deploy UI"));
+
+        // 1. Missing or empty options on done=false without depends_on is deterministically rejected.
+        for bad_opts in [Value::Null, json!([]), json!([{"label": "   "}])] {
+            let err = hive.tool_inner("end_tasks", &json!({"task":t_pause,"done":false,"why":"Need approval","need":"Approve redesign?","options":bad_opts}), aid, root_tid).unwrap_err();
+            assert!(err.contains("done=false without depends_on") && err.contains("clickable options") && err.contains("outcome"), "got: {err}");
+        }
+
+        // 2. Providing outcome + options succeeds, auto-marks first recommended, and /outcome returns full proposal + clarify.options.
+        let proposal = "## Full Redesign Proposal\n\n- Replace upload widget\n- Add keyboard navigation\n- Keep zero breaking changes";
+        hive.tool_inner("end_tasks", &json!({"task":t_pause,"done":false,"why":"Ready for owner sign-off","need":"Approve this plan?","outcome":proposal,"outcome_diff":"--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-a()\n+b()\n","options":[{"label":"Approve & build","detail":"Start implementation"},{"label":"Request edits"}]}), aid, root_tid).unwrap();
+        let out = task_outcome_payload(&hive, t_pause).unwrap();
+        assert_eq!((s(&out["status"]), s(&out["outcome"]), out["clarify"]["options"].as_array().map(Vec::len), out["clarify"]["options"][0]["recommended"].as_bool()), ("needs".into(), proposal.into(), Some(2), Some(true)));
+        assert!(s(&out["outcome_diff"]).contains("+b()"));
+
+        // 3. done=false with depends_on enters waiting_on WITHOUT requiring options and unblocks when prereq finishes.
+        hive.tool_inner("end_tasks", &json!({"task":t_dep,"done":false,"depends_on":[t_prereq],"why":"Waiting on API"}), aid, root_tid).unwrap();
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_dep)).unwrap()["status"]), "waiting_on");
+        hive.tool_inner("end_tasks", &json!({"task":t_prereq,"done":true,"outcome":"API ready"}), aid, root_tid).unwrap();
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_dep)).unwrap()["status"]), "working");
+
+        // 4. Legacy needs task with empty tasks.outcome + 3,000-char log(who='agent') returns the FULL 3,000-char proposal.
+        let legacy_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,outcome,why,need,progress,at,updated) values(?,'Legacy Proposal','Plan','needs',?,'','Need sign-off','Approve?','<input type=\"fil',?,?)", args!(rid, aid, now(), now()));
+        let long_prop = format!("## Detailed Architecture\n\n{}", "Section details for proposal review. ".repeat(85).trim());
+        assert!(long_prop.len() > 3000);
+        hive.log(aid, legacy_tid, 0, "agent", &format!("{long_prop}\n{{\"done\":false,\"why\":\"Need sign-off\",\"need\":\"Approve?\"}}"));
+        let legacy_out = task_outcome_payload(&hive, legacy_tid).unwrap();
+        assert_eq!(s(&legacy_out["outcome"]), long_prop);
     }
 }

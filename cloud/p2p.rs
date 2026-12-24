@@ -199,12 +199,12 @@ mod runtime {
         let (tx, mut rx) = async_mpsc::channel::<(u8, Vec<u8>)>(256);
         let mut seed = u64::from_le_bytes(nonce[16..24].try_into().unwrap()) | 1;
         let writer = tokio::spawn(async move { while let Some((op, data)) = rx.recv().await { if write_ws_frame(&mut wr, op, &data, &mut seed).await.is_err() { break; } } });
-        let (mut frag, mut pending, mut last_rx, mut ping_tick, mut stopped) = (None, HashMap::new(), Instant::now(), tokio::time::interval(Duration::from_secs(20)), false);
+        let (mut frag, mut pending, mut last_rx, mut ping_tick, mut stopped) = (None, HashMap::new(), Instant::now(), tokio::time::interval(Duration::from_secs(10)), false);
         ping_tick.tick().await;
         loop {
             tokio::select! {
                 _ = &mut *stop_rx => { stopped = true; let _ = tx.try_send((0x8, Vec::new())); break; }
-                _ = ping_tick.tick() => { if last_rx.elapsed() > Duration::from_secs(60) { break; } let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0); let _ = tx.try_send((0x1, serde_json::json!({ "type": "ping", "ts": ts }).to_string().into_bytes())); }
+                _ = ping_tick.tick() => { if last_rx.elapsed() > Duration::from_secs(25) { break; } let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0); let _ = tx.try_send((0x1, serde_json::json!({ "type": "ping", "ts": ts }).to_string().into_bytes())); }
                 msg = read_ws_msg(&mut rd, &mut frag) => match msg {
                     Ok(WsMsg::Ping(p)) => { last_rx = Instant::now(); let _ = tx.try_send((0xA, p)); }
                     Ok(WsMsg::Pong) => last_rx = Instant::now(),

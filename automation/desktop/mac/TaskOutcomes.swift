@@ -505,16 +505,32 @@ struct TaskOutcomeWorkspaceView: View {
     static func isDuplicateWaitingCopy(_ candidate: String, of references: [String]) -> Bool {
         let norm: (String) -> String = { var s = stripBlockedPrefix($0).replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); while s.hasSuffix("…") || s.hasSuffix(".") { s.removeLast() }; return s.trimmingCharacters(in: .whitespacesAndNewlines) }
         let c = norm(candidate); guard !c.isEmpty else { return true }
-        return references.contains { let r = norm($0); return !r.isEmpty && (c == r || r.hasPrefix(c) || c.hasPrefix(r) || (c.count >= 20 && r.contains(c)) || (r.count >= 20 && c.contains(r))) }
+        return references.contains {
+            let r = norm($0)
+            guard !r.isEmpty else { return false }
+            if c == r || r.hasPrefix(c) || (c.count >= 20 && r.contains(c)) { return true }
+            return c.count <= r.count + 24 && (c.hasPrefix(r) || (r.count >= 20 && c.contains(r)))
+        }
     }
-    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool) {
-        let fullOutcome = (detail?.outcome.isEmpty == false) ? detail!.outcome : item.outcome
+    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool) {
+        let detailOutcome = detail?.outcome ?? ""
+        let fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome)
         guard item.status == "needs" else { return ("", "", item.status == "done" ? fullOutcome : (!item.progress.isEmpty ? item.progress : fullOutcome), false) }
         let hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty), prompt = item.decisionPrompt
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
         let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
-        let refs = [cleanNeed, cleanWhy, prompt], bodyText = [stripBlockedPrefix(fullOutcome), stripBlockedPrefix(item.progress)].first { !$0.isEmpty && !isDuplicateWaitingCopy($0, of: refs) } ?? ""
+        let refs = [cleanNeed, cleanWhy, prompt], cleanOutcome = stripBlockedPrefix(fullOutcome)
+        let detailPending = isLoading || detail == nil || (item.updated > 0 && detail!.updated < item.updated)
+        let bodyText: String
+        if !cleanOutcome.isEmpty {
+            bodyText = isDuplicateWaitingCopy(cleanOutcome, of: refs) ? "" : cleanOutcome
+        } else if detailPending {
+            bodyText = ""
+        } else {
+            let prog = stripBlockedPrefix(item.progress), looksTruncated = prog.count >= 225 || prog.hasSuffix("…")
+            bodyText = (!prog.isEmpty && !looksTruncated && !isDuplicateWaitingCopy(prog, of: refs)) ? prog : ""
+        }
         return (showWhy, showNeed, bodyText, hasClarify)
     }
 
@@ -523,7 +539,8 @@ struct TaskOutcomeWorkspaceView: View {
         let statusText = isWaitingOn ? "Up next" : (isNeeds ? "Waiting" : (isDone ? "Done" : (item.status == "working" ? "Working" : "Open")))
         let statusColor = isNeeds ? Ink.honey : (isDone ? Ink.good : Ink.muted), statusFill = isNeeds ? Ink.honeyBg : (isDone ? Ink.goodBg : Ink.hover)
         let fullHtml = detail?.outcomeHtml ?? "", fullDiff = detail?.outcomeDiff ?? "", fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
-        let w = Self.waitingDisplay(item: item, detail: detail), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
+        let isFetching = s.loadingTaskOutcomes.contains(item.id)
+        let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if let onBack, hasCustomApp {
@@ -679,7 +696,8 @@ struct TaskOutcomeWorkspaceView: View {
                             .frame(minHeight: 360, idealHeight: 460).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                     }
                     VStack(alignment: .leading, spacing: 10) {
-                        let stale = !item.outcomeComplete && (detail == nil || (item.updated > 0 && detail!.updated < item.updated)), isFetching = s.loadingTaskOutcomes.contains(item.id)
+                        let detailMissing = detail == nil || (item.updated > 0 && detail!.updated < item.updated)
+                        let stale = (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
                         let timedOut = loadTimedOut && stale
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
                         if isFetching && stale && !timedOut {
