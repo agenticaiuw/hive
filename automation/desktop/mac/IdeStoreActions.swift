@@ -7,6 +7,17 @@ import Security
 import SwiftUI
 import UniformTypeIdentifiers
 // MARK: - Store Actions
+@MainActor enum RecentSendDedup {
+    static var inFlight: Set<String> = [], recent: [String: TimeInterval] = [:]
+    static func begin(_ fp: String, window: TimeInterval = 3.0) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        recent = recent.filter { now - $0.value < max(window, 3.0) }
+        if inFlight.contains(fp) || recent[fp].map({ now - $0 < window }) == true { return false }
+        inFlight.insert(fp); recent[fp] = now; return true
+    }
+    static func finish(_ fp: String, ok: Bool) { inFlight.remove(fp); if !ok { recent.removeValue(forKey: fp) } }
+}
+
 extension IdeStore {
     // Moving between chats and pages.
     func openHive() {
@@ -29,14 +40,11 @@ extension IdeStore {
         if loadingTaskOutcomes.contains(id) { return }
         loadingTaskOutcomes.insert(id)
         taskOutcomeErrors.remove(id)
+        let _ = retryCount
         Task {
             defer { loadingTaskOutcomes.remove(id) }
-            guard let r = await api("GET", "/api/tasks/\(id)/outcome", timeout: 20, idempotent: true) as? [String: Any] else {
-                if retryCount < 1 {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    fetchTaskOutcome(id, force: true, retryCount: retryCount + 1)
-                    return
-                }
+            // timeout=5 with idempotent=true performs 1 attempt + 1 automatic retry (~10s max total).
+            guard let r = await api("GET", "/api/tasks/\(id)/outcome", timeout: 5, idempotent: true) as? [String: Any] else {
                 taskOutcomeErrors.insert(id)
                 return
             }
@@ -404,11 +412,15 @@ extension IdeStore {
         for url in files { previewParts.append("Attachment: \(url.path)") }
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
+        let sendFingerprint = "api:\(tid ?? -999)|\(folder)|\(queue)|\(option?.label ?? "")|\(previewText)"
+        guard RecentSendDedup.begin(sendFingerprint) else { return true }
         if (!vmConnected || local != nil), !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
            let exe = localExecutable(local?.provider ?? prov) {
-            return runLocal(exe, previewText, folder: folder)
+            let localOk = runLocal(exe, previewText, folder: folder)
+            RecentSendDedup.finish(sendFingerprint, ok: localOk)
+            return localOk
         }
-        if local != nil { flash("Local CLI or folder unavailable."); return false }
+        if local != nil { RecentSendDedup.finish(sendFingerprint, ok: false); flash("Local CLI or folder unavailable."); return false }
         let transferredPath = transferredWorkspaces[folder]
         let sessionFolder = transferredPath ?? folder
         let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
@@ -436,6 +448,7 @@ extension IdeStore {
                       let path = result["path"] as? String else {
                     pendingMessages.removeAll { $0.id == pid }
                     if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                    RecentSendDedup.finish(sendFingerprint, ok: false)
                     flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false
                 }
                 parts.append("Attachment: \(path)")
@@ -444,6 +457,7 @@ extension IdeStore {
             guard !text.isEmpty || option != nil else {
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                RecentSendDedup.finish(sendFingerprint, ok: false)
                 return false
             }
             statusNote = ""
@@ -489,6 +503,7 @@ extension IdeStore {
                     pendingMessages[idx].sent = true
                 }
             }
+            RecentSendDedup.finish(sendFingerprint, ok: ok != nil)
             refreshState(); refreshChat(); return ok != nil
         }
         sendQueue = Task { _ = await task.value }
@@ -744,7 +759,7 @@ extension IdeStore {
         if resume { body["resume"] = true }
         guard !body.isEmpty else { return }
         Task {
-            guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15) as? [String: Any] else {
+            guard let res = await api("POST", "/api/tasks/\(tid)/config", body: body, timeout: 15, idempotent: true) as? [String: Any] else {
                 if !lastFailure.isEmpty { flash("Couldn’t update model/effort: \(lastFailure)") }
                 return
             }
@@ -801,11 +816,16 @@ extension IdeStore {
     }
     func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
     func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {
+        if reviewed && t.status == "working" { return }
+        let prevVal = t.reviewedAt
         let nextVal: Int64 = reviewed ? max(t.updated, 1) : 0
         if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal }
         Task {
             let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true) as? [String: Any]
-            if r?["ok"] as? Bool != true, !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
+            if r?["ok"] as? Bool != true {
+                if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
+                if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
+            }
             refreshState()
         }
     }

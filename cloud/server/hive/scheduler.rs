@@ -124,6 +124,25 @@ impl Hive {
         }
     }
 
+    pub(crate) fn has_unanswered_owner_messages(&self, tid: i64, aid: i64) -> bool {
+        self.db.get("select 1 from messages where kind='inbox' and seen=0 and (to_task=?1 or (?2>0 and to_agent=?2)) limit 1", args!(tid, aid)).is_some()
+            || self.db.get("select 1 from log l join tasks t on t.id=l.task_id where l.task_id=?1 and l.who='owner' and l.id>coalesce((select max(id) from log a where a.task_id=?1 and a.who in ('agent','done')),0) and (exists (select 1 from log a where a.task_id=?1 and a.who in ('agent','done')) or l.at>coalesce(t.at,0)+1000 or trim(coalesce(l.text,''))!=trim(coalesce(t.quote,''))) limit 1", args!(tid)).is_some()
+    }
+
+    fn is_dup_owner_msg(&self, task_id: i64, text: &str, scope: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() { return false; }
+        let key = format!("owner_dedup:{scope}:{task_id}:{}", crate::api::hash(trimmed));
+        let mut g = self.sent_ids.lock().unwrap();
+        g.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+        if g.get(&key).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(5)) { return true; }
+        let q = if scope == "queue" { "select 1 from messages where to_task=? and kind='queued_owner' and seen=0 and trim(text)=? and at>=? limit 1" } else { "select 1 from log where task_id=? and who='owner' and trim(text)=? and at>=? limit 1" };
+        if self.db.get(q, args!(task_id, trimmed, now() - 5_000)).is_some() { return true; }
+        if g.len() >= 512 { g.clear(); }
+        g.insert(key, (std::time::Instant::now(), json!(true)));
+        false
+    }
+
     pub(crate) fn reconcile_statuses(&self) {
         // A stopped worker cannot leave its task claiming to be running. Keep the
         // activity timestamp so the watchdog can still supervise unfinished work.
@@ -139,7 +158,10 @@ impl Hive {
             "update tasks set status='idle' where status='working' and coalesce(mode,'worker')='checklist' and agent_id in (select a.id from agents a left join tasks pt on pt.id=a.task_id where a.status='done' or pt.status in ('done','needs','dropped','idle'))",
             &[],
         );
-        self.db.run("update tasks set status='done' where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]);
+        for t in self.db.all("select id, coalesce(agent_id,0) as agent_id from tasks where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]) {
+            let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+            if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) { self.db.run("update tasks set status='done' where id=?", args!(tid)); }
+        }
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
         for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce((select json_extract(r.context,'$.run_at') from requests r where r.id=t.request_id),0) as integer) as run_at from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
             let (tid, aid) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0));
@@ -892,6 +914,9 @@ impl Hive {
             self.message_task_with_followup(task_id, 0, trimmed, "owner", follows_up_task_id)?;
             return Ok(json!({"ok": true, "queued": false, "queued_messages": self.list_queued_messages(task_id)}));
         }
+        if self.is_dup_owner_msg(task_id, trimmed, "queue") {
+            return Ok(json!({"ok": true, "queued": true, "queued_messages": self.list_queued_messages(task_id)}));
+        }
         let mid = self.db.run(
             "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'queued_owner',1,?,0)",
             args!(now(), follows_up_task_id, aid, task_id, trimmed),
@@ -950,6 +975,7 @@ impl Hive {
     pub fn message_task_with_followup(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64) -> Result<(), String> {
         let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         if s(&task["status"]) == "dropped" && from != "owner" { return Ok(()); }
+        if from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(()); }
         let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
         let req_id = task["request_id"].as_i64().unwrap_or(request);
         let agent_opt = task["agent_id"].as_i64();
@@ -968,11 +994,12 @@ impl Hive {
         let _ = resolved_fu;
         let Some(agent) = agent_opt else {
             self.log(0, task_id, request, from, text);
+            let ts = now();
             if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued" | "waiting_on") {
                 let sql = if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" };
-                self.db.run(sql, args!(now(), task_id));
-            } else { self.db.run("update tasks set updated=? where id=?", args!(now(), task_id)); }
-            if from == "owner" { ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
+                self.db.run(sql, args!(ts, task_id));
+            } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
+            if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
             self.bump();
             return Ok(());
         };
@@ -983,13 +1010,13 @@ impl Hive {
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let was_needs = s(&task["status"]) == "needs";
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
-            let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
-            self.db.run("update agents set status='working', updated=? where id=?", args!(now(), agent));
+            let (was_idle, ts) = (matches!(s(&a["status"]).as_str(), "idle" | "done"), now());
+            self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
             let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle','waiting_on')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle','waiting_on')" };
-            self.db.run(sql, args!(now(), task_id));
-            if from == "owner" { ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+            self.db.run(sql, args!(ts, task_id));
+            if from == "owner" { self.db.run("update tasks set reviewed_at=0, updated=? where id=?", args!(ts, task_id)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
             let msg_text = format!("From {from} about task #{task_id}: {text}");
-            let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(now(), agent, task_id, &msg_text));
+            let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
             self.bump();
             #[cfg(not(test))]
             self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
@@ -1006,7 +1033,7 @@ impl Hive {
             let sql = if was_needs { "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, updated=? where id=?" };
             self.db.run(sql, args!(now(), task_id));
         }
-        if from == "owner" { ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+        if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
         if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy {
@@ -1040,30 +1067,41 @@ impl Hive {
         }
     }
 
-    #[cfg(not(test))]
-    fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
-        if !was_idle { return; }
-        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return };
-        if !matches!(cli, "claude" | "codex" | "agy") { return; }
+    pub(crate) fn run_local_cli_resume(bin: &Path, args_vec: &[String], cwd: &Path) -> bool {
+        let Ok(mut child) = Command::new(bin).args(args_vec).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false; };
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(50));
+            match child.try_wait() { Ok(Some(st)) => return st.success(), Ok(None) => {}, Err(_) => return false }
+        }
+        true
+    }
+
+    pub(crate) fn try_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> bool {
+        if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
+        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return false; };
+        if !matches!(cli, "claude" | "codex" | "agy") { return false; }
         let folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
             .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
             .and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
         let local_cwd = (!folder.is_empty() && Path::new(&folder).is_dir()).then(|| folder.clone());
         let local_bin = local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }));
-        let mac_node = local_bin.is_none().then(|| self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(super::node_online)).flatten();
-        if local_bin.is_none() && mac_node.is_none() { return; }
-        let (wait_ms, me) = (if local_bin.is_some() { 600 } else { 1200 }, self.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(wait_ms));
-            if me.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return; }
-            me.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id));
-            if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
-                let _ = Command::new(&bin).args(&args_vec).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            } else if let Some(node) = mac_node {
-                let sh_cmd = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
-                let _ = me.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20);
-            }
-        });
+        let launched = if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
+            Self::run_local_cli_resume(&bin, &args_vec, Path::new(&cwd))
+        } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(super::node_online) {
+            let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
+            let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
+            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {checked}", Self::shell_quote(cli));
+            self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20).is_ok_and(|v| v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0"))
+        } else { false };
+        if launched { self.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id)); }
+        launched
+    }
+
+    #[cfg(not(test))]
+    fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
+        if !was_idle || Self::cli_resume_args(agent_name, msg).is_none() { return; }
+        let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(800)); let _ = me.try_resume_external_cli(&name, task_id, msg_id, &text); });
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {

@@ -491,7 +491,7 @@ struct TaskOutcomeWorkspaceView: View {
     @State private var showOriginalQuote = false; @State private var showRecalled = false
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
     @State private var expandedThreadIds: Set<Int> = []; @State private var showSteps = false
-    @State private var expandedStepIds: Set<Int> = []; @State private var htmlLoading = false
+    @State private var expandedStepIds: Set<Int> = []; @State private var htmlLoading = false; @State private var loadTimedOut = false
 
     static func sidebarIconName(for item: TaskItem, hasUnmetDeps: Bool = false) -> String {
         if item.status == "waiting_on" || (hasUnmetDeps && item.status != "done" && item.status != "needs") { return "clock" }
@@ -680,11 +680,15 @@ struct TaskOutcomeWorkspaceView: View {
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         let stale = !item.outcomeComplete && (detail == nil || (item.updated > 0 && detail!.updated < item.updated)), isFetching = s.loadingTaskOutcomes.contains(item.id)
+                        let timedOut = loadTimedOut && stale
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
-                        if isFetching && stale {
+                        if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(inter(12.5)).foregroundStyle(Ink.muted) }
-                        } else if s.taskOutcomeErrors.contains(item.id) && detail == nil && stale {
-                            HStack(spacing: 10) { Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Couldn’t load remaining details.").font(inter(12.5)).foregroundStyle(Ink.muted); Button("Retry") { s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()) }
+                        } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
+                            HStack(spacing: 10) {
+                                Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(inter(12)).foregroundStyle(Ink.faint)
+                                Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
+                            }
                         } else if bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
                             Text(isNeeds ? (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.") : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
                                 .font(inter(13)).foregroundStyle(Ink.faint)
@@ -854,13 +858,21 @@ struct TaskOutcomeWorkspaceView: View {
             .background(Ink.bg)
         }
         .background(Ink.bg)
-        .onAppear { s.activeOutcomeTaskId = item.id }
-        .onChange(of: item.id) { _, next in s.activeOutcomeTaskId = next }
+        .onAppear { s.activeOutcomeTaskId = item.id; loadTimedOut = false }
+        .onChange(of: item.id) { _, next in s.activeOutcomeTaskId = next; loadTimedOut = false }
+        .onChange(of: s.taskOutcomes[item.id]?.updated) { _, _ in loadTimedOut = false }
         .onDisappear { if s.activeOutcomeTaskId == item.id { s.activeOutcomeTaskId = nil } }
         .task(id: "\(item.id)-\(item.updated)") {
+            loadTimedOut = false
             if s.taskOutcomes[item.id]?.updated != item.updated && !s.loadingTaskOutcomes.contains(item.id) {
                 s.fetchTaskOutcome(item.id)
             }
+        }
+        .task(id: "timeout-\(item.id)-\(item.updated)-\(s.loadingTaskOutcomes.contains(item.id))") {
+            guard s.loadingTaskOutcomes.contains(item.id) else { return }
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled else { return }
+            if s.loadingTaskOutcomes.contains(item.id) { loadTimedOut = true }
         }
     }
 }

@@ -114,6 +114,7 @@ final class ChatTextView: NSTextView {
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
     var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
     private var lastReportedVisualContent = false
+    private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
     var baseFontSize: CGFloat = 15; var lockReadOnlyWrap = false
     var hasVisualText: Bool { hasMarkedText() || (textStorage?.length ?? 0) > 0 }
     func reportMarkedState(deferCallback: Bool = false) {
@@ -493,11 +494,16 @@ final class ChatTextView: NSTextView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender) }
     override func becomeFirstResponder() -> Bool { ReplyTextView.active?.clearSelection(); return super.becomeFirstResponder() }
     @discardableResult func triggerSubmit(queue: Bool = false) -> Bool {
-        let live = encodedText
+        let live = encodedText, now = ProcessInfo.processInfo.systemUptime
+        if !live.isEmpty && live == lastSubmitEncoded && (now - lastSubmitAt) < 0.4 { return false }
         let ok = queue ? (queueSubmit?(live) ?? submit(live)) : submit(live)
         guard ok else { return false }
+        lastSubmitAt = now; lastSubmitEncoded = live
+        clearLiveText(); return true
+    }
+    func clearLiveText() {
         inputContext?.discardMarkedText(); textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
-        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); return true
+        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState()
     }
     override func cancelOperation(_ sender: Any?) {
         if let onEscape { onEscape(); return }
@@ -507,6 +513,7 @@ final class ChatTextView: NSTextView {
         if event.keyCode == 53 && !hasMarkedText(), let onEscape { onEscape(); return }
         if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
             if event.modifierFlags.contains(.shift) { insertNewline(nil) }
+            else if event.isARepeat { return }
             else if event.modifierFlags.contains(.option), queueSubmit != nil { _ = triggerSubmit(queue: true) }
             else { _ = triggerSubmit() }
             return
@@ -639,7 +646,9 @@ struct Composer: View {
     @Binding var pendingAttachments: [PendingAttachmentItem]
     var focusToken = 0
     var fullWidth = false
+    private final class EditorRef { weak var view: ChatTextView? }
     @State private var localAttachSeq = 0
+    @State private var editorRef = EditorRef()
     @State private var showModelPopover = false; @State private var showEffortPopover = false
     @State private var sentPulse = false; @State private var imeMarked = false
     @FocusState private var focus: Bool
@@ -747,9 +756,12 @@ struct Composer: View {
             } else { composed = composed.isEmpty ? "Folder: \(dir)" : "\(composed)\n\nFolder: \(dir)" }
         }
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil else { return false }
+        let sendSig = "ui:\(target ?? -999)|\(queue)|\(option?.label ?? "")|\(composed)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
+        guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let prevAnswered = answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
         if let submittedKey { answeredClarifyKey = submittedKey }
         s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
+        if overrideText == nil { editorRef.view?.clearLiveText() }
         s.clearDraftNow(dk); selectedOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
@@ -758,6 +770,7 @@ struct Composer: View {
                 ok = await s.api("POST", "/api/tasks/\(activeDec.id)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": composed, "client_msg_id": UUID().uuidString], timeout: 30, idempotent: true) != nil
                 if ok { s.clearDraftNow(dk); s.refreshState(); s.refreshChat() }
             } else { ok = await s.send(composed, files: uploadFiles, option: option, queue: queue) }
+            RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if answeredClarifyKey == submittedKey { answeredClarifyKey = prevAnswered }
                 s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk)
@@ -882,7 +895,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)
