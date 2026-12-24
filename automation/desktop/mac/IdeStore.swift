@@ -45,7 +45,7 @@ final class IdeStore: ObservableObject {
     @Published var loadingSubagent = false
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
-    private var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
+    var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var coachTab: SessionTab = .workspace
     @Published var coachComposerFocusToken = 0

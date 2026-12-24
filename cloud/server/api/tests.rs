@@ -1350,6 +1350,14 @@ fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
     hive.reconcile_statuses();
     assert_eq!((hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"].clone(), call("POST", &format!("/api/tasks/{tid}/review"), &[], json!({"reviewed":true})).0), (json!("done"), 200));
 
+    // 2b. Completed sibling task (done) and needs task in the same session MUST mark read (200) even when another sibling task has an unseen inbox message.
+    let tid_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,outcome,at,updated,mode) values(1,'hive','Completed sibling','q','done',?,'Done outcome',?,?,'external')", args!(aid, ts, ts));
+    let tid_needs = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,why,need,at,updated,mode) values(1,'hive','Waiting sibling','q','needs',?,'Waiting','Approve',?,?,'external')", args!(aid, ts, ts));
+    let _other_msg = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Follow-up on different task',0)", args!(ts + 10, aid, tid));
+    assert_eq!(call("POST", &format!("/api/tasks/{tid_done}/review"), &[], json!({"reviewed":true})).0, 200);
+    assert_eq!(call("POST", &format!("/api/tasks/{tid_needs}/review"), &[], json!({"reviewed":true})).0, 200);
+    hive.db.run("delete from messages where to_task=? and text='Follow-up on different task'", args!(tid));
+
     // 3. External CLI resume never marks messages.seen=1 when launch fails (local or remote), and marks seen=1 on verified success.
     assert!(!Hive::run_local_cli_resume(std::path::Path::new("/nonexistent/hive-cli"), &[], &state));
     #[cfg(unix)] {

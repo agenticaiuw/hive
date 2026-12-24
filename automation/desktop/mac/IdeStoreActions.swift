@@ -822,11 +822,21 @@ extension IdeStore {
     func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {
         if reviewed && t.status == "working" { return }
         let prevVal = t.reviewedAt
-        let nextVal: Int64 = reviewed ? max(t.updated, 1) : 0
-        if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal }
+        let wall = Int64(Date().timeIntervalSince1970 * 1000)
+        if reviewed {
+            let nextVal: Int64 = max(t.updated, max(now, max(wall, 1)))
+            optimisticUnreadAt.removeValue(forKey: t.id)
+            optimisticReadAt[t.id] = (nextVal, wall)
+            if let idx = tasks.firstIndex(where: { $0.id == t.id }) {
+                tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0
+            }
+        } else {
+            recordOptimisticUnread(t.id, nowMs: wall)
+        }
         Task {
             let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true) as? [String: Any]
             if r?["ok"] as? Bool != true {
+                if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
                 if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
                 if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
             }

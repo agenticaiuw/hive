@@ -734,8 +734,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let tid = id(2);
             let Some(row) = hive.db.get("select status, updated, mode, agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "Unknown task."); };
             let (is_checklist, st, aid) = (row["mode"] == "checklist", s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0));
-            let allow_status = matches!(st.as_str(), "done" | "idle" | "open" | "waiting_on" | "queued") || (is_checklist && st == "needs");
-            if reviewed && (!allow_status || hive.has_unanswered_owner_messages(tid, aid) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
+            let allow_status = matches!(st.as_str(), "done" | "needs" | "idle" | "open" | "waiting_on" | "queued");
+            if reviewed && (!allow_status || (st != "done" && hive.has_unanswered_owner_messages(tid, aid)) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
                 return Res::err(409, "This result changed. Review it again.");
             }
             let v = if reviewed { row["updated"].as_i64().unwrap_or(1).max(1) } else { 0 };

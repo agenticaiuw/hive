@@ -125,7 +125,9 @@ impl Hive {
     }
 
     pub(crate) fn has_unanswered_owner_messages(&self, tid: i64, aid: i64) -> bool {
-        self.db.get("select 1 from messages where kind='inbox' and seen=0 and (to_task=?1 or (?2>0 and to_agent=?2)) limit 1", args!(tid, aid)).is_some()
+        // Check unseen inbox messages addressed to THIS task (or untargeted session-level to_task=0 messages),
+        // never letting a pending message on a different sibling task block reviewing an already-completed task.
+        self.db.get("select 1 from messages where kind='inbox' and seen=0 and (to_task=?1 or (to_task=0 and ?2>0 and to_agent=?2)) limit 1", args!(tid, aid)).is_some()
             || self.db.get("select 1 from log l join tasks t on t.id=l.task_id where l.task_id=?1 and l.who='owner' and l.id>coalesce((select max(id) from log a where a.task_id=?1 and a.who in ('agent','done')),0) and (exists (select 1 from log a where a.task_id=?1 and a.who in ('agent','done')) or l.at>coalesce(t.at,0)+1000 or trim(coalesce(l.text,''))!=trim(coalesce(t.quote,''))) limit 1", args!(tid)).is_some()
     }
 
