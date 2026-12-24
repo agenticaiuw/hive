@@ -437,8 +437,7 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
       else paused.push(ts);
     }
   }
-  const rankOf = a => a.pinned ? 0 : a.t.status === 'needs' ? 1 : a.t.status === 'working' ? 2 : 3;
-  agents.sort((a, b) => rankOf(a) - rankOf(b) || b.latest - a.latest || (Number(b.t.id) || 0) - (Number(a.t.id) || 0));
+  agents.sort((a, b) => b.latest - a.latest || (Number(b.t.id) || 0) - (Number(a.t.id) || 0));
   const clean = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').replace(/\s+/g, ' ').trim();
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
   const projLead = t => {

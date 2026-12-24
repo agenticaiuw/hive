@@ -692,7 +692,7 @@ struct ChatTests {
         precondition(TaskDashboard.revealFallbackMs(for: 0) == 400 && TaskDashboard.revealFallbackMs(for: 42) == 300, "Cold Life Coach reveal fallback must be 400ms (not 1200ms)")
         TaskDashboard.evictCachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA)
         precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == nil && TaskDashboard.cachedHTML(for: lifeSchedPath, id: 0, serverBase: srvA) == nil)
-        // Consolidated Home grouping: ONE unified Agents list ordered Pinned / Needs / Working / Unread, never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
+        // Consolidated Home grouping: ONE unified Agents list sorted strictly by most recently updated activity descending (R381), never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
         let extIdle = TaskItem(id: 2101, title: "Verify turn", status: "idle", project: "demo", need: "", updated: 6000, sessionTitle: "External Session", progress: "Finished turn and verified tests", mode: "external", agentRole: "external", agentName: "antigravity:conv-idle", reviewedAt: 0)
         let extOpen = TaskItem(id: 2102, title: "Open task", status: "open", project: "demo", need: "", updated: 5900, sessionTitle: "Open Session", progress: "Awaiting follow-up", reviewedAt: 0)
         let extWait = TaskItem(id: 2103, title: "Queued step", status: "waiting_on", project: "demo", need: "", updated: 5800, sessionTitle: "Up Next Session", progress: "Waiting on prerequisite", reviewedAt: 0)
@@ -710,7 +710,7 @@ struct ChatTests {
         let homeStore = IdeStore(defaults: defaults, startPolling: false)
         homeStore.tasks = [extIdle, extOpen, extWait, schedTask, schedIdle, pinnedIdle, doneUnrev, doneRev, needsItem, workingItem, focusRev, olderUnread1, olderUnread2]
         let g1 = AgentsPage.homeGroups(homeStore.sessions)
-        precondition(g1.agents.map(\.focus.id) == [2106, 2109, 2110, 2101, 2102, 2103, 2107, 2111], "Unified Agents must order Pinned / Needs / Working / Unread (newest first within ties): \(g1.agents.map(\.focus.id))")
+        precondition(g1.agents.map(\.focus.id) == [2101, 2102, 2103, 2106, 2107, 2111, 2109, 2110], "Unified Agents must sort strictly by most recently updated activity descending (R381): \(g1.agents.map(\.focus.id))")
         let hiddenCheckSess = g1.agents.first { $0.focus.id == 2111 }
         precondition(hiddenCheckSess != nil && hiddenCheckSess!.unreadCount == 2 && hiddenCheckSess!.hasUnread, "Reviewed focus session with 2 older unread checklist tasks must stay in Agents with unreadCount == 2")
         precondition(!g1.archivedDone.contains { $0.focus.id == 2111 } && g1.archivedDone.map(\.focus.id) == [2108], "Sessions with unreadCount > 0 must NEVER hide in Digest -> Finished")

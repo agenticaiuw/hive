@@ -195,15 +195,7 @@ struct AgentsPage: View {
                 if isScheduled(t) { sched.append(sess) } else { paused.append(sess) }
             }
         }
-        func rank(_ s: BoardSession) -> Int {
-            if s.pinned { return 0 }
-            if s.focus.status == "needs" { return 1 }
-            if s.focus.status == "working" { return 2 }
-            return 3
-        }
         agents.sort { a, b in
-            let ra = rank(a), rb = rank(b)
-            if ra != rb { return ra < rb }
             let ua = a.tasks.map(\.updated).max() ?? a.focus.updated
             let ub = b.tasks.map(\.updated).max() ?? b.focus.updated
             if ua != ub { return ua > ub }

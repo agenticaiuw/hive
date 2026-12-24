@@ -336,8 +336,7 @@ public sealed partial class MainWindow {
                 if (IsScheduled(t)) scheduled.Add(t); else paused.Add(t);
             }
         }
-        static int AgentRank(TaskItem t) => t.Status == "needs" ? 0 : t.Status == "working" ? 1 : 2;
-        agents = agents.OrderBy(a => AgentRank(a.Task)).ThenByDescending(a => a.Latest).ThenByDescending(a => a.Task.Id).ToList();
+        agents = agents.OrderByDescending(a => a.Latest).ThenByDescending(a => a.Task.Id).ToList();
         var running = _localThreads.Where(l => l.Running).ToList();
         if (agents.Count > 0 || running.Count > 0) {
             _pageStack.Children.Add(Section("Agents"));
