@@ -1110,32 +1110,19 @@ impl Hive {
     }
 
     pub(crate) fn try_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> bool {
-        if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
-        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return false; };
-        if !matches!(cli, "claude" | "codex" | "agy") { return false; }
-        let folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
-            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
-            .and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
-        let local_cwd = (!folder.is_empty() && Path::new(&folder).is_dir()).then(|| folder.clone());
-        let local_bin = local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }));
-        let launched = if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
-            Self::run_local_cli_resume(&bin, &args_vec, Path::new(&cwd))
-        } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(super::node_online) {
-            let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
-            let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
-            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || exit 126; " } else { "" };
-            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {auth_guard}{checked}", Self::shell_quote(cli));
-            self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20).is_ok_and(|v| v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0"))
-        } else { false };
-        if launched { self.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id)); }
-        launched
+        self.try_resume_external_cli_detail(agent_name, task_id, msg_id, msg).is_ok()
     }
 
     #[cfg(not(test))]
     fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
         if !was_idle || Self::cli_resume_args(agent_name, msg).is_none() { return; }
         let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
-        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(800)); let _ = me.try_resume_external_cli(&name, task_id, msg_id, &text); });
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
+                if reason != "already_seen" { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
+            }
+        });
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {

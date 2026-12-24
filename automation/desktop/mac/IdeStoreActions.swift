@@ -403,7 +403,7 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil) async -> Bool {
         if page == .coach {
             return await sendToCoach(draft, files: files)
         }
@@ -467,8 +467,8 @@ extension IdeStore {
             statusNote = ""
             let reqEff = eff == "default" ? "" : eff
             let ok: Any?
-            if let tid, let option {
-                ok = await api("POST", "/api/tasks/\(tid)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId], timeout: 30, idempotent: true)
+            if let cid = (clarifyTaskId ?? tid), cid > 0, let option {
+                ok = await api("POST", "/api/tasks/\(cid)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId], timeout: 30, idempotent: true)
             } else if let tid {
                 let fus = replyTargets
                 let fuId = fus.first?.id ?? 0

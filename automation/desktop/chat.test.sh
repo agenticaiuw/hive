@@ -620,6 +620,11 @@ struct ChatTests {
         let detBlocks = RichOutcomeParser.parse("Lead summary.\n\n<details><summary>Evidence</summary>\n- Item A\n- Item B\n</details>")
         precondition(detBlocks == [.document("Lead summary."), .collapsible("Evidence", "- Item A\n- Item B")], "RichOutcomeParser must parse <details><summary> into native collapsible sections without raw tags")
         precondition(Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: true, activeOutcomeTaskId: nil) && !Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: true, activeOutcomeTaskId: 42) && !Composer.shouldCollapseDecisionOverCanvas(dashboard: true, sessionHasView: false, activeOutcomeTaskId: nil), "Decision card must collapse over live HTML Workspace canvas and stay expanded on Task Outcomes")
+        let merged = ChatEntry.mergeLocalAndServerLogs(
+            local: [["id": 1, "who": "owner", "text": "Expand catalog"], ["id": 2, "who": "agent", "text": "Option 1 or Option 2?"]],
+            server: [["id": 100, "who": "owner", "text": "Expand catalog"], ["id": 101, "who": "owner", "text": "Clarification selected: Option 2\nAdditional owner note: no latin"], ["id": 102, "who": "hive", "text": "Couldn't wake Antigravity: run agy login"]]
+        )
+        precondition(merged.count == 4 && (merged[2]["text"] as? String)?.contains("Clarification selected: Option 2") == true && (merged[3]["who"] as? String) == "hive" && (merged[2]["id"] as? Int) == 1_000_000_101, "mergeLocalAndServerLogs must surface Hive clarify/owner/hive rows alongside local transcripts without duplicating local turns or colliding IDs")
         var queued = [1, 2, 3].map { PendingAttachmentItem(id: $0, url: URL(fileURLWithPath: "/tmp/\($0).png")) }; var lastId = 0, inserted: [String] = []
         for pa in queued where pa.id > lastId { lastId = max(lastId, pa.id); inserted.append(pa.url.lastPathComponent) }
         queued.removeAll { $0.id <= lastId }; precondition(inserted == ["1.png", "2.png", "3.png"] && queued.isEmpty)

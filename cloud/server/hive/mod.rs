@@ -971,4 +971,60 @@ impl Hive {
         let bg = format!("(PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nohup {cmd} </dev/null >/dev/null 2>&1 &)");
         if cwd.trim().is_empty() { bg } else { format!("cd {} && {bg}", Self::shell_quote(cwd.trim())) }
     }
+
+    pub(crate) fn try_resume_external_cli_detail(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> Result<(), &'static str> {
+        if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return Err("already_seen"); }
+        let Some((cli, args_vec)) = Self::cli_resume_args(agent_name, msg) else { return Err("unsupported"); };
+        if !matches!(cli, "claude" | "codex" | "agy") { return Err("unsupported"); }
+        let folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
+            .and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok())
+            .and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
+        let local_cwd = (!folder.is_empty() && Path::new(&folder).is_dir()).then(|| folder.clone());
+        let local_bin = local_cwd.as_ref().and_then(|_| crate::setup::find_bin(&self.state, if cli == "agy" { "antigravity" } else { cli }));
+        let res = if let (Some(bin), Some(cwd)) = (local_bin, local_cwd) {
+            if cli == "agy" && !Self::agy_cli_signed_in(&bin) { Err("agy_not_signed_in") }
+            else if Self::run_local_cli_resume(&bin, &args_vec, Path::new(&cwd)) { Ok(()) } else { Err("failed") }
+        } else if let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(node_online) {
+            let base = Self::remote_cli_resume_cmd(cli, &args_vec, &folder);
+            let checked = base.strip_suffix("2>&1 &)").map_or(base.clone(), |p| format!("{p}2>&1 & pid=$!; sleep 0.8; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\" ;; *) exit 0 ;; esac)"));
+            let auth_guard = if cli == "agy" { "agy login --status >/dev/null 2>&1 || exit 126; " } else { "" };
+            let sh_cmd = format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || exit 127; {auth_guard}{checked}", Self::shell_quote(cli));
+            match self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 15}), 0, 20) {
+                Ok(v) if v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0") => Ok(()),
+                Ok(v) if s(&v["text"]).trim_start().starts_with("exit 126") => Err("agy_not_signed_in"),
+                Ok(v) if s(&v["text"]).trim_start().starts_with("exit 127") => Err("cli_missing"),
+                _ => Err("failed"),
+            }
+        } else { Err("offline") };
+        if res.is_ok() { self.db.run("update messages set seen=1 where id=? and seen=0", args!(msg_id)); }
+        res
+    }
+
+    pub(crate) fn report_external_resume_failure(&self, agent_name: &str, task_id: i64, msg_id: i64, reason: &str) -> bool {
+        if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
+        let Some(row) = self.db.get("select agent_id, status from tasks where id=?", args!(task_id)) else { return false; };
+        if !matches!(s(&row["status"]).as_str(), "working" | "open") { return false; }
+        let (aid, ts) = (row["agent_id"].as_i64().unwrap_or(0), now());
+        let harness = agent_name.split_once(':').map(|(p, _)| match p { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", _ => p }).unwrap_or("External agent");
+        let (why, need) = match reason {
+            "agy_not_signed_in" => (
+                "Saved your reply in Hive, but local `agy` CLI isn’t signed in on your Mac so Hive couldn’t wake this idle Antigravity session automatically.",
+                "Run `agy login` once in Terminal on your Mac so Hive can wake idle Antigravity sessions automatically (or send a message directly in Antigravity to trigger your saved reply).",
+            ),
+            "cli_missing" => (
+                "Saved your reply in Hive, but the external CLI wasn’t found on your Mac so Hive couldn’t wake this idle session automatically.",
+                "Install the CLI on your Mac or continue directly in the external app to deliver your saved reply.",
+            ),
+            _ => (
+                "Saved your reply in Hive, but Hive couldn’t wake this idle external session automatically (Mac node offline or CLI exited).",
+                "Reconnect your Mac node or continue directly in the external app to deliver your saved reply.",
+            ),
+        };
+        let prog = format!("[blocked] {need}");
+        self.db.run("update tasks set status='needs', needs_is_error=1, why=?, need=?, progress=?, updated=? where id=? and status in ('working','open')", args!(why, need, prog, ts, task_id));
+        if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
+        self.log(aid, task_id, 0, "hive", &format!("Couldn’t wake {harness}: {why} {need}"));
+        self.bump();
+        true
+    }
 }

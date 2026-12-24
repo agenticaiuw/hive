@@ -401,6 +401,9 @@ final class IdeStore: ObservableObject {
     private var rawActive = false
     private var rawLocalActive = false
     private var rawLocalOffset: UInt64 = 0
+    private var rawLocalRows: [[String: Any]] = []
+    private var serverOverlayRows: [[String: Any]] = []
+    private var serverOverlayAfter: Int = 0
     struct PendingMessage { let id: Int; let target: Int?; let folder: String; let text: String; var sent = false }
     var pendingMessages: [PendingMessage] = []
     var nextPendingId = -1
@@ -1089,7 +1092,7 @@ final class IdeStore: ObservableObject {
 
     func resetRemoteChat(keepCached tid: Int? = nil) {
         if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows, hasOlder: hasOlder) }
-        rawLocalActive = false; rawLocalOffset = 0; remoteSubagents = []; queuedMessages = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
+        rawLocalActive = false; rawLocalOffset = 0; rawLocalRows = []; serverOverlayRows = []; serverOverlayAfter = 0; remoteSubagents = []; queuedMessages = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
         hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false; loadedTask = nil; activeOutcomeTaskId = nil
         if let tid, focusLogId == 0, let cached = logCache[tid], !cached.isEmpty {
             rawRows = cached; rawTarget = tid; rawActive = true
@@ -1114,8 +1117,10 @@ final class IdeStore: ObservableObject {
         let isInitial = !rawActive || rawTarget != target || rawRows.isEmpty
         if isInitial { loadingChat = true; chatError = "" }
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
+        let localAfter = (rawLocalActive && rawTarget == target) ? (rawLocalRows.last?["id"] as? Int ?? 0) : 0
+        let overlayAfter = (rawTarget == target) ? serverOverlayAfter : 0
         let agentName = target.flatMap { id in tasks.first { $0.id == id }?.agentName } ?? ""
-        let tryLocal = target != nil && (after == 0 || rawLocalActive)
+        let tryLocal = target != nil && (localAfter == 0 || rawLocalActive)
             && ["antigravity:", "claude:", "codex:"].contains(where: { agentName.hasPrefix($0) })
         let prevOffset = (rawLocalActive && rawTarget == target) ? rawLocalOffset : 0
         Task {
@@ -1124,18 +1129,26 @@ final class IdeStore: ObservableObject {
                 if selectedChat == target { loadingChat = false }
             }
             var got: [[String: Any]]? = nil
+            var overlayDelta: [[String: Any]] = []
             var serverHasOlder: Bool? = nil
             var usedLocal = false, nextOffset: UInt64 = prevOffset, resetLocal = false
             if let tid = target, tryLocal {
                 let bin = Self.hiveBin
                 let rawOut = await Task.detached(priority: .userInitiated) {
-                    Self.runSync(bin, ["transcript", agentName, "\(after)", "\(tid)", "\(prevOffset)"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1
+                    Self.runSync(bin, ["transcript", agentName, "\(localAfter)", "\(tid)", "\(prevOffset)"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1
                 }.value
                 if let obj = (try? JSONSerialization.jsonObject(with: Data(rawOut.utf8))) as? [String: Any],
                    obj["found"] as? Bool == true, let rows = obj["rows"] as? [[String: Any]] {
                     let off = (obj["offset"] as? NSNumber)?.uint64Value ?? 0
-                    usedLocal = true; nextOffset = off; resetLocal = off < prevOffset || after == 0
+                    usedLocal = true; nextOffset = off; resetLocal = off < prevOffset || localAfter == 0
                     got = rows
+                }
+                if usedLocal, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(overlayAfter)", timeout: 15) as? [String: Any] {
+                    overlayDelta = resp["log"] as? [[String: Any]] ?? []
+                    let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
+                    if selectedChat == tid && subs != remoteSubagents { remoteSubagents = subs }
+                    let qms = (resp["queued_messages"] as? [[String: Any]] ?? []).map(QueuedMessageItem.init)
+                    if selectedChat == tid && qms != queuedMessages { queuedMessages = qms }
                 }
             }
             let wantAround = (target != nil && focusLogId > 0 && !rawRows.contains(where: { ($0["id"] as? Int) == focusLogId })) ? focusLogId : 0
@@ -1177,8 +1190,22 @@ final class IdeStore: ObservableObject {
             guard selectedChat == target && chatFolder == folder && !direct else { return }
             if let rows = got {
                 chatError = ""
-                if usedLocal { rawLocalActive = true; rawLocalOffset = nextOffset }
-                if !rawActive || rawTarget != target || after == 0 || resetLocal || wantAround > 0 {
+                if usedLocal {
+                    rawLocalActive = true; rawLocalOffset = nextOffset
+                    if !rawActive || rawTarget != target || localAfter == 0 || resetLocal { rawLocalRows = rows }
+                    else if !rows.isEmpty {
+                        let seen = Set(rawLocalRows.compactMap { $0["id"] as? Int })
+                        rawLocalRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
+                    }
+                    if rawTarget != target || overlayAfter == 0 { serverOverlayRows = overlayDelta }
+                    else if !overlayDelta.isEmpty {
+                        let seen = Set(serverOverlayRows.compactMap { $0["id"] as? Int })
+                        serverOverlayRows.append(contentsOf: overlayDelta.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
+                    }
+                    if let maxSid = serverOverlayRows.compactMap({ $0["id"] as? Int }).max() { serverOverlayAfter = max(serverOverlayAfter, maxSid) }
+                    rawRows = ChatEntry.mergeLocalAndServerLogs(local: rawLocalRows, server: serverOverlayRows)
+                    rawTarget = target; rawActive = true; hasOlder = false
+                } else if !rawActive || rawTarget != target || after == 0 || wantAround > 0 {
                     rawRows = rows; rawTarget = target; rawActive = true
                     hasOlder = serverHasOlder ?? (target == nil && rows.count >= 80)
                 } else if !rows.isEmpty {

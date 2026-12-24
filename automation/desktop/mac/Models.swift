@@ -952,6 +952,33 @@ extension ChatEntry {
         let lbl = firstVal.map { "\(name): \($0)" } ?? (name.isEmpty ? "Step" : name)
         return (ChatEntry(id: id, who: "tool", text: String(lbl.prefix(120)), detail: [inp, outText].filter { !$0.isEmpty }.joined(separator: "\n\n"), stepKind: "tool", stepBadge: badge, stepInput: String(inp.prefix(500)), stepOutput: outText), key)
     }
+
+    /// Merge Hive-originated server `owner` (e.g. clarification selections & Hive replies) and `hive` delivery notices
+    /// into local harness transcripts (`antigravity:`, `claude:`, `codex:`) without colliding IDs or duplicating turns.
+    nonisolated static func mergeLocalAndServerLogs(local: [[String: Any]], server: [[String: Any]]) -> [[String: Any]] {
+        guard !server.isEmpty else { return local }
+        let norm: (String) -> String = { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let localOwners = local.compactMap { r -> String? in
+            guard (r["who"] as? String) == "owner", let t = r["text"] as? String else { return nil }
+            let n = norm(t); return n.isEmpty ? nil : n
+        }
+        var out = local
+        var seenOverlay = Set<String>()
+        for r in server {
+            let who = (r["who"] as? String) ?? ""
+            guard who == "owner" || who == "hive" else { continue }
+            let rawText = (r["text"] as? String) ?? "", n = norm(rawText)
+            guard !n.isEmpty else { continue }
+            if who == "owner", localOwners.contains(where: { $0 == n || (n.count >= 24 && $0.contains(n)) || ($0.count >= 24 && n.contains($0)) }) { continue }
+            let key = "\(who):\(n)"
+            if !seenOverlay.insert(key).inserted { continue }
+            var copy = r
+            let sid = (r["id"] as? NSNumber)?.intValue ?? out.count
+            copy["id"] = 1_000_000_000 + abs(sid)
+            out.append(copy)
+        }
+        return out
+    }
 }
 
 struct TaskRecalledItem: Identifiable, Equatable {

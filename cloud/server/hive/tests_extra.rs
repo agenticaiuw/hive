@@ -574,3 +574,21 @@ fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
     let c3: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Follow-up rules tweak", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
     assert_eq!((&c3["tasks"][0]["status"], c3["tasks"][0].get("depends_on")), (&json!("open"), None));
 }
+
+#[test]
+fn idle_external_resume_failure_surfaces_needs_and_log_instead_of_fake_working() {
+    let hive = make_test_hive();
+    let tid = hive.add_task(0, &json!({"title":"Audit glyphs","mode":"external","agent":"antigravity:conv-wake"}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
+    let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(1,0,0,?,?,'inbox',1,'From owner: pick option 2',0)", args!(aid, tid));
+    assert!(hive.report_external_resume_failure("antigravity:conv-wake", tid, mid, "agy_not_signed_in"));
+    let t = hive.db.get("select status, needs_is_error, why, need from tasks where id=?", args!(tid)).unwrap();
+    let a = hive.db.get("select status from agents where id=?", args!(aid)).unwrap();
+    let lg = hive.db.get("select who, text from log where task_id=? and who='hive' order by id desc limit 1", args!(tid)).unwrap();
+    assert_eq!((s(&t["status"]), t["needs_is_error"].as_i64(), s(&a["status"])), ("needs".into(), Some(1), "idle".into()));
+    assert!(s(&t["need"]).contains("agy login") && s(&lg["text"]).contains("agy login"));
+    hive.db.run("update tasks set status='working' where id=?", args!(tid));
+    hive.db.run("update messages set seen=1 where id=?", args!(mid));
+    assert!(!hive.report_external_resume_failure("antigravity:conv-wake", tid, mid, "agy_not_signed_in"));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]), "working");
+}

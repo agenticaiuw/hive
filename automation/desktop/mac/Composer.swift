@@ -775,11 +775,7 @@ struct Composer: View {
         s.clearDraftNow(dk); selectedOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
-            let ok: Bool
-            if let option, let activeDec, activeDec.id > 0 && activeDec.id != target {
-                ok = await s.api("POST", "/api/tasks/\(activeDec.id)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": composed, "client_msg_id": UUID().uuidString], timeout: 30, idempotent: true) != nil
-                if ok { s.clearDraftNow(dk); s.refreshState(); s.refreshChat() }
-            } else { ok = await s.send(composed, files: uploadFiles, option: option, queue: queue) }
+            let ok = await s.send(composed, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if answeredClarifyKey == submittedKey { answeredClarifyKey = prevAnswered }
