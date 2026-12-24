@@ -105,13 +105,19 @@ fn shell_segments(cmd: &str) -> Vec<Vec<String>> {
     segs
 }
 
-fn has_parent_traversal(path: &str) -> bool {
-    path == ".." || path.starts_with("../") || path.ends_with("/..") || path.contains("/../")
-}
-
+fn has_parent_traversal(path: &str) -> bool { path.split(['/', '\\']).any(|seg| seg == "..") }
 fn has_concrete_subpath(rest: &str) -> bool {
-    let trimmed = rest.trim_matches('/');
-    !trimmed.is_empty() && !trimmed.chars().all(|c| matches!(c, '*' | '?' | '/'))
+    let t = rest.trim_matches('/');
+    !t.is_empty() && !t.contains(['{', '}']) && !t.split('/').any(|s| s.starts_with("..") || s.starts_with(".*") || s.starts_with(".?"))
+        && t.split('/').find(|s| !s.is_empty() && *s != ".").is_some_and(|f| !f.starts_with(['*', '?', '[']) && f.chars().any(|c| c.is_ascii_alphanumeric()))
+}
+fn home_relative_subpath(t: &str) -> Option<&str> {
+    if let Some(r) = t.strip_prefix("~/") { return (!r.contains('$')).then_some(r); }
+    parse_var_prefix(t).filter(|(v, a)| v.eq_ignore_ascii_case("HOME") && !a.contains('$')).and_then(|(_, a)| a.strip_prefix('/'))
+}
+fn has_dir_subpath(low: &str, dir: &str) -> bool {
+    let r = low.strip_prefix("./").unwrap_or(low);
+    r.strip_prefix(&format!("{dir}/")).is_some_and(has_concrete_subpath) || r.find(&format!("/{dir}/")).is_some_and(|p| has_concrete_subpath(&r[p + dir.len() + 2..]))
 }
 
 fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
@@ -138,48 +144,34 @@ fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
     }
 }
 
+// @hive-rule:R297
 fn is_safe_temp_target(raw: &str, temp_vars: &HashSet<String>) -> bool {
     let t = raw.trim().trim_matches(&['"', '\''][..]);
-    if t.is_empty() || has_parent_traversal(t) || t.contains("$(") || t.contains('`') {
-        return false;
+    if t.is_empty() || has_parent_traversal(t) || t.contains("$(") || t.contains('`') { return false; }
+    if let Some(sub) = home_relative_subpath(t) {
+        if sub.contains(['{', '}']) { return false; }
+        let (low, tr) = (sub.to_ascii_lowercase(), sub.to_ascii_lowercase().trim_end_matches('/').to_string());
+        return tr == ".config/hive/pending-update" || low.strip_prefix(".config/hive/pending-update/").is_some_and(has_concrete_subpath)
+            || has_dir_subpath(&low, "scratch") || has_dir_subpath(&low, "target")
+            || ["/target", "/node_modules", "/.next", "/dist"].iter().any(|s| tr.ends_with(s))
+            || low.strip_prefix("library/caches/").is_some_and(has_concrete_subpath);
     }
     if let Some((var, after)) = parse_var_prefix(t) {
-        if after.contains('$') { return false; }
-        if var.eq_ignore_ascii_case("TMPDIR") {
-            return has_concrete_subpath(after);
-        }
-        return temp_vars.contains(&var);
+        if after.contains('$') || after.contains(['{', '}']) { return false; }
+        return if var.eq_ignore_ascii_case("TMPDIR") { has_concrete_subpath(after) } else { temp_vars.contains(&var) && (after.is_empty() || has_concrete_subpath(after)) };
     }
-    if t.contains('$') {
-        return false;
-    }
+    if t.contains('$') || t.starts_with('~') || t.contains(['{', '}']) { return false; }
     let low = t.to_ascii_lowercase();
-    for root in ["/tmp/", "/private/tmp/", "/var/tmp/"] {
-        if let Some(rest) = low.strip_prefix(root) {
-            return has_concrete_subpath(rest);
-        }
-    }
-    if let Some(rest) = low.strip_prefix("/var/folders/") {
-        if let Some(pos) = rest.find("/t/") {
-            return has_concrete_subpath(&rest[pos + 3..]);
-        }
-    }
-    if let Some(pos) = low.find("/.gemini/antigravity/brain/") {
-        let after = &low[pos..];
-        if let Some(spos) = after.find("/scratch/") {
-            return has_concrete_subpath(&after[spos + 9..]);
-        }
-    }
-    if low.ends_with("/target")
-        || low.ends_with("/node_modules")
-        || low.ends_with("/.next")
-        || low.ends_with("/dist")
-        || low.contains("/library/caches/")
-        || (low.contains("smoke") && low.ends_with(".app"))
-    {
-        return true;
-    }
-    false
+    let tr = low.trim_end_matches('/');
+    let rel = tr.strip_prefix("./").unwrap_or(tr);
+    ["/tmp/", "/private/tmp/", "/var/tmp/"].iter().any(|r| low.strip_prefix(r).is_some_and(has_concrete_subpath))
+        || ["/var/folders/", "/private/var/folders/"].iter().any(|r| low.strip_prefix(r).is_some_and(|rest| rest.find("/t/").or_else(|| rest.find("/c/")).is_some_and(|p| has_concrete_subpath(&rest[p + 3..]))))
+        || has_dir_subpath(&low, "scratch") || has_dir_subpath(&low, "target")
+        || tr.ends_with("/.config/hive/pending-update") || low.find("/.config/hive/pending-update/").is_some_and(|p| has_concrete_subpath(&low[p + 30..]))
+        || matches!(rel, "target" | "node_modules" | ".next" | "dist")
+        || ["/target", "/node_modules", "/.next", "/dist"].iter().any(|s| tr.ends_with(s))
+        || low.find("/library/caches/").is_some_and(|p| has_concrete_subpath(&low[p + 16..]))
+        || (low.contains("smoke") && tr.ends_with(".app"))
 }
 
 fn parse_env_assign(tok: &str) -> Option<(&str, &str)> {
@@ -233,46 +225,24 @@ pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
         if head_low != "rm" && !head_low.ends_with("/rm") {
             continue;
         }
-        let (mut has_r, mut has_f, mut after_dd) = (false, false, false);
+        let (mut has_r, mut has_f, mut after_dd, mut skip_next) = (false, false, false, false);
         let mut targets: Vec<&str> = Vec::new();
         for tok in &seg[idx + 1..] {
-            if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with(">") || tok.starts_with("<") {
-                continue;
-            }
+            if skip_next { skip_next = false; continue; }
+            if matches!(tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>" | "<") { skip_next = true; continue; }
+            if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with("&>") || tok.starts_with(">") || tok.starts_with("<") { continue; }
             let low = tok.to_ascii_lowercase();
             if !after_dd && low == "--" { after_dd = true; continue; }
             if !after_dd && low.starts_with('-') {
                 if low == "--recursive" { has_r = true; }
                 else if low == "--force" { has_f = true; }
-                else if !low.starts_with("--") {
-                    if low.contains('r') { has_r = true; }
-                    if low.contains('f') { has_f = true; }
-                }
+                else if !low.starts_with("--") { has_r |= low.contains('r'); has_f |= low.contains('f'); }
                 continue;
             }
             targets.push(tok.as_str());
         }
-        if !(has_r && has_f) {
-            continue;
-        }
-        for tok in targets {
-            if is_safe_temp_target(tok, &temp_vars) {
-                continue;
-            }
-            let low = tok.to_ascii_lowercase();
-            let dangerous = low == "/"
-                || low.starts_with('/')
-                || low == "~"
-                || low.starts_with("~/")
-                || has_parent_traversal(&low)
-                || low == "$home"
-                || low.starts_with("$home/")
-                || low == "${home}"
-                || low.starts_with("${home}/")
-                || low.starts_with('$');
-            if dangerous {
-                out.push(tok.to_string());
-            }
+        if has_r && has_f {
+            for tok in targets { if !tok.trim().is_empty() && !is_safe_temp_target(tok.trim(), &temp_vars) { out.push(tok.to_string()); } }
         }
     }
     out
@@ -574,5 +544,28 @@ pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), Str
     if ok { return Ok(()); }
     let msg = if !err.trim().is_empty() { err } else { out };
     Err(msg.trim().chars().take(400).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn r297_allows_strict_temp_and_scratch_deletions_and_blocks_real_targets() {
+        for safe in [
+            "rm -rf /tmp/hive-scratch-123", "rm -rf /private/tmp/build-stage /var/tmp/out-1", "rm -rf /var/folders/ab/cd1234/T/work-dir",
+            "rm -rf /private/var/folders/ab/cd1234/T/work-dir", "rm -rf /Users/you/.gemini/antigravity/brain/conv-1/scratch/tmp.json",
+            "rm -rf ./scratch/probe-out", "rm -rf scratch/probe-out", "rm -rf ~/project/scratch/cache", "rm -rf target/Hive.app.new",
+            "rm -rf ./target/Hive.app.new", "rm -rf /Users/you/repo/target/Hive.app.new", "rm -rf \"$HOME/.config/hive/pending-update/Hive.app\"",
+            "rm -rf \"${HOME}/.config/hive/pending-update/stage\"", "rm -rf \"${TMPDIR}/work-1\"", "rm -rf ~/.config/hive/pending-update/Hive.app",
+            "rm -rf \"$HOME/.config/hive/pending-update\"", "rm -rf /tmp/Hive.app.old.* 2> /dev/null", "TMPD=$(mktemp -d) && rm -rf \"$TMPD\"",
+        ] { assert!(is_destructive_shell(safe).is_none(), "expected safe temp/scratch rm to pass: {safe}"); }
+        for bad in [
+            "rm -rf /", "rm -rf ~", "rm -rf \"$HOME\"", "rm -rf \"${HOME}\"", "rm -rf ~/Documents", "rm -rf \"$HOME/.config/hive\"",
+            "rm -rf ./src", "rm -rf src", "rm -rf .", "rm -rf ..", "rm -rf ../other-repo", "rm -rf /tmp/..", "rm -rf /tmp/foo/../bar",
+            "rm -rf /tmp/*", "rm -rf /tmp/?", "rm -rf /tmp/{a,../etc}", "rm -rf /tmp/.*", "rm -rf /var/folders/*",
+            "rm -rf /var/folders/ab/cd/T/*", "rm -rf ./scratch/*", "rm -rf ./scratch/foo/../../src", "rm -rf target/../src",
+            "rm -rf \"$HOME/.config/hive/pending-update/../rules.db\"", "rm -rf \"$HOME/.config/hive/pending-update/*\"", "rm -rf /tmp/safe-dir ./src",
+        ] { assert!(is_destructive_shell(bad).is_some(), "expected destructive rm to stay blocked: {bad}"); }
+    }
 }
 

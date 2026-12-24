@@ -147,3 +147,33 @@ pub fn offline_open(p: &Path, session: &str) -> String { str_list(&read_doc(p)["
 pub fn set_flag(p: &Path, session: &str, key: &str) { set_flag_val(p, session, key, true); }
 pub fn set_flag_val(p: &Path, session: &str, key: &str, val: bool) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert(key.into(), json!(val)); }); } }
 pub fn has_flag(p: &Path, session: &str, key: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)][key] == true }
+
+fn approval_key(h: &str) -> String { format!("approval:{}", h.trim()) }
+pub fn pending_approval(p: &Path, session: &str, hash: &str) -> Option<String> {
+    if hash.trim().is_empty() { return None; }
+    let e = &read_doc(p)["sessions"][sid_key(session)][&approval_key(hash)];
+    let (id, at) = (e["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?, e["at"].as_u64().unwrap_or(0));
+    (at == 0 || now_secs().saturating_sub(at) <= 900).then(|| id.into())
+}
+pub fn set_pending_approval(p: &Path, session: &str, hash: &str, id: &str) {
+    if hash.trim().is_empty() || id.trim().is_empty() { return; }
+    mutate(p, session, |s, now| {
+        s.insert(approval_key(hash), json!({"id": id.trim(), "at": now}));
+        let mut ks: Vec<(String, u64)> = s.iter().filter(|(k, _)| k.starts_with("approval:")).map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect();
+        if ks.len() > 16 { let n = ks.len() - 16; ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(n) { s.remove(&k); } }
+    });
+}
+pub fn clear_pending_approval(p: &Path, session: &str, hash: &str) { if !hash.trim().is_empty() { mutate(p, session, |s, _| { s.remove(&approval_key(hash)); }); } }
+pub fn mark_approval_consumed(p: &Path, session: &str, hash: &str, id: &str) {
+    let id = id.trim();
+    mutate(p, session, |s, _| {
+        if !hash.trim().is_empty() { s.remove(&approval_key(hash)); }
+        if !id.is_empty() {
+            let mut c = str_list(s.get("consumed_approvals").unwrap_or(&Value::Null));
+            if !c.iter().any(|x| x == id) { c.push(id.into()); }
+            if c.len() > 32 { c.drain(0..c.len() - 32); }
+            s.insert("consumed_approvals".into(), json!(c));
+        }
+    });
+}
+pub fn is_approval_consumed(p: &Path, session: &str, id: &str) -> bool { !id.trim().is_empty() && str_list(&read_doc(p)["sessions"][sid_key(session)]["consumed_approvals"]).iter().any(|x| x == id.trim()) }

@@ -83,6 +83,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
         .map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
 }
 pub mod hook_state;
+mod approvals;
 pub mod connect {
     use serde_json::{json, Value};
     use std::path::{Path, PathBuf};
@@ -108,7 +109,7 @@ pub mod connect {
             if !doc["hooks"][*ev].is_array() { doc["hooks"][*ev] = json!([]); }
             let arr = doc["hooks"][*ev].as_array_mut().unwrap();
             if !arr.iter().any(|e| e["hooks"].as_array().into_iter().flatten().any(|h| h["command"].as_str().is_some_and(|c| c.contains("hive") && c.contains("hook")))) {
-                let mut entry = json!({ "hooks": [{ "type": "command", "command": format!("\"{bin}\" hook {harness} {mapped}"), "timeout": if *mapped == "UserPromptSubmit" { 30 } else { 15 } }] });
+                let mut entry = json!({ "hooks": [{ "type": "command", "command": format!("\"{bin}\" hook {harness} {mapped}"), "timeout": if matches!(*mapped, "UserPromptSubmit" | "PreToolUse") { 30 } else { 15 } }] });
                 if *with_matcher { entry["matcher"] = json!("*"); }
                 arr.push(entry);
             }
@@ -168,7 +169,7 @@ pub mod connect {
                     edit_json(&pdir.join("hooks.json"), json!({}), |doc| {
                         let mut h = serde_json::Map::new();
                         for (ev, to) in AGY_EVENTS { h.insert((*ev).into(), json!([{"type":"command","command":format!("\"{bin}\" hook antigravity {ev}"),"timeout":to}])); }
-                        h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":15}]}]));
+                        h.insert("PreToolUse".into(), json!([{"matcher":"*","hooks":[{"type":"command","command":format!("\"{bin}\" hook antigravity PreToolUse"),"timeout":30}]}]));
                         doc["hive"] = Value::Object(h);
                     })?;
                     for legacy in [".gemini/config/mcp_config.json", ".gemini/antigravity/mcp_config.json"] { let lp = home.join(legacy); if lp.exists() { let _ = edit_json(&lp, json!({}), |doc| { if let Some(m) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) { m.remove("hive"); } }); } }
@@ -267,12 +268,12 @@ pub mod connect {
 
 pub mod hook {
     use super::{canonical_folder, detect_agy_model_effort, hook_state, infer_project, mcp::{call, Hive}, normalize_host, normalize_rel_path, urlencode, write_atomic, DONE_INVARIANT, MEMORY_INVARIANT, RULE_CAPTURE};
-    use hive_protocol::rules::{bloat_report_scoped, bloat_report_staged, git_commit_target, git_push_target, is_destructive_shell, is_one_way_shell, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
+    use hive_protocol::rules::{bloat_report_scoped, bloat_report_staged, git_commit_target, is_protected_path, match_jit_rules, run_check_cmd, select_context_rules, when_matches};
     use serde_json::{json, Value};
     use std::io::Read;
     use std::path::{Path, PathBuf};
-    #[cfg(not(test))] const PRETOOL_CACHE_TTL: u64 = 20;
-    #[cfg(test)] const PRETOOL_CACHE_TTL: u64 = 0;
+    #[cfg(not(test))] pub(super) const PRETOOL_CACHE_TTL: u64 = 20;
+    #[cfg(test)] pub(super) const PRETOOL_CACHE_TTL: u64 = 0;
 
     pub fn run(args: &[String]) {
         let mut input = String::new(); std::io::stdin().read_to_string(&mut input).ok();
@@ -427,7 +428,7 @@ pub mod hook {
         }
         net
     }
-    fn deny_pretool(agy: bool, reason: String) -> Value { json!({"decision": if agy { "deny" } else { "block" }, "reason": reason}) }
+    pub(super) fn deny_pretool(agy: bool, reason: String) -> Value { json!({"decision": if agy { "deny" } else { "block" }, "reason": reason}) }
     fn inner_mcp_tool(e: &Value, tname: &str) -> String {
         let raw = if tname.contains("mcp_tool") { tool_roots(e).into_iter().find_map(|o| o["ToolName"].as_str().or(o["tool_name"].as_str())).unwrap_or(tname) } else { tname };
         raw.to_ascii_lowercase()
@@ -537,17 +538,6 @@ pub mod hook {
         if let Some(reply) = hive("GET", &inbox_url(session, agy, ""), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r))) { return Some(reply); }
         mark_idle.then(|| hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)))).flatten()
     }
-    fn git_push_auto_allowed(state_path: &Path, hive: Hive) -> bool {
-        let st = hook_state::cached_get(state_path, "autonomy_policies", PRETOOL_CACHE_TTL, || {
-            let v = match hive("GET", "/api/autonomy", None) {
-                Ok(v) if v.get("autonomy_mode").is_some() || v.get("approval_policies").is_some() => v,
-                _ => hive("GET", "/api/state", None)?,
-            };
-            Ok(json!({"autonomy_mode": v["autonomy_mode"], "approval_policies": v["approval_policies"]}))
-        });
-        matches!(st["autonomy_mode"].as_str(), Some("high" | "autopilot")) || st["approval_policies"].as_array().into_iter().flatten()
-            .any(|p| matches!(p["action"].as_str(), Some("git_push" | "non_force_git_push")) && (p["allowed"] == true || p["allow"] == true))
-    }
     fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str, agy: bool) -> (Value, Vec<Value>, Vec<Value>, bool) {
         let rules_res = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None);
         let reachable = rules_res.is_ok();
@@ -634,13 +624,7 @@ pub mod hook {
             let commit = shell_cmd(e).and_then(|cmd| git_commit_target(cmd, &folder));
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
-                if let Some(why) = is_destructive_shell(cmd) { return Some(deny_pretool(agy, format!("Blocked destructive shell command ({why}). Ask the owner for explicit confirmation if truly intended."))); }
-                if let Some((false, dest)) = git_push_target(cmd) {
-                    if !git_push_auto_allowed(&state_path, hive) { return Some(deny_pretool(agy, format!("Blocked non-force git push{} (enable 'Non-force git push: Auto-allow' in Hive Settings or ask the owner for explicit confirmation).", if dest.is_empty() { String::new() } else { format!(" ({dest})") }))); }
-                }
-                if let Some(why) = is_one_way_shell(cmd) {
-                    if !(why.contains("git push") && git_push_auto_allowed(&state_path, hive)) { return Some(deny_pretool(agy, format!("Blocked one-way-door command ({why}). Ask the owner for explicit confirmation before running."))); }
-                }
+                if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, harness, session, cmd) { return Some(deny); }
                 if let Some((dir, commit_all)) = &commit {
                     if !dir.is_empty() && Path::new(dir).is_dir() {
                         let msg = bloat_report_staged(dir).or_else(|| {
