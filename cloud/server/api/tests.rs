@@ -1342,3 +1342,115 @@ fn subagent_handoff_preserves_parent_needs_and_idle_agent_rebinds_root_task() {
     assert_eq!(hive.db.get("select status from tasks where id=?", args!(q_tid)).unwrap()["status"], "idle");
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
+    let (hive, state) = test_hive("ext-dedup-resume", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, q: &[(&str, &str)], b: Value| {
+        let bytes = if b.is_null() { vec![] } else { b.to_string().into_bytes() };
+        let r = handle(&hive, req(m, p, q, &[("authorization", &auth)], &bytes, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let tid = hive.add_task(0, &json!({"title":"External session","quote":"Initial ask","mode":"external","agent":"antigravity:conv-vis"}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
+    let ts = crate::db::now() - 10_000;
+    hive.log(aid, tid, 0, "done", "First turn complete.");
+    hive.db.run("update tasks set status='done', outcome='First turn complete.', reviewed_at=?, updated=? where id=?", args!(ts, ts, tid));
+    hive.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid));
+
+    // 1. Duplicate identical owner messages within 5s deduplicate (1 log, 1 inbox row) & reset reviewed_at=0.
+    for body in [json!({"text":"Check build","client_msg_id":"c1"}), json!({"text":"Check build","client_msg_id":"c2"}), json!({"text":"Check build"})] {
+        assert_eq!(call("POST", &format!("/api/tasks/{tid}/message"), &[], body).0, 200);
+    }
+    assert_eq!(hive.db.get("select count(*) as c from log where task_id=? and who='owner' and text='Check build'", args!(tid)).unwrap()["c"], 1);
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='inbox'", args!(tid)).unwrap()["c"], 1);
+    assert_eq!(hive.db.get("select reviewed_at, status from tasks where id=?", args!(tid)).unwrap(), json!({"reviewed_at": 0, "status": "working"}));
+    for _ in 0..2 { assert_eq!(call("POST", &format!("/api/tasks/{tid}/message"), &[], json!({"text":"Queued note","queue":true})).0, 200); }
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_owner' and seen=0", args!(tid)).unwrap()["c"], 1);
+    assert_eq!(call("GET", "/api/inbox", &[("session", "conv-vis"), ("consume", "0")], Value::Null).1["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='inbox' and seen=0", args!(tid)).unwrap()["c"], 1);
+
+    // 2. Unanswered owner messages (seen=0 OR owner log > agent/done) block reconcile_statuses done-reversion and /review.
+    hive.db.run("update tasks set status='idle' where id=?", args!(tid));
+    hive.db.run("update agents set status='idle' where id=?", args!(aid));
+    hive.reconcile_statuses();
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"].clone(), call("POST", &format!("/api/tasks/{tid}/review"), &[], json!({"reviewed":true})).0), (json!("idle"), 409));
+    hive.db.run("update tasks set status='working' where id=?", args!(tid));
+    hive.db.run("update agents set status='working' where id=?", args!(aid));
+    assert_eq!(call("GET", "/api/inbox", &[("session", "conv-vis"), ("idle", "1")], Value::Null).1["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"], "working");
+    hive.db.run("update tasks set status='idle' where id=?", args!(tid));
+    hive.db.run("update agents set status='idle' where id=?", args!(aid));
+    hive.reconcile_statuses();
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"].clone(), call("POST", &format!("/api/tasks/{tid}/review"), &[], json!({"reviewed":true})).0), (json!("idle"), 409));
+    assert_eq!(call("POST", &format!("/api/tasks/{tid}/progress"), &[], json!({"who":"agent","text":"Build is green."})).0, 200);
+    hive.db.run("update tasks set status='idle' where id=?", args!(tid));
+    hive.reconcile_statuses();
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"].clone(), call("POST", &format!("/api/tasks/{tid}/review"), &[], json!({"reviewed":true})).0), (json!("done"), 200));
+
+    // 3. External CLI resume never marks messages.seen=1 when launch fails (local or remote), and marks seen=1 on verified success.
+    assert!(!Hive::run_local_cli_resume(std::path::Path::new("/nonexistent/hive-cli"), &[], &state));
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        let (f_sh, o_sh) = (state.join("fail.sh"), state.join("ok.sh"));
+        std::fs::write(&f_sh, "#!/bin/sh\nexit 1\n").unwrap(); std::fs::write(&o_sh, "#!/bin/sh\nexit 0\n").unwrap();
+        for p in [&f_sh, &o_sh] { std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        assert!(!Hive::run_local_cli_resume(&f_sh, &[], &state) && Hive::run_local_cli_resume(&o_sh, &[], &state));
+    }
+    let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: wake',0)", args!(crate::db::now(), aid, tid));
+    assert!(!hive.try_resume_external_cli("antigravity:conv-vis", tid, mid, "From owner: wake") && hive.db.get("select seen from messages where id=?", args!(mid)).unwrap()["seen"] == 0);
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-r','mac','Mac','','[]',?,'1')", args!(crate::db::now()));
+    for (reply, want_ok, want_seen) in [("exit 1\ncommand not found", false, 0i64), ("exit 0\n", true, 1i64)] {
+        let h_bg = hive.clone();
+        let thr = std::thread::spawn(move || {
+            let c = h_bg.wait_until(3000, || h_bg.db.get("select id, args from calls where node='mac-r' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])).unwrap();
+            assert!(s(&c["args"]).contains("command -v") && s(&c["args"]).contains("wait"));
+            h_bg.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":reply}).to_string(), c["id"].clone()));
+            h_bg.bump();
+        });
+        assert_eq!(hive.try_resume_external_cli("antigravity:conv-vis", tid, mid, "From owner: wake"), want_ok);
+        thr.join().unwrap();
+        assert_eq!(hive.db.get("select seen from messages where id=?", args!(mid)).unwrap()["seen"], want_seen);
+    }
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn external_approval_endpoint_creates_dedups_polls_decides_and_honors_policies() {
+    let (hive, state) = test_hive("ext-approvals", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Value| {
+        let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &raw, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let tid = hive.add_task(0, &json!({"title":"Ext Approve Test","quote":"Test","mode":"external","agent":"antigravity:ext-apr-sess"}));
+    assert!(tid > 0);
+    let payload = json!({
+        "session": "ext-apr-sess",
+        "tool": "shell",
+        "action": "destructive_shell",
+        "summary": "Delete /important-dir permanently",
+        "detail": "rm -rf /important-dir",
+        "payload_hash": "hash-ext-1"
+    });
+    let (st1, a1) = call("POST", "/api/approvals", payload.clone());
+    assert_eq!((st1, a1["status"].clone(), a1["tool"].clone(), a1["task_id"].as_i64()), (200, json!("pending"), json!("mac_shell"), Some(tid)));
+    let apr_id = s(&a1["id"]);
+    let (st2, a2) = call("POST", "/api/approvals", payload.clone());
+    assert_eq!((st2, s(&a2["id"])), (200, apr_id.clone()));
+    hive.reconcile_statuses();
+    let (st_get, polled) = call("GET", &format!("/api/approvals/{apr_id}"), Value::Null);
+    assert_eq!((st_get, polled["status"].clone()), (200, json!("pending")));
+    let (st_den, _) = call("POST", &format!("/api/approvals/{apr_id}/decide"), json!({"action":"deny","comment":"Use Trash instead"}));
+    assert_eq!(st_den, 200);
+    let (st_get2, polled2) = call("GET", &format!("/api/approvals/{apr_id}"), Value::Null);
+    assert_eq!((st_get2, polled2["status"].clone(), polled2["comment"].clone()), (200, json!("denied"), json!("Use Trash instead")));
+    let (st_pol, _) = call("POST", "/api/approvals/policy", json!({"tool":"mac_shell","action":"restart_hive","allow":true}));
+    assert_eq!(st_pol, 200);
+    let (st_auto, auto_v) = call("POST", "/api/approvals", json!({"session":"antigravity:ext-apr-sess","tool":"shell","action":"restart_hive","summary":"Restart Hive","detail":"sh package.sh mac-install","payload_hash":"hash-restart"}));
+    assert_eq!((st_auto, auto_v["status"].clone(), auto_v["always_allowed"].clone()), (200, json!("approved"), json!(true)));
+    assert_eq!(call("GET", "/api/approvals/apr-missing", Value::Null).0, 404);
+    std::fs::remove_dir_all(state).ok();
+}

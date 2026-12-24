@@ -313,6 +313,112 @@ pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
     }).collect()
 }
 
+pub fn get_approval(hive: &Hive, id: &str) -> Option<Value> {
+    let id = id.trim();
+    if id.is_empty() { return None; }
+    expire_takeover_approvals(hive, 0);
+    auto_resolve_satisfied_approvals(hive);
+    let mut r = hive.db.get(
+        "select a.*, coalesce(t.title,'') as task_title from approvals a left join tasks t on t.id=a.task_id where a.id=?",
+        args!(id),
+    )?;
+    r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
+    if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
+    Some(r)
+}
+
+pub fn request_external_approval(hive: &Hive, body: &Value) -> Result<Value, String> {
+    let session = s(&body["session"]);
+    let raw_tool = s(&body["tool"]);
+    let tool = match raw_tool.trim() {
+        "" | "shell" => "mac_shell".to_string(),
+        other => other.to_string(),
+    };
+    let action = {
+        let a = s(&body["action"]);
+        if a.trim().is_empty() { "one_way_door".to_string() } else { a.trim().to_string() }
+    };
+    let detail = s(&body["detail"]);
+    let summary = {
+        let sm = s(&body["summary"]);
+        if !sm.trim().is_empty() { sm.trim().to_string() } else { short(detail.trim(), 160) }
+    };
+    if summary.is_empty() && detail.trim().is_empty() {
+        return Err("Provide summary or detail for approval.".into());
+    }
+    let payload_hash = {
+        let h = s(&body["payload_hash"]);
+        if !h.trim().is_empty() {
+            h.trim().to_string()
+        } else {
+            Hive::one_way_hash(&tool, &json!({"command": detail, "action": action}))
+        }
+    };
+    let target_app = s(&body["target_app"]);
+    let target_url = s(&body["target_url"]);
+
+    if is_always_allowed(hive, &tool, &action) {
+        return Ok(json!({
+            "id": "",
+            "status": "approved",
+            "policy": "always_allow",
+            "always_allowed": true,
+            "comment": "",
+            "tool": tool,
+            "action": action
+        }));
+    }
+
+    let mut agent_id = body["agent_id"].as_i64().unwrap_or(0);
+    let mut task_id = body["task_id"].as_i64().unwrap_or(0);
+    if !session.trim().is_empty() {
+        if let Some((aid, tid)) = super::ops::resolve_session_agent(hive, session.trim()) {
+            if agent_id <= 0 { agent_id = aid; }
+            if task_id <= 0 { task_id = tid; }
+        }
+        if task_id <= 0 && agent_id > 0 {
+            task_id = hive.db.get(
+                "select id from tasks where agent_id=? order by case when status in ('working','open','needs') then 0 else 1 end, id desc limit 1",
+                args!(agent_id),
+            ).and_then(|r| r["id"].as_i64()).unwrap_or(0);
+        }
+        if task_id <= 0 {
+            if let Some(tr) = hive.db.get("select id, agent_id from tasks where external_ref=? order by id desc limit 1", args!(session.trim())) {
+                task_id = tr["id"].as_i64().unwrap_or(0);
+                if agent_id <= 0 { agent_id = tr["agent_id"].as_i64().unwrap_or(0); }
+            }
+        }
+    }
+
+    // Reuse an already-approved unused request for the exact same payload within 10 minutes.
+    if let Some(mut ap) = hive.db.get(
+        "select * from approvals where status='approved' and task_id=? and tool=? and payload_hash=? and at > ? order by at desc limit 1",
+        args!(task_id, &tool, &payload_hash, now() - 600_000),
+    ) {
+        let aid = s(&ap["id"]);
+        hive.db.run("update approvals set status='used', decided_at=? where id=? and status='approved'", args!(now(), &aid));
+        ap["status"] = json!("approved");
+        ap["reused"] = json!(true);
+        ap["can_always_allow"] = json!(!ASK_FIRST.contains(&action.as_str()));
+        if let Some(m) = ap.as_object_mut() { m.remove("exec_json"); }
+        hive.bump();
+        return Ok(ap);
+    }
+
+    let mut row = create_approval_full(
+        hive,
+        (task_id, agent_id),
+        (&tool, &action),
+        (&summary, &detail, &payload_hash),
+        (&target_app, &target_url),
+        "",
+        "",
+    );
+    row["can_always_allow"] = json!(!ASK_FIRST.contains(&action.as_str()));
+    if let Some(m) = row.as_object_mut() { m.remove("exec_json"); }
+    Ok(row)
+}
+
 pub fn create_approval(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str)) -> Value {
     create_approval_full(hive, ids, what, info, target, "", "")
 }
@@ -376,7 +482,7 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     };
     let tid = ex["task_id"].as_i64().unwrap_or(0);
     if !comment.is_empty() && approved.is_none() {
-        hive.db.run("update approvals set status='commented', decided_at=? where id=?", args!(now(), id));
+        hive.db.run("update approvals set status='commented', comment=?, decided_at=? where id=?", args!(comment, now(), id));
         if tid > 0 { hive.message_task(tid, 0, comment, "owner")?; }
         else { hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}")); }
         hive.bump();
@@ -400,7 +506,7 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
         None
     };
     let st = if !approved { "denied" } else if direct_spec.is_some() { "used" } else { "approved" };
-    let mut row = hive.db.get("update approvals set status=?, decided_at=? where id=? and status='pending' returning *", args!(st, now(), id))
+    let mut row = hive.db.get("update approvals set status=?, comment=?, decided_at=? where id=? and status='pending' returning *", args!(st, comment, now(), id))
         .ok_or("Approval is no longer pending.")?;
     let action_k = s(&ex["action"]);
     let always = approved && body["always_allow"].as_bool().unwrap_or(false) && !ASK_FIRST.contains(&action_k.as_str());

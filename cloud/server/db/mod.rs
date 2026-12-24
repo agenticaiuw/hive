@@ -96,7 +96,7 @@ impl Db {
         c.execute_batch("pragma auto_vacuum=INCREMENTAL; pragma journal_mode=wal; pragma busy_timeout=5000;").ok();
         c.execute_batch(SCHEMA).expect("schema");
         for sql in [
-            "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''",
+            "alter table approvals add column detail text default ''", "alter table approvals add column preview_html text default ''", "alter table approvals add column exec_json text default ''", "alter table approvals add column comment text default ''",
             "alter table tasks add column external_ref text default ''", "alter table tasks add column progress text default ''", "alter table tasks add column provider text default ''",
             "alter table tasks add column model text default ''", "alter table tasks add column effort text default ''", "alter table tasks add column mode text default 'worker'",
             "alter table tasks add column view_html text default ''", "alter table tasks add column view_state text default '{}'", "alter table tasks add column owner_view_state text default '{}'",

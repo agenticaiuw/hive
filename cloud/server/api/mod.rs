@@ -687,10 +687,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "review"]) => {
             let Some(reviewed) = b["reviewed"].as_bool() else { return Res::err(400, "Choose whether to mark reviewed."); };
             let tid = id(2);
-            let Some(row) = hive.db.get("select status, updated, mode from tasks where id=?", args!(tid)) else { return Res::err(404, "Unknown task."); };
-            let is_checklist = row["mode"] == "checklist";
-            let allow_status = is_checklist || row["status"] == "done";
-            if reviewed && (!allow_status || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
+            let Some(row) = hive.db.get("select status, updated, mode, agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "Unknown task."); };
+            let (is_checklist, st, aid) = (row["mode"] == "checklist", s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0));
+            let allow_status = matches!(st.as_str(), "done" | "idle" | "open" | "waiting_on" | "queued") || (is_checklist && st == "needs");
+            if reviewed && (!allow_status || hive.has_unanswered_owner_messages(tid, aid) || (!is_checklist && b["review_updated"].is_number() && b["review_updated"] != row["updated"])) {
                 return Res::err(409, "This result changed. Review it again.");
             }
             let v = if reviewed { row["updated"].as_i64().unwrap_or(1).max(1) } else { 0 };
@@ -885,6 +885,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_export(hive, req.q("since").parse::<i64>().unwrap_or(0))),
         ("POST", ["api", "sync", "peer"]) => Res::json(&ops::sync_peer_import(hive, &b)),
         ("GET", ["api", "approvals"]) => Res::json(&json!(ops::list_approvals(hive, req.q("status")))),
+        ("POST", ["api", "approvals"]) => ok_or(ops::request_external_approval(hive, &b), 400),
+        ("GET", ["api", "approvals", aid]) => match ops::get_approval(hive, aid) { Some(a) => Res::json(&a), None => Res::err(404, "No such approval request.") },
         ("POST", ["api", "approvals", "policy"]) => ok_or(ops::set_approval_policy(hive, &s(&b["tool"]), &s(&b["action"]), b["allow"].as_bool().unwrap_or(false)), 400),
         ("POST", ["api", "approvals", aid, "decide"]) => ok_or(ops::decide_approval(hive, aid, &b), 400),
         ("POST", ["api", "approvals", "resolve-event"]) => ok_or(ops::resolve_matching_approvals(hive, &s(&b["event"]), &s(&b["detail"]), &s(&b["target"])), 400),
@@ -1227,11 +1229,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 ops::resolve_session_agent(hive, req.q("session")).map(|(aid, _)| aid).unwrap_or(0)
             };
-            let peek = req.q("peek") == "1";
+            let peek = req.q("peek") == "1" || req.q("consume") == "0";
             let wait_secs = req.q("wait").parse::<u64>().unwrap_or(0).min(30);
-            if aid > 0 && wait_secs == 0 && !peek {
-                if req.q("idle") == "1" { hive.external_idle(aid); } else { hive.external_check_in(aid); }
-            }
             if aid > 0 {
                 let (prov, model, effort) = (req.q("provider").trim(), req.q("model").trim(), req.q("effort").trim());
                 if !prov.is_empty() || !model.is_empty() || !effort.is_empty() {
@@ -1249,6 +1248,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 Vec::new()
             };
+            if aid > 0 && wait_secs == 0 && !peek {
+                if req.q("idle") == "1" && rows.is_empty() { hive.external_idle(aid); } else { hive.external_check_in(aid); }
+            }
             if !peek {
                 for r in &rows {
                     if let Some(mid) = r["id"].as_i64() {
