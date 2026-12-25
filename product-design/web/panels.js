@@ -1,5 +1,6 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
 import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml } from './chat.js';
+import { formatTimingPillHtml, personalRailHtml } from './focus.js';
 
 export function stepRowHtml(s, single, esc) {
   const ico = { edit: '✎', read: '▤', cmd: '›_', agent: '↪', subagent: '◎', task: '✓', browser: '◈', tool: '⚙' }[s.kind || 'tool'] || '⚙';
@@ -349,27 +350,10 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
     : (failed && !det && stale)
       ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
       : (!bodyText && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
-  const fmtDur = secs => {
-    const s = Math.max(0, Math.floor(Number(secs) || 0));
-    if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60), rem = s % 60;
-    if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-    const h = Math.floor(m / 60), rm = m % 60;
-    return rm > 0 ? `${h}h ${rm}m` : `${h}h`;
-  };
-  const estMins = Number(det?.estimated_mins || inspected?.estimated_mins || 0);
-  const startedAt = Number(det?.started_at || inspected?.started_at || 0);
-  const completedAt = Number(det?.completed_at || inspected?.completed_at || 0);
-  const estPart = estMins > 0 ? `Est ${fmtDur(estMins * 60)}` : '';
-  const actPart = isDone && startedAt > 0 && completedAt >= startedAt
-    ? `Took ${fmtDur((completedAt - startedAt) / 1000)}`
-    : !isDone && inspected.status !== 'dropped' && startedAt > 0
-      ? `Elapsed ${fmtDur(Math.max(0, (now || Date.now()) - startedAt) / 1000)}`
-      : '';
-  const timingText = estPart && actPart ? `${estPart} / ${actPart}` : (actPart || estPart);
+  const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const mainBody = renderedBody + loadNote;
   return `<div class="task-ws">
-    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingText ? `<span class="badge" style="color:var(--muted)">${esc(timingText)}</span>` : ''}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
+    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingHtml}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
     ${priorHtml}
     <h2 class="task-ws-title">${esc(inspected.title)}</h2>
     ${depHtml}
@@ -550,7 +534,7 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     + (aps.length || agents.length || ao || specs.length || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + specialistsBox + digest;
 }
 
-export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter = 'all', pt, stepInfo, now = Date.now(), ago, esc }) {
+export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter = 'all', focusMode = false, pt, stepInfo, now = Date.now(), ago, esc }) {
   const hideBtn = `<button type="button" class="btn end" style="min-height:26px;padding:0 8px;font-size:12px" onclick="toggleSubRail(false)" title="Collapse panel">‹ Hide</button>`;
   if (openSub) {
     const body = openSub.loading ? '<small style="color:var(--faint)">Loading subagent history…</small>' : openSub.rows.length
@@ -563,7 +547,9 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
   const headLeft = both
     ? `<div class="rail-tabs"><button type="button" class="${activeTab === 'tasks' ? 'on' : ''}" onclick="setSubRailTab('tasks')">Tasks<b${unreadTasks.length ? ' style="background:var(--honey);color:var(--ink)"' : ''}>${taskBadge}</b></button><button type="button" class="${activeTab === 'subagents' ? 'on' : ''}" onclick="setSubRailTab('subagents')">Subagents<b>${subagents.length}</b></button></div>`
     : `<span>${title}</span><span class="count">${badgeCnt}</span>`;
-  const shown = taskFilter === 'unread' ? pTasks.filter(isPanelTaskUnread) : pTasks;
+  const agentTasks = focusMode ? pTasks.filter(x => x.assignee !== 'owner') : pTasks;
+  const personalTasks = focusMode ? pTasks.filter(x => x.assignee === 'owner' && x.status !== 'dropped') : [];
+  const shown = taskFilter === 'unread' ? agentTasks.filter(isPanelTaskUnread) : agentTasks;
   const filterRow = activeTab === 'tasks' ? `<div class="sub-filter-bar"><button type="button" class="tab${taskFilter === 'all' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('all')">All</button><button type="button" class="tab${taskFilter === 'unread' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('unread')">Unread${unreadTasks.length ? ` <b style="color:var(--honey);margin-left:3px">${unreadTasks.length}</b>` : ''}</button>${activeTasks.length ? `<span style="margin-left:auto;color:var(--faint)">${activeTasks.length} active</span>` : ''}</div>` : '';
   // Email-style thread grouping with concise live hints for active/blocked/prerequisite rows only.
   const fmtMins = m => m < 60 ? `${m}m` : (m % 60 > 0 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`);
@@ -573,10 +559,10 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
     const generic = /^(?:working|running|in[\s_-]*progress|started|starting|active|processing|busy|open|pending|queued)(?:\.{1,3}|…)?$/i.test(clean);
     if (clean && !generic && clean.toLowerCase() !== String(x.title || '').trim().toLowerCase()) return clean;
     const refNow = Number(now) > 0 ? Number(now) : Date.now();
-    const started = Number(x.started_at || 0), elapsedMins = started > 0 ? Math.floor(Math.max(0, refNow - started) / 60000) : 0;
+    const started = Number(x.started_at || 0), rawAct = x.active_mins != null ? Math.round(Number(x.active_mins)) : (x.active_ms > 0 ? Math.floor(x.active_ms / 60000) : (started > 0 ? Math.floor(Math.max(0, refNow - started) / 60000) : 0));
     const estMins = Math.max(0, Math.floor(Number(x.estimated_mins || 0)));
-    if (elapsedMins > 0 && estMins > 0) return `Running (${fmtMins(elapsedMins)} / ~${fmtMins(estMins)})`;
-    if (elapsedMins > 0) return `Running (${fmtMins(elapsedMins)})`;
+    if (rawAct > 0 && estMins > 0) return `Active ${fmtMins(rawAct)} / ~${fmtMins(estMins)}`;
+    if (rawAct > 0) return `Active ${fmtMins(rawAct)}`;
     if (estMins > 0) return `Working (~${fmtMins(estMins)})`;
     return 'Working…';
   };
@@ -637,7 +623,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
         const live = [s.activity, s.summary, s.prompt].find(x => !isGen(x)) || (s.status === 'done' ? 'Finished' : 'Working…');
         return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${dm || de || dd ? `<div class="sub-card-top">${dm ? `<i class="badge">${esc(dm)}</i>` : ''}${de ? `<i class="badge">${esc(de)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
       }).join('');
-  return `<div id="sub-rail-head">${headLeft}${hideBtn}</div>${filterRow}<div id="sub-rail-body">${bodyHtml}</div>`;
+  return `<div id="sub-rail-head">${headLeft}${hideBtn}</div>${filterRow}<div id="sub-rail-body">${bodyHtml}${activeTab === 'tasks' ? personalRailHtml(personalTasks, openPanelTaskId, esc) : ''}</div>`;
 }
 
 export const taskRunAt = t => {
