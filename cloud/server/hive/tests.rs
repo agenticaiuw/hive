@@ -1429,6 +1429,17 @@ fn external_agy_seamless_wake_aliases_cli_thread_and_builds_seed_command() {
         assert_eq!(Hive::parse_cli_thread_marker(&String::from_utf8_lossy(&out.stdout)), Some("stub-cli-77".into()));
         let rec = std::fs::read_to_string(&args_out).unwrap();
         assert!(rec.contains("OV=desk-1") && rec.contains("--model gemini-4-neon-xhigh") && !rec.contains("--model --output-format"), "bad stub args: {rec}");
+        // Live PID file must exit non-zero with HIVE_WAKE_BUSY (never exit 0!) and never swallow messages.
+        let pidf = tmp.join(".config/hive/agy-wake-desk-1.pid");
+        std::fs::create_dir_all(pidf.parent().unwrap()).unwrap();
+        std::fs::write(&pidf, std::process::id().to_string()).unwrap();
+        let busy_out = std::process::Command::new("/bin/sh").env("HOME", &tmp).args(["-c", &real_cmd]).output().unwrap();
+        let busy_txt = String::from_utf8_lossy(&busy_out.stdout);
+        assert!(!busy_out.status.success() && busy_txt.contains("HIVE_WAKE_BUSY"), "expected non-zero HIVE_WAKE_BUSY, got status={:?} out={busy_txt}", busy_out.status);
+        assert_eq!(Hive::parse_agy_wake_result(busy_out.status.success(), &busy_txt), Err("busy"));
+        assert_eq!(Hive::parse_agy_wake_result(true, "exit 0\n"), Err("failed"));
+        assert_eq!(Hive::parse_agy_wake_result(true, "exit 0\nHIVE_CLI_DELIVERED\n"), Ok(None));
+        assert_eq!(Hive::parse_agy_wake_result(true, "exit 0\nHIVE_CLI_THREAD:abc_1\n"), Ok(Some("abc_1".into())));
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

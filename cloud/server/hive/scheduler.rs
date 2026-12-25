@@ -82,6 +82,13 @@ impl Hive {
                 std::thread::sleep(Duration::from_secs(2 * 3600));
             });
         }
+        {
+            let me = self.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(15));
+                if !me.is_stub() { let _ = me.sweep_unseen_external_inboxes(); }
+            });
+        }
         loop {
             self.tick();
             let seen = *self.changed.0.lock().unwrap();
@@ -91,6 +98,7 @@ impl Hive {
     }
 
     pub fn external_check_in(&self, agent: i64) {
+        self.note_external_active(agent);
         let was_idle = self.db.get("select status from agents where id=? and kind='claude'", args!(agent)).is_some_and(|r| s(&r["status"]) != "working");
         self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where agent_id=agents.id and status in ('idle','working'))", args!(now(), agent));
         self.db.run("update tasks set status='working', updated=? where agent_id=? and status in ('idle','working')", args!(now(), agent));
@@ -98,9 +106,14 @@ impl Hive {
     }
 
     pub fn external_idle(self: &Arc<Self>, agent: i64) {
+        self.clear_external_active(agent);
         self.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(now(), agent));
         self.db.run("update agents set status='idle', updated=? where id=? and kind='claude' and status='working'", args!(now(), agent));
         self.release_all(agent);
+        #[cfg(not(test))]
+        if let Some(m) = self.db.get("select m.id, m.to_task, m.text, a.name from messages m join agents a on a.id=m.to_agent where m.to_agent=? and m.kind='inbox' and m.seen=0 order by m.id desc limit 1", args!(agent)) {
+            self.schedule_external_resume(&s(&m["name"]), m["to_task"].as_i64().unwrap_or(0), m["id"].as_i64().unwrap_or(0), &s(&m["text"]), true);
+        }
     }
 
     pub fn notify_agent_event(self: &Arc<Self>, agent: i64, task_id: i64, event: &str, text: &str) {
@@ -113,7 +126,7 @@ impl Hive {
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(now(), aid, task_id, &msg_text));
             self.bump();
             #[cfg(not(test))]
-            self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
+            self.schedule_external_resume(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
             #[cfg(test)]
             let _ = (msg_id, was_idle);
         } else if task_id > 0 && !self.running.lock().unwrap().contains_key(&aid) {
@@ -600,7 +613,8 @@ impl Hive {
                 self.db.run("update tasks set view_html=?, view_state=?, view_rev=? where id=?", args!(s(&prev["view_html"]), s(&prev["view_state"]), prev["view_rev"].as_i64().unwrap_or(1).max(1), tid));
             }
             let quote = s(&t["quote"]);
-            if !quote.trim().is_empty() {
+            let qt = quote.trim();
+            if !qt.is_empty() && self.db.get("select 1 from log where agent_id=? and who='owner' and at>=? and (trim(text)=? or instr(text, ?)>0) limit 1", args!(aid, ts - 600_000, qt, qt)).is_none() {
                 self.log(aid, tid, request, "owner", &quote);
             }
         }
@@ -1063,7 +1077,7 @@ impl Hive {
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
             self.bump();
             #[cfg(not(test))]
-            self.maybe_resume_external_cli(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
+            self.schedule_external_resume(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
             #[cfg(test)]
             let _ = (msg_id, was_idle);
             return Ok(());
@@ -1099,51 +1113,6 @@ impl Hive {
         let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("Message from {from} about task #{task_id}: {text}") } else { format!("Message from {from}: {text}") };
         self.spawn_turn(agent, prompt);
         Ok(())
-    }
-
-    pub fn cli_resume_args(agent_name: &str, msg: &str) -> Option<(&'static str, Vec<String>)> {
-        let (prefix, sid) = agent_name.split_once(':')?;
-        let sid = sid.trim();
-        if sid.is_empty() || sid.chars().any(char::is_whitespace) || sid.starts_with('-') { return None; }
-        match prefix {
-            "claude" => Some(("claude", vec!["--resume".into(), sid.into(), "-p".into(), msg.into()])),
-            "codex" => Some(("codex", vec!["exec".into(), "resume".into(), sid.into(), msg.into()])),
-            "antigravity" => Some(("agy", vec!["--conversation".into(), sid.into(), "--print".into(), msg.into()])),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn agy_cli_signed_in(bin: &Path) -> bool {
-        Command::new(bin).args(["login", "--status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-    }
-
-    pub(crate) fn run_local_cli_resume(bin: &Path, args_vec: &[String], cwd: &Path) -> bool {
-        if bin.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "agy" || n.eq_ignore_ascii_case("agy.exe")) && !Self::agy_cli_signed_in(bin) {
-            return false;
-        }
-        let Ok(mut child) = Command::new(bin).args(args_vec).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false; };
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(50));
-            match child.try_wait() { Ok(Some(st)) => return st.success(), Ok(None) => {}, Err(_) => return false }
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> bool {
-        self.try_resume_external_cli_detail(agent_name, task_id, msg_id, msg).is_ok()
-    }
-
-    #[cfg(not(test))]
-    fn maybe_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
-        if !was_idle || Self::cli_resume_args(agent_name, msg).is_none() { return; }
-        let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(800));
-            if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
-                if reason != "already_seen" { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
-            }
-        });
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {

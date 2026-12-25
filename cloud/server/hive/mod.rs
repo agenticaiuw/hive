@@ -18,7 +18,7 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +92,7 @@ pub struct Hive {
     pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
     pub(crate) sent_ids: Mutex<HashMap<String, (Instant, Value)>>,
+    pub(super) external_active: Mutex<HashMap<i64, i64>>,
 }
 
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
@@ -395,6 +396,7 @@ impl Hive {
             hive_rules_cache: Mutex::new(HashMap::new()),
             rule_refs_cache: Mutex::new(HashMap::new()),
             sent_ids: Mutex::new(HashMap::new()),
+            external_active: Mutex::new(HashMap::new()),
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         hive
@@ -943,9 +945,14 @@ impl Hive {
         }
     }
 
+    pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
+    pub(crate) fn clear_external_active(&self, aid: i64) { if aid > 0 { self.external_active.lock().unwrap().remove(&aid); } }
+    pub(crate) fn is_external_recently_active(&self, aid: i64, window_ms: i64) -> bool { aid > 0 && self.external_active.lock().unwrap().get(&aid).is_some_and(|&ts| now().saturating_sub(ts) <= window_ms) }
+
     pub fn sync_external_agent_meta(&self, aid: i64, provider: &str, model: &str, effort: &str) -> bool {
         let (prov, mdl, eff) = (short(provider.trim(), 48), short(model.trim(), 96), short(effort.trim(), 32));
         if aid <= 0 || (prov.is_empty() && mdl.is_empty() && eff.is_empty()) { return false; }
+        self.note_external_active(aid);
         let Some(a) = self.db.get("select coalesce(model,'') as model, coalesce(effort,'') as effort from agents where id=?", args!(aid)) else { return false; };
         let (cur_m, cur_e) = (s(&a["model"]), s(&a["effort"]));
         let (next_m, next_e) = (if mdl.is_empty() { cur_m.clone() } else { mdl.clone() }, if eff.is_empty() { cur_e.clone() } else { eff.clone() });
@@ -996,19 +1003,55 @@ impl Hive {
         format!("{out}\nNew owner message(s) from Hive to address right now:\n{}\n", msgs.join("\n"))
     }
 
+    pub(crate) fn parse_agy_wake_result(exit_ok: bool, out: &str) -> Result<Option<String>, &'static str> {
+        if out.contains("HIVE_WAKE_BUSY") || out.contains("HIVE_BUSY") { Err("busy") }
+        else if out.contains("HIVE_ERR:AGY_NOT_SIGNED_IN") || out.trim_start().starts_with("exit 126") { Err("agy_not_signed_in") }
+        else if out.contains("HIVE_ERR:CLI_MISSING") || out.trim_start().starts_with("exit 127") { Err("cli_missing") }
+        else if !exit_ok { Err("failed") }
+        else if let Some(cid) = Self::parse_cli_thread_marker(out) { Ok(Some(cid)) }
+        else if out.contains("HIVE_CLI_DELIVERED") { Ok(None) } else { Err("failed") }
+    }
+    pub fn cli_resume_args(agent_name: &str, msg: &str) -> Option<(&'static str, Vec<String>)> {
+        let (prefix, sid) = agent_name.split_once(':')?; let sid = sid.trim();
+        if sid.is_empty() || sid.chars().any(char::is_whitespace) || sid.starts_with('-') { return None; }
+        match prefix {
+            "claude" => Some(("claude", vec!["--resume".into(), sid.into(), "-p".into(), msg.into()])),
+            "codex" => Some(("codex", vec!["exec".into(), "resume".into(), sid.into(), msg.into()])),
+            "antigravity" => Some(("agy", vec!["--conversation".into(), sid.into(), "--print".into(), msg.into()])),
+            _ => None,
+        }
+    }
+    pub(crate) fn agy_cli_signed_in(bin: &Path) -> bool { Command::new(bin).args(["login", "--status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
+    pub(crate) fn run_local_cli_resume(bin: &Path, args_vec: &[String], cwd: &Path) -> bool {
+        if bin.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == "agy" || n.eq_ignore_ascii_case("agy.exe")) && !Self::agy_cli_signed_in(bin) { return false; }
+        let Ok(mut child) = Command::new(bin).args(args_vec).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false; };
+        for _ in 0..5 { std::thread::sleep(Duration::from_millis(50)); match child.try_wait() { Ok(Some(st)) => return st.success(), Ok(None) => {}, Err(_) => return false } }
+        true
+    }
+    #[cfg(test)]
+    pub(crate) fn try_resume_external_cli(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str) -> bool { self.try_resume_external_cli_detail(agent_name, task_id, msg_id, msg).is_ok() }
+
     pub(crate) fn remote_agy_wake_cmd(sid: &str, saved_thread: &str, model: &str, cwd: &str, direct_msg: &str, seed_prompt: &str) -> String {
         let cd = if cwd.trim().is_empty() { String::new() } else { format!("if [ -d {c} ]; then cd {c}; fi; ", c = Self::shell_quote(cwd.trim())) };
         let py_tail = "import json,os,sys; p=sys.argv[1]; f=open(p,'rb'); sz=os.path.getsize(p); (f.seek(sz-40960),f.readline()) if sz>40960 else None; rows=[( 'Owner' if v.get('type')=='USER_INPUT' else 'Agent', (v.get('content') or v.get('text') or '').strip()[:420]) for raw in f for v in [json.loads(raw)] if v.get('type') in ('USER_INPUT','PLANNER_RESPONSE') and (v.get('content') or v.get('text') or '').strip()]; print('\\nRecent Antigravity Desktop context (tail):\\n'+'\\n'.join(f'- {w}: {c}' for w,c in rows[-6:])) if rows else None";
+        let py_dirty = "import json,os,sys,time; p,s=sys.argv[1],sys.argv[2]; d={}\ntry: d=json.load(open(p))\nexcept Exception: pass\nd[s]=max(int(time.time()*1000),int(d.get(s,0))+1); tmp=p+'.tmp'; open(tmp,'w').write(json.dumps(d)); os.replace(tmp,p)";
+        let py_live = "import os,sys,time; p=sys.argv[1]; sys.exit(0 if os.path.isfile(p) and (time.time()-os.path.getmtime(p))<=20 else 1)";
         format!(
             concat!(
                 "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v agy >/dev/null 2>&1 || {{ echo HIVE_ERR:CLI_MISSING; exit 1; }}; agy login --status >/dev/null 2>&1 || {{ echo HIVE_ERR:AGY_NOT_SIGNED_IN; exit 1; }}; {cd}",
-                "SID={sid}; SAVED={saved}; MDL={mdl}; PIDF=\"$HOME/.config/hive/agy-wake-$SID.pid\"; mkdir -p \"$HOME/.config/hive\" 2>/dev/null || true; if [ -f \"$PIDF\" ]; then opid=$(cat \"$PIDF\" 2>/dev/null); if [ -n \"$opid\" ] && kill -0 \"$opid\" 2>/dev/null; then exit 0; fi; rm -f \"$PIDF\"; fi; CL=$(agy conversations list --limit 0 2>/dev/null || true); PF=$(mktemp /tmp/hive-agy-p.XXXXXX); LOG=$(mktemp /tmp/hive-agy-l.XXXXXX); ",
-                "if printf '%s' \"$CL\" | grep -Fq \"$SID\"; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && printf '%s' \"$CL\" | grep -Fq \"$SAVED\"; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else TGT=\"\"; printf '%s' {seed} >\"$PF\"; TF=\"$HOME/.gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl\"; [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {py} \"$TF\" >>\"$PF\" 2>/dev/null || true; fi; ",
+                "SID={sid}; SAVED={saved}; MDL={mdl}; DIRTY=\"$HOME/.config/hive/inbox-dirty.json\"; PIDF=\"$HOME/.config/hive/agy-wake-$SID.pid\"; DB=\"$HOME/.gemini/antigravity/conversation_summaries.db\"; mkdir -p \"$HOME/.config/hive\" 2>/dev/null || true; ",
+                "mark_dirty() {{ command -v python3 >/dev/null 2>&1 && python3 -c {pdirty} \"$DIRTY\" \"$SID\" 2>/dev/null || true; }}; ",
+                "if [ -f \"$PIDF\" ]; then opid=$(cat \"$PIDF\" 2>/dev/null); if [ -n \"$opid\" ] && kill -0 \"$opid\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; rm -f \"$PIDF\"; fi; ",
+                "TF=\"$HOME/.gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl\"; ",
+                "if [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {plive} \"$TF\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; ",
+                "if [ -z \"$SAVED\" ] && [ -f \"$DB\" ] && command -v sqlite3 >/dev/null 2>&1 && pgrep -x Antigravity >/dev/null 2>&1; then case \"$SID\" in *[!A-Za-z0-9_-]*) ;; *) st=$(sqlite3 -init /dev/null -batch -noheader -readonly \"$DB\" \"select status from conversation_summaries where conversation_id='$SID' and killed=0 limit 1;\" 2>/dev/null || true); if [ \"$st\" = \"CASCADE_RUN_STATUS_RUNNING\" ]; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi ;; esac; fi; ",
+                "CL=$(agy conversations list --limit 0 2>/dev/null || true); PF=$(mktemp /tmp/hive-agy-p.XXXXXX); LOG=$(mktemp /tmp/hive-agy-l.XXXXXX); ",
+                "if printf '%s' \"$CL\" | grep -Fq \"$SID\"; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && printf '%s' \"$CL\" | grep -Fq \"$SAVED\"; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else TGT=\"\"; printf '%s' {seed} >\"$PF\"; [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {py} \"$TF\" >>\"$PF\" 2>/dev/null || true; fi; ",
                 "launch() {{ M=\"$1\"; P=\"$(cat \"$PF\")\"; set -- --output-format stream-json --dangerously-skip-permissions --disable-slash-commands; [ -n \"$M\" ] && set -- \"$@\" --model \"$M\"; [ -n \"$TGT\" ] && set -- \"$@\" --conversation \"$TGT\"; HIVE_SESSION_OVERRIDE=\"$SID\" nohup /bin/sh -c 'PF_PID=\"$1\"; PR=\"$2\"; shift 2; agy \"$@\" --print \"$PR\"; rc=$?; rm -f \"$PF_PID\"; exit \"$rc\"' _ \"$PIDF\" \"$P\" \"$@\" </dev/null >\"$LOG\" 2>&1 & pid=$!; printf '%s' \"$pid\" >\"$PIDF\"; }}; ",
-                "wait_init() {{ i=0; while [ $i -lt 50 ]; do cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\"; wrc=$?; cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; return $wrc ;; esac; sleep 0.2; i=$((i+1)); done; rm -f \"$PF\" \"$LOG\"; exit 0; }}; ",
+                "wait_init() {{ i=0; while [ $i -lt 50 ]; do cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\"; wrc=$?; cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; if [ \"$wrc\" -eq 0 ]; then echo HIVE_CLI_DELIVERED; rm -f \"$PF\" \"$LOG\"; exit 0; fi; return $wrc ;; esac; sleep 0.2; i=$((i+1)); done; if kill -0 \"$pid\" 2>/dev/null; then echo HIVE_CLI_DELIVERED; rm -f \"$PF\" \"$LOG\"; exit 0; fi; return 1; }}; ",
                 "launch \"$MDL\"; wait_init; rc=$?; if [ $rc -ne 0 ] && [ -n \"$MDL\" ] && grep -qi 'model' \"$LOG\" 2>/dev/null; then : >\"$LOG\"; launch \"\"; wait_init; rc=$?; fi; tail -c 600 \"$LOG\" 2>/dev/null || true; rm -f \"$PF\" \"$LOG\"; exit \"${{rc:-1}}\""
             ),
-            cd = cd, sid = Self::shell_quote(sid), saved = Self::shell_quote(saved_thread), mdl = Self::shell_quote(model), dmsg = Self::shell_quote(direct_msg), seed = Self::shell_quote(seed_prompt), py = Self::shell_quote(py_tail),
+            cd = cd, sid = Self::shell_quote(sid), saved = Self::shell_quote(saved_thread), mdl = Self::shell_quote(model), dmsg = Self::shell_quote(direct_msg), seed = Self::shell_quote(seed_prompt), py = Self::shell_quote(py_tail), pdirty = Self::shell_quote(py_dirty), plive = Self::shell_quote(py_live),
         )
     }
 
@@ -1033,6 +1076,7 @@ impl Hive {
         let agent_row = self.db.get("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
             .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
+        if cli == "agy" && aid > 0 && saved_thread.is_empty() && self.is_external_recently_active(aid, 90_000) { return Err("busy"); }
         let unseen = if aid > 0 { self.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc limit 12", args!(aid)) } else { Vec::new() };
         let delivered_ids: Vec<i64> = if unseen.is_empty() { vec![msg_id] } else { unseen.iter().filter_map(|r| r["id"].as_i64()).collect() };
         let combined_msgs: Vec<String> = if unseen.is_empty() { vec![msg.to_string()] } else { unseen.iter().map(|r| s(&r["text"])).filter(|t| !t.trim().is_empty()).collect() };
@@ -1047,9 +1091,7 @@ impl Hive {
                 match Command::new("/bin/sh").args(["-c", &sh_cmd]).output() {
                     Ok(o) => {
                         let out = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-                        if o.status.success() { new_thread = Self::parse_cli_thread_marker(&out); Ok(()) }
-                        else if out.contains("HIVE_ERR:AGY_NOT_SIGNED_IN") { Err("agy_not_signed_in") }
-                        else if out.contains("HIVE_ERR:CLI_MISSING") { Err("cli_missing") } else { Err("failed") }
+                        Self::parse_agy_wake_result(o.status.success(), &out).map(|thr| { new_thread = thr; })
                     }
                     Err(_) => Err("failed"),
                 }
@@ -1061,9 +1103,14 @@ impl Hive {
                 format!("PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v {} >/dev/null 2>&1 || {{ echo HIVE_ERR:CLI_MISSING; exit 1; }}; {checked}", Self::shell_quote(cli))
             };
             match self.call_node(&node, "mac_shell", &json!({"command": sh_cmd, "timeout": 22}), 0, 28) {
-                Ok(v) if v["error"].is_null() && s(&v["text"]).trim_start().starts_with("exit 0") => { new_thread = Self::parse_cli_thread_marker(&s(&v["text"])); Ok(()) }
-                Ok(v) if s(&v["text"]).contains("HIVE_ERR:AGY_NOT_SIGNED_IN") || s(&v["text"]).trim_start().starts_with("exit 126") => Err("agy_not_signed_in"),
-                Ok(v) if s(&v["text"]).contains("HIVE_ERR:CLI_MISSING") || s(&v["text"]).trim_start().starts_with("exit 127") => Err("cli_missing"),
+                Ok(v) if v["error"].is_null() => {
+                    let out = s(&v["text"]);
+                    let ok0 = out.trim_start().starts_with("exit 0");
+                    if cli == "agy" { Self::parse_agy_wake_result(ok0, &out).map(|thr| { new_thread = thr; }) }
+                    else if ok0 { Ok(()) }
+                    else if out.contains("HIVE_ERR:CLI_MISSING") || out.trim_start().starts_with("exit 127") { Err("cli_missing") }
+                    else { Err("failed") }
+                }
                 _ => Err("failed"),
             }
         } else { Err("offline") };
@@ -1077,7 +1124,7 @@ impl Hive {
     }
 
     pub(crate) fn report_external_resume_failure(&self, agent_name: &str, task_id: i64, msg_id: i64, reason: &str) -> bool {
-        if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
+        if reason == "busy" || self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
         let Some(row) = self.db.get("select agent_id, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task_id)) else { return false; };
         let (aid, st, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), now());
         let has_unmet_deps = !self.unresolved_deps(&self.task_deps(&row)).is_empty();
@@ -1109,30 +1156,58 @@ impl Hive {
         true
     }
 
-    pub fn retry_pending_external_wakes(self: &Arc<Self>) -> Value {
-        let cutoff = now() - 86_400_000;
-        let rows = self.db.all(
-            "select m.id as mid, m.to_agent as aid, m.to_task as tid, m.text, a.name as aname from messages m join agents a on a.id=m.to_agent left join tasks t on t.id=m.to_task where m.seen=0 and m.kind='inbox' and (a.role='external' or a.kind='claude') and a.status!='working' and (m.at>=? or (t.status='needs' and coalesce(t.needs_is_error,0)=1 and coalesce(t.why,'') like 'Saved your reply in Hive%')) order by m.id desc limit 24",
-            args!(cutoff),
-        );
-        let (mut woken, mut failed, mut seen_agents) = (0usize, 0usize, std::collections::HashSet::new());
-        for r in rows {
-            let (mid, aid, tid, txt, aname) = (r["mid"].as_i64().unwrap_or(0), r["aid"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), s(&r["text"]), s(&r["aname"]));
-            if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) { continue; }
+    #[cfg(not(test))]
+    pub(crate) fn schedule_external_resume(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
+        if Self::cli_resume_args(agent_name, msg).is_none() { return; }
+        let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(if was_idle { 800 } else { 6_000 }));
+            if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
+                if !matches!(reason, "already_seen" | "busy") && (was_idle || matches!(reason, "agy_not_signed_in" | "cli_missing")) { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
+            }
+        });
+    }
+
+    pub(crate) fn unseen_external_inbox_candidates(&self, min_age_ms: i64, include_errored: bool) -> Vec<Value> {
+        let ts = now();
+        let sql = if include_errored {
+            "select m.id as mid, m.to_agent as aid, m.to_task as tid, m.text, m.at as mat, a.name as aname from messages m join agents a on a.id=m.to_agent left join tasks t on t.id=m.to_task where m.seen=0 and m.kind='inbox' and (a.role='external' or a.kind='claude') and ((m.at>=? and m.at<=?) or (a.status!='working' and t.status='needs' and coalesce(t.needs_is_error,0)=1 and coalesce(t.why,'') like 'Saved your reply in Hive%')) order by m.id desc limit 24"
+        } else {
+            "select m.id as mid, m.to_agent as aid, m.to_task as tid, m.text, m.at as mat, a.name as aname from messages m join agents a on a.id=m.to_agent left join tasks t on t.id=m.to_task where m.seen=0 and m.kind='inbox' and (a.role='external' or a.kind='claude') and m.at>=? and m.at<=? and not (coalesce(t.status,'')='needs' and coalesce(t.needs_is_error,0)=1) order by m.id desc limit 24"
+        };
+        self.db.all(sql, args!(ts - 86_400_000, ts - min_age_ms.max(0)))
+    }
+
+    fn wake_external_candidates(self: &Arc<Self>, min_age_ms: i64, cooldown_secs: u64, include_errored: bool) -> (usize, usize) {
+        let (mut woken, mut failed, mut seen_agents, ts) = (0usize, 0usize, std::collections::HashSet::new(), now());
+        for r in self.unseen_external_inbox_candidates(min_age_ms, include_errored) {
+            let (mid, aid, tid, txt, mat, aname) = (r["mid"].as_i64().unwrap_or(0), r["aid"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), s(&r["text"]), r["mat"].as_i64().unwrap_or(0), s(&r["aname"]));
+            if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) || Self::cli_resume_args(&aname, &txt).is_none() { continue; }
+            if cooldown_secs > 0 {
+                if self.is_external_recently_active(aid, 60_000) { continue; }
+                if self.db.get("select 1 from log where agent_id=? and who in ('agent','tool','done','progress') and at>=? limit 1", args!(aid, ts - 15_000)).is_some() && ts - mat < 45_000 { continue; }
+                let (key, mut g) = (format!("ext_sweep:{aid}"), self.sent_ids.lock().unwrap());
+                if g.get(&key).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(cooldown_secs)) { continue; }
+                if g.len() >= 512 { g.clear(); }
+                g.insert(key, (std::time::Instant::now(), json!(mid)));
+            }
             match self.try_resume_external_cli_detail(&aname, tid, mid, &txt) {
                 Ok(()) => {
                     woken += 1;
-                    let ts = now();
-                    self.db.run("update agents set status='working', updated=? where id=?", args!(ts, aid));
-                    self.db.run("update tasks set status='working', needs_is_error=0, why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and needs_is_error=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(ts, aid));
+                    let nts = now();
+                    self.db.run("update agents set status='working', updated=? where id=?", args!(nts, aid));
+                    self.db.run("update tasks set status='working', needs_is_error=0, why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and needs_is_error=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(nts, aid));
                 }
-                Err("already_seen") => {}
+                Err("already_seen" | "busy") => {}
                 Err(_) => { failed += 1; }
             }
         }
         if woken > 0 { self.bump(); }
-        json!({"ok": true, "woken": woken, "pending": failed})
+        (woken, failed)
     }
+
+    pub fn sweep_unseen_external_inboxes(self: &Arc<Self>) -> usize { self.wake_external_candidates(15_000, 30, false).0 }
+    pub fn retry_pending_external_wakes(self: &Arc<Self>) -> Value { let (w, f) = self.wake_external_candidates(0, 0, true); json!({"ok": true, "woken": w, "pending": f}) }
 
     pub(super) fn record_created_approval(&self, agent: i64, id: &str) {
         let id = id.trim();

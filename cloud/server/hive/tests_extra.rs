@@ -618,6 +618,20 @@ fn idle_external_resume_failure_surfaces_needs_and_log_instead_of_fake_working()
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(dep)).unwrap()["status"]), "waiting_on");
     let retried = hive.retry_pending_external_wakes();
     assert_eq!(retried["ok"], json!(true));
+    // "busy" never marks task needs_is_error or flips agent idle; live Desktop heartbeat returns Err("busy") without consuming seen=0; sweep skips already-errored tasks.
+    hive.db.run("update tasks set status='working', needs_is_error=0 where id=?", args!(tid));
+    hive.db.run("update agents set status='working' where id=?", args!(aid));
+    let busy_mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: live steer',0)", args!(now() - 20_000, aid, tid));
+    assert!(!hive.report_external_resume_failure("antigravity:conv-wake", tid, busy_mid, "busy"));
+    assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]).as_str(), hive.db.get("select seen from messages where id=?", args!(busy_mid)).unwrap()["seen"].as_i64()), ("working", Some(0)));
+    hive.external_check_in(aid);
+    assert_eq!(hive.try_resume_external_cli_detail("antigravity:conv-wake", tid, busy_mid, "From owner: live steer"), Err("busy"));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(busy_mid)).unwrap()["seen"].as_i64(), Some(0));
+    hive.external_idle(aid);
+    assert!(!hive.is_external_recently_active(aid, 60_000));
+    hive.db.run("update tasks set status='needs', needs_is_error=1, why='Saved your reply in Hive, err' where id=?", args!(tid));
+    assert!(!hive.unseen_external_inbox_candidates(15_000, false).iter().any(|r| r["tid"].as_i64() == Some(tid)));
+    assert!(hive.unseen_external_inbox_candidates(0, true).iter().any(|r| r["tid"].as_i64() == Some(tid)));
     // Offline/failed wake on a waiting_on task preserves seen=0, resets agent to idle, and leaves waiting_on uncorrupted.
     hive.db.run("update agents set status='working' where id=?", args!(aid));
     assert!(!hive.report_external_resume_failure("antigravity:conv-wake", dep, dep_mid, "offline"));
