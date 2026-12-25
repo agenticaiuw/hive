@@ -424,6 +424,11 @@ struct ApprovalPolicyItem: Identifiable, Equatable {
 struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
+    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool) {
+        self.id = id; self.kind = kind; self.name = name; self.status = status; self.prompt = prompt
+        self.summary = summary; self.activity = activity; self.device = device; self.model = model
+        self.effort = effort; self.taskId = taskId; self.updated = updated; self.hasHistory = hasHistory
+    }
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
         id = s("id"); kind = s("kind"); name = s("name"); status = s("status")
@@ -432,6 +437,11 @@ struct SubagentItem: Identifiable, Equatable {
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
+    }
+    var statusSortRank: Int { switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() { case "working", "running", "active", "in_progress", "inprogress": 0; case "needs", "waiting_on", "open", "queued": 1; default: 2 } }
+    var isWorking: Bool { statusSortRank == 0 }
+    static func sorted(_ items: [SubagentItem]) -> [SubagentItem] {
+        items.sorted { $0.statusSortRank != $1.statusSortRank ? $0.statusSortRank < $1.statusSortRank : ($0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id) }
     }
     var liveLine: String {
         let generic: Set<String> = ["", "completed", "inprogress", "in_progress", "running", "working", "done", "pending", "closed"]

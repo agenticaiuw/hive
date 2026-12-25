@@ -857,19 +857,24 @@ struct SubagentsRail: View {
         let activeCount = agentTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
         let both = !tasks.isEmpty && !s.subagents.isEmpty
         VStack(spacing: 0) {
-            if let sub = s.inspectedSubagent {
+            if let rawSub = s.inspectedSubagent {
+                let sub = s.subagents.first(where: { $0.id == rawSub.id }) ?? rawSub
+                let isErr = sub.status == "error" || sub.status == "failed"
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
                         HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)); Text("Subagents").font(inter(12.5, .medium)) }
                             .foregroundStyle(Ink.muted).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
+                    Button { s.refreshInspectedSubagent() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundStyle(Ink.muted).frame(width: 24, height: 24).contentShape(Rectangle()) }
+                        .buttonStyle(HandPlain()).handCursor().help("Refresh subagent history")
                     Button { open = false } label: { Image(systemName: "sidebar.left").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
                         .buttonStyle(HandPlain()).handCursor().help("Collapse panel")
                 }.padding(.horizontal, 14).padding(.vertical, 10)
                 HStack(spacing: 6) {
+                    if sub.isWorking { WorkingRing(size: 11) }
                     Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(14, .semibold)).lineLimit(1)
-                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
+                    if !sub.status.isEmpty { Tag(text: sub.status, color: isErr ? Ink.alert : (sub.status == "done" ? Ink.good : Ink.honey), fill: isErr ? Ink.alertBg : (sub.status == "done" ? Ink.goodBg : Ink.honeyBg)).fixedSize() }
                     Spacer(minLength: 0)
                 }.padding(.horizontal, 14).padding(.bottom, 10)
                 Hair()
@@ -956,10 +961,12 @@ struct SubagentsRail: View {
                             ForEach(s.subagents) { sub in
                                 let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ") : ""
                                 let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
+                                let isErr = sub.status == "error" || sub.status == "failed"
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack(spacing: 6) {
+                                        if sub.isWorking { WorkingRing(size: 10) }
                                         Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .semibold)).lineLimit(1)
-                                        if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg).fixedSize() }
+                                        if !sub.status.isEmpty { Tag(text: sub.status, color: isErr ? Ink.alert : (sub.status == "done" ? Ink.good : Ink.honey), fill: isErr ? Ink.alertBg : (sub.status == "done" ? Ink.goodBg : Ink.honeyBg)).fixedSize() }
                                         Spacer(minLength: 0)
                                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                     }
@@ -972,7 +979,7 @@ struct SubagentsRail: View {
                                         }
                                     }
                                 }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
-                                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(sub.isWorking ? Ink.honey.opacity(0.35) : Ink.line))
                                     .contentShape(RoundedRectangle(cornerRadius: 12))
                                     .onTapGesture { selectedTab = 1; onLeaveTasks(); s.openSubagentHistory(sub) }.handCursor()
                             }
@@ -1157,11 +1164,15 @@ struct SubagentHistoryBody: View {
         if s.loadingSubagent {
             VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if rows.isEmpty {
-            VStack(spacing: 8) {
-                Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center)
-                if !sub.summary.isEmpty { Text(sub.summary).font(inter(12.5)).foregroundStyle(Ink.text).multilineTextAlignment(.center) }
-            }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                    if !sub.summary.isEmpty { Text(sub.summary).font(inter(12.5)).foregroundStyle(Ink.text).textSelection(.enabled) }
+                    if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(inter(12)).foregroundStyle(Ink.faint) } }
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let tailStepsId: Int? = { if case .steps(let id, _)? = rows.last { return id }; return nil }()
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
@@ -1171,13 +1182,14 @@ struct SubagentHistoryBody: View {
                             case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                             }
                         }
+                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(inter(12)).foregroundStyle(Ink.faint) } }
                         Color.clear.frame(height: 1).id("sub-bottom")
                     }.padding(14)
                 }
-                .onAppear { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: sub.id) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: s.subagentLog.last?.id) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: s.subagentLog.count) { DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: sub.id) { opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: s.subagentLog.count) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
             }
         }
     }

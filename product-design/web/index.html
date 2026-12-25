@@ -547,7 +547,7 @@ async function loadChat(stick) {
     const got = chat ? (res.log || []) : await api(after ? `/api/orchestrator?after=${after}` : '/api/orchestrator?page=recent&tail=80');
     if (g !== gen) return;
     if (chat && res) {
-      if (Array.isArray(res.subagents)) subagents = res.subagents;
+      if (Array.isArray(res.subagents)) { subagents = sortSubagents(res.subagents); if (openSub && !openSub.loading) refreshSubHistory(); }
       if (Array.isArray(res.queued_messages)) { queuedMessages = res.queued_messages; renderQueuedBanner(); }
       const t = task();
       if (t) {
@@ -1118,21 +1118,22 @@ async function loadAuditPlan() {
 }
 function toggleAuditStep(i) { if (auditPlan?.steps?.[i]) { auditPlan.steps[i].enabled = !auditPlan.steps[i].enabled; viewSig = null; if (view === 'agents') renderHome(); } }
 function dismissAudit() { auditPlan = null; viewSig = null; if (view === 'agents') renderHome(); }
+const subRank = s => { const st = String(s?.status || '').trim().toLowerCase(); return /^(working|running|active|in_?progress)$/.test(st) ? 0 : /^(needs|waiting_on|open|queued)$/.test(st) ? 1 : 2; };
+const sortSubagents = list => [...(list || [])].sort((a, b) => subRank(a) - subRank(b) || (Number(b?.updated) || 0) - (Number(a?.updated) || 0) || String(a?.id || '').localeCompare(String(b?.id || '')));
+const normSubRows = (r, s) => { const out = (Array.isArray(r?.log) ? r.log : []).map(x => (x && STEPS.has(x.who) ? { ...x, who: 'tool' } : x)).filter(Boolean); if (out.length) return out; const src = r?.subagent || s || {}; return [...(src.prompt ? [{ id: 1, who: 'owner', text: src.prompt }] : []), ...(src.summary ? [{ id: 2, who: 'agent', text: src.summary }] : [])]; };
 async function openSubagentHistory(i) {
   const s = subagents[i]; if (!s) return;
   if (s.kind === 'child_task' && s.task_id) return go('chat', s.task_id);
   if (!chat) return;
   subRailOpen = true; openSub = { id: s.id, name: s.name || 'Subagent', loading: true, rows: [] }; renderSubRail();
-  try {
-    const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(s.id)}`);
-    if (openSub?.id === s.id) { openSub.loading = false; openSub.rows = r.log || []; renderSubRail(); }
-  } catch (e) { note(e.message); openSub = null; renderSubRail(); }
+  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(s.id)}`); if (openSub?.id === s.id) { openSub.loading = false; openSub.name = r?.subagent?.name || openSub.name; openSub.rows = normSubRows(r, s); renderSubRail(); } }
+  catch (e) { note(e.message); openSub = null; renderSubRail(); }
 }
 function closeSubHistory() { openSub = null; renderSubRail(); }
 async function refreshSubHistory() {
   if (!openSub || !chat) return;
-  const id = openSub.id;
-  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; openSub.rows = r.log || []; renderSubRail(); } } catch (e) { note(e.message); }
+  const id = openSub.id, s = subagents.find(x => x.id === id);
+  try { const r = await api(`/api/tasks/${chat}/subagent/${encodeURIComponent(id)}`); if (openSub?.id === id) { openSub.loading = false; if (s?.name) openSub.name = s.name; openSub.rows = normSubRows(r, s); renderSubRail(); } } catch {}
 }
 async function startAudit(btn) {
   const p = auditPlan; if (!p) return;

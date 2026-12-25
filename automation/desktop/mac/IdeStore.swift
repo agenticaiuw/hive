@@ -32,13 +32,13 @@ final class IdeStore: ObservableObject {
         return tasks.filter { $0.status != "dropped" && ids.contains($0.parentTaskId) }
     }
     var subagents: [SubagentItem] {
-        guard let task else { return remoteSubagents }
+        guard let task else { return SubagentItem.sorted(remoteSubagents) }
         // Local transcripts skip the server chat response. The board still has the child tasks.
         let known = Set(remoteSubagents.map(\.taskId))
-        return remoteSubagents + children(of: task).filter { !known.contains($0.id) }.map {
+        return SubagentItem.sorted(remoteSubagents + children(of: task).filter { !known.contains($0.id) }.map {
             SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
-                          "status":$0.status, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel])
-        }
+                          "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel])
+        })
     }
     @Published var inspectedSubagent: SubagentItem? = nil
     @Published var subagentLog: [ChatEntry] = []
@@ -1179,7 +1179,6 @@ final class IdeStore: ObservableObject {
                     if item.codexThreadID != nil { item.applyChatName(from: Self.codexTitles()) }
                     if selectedChat == tid { loadedTask = item }
                 }
-                if selectedChat == tid && inspectedSubagent != nil { refreshInspectedSubagent() }
                 if let tok = ((resp["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue, tok > 0,
                    let idx = tasks.firstIndex(where: { $0.id == tid }), tok > tasks[idx].tokens {
                     tasks[idx].tokens = tok
@@ -1189,6 +1188,7 @@ final class IdeStore: ObservableObject {
                     ? await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
                     : await api("GET", "/api/orchestrator?page=recent&tail=80\(folderQuery)") as? [[String: Any]]
             }
+            if let tid = target, selectedChat == tid, inspectedSubagent != nil { refreshInspectedSubagent() }
             guard selectedChat == target && chatFolder == folder && !direct else { return }
             if let rows = got {
                 chatError = ""

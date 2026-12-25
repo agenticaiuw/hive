@@ -1264,9 +1264,10 @@ pub fn compact_log_row(row: &mut Value) {
     row["text"] = json!(v.to_string());
 }
 
+fn unquote_str(v: &Value) -> String { let r = str_val(v); serde_json::from_str::<String>(&r).unwrap_or(r) }
 fn compact_tool_json(name: &str, args: &Value) -> String {
     let small: serde_json::Map<String, Value> = args.as_object().into_iter().flatten().take(6)
-        .map(|(k, v)| (k.clone(), json!(short(v.as_str().unwrap_or(&v.to_string()).trim(), 160)))).collect();
+        .map(|(k, v)| (k.clone(), json!(short(unquote_str(v).trim(), if matches!(k.as_str(), "Message"|"message"|"Prompt"|"prompt") { 400 } else { 160 })))).collect();
     json!({"tool": name, "arguments": small}).to_string()
 }
 
@@ -1275,11 +1276,15 @@ pub fn find_local_transcript(home: &std::path::Path, agent_name: &str) -> Option
     let sid = sid.trim();
     if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") { return None; }
     match kind {
-        "antigravity" => [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"].into_iter()
+        "antigravity" | "agy" => [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"].into_iter()
             .flat_map(|root| ["transcript_full.jsonl", "transcript.jsonl"].into_iter().map(move |f| home.join(root).join(sid).join(".system_generated/logs").join(f)))
             .find(|p| p.is_file()).map(|p| ("antigravity", p)),
-        "claude" => std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten()
-            .map(|d| d.path().join(format!("{sid}.jsonl"))).find(|p| p.is_file()).map(|p| ("claude", p)),
+        "claude" => {
+            let projs: Vec<_> = std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten().map(|d| d.path()).collect();
+            projs.iter().map(|d| d.join(format!("{sid}.jsonl"))).find(|p| p.is_file())
+                .or_else(|| projs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).map(|s| s.path().join("subagents").join(format!("{sid}.jsonl"))).find(|p| p.is_file()))
+                .map(|p| ("claude", p))
+        }
         "codex" => {
             let (suf, mut st) = (format!("-{sid}.jsonl"), vec![home.join(".codex/sessions")]);
             while let Some(d) = st.pop() {
@@ -1293,27 +1298,29 @@ pub fn find_local_transcript(home: &std::path::Path, agent_name: &str) -> Option
     }
 }
 
-fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>) {
-    let push = |out: &mut Vec<(String, String)>, who: &str, t: &str, cap: usize| {
-        let s = t.trim();
-        if !s.is_empty() { out.push((who.into(), short(s, cap))); }
-    };
+fn parse_transcript_line(kind: &str, line: &str, seen_user: &mut bool, out: &mut Vec<(String, String)>) {
+    let push = |out: &mut Vec<(String, String)>, who: &str, t: &str, cap: usize| { let s = t.trim(); if !s.is_empty() { out.push((who.into(), short(s, cap))); } };
     match kind {
-        "antigravity" if line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") => {
+        "antigravity" if line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") || line.contains("\"SYSTEM_MESSAGE\"") || line.contains("\"ERROR_MESSAGE\"") => {
             let Ok(v) = serde_json::from_str::<Value>(line) else { return };
             match v["type"].as_str().unwrap_or("") {
-                "USER_INPUT" => {
+                "USER_INPUT" => { *seen_user = true; let raw = v["content"].as_str().unwrap_or(""); push(out, "owner", raw.split("<USER_REQUEST>").nth(1).map(|s| s.split("</USER_REQUEST>").next().unwrap_or(s)).unwrap_or_else(|| if raw.trim_start().starts_with("<CONTEXT_SUMMARY>") { "" } else { raw }), 16_000); }
+                "SYSTEM_MESSAGE" if !*seen_user => {
                     let raw = v["content"].as_str().unwrap_or("");
-                    let body = raw.split("<USER_REQUEST>").nth(1).map(|s| s.split("</USER_REQUEST>").next().unwrap_or(s))
-                        .unwrap_or_else(|| if raw.trim_start().starts_with("<CONTEXT_SUMMARY>") { "" } else { raw });
-                    push(out, "owner", body, 12_000);
+                    if raw.contains("[Message]") && raw.contains("sender=") && raw.contains(" content=") && !raw.split("sender=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("/").contains('/') {
+                        push(out, "owner", raw.split(" content=").nth(1).map(|r| r.split("</SYSTEM_MESSAGE>").next().unwrap_or(r)).unwrap_or(""), 16_000);
+                    }
                 }
                 "PLANNER_RESPONSE" => {
                     push(out, "worker", v["content"].as_str().unwrap_or(""), 16_000);
                     for tc in v["tool_calls"].as_array().into_iter().flatten() {
-                        if let Some(n) = tc["name"].as_str().filter(|s| !s.is_empty()) { out.push(("tool".into(), compact_tool_json(n, &tc["args"]))); }
+                        if let Some(n) = tc["name"].as_str().filter(|s| !s.is_empty()) {
+                            out.push(("tool".into(), compact_tool_json(n, &tc["args"])));
+                            if !*seen_user && n == "send_message" { push(out, "worker", &["Message","message"].iter().map(|k| unquote_str(&tc["args"][*k])).find(|s| !s.trim().is_empty()).unwrap_or_default(), 16_000); }
+                        }
                     }
                 }
+                "ERROR_MESSAGE" => push(out, "worker", v["content"].as_str().unwrap_or(""), 4_000),
                 _ => {}
             }
         }
@@ -1355,16 +1362,11 @@ fn parse_transcript_line(kind: &str, line: &str, out: &mut Vec<(String, String)>
 pub fn parse_transcript_file(kind: &str, path: &std::path::Path, task_id: i64, after: i64) -> Vec<Value> {
     use std::io::{BufRead, BufReader};
     let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
-    let (mut r, mut line, mut parsed, mut rows, mut next_id) = (BufReader::new(f), String::new(), Vec::new(), Vec::new(), 0i64);
+    let (mut r, mut line, mut parsed, mut rows, mut next_id, mut seen_user) = (BufReader::new(f), String::new(), Vec::new(), Vec::new(), 0i64, false);
     while r.read_line(&mut line).unwrap_or(0) > 0 {
         parsed.clear();
-        parse_transcript_line(kind, &line, &mut parsed);
-        for (who, text) in parsed.drain(..) {
-            next_id += 1;
-            if next_id > after {
-                rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text}));
-            }
-        }
+        parse_transcript_line(kind, &line, &mut seen_user, &mut parsed);
+        for (who, text) in parsed.drain(..) { next_id += 1; if next_id > after { rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text})); } }
         line.clear();
     }
     rows
@@ -1381,17 +1383,16 @@ pub fn read_local_transcript_delta(home: &std::path::Path, agent_name: &str, tas
     let mut rows = Vec::new();
     if len > off {
         let mut f = std::fs::File::open(&path).ok()?;
+        let mut seen_user = false;
+        if off > 0 && kind == "antigravity" { let mut head = Vec::new(); let _ = (&f).take(16_384).read_to_end(&mut head); seen_user = String::from_utf8_lossy(&head).contains("\"USER_INPUT\""); }
         let _ = f.seek(SeekFrom::Start(off));
         let (mut r, mut line, mut parsed) = (BufReader::new(f), String::new(), Vec::new());
         if tail_cap { off += r.read_line(&mut line).unwrap_or(0) as u64; line.clear(); }
         while r.read_line(&mut line).unwrap_or(0) > 0 && line.ends_with('\n') {
             off += line.len() as u64;
             parsed.clear();
-            parse_transcript_line(kind, &line, &mut parsed);
-            for (who, text) in parsed.drain(..) {
-                next_id += 1;
-                rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text}));
-            }
+            parse_transcript_line(kind, &line, &mut seen_user, &mut parsed);
+            for (who, text) in parsed.drain(..) { next_id += 1; rows.push(json!({"id": next_id, "task_id": task_id, "who": who, "text": text})); }
             line.clear();
         }
     }
