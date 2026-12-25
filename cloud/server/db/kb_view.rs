@@ -10,18 +10,30 @@ fn goal_terms(hive: &Hive) -> Vec<String> {
 }
 
 fn contact_closeness_bonus(key: &str, title: &str, org: &str, value: &str) -> i64 {
-    let head = format!("{key} {title} {org}").to_ascii_lowercase();
+    let kt = format!("{key} {title}").to_ascii_lowercase();
+    let head = format!("{kt} {org}").to_ascii_lowercase();
+    let kt_words: std::collections::HashSet<&str> = kt.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let words: std::collections::HashSet<&str> = head.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has_kt_w = |terms: &[&str]| terms.iter().any(|t| kt_words.contains(t));
     let has_w = |terms: &[&str]| terms.iter().any(|t| words.contains(t));
+    let has_kt_p = |terms: &[&str]| terms.iter().any(|t| kt.contains(t));
     let has_p = |terms: &[&str]| terms.iter().any(|t| head.contains(t));
+    let org_low = org.trim().to_ascii_lowercase();
+    let org_words: std::collections::HashSet<&str> = org_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let is_corp_org = ["ventures","insurance","capital","foundation","clinic","health","medicine","medical","office","group","llc","inc","corp","bank","partners","services","care","center"]
+        .iter().any(|t| org_words.contains(t));
+    let is_family_org = !is_corp_org && (org_low == "family" || org_low.ends_with(" family") || org_low.contains("家人"));
     let is_fam_friend = head.contains("family friend");
-    let fam_w = ["father","mother","dad","mom","parent","parents","brother","sister","sibling","spouse","wife","husband","girlfriend","boyfriend"];
-    let fam_cjk = ["爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
-    let is_fam = has_w(&fam_w) || (!is_fam_friend && words.contains("family")) || has_p(&fam_cjk);
+    let imm_w = ["father","mother","dad","mom","parent","parents","brother","sister","sibling","spouse","wife","husband","girlfriend","boyfriend"];
+    let imm_cjk = ["爸爸","媽媽","妈妈","爸","媽","妈","哥","弟","姐","妹","家人"];
+    let ext_w = ["grandmother","grandfather","grandma","grandpa","grandparent","aunt","uncle","cousin"];
+    let ext_cjk = ["阿嬤","阿公","奶奶","爺爺","爷爷","外婆","外公","姑姑","叔叔","阿姨","舅舅"];
+    let is_imm = has_kt_w(&imm_w) || has_kt_p(&imm_cjk) || (!is_fam_friend && (kt_words.contains("family") || is_family_org));
+    let is_ext = has_kt_w(&ext_w) || has_kt_p(&ext_cjk);
     let is_close = is_fam_friend || has_p(&["best friend","close friend","close peer","co-founder"]) || has_w(&["roommate","cofounder","teammate","partner"]);
     let is_core = has_p(&["team lead","vice president","head of"]) || has_w(&["advisor","mentor","manager","lead"]);
     let is_prof = has_w(&["professor","director","instructor"]);
-    let base = if is_fam { 360 } else if is_close { 200 } else if is_core { 120 } else if is_prof { 50 } else { 0 };
+    let base = if is_imm { 640 } else if is_ext { 460 } else if is_close { 220 } else if is_core { 120 } else if is_prof { 50 } else { 0 };
     base + if !value.trim().is_empty() && base > 0 { 10 } else { 0 }
 }
 
@@ -378,6 +390,9 @@ mod tests {
         assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Dr. Morgan", "Prof. of ECE", "University", "Notes"));
         assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Jordan Lee", "Corporate partnership sponsor", "Club", "Notes"));
         assert!(contact_closeness_bonus("Dad (Sam)", "Father", "Chen Family", "Calls") > contact_closeness_bonus("Pat Kim", "Family Friend Peer", "", "Notes"));
+        assert_eq!(contact_closeness_bonus("Taylor Morgan", "Strategy", "American Family Ventures", "LinkedIn"), 0, "corporate org containing 'Family' must not receive family closeness bonus");
+        assert!(contact_closeness_bonus("Mom (Grace)", "Mother", "Chen Family", "Calls") > 11 * 40, "immediate family must outrank heavily acknowledged peers");
+        assert!(contact_closeness_bonus("Grandma", "Grandmother", "", "Calls") > contact_closeness_bonus("Alex", "Close Peer", "Club", "Notes"));
         assert!(sis["score"].as_i64().unwrap_or(0) > rand["score"].as_i64().unwrap_or(0));
         let sid = sis["id"].as_i64().unwrap();
         let _ = handle_action(&hive, &json!({"kind":"pin","obj":false,"id":sid,"pinned":true})).unwrap();
