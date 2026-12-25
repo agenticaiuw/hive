@@ -17,7 +17,7 @@ impl Hive {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
-                p.insert("outcome".into(), json!({"type":"string","description":"Lead in the first <=12 words with the concrete verified deliverable/status (e.g. 'Uploaded all 3 episodes as unpublished drafts on Spotify'), NEVER chronological setup steps first."}));
+                p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (![caption](/api/files/...)) and preview links directly visible above any <details>—NEVER hide images inside <details>. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
                 p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
@@ -728,46 +728,30 @@ impl Hive {
     }
 
     pub(crate) fn footprints_overlap(a: &str, b: &str) -> bool {
-        if a.is_empty() || b.is_empty() { return false; }
-        if a == b || matches!(a, "." | "*" | "**") || matches!(b, "." | "*" | "**") { return true; }
-        let is_prefix = |dir: &str, child: &str| child.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
-        if is_prefix(a, b) || is_prefix(b, a) { return true; }
-        let (ga, gb) = (a.contains(['*', '?', '{']), b.contains(['*', '?', '{']));
-        fn base_of(p: &str) -> &str { p.split(['*', '?', '{']).next().unwrap_or("").trim_end_matches('/') }
-        if ga && !gb {
-            let base = base_of(a);
-            return hive_protocol::rules::glob_matches(a, b) || (!base.is_empty() && (base == b || is_prefix(b, base)));
-        }
-        if gb && !ga {
-            let base = base_of(b);
-            return hive_protocol::rules::glob_matches(b, a) || (!base.is_empty() && (base == a || is_prefix(a, base)));
-        }
-        if ga && gb {
-            let (ba, bb) = (base_of(a), base_of(b));
-            return hive_protocol::rules::glob_matches(a, b) || hive_protocol::rules::glob_matches(b, a)
-                || (!ba.is_empty() && !bb.is_empty() && (is_prefix(ba, bb) || is_prefix(bb, ba)));
-        }
-        false
+        hive_protocol::rules::verifiers::footprints_overlap(a, b)
     }
 
     pub(super) fn active_write_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>)> {
+        self.active_footprints(agent, project, folder_norm).into_iter().filter(|(_, w, _)| !w.is_empty()).map(|(id, w, _)| (id, w)).collect()
+    }
+
+    pub(super) fn active_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>, Vec<String>)> {
         let rows = self.db.all(
-            "select t.id, t.agent_id, t.project, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on') order by t.id asc",
+            "select t.id, t.agent_id, t.project, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
             &[],
         );
         let mut out = Vec::new();
         for r in rows {
-            let tid = r["id"].as_i64().unwrap_or(0);
-            let row_aid = r["agent_id"].as_i64().unwrap_or(0);
-            let row_proj = s(&r["project"]);
+            let (tid, row_aid, row_proj) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["project"]));
             let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
             let row_folder = s(&data["folder"]);
             let same_scope = row_aid == agent
                 || (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
                 || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
             if !same_scope || tid <= 0 { continue; }
-            let writes: Vec<String> = data["writes"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect();
-            if !writes.is_empty() { out.push((tid, writes)); }
+            let list_of = |k: &str| data[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+            let (writes, reads) = (list_of("writes"), list_of("reads"));
+            if !writes.is_empty() || !reads.is_empty() { out.push((tid, writes, reads)); }
         }
         out
     }
@@ -960,7 +944,7 @@ impl Hive {
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
                 let pending_fu = self.evidence.lock().unwrap().get(&agent).map(|e| e.pending_follows_up).unwrap_or(0);
                 let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
-                let mut active_fps = self.active_write_footprints(agent, &parent_proj, &folder_norm);
+                let mut active_fps = self.active_footprints(agent, &parent_proj, &folder_norm);
                 let ts = now();
                 let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for spec in specs {
@@ -977,10 +961,12 @@ impl Hive {
                     else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
                     let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
                     let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
-                    if !writes.is_empty() {
-                        for (other_tid, other_writes) in &active_fps {
+                    if !writes.is_empty() || !reads.is_empty() {
+                        for (other_tid, other_writes, other_reads) in &active_fps {
                             if *other_tid <= 0 || *other_tid == replaces_id { continue; }
-                            if let Some(hit) = writes.iter().find(|w| other_writes.iter().any(|ow| Self::footprints_overlap(w, ow))) {
+                            let hit = writes.iter().find(|w| other_writes.iter().chain(other_reads.iter()).any(|o| Self::footprints_overlap(w, o)))
+                                .or_else(|| reads.iter().find(|r| other_writes.iter().any(|ow| Self::footprints_overlap(r, ow))));
+                            if let Some(hit) = hit {
                                 if !dep_ids.contains(other_tid) {
                                     dep_ids.push(*other_tid);
                                     auto_deps.push(*other_tid);
@@ -1006,12 +992,12 @@ impl Hive {
                     let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
-                        else if !auto_deps.is_empty() || (!writes.is_empty() && unmet_dep) { "waiting_on" }
+                        else if !auto_deps.is_empty() || ((!writes.is_empty() || !reads.is_empty()) && unmet_dep) { "waiting_on" }
                         else if !writes.is_empty() || unmet_dep { "open" }
                         else { "working" };
                     let init_started = if init_status == "working" { ts } else { 0 };
                     let auto_dep_lbl = auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                    let init_prog = if !auto_deps.is_empty() { format!("Waiting on {auto_dep_lbl} (overlapping writes: {})", short(&overlap_paths.join(", "), 120)) }
+                    let init_prog = if !auto_deps.is_empty() { format!("Waiting on {auto_dep_lbl} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120)) }
                         else if unmet_dep { "Waiting on prerequisite task(s)".into() } else { String::new() };
                     let tid = self.db.run(
                         "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
@@ -1021,13 +1007,13 @@ impl Hive {
                         self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, follows_up_id));
                     }
                     self.save_task_footprint((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads));
-                    if !writes.is_empty() { active_fps.push((tid, writes.clone())); }
+                    if !writes.is_empty() || !reads.is_empty() { active_fps.push((tid, writes.clone(), reads.clone())); }
                     batch_ids.push(tid);
                     if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
                         let note = format!("Superseded by [task #{tid}](hive://task/{tid}): {title}");
                         self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and agent_id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id, agent));
                         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
-                        active_fps.retain(|(id, _)| *id != old_id);
+                        active_fps.retain(|(id, _, _)| *id != old_id);
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": init_status, "assignee": assignee});
                     if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); if raw_est > 0 && est_mins != raw_est { entry["raw_estimated_mins"] = json!(raw_est); } }
@@ -1036,10 +1022,10 @@ impl Hive {
                     if !writes.is_empty() { entry["writes"] = json!(writes); }
                     if !reads.is_empty() { entry["reads"] = json!(reads); }
                     if !auto_deps.is_empty() {
-                        let reason = format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes ({})", overlap_paths.join(", "));
+                        let reason = format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes/reads ({})", overlap_paths.join(", "));
                         entry["auto_depends_on"] = json!(auto_deps);
                         entry["auto_wired_reason"] = json!(reason);
-                        auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on after {auto_dep_lbl}: overlapping writes ({})", overlap_paths.join(", ")));
+                        auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on after {auto_dep_lbl}: overlapping writes/reads ({})", overlap_paths.join(", ")));
                     }
                     if follows_up_id > 0 { entry["follows_up_id"] = json!(follows_up_id); entry["thread_root_id"] = json!(thread_root_id); }
                     created.push(entry);
@@ -1047,7 +1033,7 @@ impl Hive {
                 if created.is_empty() { return Err("Each task needs a non-empty `title`.".into()); }
                 { let mut g = self.evidence.lock().unwrap(); let ev = g.entry(agent).or_default(); ev.needs_add_task = None; ev.pending_follows_up = 0; }
                 let open_indep = self.db.get(
-                    "select count(*) as n from tasks where agent_id=? and mode='checklist' and status in ('open','working') and coalesce(depends_on,0)=0 and length(trim(coalesce(depends_on_json,'')))<=2",
+                    "select count(*) as n from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working') and coalesce(depends_on,0)=0 and length(trim(coalesce(depends_on_json,'')))<=2",
                     args!(agent),
                 ).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 self.bump();
@@ -1057,7 +1043,7 @@ impl Hive {
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
-                    resp["tip"] = json!(format!("You now have {open_indep} independent open tracks — proactively call `spawn_subagent(title, prompt)` for read-only research, audits, or verification tracks so they run in parallel without waiting for the owner to ask."));
+                    resp["tip"] = json!(format!("You now have {open_indep} independent ready tasks — start ALL non-dependent tasks immediately in parallel via `spawn_subagent(title, prompt)` (disjoint edits, independent investigations, user questions, or parallel tracks; only serialize tasks sharing files, UI components, schemas, build/deploy outputs, or prerequisites via `depends_on`/`writes`/`reads`)."));
                 }
                 return Ok(json!(resp.to_string()));
             }
@@ -1094,6 +1080,9 @@ impl Hive {
                             crate::db::view_guard::validate_outcome_html(&out_html)?;
                         }
                         if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) {
+                            return Err(format!("Task #{tid} outcome rejected: {err}"));
+                        }
+                        if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&out) {
                             return Err(format!("Task #{tid} outcome rejected: {err}"));
                         }
                         // Prevent reusing the exact same screenshot image across different checklist tasks in one session.

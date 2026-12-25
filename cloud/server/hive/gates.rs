@@ -233,7 +233,7 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        t += "\nUse `add_tasks`/`end_tasks` (session ledger), `spawn_subagent` (proactively fan out 2+ independent tasks/modules in parallel instead of bottlenecking sequentially), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+        t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
             args!(task["id"].clone()),
@@ -541,6 +541,9 @@ impl Hive {
         if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
             return Err(("n-layer taxonomy framing", err));
         }
+        if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) {
+            return Err(("outcome hygiene", err));
+        }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
@@ -843,4 +846,31 @@ fn is_git_mutating_command(cmd: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod hygiene_and_dependency_tests {
+    use super::*;
+    use crate::{db::Db, hive::Engine};
+    #[test]
+    fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let tid = hive.add_task(req, &json!({"title": "Outcome Hygiene", "quote": "Outcome Hygiene", "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Outcome Hygiene','working',?,?)", args!(tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+        let (hidden, inverted, good) = ("Installed font.\n<details><summary>Render</summary>![Sample](/api/files/preview.png)</details>", format!("{}\n<details><summary>Details</summary>Four brief bullets.</details>", "Long verbose setup narrative explaining every step ".repeat(16)), "Installed font and opened ready-to-type sample.\n\n![Sample](/api/files/preview.png)");
+        assert!(gate_completion(&json!({"done": true, "outcome": "Done cleanly."}), &TurnEvidence::default()).is_none() && hive.instructions(&hive.db.get("select * from tasks where id=?", args!(tid)).unwrap()).contains("visible screenshots/links above `<details>`"));
+        assert_eq!((hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": hidden})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": inverted})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": good})).is_ok()), ("outcome hygiene", "outcome hygiene", true));
+        let cid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Install font", "estimated_mins": 5}), aid, tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": hidden}), aid, tid).unwrap_err().contains("Do not hide screenshots or images") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": inverted}), aid, tid).unwrap_err().contains("Outcome is inverted") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": good}), aid, tid).is_ok());
+        let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}, {"title": "Global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid, tid).unwrap())).unwrap();
+        let ts = b1["tasks"].as_array().unwrap();
+        let (t_schema, t_r1, t_r2, t_dep, t_dep2) = (ts[0]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap(), ts[5]["id"].as_i64().unwrap(), ts[6]["id"].as_i64().unwrap());
+        assert_eq!((&ts[1]["status"], &ts[1]["depends_on"], &ts[2]["status"], ts[2].get("depends_on"), &ts[3]["status"], ts[3].get("depends_on"), &ts[4]["status"], &ts[4]["depends_on"], &ts[6]["status"], &ts[6]["depends_on"]), (&json!("waiting_on"), &json!([t_schema]), &json!("working"), None, &json!("working"), None, &json!("waiting_on"), &json!([t_r1, t_r2]), &json!("waiting_on"), &json!([t_dep])));
+        assert!(s(&b1["tip"]).contains("start ALL non-dependent tasks immediately in parallel"));
+        hive.tool_inner("end_tasks", &json!({"task": t_dep, "done": false, "why": "Need deploy approval", "need": "Approve deploy?", "options": [{"label": "Approve", "recommended": true}]}), aid, tid).unwrap();
+        let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
+        assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
+    }
 }

@@ -267,6 +267,92 @@ pub fn check_n_layer_framing(text: &str) -> Option<String> {
     None
 }
 
+/// Rejects outcomes that hide screenshots/images inside `<details>` or invert `<details>` by putting a wall of prose above a shorter collapsed block.
+pub fn check_outcome_hygiene(text: &str) -> Option<String> {
+    let clean = strip_markdown_code(text); let low = clean.to_ascii_lowercase();
+    let (first_open, _) = find_tag_ci(&clean, &low, 0, "<details")?;
+    let (above, mut bodies, mut pos) = (&clean[..first_open], Vec::new(), first_open);
+    while let Some((_, oe)) = find_tag_ci(&clean, &low, pos, "<details") {
+        let (mut d, mut cur) = (1usize, oe);
+        let be = loop { match (find_tag_ci(&clean, &low, cur, "<details"), find_tag_ci(&clean, &low, cur, "</details")) {
+            (Some((os, o2)), Some((cs, _))) if os < cs => { d += 1; cur = o2; }
+            (_, Some((cs, ce))) => { d -= 1; if d == 0 { pos = ce; break cs; } cur = ce; }
+            _ => { pos = clean.len(); break clean.len(); }
+        }};
+        bodies.push(&clean[oe..be]);
+    }
+    if bodies.iter().any(|b| contains_embedded_image(b)) { return Some("Do not hide screenshots or images inside `<details>`: place screenshots (`![caption](/api/files/...)`) and primary visuals directly visible above `<details>`.".into()); }
+    let above_words = prose_word_count(above);
+    let details_words: usize = bodies.iter().map(|b| {
+        let (bl, mut s, mut p) = (b.to_ascii_lowercase(), String::with_capacity(b.len()), 0usize);
+        while let Some((ss, se)) = find_tag_ci(b, &bl, p, "<summary") { s.push_str(&b[p..ss]); p = find_tag_ci(b, &bl, se, "</summary").map_or(se, |(_, ce)| ce); }
+        s.push_str(&b[p..]); prose_word_count(&s)
+    }).sum();
+    ((above_words >= 75 && above_words > details_words) || above_words > 120).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
+}
+fn strip_markdown_code(text: &str) -> String {
+    let (mut out, mut fence) = (String::with_capacity(text.len()), None::<char>);
+    for raw in text.lines() {
+        let t = raw.trim_start();
+        if let Some(fc) = fence { if t.starts_with(fc) && t.chars().take_while(|&c| c == fc).count() >= 3 { fence = None; } out.push('\n'); continue; }
+        if let Some((fc, rest)) = t.strip_prefix("```").map(|r| ('`', r)).or_else(|| t.strip_prefix("~~~").map(|r| ('~', r))) { if !rest.contains(if fc == '`' { "```" } else { "~~~" }) { fence = Some(fc); } out.push('\n'); continue; }
+        let mut tick = false; for ch in raw.chars() { if ch == '`' { tick = !tick; out.push(' '); } else if !tick { out.push(ch); } } out.push('\n');
+    }
+    out
+}
+fn find_tag_ci(hay: &str, low: &str, mut pos: usize, tag: &str) -> Option<(usize, usize)> {
+    while let Some(rel) = low[pos..].find(tag) {
+        let (start, after) = (pos + rel, pos + rel + tag.len());
+        if low.as_bytes().get(after).is_some_and(|b| matches!(b, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) { return hay[after..].find('>').map(|e| (start, after + e + 1)); }
+        pos = after;
+    }
+    None
+}
+fn md_image_end(s: &str, at: usize) -> Option<usize> {
+    let cb = s[at + 2..].find("](").filter(|&c| !s[at + 2..at + 2 + c].contains('\n'))?;
+    let u = at + 2 + cb + 2; let cp = s[u..].find(')')?;
+    let tgt = &s[u..u + cp]; (!tgt.trim().is_empty() && !tgt.contains('\n')).then_some(u + cp + 1)
+}
+fn contains_embedded_image(s: &str) -> bool {
+    let (low, mut p, mut m) = (s.to_ascii_lowercase(), 0usize, 0usize);
+    while let Some(rel) = low[p..].find("<img") { let a = p + rel + 4; if low.as_bytes().get(a).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')) { return true; } p = a; }
+    while let Some(rel) = s[m..].find("![") { if md_image_end(s, m + rel).is_some() { return true; } m += rel + 2; }
+    false
+}
+fn prose_word_count(s: &str) -> usize {
+    let (mut out, mut i, b) = (String::with_capacity(s.len()), 0usize, s.as_bytes());
+    while i < b.len() {
+        if b[i] == b'!' && b.get(i + 1) == Some(&b'[') { if let Some(e) = md_image_end(s, i) { out.push(' '); i = e; continue; } }
+        if b[i] == b'<' { if let Some(end) = s[i + 1..].find('>') { out.push(' '); i += end + 2; continue; } }
+        let ch = s[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8();
+    }
+    out.split_whitespace().filter(|t| !t.trim_matches(|c: char| !c.is_alphanumeric()).is_empty() && !t.starts_with("http://") && !t.starts_with("https://") && !t.starts_with("/api/files/")).count()
+}
+fn expand_braces(p: &str, budget: &mut usize) -> Vec<String> {
+    let Some((l, r)) = (*budget > 0).then(|| p.find('{').zip(p.find('}')).filter(|(l, r)| l < r)).flatten() else { return vec![p.into()]; };
+    let mut out = Vec::new();
+    for alt in p[l + 1..r].split(',') { if *budget == 0 { break; } *budget -= 1; for rest in expand_braces(&format!("{}{}{}", &p[..l], alt.trim(), &p[r + 1..]), budget) { if !out.contains(&rest) { out.push(rest); } } }
+    if out.is_empty() { vec![p.into()] } else { out }
+}
+fn footprints_overlap_atom(a: &str, b: &str) -> bool {
+    let pfx = |d: &str, c: &str| c.strip_prefix(d).is_some_and(|r| r.starts_with('/') || r.starts_with(':'));
+    if a.is_empty() || b.is_empty() { return false; }
+    if a == b || matches!(a, "." | "*" | "**") || matches!(b, "." | "*" | "**") || pfx(a, b) || pfx(b, a) { return true; }
+    let (ga, gb) = (a.contains(['*', '?']), b.contains(['*', '?']));
+    fn base_of(p: &str) -> &str { p.split(['*', '?']).next().unwrap_or("").trim_end_matches(&['/', ':'][..]) }
+    let is_dir = |p: &str| !p.contains(':') && !p.rsplit('/').next().unwrap_or("").contains('.');
+    fn ext_of(p: &str) -> Option<&str> { p.rsplit('/').next().unwrap_or(p).rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && !e.contains(['*', '?'])) }
+    if ga != gb { let (g, lit) = if ga { (a, b) } else { (b, a) }; let base = base_of(g); return super::glob_matches(g, lit) || (!base.is_empty() && (base == lit || pfx(lit, base) || (is_dir(lit) && pfx(base, lit)))); }
+    if ga && gb { let (ba, bb) = (base_of(a), base_of(b)); return super::glob_matches(a, b) || super::glob_matches(b, a) || (!ba.is_empty() && !bb.is_empty() && (ext_of(a).is_none() || ext_of(b).is_none() || ext_of(a) == ext_of(b)) && (ba == bb || pfx(ba, bb) || pfx(bb, ba))); }
+    false
+}
+/// Returns true when two normalized file, directory, glob, or symbolic resource footprints overlap.
+pub fn footprints_overlap(a: &str, b: &str) -> bool {
+    if !a.contains('{') && !b.contains('{') { return footprints_overlap_atom(a, b); }
+    let (mut ba, mut bb) = (16usize, 16usize);
+    expand_braces(a, &mut ba).iter().any(|x| expand_braces(b, &mut bb).iter().any(|y| footprints_overlap_atom(x, y)))
+}
+
 /// Auto-compiles plain-English owner rules into deterministic built-in verifier metadata when saved.
 pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
@@ -491,5 +577,23 @@ mod tests {
         assert_eq!(compile_verifier_for_rule("No yellow accents anywhere").unwrap().0, "no_yellow_accent");
         assert_eq!(compile_verifier_for_rule("Never concatenate labels with middle-dot separators").unwrap().0, "no_middle_dot");
         assert_eq!(compile_verifier_for_rule("Never use default OS dropdowns or <select>").unwrap().0, "no_native_dropdown");
+    }
+
+    #[test]
+    fn outcome_hygiene_and_footprints_cover_hidden_images_inverted_details_and_globs() {
+        assert!(check_outcome_hygiene("Installed font and opened sample.").is_none());
+        assert!(check_outcome_hygiene("Updated rules parser cleanly.\n<details><summary>Details</summary>Verified edge cases.</details>").is_none());
+        let good = format!("Installed font and verified live render.\n\n![Live preview](/api/files/preview.png)\n\n<details><summary>Details</summary>\n{}\n</details>", "verified build artifact hash path line ".repeat(25));
+        assert!(check_outcome_hygiene(&good).is_none());
+        assert!(check_outcome_hygiene("Done.\n<details><summary>Details</summary>![Render](/api/files/preview.png)</details>").unwrap().contains("Do not hide screenshots or images"));
+        assert!(check_outcome_hygiene("Done.\n<DETAILS><summary>Render</summary><img src=\"/api/files/preview.png\"></DETAILS>").unwrap().contains("Do not hide screenshots or images"));
+        let inverted = format!("{}\n<details><summary>Details</summary>Four short bullets.</details>", "Verbose narrative setup sentence explaining every minor detail ".repeat(14));
+        assert!(check_outcome_hygiene(&inverted).unwrap().contains("Outcome is inverted"));
+        assert!(check_outcome_hygiene("Example:\n```md\n<details><summary>Ex</summary>![a](/api/files/x.png)</details>\n```").is_none());
+        assert!(footprints_overlap("src/**/*.rs", "src/sub") && !footprints_overlap("cloud/server/api/*.rs", "cloud/server/api/readme.md"));
+        assert!(footprints_overlap("src/api/{a,b}.ts", "src/api/{b,c}.ts") && !footprints_overlap("src/api/{a,b}.ts", "src/api/{c,d}.ts"));
+        assert!(footprints_overlap("src/api/foo_*.rs", "src/api/*_test.rs") && !footprints_overlap("src/api/*.rs", "src/api/*.md"));
+        assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging"));
+        assert!(!footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
     }
 }
