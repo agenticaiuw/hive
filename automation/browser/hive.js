@@ -137,9 +137,10 @@ async function pair(server, code) {
 
 export const HIVE_FAVICON_HREF = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
 
-// Self-contained page indicator (serialized via scripting.executeScript): consistent blue-hexagon favicon,
-// ● title prefix, throttled MutationObserver on <head> against SPA overwrites, blue viewport frame, and pill.
-export function badgeAgentPage(label, tabId, _grouped = false) {
+// Self-contained page indicator (serialized via scripting.executeScript): consistent blue-hexagon favicon
+// (prefers CSP-proof extension PNG icon, falls back to SVG data URI), ● title prefix, throttled
+// MutationObserver on <head> against SPA overwrites, blue viewport frame, and pill.
+export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') {
   if (window.__hiveAgentTakenOver) return;
   const clean = String(label || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent', dotTag = '● ', legacyTag = '[Hive] ';
   const stripTag = (t) => {
@@ -147,7 +148,11 @@ export function badgeAgentPage(label, tabId, _grouped = false) {
     while (s.startsWith(dotTag) || s.startsWith(legacyTag)) s = s.startsWith(dotTag) ? s.slice(dotTag.length) : s.slice(legacyTag.length);
     return s;
   };
-  const favHref = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
+  const extFav = typeof extIconUrl === 'string' ? extIconUrl.trim() : '';
+  const favHref = extFav || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
+  const favType = extFav && !/\.svg(?:[?#]|$)/i.test(extFav) && !extFav.startsWith('data:image/svg+xml') ? 'image/png' : 'image/svg+xml';
+  window.__hiveFavHref = favHref;
+  window.__hiveFavType = favType;
   const isIconLink = (l) => {
     const r = String(l?.getAttribute?.('rel') || '').trim().toLowerCase();
     return r !== 'hive-orig-icon' && /(?:^|[\s-])icon(?:$|[\s-])/.test(r);
@@ -155,6 +160,7 @@ export function badgeAgentPage(label, tabId, _grouped = false) {
   const restoreHead = () => {
     if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
     window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+    delete window.__hiveFavHref; delete window.__hiveFavType;
     document.getElementById?.('__hive_agent_favicon')?.remove?.();
     for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) {
       l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon');
@@ -171,9 +177,10 @@ export function badgeAgentPage(label, tabId, _grouped = false) {
   };
   const ensureFavicon = () => {
     if (window.__hiveAgentTakenOver || !document.head) return;
+    const curHref = window.__hiveFavHref || favHref, curType = window.__hiveFavType || favType;
     let mine = document.getElementById?.('__hive_agent_favicon') || null;
     let neutralized = 0;
-    for (const l of document.querySelectorAll?.('link[rel~="icon"],link[rel*="icon" i],link[rel="shortcut icon"],link[rel="mask-icon"]') || []) {
+    for (const l of document.querySelectorAll?.('link[rel~="icon"],link[rel*="icon" i],link[rel="shortcut icon"],link[rel="apple-touch-icon"],link[rel="apple-touch-icon-precomposed"],link[rel="mask-icon"]') || []) {
       if (l === mine || !isIconLink(l)) continue;
       if (!l.getAttribute('data-hive-orig-rel')) l.setAttribute('data-hive-orig-rel', l.getAttribute('rel') || 'icon');
       l.setAttribute('rel', 'hive-orig-icon');
@@ -183,14 +190,15 @@ export function badgeAgentPage(label, tabId, _grouped = false) {
       mine = document.createElement('link');
       mine.id = '__hive_agent_favicon';
       mine.setAttribute('rel', 'icon');
-      mine.setAttribute('type', 'image/svg+xml');
-      mine.setAttribute('href', favHref);
+      mine.setAttribute('type', curType);
+      mine.setAttribute('href', curHref);
       document.head.append(mine);
     } else {
-      if (mine.getAttribute('rel') !== 'icon') mine.setAttribute('rel', 'icon');
-      if (mine.getAttribute('type') !== 'image/svg+xml') mine.setAttribute('type', 'image/svg+xml');
-      if (mine.getAttribute('href') !== favHref) mine.setAttribute('href', favHref);
-      if (neutralized > 0 || mine.parentNode !== document.head) { mine.remove?.(); document.head.append(mine); }
+      let changed = false;
+      if (mine.getAttribute('rel') !== 'icon') { mine.setAttribute('rel', 'icon'); changed = true; }
+      if (mine.getAttribute('type') !== curType) { mine.setAttribute('type', curType); changed = true; }
+      if (mine.getAttribute('href') !== curHref) { mine.setAttribute('href', curHref); changed = true; }
+      if (changed || neutralized > 0 || mine.parentNode !== document.head) { mine.remove?.(); document.head.append(mine); }
     }
   };
   const apply = () => {
@@ -274,6 +282,7 @@ export function unbadgeAgentPage() {
   window.__hiveAgentTakenOver = true;
   if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
   window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+  delete window.__hiveFavHref; delete window.__hiveFavType;
   for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style', '__hive_agent_favicon']) document.getElementById?.(id)?.remove?.();
   for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) { l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon'); l.removeAttribute?.('data-hive-orig-rel'); }
   let t = String(document.title || '');

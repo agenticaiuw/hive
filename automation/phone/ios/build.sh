@@ -35,7 +35,7 @@ build_safari() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bid_prefix}.safari</string><key>CFBundleExecutable</key><string>HiveSafari</string><key>CFBundleName</key><string>Hive</string><key>CFBundleDisplayName</key><string>Hive</string><key>CFBundlePackageType</key><string>XPC!</string><key>CFBundleVersion</key><string>${sbld}</string><key>CFBundleShortVersionString</key><string>${sver}</string><key>MinimumOSVersion</key><string>18.0</string><key>UIDeviceFamily</key><array><integer>1</integer></array><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string><key>NSExtensionPrincipalClass</key><string>HiveSafari.Handler</string></dict></dict></plist>
 EOF
-  cp automation/browser/*.js automation/browser/*.html automation/browser/icon.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
+  cp automation/browser/*.js automation/browser/*.html automation/browser/*.png product-design/web/chat.js product-design/inter.woff2 "$dest/"
   python3 - "$dest" <<'MANIFEST'
 import json, sys; from pathlib import Path
 m = json.loads(Path('automation/browser/manifest.json').read_text())

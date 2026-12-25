@@ -3,22 +3,22 @@ import { api, badgeAgentPage, conf, HIVE_FAVICON_HREF, joinLocal, joinTicket, re
 
 const str = (d) => ({ type: 'string', description: d }), num = (d) => ({ type: 'number', description: d });
 const tool = (name, description, properties, required, extra) => ({ name, description, inputSchema: { type: 'object', properties, required }, ...extra });
-const TAB = num('The tab id (from browser_tabs or browser_open).'), EL = num('The element number from browser_read.');
+const TAB = num('The tab id of a [Hive agent] tab you opened via browser_open (or shown as [Hive agent] in browser_tabs). Owner-opened tabs are refused.'), EL = num('The element number from browser_read.');
 const TOOLS = [
-  tool('browser_tabs', "The open tabs in the owner's browser: id, title, address, and which are in front.", {}, []),
-  tool('browser_open', 'Load an address in a new background tab, or reuse a background tab you opened; never navigates the owner\'s active or existing tabs. Automatically marked as Hive-owned and auto-closed when your task finishes unless keep_open=true.', { url: str('The address.'), tab: num('Optional background tab id you previously opened; 0 for a new background tab.'), keep_open: { type: 'boolean', description: 'Set true ONLY when the owner explicitly asked to keep the page open for them to view.' } }, ['url', 'tab']),
-  tool('browser_read', "A tab's title, text, and its numbered links, buttons and fields (for browser_click and browser_type).", { tab: TAB }, ['tab']),
-  tool('browser_click', 'Click element i of a tab.', { tab: TAB, i: EL }, ['tab', 'i']),
-  tool('browser_type', 'Type into field i of a tab, replacing what it held; enter presses Enter after.', { tab: TAB, i: EL, text: str('What to type.'), enter: { type: 'boolean', description: 'Press Enter after.' } }, ['tab', 'i', 'text', 'enter']),
-  tool('browser_js', "Run JavaScript in a tab's page and get the value of its last expression (a promise is awaited).", { tab: TAB, code: str('JavaScript.') }, ['tab', 'code']),
-  tool('browser_screenshot', 'See an already visible tab without switching tabs. For background tabs, use browser_read or browser_js.', { tab: TAB }, ['tab'], { lock: 'screen' }),
+  tool('browser_tabs', "The open tabs in the owner's browser: id, title, address, active state, and whether each is a [Hive agent] tab or an [owner tab]. Read-only.", {}, []),
+  tool('browser_open', 'Load an address in a new background tab (tab=0), or reuse a background [Hive agent] tab you already opened; never navigates the owner\'s active or pre-existing tabs. Automatically marked as Hive-owned and auto-closed when your task finishes unless keep_open=true.', { url: str('The address.'), tab: num('Optional background [Hive agent] tab id you previously opened; 0 for a new background tab.'), keep_open: { type: 'boolean', description: 'Set true ONLY when the owner explicitly asked to keep the page open for them to view.' } }, ['url', 'tab']),
+  tool('browser_read', "Read a [Hive agent] tab's title, text, and numbered links, buttons and fields (for browser_click and browser_type). Refuses owner-opened tabs; call browser_open(url, tab=0) first.", { tab: TAB }, ['tab']),
+  tool('browser_click', 'Click element i of a [Hive agent] tab you opened.', { tab: TAB, i: EL }, ['tab', 'i']),
+  tool('browser_type', 'Type into field i of a [Hive agent] tab you opened, replacing what it held; enter presses Enter after.', { tab: TAB, i: EL, text: str('What to type.'), enter: { type: 'boolean', description: 'Press Enter after.' } }, ['tab', 'i', 'text', 'enter']),
+  tool('browser_js', "Run JavaScript in a [Hive agent] tab's page and get the value of its last expression (a promise is awaited).", { tab: TAB, code: str('JavaScript.') }, ['tab', 'code']),
+  tool('browser_screenshot', 'See an already visible tab without switching tabs. For background tabs, use browser_read or browser_js.', { tab: num('The tab id (from browser_tabs or browser_open).') }, ['tab'], { lock: 'screen' }),
   tool('browser_verify', 'Verify a tab in one shot: attaches/reads runtime error & failed fetch hooks, evaluates DOM checks, and captures a screenshot.', {
     tab: num('Optional tab id; defaults to the active tab.'), wait_ms: num('Optional milliseconds to wait before reading errors and evaluating checks.'),
     checks: { type: 'array', description: 'Optional DOM assertions to evaluate.', items: { type: 'object', properties: { selector: str('CSS selector to query.'), text: str('Optional substring expected in matched element text.'), exists: { type: 'boolean', description: 'Set false to assert the selector matches nothing (default true).' } }, required: ['selector'] } },
   }, [], { lock: 'screen' }),
-  tool('browser_close', 'Close a tab.', { tab: TAB }, ['tab']),
+  tool('browser_close', 'Close a background [Hive agent] tab you opened. Refuses owner-opened or active tabs.', { tab: TAB }, ['tab']),
 ];
-const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Tabs stay in the background; never call window.focus(), location.reload() on pages with unsaved state, or native OS dialogs/file pickers, and close tabs you open when done.";
+const NOTES = "The owner's own browser, signed in to their sites: browser_* tools. Only read, click, type, run JS on, or close [Hive agent] tabs you opened with browser_open(url, tab=0) — never pre-existing owner tabs. Tabs stay in the background; never call window.focus(), location.reload() on pages with unsaved state, or native OS dialogs/file pickers, and close tabs you open when done.";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;
 const withTimeout = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms))]);
@@ -117,11 +117,17 @@ async function captureVisible(t, required) {
 }
 
 const agentTabs = new Map();
-const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set(), controlledTabs = new Set(), lastMarkMeta = new Map();
+const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set(), lastMarkMeta = new Map();
 const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, MAX_TABS_PER_TASK = 4;
 let agentTabsLoaded = false, lastReapPoll = 0, reaping = false;
 const hasNativeTabGroups = () => typeof chrome.tabs?.group === 'function' && typeof chrome.tabGroups?.update === 'function';
-const isHiveFaviconUrl = (u) => typeof u === 'string' && (u === HIVE_FAVICON_HREF || (u.startsWith('data:image/svg+xml') && u.includes('%235b9bf8')));
+const agentIconUrl = () => chrome.runtime?.getURL?.('agent-icon.png') || '';
+const isHiveFaviconUrl = (u) => typeof u === 'string' && (
+  u === HIVE_FAVICON_HREF
+  || (u.startsWith('data:image/svg+xml') && u.includes('%235b9bf8'))
+  || /^(?:chrome|safari-web|moz)-extension:\/\/[^/]+\/agent-icon\.png(?:[?#].*)?$/i.test(u)
+  || (Boolean(agentIconUrl()) && u === agentIconUrl())
+);
 const cleanLabel = (v) => String(v || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent';
 const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)/i)?.[1]?.toLowerCase() || '';
 const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
@@ -129,9 +135,9 @@ const taskMatchesLabel = (t, lbl) => { const p = labelPrefix(lbl), ttl = String(
 const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
   ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, createdAt: Number(v.createdAt) || now, lastUsedAt: Number(v.lastUsedAt) || Number(v.createdAt) || now, keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped && hasNativeTabGroups()) }
   : { label: cleanLabel(v), taskId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
-const isActiveAgentTab = (id) => { const m = agentTabs.get(id); return Boolean(m && !m.takenOver); };
+const isActiveAgentTab = (id) => { const tid = Number(id), m = agentTabs.get(tid); return Boolean(tid && !takenOverTabs.has(tid) && m && !m.takenOver); };
 const isOwnerActiveTab = (cur) => Boolean(cur?.active);
-const dropAgentTab = (id) => { controlledTabs.delete(id); lastMarkMeta.delete(id); if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
+const dropAgentTab = (id) => { lastMarkMeta.delete(id); if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
 const syncAgentBadge = () => {
   let n = 0; for (const m of agentTabs.values()) if (!m.takenOver) n++;
   chrome.action?.setBadgeText?.({ text: n ? String(n) : '' })?.catch?.(() => {});
@@ -225,20 +231,19 @@ async function createBackgroundTab(url, metaPatch = null) {
   }
   return { tab, grouped, windowId: wid };
 }
-async function ensureControlGroup(tabId, taskId = 0) {
-  const id = Number(tabId); if (!id || takenOverTabs.has(id)) return;
+async function requireAgentTab(tabId, toolName, { taskId = 0, ensureGroup = true } = {}) {
   await loadAgentTabs();
-  const m = agentTabs.get(id);
-  if (m) {
-    if (m.takenOver) return;
-    touchAgentTab(id, taskId);
-    if (hasNativeTabGroups()) { const gid = await ensureHiveTabGroup(id); if (gid != null && !m.grouped) { m.grouped = true; syncAgentTabs(); } }
-    return;
+  const id = Number(tabId);
+  if (!isActiveAgentTab(id)) {
+    throw new Error(`Refused to run ${toolName} on tab ${Number.isFinite(id) && id ? id : tabId}: that tab was opened by the owner, not by an agent. Call browser_open(url, tab=0) to open a new background tab, or reuse a [Hive agent] tab you already opened.`);
   }
-  const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null); if (!cur || cur.active) return;
-  controlledTabs.add(id);
-  const gid = hasNativeTabGroups() ? await ensureHiveTabGroup(id, cur.windowId) : null;
-  await markAgentTab(id, 'Hive Agent', { windowId: cur.windowId, grouped: gid != null, skipGroup: true }).catch(() => {});
+  touchAgentTab(id, taskId);
+  if (ensureGroup && hasNativeTabGroups()) {
+    const m = agentTabs.get(id);
+    const gid = await ensureHiveTabGroup(id);
+    if (gid != null && m && !m.grouped) { m.grouped = true; syncAgentTabs(); }
+  }
+  return id;
 }
 chrome.tabs?.onRemoved?.addListener?.((id) => {
   takenOverTabs.delete(id);
@@ -256,10 +261,8 @@ chrome.tabs?.onCreated?.addListener?.(async (t) => {
 });
 chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
   await loadAgentTabs();
-  if (takenOverTabs.has(id)) return;
+  if (!isActiveAgentTab(id)) return;
   const m = agentTabs.get(id);
-  const active = m ? !m.takenOver : controlledTabs.has(id);
-  if (!active) return;
   const statusHit = ch?.status === 'loading' || ch?.status === 'complete';
   const titleHit = typeof ch?.title === 'string' && !ch.title.startsWith('● ');
   const favHit = typeof ch?.favIconUrl === 'string' && ch.favIconUrl !== '' && !isHiveFaviconUrl(ch.favIconUrl);
@@ -277,19 +280,20 @@ chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
   await markAgentTab(id, m?.label || 'Hive Agent').catch(() => {});
 });
 async function markAgentTab(tabId, label, opts = {}) {
-  if (!tabId || takenOverTabs.has(tabId)) return;
-  const meta = agentTabs.get(tabId); if (meta?.takenOver) return;
+  if (!isActiveAgentTab(tabId)) return;
+  const meta = agentTabs.get(Number(tabId));
   const lbl = cleanLabel(label || meta?.label);
   let grouped = Boolean(opts.grouped && hasNativeTabGroups());
   if (hasNativeTabGroups() && !opts.skipGroup) grouped = (await ensureHiveTabGroup(tabId, opts.windowId)) != null;
-  if (takenOverTabs.has(tabId) || agentTabs.get(tabId)?.takenOver) return;
+  if (!isActiveAgentTab(tabId)) return;
   if (meta && meta.grouped !== grouped) { meta.grouped = grouped; syncAgentTabs(); }
+  const extIconUrl = agentIconUrl();
   if (chrome.scripting?.insertCSS) Promise.resolve(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' })).catch(() => {});
-  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped] })).catch(() => {});
+  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl] })).catch(() => {});
 }
 async function releaseAgentTab(tabId, { markTakenOver = true } = {}) {
   await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
-  controlledTabs.delete(id); lastMarkMeta.delete(id);
+  lastMarkMeta.delete(id);
   if (markTakenOver) takenOverTabs.add(id);
   const m = agentTabs.get(id);
   if (m) {
@@ -320,10 +324,10 @@ async function closeAllAgentTabs({ taskId = 0, includeKeepOpen = false } = {}) {
   return closed;
 }
 async function findReusableTab(url, label, taskId) {
-  const sameOwner = (m) => !m.takenOver && !m.keepOpen && (taskId > 0 ? m.taskId === taskId : (label !== 'Hive Agent' && m.label === label));
+  const sameOwner = (id, m) => isActiveAgentTab(id) && !m.keepOpen && (taskId > 0 ? m.taskId === taskId : (label !== 'Hive Agent' && m.label === label));
   const wantOrigin = urlOrigin(url), owned = [];
   for (const [id, meta] of [...agentTabs.entries()]) {
-    if (!sameOwner(meta)) continue;
+    if (!sameOwner(id, meta)) continue;
     const cur = await chrome.tabs.get(id).catch(() => null);
     if (!cur) { dropAgentTab(id); syncAgentTabs(); continue; }
     if (isOwnerActiveTab(cur)) continue;
@@ -368,11 +372,14 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
 const RUN = {
   browser_tabs: async () => {
     await loadAgentTabs();
-    return (await chrome.tabs.query({})).map((t) => { const m = agentTabs.get(t.id), tag = m && !m.takenOver ? ` [Hive agent: ${m.label}]` : ''; return `${t.id}${t.active ? ' (front)' : ''}${tag}: ${t.title} — ${t.url}`; }).join('\n');
+    return (await chrome.tabs.query({})).map((t) => {
+      const tag = isActiveAgentTab(t.id) ? ` [Hive agent: ${agentTabs.get(t.id).label}]` : ' [owner tab — open a new tab with browser_open(tab=0)]';
+      return `${t.id}${t.active ? ' (front)' : ''}${tag}: ${t.title} — ${t.url}`;
+    }).join('\n');
   },
   browser_open: async ({ url, tab, keep_open, _owner_label, _task_id, task_id, taskId }) => {
     await loadAgentTabs();
-    const label = cleanLabel(_owner_label), tid = Number(_task_id || task_id || taskId || 0) || 0, keepOpen = Boolean(keep_open);
+    const label = cleanLabel(_owner_label), tid = Number(_task_id || task_id || taskId || 0) || 0, keepOpen = Boolean(keep_open), reqTab = Number(tab) || 0;
     let openWinId, openGrouped = false;
     const bgCreate = async () => {
       const res = await createBackgroundTab(url, { label, taskId: tid, keepOpen });
@@ -380,14 +387,14 @@ const RUN = {
       return res.tab;
     };
     let t;
-    if (tab) {
+    if (reqTab) {
       try {
-        const cur = await chrome.tabs.get(tab).catch(() => null);
+        const cur = await chrome.tabs.get(reqTab).catch(() => null);
         // Never navigate the owner's active tab, taken-over tab, or unowned tab; open a fresh background tab instead.
-        if (cur && !isOwnerActiveTab(cur) && isActiveAgentTab(tab)) {
-          t = await chrome.tabs.update(tab, { url, active: false });
-          openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(tab)?.grouped);
-          trackAgentTab(tab, { label, taskId: tid, keepOpen: keepOpen || agentTabs.get(tab)?.keepOpen });
+        if (cur && !isOwnerActiveTab(cur) && isActiveAgentTab(reqTab)) {
+          t = await chrome.tabs.update(reqTab, { url, active: false });
+          openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(reqTab)?.grouped);
+          trackAgentTab(reqTab, { label, taskId: tid, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen });
         } else t = await bgCreate();
       } catch { t = await bgCreate(); }
     } else {
@@ -403,39 +410,49 @@ const RUN = {
     await markAgentTab(x.id, label, { windowId: x.windowId ?? openWinId, grouped: openGrouped });
     return `Tab ${x.id}: ${x.title}\n${x.url}`;
   },
-  browser_read: ({ tab }) => { touchAgentTab(tab); return inTab(tab, () => {
-    const sel = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=checkbox],[role=radio],[role=switch],[role=combobox],[role=option],[role=treeitem],[contenteditable=""],[contenteditable=true]';
-    for (const el of document.querySelectorAll('[data-hive]')) delete el.dataset.hive;
-    const els = [];
-    for (const el of document.querySelectorAll(sel)) {
-      const r = el.getBoundingClientRect(); if (!r.width || !r.height || getComputedStyle(el).visibility === 'hidden' || el.type === 'hidden') continue;
-      el.dataset.hive = els.length + 1;
-      const label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-      els.push(`[${els.length + 1}] ${el.tagName.toLowerCase()} ${JSON.stringify(label)}${el.tagName === 'A' ? ` → ${el.href.slice(0, 150)}` : el.type ? ` (${el.type})` : ''}`);
-    }
-    return `${document.title}\n${location.href}\n\n${(document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 30000)}\n\nElements:\n${els.join('\n')}`.slice(0, 60000);
-  }); },
-  browser_click: async ({ tab, i }) => { await ensureControlGroup(tab); return inTab(tab, (i) => {
-    const el = document.querySelector(`[data-hive="${i}"]`); if (!el) return `There's no element ${i} now: read the page again.`;
-    if (document.hasFocus()) el.scrollIntoView({ block: 'center' });
-    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
-    el.click(); return 'Clicked.';
-  }, [i]); },
-  browser_type: async ({ tab, i, text, enter }) => { await ensureControlGroup(tab); return inTab(tab, (i, text, enter) => {
-    const field = 'input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]', hit = document.querySelector(`[data-hive="${i}"]`);
-    if (!hit) return `There's no element ${i} now: read the page again.`;
-    const el = hit.matches(field) ? hit : hit.querySelector(field); if (!el) return `Element ${i} isn't a text field.`;
-    const shown = () => (el.isContentEditable ? (el.innerText ?? el.textContent ?? '') : (el.value ?? ''));
-    if (el.isContentEditable) {
-      if (document.hasFocus()) { el.focus({ preventScroll: true }); document.execCommand('selectAll'); document.execCommand(text ? 'insertText' : 'delete', false, text); }
-      else { el.textContent = text; el.dispatchEvent(typeof InputEvent === 'function' ? new InputEvent('input', { bubbles: true, inputType: text ? 'insertText' : 'deleteContentBackward', data: text || null }) : new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }
-    } else { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, text); el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })); el.dispatchEvent(new Event('change', { bubbles: true })); }
-    if (enter) { const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; }; const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit(); }
-    return `Typed. The field now shows ${JSON.stringify(shown().slice(0, 200))}.`;
-  }, [i, text, !!enter]); },
-  browser_type_password: async ({ tab, i, site, password, enter, credential_error }) => {
-    await ensureControlGroup(tab); if (credential_error) throw new Error(credential_error); if (typeof password !== 'string') throw new Error('No saved password was delivered.');
-    return inTab(tab, (i, site, password, enter) => {
+  browser_read: async ({ tab, _task_id, task_id, taskId }) => {
+    const id = await requireAgentTab(tab, 'browser_read', { taskId: Number(_task_id || task_id || taskId || 0) || 0 });
+    return inTab(id, () => {
+      const sel = 'a[href],button,input,textarea,select,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=checkbox],[role=radio],[role=switch],[role=combobox],[role=option],[role=treeitem],[contenteditable=""],[contenteditable=true]';
+      for (const el of document.querySelectorAll('[data-hive]')) delete el.dataset.hive;
+      const els = [];
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect(); if (!r.width || !r.height || getComputedStyle(el).visibility === 'hidden' || el.type === 'hidden') continue;
+        el.dataset.hive = els.length + 1;
+        const label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') || el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+        els.push(`[${els.length + 1}] ${el.tagName.toLowerCase()} ${JSON.stringify(label)}${el.tagName === 'A' ? ` → ${el.href.slice(0, 150)}` : el.type ? ` (${el.type})` : ''}`);
+      }
+      return `${document.title}\n${location.href}\n\n${(document.body?.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 30000)}\n\nElements:\n${els.join('\n')}`.slice(0, 60000);
+    });
+  },
+  browser_click: async ({ tab, i, _task_id, task_id, taskId }) => {
+    const id = await requireAgentTab(tab, 'browser_click', { taskId: Number(_task_id || task_id || taskId || 0) || 0 });
+    return inTab(id, (i) => {
+      const el = document.querySelector(`[data-hive="${i}"]`); if (!el) return `There's no element ${i} now: read the page again.`;
+      if (document.hasFocus()) el.scrollIntoView({ block: 'center' });
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+      el.click(); return 'Clicked.';
+    }, [i]);
+  },
+  browser_type: async ({ tab, i, text, enter, _task_id, task_id, taskId }) => {
+    const id = await requireAgentTab(tab, 'browser_type', { taskId: Number(_task_id || task_id || taskId || 0) || 0 });
+    return inTab(id, (i, text, enter) => {
+      const field = 'input:not([type=hidden]),textarea,[contenteditable=""],[contenteditable=true]', hit = document.querySelector(`[data-hive="${i}"]`);
+      if (!hit) return `There's no element ${i} now: read the page again.`;
+      const el = hit.matches(field) ? hit : hit.querySelector(field); if (!el) return `Element ${i} isn't a text field.`;
+      const shown = () => (el.isContentEditable ? (el.innerText ?? el.textContent ?? '') : (el.value ?? ''));
+      if (el.isContentEditable) {
+        if (document.hasFocus()) { el.focus({ preventScroll: true }); document.execCommand('selectAll'); document.execCommand(text ? 'insertText' : 'delete', false, text); }
+        else { el.textContent = text; el.dispatchEvent(typeof InputEvent === 'function' ? new InputEvent('input', { bubbles: true, inputType: text ? 'insertText' : 'deleteContentBackward', data: text || null }) : new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+      } else { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, text); el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+      if (enter) { const key = (type) => { const e = new KeyboardEvent(type, { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }); for (const k of ['keyCode', 'which']) Object.defineProperty(e, k, { get: () => 13 }); el.dispatchEvent(e); return e; }; const down = key('keydown'); key('keyup'); if (!down.defaultPrevented) el.form?.requestSubmit(); }
+      return `Typed. The field now shows ${JSON.stringify(shown().slice(0, 200))}.`;
+    }, [i, text, !!enter]);
+  },
+  browser_type_password: async ({ tab, i, site, password, enter, credential_error, _task_id, task_id, taskId }) => {
+    const id = await requireAgentTab(tab, 'browser_type_password', { taskId: Number(_task_id || task_id || taskId || 0) || 0 });
+    if (credential_error) throw new Error(credential_error); if (typeof password !== 'string') throw new Error('No saved password was delivered.');
+    return inTab(id, (i, site, password, enter) => {
       const psl2 = new Set(['co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'co.jp', 'ne.jp', 'or.jp', 'com.au', 'net.au', 'org.au', 'com.cn', 'com.br', 'co.in', 'co.nz', 'com.tw', 'com.hk', 'com.sg', 'co.kr', 'com.mx', 'com.za', 'co.za']);
       const norm = (h) => h.toLowerCase().replace(/^www\./, '');
       let exp; try { exp = norm(new URL(site.includes('://') ? site : `https://${site}`).hostname); } catch { throw new Error('Invalid login site.'); }
@@ -449,7 +466,11 @@ const RUN = {
       return 'Filled the saved password.';
     }, [i, site, password, !!enter]);
   },
-  browser_js: async ({ tab, code }) => { await ensureControlGroup(tab); const v = await runJs(tab, code); return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1); },
+  browser_js: async ({ tab, code, _task_id, task_id, taskId }) => {
+    const id = await requireAgentTab(tab, 'browser_js', { taskId: Number(_task_id || task_id || taskId || 0) || 0 });
+    const v = await runJs(id, code);
+    return v === undefined ? 'Done (no value).' : typeof v === 'string' ? v : JSON.stringify(v, null, 1);
+  },
   browser_screenshot: async ({ tab }) => { touchAgentTab(tab); const t = await chrome.tabs.get(tab); return { text: `${t.title}\n${t.url}`, images: [await captureVisible(t, true)] }; },
   browser_verify: async ({ tab, checks, wait_ms } = {}) => {
     if (tab) touchAgentTab(tab);
@@ -463,10 +484,10 @@ const RUN = {
     return { ...summary, screenshot, text: JSON.stringify(summary), ...(screenshot ? { images: [screenshot] } : {}) };
   },
   browser_close: async ({ tab }) => {
-    await loadAgentTabs();
-    const cur = await chrome.tabs.get(tab).catch(() => null);
-    if (cur && (isOwnerActiveTab(cur) || !isActiveAgentTab(tab))) throw new Error(`Refused to close owner tab ${tab}; agents may only close background tabs they opened.`);
-    await chrome.tabs.remove(tab); if (dropAgentTab(tab)) syncAgentTabs();
+    const id = await requireAgentTab(tab, 'browser_close', { ensureGroup: false });
+    const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null);
+    if (cur && isOwnerActiveTab(cur)) throw new Error(`Refused to close active tab ${id}: the owner is currently viewing it.`);
+    await chrome.tabs.remove(id); if (dropAgentTab(id)) syncAgentTabs();
     return 'Closed.';
   },
 };
@@ -681,10 +702,7 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => 
 const pageJs = async ({ tabId, frameId, url }) => {
   if (frameId) return;
   await loadAgentTabs();
-  if (!takenOverTabs.has(tabId)) {
-    const m = agentTabs.get(tabId);
-    if ((m && !m.takenOver) || (!m && controlledTabs.has(tabId))) markAgentTab(tabId, m?.label || 'Hive Agent').catch(() => {});
-  }
+  if (isActiveAgentTab(tabId)) markAgentTab(tabId, agentTabs.get(tabId)?.label || 'Hive Agent').catch(() => {});
   for (const { js } of await pageCode(url)) if (js) runJs(tabId, js).catch((e) => console.warn('Hive rule:', e.message));
 };
 chrome.webNavigation.onCompleted.addListener(pageJs);

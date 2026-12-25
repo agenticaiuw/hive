@@ -248,6 +248,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let r = Self(dir);
             r.git(&["init", "-q"]);
+            r.git(&["config", "core.autocrlf", "false"]);
             if init_commit {
                 std::fs::write(r.0.join(".gitignore"), "*.log\n").unwrap();
                 std::fs::write(r.0.join("app.txt"), "original\n").unwrap();

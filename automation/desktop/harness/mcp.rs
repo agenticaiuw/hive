@@ -165,7 +165,11 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             other => Err(format!("Unknown device action '{other}' (use list|call).")),
         },
         "sessions" => match text("action").trim() {
-            "" | "list" => ok(serde_json::to_string(&hive("GET", "/api/sessions", None)?).unwrap_or_default()),
+            "" | "list" => {
+                let (_, _, sess_id, _) = resolve_ctx();
+                let path = if sess_id.is_empty() { "/api/sessions".into() } else { format!("/api/sessions?session={}", urlencode(&sess_id)) };
+                ok(serde_json::to_string(&hive("GET", &path, None)?).unwrap_or_default())
+            }
             "message" => {
                 let tid = id("task")?;
                 hive("POST", &format!("/api/tasks/{tid}/message"), Some(&json!({"text":format!("[from {}]: {}", me.name, text("text"))})))?;
@@ -883,6 +887,60 @@ fn handle_http_conn(mut stream: std::net::TcpStream, hive: Hive) {
     }
 }
 
+fn is_win_abs_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')) || s.starts_with("\\\\")
+}
+
+fn local_outcome_image_path(raw_url: &str) -> Option<String> {
+    let norm = |s: &str| s.strip_prefix('/').filter(|r| is_win_abs_path(r)).unwrap_or(s).replace("%20", " ");
+    if let Some(s) = raw_url.strip_prefix("file://").map(|s| s.strip_prefix("localhost").filter(|r| r.starts_with('/')).unwrap_or(s)).or_else(|| raw_url.strip_prefix("hive://")) {
+        Some(norm(s))
+    } else if let Some(s) = raw_url.strip_prefix("/api/files").or_else(|| raw_url.strip_prefix("api/files")) {
+        let c = s.strip_prefix('/').filter(|r| is_win_abs_path(r)).unwrap_or(s);
+        let is_unix = ["/Users/", "/home/", "/var/", "/tmp/", "/private/"].iter().any(|p| c.starts_with(p));
+        (is_unix || is_win_abs_path(c)).then(|| c.replace("%20", " "))
+    } else if (raw_url.starts_with('/') && !raw_url.starts_with("/api/")) || is_win_abs_path(raw_url) {
+        Some(raw_url.replace("%20", " "))
+    } else { None }
+}
+
+fn upload_local_outcome_images(outcome: &str, hive: Hive) -> String {
+    if !outcome.contains("![") { return outcome.to_string(); }
+    let mut out = String::with_capacity(outcome.len());
+    let mut rest = outcome;
+    while let Some(start) = rest.find("![") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(mid) = after.find("](") else { out.push_str(&rest[start..]); return out; };
+        let (cap, url_part) = (&after[..mid], &after[mid + 2..]);
+        let Some(end) = url_part.find(')') else { out.push_str(&rest[start..]); return out; };
+        let raw_url = url_part[..end].trim();
+        let mut rewritten = raw_url.to_string();
+        if let Some(lp) = local_outcome_image_path(raw_url) {
+            let p = std::path::Path::new(&lp);
+            let is_img = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"));
+            if is_img && p.is_file() {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if !bytes.is_empty() && bytes.len() <= 15 * 1024 * 1024 {
+                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png");
+                        let safe: String = fname.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
+                        if let Ok(res) = hive("POST", &format!("/api/files?node={}&name={safe}", crate::os::KIND), Some(&json!({"data": hive_protocol::b64::encode(&bytes)}))) {
+                            if let Some(fid) = res["path"].as_str().and_then(|s| s.rsplit(['/', '\\']).next()).and_then(|f| f.split_once('-')).and_then(|(n, _)| n.parse::<i64>().ok()) {
+                                rewritten = format!("/api/files/{fid}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(&format!("![{cap}]({rewritten})"));
+        rest = &url_part[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,7 +957,7 @@ mod tests {
                 "/api/tasks" => if b.is_some_and(|v| v["tasks"].is_array()) { json!({"id":12,"ids":[12,13],"tasks":[{"id":12,"title":"A"},{"id":13,"title":"B"}]}) } else { json!({"id":12}) },
                 "/api/tasks/12" => json!({"task":{"id":12,"status":"needs","title":"Fix","why":"no key","need":"add"},"log":[{"who":"owner","text":"old"}]}),
                 p if p.starts_with("/api/tasks?") => json!([{"id":12,"status":"working","title":"Fix"}]),
-                "/api/sessions" => json!([{"id":12,"title":"Fix","mode":"direct"}]),
+                p if p == "/api/sessions" || p.starts_with("/api/sessions?") => json!([{"id":12,"title":"Fix","mode":"direct"}]),
                 "/api/tasks/12/message" => json!({"ok":true}),
                 "/api/tasks/12/progress" => json!({"ok":true}),
                 "/api/rules" => json!({"id":9}),
@@ -1285,52 +1343,18 @@ mod tests {
             assert!(p.starts_with("/api/files?") && p.contains("shot.png") && b.unwrap()["data"].as_str().is_some_and(|s| !s.is_empty()));
             Ok(json!({"path": "/var/lib/hive/files/9001-shot.png"}))
         };
-        let md = format!("Done.\n![A](file://{})\n![B](/api/files{})\n![C](/api/files/77)", img.display(), img.display());
+        let md = format!("Done.\n![A](file://{})\n![B](/api/files{})\n![C](/api/files/77)\n![D]({})", img.display(), img.display(), img.display());
         let out = upload_local_outcome_images(&md, &hive);
-        assert_eq!(out, "Done.\n![A](/api/files/9001)\n![B](/api/files/9001)\n![C](/api/files/77)");
+        assert_eq!(out, "Done.\n![A](/api/files/9001)\n![B](/api/files/9001)\n![C](/api/files/77)\n![D](/api/files/9001)");
+        assert_eq!(local_outcome_image_path(r"/api/filesC:\Users\you\shot.png").as_deref(), Some(r"C:\Users\you\shot.png"));
+        assert_eq!(local_outcome_image_path("/api/files/C:/Users/you/shot.png").as_deref(), Some("C:/Users/you/shot.png"));
+        assert_eq!(local_outcome_image_path(r"/api/files/C:\Users\you\shot.png").as_deref(), Some(r"C:\Users\you\shot.png"));
+        assert_eq!(local_outcome_image_path("/api/files/home/you/my%20shot.png").as_deref(), Some("/home/you/my shot.png"));
+        assert_eq!(local_outcome_image_path("file:///C:/Users/you/shot.png").as_deref(), Some("C:/Users/you/shot.png"));
+        assert_eq!(local_outcome_image_path(r"file://C:\Users\you\shot.png").as_deref(), Some(r"C:\Users\you\shot.png"));
+        assert_eq!(local_outcome_image_path(r"C:\Users\you\shot.png").as_deref(), Some(r"C:\Users\you\shot.png"));
+        assert_eq!(local_outcome_image_path("/api/files/77"), None);
+        assert_eq!(local_outcome_image_path("https://example.com/a.png"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-fn upload_local_outcome_images(outcome: &str, hive: &dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>) -> String {
-    if !outcome.contains("![") { return outcome.to_string(); }
-    let mut out = String::with_capacity(outcome.len());
-    let mut rest = outcome;
-    while let Some(start) = rest.find("![") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(mid) = after.find("](") else { out.push_str(&rest[start..]); return out; };
-        let (cap, url_part) = (&after[..mid], &after[mid + 2..]);
-        let Some(end) = url_part.find(')') else { out.push_str(&rest[start..]); return out; };
-        let raw_url = url_part[..end].trim();
-        let local_cand: Option<String> = if let Some(s) = raw_url.strip_prefix("file://").or_else(|| raw_url.strip_prefix("hive://")) {
-            Some(s.replace("%20", " "))
-        } else if let Some(s) = raw_url.strip_prefix("/api/files").or_else(|| raw_url.strip_prefix("api/files")) {
-            (s.starts_with("/Users/") || s.starts_with("/var/") || s.starts_with("/tmp/") || s.starts_with("/private/")).then(|| s.replace("%20", " "))
-        } else if raw_url.starts_with('/') && !raw_url.starts_with("/api/") {
-            Some(raw_url.replace("%20", " "))
-        } else { None };
-        let mut rewritten = raw_url.to_string();
-        if let Some(lp) = local_cand {
-            let p = std::path::Path::new(&lp);
-            let is_img = p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"));
-            if is_img && p.is_file() {
-                if let Ok(bytes) = std::fs::read(p) {
-                    if !bytes.is_empty() && bytes.len() <= 15 * 1024 * 1024 {
-                        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png");
-                        let safe: String = fname.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect();
-                        if let Ok(res) = hive("POST", &format!("/api/files?node={}&name={safe}", crate::os::KIND), Some(&json!({"data": hive_protocol::b64::encode(&bytes)}))) {
-                            if let Some(fid) = res["path"].as_str().and_then(|s| s.rsplit('/').next()).and_then(|f| f.split_once('-')).and_then(|(n, _)| n.parse::<i64>().ok()) {
-                                rewritten = format!("/api/files/{fid}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out.push_str(&format!("![{cap}]({rewritten})"));
-        rest = &url_part[end + 1..];
-    }
-    out.push_str(rest);
-    out
 }

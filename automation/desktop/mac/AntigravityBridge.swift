@@ -37,33 +37,31 @@ enum AntigravityBridge {
         }
     }
 
+    private static func hasOnScreenWindow(pid: pid_t) -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        return list.contains { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0 }
+    }
+
     static func deliverPrompt(agentName: String, text: String, fallbackTitle: String) -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let sid = desktopSessionId(from: agentName) else { return false }
         let expected = cachedTitle(for: sid) ?? fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !expected.isEmpty, titlesMatch(windowTitle: expected, expected: expected), AXIsProcessTrusted(),
-              let agy = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first(where: { !$0.isTerminated }) else { return false }
+              let agy = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first(where: { !$0.isTerminated }),
+              hasOnScreenWindow(pid: agy.processIdentifier) else { return false }
+        let appEl = AXUIElementCreateApplication(agy.processIdentifier)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        // Only focus Antigravity if the exact matching conversation window is already open on the current Space (never swipe Spaces or hijack focus).
+        guard let preWin = allWindows(appEl).first(where: { titlesMatch(windowTitle: axStr($0, kAXTitleAttribute), expected: expected) }) else { return false }
         let prevApp = NSWorkspace.shared.frontmostApplication
         let abort: () -> Bool = {
             if let p = prevApp, !p.isTerminated, p.processIdentifier != agy.processIdentifier { p.activate(options: [.activateAllWindows]) }
             return false
         }
-        agy.unhide(); agy.activate(options: [.activateAllWindows])
-        let appEl = AXUIElementCreateApplication(agy.processIdentifier)
-        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        Thread.sleep(forTimeInterval: 0.12)
+        agy.activate(options: [.activateAllWindows])
+        _ = AXUIElementPerformAction(preWin, kAXRaiseAction as CFString)
+        Thread.sleep(forTimeInterval: 0.08)
 
-        var targetWin = allWindows(appEl).first { titlesMatch(windowTitle: axStr($0, kAXTitleAttribute), expected: expected) }
-        if let w = targetWin { _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString); Thread.sleep(forTimeInterval: 0.05) }
-        else if let win = frontWindow(appEl) {
-            if titlesMatch(windowTitle: axStr(win, kAXTitleAttribute), expected: expected) { targetWin = win }
-            else if let item = findSidebarItem(in: win, expected: expected), pressElement(item) {
-                for _ in 0..<10 {
-                    Thread.sleep(forTimeInterval: 0.08)
-                    if let fw = frontWindow(appEl), titlesMatch(windowTitle: axStr(fw, kAXTitleAttribute), expected: expected) { targetWin = fw; break }
-                }
-            }
-        }
-        guard let win = targetWin, titlesMatch(windowTitle: axStr(win, kAXTitleAttribute), expected: expected),
+        guard let win = allWindows(appEl).first(where: { titlesMatch(windowTitle: axStr($0, kAXTitleAttribute), expected: expected) }),
               let input = findPromptInput(in: win) else { return abort() }
         AXUIElementSetAttributeValue(input, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementPerformAction(input, kAXPressAction as CFString)
@@ -105,21 +103,6 @@ enum AntigravityBridge {
             if visit(el) { return }
             if d < maxDepth, let kids = axAttr(el, kAXChildrenAttribute) as? [AXUIElement] { for k in kids where q.count < maxNodes { q.append((k, d + 1)) } }
         }
-    }
-    private static func findSidebarItem(in win: AXUIElement, expected: String) -> AXUIElement? {
-        let roles: Set<String> = ["AXButton", "AXStaticText", "AXRow", "AXGroup", "AXLink"]; var found: AXUIElement?
-        walkAX(win, maxDepth: 16, maxNodes: 800) { el in
-            guard roles.contains(axStr(el, kAXRoleAttribute)) else { return false }
-            let labels = [axStr(el, kAXTitleAttribute), axStr(el, kAXDescriptionAttribute), axStr(el, kAXValueAttribute)]
-            if labels.contains(where: { titlesMatch(windowTitle: $0, expected: expected) }) { found = el; return true }
-            return false
-        }
-        return found
-    }
-    private static func pressElement(_ el: AXUIElement) -> Bool {
-        var cur: AXUIElement? = el
-        for _ in 0..<5 { guard let c = cur else { return false }; if AXUIElementPerformAction(c, kAXPressAction as CFString) == .success { return true }; cur = axEl(c, kAXParentAttribute) }
-        return false
     }
     private static func findPromptInput(in win: AXUIElement) -> AXUIElement? {
         var ask: [(AXUIElement, CGFloat)] = [], areas: [(AXUIElement, CGFloat)] = []

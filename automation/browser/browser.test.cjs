@@ -65,6 +65,7 @@ test('background browser_type, browser_type_password, and iframe runJs never ste
       dispatchEvent: (ev) => { events.push(ev.type); return true; },
     };
     const h = workerCtx({
+      storage: { local: { get: async () => ({ hiveAgentTabs: [[1, { label: 'Agent' }]] }), set: async () => {} } },
       scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, {
         document: {
           hasFocus: () => focused, querySelector: () => el,
@@ -265,6 +266,7 @@ test('browser_type_password matches www and apex subdomains safely, rejects spoo
     }
     const input = new FakeInput();
     const h = workerCtx({
+      storage: { local: { get: async () => ({ hiveAgentTabs: [[1, { label: 'Agent' }]] }), set: async () => {} } },
       scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { protocol: 'https:', hostname }, document: { querySelector: () => input }, HTMLInputElement: FakeInput, Event: class { constructor(type) { this.type = type; } }, InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } }, KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } } })(...args) }] },
     }).RUN;
     const msg = await h.browser_type_password({ tab: 1, i: 3, site, password: 's3cr3t', enter });
@@ -338,7 +340,7 @@ test('popup composer embeds Image 1 chips inline in #text and persists/restores 
   assert.deepEqual([p2.comp.readText(), stored.popupDraft], ['', undefined]);
 });
 
-function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows } = {}) {
+function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '' } = {}) {
   const src = code('worker.js');
   const start = src.indexOf('const agentTabs = new Map();'), end = src.indexOf('\nasync function run(', start);
   assert.ok(start >= 0 && end > start);
@@ -398,22 +400,27 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
       onRemoved: { addListener: (fn) => { listeners.groupRemoved = fn; } },
     };
   }
+  const inTabCalls = [], runJsCalls = [];
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
     {
       api, ...hivePageFns,
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
+        ...(runtimeOrigin ? { runtime: { getURL: (p) => `${runtimeOrigin}/${p}` } } : {}),
         storage, windows: windowsApi, tabs: tabsApi, ...(tabGroupsApi ? { tabGroups: tabGroupsApi } : {}),
         scripting: {
           insertCSS: async (opts) => { cssCalls.push(opts); },
           executeScript: async (opts) => { scriptCalls.push(opts); return [{ result: 'ok' }]; },
         },
       },
-      loaded: async (id) => tabs.get(id), verifyInPage: () => {}, inTab: async () => 'ok', runJs: async () => 'ok', captureVisible: async () => null,
+      loaded: async (id) => tabs.get(id), verifyInPage: () => {},
+      inTab: async (tab, ...rest) => { inTabCalls.push([tab, rest.length]); return 'ok'; },
+      runJs: async (tab, codeStr) => { runJsCalls.push([tab, codeStr]); return 'ok'; },
+      captureVisible: async () => null,
     },
   );
-  return { ctx, tabs, windowsMap, groups, tabCreated, updated, removed, moved, groupCalls, groupUpdates, ungroupCalls, winCreated, winUpdated, winRemoved, badges, badgeColors, scriptCalls, cssCalls, listeners, sessionStore, localStore };
+  return { ctx, tabs, windowsMap, groups, tabCreated, updated, removed, moved, groupCalls, groupUpdates, ungroupCalls, winCreated, winUpdated, winRemoved, badges, badgeColors, scriptCalls, cssCalls, inTabCalls, runJsCalls, listeners, sessionStore, localStore };
 }
 
 test('browser_open never hijacks owner active/unowned tabs, uses obsidian blue badges (zero yellow), and browser_close protects owner tabs', async () => {
@@ -429,11 +436,14 @@ test('browser_open never hijacks owner active/unowned tabs, uses obsidian blue b
   const out2 = await ctx.RUN.browser_open({ url: 'https://example.org', tab: 102, _owner_label: 'Grant Scout' });
   assert.match(out2, /^Tab 201:/); assert.equal(tabs.get(102).url, 'https://docs.example.com'); assert.ok(badges.includes('2'));
   const tabList = await ctx.RUN.browser_tabs();
-  assert.match(tabList, /200 \[Hive agent: Index My Life\]:/); assert.match(tabList, /201 \[Hive agent: Grant Scout\]:/); assert.doesNotMatch(tabList, /101.*Hive agent/);
+  assert.match(tabList, /200 \[Hive agent: Index My Life\]:/); assert.match(tabList, /201 \[Hive agent: Grant Scout\]:/);
+  assert.match(tabList, /101 \(front\) \[owner tab — open a new tab with browser_open\(tab=0\)\]:/);
+  assert.match(tabList, /102 \[owner tab — open a new tab with browser_open\(tab=0\)\]:/);
+  assert.doesNotMatch(tabList, /101.*Hive agent/);
   const out3 = await ctx.RUN.browser_open({ url: 'https://www.youtube.com/feed/subscriptions', tab: 200, _owner_label: 'Index My Life' });
   assert.match(out3, /^Tab 200:/); assert.equal(updated.length, 1); assert.deepEqual([updated[0][0], updated[0][1].active], [200, false]);
-  await assert.rejects(() => ctx.RUN.browser_close({ tab: 101 }), /Refused to close owner tab/);
-  await assert.rejects(() => ctx.RUN.browser_close({ tab: 102 }), /Refused to close owner tab/);
+  await assert.rejects(() => ctx.RUN.browser_close({ tab: 101 }), /Refused to run browser_close on tab 101/);
+  await assert.rejects(() => ctx.RUN.browser_close({ tab: 102 }), /Refused to run browser_close on tab 102/);
   assert.equal(await ctx.RUN.browser_close({ tab: 200 }), 'Closed.');
   assert.deepEqual(removed, [200]); assert.equal(badges[badges.length - 1], '1');
   assert.doesNotMatch(code('popup.html'), /Save to Ideas|Idea Space/);
@@ -576,7 +586,7 @@ test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on ta
   await h.ctx.RUN.browser_open({ url: 'https://hub.example/tasks', tab: 0, _owner_label: 'Grant Scout Daily' });
   const discordId = 201, keepId = 202, labelOnlyId = 203;
   assert.equal(await h.ctx.takeoverAgentTab(discordId), true); assert.equal(h.ctx.agentTabs.get(discordId).takenOver, true);
-  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: discordId }), /Refused to close owner tab/);
+  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: discordId }), /Refused to run browser_close on tab 201/);
   const scriptsBeforeTakeoverUpdate = h.scriptCalls.length;
   await h.listeners.updated(discordId, { status: 'complete', title: 'Discord' });
   assert.equal(h.scriptCalls.length, scriptsBeforeTakeoverUpdate, 'taken-over tab must never be re-badged');
@@ -602,10 +612,10 @@ test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on ta
   h2.tabs.get(keepId).active = true; assert.equal(await h2.ctx.closeAgentTabByUser(keepId), true); assert.equal(h2.tabs.has(keepId), false);
 });
 
-test('Chrome/Chromium native tabGroups groups multiple agent tabs and controlled background tabs into one blue Hive group without [Hive] title spam', async () => {
+test('Chrome/Chromium native tabGroups groups agent tabs into one blue Hive group and strictly refuses pre-existing owner tabs', async () => {
   const manifest = JSON.parse(code('manifest.json'));
   assert.ok(manifest.permissions.includes('tabGroups'), 'manifest.json must request tabGroups permission');
-  const h = makeAgentTabHarness({ nativeTabGroups: true });
+  const h = makeAgentTabHarness({ nativeTabGroups: true, runtimeOrigin: 'chrome-extension://hive-ext-id' });
   // Open two agent tabs (concurrently, one standalone with label + one external harness without label) -> share ONE blue "Hive" tab group and identical badgeAgentPage indicator.
   await Promise.all([
     h.ctx.RUN.browser_open({ url: 'https://alpha.example', tab: 0, _owner_label: 'Research', _task_id: 11 }),
@@ -617,23 +627,28 @@ test('Chrome/Chromium native tabGroups groups multiple agent tabs and controlled
   assert.equal(h.tabs.get(200).groupId, gid); assert.equal(h.tabs.get(201).groupId, gid);
   assert.ok(h.groupUpdates.some(([id, p]) => id === gid && p.title === 'Hive' && p.color === 'blue' && p.collapsed === false));
   const badgeCalls = h.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
-  assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === true), 'natively grouped tabs must pass grouped=true to badgeAgentPage');
-  // Even on grouped Chrome tabs, SPA title/favicon updates re-apply the consistent Hive indicator.
+  assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === true && c.args[3] === 'chrome-extension://hive-ext-id/agent-icon.png'), 'natively grouped tabs must pass grouped=true and CSP-proof agent-icon.png URL to badgeAgentPage');
+  // Even on grouped Chrome tabs, SPA title/favicon updates re-apply the consistent Hive indicator while ignoring agent-icon.png to avoid loops.
   const preSpa = h.scriptCalls.length;
+  await h.listeners.updated(200, { favIconUrl: 'chrome-extension://hive-ext-id/agent-icon.png' });
+  assert.equal(h.scriptCalls.length, preSpa, 'agent-icon.png favIconUrl must not trigger re-badge loop');
   await h.listeners.updated(200, { title: 'History / X' });
   await h.listeners.updated(200, { favIconUrl: 'https://social.example/favicon.ico' });
   assert.equal(h.scriptCalls.length, preSpa + 2);
-  // Controlling an existing background tab (102) groups it into the same blue Hive group without making it closable; active owner tab (101) is untouched.
-  await h.ctx.RUN.browser_click({ tab: 102, i: 1 });
-  assert.equal(h.tabs.get(102).groupId, gid);
+  // Pre-existing owner tabs (both background 102 and active 101) are strictly refused — never clicked, read, scripted, badged, grouped, or closed.
+  const preRefuseScripts = h.scriptCalls.length;
+  await assert.rejects(() => h.ctx.RUN.browser_click({ tab: 102, i: 1 }), /Refused to run browser_click on tab 102.*opened by the owner/);
+  await assert.rejects(() => h.ctx.RUN.browser_js({ tab: 101, code: '1+1' }), /Refused to run browser_js on tab 101.*opened by the owner/);
+  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: 102 }), /Refused to run browser_close on tab 102.*opened by the owner/);
+  assert.equal(h.tabs.get(102).groupId, undefined, 'background owner tab must never be pulled into Hive group');
+  assert.equal(h.tabs.get(101).groupId, undefined, 'active owner tab must never be pulled into Hive group');
+  assert.equal(h.scriptCalls.length, preRefuseScripts, 'refused owner tabs must never be badged');
   assert.equal(h.groups.size, 1);
-  await h.ctx.RUN.browser_js({ tab: 101, code: '1+1' });
-  assert.equal(h.tabs.get(101).groupId, undefined, 'active owner tab must not be pulled into Hive group');
-  await assert.rejects(() => h.ctx.RUN.browser_close({ tab: 102 }), /Refused to close owner tab/);
-  // Taking over an agent tab ungroups it cleanly.
+  // Taking over an agent tab ungroups it cleanly and immediately revokes agent access.
   await h.ctx.takeoverAgentTab(201);
   assert.deepEqual(plain(h.ungroupCalls), [[201]]);
   assert.equal(h.tabs.get(201).groupId, -1);
+  await assert.rejects(() => h.ctx.RUN.browser_read({ tab: 201 }), /Refused to run browser_read on tab 201/);
   // Auto-close via closeAllAgentTabs closes remaining agent tab 200, keeps taken-over 201, and clears group tracking.
   const closed = await h.ctx.closeAllAgentTabs();
   assert.deepEqual(plain(closed), [200]);
@@ -696,7 +711,7 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   assert.ok(doc.getElementById('__hive_agent_viewport_frame') && doc.getElementById('__hive_agent_top_bar') && doc.getElementById('__hive_agent_tab_badge'));
   // Active tab in ANY window is protected from overwrite/close; inactive agent tab updates & closes cleanly.
   fs.tabs.get(200).active = true;
-  await assert.rejects(() => fs.ctx.RUN.browser_close({ tab: 200 }), /Refused to close owner tab/);
+  await assert.rejects(() => fs.ctx.RUN.browser_close({ tab: 200 }), /Refused to close active tab 200/);
   fs.tabs.get(200).active = false;
   await fs.ctx.RUN.browser_open({ url: 'https://first.example/page2', tab: 200, _owner_label: 'Scout', _task_id: 21 });
   assert.equal(fs.tabs.get(200).url, 'https://first.example/page2');
@@ -902,4 +917,117 @@ test('popup persists Ask Hive direct replies across close/reopen with clickable 
   const html = code('popup.html'), js = code('popup.js');
   assert.ok(html.includes('id="askBox"') && html.includes('id="askBody"') && html.includes('id="askDismiss"'), 'popup.html must provide persistent Latest answer card with dismiss button');
   assert.ok(js.includes("LAST_ASK_KEY = 'popupLastAsk'") && js.includes('syncLastAsk(prevAsk, true)') && js.includes('renderLastAsk(') && js.includes("a.target = '_blank'"), 'popup.js must persist, resume, and render clickable direct Ask Hive replies across popup close/reopen');
+});
+
+test('strict agent-only tab ownership refuses all interaction/read/close tools on pre-existing owner tabs (active & background) and allows them on agent-opened tabs', async () => {
+  const workerCode = code('worker.js');
+  assert.ok(!workerCode.includes('controlledTabs') && !workerCode.includes('ensureControlGroup'), 'controlledTabs and ensureControlGroup must be completely removed');
+  assert.ok(workerCode.includes('requireAgentTab'), 'worker.js must enforce requireAgentTab');
+  for (const nativeTabGroups of [false, true]) {
+    const h = makeAgentTabHarness({ nativeTabGroups, runtimeOrigin: nativeTabGroups ? 'chrome-extension://ext1' : 'safari-web-extension://ext2' });
+    // Pre-existing owner tabs: active (101) AND background (102).
+    for (const ownerTab of [101, 102]) {
+      await assert.rejects(() => h.ctx.RUN.browser_read({ tab: ownerTab }), new RegExp(`Refused to run browser_read on tab ${ownerTab}: that tab was opened by the owner`));
+      await assert.rejects(() => h.ctx.RUN.browser_click({ tab: ownerTab, i: 1 }), new RegExp(`Refused to run browser_click on tab ${ownerTab}: that tab was opened by the owner`));
+      await assert.rejects(() => h.ctx.RUN.browser_type({ tab: ownerTab, i: 1, text: 'hi', enter: false }), new RegExp(`Refused to run browser_type on tab ${ownerTab}: that tab was opened by the owner`));
+      await assert.rejects(() => h.ctx.RUN.browser_type_password({ tab: ownerTab, i: 1, site: 'example.com', password: 'pw', enter: false }), new RegExp(`Refused to run browser_type_password on tab ${ownerTab}: that tab was opened by the owner`));
+      await assert.rejects(() => h.ctx.RUN.browser_js({ tab: ownerTab, code: 'document.title' }), new RegExp(`Refused to run browser_js on tab ${ownerTab}: that tab was opened by the owner`));
+      await assert.rejects(() => h.ctx.RUN.browser_close({ tab: ownerTab }), new RegExp(`Refused to run browser_close on tab ${ownerTab}: that tab was opened by the owner`));
+    }
+    assert.deepEqual([h.inTabCalls.length, h.runJsCalls.length, h.scriptCalls.length, h.groupCalls.length, h.updated.length, h.removed.length], [0, 0, 0, 0, 0, 0], 'refused calls must never execute scripts, badge, group, update, or remove owner tabs');
+    assert.equal(h.tabs.get(101).groupId, undefined); assert.equal(h.tabs.get(102).groupId, undefined);
+    // tabs.onUpdated on unowned owner tabs never badges or groups them.
+    await h.listeners.updated(101, { status: 'complete', title: 'Owner Active' });
+    await h.listeners.updated(102, { status: 'complete', title: 'Owner Background' });
+    assert.deepEqual([h.scriptCalls.length, h.groupCalls.length], [0, 0]);
+    // browser_open with an owner tab ID opens a brand-new background tab instead of navigating the owner's tab.
+    const opened = await h.ctx.RUN.browser_open({ url: 'https://billing.example/dashboard', tab: 102, _owner_label: 'Billing Check', _task_id: 55 });
+    assert.match(opened, /^Tab 200:/);
+    assert.equal(h.tabs.get(102).url, 'https://docs.example.com', 'owner background tab URL must remain untouched');
+    assert.equal(h.tabs.get(101).url, 'https://www.youtube.com/watch?v=abc', 'owner active tab URL must remain untouched');
+    assert.equal(h.updated.length, 0);
+    // Subsequent browser_read / browser_click / browser_type / browser_type_password / browser_js / browser_close ALL succeed on the new agent-owned tab 200.
+    assert.equal(await h.ctx.RUN.browser_read({ tab: 200 }), 'ok');
+    assert.equal(await h.ctx.RUN.browser_click({ tab: 200, i: 1 }), 'ok');
+    assert.equal(await h.ctx.RUN.browser_type({ tab: 200, i: 2, text: 'hello', enter: false }), 'ok');
+    assert.equal(await h.ctx.RUN.browser_type_password({ tab: 200, i: 3, site: 'billing.example', password: 'pw', enter: false }), 'ok');
+    assert.equal(await h.ctx.RUN.browser_js({ tab: 200, code: '1+1' }), 'ok');
+    assert.deepEqual([h.inTabCalls.length, h.runJsCalls.length], [4, 1]);
+    assert.equal(await h.ctx.RUN.browser_close({ tab: 200 }), 'Closed.');
+    assert.deepEqual(h.removed, [200]);
+  }
+});
+
+test('CSP-proof agent-icon.png favicon works across strict-CSP sites & Safari, falls back to SVG, neutralizes all icon links, and restores on Take over', async () => {
+  const manifest = JSON.parse(code('manifest.json'));
+  assert.ok(
+    Array.isArray(manifest.web_accessible_resources)
+      && manifest.web_accessible_resources.some((r) => Array.isArray(r.resources) && r.resources.includes('agent-icon.png') && Array.isArray(r.matches) && r.matches.includes('<all_urls>')),
+    'manifest.json must expose agent-icon.png in web_accessible_resources for <all_urls>',
+  );
+  const png = readFileSync(`${__dirname}/agent-icon.png`);
+  assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'agent-icon.png must be a valid PNG');
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [64, 64], 'agent-icon.png must be 64x64');
+
+  const h = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://00000000-1111-2222-3333-444444444444' });
+  const safariIconUrl = 'safari-web-extension://00000000-1111-2222-3333-444444444444/agent-icon.png';
+  assert.equal(h.ctx.isHiveFaviconUrl(safariIconUrl), true);
+  assert.equal(h.ctx.isHiveFaviconUrl('chrome-extension://abcdefghijklmnop/agent-icon.png'), true);
+  assert.equal(h.ctx.isHiveFaviconUrl(h.ctx.HIVE_FAVICON_HREF), true);
+  assert.equal(h.ctx.isHiveFaviconUrl('https://billing.example/favicon.ico'), false);
+
+  await h.ctx.RUN.browser_open({ url: 'https://billing.example/home', tab: 0, _owner_label: 'Stripe CSP', _task_id: 88 });
+  const badgeCall = h.scriptCalls.find((c) => c.target?.tabId === 200 && c.func?.name === 'badgeAgentPage');
+  assert.ok(badgeCall && badgeCall.args[3] === safariIconUrl, 'markAgentTab must pass runtime.getURL("agent-icon.png") as 4th arg');
+  // tabs.onUpdated must ignore safari-web-extension://.../agent-icon.png to prevent infinite loops.
+  const preLoop = h.scriptCalls.length;
+  await h.listeners.updated(200, { favIconUrl: safariIconUrl });
+  assert.equal(h.scriptCalls.length, preLoop);
+
+  const mk = (tag) => {
+    const attrs = {};
+    return {
+      tagName: String(tag).toUpperCase(), id: '', className: '', textContent: '', childNodes: [], parentNode: null,
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; }, removeAttribute(k) { delete attrs[k]; },
+      append(...kids) { for (const k of kids) { k.parentNode = this; this.childNodes.push(k); } },
+      remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((x) => x !== this); this.parentNode = null; },
+      querySelector(sel) {
+        const cls = sel.startsWith('.') ? sel.slice(1) : null;
+        const find = (n) => { for (const c of n.childNodes || []) { if (cls && c.className === cls) return c; const r = find(c); if (r) return r; } return null; };
+        return find(this);
+      },
+    };
+  };
+  const makeHead = () => {
+    const head = mk('head'), root = mk('html');
+    const rels = ['icon', 'shortcut icon', 'apple-touch-icon', 'apple-touch-icon-precomposed', 'mask-icon'];
+    const links = rels.map((rel, idx) => { const l = mk('link'); l.setAttribute('rel', rel); l.setAttribute('href', `/orig-${idx}.ico`); head.append(l); return l; });
+    root.append(head);
+    const all = (n, out = []) => { for (const c of n.childNodes || []) { out.push(c); all(c, out); } return out; };
+    const doc = {
+      title: 'Strict CSP Dashboard', head, documentElement: root, createElement: mk,
+      getElementById: (id) => all(root).find((n) => n.id === id) || null, querySelector: () => null,
+      querySelectorAll: (sel) => all(root).filter((n) => (sel.includes('data-hive-orig-rel') ? n.tagName === 'LINK' && n.getAttribute('data-hive-orig-rel') != null : n.tagName === 'LINK' && /icon/i.test(n.getAttribute('rel') || ''))),
+    };
+    return { doc, head, links, rels };
+  };
+
+  // 1. With extIconUrl -> uses CSP-proof PNG extension URL with type="image/png", neutralizes all 5 icon link types, and restores all on Take over.
+  const p1 = makeHead();
+  const win1 = {};
+  vm.runInNewContext(`(${badgeCall.func.toString()})(...args)`, { window: win1, document: p1.doc, chrome: { runtime: { sendMessage: async () => {} } }, args: badgeCall.args });
+  const fav1 = p1.doc.getElementById('__hive_agent_favicon');
+  assert.deepEqual([fav1?.getAttribute('rel'), fav1?.getAttribute('type'), fav1?.getAttribute('href')], ['icon', 'image/png', safariIconUrl]);
+  for (const l of p1.links) assert.equal(l.getAttribute('rel'), 'hive-orig-icon');
+  p1.doc.getElementById('__hive_agent_tab_badge').querySelector('.__hive_takeover').onclick();
+  assert.equal(p1.doc.getElementById('__hive_agent_favicon'), null);
+  assert.deepEqual(p1.links.map((l) => l.getAttribute('rel')), p1.rels, 'Take over must restore icon, shortcut icon, apple-touch-icon, apple-touch-icon-precomposed, and mask-icon');
+  assert.ok(p1.links.every((l) => l.getAttribute('data-hive-orig-rel') === null));
+
+  // 2. Without extIconUrl -> cleanly falls back to HIVE_FAVICON_HREF with type="image/svg+xml".
+  const p2 = makeHead();
+  vm.runInNewContext(`(${h.ctx.badgeAgentPage.toString()})('Fallback', 201, false, '')`, { window: {}, document: p2.doc, chrome: {} });
+  const fav2 = p2.doc.getElementById('__hive_agent_favicon');
+  assert.deepEqual([fav2?.getAttribute('rel'), fav2?.getAttribute('type'), fav2?.getAttribute('href')], ['icon', 'image/svg+xml', h.ctx.HIVE_FAVICON_HREF]);
 });
