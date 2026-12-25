@@ -807,6 +807,24 @@ struct SubagentsBar: View {
     }
 }
 
+private struct WorkingRing: View {
+    var size: CGFloat = 11
+    @State private var spinning = false
+    var body: some View {
+        ZStack {
+            Circle().stroke(Ink.strong, lineWidth: 1.6)
+            Circle().trim(from: 0, to: 0.30)
+                .stroke(Ink.honey, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+                .animation(spinning ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: spinning)
+        }
+        .frame(width: size, height: size)
+        .onAppear { spinning = false; DispatchQueue.main.async { spinning = true } }
+        .onDisappear { spinning = false }
+        .accessibilityLabel("Working")
+    }
+}
+
 struct SubagentsRail: View {
     @ObservedObject var s: IdeStore
     var tasks: [TaskItem] = []
@@ -977,28 +995,66 @@ struct SubagentsRail: View {
             return TaskThreadGroup(rootId: root, head: sorted[0], older: Array(sorted.dropFirst()))
         }
     }
+    static func workingHint(for item: TaskItem, nowMs: Int64) -> String? {
+        guard item.status == "working" else { return nil }
+        let clean = item.progress
+            .replacingOccurrences(of: #"^\s*\[(?:working|running|in[\s_-]*progress)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        let isGeneric = clean.range(of: #"^(?:working|running|in[\s_-]*progress|started|starting|active|processing|busy|open|pending|queued)(?:\.{1,3}|…)?$"#, options: [.regularExpression, .caseInsensitive]) != nil
+        if !clean.isEmpty && !isGeneric && clean.caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
+            return clean
+        }
+        let fmtMins: (Int) -> String = { m in
+            if m < 60 { return "\(m)m" }
+            let h = m / 60, rm = m % 60
+            return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
+        }
+        let refNow = nowMs > 0 ? nowMs : Int64(Date().timeIntervalSince1970 * 1000)
+        let elapsedMins = item.startedAt > 0 ? Int(max(0, refNow - item.startedAt) / 60_000) : 0
+        let estMins = max(0, item.estimatedMins)
+        if elapsedMins > 0 && estMins > 0 { return "Running (\(fmtMins(elapsedMins)) / ~\(fmtMins(estMins)))" }
+        if elapsedMins > 0 { return "Running (\(fmtMins(elapsedMins)))" }
+        if estMins > 0 { return "Working (~\(fmtMins(estMins)))" }
+        return "Working…"
+    }
+
+    static func needsHint(for item: TaskItem) -> String? {
+        guard item.status == "needs" else { return nil }
+        let raw = [item.question, item.need, item.why]
+            .map { $0.replacingOccurrences(of: #"^\s*\[blocked\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        guard item.hasPendingApproval || !raw.isEmpty else { return nil }
+        let label = item.effectiveNeedsIsError ? "Needs attention" : (item.hasPendingApproval ? "Approval needed" : "Waiting for you")
+        let lowTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowTitle.contains(label.lowercased()) || lowTitle.hasPrefix("waiting for ") { return nil }
+        return label
+    }
+
     @ViewBuilder
     private func taskSidebarRow(_ item: TaskItem, threadCount: Int, threadOpen: Bool, indented: Bool = false, onToggleThread: (() -> Void)?) -> some View {
-        let isDone = item.status == "done", isNeeds = item.status == "needs"
+        let isDone = item.status == "done", isNeeds = item.status == "needs", isWorking = item.status == "working", isWaitingOn = item.status == "waiting_on"
+        let isNeedsErr = isNeeds && item.effectiveNeedsIsError
         let isUnread = IdeStore.isPanelTaskUnread(item)
         let isSelected = selectedTaskId == item.id
         let unmetDeps = item.dependsOn.compactMap { did in tasks.first(where: { $0.id == did && $0.status != "done" }) }
         HStack(alignment: .top, spacing: 8) {
-            if isNeeds && isUnread {
-                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(Ink.honey).padding(.top, 2)
+            if isWorking {
+                WorkingRing(size: 11).frame(width: 13, height: 13).padding(.top, 2)
+            } else if isNeeds {
+                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(isNeedsErr ? Ink.alert : Ink.honey).padding(.top, 2)
             } else if isUnread {
                 Circle().fill(Ink.honey).frame(width: 7, height: 7).padding(.top, 5)
-            } else if !unmetDeps.isEmpty && !isDone {
-                Image(systemName: "link.circle").font(.system(size: 13)).foregroundStyle(Ink.muted).padding(.top, 2)
+            } else if isWaitingOn || (!unmetDeps.isEmpty && !isDone) {
+                Image(systemName: "clock").font(.system(size: 13)).foregroundStyle(Ink.muted).padding(.top, 2)
             } else {
-                Image(systemName: isDone ? "checkmark.circle.fill" : (isNeeds ? "exclamationmark.circle.fill" : "circle"))
+                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 13))
-                    .foregroundStyle(isDone ? Ink.good : (isNeeds ? Ink.honey : Ink.faint))
+                    .foregroundStyle(isDone ? Ink.good : Ink.faint)
                     .padding(.top, 2)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title).font(inter(indented ? 12 : 12.5, (isUnread || isSelected) ? .semibold : .medium))
+                    Text(item.title).font(inter(indented ? 12 : 12.5, (isUnread || isSelected || isWorking) ? .semibold : .medium))
                         .foregroundStyle(isDone && !isUnread && !isSelected ? Ink.muted : Ink.text).lineLimit(2)
                     Spacer(minLength: 4)
                     if threadCount > 1, let onToggleThread {
@@ -1019,19 +1075,31 @@ struct SubagentsRail: View {
                             .fixedSize()
                     }
                 }
-                if let firstDep = unmetDeps.first {
+                if let hint = Self.workingHint(for: item, nowMs: s.now) {
+                    Text(hint)
+                        .font(inter(11, .medium).monospacedDigit())
+                        .foregroundStyle(Ink.honey.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if !isDone, let firstDep = unmetDeps.first {
                     let depLabel = unmetDeps.count > 1 ? "After \(firstDep.title) +\(unmetDeps.count - 1)" : "After \(firstDep.title)"
                     HStack(spacing: 4) {
                         Image(systemName: "link").font(.system(size: 9.5))
                         Text(depLabel)
                             .font(inter(11)).lineLimit(1)
                     }.foregroundStyle(Ink.honey.opacity(0.9))
+                } else if let hint = Self.needsHint(for: item) {
+                    Text(hint)
+                        .font(inter(11, .medium))
+                        .foregroundStyle(isNeedsErr ? Ink.alert.opacity(0.9) : Ink.honey.opacity(0.85))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 10).padding(.vertical, indented ? 7 : 9)
         .background(isSelected ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isSelected ? Ink.honey : (isUnread ? Ink.honey.opacity(0.45) : Ink.line)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isSelected ? Ink.honey : (isUnread ? Ink.honey.opacity(0.45) : (isWorking ? Ink.honey.opacity(0.35) : Ink.line))))
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .onTapGesture { onSelectTask(item.id) }.handCursor()
         .contextMenu {

@@ -565,15 +565,55 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
     : `<span>${title}</span><span class="count">${badgeCnt}</span>`;
   const shown = taskFilter === 'unread' ? pTasks.filter(isPanelTaskUnread) : pTasks;
   const filterRow = activeTab === 'tasks' ? `<div class="sub-filter-bar"><button type="button" class="tab${taskFilter === 'all' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('all')">All</button><button type="button" class="tab${taskFilter === 'unread' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('unread')">Unread${unreadTasks.length ? ` <b style="color:var(--honey);margin-left:3px">${unreadTasks.length}</b>` : ''}</button>${activeTasks.length ? `<span style="margin-left:auto;color:var(--faint)">${activeTasks.length} active</span>` : ''}</div>` : '';
-  // Email-style thread grouping (Apple Mail disclosure + count badge) with zero cluttering subtitles.
+  // Email-style thread grouping with concise live hints for active/blocked/prerequisite rows only.
+  const fmtMins = m => m < 60 ? `${m}m` : (m % 60 > 0 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`);
+  const workingHint = x => {
+    if (x.status !== 'working') return '';
+    const clean = String(x.progress || '').replace(/^\s*\[(?:working|running|in[\s_-]*progress)\]\s*/i, '').replace(/\s+/g, ' ').trim();
+    const generic = /^(?:working|running|in[\s_-]*progress|started|starting|active|processing|busy|open|pending|queued)(?:\.{1,3}|…)?$/i.test(clean);
+    if (clean && !generic && clean.toLowerCase() !== String(x.title || '').trim().toLowerCase()) return clean;
+    const refNow = Number(now) > 0 ? Number(now) : Date.now();
+    const started = Number(x.started_at || 0), elapsedMins = started > 0 ? Math.floor(Math.max(0, refNow - started) / 60000) : 0;
+    const estMins = Math.max(0, Math.floor(Number(x.estimated_mins || 0)));
+    if (elapsedMins > 0 && estMins > 0) return `Running (${fmtMins(elapsedMins)} / ~${fmtMins(estMins)})`;
+    if (elapsedMins > 0) return `Running (${fmtMins(elapsedMins)})`;
+    if (estMins > 0) return `Working (~${fmtMins(estMins)})`;
+    return 'Working…';
+  };
+  const needsHint = x => {
+    if (x.status !== 'needs') return '';
+    const raw = [x.clarify?.question, x.need, x.why].map(v => String(v || '').replace(/^\s*\[blocked\]\s*/i, '').trim()).find(Boolean) || '';
+    if (!x.has_pending_approval && !raw) return '';
+    const label = isNeedsError(x) ? 'Needs attention' : (x.has_pending_approval ? 'Approval needed' : 'Waiting for you');
+    const lowTitle = String(x.title || '').trim().toLowerCase();
+    if (lowTitle.includes(label.toLowerCase()) || lowTitle.startsWith('waiting for ')) return '';
+    return label;
+  };
+  const hintCss = 'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums;';
   const renderTaskRow = (x, threadCount = 1, threadKey = 0, expanded = false) => {
-    const isDone = x.status === 'done', isNeeds = x.status === 'needs', unread = isPanelTaskUnread(x), on = Number(x.id) === openPanelTaskId;
+    const isDone = x.status === 'done', isNeeds = x.status === 'needs', isWorking = x.status === 'working', isWaitingOn = x.status === 'waiting_on', needsErr = isNeeds && isNeedsError(x), unread = isPanelTaskUnread(x), on = Number(x.id) === openPanelTaskId;
     const unmet = parseDependsOn(x).map(did => pTasks.find(t => Number(t.id) === did && t.status !== 'done')).filter(Boolean);
-    const lead = isNeeds && unread ? '<span style="color:var(--honey);font-size:12px;font-weight:700;flex:none">!</span>' : unread ? '<i style="width:7px;height:7px;border-radius:50%;background:var(--honey);flex:none;margin-top:5px"></i>' : (unmet.length && !isDone ? '<span style="color:var(--muted);font-size:11px;flex:none">◷</span>' : (isDone ? '<span style="color:var(--good);font-size:12px;flex:none">✓</span>' : '<span style="color:var(--faint);font-size:12px;flex:none">○</span>'));
-    const depNote = unmet.length ? `<small style="color:var(--honey)">After ${esc(unmet[0].title)}${unmet.length > 1 ? ` +${unmet.length - 1}` : ''}</small>` : '';
+    const lead = isWorking
+      ? '<i class="spin" style="width:11px;height:11px;flex:none;margin-top:3px"></i>'
+      : isNeeds
+        ? `<span style="color:${needsErr ? 'var(--alert)' : 'var(--honey)'};font-size:12px;font-weight:700;flex:none">!</span>`
+        : unread
+          ? '<i style="width:7px;height:7px;border-radius:50%;background:var(--honey);flex:none;margin-top:5px"></i>'
+          : (isWaitingOn || (unmet.length && !isDone))
+            ? '<span style="color:var(--muted);font-size:11px;flex:none">◷</span>'
+            : (isDone ? '<span style="color:var(--good);font-size:12px;flex:none">✓</span>' : '<span style="color:var(--faint);font-size:12px;flex:none">○</span>');
+    const workTxt = isWorking ? workingHint(x) : '', needTxt = (!isWorking && !unmet.length && isNeeds) ? needsHint(x) : '';
+    const subNote = workTxt
+      ? `<small style="${hintCss}color:color-mix(in srgb,var(--honey) 85%,var(--muted))">${esc(workTxt)}</small>`
+      : (!isWorking && !isDone && unmet.length)
+        ? `<small style="${hintCss}color:var(--honey)">After ${esc(unmet[0].title)}${unmet.length > 1 ? ` +${unmet.length - 1}` : ''}</small>`
+        : needTxt
+          ? `<small style="${hintCss}color:${needsErr ? 'var(--alert)' : 'color-mix(in srgb,var(--honey) 85%,var(--muted))'}">${esc(needTxt)}</small>`
+          : '';
     const whenHtml = (x.updated && ago) ? `<small style="color:${on ? 'var(--honey)' : 'var(--faint)'};flex:none;white-space:nowrap;font-size:11px">${esc(ago(now, x.updated))}</small>` : '';
     const cntBtn = threadCount > 1 ? `<span role="button" tabindex="0" class="badge" style="cursor:pointer" onclick="event.stopPropagation();toggleTaskThread(${threadKey})" title="Expand thread">${threadCount} ${expanded ? '⌄' : '›'}</span>` : '';
-    return `<button type="button" class="rail-task${isDone && !unread ? ' done' : ''}${unread ? ' unread' : ''}${on ? ' on' : ''}" onclick="openPanelTask(${x.id})">${lead}<span class="rt-body"><div style="display:flex;align-items:baseline;gap:6px"><strong style="flex:1">${esc(x.title)}</strong>${cntBtn}${whenHtml}</div>${depNote}</span></button>`;
+    const rowStyle = isWorking && !on && !unread ? ' style="border-color:color-mix(in srgb,var(--honey) 35%,var(--line))"' : '';
+    return `<button type="button" class="rail-task${isDone && !unread ? ' done' : ''}${unread ? ' unread' : ''}${on ? ' on' : ''}"${rowStyle} onclick="openPanelTask(${x.id})">${lead}<span class="rt-body"><div style="display:flex;align-items:baseline;gap:6px"><strong style="flex:1">${esc(x.title)}</strong>${cntBtn}${whenHtml}</div>${subNote}</span></button>`;
   };
   const bodyHtml = activeTab === 'tasks'
     ? (shown.length ? (taskFilter === 'unread' ? shown.map(x => renderTaskRow(x, 1, x.id, false)).join('') : (() => {
@@ -836,8 +876,14 @@ export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanne
   }
   const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
   if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
+  if (t.startsWith('hive://file?')) {
+    const m = t.match(/[?&]path=([^&#]+)/);
+    let p = m ? m[1] : ''; try { p = decodeURIComponent(p); } catch {}
+    if (p) return void (globalThis.window?.hive?.openNative ? globalThis.window.hive.openNative(t) : open(p.startsWith('file://') ? p : `file://${encodeURI(p).replace(/#/g, '%23')}`, '_blank', 'noopener'));
+    return;
+  }
   if (t.startsWith('hive:///') || t.startsWith('file://')) {
-    if (window.hive?.openNative) return void window.hive.openNative(t);
+    if (globalThis.window?.hive?.openNative) return void globalThis.window.hive.openNative(t);
     return void open(t.startsWith('hive:///') ? `file://${t.slice(7)}` : t, '_blank', 'noopener');
   }
   if (/^https?:\/\//i.test(t)) open(t, '_blank', 'noopener');
