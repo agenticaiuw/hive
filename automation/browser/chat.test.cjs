@@ -559,11 +559,12 @@ test('idle activity skips tool parsing while refreshing subagents, speaker label
   assert.equal(stats.parses, 1);
   assert.match(stats.html, /class="typing"/);
   chat.opened.add(1);
-  await poll({ log: [], subagents: [{ id: 3 }] });
+  await poll({ log: [], subagents: [{ id: 4, status: 'done', updated: 999 }, { id: 3, status: 'working', updated: 100 }] });
   assert.equal(stats.parses, 1);
   assert.equal(stats.renders, 1);
   assert.equal(stats.sidebar, 2);
   assert.equal(chat.subagents[0].id, 3);
+  assert.equal(chat.subagents[1].id, 4);
   chat.byId.set(7, { agent_role: 'external', agent_name: 'codex:fixture' });
   await poll({ log: [] });
   assert.match(stats.html, /Codex/);
