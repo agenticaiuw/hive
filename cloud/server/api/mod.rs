@@ -977,7 +977,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "rules"]) => ok_or(ops::add_rule_replacing(hive, &s(&b["text"]), &s(&b["quote"]), &s(&b["scope"]), b["replaces"].as_i64().unwrap_or(0)).map(|rid| { ops::set_rule_meta(hive, rid, &s(&b["check_cmd"]), &b["when"]); json!({"id":rid,"open_decisions":crate::db::manager::open_decisions(hive, &s(&b["scope"])).len()}) }), 400),
         ("POST", ["api", "rules", "consolidate"]) => Res::json(&crate::db::consolidate_rules(hive, &b)),
         ("GET", ["api", "knowledge", "health"]) => Res::json(&crate::db::manager::health_report(hive)),
-        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::kb_view::render_html_with_chrome(&crate::db::kb_view::snapshot_for_view(hive, req.q("tab")), req.q("tab"), req.q("chrome") == "single"), json!({"home":"/api/knowledge"})))
+        ("GET", ["api", "knowledge", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::kb_view::render_html_with_focus(&crate::db::kb_view::snapshot_for_view(hive, req.q("tab")), req.q("tab"), req.q("chrome") == "single", req.q("focus")), json!({"home":"/api/knowledge"})))
             .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
         ("GET", ["api", "knowledge", "slice"]) => Res::json(&crate::db::kb_view::slice(hive, req.q("tab"), req.q("item").parse::<i64>().unwrap_or(0))),
         ("POST", ["api", "knowledge", "action"]) => ok_or(crate::db::kb_view::handle_action(hive, &b), 400),

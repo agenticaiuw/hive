@@ -611,7 +611,7 @@ function renderDevices() {
   const html = devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml, ago, esc });
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
 }
-function openSingleKbDialog(tab, title) { showSingleKbDialog(tab, title, esc); }
+function openSingleKbDialog(tab, title, focus = '') { showSingleKbDialog(tab, title, esc, focus); }
 async function loadVoiceStatus() {
   try { voiceStatus = await api('/api/voice/status'); }
   catch { voiceStatus = { vm_installed: false, settings: { run_on: 'auto', auto_paste: true } }; }
@@ -676,7 +676,7 @@ function renderExtra(force = false) {
   if (html !== viewSig && (force || !typing)) $('#view').innerHTML = viewSig = html;
 }
 function setDataTab(t, sub) { if (t === 'vault') { vaultExpanded = true; viewSig = null; return void go('devices'); } dataTab = t; kbSubTab = sub || (t === 'kb_view' ? 'people' : kbSubTab); kbOpenId = ''; viewSig = null; if (extra) renderExtra(true); }
-function openAlwaysOn() { openSingleKbDialog('agents', 'Always-On Agents'); }
+function openAlwaysOn(focus = '', title = 'Always-On Agents') { openSingleKbDialog('agents', title || 'Always-On Agents', focus); }
 function setKbQuery(q) { kbQuery = q; viewSig = null; if (extra) renderExtra(true); const el = $('#kb-find'); if (el) { el.focus(); el.setSelectionRange(q.length, q.length); } }
 function toggleKbOrigin(id) { kbOpenId = kbOpenId === id ? '' : id; viewSig = null; if (extra) renderExtra(true); }
 async function toggleUsage(kind, id) {

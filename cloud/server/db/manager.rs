@@ -170,11 +170,13 @@ fn detect_rule_scope_target(text: &str, quote: &str, projects: &[(String, String
     let low = format!("{text} {quote}").to_ascii_lowercase();
     let projs: Vec<(String, String)> = projects.iter().map(|(sl, p)| (sl.trim().to_string(), hive_protocol::canonical_folder(p))).filter(|(_, p)| p.len() >= 4).collect();
     if let Some((sl, p)) = projs.iter().find(|(_, p)| low.contains(&p.to_ascii_lowercase())) { return Some((sl.clone(), p.clone(), format!("mentions repo path `{p}`"))); }
-    const HIVE_SURFACES: &[&str] = &["hive.app", "quickbar", "life coach", "planner.html", "knowledge.html", "mcp-tasks.html", "catchup.html", "life-os.html", "hive-kit.html", "hive desktop", "hive sidebar", "hive ide", "hive board", "approvals hud", "next-task hud"];
-    if HIVE_SURFACES.iter().any(|k| low.contains(k)) { if let Some((sl, p)) = projs.iter().find(|(sl, p)| sl.eq_ignore_ascii_case("hive") || p.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("hive"))) { return Some((sl.clone(), p.clone(), "references a Hive-specific UI/app surface".into())); } }
+    const HIVE_SURFACES: &[&str] = &["hive.app", "quickbar", "planner.html", "knowledge.html", "mcp-tasks.html", "catchup.html", "life-os.html", "hive-kit.html", "hive desktop", "hive ide", "hive board", "approvals hud", "next-task hud"];
+    const HIVE_CODE_ARTIFACTS: &[&str] = &["hive.app", "quickbar", ".swift", ".rs", ".html", ".tsx", ".css", "automation/", "cloud/", "product-design/"];
+    let is_global_hive_workflow = ["owner task", "assignee=", "end_tasks", "add_tasks", "task updates", "life coach", "external harness", "all agents", "every agent"].iter().any(|k| low.contains(k));
+    if HIVE_SURFACES.iter().any(|k| low.contains(k)) && (!is_global_hive_workflow || HIVE_CODE_ARTIFACTS.iter().any(|k| low.contains(k))) { if let Some((sl, p)) = projs.iter().find(|(sl, p)| sl.eq_ignore_ascii_case("hive") || p.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("hive"))) { return Some((sl.clone(), p.clone(), "references a Hive-specific UI/app surface".into())); } }
     let has_keybind = ["cmd+", "ctrl+", "opt+", "alt+", "shift+", "⌘", "⌥", "⌃", "hotkey", "keybind", "keyboard shortcut"].iter().any(|k| low.contains(k));
     if !(has_keybind || ["panel", "sidebar", "button", "drawer", "modal", "popover", "topbar", "toolbar", "hud", ".html", ".swift", ".tsx", ".css", ".app"].iter().any(|k| low.contains(k))) { return None; }
-    for (sl, p) in &projs { let base = p.rsplit('/').next().unwrap_or(""); if (sl.len() >= 4 && contains_token(&low, sl)) || (base.len() >= 4 && contains_token(&low, base)) { return Some((sl.clone(), p.clone(), format!("references `{}`-specific UI/shortcut behavior", if !sl.is_empty() { sl.as_str() } else { base }))); } }
+    for (sl, p) in &projs { let base = p.rsplit('/').next().unwrap_or(""); if (sl.eq_ignore_ascii_case("hive") || base.eq_ignore_ascii_case("hive")) && is_global_hive_workflow && !HIVE_CODE_ARTIFACTS.iter().any(|k| low.contains(k)) { continue; } if (sl.len() >= 4 && contains_token(&low, sl)) || (base.len() >= 4 && contains_token(&low, base)) { return Some((sl.clone(), p.clone(), format!("references `{}`-specific UI/shortcut behavior", if !sl.is_empty() { sl.as_str() } else { base }))); } }
     (has_keybind && projs.len() == 1).then(|| (projs[0].0.clone(), projs[0].1.clone(), "binds a project-specific keyboard shortcut".into()))
 }
 fn audit_global_rule_scopes(hive: &Hive) -> usize {
@@ -606,6 +608,8 @@ mod tests {
         let hive = test_hive();
         hive.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','Hive','','[]','active','/Users/you/hive',1),('demo-app','Demo App','','[]','active','/Users/you/demo-app',1)", &[]);
         let (r_hive, r_demo, r_univ) = (ops::add_rule(&hive, "Keep Cmd+K QuickBar search pinned in Hive.app", "pin quickbar button", "").unwrap(), ops::add_rule(&hive, "Bind Cmd+Shift+P to open demo-app sidebar panel", "sidebar hotkey", "").unwrap(), ops::add_rule(&hive, "Always answer questions directly first", "answer first", "").unwrap());
+        let _r_wf1 = ops::add_rule(&hive, "When creating human action items or schedule blocks, create Hive owner tasks (assignee=\"owner\") and consult Life Coach", "global owner task rule", "").unwrap();
+        let _r_wf2 = ops::add_rule(&hive, "Keep automated task updates compact in chat. Put full task lists in the sidebar.", "hive chat sidebar", "").unwrap();
         assert_eq!((run_hygiene(&hive)["rule_scope_flagged"].as_u64(), run_hygiene(&hive)["rule_scope_flagged"].as_u64()), (Some(2), Some(0)));
         let decs = open_decisions(&hive, ""); assert_eq!(decs.len(), 2);
         let (d_hive, d_demo) = (decs.iter().find(|d| d["data"]["item_a_id"].as_i64() == Some(r_hive)).unwrap(), decs.iter().find(|d| d["data"]["item_a_id"].as_i64() == Some(r_demo)).unwrap());

@@ -585,11 +585,12 @@ struct Fact: Identifiable, Equatable {
     }
 }
 struct AlwaysOnAgent: Identifiable, Equatable {
-    let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openGaps, activeTaskId: Int
+    let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openDecisions, openGaps, activeTaskId: Int
     init(_ r: [String: Any]) {
         id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "watching"
         statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Watching")
         lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
+        openDecisions = (r["open_decisions"] as? NSNumber)?.intValue ?? 0
         openGaps = (r["open_gaps"] as? NSNumber)?.intValue ?? 0; activeTaskId = (r["active_task_id"] as? NSNumber)?.intValue ?? 0
         if let s = r["summary"] as? String, !s.isEmpty { summary = s }
         else if let m = r["last_summary"] as? [String: Any] {

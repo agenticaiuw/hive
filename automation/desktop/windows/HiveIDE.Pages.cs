@@ -373,7 +373,7 @@ public sealed partial class MainWindow {
                 var chip = Chip(a.Status, a.Status is "running" or "active" ? Good : Muted, HoverBg); chip.Margin = new(8, 0, 0, 0); top.Children.Add(chip);
                 col.Children.Add(top);
                 col.Children.Add(Lbl((a.LastRunAt > 0 ? $"Last pass {Ago(_now, a.LastRunAt)}" : "Watching live") + (a.PendingEvents > 0 ? $" ({a.PendingEvents} queued)" : ""), Faint, 11.5, m: new(0, 2, 0, 0)));
-                var act = Pill("Logs ›", () => { OpenAuthed("/api/knowledge/view?tab=agents"); return Task.CompletedTask; });
+                var act = Pill("Logs ›", () => { OpenAuthed($"/api/knowledge/view?tab=agents&focus=a:{Uri.EscapeDataString(a.Id)}"); return Task.CompletedTask; });
                 svcRows.Children.Add(new Border { Padding = new(12, 9, 12, 9), Child = DockPair(act, Dock.Right, col) });
             }
             _pageStack.Children.Add(CardBox(svcRows));

@@ -315,14 +315,20 @@ pub fn render_html(snap: &Value, initial_tab: &str) -> String {
 }
 
 pub fn render_html_with_chrome(snap: &Value, initial_tab: &str, single_chrome: bool) -> String {
+    render_html_with_focus(snap, initial_tab, single_chrome, "")
+}
+
+pub fn render_html_with_focus(snap: &Value, initial_tab: &str, single_chrome: bool, initial_open: &str) -> String {
     let tab = match initial_tab.trim() {
         "people" | "facts" | "defaults" | "prefs" | "rules" | "playbooks" | "transcripts" | "data" | "brief" | "agents" | "diagnostics" => initial_tab.trim(),
         _ => "people",
     };
+    let focus: String = initial_open.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-')).take(64).collect();
     let init = serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
     KB_HTML
         .replace("/*kb*/{}", &init)
         .replace("/*kb_tab*/", tab)
+        .replace("/*kb_open*/", &focus)
         .replace("/*kb_single*/0", if single_chrome { "1" } else { "0" })
 }
 
@@ -386,6 +392,8 @@ mod tests {
         assert!(html.contains("All Data") && html.contains("Facts") && !html.contains("data-tab=\"transcripts\"") && html.contains("EVA Air") && html.contains("renderObj") && html.contains("300px minmax(0,1fr)") && !html.contains(".kb-pills") && !html.contains("#fff") && !html.contains("[object Object]") && html.contains("rawTab='people'"));
         assert!(!html.contains("data-native=\"hive://memory/vault\""), "Logins moved to Settings, not Knowledge Base bar");
         assert!(render_html_with_chrome(&ed["snapshot"], "rules", true).contains("singleMode=1"));
+        let focused = render_html_with_focus(&ed["snapshot"], "agents", true, "a:continuous_indexer");
+        assert!(focused.contains("open='a:continuous_indexer'") && render_html_with_focus(&ed["snapshot"], "agents", true, "a:bad'\"<script>").contains("open='a:badscript'"));
         assert!(render_html(&ed["snapshot"], "agents").contains("rawTab='agents'"));
         assert!(render_html(&ed["snapshot"], "diagnostics").contains("rawTab='diagnostics'"));
         assert!(render_html(&ed["snapshot"], "data").contains("rawTab='data'"));

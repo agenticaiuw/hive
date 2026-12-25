@@ -505,8 +505,9 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     + `<div class="label">Scheduled</div><div class="card">${scheduled.map(ts => digestRow(ts)).join('')}</div></details>`;
   const ao = (state.always_on_agents || []).map(a => {
     const meta = [a.last_run_at > 0 ? `Last ${ago(now, a.last_run_at)}` : 'Active', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? plural(a.open_gaps, 'open gap') : '', a.summary || ''].filter(Boolean).join(' — ');
-    const click = a.id === 'orchestrator' ? 'openOrchestrator()' : (a.active_task_id > 0 ? `openChat(${a.active_task_id})` : `openAlwaysOn()`);
-    return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="${click}"><span class="session-head"><strong>${esc(a.name)}</strong><i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i></span><small>${esc(meta)}</small></button><small style="color:var(--faint)">›</small></div>`;
+    const sug = a.open_decisions > 0 ? `<i class="badge warn">${plural(a.open_decisions, 'suggestion')}</i>` : '';
+    const click = a.id === 'orchestrator' ? 'openOrchestrator()' : (a.active_task_id > 0 ? `openChat(${a.active_task_id})` : `openAlwaysOn('a:${esc(a.id)}','${esc(a.name)}')`);
+    return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="${click}"><span class="session-head"><strong>${esc(a.name)}</strong><i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i>${sug}</span><small>${esc(meta)}</small></button><small style="color:var(--faint)">›</small></div>`;
   }).join('');
   const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
   const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
@@ -635,10 +636,11 @@ export function showQuoteDialog(text, esc) {
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 
-export function showSingleKbDialog(tab, title, esc) {
+export function showSingleKbDialog(tab, title, esc, focus = '') {
   const d = document.createElement('dialog');
   d.style.cssText = 'max-width:920px;width:94vw;height:82vh;border:1px solid var(--line-strong);border-radius:16px;background:var(--bg);color:var(--fg);padding:0;overflow:hidden';
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 16px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">${esc(title || 'Details')}</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><iframe src="/api/knowledge/view?tab=${encodeURIComponent(tab)}&chrome=single" style="width:100%;height:calc(100% - 51px);border:0;background:var(--bg)"></iframe>`;
+  const f = focus ? `&focus=${encodeURIComponent(focus)}` : '';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 16px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">${esc(title || 'Details')}</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><iframe src="/api/knowledge/view?tab=${encodeURIComponent(tab)}&chrome=single${f}" style="width:100%;height:calc(100% - 51px);border:0;background:var(--bg)"></iframe>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 

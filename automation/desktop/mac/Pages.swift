@@ -258,7 +258,7 @@ struct AgentsPage: View {
                             Button("Done") { s.showAlwaysOnInspector = false }.buttonStyle(Pill())
                         }.padding(.horizontal, 16).padding(.vertical, 10).background(Ink.card)
                         Hair()
-                        EmbeddedSingleKBView(tab: "agents", version: s.lifeViewRev)
+                        EmbeddedSingleKBView(tab: "agents", focus: s.alwaysOnFocus, version: s.lifeViewRev)
                     }.frame(width: 820, height: 560).background(Ink.bg)
                 }
             }
@@ -281,7 +281,7 @@ struct AgentsPage: View {
                     let openPrimary = {
                         if a.id == "orchestrator" { s.openOrchestrator() }
                         else if a.activeTaskId > 0 { s.open(task: a.activeTaskId) }
-                        else { s.showAlwaysOnInspector = true }
+                        else { s.alwaysOnFocus = "a:\(a.id)"; s.showAlwaysOnInspector = true }
                     }
                     HStack(spacing: 10) {
                         Button(action: openPrimary) {
@@ -291,6 +291,9 @@ struct AgentsPage: View {
                                     HStack(spacing: 6) {
                                         Text(a.name).font(inter(13, .medium)).foregroundStyle(Ink.text)
                                         Tag(text: a.statusLabel, color: live ? Ink.good : Ink.muted, fill: live ? Ink.goodBg : Ink.hover).fixedSize()
+                                        if a.openDecisions > 0 {
+                                            Tag(text: "\(a.openDecisions) suggestion\(a.openDecisions == 1 ? "" : "s")", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                                        }
                                     }
                                     Text(meta).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
                                 }
@@ -544,13 +547,15 @@ struct CoachPage: View {
 }
 struct EmbeddedSingleKBView: View {
     let tab: String
+    var focus: String = ""
     let version: Int64
     @State private var loading = false
     @State private var failed = ""
     @State private var attempt = 0
     var body: some View {
+        let q = focus.isEmpty ? "" : "&focus=\(focus.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? focus)"
         ZStack {
-            TaskDashboard(id: -1, version: version, customPath: "/api/knowledge/view?tab=\(tab)&chrome=single", loading: $loading, onFailed: { failed = $0 }).id("\(tab)-\(attempt)")
+            TaskDashboard(id: -1, version: version, customPath: "/api/knowledge/view?tab=\(tab)&chrome=single\(q)", loading: $loading, onFailed: { failed = $0 }).id("\(tab)-\(focus)-\(attempt)")
             if !failed.isEmpty {
                 VStack(spacing: 10) {
                     Text("Couldn’t load view").font(inter(14, .semibold))

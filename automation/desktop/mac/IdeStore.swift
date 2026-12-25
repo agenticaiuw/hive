@@ -86,6 +86,7 @@ final class IdeStore: ObservableObject {
     var kbViewTab = "people"
     @Published var settingsOverlay: SettingsOverlay? = nil
     @Published var showAlwaysOnInspector = false
+    @Published var alwaysOnFocus = ""
     @Published var expandSavedLogins = false
     @Published var settingsTab = "general"
     @Published var idea = ""
