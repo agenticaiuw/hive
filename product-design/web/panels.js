@@ -25,10 +25,22 @@ export function formatMsgTime(ms) {
     : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
+const expandedApprovalPreviews = new Set();
+if (typeof globalThis !== 'undefined') {
+  globalThis.__hiveToggleApprovalPreview = btn => {
+    const id = btn?.closest?.('[data-id]')?.dataset?.id || '', frame = btn?.closest?.('.ap-preview-wrap')?.querySelector?.('.ap-preview-frame');
+    if (!frame) return;
+    const big = id ? !expandedApprovalPreviews.has(id) : frame.style.height !== '520px';
+    if (id) { if (big) expandedApprovalPreviews.add(id); else expandedApprovalPreviews.delete(id); }
+    frame.style.height = big ? '520px' : '175px';
+    if (btn) btn.textContent = big ? 'Compact preview' : 'Expand preview';
+  };
+}
+
 export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, approvalDraftEdits, esc }) {
   const p = parseOutboundPreview(a, rawDetail);
   if (!p) return '';
-  const editing = openApprovalEdits.has(a.id);
+  const editing = openApprovalEdits.has(a.id), expanded = expandedApprovalPreviews.has(a.id);
   const draft = approvalDraftEdits.get(a.id);
   const shownSubj = draft ? draft.subject : p.subj;
   const shownBody = draft ? draft.body : p.plainBody;
@@ -38,33 +50,45 @@ export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, app
     editing ? `<div style="display:flex;align-items:center;gap:6px"><strong style="color:var(--faint);font-size:11.5px">Subject</strong><input class="ap-edit-subject" value="${esc(shownSubj)}" oninput="onApprovalEditInput(this)" style="flex:1;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);font-size:12.5px"></div>`
       : (shownSubj ? `<div><strong style="color:var(--faint);font-size:11.5px;margin-right:6px">Subject</strong><strong>${esc(shownSubj)}</strong></div>` : ''),
   ].filter(Boolean).join('');
-  const srcdoc = p.html ? `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}a{color:#5b9bf8}</style>${p.html}` : '';
+  const safeHtml = p.html ? p.html.replace(/<a\b([^>]*)>/gi, (_, attrs) => `<a${attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')} target="_blank" rel="noopener">`) : '';
+  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>${safeHtml}` : '';
   const content = editing
     ? `<div style="padding:8px 10px"><textarea class="ap-edit-body" rows="6" oninput="onApprovalEditInput(this)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--honey);background:var(--surface);color:var(--fg);font:13px/1.5 Inter,-apple-system,sans-serif;resize:vertical">${esc(shownBody)}</textarea><div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11.5px;color:var(--faint)"><span>${edited ? '<strong style="color:var(--honey)">Edited — Approve sends your text</strong>' : 'Editing inline'}</span><button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Done editing</button></div></div>`
     : (p.html
-      ? `<iframe sandbox="" referrerpolicy="no-referrer" style="display:block;width:100%;height:175px;border:0;background:#11100e" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
+      ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:${expanded ? 520 : 175}px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="window.__hiveToggleApprovalPreview?.(this)">${expanded ? 'Compact preview' : 'Expand preview'}</button><button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
       : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5;max-height:220px;overflow:auto;padding:10px 12px 14px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:6px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
-  return `<div style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:12.5px;padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
+  return `<div class="ap-preview-wrap" style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:12.5px;padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
 }
 
-const AP_REF_RE = /https?:\/\/[^\s<>"'`)\]]+|(?<![A-Za-z0-9_./])\/api\/files\/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file:\/\/)?(?:~\/|\/(?!\/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b/gi;
-const AP_VID_RE = /\.(?:mp4|mov|m4v)$/i, AP_FILE_RE = /\.(?:mp4|mov|m4v|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)$/i;
+const AP_REF_RE = /https?:\/\/[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])\/api\/files\/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file:\/\/)?(?:~\/|\/(?!\/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b/gi;
+const AP_VID_RE = /\.(?:mp4|mov|m4v|webm|mp3|m4a|wav)$/i, AP_FILE_RE = /\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)$/i;
 export function extractApprovalRefs(a, rawDetail, parsedPrev) {
-  const seen = new Set(), out = [];
+  const seen = new Map(), out = [];
+  const add = (cand, hint = '', ico = '') => {
+    let raw = String(cand || '').trim().replace(/&amp;/g, '&').replace(/[.,;:!?)'"\\]+$/, '');
+    if (!raw || /^(?:#|javascript:|mailto:|data:|blob:)/i.test(raw)) return;
+    if (/^file:\/\//i.test(raw)) { try { raw = decodeURIComponent(raw.slice(7)); } catch { raw = raw.slice(7); } }
+    const isUrl = /^https?:\/\//i.test(raw), isSrv = raw.startsWith('/api/files/') || raw.startsWith('/app/'), key = isUrl ? raw.replace(/\/+$/, '').toLowerCase() : raw;
+    const base = (isUrl ? raw.replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '') : raw.split('?')[0]).split('/').pop() || '';
+    const icon = AP_VID_RE.test(base) || AP_VID_RE.test(hint) ? '▶' : (ico || (isUrl && !AP_FILE_RE.test(base) ? '↗' : '▤'));
+    if (seen.has(key)) { const prev = out[seen.get(key)]; if (prev.icon === '▤' && icon !== '▤') prev.icon = icon; if (/^(?:File|Video) #\d+$/.test(prev.label) && hint && hint.length <= 42) prev.label = hint; return; }
+    if (out.length >= 6) return;
+    const fallback = isUrl ? (AP_FILE_RE.test(base) ? base : raw.replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0]) : (isSrv && /^\d+$/.test(base) ? `${icon === '▶' ? 'Video' : 'File'} #${base}` : (base || raw));
+    seen.set(key, out.length); out.push({ target: raw, label: hint && hint.length <= 42 ? hint : fallback, icon, webLink: isUrl || isSrv });
+  };
+  for (const h of [parsedPrev?.html, String(rawDetail || '').includes('<') ? rawDetail : ''].filter(Boolean)) {
+    for (const m of String(h).matchAll(/<(?:video|audio|source)\b[^>]*\bsrc\s*=\s*(["'])([^"']+)\1/gi)) add(m[2], '', '▶');
+    for (const m of String(h).matchAll(/<a\b[^>]*\bhref\s*=\s*(["'])([^"']+)\1[^>]*>([\s\S]*?)<\/a>/gi)) add(m[2], m[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  }
   for (const src of (parsedPrev ? [parsedPrev.plainBody, parsedPrev.html, a?.target_url] : [rawDetail, a?.target_url])) {
-    for (const m of String(src || '').matchAll(AP_REF_RE)) {
-      let raw = m[0].replace(/[.,;:!?)'"]+$/, ''); if (/^file:\/\//i.test(raw)) raw = raw.slice(7);
-      const isUrl = /^https?:\/\//i.test(raw), isSrv = raw.startsWith('/api/files/'), key = isUrl ? raw.replace(/\/+$/, '').toLowerCase() : raw;
-      if (!raw || seen.has(key)) continue; seen.add(key);
-      const base = (isUrl ? raw.replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '') : raw).split('/').pop() || '';
-      out.push({ target: raw, label: isUrl ? (AP_FILE_RE.test(base) ? base : raw.replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0]) : (isSrv && /^\d+$/.test(base) ? `File #${base}` : (base || raw)), icon: AP_VID_RE.test(base) ? '▶' : (isUrl && !AP_FILE_RE.test(base) ? '↗' : '▤'), webLink: isUrl || isSrv });
-      if (out.length >= 4) return out;
-    }
+    for (const m of String(src || '').matchAll(AP_REF_RE)) add(m[0]);
   }
   return out;
 }
 
 export function approvalsHtml(list, { openApprovalComments, openApprovalEdits, approvalDraftEdits, cleanApprovalSummary, canAlwaysAllow, esc }) {
+  const liveIds = new Set((list || []).map(a => a.id));
+  for (const id of expandedApprovalPreviews) if (!liveIds.has(id)) expandedApprovalPreviews.delete(id);
   return list.map(a => {
     const rescue = a.tool === 'human_rescue', url = /^https?:\/\//i.test(a.target_url || '') ? a.target_url : '';
     const headline = cleanApprovalSummary(a.summary) || a.task_title || a.target_app || 'Approval needed';

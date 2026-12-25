@@ -4,30 +4,51 @@ import SwiftUI
 import WebKit
 // MARK: - Approvals (the floating guard, and Needs you)
 
-// Locked-down HTML renderer so outbound email/announcement approvals show the exact message being sent out.
-private struct ApprovalHTMLPreview: NSViewRepresentable {
-    let html: String
-    private static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}a{color:#5b9bf8}</style>"
+// Locked-down HTML renderer so outbound email/announcement/media approvals show playable media and clickable links.
+struct ApprovalHTMLPreview: NSViewRepresentable {
+    let html, base, token: String
+    nonisolated static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>"
+    nonisolated static func rewriteHTML(_ html: String, base: String, token: String) -> String {
+        guard !base.isEmpty, let re = try? NSRegularExpression(pattern: #"(?i)\b(src|href|poster)\s*=\s*(["'])((?:/api/files/|/app/)[^"']*)\2"#) else { return html }
+        let out = NSMutableString(string: html)
+        for m in re.matches(in: html, range: NSRange(location: 0, length: out.length)).reversed() {
+            let attr = out.substring(with: m.range(at: 1)), q = out.substring(with: m.range(at: 2)), raw = out.substring(with: m.range(at: 3)).replacingOccurrences(of: "&amp;", with: "&")
+            guard let url = IdeStore.serverFileURL(for: raw, base: base, token: raw.range(of: #"(?:\?|&)key="#, options: .regularExpression) != nil ? "" : token) else { continue }
+            out.replaceCharacters(in: m.range, with: "\(attr)=\(q)\(url.absoluteString.replacingOccurrences(of: "&", with: "&amp;"))\(q)")
+        }
+        return out as String
+    }
     func makeCoordinator() -> NavBlock { NavBlock() }
     func makeNSView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .nonPersistent()
-        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
-        let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.navigationDelegate = context.coordinator
-        wv.setValue(false, forKey: "drawsBackground")
+        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = .nonPersistent(); cfg.defaultWebpagePreferences.allowsContentJavaScript = false; cfg.preferences.isElementFullscreenEnabled = true
+        let wv = WKWebView(frame: .zero, configuration: cfg); wv.navigationDelegate = context.coordinator; wv.uiDelegate = context.coordinator; wv.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { wv.underPageBackgroundColor = NSColor(Ink.bg) }
         return wv
     }
     func updateNSView(_ wv: WKWebView, context: Context) {
-        guard context.coordinator.loaded != html else { return }
-        context.coordinator.loaded = html
-        wv.loadHTMLString(Self.csp + html, baseURL: nil)
+        let doc = Self.csp + Self.rewriteHTML(html, base: base, token: token), key = "\(base)\u{0}\(doc)"
+        guard context.coordinator.loaded != key else { return }
+        context.coordinator.loaded = key; wv.loadHTMLString(doc, baseURL: base.isEmpty ? nil : URL(string: base))
     }
-    final class NavBlock: NSObject, WKNavigationDelegate {
+    final class NavBlock: NSObject, WKNavigationDelegate, WKUIDelegate {
         var loaded = ""
+        private static func openLink(_ url: URL) {
+            let sc = (url.scheme ?? "").lowercased(); guard !sc.isEmpty, !["javascript", "about", "data"].contains(sc) else { return }
+            Task { @MainActor in
+                let s = IdeStore.shared, pq = url.path + (url.query.map { "?\($0)" } ?? "")
+                let sameServer = (sc == "http" || sc == "https") && (s.node?.base).flatMap(URL.init).map { $0.host?.lowercased() == url.host?.lowercased() && $0.port == url.port } == true
+                let isApi = url.path.hasPrefix("/api/") || url.path.hasPrefix("/app/")
+                let target = (isApi && (sc == "applewebdata" || (sameServer && !(url.query ?? "").contains("key=")))) ? pq : url.absoluteString
+                s.openHiveTarget(target)
+                if sc == "hive" { NSApp.activate(ignoringOtherApps: true); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() }
+            }
+        }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if action.navigationType == .linkActivated { if let url = action.request.url { Self.openLink(url) }; decisionHandler(.cancel); return }
             decisionHandler(action.navigationType == .other ? .allow : .cancel)
+        }
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = action.request.url { Self.openLink(url) }; return nil
         }
     }
 }
@@ -47,6 +68,7 @@ private struct ChipWrap: Layout {
 struct ApprovalCard: View {
     let a: ApprovalItem
     @ObservedObject var s: IdeStore
+    @ObservedObject private var hud = ApprovalHUD.shared
     @State private var comment = ""
     @State private var sending = false
     @State private var showDetails = false
@@ -94,6 +116,7 @@ struct ApprovalCard: View {
             if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow, editedSubject: sub, editedBody: bod) {
                 comment = ""
                 if action == "comment" { showComment = false }
+                hud.expandedReview = false
             } else {
                 actionError = "Couldn’t reach Hive Server — try again."
                 s.flash("Couldn’t send approval decision — check connection.")
@@ -103,40 +126,79 @@ struct ApprovalCard: View {
     }
 
     nonisolated static func extractRefs(detail: String?, targetUrl: String, preview: OutboundPreview? = nil) -> [ApprovalRef] {
-        let pat = #"https?://[^\s<>"'`)\]]+|(?<![A-Za-z0-9_./])/api/files/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file://)?(?:~/|/(?!/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b"#
-        guard let re = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) else { return [] }
-        let vids: Set<String> = ["mp4", "mov", "m4v"], imgs: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"], exts = vids.union(imgs).union(["pdf", "html", "md", "txt", "json", "csv", "zip"]), trim = CharacterSet(charactersIn: ".,;:!?)'\"")
-        var seen = Set<String>(), out: [ApprovalRef] = []
-        for src in (preview.map { [$0.body, $0.html, targetUrl] } ?? [detail ?? "", targetUrl]) where !src.isEmpty {
-            for m in re.matches(in: src, range: NSRange(location: 0, length: (src as NSString).length)) {
-                var raw = (src as NSString).substring(with: m.range).trimmingCharacters(in: trim); if raw.lowercased().hasPrefix("file://") { raw = String(raw.dropFirst(7)) }
-                let low = raw.lowercased(), isUrl = low.hasPrefix("http://") || low.hasPrefix("https://"), isSrv = low.hasPrefix("/api/files/"), isLocal = !isUrl && !isSrv
-                let key = isLocal ? (raw as NSString).expandingTildeInPath : (isUrl ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() : raw)
-                guard !raw.isEmpty, seen.insert(key).inserted else { continue }
-                let u = isUrl ? URL(string: raw) : URL(fileURLWithPath: raw), ext = (u?.pathExtension ?? "").lowercased(), last = u?.lastPathComponent ?? raw
-                let icon = vids.contains(ext) ? "play.fill" : imgs.contains(ext) ? "photo" : (isUrl && !exts.contains(ext) ? "globe" : "doc.text")
-                let label = isUrl ? (exts.contains(ext) && !last.isEmpty ? last : (u?.host ?? raw).replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression)) : (isSrv && !last.isEmpty && last.allSatisfy(\.isNumber) ? "File #\(last)" : last)
-                out.append(.init(target: raw, label: label, icon: icon, isLocal: isLocal)); if out.count >= 4 { return out }
+        let vids: Set<String> = ["mp4", "mov", "m4v", "webm"], auds: Set<String> = ["mp3", "m4a", "wav"], imgs: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+        let exts = vids.union(auds).union(imgs).union(["pdf", "html", "md", "txt", "json", "csv", "zip"]), trim = CharacterSet(charactersIn: ".,;:!?)'\"\\")
+        var seen: [String: Int] = [:], out: [ApprovalRef] = []
+        let addRef: (String, String?, String?) -> Void = { cand, hint, ico in
+            var raw = cand.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: trim)
+            let l0 = raw.lowercased(); guard !raw.isEmpty, !["#", "javascript:", "mailto:", "data:", "blob:"].contains(where: { l0.hasPrefix($0) }) else { return }
+            if l0.hasPrefix("file://") { raw = (URL(string: raw).flatMap { $0.isFileURL ? $0.path : nil }) ?? (String(raw.dropFirst(7)).removingPercentEncoding ?? String(raw.dropFirst(7))) }
+            let low = raw.lowercased(), isUrl = low.hasPrefix("http://") || low.hasPrefix("https://"), isHive = low.hasPrefix("hive://"), isSrv = low.hasPrefix("/api/files/") || low.hasPrefix("/app/"), isLocal = !isUrl && !isSrv && !isHive
+            let key = isLocal ? ((raw.hasPrefix("/") || raw.hasPrefix("~")) ? (raw as NSString).expandingTildeInPath : raw.lowercased()) : (isUrl ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() : raw)
+            let u = (isUrl || isHive) ? URL(string: raw) : URL(fileURLWithPath: raw), pathPart = (u?.path ?? raw).split(separator: "?").first.map(String.init) ?? raw
+            let ext = (pathPart as NSString).pathExtension.lowercased(), hExt = ((hint ?? "") as NSString).pathExtension.lowercased(), eff = exts.contains(ext) ? ext : (exts.contains(hExt) ? hExt : ext), last = (pathPart as NSString).lastPathComponent
+            let icon = vids.contains(eff) ? "play.fill" : auds.contains(eff) ? "waveform" : imgs.contains(eff) ? "photo" : (ico ?? (isUrl && !exts.contains(eff) ? "globe" : "doc.text"))
+            let cleanHint = (hint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let idx = seen[key] {
+                let p = out[idx], gen = p.label.hasPrefix("File #") || p.label.hasPrefix("Video #") || p.label.hasPrefix("Audio #")
+                out[idx] = .init(target: p.target, label: (gen && !cleanHint.isEmpty && cleanHint.count <= 42) ? cleanHint : p.label, icon: (p.icon == "doc.text" && icon != "doc.text") ? icon : p.icon, isLocal: p.isLocal); return
+            }
+            guard out.count < 6 else { return }
+            let fb = isUrl ? (exts.contains(ext) && !last.isEmpty ? last : (u?.host ?? raw).replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression))
+                : (isSrv && !last.isEmpty && last.allSatisfy(\.isNumber) ? (icon == "play.fill" ? "Video #\(last)" : (icon == "waveform" ? "Audio #\(last)" : "File #\(last)")) : (last.isEmpty ? raw : last))
+            seen[key] = out.count; out.append(.init(target: raw, label: (!cleanHint.isEmpty && cleanHint.count <= 42) ? cleanHint : fb, icon: icon, isLocal: isLocal))
+        }
+        if let mediaRe = try? NSRegularExpression(pattern: #"(?i)<(video|audio|source)\b[^>]*\bsrc\s*=\s*(["'])([^"']+)\2"#), let linkRe = try? NSRegularExpression(pattern: #"(?i)<a\b[^>]*\bhref\s*=\s*(["'])([^"']+)\1[^>]*>([\s\S]*?)</a>"#) {
+            for h in [preview?.html ?? "", (detail ?? "").contains("<") ? (detail ?? "") : ""] where !h.isEmpty {
+                let ns = h as NSString, full = NSRange(location: 0, length: ns.length)
+                for m in mediaRe.matches(in: h, range: full) { addRef(ns.substring(with: m.range(at: 3)), nil, ns.substring(with: m.range(at: 1)).lowercased() == "audio" ? "waveform" : "play.fill") }
+                for m in linkRe.matches(in: h, range: full) {
+                    let txt = ns.substring(with: m.range(at: 3)).replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression).replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    addRef(ns.substring(with: m.range(at: 2)), txt.isEmpty ? nil : txt, nil)
+                }
+            }
+        }
+        let pat = #"https?://[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])/api/files/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file://)?(?:~/|/(?!/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b"#
+        if let re = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
+            let det = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            for src in (preview.map { [$0.body, $0.html, det.hasPrefix("{") ? "" : det, targetUrl] } ?? [det, targetUrl]) where !src.isEmpty {
+                let ns = src as NSString; for m in re.matches(in: src, range: NSRange(location: 0, length: ns.length)) { addRef(ns.substring(with: m.range), nil, nil) }
             }
         }
         return out
     }
     private func openRef(_ ref: ApprovalRef) {
         guard ref.isLocal else { s.openHiveTarget(ref.target); return }
-        let u = URL(fileURLWithPath: (ref.target as NSString).expandingTildeInPath)
-        guard FileManager.default.fileExists(atPath: u.path) else { s.flash("File not found: \(ref.label)"); return }
-        if u.pathExtension.lowercased() == "zip" { NSWorkspace.shared.activateFileViewerSelecting([u]) } else { NSWorkspace.shared.open(u) }
+        let exp = (ref.target as NSString).expandingTildeInPath
+        let list = exp.hasPrefix("/") ? [URL(fileURLWithPath: exp)] : ["Downloads", "Desktop", "Movies", "Documents"].map { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent($0).appendingPathComponent(exp) }
+        if let u = list.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            if u.pathExtension.lowercased() == "zip" { NSWorkspace.shared.activateFileViewerSelecting([u]) } else { NSWorkspace.shared.open(u) }; return
+        }
+        if !exp.hasPrefix("/"), let srv = IdeStore.serverFileURL(for: "/api/files/\(exp)", base: s.node?.base ?? "", token: s.node?.token ?? "") { NSWorkspace.shared.open(srv); return }
+        s.flash("File not found: \(ref.label)")
     }
 
     var body: some View {
-        let detail = a.cleanDetail, preview = a.outboundPreview, ctx = a.contextLabel, refs = Self.extractRefs(detail: a.detail, targetUrl: a.targetUrl, preview: preview)
+        let detail = a.cleanDetail, preview = a.outboundPreview, ctx = a.contextLabel, refs = Self.extractRefs(detail: a.detail, targetUrl: a.targetUrl, preview: preview), isFull = hud.expandedReview
+        let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 240 || (detail?.count ?? 0) > 240 || refs.contains { $0.icon == "play.fill" || $0.icon == "photo" || $0.icon == "waveform" }
+        let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
+        let htmlH = isFull ? max(240, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : 170
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Text(a.cleanSummary).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                if a.rescue || a.taskId > 0 { VStack(alignment: .trailing, spacing: 4) {
+                if a.rescue || a.taskId > 0 || canFullReview || isFull { VStack(alignment: .trailing, spacing: 4) {
                     if a.rescue { Tag(text: "Ready for you", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                    if a.taskId > 0 { Button { s.open(task: a.taskId); NSApp.activate(ignoringOtherApps: true); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 9.5, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
+                    if canFullReview || isFull || a.taskId > 0 { HStack(spacing: 6) {
+                        if canFullReview || isFull {
+                            Button { hud.expandedReview.toggle(); if hud.expandedReview && preview == nil && detail != nil { showDetails = true } } label: {
+                                HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 9.5, weight: .semibold)); Text(isFull ? "Compact" : "Full review") }
+                                    .font(inter(11.5, .medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
+                            }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact corner popup" : "Expand to centered review sheet")
+                        }
+                        if a.taskId > 0 { Button { s.open(task: a.taskId); NSApp.activate(ignoringOtherApps: true); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 9.5, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
+                    } }
                 } }
             }
             if !ctx.isEmpty || detail != nil {
@@ -175,8 +237,8 @@ struct ApprovalCard: View {
                     }
                     if !preview.recipients.isEmpty || !preview.subject.isEmpty { Hair() }
                     if preview.hasHtml && !editingPreview {
-                        ApprovalHTMLPreview(html: preview.html)
-                            .frame(height: expandPreview ? 320 : 170)
+                        ApprovalHTMLPreview(html: preview.html, base: s.node?.base ?? "", token: s.node?.token ?? "")
+                            .frame(height: htmlH)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         HStack(spacing: 10) {
@@ -188,13 +250,13 @@ struct ApprovalCard: View {
                                 editingPreview = true
                                 ApprovalHUD.shared.focusForTyping()
                             }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
-                            Button(expandPreview ? "Compact preview" : "Expand preview") { expandPreview.toggle() }
+                            Button(isFull ? "Compact preview" : "Expand preview") { hud.expandedReview.toggle() }
                                 .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
                         }
                     } else if editingPreview {
                         TextEditor(text: $editedBody)
                             .font(inter(12.5)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
-                            .padding(6).frame(height: expandPreview ? 260 : 165)
+                            .padding(6).frame(height: isFull ? min(360, htmlH) : (expandPreview ? 260 : 165))
                             .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
                         HStack(spacing: 10) {
@@ -208,7 +270,7 @@ struct ApprovalCard: View {
                         ScrollView {
                             Text(shownBody).font(inter(12.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
-                        }.frame(maxHeight: expandPreview ? 220 : 148).clipped()
+                        }.frame(maxHeight: isFull ? min(440, htmlH) : (expandPreview ? 220 : 148)).clipped()
                         Hair()
                         HStack(spacing: 10) {
                             if hasInlineEdits { Text("Edited").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
@@ -229,7 +291,7 @@ struct ApprovalCard: View {
             }
             if showDetails, let detail {
                 ScrollView { Text(detail).font(mono(11.5)).foregroundStyle(Ink.text).lineSpacing(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8) }
-                    .frame(maxHeight: 220).clipped().padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 220).clipped().padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
             }
             if !refs.isEmpty { ChipWrap { ForEach(refs, id: \.self) { ref in
                 Button { openRef(ref) } label: { HStack(spacing: 5) { Image(systemName: ref.icon).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.honey); Text(ref.label).font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().help(ref.target)
@@ -276,13 +338,15 @@ struct ApprovalCard: View {
 
 struct ApprovalStack: View {
     let items: [ApprovalItem]
+    @ObservedObject private var hud = ApprovalHUD.shared
     @State private var index = 0
     var body: some View {
         let safeIdx = min(max(0, index), max(0, items.count - 1))
         let current = items.indices.contains(safeIdx) ? items[safeIdx] : nil
         let wide = current?.outboundPreview?.hasHtml == true
+        let width = ApprovalHUD.sheetWidth(expanded: hud.expandedReview, hasHtml: wide, screenFrame: ApprovalHUD.activeScreenFrame)
         VStack(alignment: .trailing, spacing: 8) {
-            if let current { ApprovalCard(a: current, s: IdeStore.shared) }
+            if let current { ApprovalCard(a: current, s: IdeStore.shared).id(current.id) }
             if items.count > 1 {
                 HStack(spacing: 8) {
                     Text("\(safeIdx + 1) of \(items.count) approvals").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
@@ -294,41 +358,48 @@ struct ApprovalStack: View {
                 .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
             }
         }
-        .frame(width: wide ? 480 : 420).fixedSize(horizontal: false, vertical: true)
+        .frame(width: width).fixedSize(horizontal: false, vertical: true)
         .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
         .onChange(of: items.map(\.id)) { _, _ in if index >= items.count { index = 0 } }
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
+        .onChange(of: current?.id ?? "") { _, newId in hud.syncActiveApproval(newId) }
+        .onAppear { hud.syncActiveApproval(current?.id ?? "") }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.position(size: $0) }
     }
 }
-// Top-right, above every app and without taking focus, whenever something is waiting on you.
+// Top-right by default without taking focus, with optional centered Full review sheet inside this single canonical surface.
 @MainActor
-final class ApprovalHUD {
+final class ApprovalHUD: ObservableObject {
     static let shared = ApprovalHUD()
-    private var panel: NSPanel?
-    private var host: FirstClickHostingView<ApprovalStack>?
+    @Published var expandedReview = false { didSet { guard oldValue != expandedReview else { return }; animateNext = true; DispatchQueue.main.async { [weak self] in guard let self, self.animateNext, let host = self.host else { return }; self.position(size: host.fittingSize) } } }
+    private var panel: NSPanel?; private var host: FirstClickHostingView<ApprovalStack>?; private var activeId = ""; private var animateNext = false
 
+    static var activeScreenFrame: NSRect { shared.panel?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900) }
+    nonisolated static func sheetWidth(expanded: Bool, hasHtml: Bool, screenFrame f: NSRect) -> CGFloat { expanded ? max(480, min(780, f.width - 64)) : (hasHtml ? 480 : 420) }
+    nonisolated static func htmlPreviewHeight(expanded: Bool, screenFrame f: NSRect) -> CGFloat { expanded ? max(280, min(540, floor(f.height * 0.56))) : 170 }
+    nonisolated static func panelFrame(size: CGSize, expanded: Bool, screenFrame f: NSRect) -> NSRect {
+        let w = min(size.width, max(320, f.width - 32)), h = min(size.height, max(240, floor(f.height * (expanded ? 0.82 : 0.90))))
+        return expanded ? NSRect(x: round(f.midX - w / 2), y: round(f.midY - h / 2), width: w, height: h) : NSRect(x: round(f.maxX - w - 16), y: round(f.maxY - h - 16), width: w, height: h)
+    }
+    func syncActiveApproval(_ id: String) { if !activeId.isEmpty && activeId != id { expandedReview = false }; activeId = id }
     func update(_ pending: [ApprovalItem]) {
-        guard !pending.isEmpty else { panel?.orderOut(nil); return }
+        guard !pending.isEmpty else { expandedReview = false; activeId = ""; panel?.orderOut(nil); return }
+        if !activeId.isEmpty && !pending.contains(where: { $0.id == activeId }) { expandedReview = false }
         if let host { host.rootView = ApprovalStack(items: pending) } else {
             let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
-            let h = FirstClickHostingView(rootView: ApprovalStack(items: pending))
-            p.contentView = h; panel = p; host = h
+            let h = FirstClickHostingView(rootView: ApprovalStack(items: pending)); p.contentView = h; panel = p; host = h
         }
         guard let panel, let host else { return }
-        resize(host.fittingSize)
-        panel.orderFrontRegardless()
+        position(size: host.fittingSize); panel.orderFrontRegardless()
     }
-    func focusForTyping() {
-        guard let panel, panel.isVisible else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+    func focusForTyping() { guard let panel, panel.isVisible else { return }; NSApp.activate(ignoringOtherApps: true); panel.makeKeyAndOrderFront(nil) }
+    func position(size: CGSize) {
+        guard let panel, size.width > 0, size.height > 0 else { return }
+        let target = Self.panelFrame(size: size, expanded: expandedReview, screenFrame: Self.activeScreenFrame), anim = animateNext; animateNext = false
+        if anim { NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.18; ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut); panel.animator().setFrame(target, display: true) } } else { panel.setFrame(target, display: true) }
     }
-    func resize(_ size: CGSize) {
-        guard let panel else { return }
-        if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
-    }
+    func resize(_ size: CGSize) { position(size: size) }
 }
 // Nonactivating floating Next-Task prompt shown above all apps when the owner completes a scheduled block.
 private struct CoachNextCard: View {
