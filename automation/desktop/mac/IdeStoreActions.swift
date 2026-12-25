@@ -246,14 +246,26 @@ extension IdeStore {
         let encKey = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
         return URL(string: "\(cleanBase)\(t)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")")
     }
-    func openExternalApp(for agentName: String) {
-        let low = agentName.lowercased()
-        let appPaths = low.hasPrefix("antigravity:") ? ["/Applications/Antigravity.app"] : (low.hasPrefix("claude:") ? ["/Applications/Claude.app", "/System/Applications/Utilities/Terminal.app"] : ["/Applications/Codex.app", "/System/Applications/Utilities/Terminal.app"])
-        if let found = appPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: found), configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            flash("Open your external app to continue this session.")
+    func openExternalApp(for agentName: String, harness: String = "") {
+        let low = "\(agentName) \(harness)".lowercased()
+        let targets: [(String, String)] = low.contains("antigravity") ? [("com.google.antigravity", "/Applications/Antigravity.app")]
+            : low.contains("claude") ? [("com.anthropic.claudefordesktop", "/Applications/Claude.app"), ("com.apple.Terminal", "/System/Applications/Utilities/Terminal.app")]
+            : [("com.openai.codex", "/Applications/Codex.app"), ("com.apple.Terminal", "/System/Applications/Utilities/Terminal.app")]
+        for (bid, path) in targets {
+            let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) ?? (FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil)
+            if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first(where: { !$0.isTerminated }) {
+                if #available(macOS 14.0, *) { NSApp.yieldActivation(to: running) }
+                running.unhide(); running.activate(options: [.activateAllWindows])
+                if let appURL { let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true; NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, _ in } }
+                return
+            }
+            if let appURL {
+                let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+                NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, err in if err != nil { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = ["-a", appURL.path]; try? p.run() } }
+                return
+            }
         }
+        flash("Open your external app to continue this session.")
     }
     nonisolated static func localFileURL(for target: String) -> URL? {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)

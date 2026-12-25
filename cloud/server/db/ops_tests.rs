@@ -1,0 +1,70 @@
+use super::*;
+use crate::{db::Db, hive::Engine};
+
+#[test]
+fn dedups_replaces_rescopes_and_organizes_rules() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let r1 = add_rule(&hive, "Keep Hive harness lean and clean", "keep it lean", "folder:/repo/hive/").unwrap();
+    assert_eq!(r1, add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap());
+    let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
+    hive.db.run("update rules set hits=12, exposures=12, acks=5 where id=?", args!(r2));
+    let r3 = add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
+    assert_eq!((r2, hive.db.get("select acks, exposures from rules where id=?", args!(r3)).unwrap()), (r3, json!({"acks":5,"exposures":12})));
+    assert_eq!(update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap()["scope"], "project:hive");
+    let text = format_rules_organized(&rules_for(&hive, &[], "", "", "", "hive"));
+    assert!(text.find("[project:hive]").unwrap() < text.find("[global]").unwrap());
+    let o1 = override_rule(&hive, r1).unwrap();
+    assert_eq!((&o1["overrides"], &o1["noisy"]), (&json!(1), &json!(false)));
+    let o2 = override_rule(&hive, r1).unwrap();
+    assert_eq!((&o2["overrides"], &o2["noisy"]), (&json!(2), &json!(true)));
+    assert!(!rule_is_noisy(20, 2) && rule_is_noisy(10, 2));
+    assert!(override_rule(&hive, 99999).is_err());
+
+    let card = create_approval(&hive, (0, 0), ("type_password", "payment_card"), ("Card", "", "h1"), ("", ""));
+    let dec_card = decide_approval(&hive, &s(&card["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
+    assert_eq!(dec_card["always_allow_saved"], false);
+    assert!(!is_always_allowed(&hive, "type_password", "payment_card"));
+    let del = create_approval(&hive, (0, 0), ("mac_apple", "delete_apple"), ("Del", "", "h2"), ("", ""));
+    let dec_del = decide_approval(&hive, &s(&del["id"]), &json!({"decision":"approve","always_allow":true})).unwrap();
+    assert_eq!(dec_del["always_allow_saved"], true);
+    assert!(is_always_allowed(&hive, "mac_apple", "delete_apple"));
+    let exp = sync_peer_export(&hive, 0);
+    let hive2 = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let imp = sync_peer_import(&hive2, &exp);
+    assert!(imp["added_rules"].as_u64().unwrap_or(0) >= 2 && imp["added_objects"].as_u64().unwrap_or(0) >= 1);
+
+    hive.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','hive','','[]','active','/Users/you/hive',1),('/Users/you/Library/scratch-workspaces/x','x','','[]','active','',1)", &[]);
+    let d1 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','folder:/Users/you/hive',3,'',1)", &[]);
+    let d2 = hive.db.run("insert into rules(text,quote,scope,hits,when_json,at) values('Write Hive in Rust','rust','project:hive',2,'{\"event\":\"before_edit\"}',2)", &[]);
+    let _d3 = hive.db.run("insert into rules(text,quote,scope,at) values('Media rule','c','folder:/Users/you/media_tools',1)", &[]);
+    let cr = crate::db::consolidate_rules(&hive, &json!({"project_paths":{"media_lab":"/Users/you/media_lab"},"aliases":{"/Users/you/media_tools":"/Users/you/media_lab"}}));
+    assert!(cr["rescoped"].as_u64().unwrap_or(0) >= 2 && cr["deduped"].as_u64().unwrap_or(0) >= 1 && cr["projects_cleaned"].as_u64().unwrap_or(0) >= 1);
+    let kept_rust = hive.db.get("select id,scope,hits,when_json from rules where active=1 and text='Write Hive in Rust'", &[]).unwrap();
+    assert_eq!((kept_rust["id"].as_i64(), kept_rust["scope"].as_str(), kept_rust["hits"].as_i64()), (Some(d2), Some("folder:/Users/you/hive"), Some(5)));
+    assert_eq!(hive.db.get("select active from rules where id=?", args!(d1)).unwrap()["active"], 0);
+    assert!(rules_for(&hive, &[], "", "", "/var/lib/hive/repo", "hive").iter().any(|r| r["id"] == d2));
+}
+
+#[test]
+fn pii_scrubber_and_workspace_publish_strip_personal_data() {
+    let (clean, count) = scrub_pii_counted("Contact alice.smith@example.com or (608) 555-0199 / +1-415-555-2671 at 742 Evergreen Terrace, Springfield, IL 62704 and 123 Main St, Apt 4B. Path: /Users/you/notes/secret.txt and /home/dev/cfg. Auth: Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.sig123456 key=sk-live9876543210abcd hex=0123456789abcdef0123456789abcdef");
+    for leaked in ["alice.smith@example.com", "555-0199", "555-2671", "742 Evergreen", "123 Main St", "/Users/you", "/home/dev", "payload123456", "sk-live9876543210abcd", "0123456789abcdef0123456789abcdef"] { assert!(!clean.contains(leaked)); }
+    assert!(count >= 9 && clean.contains("[redacted-email]") && clean.contains("[redacted-phone]") && clean.contains("[redacted-address]") && clean.contains("[redacted-token]") && clean.contains("~/notes/secret.txt"));
+    let state = std::env::temp_dir().join(format!("hive-pub-{}", now()));
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let tid = hive.add_task(0, &json!({"title":"Food Finder for alice@example.edu"}));
+    set_task_view(&hive, tid, "<main><h2>Near 100 Main St</h2><p>Call 212-555-0142</p></main>", &json!({"owner":"Alice","email":"alice@example.edu","address":"100 Main St, Example City, ST 10001","items":["Tacos","Ramen","Pho","Pizza"]})).unwrap();
+    let pubbed = publish_sanitized_workspace(&hive, tid, "", "").unwrap();
+    assert!(!s(&pubbed["sanitized_html"]).contains("100 Main St") && !s(&pubbed["sanitized_html"]).contains("555-0142") && pubbed["redacted_count"].as_u64().unwrap_or(0) >= 4 && pubbed["bundle"]["format"] == "hive-addon-v1" && list_apps(&hive).iter().any(|a| a["slug"] == pubbed["slug"]));
+    assert_eq!((&pubbed["demo_state"]["owner"], &pubbed["demo_state"]["email"], &pubbed["demo_state"]["address"], pubbed["demo_state"]["items"].as_array().map(Vec::len)), (&json!("Demo User"), &json!("demo@example.com"), &json!("123 Demo St"), Some(3)));
+    let via_tool = Arc::new(hive).tool_inner("ui", &json!({"action":"publish_workspace_addon","title":"Quick Food Picker"}), 1, tid).unwrap();
+    assert!(s(&via_tool).contains("\"slug\":\"quick-food-picker\"") && s(&via_tool).contains("\"redacted_count\""));
+    let h2 = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    let r1 = h2.db.run("insert into requests(at,node,agent,text,context) values(1,'mac','antigravity:s-hw','a','{\"folder\":\"/Users/you/hive/hardware\",\"project\":\"hardware\"}')", &[]);
+    let t1 = h2.add_task(r1, &json!({"title":"Old","project":"hardware","mode":"external","agent":"antigravity:s-hw"}));
+    let r2 = h2.db.run("insert into requests(at,node,agent,text,context) values(2,'mac','antigravity:s-hw','b','{\"folder\":\"/Users/you/sensor-app\",\"project\":\"sensor-app\"}')", &[]);
+    let t2 = h2.add_task(r2, &json!({"title":"New","project":"sensor-app","mode":"external","agent":"antigravity:s-hw"}));
+    sync_external_folder(&h2, t2, r2);
+    h2.db.run("insert into apps(slug,title,description,html,meta,updated) values('bad-meta','Bad','d','<p>x</p>','{malformed',9999999999999)", &[]);
+    assert_eq!((h2.db.get("select project from tasks where id=?", args!(t1)).unwrap()["project"].as_str(), h2.db.get("select path from projects where slug='sensor-app'", &[]).unwrap()["path"].as_str(), list_apps(&h2).iter().any(|a| a["slug"] == "bad-meta"), list_apps(&h2).iter().any(|a| a["slug"] == "life-coach")), (Some("sensor-app"), Some("/Users/you/sensor-app"), true, true)); let _ = std::fs::remove_dir_all(&state);
+}

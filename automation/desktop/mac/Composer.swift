@@ -961,11 +961,12 @@ struct Composer: View {
                 HStack(spacing: 10) {
                     Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(t.pendingInboxCount) saved message\(t.pendingInboxCount == 1 ? "" : "s") waiting in Hive for \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
-                        Text("Open \(t.harness) to deliver automatically on your next turn.").font(inter(12)).foregroundStyle(Ink.muted)
+                        Text("\(t.pendingInboxCount) saved message\(t.pendingInboxCount == 1 ? "" : "s") waiting to wake \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
+                        Text("Click Retry wake to continue automatically, or open \(t.harness) directly.").font(inter(12)).foregroundStyle(Ink.muted)
                     }
                     Spacer(minLength: 6)
-                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName) }.buttonStyle(Pill(primary: true)).fixedSize()
+                    Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize()
+                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize()
                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
             }
             if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }

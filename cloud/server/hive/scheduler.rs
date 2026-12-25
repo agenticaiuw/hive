@@ -793,12 +793,11 @@ impl Hive {
     }
 
     fn agent_for_session(&self, name: &str, task: i64) -> i64 {
-        if let Some(a) = self.db.get("select id from agents where kind='claude' and name=?", args!(name)) {
+        let (raw, bare) = crate::db::ops::session_args(name);
+        let sql = format!("select a.id from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL);
+        if let Some(a) = self.db.get(&sql, args!(raw, bare)) {
             let id = a["id"].as_i64().unwrap_or(0);
-            self.db.run(
-                "update agents set task_id=?, role='external', status='working', updated=? where id=?",
-                args!(task, now(), id),
-            );
+            self.db.run("update agents set task_id=?, role='external', status='working', updated=? where id=?", args!(task, now(), id));
             return id;
         }
         self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'working',?,?)", args!(task, name, now(), now()))

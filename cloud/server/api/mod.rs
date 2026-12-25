@@ -1251,6 +1251,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "node", "hello"]) => {
             if let Some(d) = hive.moved_to.lock().unwrap().clone() { return Res::new(410, "application/json", json!({"error":"This Hive Server has moved.","moved_to":d}).to_string()); }
             let nid = s(&b["id"]);
+            let mac_reconnected = s(&b["kind"]) == "mac" && !hive.db.all("select id,kind,name,seen,tools from nodes where kind='mac' order by seen desc limit 4", &[]).iter().any(crate::hive::node_online);
             hive.db.run("delete from nodes where kind=? and name=? and id!=? and display_name is null and seen < ?", args!(s(&b["kind"]), s(&b["name"]), nid.clone(), now() - 3_600_000));
             let nmeta = json!({"engine": s(&b["engine"]), "platform": s(&b["platform"]), "locks": b["locks"]});
             hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=excluded.seen,version=excluded.version,meta=excluded.meta",
@@ -1260,6 +1261,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 hive.db.run("update tokens set node_id='' where node_id=? and hash!=?", args!(nid.clone(), th.clone()));
                 hive.db.run("update tokens set node_id=? where hash=?", args!(nid, th));
             }
+            #[cfg(not(test))]
+            if mac_reconnected { let h = hive.clone(); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(2)); let _ = h.retry_pending_external_wakes(); }); }
+            #[cfg(test)] let _ = mac_reconnected;
             hive.bump(); Res::json(&json!({"ok":true,"version":hive_protocol::DEVICES}))
         }
         ("GET", ["api", "node", "next"]) => {

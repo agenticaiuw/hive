@@ -1390,3 +1390,25 @@ fn grant_and_message_race_never_spawns_duplicate_worker_and_gates_outbound_html_
     assert!(pending.iter().any(|a| s(&a["preview_html"]).contains("<h1>Weekly Team Sync</h1>")), "missing preview_html in {pending:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn external_agy_seamless_wake_aliases_cli_thread_and_builds_seed_command() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "test".into(), "http://127.0.0.1:1".into());
+    let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','antigravity:desk-1','Fix UI','{\"folder\":\"/Users/you/demo\"}','planned','')", &[]);
+    let t1 = hive.add_task(req, &json!({"title":"Initial Desktop work","quote":"Fix UI","agent":"antigravity:desk-1","project":"demo","mode":"external","nodes":["mac"]}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(t1)).unwrap()["agent_id"].as_i64().unwrap();
+    hive.db.run("update agents set thread='cli-cont-99', model='gemini-4-neon', effort='xhigh' where id=?", args!(aid));
+    // Thread alias resolves back to the exact same external agent (zero duplicate sessions).
+    assert_eq!(ops::resolve_session_agent(&hive, "cli-cont-99").map(|(a, _)| a), Some(aid));
+    assert_eq!(ops::resolve_session_agent(&hive, "antigravity:cli-cont-99").map(|(a, _)| a), Some(aid));
+    let t2 = hive.add_task(req, &json!({"title":"Follow-up from CLI wake","quote":"Check embed","agent":"antigravity:cli-cont-99","project":"demo","mode":"external","nodes":["mac"]}));
+    assert_eq!(hive.db.get("select agent_id from tasks where id=?", args!(t2)).unwrap()["agent_id"].as_i64(), Some(aid));
+    assert_eq!(ops::session_tasks(&hive, "cli-cont-99", false).len(), 2);
+    // Continuity prompt carries session binding, folder, prior tasks, and owner message; wake script emits HIVE_CLI_THREAD.
+    let seed = hive.build_agy_continuity_prompt(aid, "desk-1", "/Users/you/demo", &["Check why embed failed".into()]);
+    assert!(seed.contains("session=\"desk-1\"") && seed.contains("Initial Desktop work") && seed.contains("Check why embed failed"));
+    let cmd = Hive::remote_agy_wake_cmd("desk-1", "cli-cont-99", "gemini-4-neon-xhigh", "/Users/you/demo", "Check embed", &seed);
+    assert!(cmd.contains("HIVE_SESSION_OVERRIDE=\"$SID\"") && cmd.contains("HIVE_CLI_THREAD:") && cmd.contains("if [ -d '/Users/you/demo' ]") && cmd.contains("SAVED='cli-cont-99'"));
+    assert_eq!(Hive::parse_cli_thread_marker("exit 0\nHIVE_CLI_THREAD:abc-123_def\n"), Some("abc-123_def".into()));
+    assert_eq!(Hive::parse_cli_thread_marker("HIVE_CLI_THREAD:bad id with spaces"), None);
+}

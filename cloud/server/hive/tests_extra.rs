@@ -618,13 +618,12 @@ fn idle_external_resume_failure_surfaces_needs_and_log_instead_of_fake_working()
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(dep)).unwrap()["status"]), "waiting_on");
     let retried = hive.retry_pending_external_wakes();
     assert_eq!(retried["ok"], json!(true));
-    // Antigravity Desktop session: never flip seen=1, reset agent to idle, leave task status uncorrupted, log helpful notice once.
+    // Offline/failed wake on a waiting_on task preserves seen=0, resets agent to idle, and leaves waiting_on uncorrupted.
     hive.db.run("update agents set status='working' where id=?", args!(aid));
-    assert!(!hive.report_external_resume_failure("antigravity:conv-wake", dep, dep_mid, "agy_desktop_session"));
+    assert!(!hive.report_external_resume_failure("antigravity:conv-wake", dep, dep_mid, "offline"));
     assert_eq!(hive.db.get("select seen from messages where id=?", args!(dep_mid)).unwrap()["seen"], 0);
     assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "idle");
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(dep)).unwrap()["status"]), "waiting_on");
-    assert!(s(&hive.db.get("select text from log where task_id=? and who='hive' order by id desc limit 1", args!(dep)).unwrap()["text"]).contains("Antigravity Desktop"));
 }
 
 #[test]

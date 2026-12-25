@@ -56,13 +56,17 @@ fn read_agy_transcript_tail(home: &std::path::Path, session: &str) -> Option<Str
     use std::io::{Read, Seek, SeekFrom};
     let sid = session.trim();
     if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return None; }
-    let mut f = std::fs::File::open(home.join(".gemini/antigravity/brain").join(sid).join(".system_generated/logs/transcript.jsonl")).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(65_536);
-    if start > 0 { f.seek(SeekFrom::Start(start)).ok()?; }
-    let mut buf = Vec::with_capacity((len - start) as usize);
-    f.take(65_536).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    for dir in [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"] {
+        if let Ok(mut f) = std::fs::File::open(home.join(dir).join(sid).join(".system_generated/logs/transcript.jsonl")) {
+            let len = f.metadata().ok()?.len();
+            let start = len.saturating_sub(65_536);
+            if start > 0 { f.seek(SeekFrom::Start(start)).ok()?; }
+            let mut buf = Vec::with_capacity((len - start) as usize);
+            f.take(65_536).read_to_end(&mut buf).ok()?;
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+    None
 }
 pub(super) fn parse_latest_agy_reply(tail: &str) -> Option<(i64, String)> {
     for line in tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")) {
@@ -562,13 +566,21 @@ pub mod hook {
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
+        let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok();
+        handle_with_override(e, cli_harness, cli_event, hive, seen_file, ov.as_deref())
+    }
+    fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>, ov: Option<&str>) -> Option<Value> {
         let mut seen = SeenCache::load(seen_file);
         let state_path = seen_file.map(|p| p.with_file_name("hook-state.json")).unwrap_or_else(hook_state::default_path);
         let rs_path = super::read_set::path_for(seen_file);
-        let (agy, session, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
-        let delegated = root_session_id(e) != session || e["is_subagent"] == true
-            || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != session)
+        let (agy, raw_sid, raw_folder) = (is_agy(e, cli_harness), session_id(e), resolve_folder(e));
+        let delegated = root_session_id(e) != raw_sid || e["is_subagent"] == true
+            || e["agent_id"].as_str().is_some_and(|id| !id.is_empty() && id != raw_sid)
             || e["agent_type"].as_str().is_some_and(|t| !t.is_empty());
+        let env_sid = (!delegated).then_some(ov).flatten()
+            .map(|v| { let t = v.trim(); t.split_once(':').map(|(_, r)| r).unwrap_or(t).trim().to_string() })
+            .filter(|s| !s.is_empty());
+        let session = env_sid.as_deref().unwrap_or(raw_sid);
         let folder = if delegated { raw_folder } else { hook_state::session_folder(&state_path, session).unwrap_or(raw_folder) };
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
         if let Some(sf) = seen_file.filter(|_| !delegated).map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &folder, session); }
@@ -702,7 +714,7 @@ pub mod hook {
             if delegated || e["continuationActive"] == true || e["stop_hook_active"] == true || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() { return None; }
             if let Err(reason) = super::preferences::check(&state_path, session) { return Some(json!({"decision":if agy { "continue" } else { "block" }, "reason":reason})); }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
-            let latest_reply = if agy { super::detect_agy_latest_reply(session) } else {
+            let latest_reply = if agy { super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session)) } else {
                 e["last_assistant_message"].as_str().or(e["transcript_last_reply"].as_str()).map(str::trim).filter(|s| !s.is_empty()).map(|s| (0i64, s.to_string()))
             };
             if agy { if let Ok(v) = &open_res { sync_agy_reply_with(session, &mut seen, hive, v, latest_reply.clone()); } }
@@ -793,7 +805,10 @@ pub mod hook {
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
-            for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
+            for m in &msgs {
+                let txt = m["text"].as_str().unwrap_or("").trim();
+                if !txt.is_empty() && !prompt.contains(txt) { out += &format!("Message: {txt}\n"); }
+            }
             let tl = if reachable { open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_tasks`):\n{tl}\n"); }
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
@@ -817,7 +832,10 @@ pub mod hook {
             inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
             if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             if need_full { let c = super::read_set::format_contracts(&rs_path, &folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
-            for m in &msgs { out += &format!("Message: {}\n", m["text"].as_str().unwrap_or("")); }
+            for m in &msgs {
+                let txt = m["text"].as_str().unwrap_or("").trim();
+                if !txt.is_empty() && !prompt.contains(txt) { out += &format!("Message: {txt}\n"); }
+            }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
             if reachable {
@@ -1447,6 +1465,21 @@ pub mod hook {
             assert_eq!(hook_state::session_base_head(&state_p, &dir_s, "bh-1"), sha2);
             assert!(hook_state::touched_files(&state_p, "bh-1").is_empty());
             std::fs::remove_dir_all(&root).ok();
+        }
+
+        #[test]
+        fn hive_session_override_binds_cli_wake_hooks_without_duplicating_prompt_or_hijacking_subagents() {
+            let dir = std::env::temp_dir().join(format!("hive-ov-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (dir_s, seen_p, calls) = (dir.to_string_lossy().to_string(), dir.join("seen.json"), std::cell::RefCell::new(Vec::<String>::new()));
+            let hive = |_m: &str, p: &str, _b: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[{"text":"Check embed link"}],"tasks":[]}) } else { json!([]) }) };
+            let out = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"[Hive Seamless Continuation]\nCheck embed link","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap();
+            let txt = out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+            assert!(calls.borrow().iter().any(|c| c.contains("session=desk-parent-1")) && !txt.contains("Message: Check embed link"), "calls={calls:?} txt={txt}");
+            let before = calls.borrow().len();
+            let _ = handle_with_override(&json!({"hookEventName":"SessionStart","conversationId":"sub-2","rootConversationId":"cli-child-9","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
+            assert!(!calls.borrow()[before..].iter().any(|c| c.contains("desk-parent-1")));
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
