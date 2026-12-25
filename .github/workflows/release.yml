@@ -62,7 +62,7 @@ jobs:
   mac:
     needs: [gate]
     if: github.repository == 'agenticaiuw/hive' && needs.gate.outputs.run == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     # Signed with the repo's Developer ID and notarized with its App Store Connect key, here and only here: every Mac downloads
     # this build (Safari runs Hive for Safari only from a notarized app). People download Hive-Mac.dmg (Hive.app alone, to
     # double-click: it installs itself into Applications and opens, and sets the Mac up as their Hive Server, which it carries,

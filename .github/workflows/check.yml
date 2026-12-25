@@ -48,7 +48,7 @@ jobs:
   mac:
     needs: [check]
     if: needs.check.outputs.mac == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }

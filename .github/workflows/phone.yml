@@ -82,7 +82,7 @@ jobs:
   ipa:
     needs: [gate]
     if: needs.gate.outputs.run == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     env:
       SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.IOS_CERTIFICATE != '' }}
@@ -191,7 +191,7 @@ jobs:
   appstore:
     needs: [gate, ipa]
     if: needs.ipa.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.udid == ''
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       DIST_SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && secrets.IOS_DIST_CERTIFICATE != '' && secrets.APPSTORE_PROFILE_APP != '' && secrets.APPSTORE_PROFILE_SAFARI != '' }}
     steps:
