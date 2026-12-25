@@ -5,7 +5,7 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const PROTECTED_OBJECT_KINDS: &[&str] = &["note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event", "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "life_planner_prefs", "life_planner_history", "life_coach_model", "manager_status", "compiled_brief", "hive_config"];
+const PROTECTED_OBJECT_KINDS: &[&str] = &["note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event", "approval_allow", "clarification_trajectory", "action_default", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "life_planner_prefs", "life_planner_history", "life_coach_model", "manager_status", "compiled_brief", "hive_config", "specialist_agent"];
 
 pub fn index_life_config(hive: &Hive) -> Value {
     let cur = hive.db.get("select data_json from objects where kind='index_life_config' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
@@ -150,9 +150,9 @@ pub fn run_hygiene(hive: &Hive) -> Value {
         let (oid, title) = (o["id"].as_i64().unwrap_or(0), s(&o["title"]));
         if kept_opps.iter().any(|k| crate::db::life_os::title_overlap(k, &title) >= 0.50) { hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid)); opp_deduped += 1; } else { kept_opps.push(title); }
     }
-    let (pruned, scope_flagged, b) = (prune_stale_decisions(hive), audit_global_rule_scopes(hive), crate::db::brief::compile_context_brief(hive, "", "", None));
-    if mem_deduped + contacts_merged + orgs_unified + opp_deduped + pruned + scope_flagged > 0 { hive.bump(); }
-    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "opportunities_deduped": opp_deduped, "decisions_pruned": pruned, "rule_scope_flagged": scope_flagged, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
+    let (pruned, scope_flagged, spec_proposed, b) = (prune_stale_decisions(hive), audit_global_rule_scopes(hive), crate::db::specialists::propose_specializations(hive), crate::db::brief::compile_context_brief(hive, "", "", None));
+    if mem_deduped + contacts_merged + orgs_unified + opp_deduped + pruned + scope_flagged + spec_proposed > 0 { hive.bump(); }
+    json!({"ok": true, "rules": rc, "backfill": bf, "memories_deduped": mem_deduped, "opportunities_deduped": opp_deduped, "decisions_pruned": pruned, "rule_scope_flagged": scope_flagged, "specialists_proposed": spec_proposed, "contacts_merged": contacts_merged, "orgs_unified": orgs_unified, "brief_tokens": b["token_estimate"], "raw_kb_tokens": b["raw_kb_tokens"], "compression_pct": b["compression_pct"]})
 }
 fn upsert_decision(hive: &Hive, d: &Value) -> bool {
     let (itype, a, b, sc, raw_title, dk) = (if s(&d["item_type"]) == "memory" { "memory" } else { "rule" }, d["item_a_id"].as_i64().unwrap_or(0), d["item_b_id"].as_i64().unwrap_or(0), s(&d["scope"]), s(&d["title"]), s(&d["decision_kind"]));
@@ -315,6 +315,21 @@ pub fn resolve_decision(hive: &Hive, decision_id: i64, choice: &str) -> Result<V
     let row = hive.db.get("select * from objects where id=? and kind='manager_decision'", args!(decision_id)).ok_or("No such decision.")?;
     let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
     let (itype, a, b, ch) = (s(&data["item_type"]), data["item_a_id"].as_i64().unwrap_or(0), data["item_b_id"].as_i64().unwrap_or(0), choice.trim().to_ascii_lowercase());
+    if s(&data["decision_kind"]) == "specialist_proposal" {
+        let spec_title = [s(&data["specialist_title"]), s(&data["proposed_title"]), s(&row["title"])].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_default();
+        let spec_desc = [s(&data["description"]), s(&data["summary"])].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_default();
+        let (st, created) = match ch.as_str() {
+            "create_specialist" | "approve" | "create" | "apply" | "keep_newer" => {
+                let reg = crate::db::specialists::register_specialist(hive, &json!({"domain": data["domain"], "title": spec_title, "description": spec_desc, "projects": data["projects"], "prompt": data["suggested_prompt"], "status": "dormant"}))?;
+                ("resolved", Some(reg))
+            }
+            "dismiss" | "ignore" | "keep_older" => ("dismissed", None),
+            other => return Err(format!("Unknown choice '{other}' (use create_specialist|approve|dismiss|ignore).")),
+        };
+        data["choice"] = json!(ch);
+        ops::update_object(hive, decision_id, &json!({"status": st, "data": data}))?; hive.bump();
+        return Ok(json!({"ok": true, "decision_id": decision_id, "choice": ch, "specialist": created, "archived": Value::Null}));
+    }
     if s(&data["decision_kind"]) == "rule_scope" {
         let target_scope = s(&data["proposed_scope"]);
         let (st, applied) = match ch.as_str() { "narrow" | "approve" | "apply" | "keep_newer" => { if a <= 0 || target_scope.trim().is_empty() { return Err("Missing rule id or proposed scope.".into()); } hive.db.run("update rules set scope=?, at=? where id=? and active=1", args!(target_scope.trim(), now(), a)); ("resolved", Some(target_scope.trim().to_string())) } "keep_global" | "keep_both" | "keep_older" => ("resolved", None), "dismiss" | "ignore" => ("dismissed", None), other => return Err(format!("Unknown choice '{other}' (use narrow|keep_global|dismiss|ignore).")) };

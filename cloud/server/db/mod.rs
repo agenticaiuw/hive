@@ -431,6 +431,7 @@ pub mod planner_view;
 pub mod rules_ops;
 pub mod settings_catalog;
 pub mod setup;
+pub mod specialists;
 pub mod view_guard;
 
 #[cfg(test)]

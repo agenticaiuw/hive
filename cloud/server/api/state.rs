@@ -120,7 +120,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let objs = |kind: &str, st: &str, lim: i64, full: bool| -> Vec<Value> { ops::list_objects(hive, kind, "", st, "", lim).into_iter().map(|o| compact_state_object(o, full)).collect() };
     Res::json(&json!({
         "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": ops::list_projects(hive), "locks": hive.locks(), "now": now(),
-        "always_on_agents": crate::db::manager::always_on_agents(hive), "life_planner": crate::db::life_os::planner_state_compact(hive), "coach_prompt": crate::db::life_coach_ext::active_coach_prompt(hive),
+        "always_on_agents": crate::db::manager::always_on_agents(hive), "specialists": crate::db::specialists::list_specialists(hive), "life_planner": crate::db::life_os::planner_state_compact(hive), "coach_prompt": crate::db::life_coach_ext::active_coach_prompt(hive),
         "developer_mode": hive.db.get("select json_extract(data_json,'$.enabled') as e from objects where kind='hive_config' and scope='developer_mode' order by id desc limit 1", &[]).is_some_and(|r| r["e"] == 1 || r["e"] == true),
         "tasks": tasks, "approvals": pending_approvals, "auto_allows": objs("approval_allow", "open", 40, false), "approval_policies": ops::approval_policies(hive), "autonomy_mode": ops::autonomy_mode(hive),
         "rules": rules_payload(hive, all_active_rules(hive), "", "", refs).into_iter().map(compact_state_rule).collect::<Vec<_>>(),

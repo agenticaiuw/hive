@@ -633,6 +633,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Err(e) => Res::err(if e == "No such task." { 404 } else { 400 }, &e),
         },
         ("GET", ["api", "owner-tasks"]) => handle_owner_tasks(hive),
+        ("GET", ["api", "specialists"]) => Res::json(&json!({"specialists": crate::db::specialists::list_specialists(hive), "candidates": crate::db::specialists::detect_specialization_candidates(hive)})),
+        ("POST", ["api", "specialists"]) => ok_or(crate::db::specialists::register_specialist(hive, &b), 400),
+        ("POST", ["api", "specialists", _, "state"]) => ok_or(crate::db::specialists::set_specialist_state(hive, id(2), &s(&b["status"]), b["task_id"].as_i64(), b["agent_id"].as_i64()), 400),
         ("POST", ["api", "tasks"]) => handle_post_tasks(hive, &b),
         ("POST", ["api", "tasks", _, "grant"]) => ok_or(ops::grant_nodes(hive, Actor::owner(), id(2), &crate::hive::list(&b["nodes"])).map(|n| json!({"ok":true,"nodes":n})), 400),
         ("POST", ["api", "tasks", _, "message"]) => {
