@@ -948,7 +948,7 @@ struct Composer: View {
                                         Button { s.signInLocalAgyCli() } label: { HStack(spacing: 6) { if s.signingInLocalAgy { Spinner() }; Text(s.signingInLocalAgy ? "Waiting for browser sign-in…" : "Sign in to Antigravity") } }
                                             .buttonStyle(Pill(primary: true)).disabled(s.signingInLocalAgy)
                                     }
-                                    Button { s.retryExternalWakes() } label: { HStack(spacing: 6) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }
+                                    Button { s.retryExternalWakes() } label: { HStack(spacing: 6) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Delivering…" : "Deliver now") } }
                                         .buttonStyle(Pill(primary: ext == "retry_wake" && s.localAgySignedIn)).disabled(s.retryingExternalWakes || s.signingInLocalAgy)
                                 }.padding(.top, 2)
                             }
@@ -967,12 +967,12 @@ struct Composer: View {
                 HStack(spacing: 10) {
                     Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(t.pendingInboxCount) saved message\(t.pendingInboxCount == 1 ? "" : "s") waiting to wake \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
-                        Text("Retry wake runs \(t.harness) CLI in the background for Hive; Open \(t.harness) brings the desktop app forward.").font(inter(12)).foregroundStyle(Ink.muted)
+                        Text("\(t.pendingInboxCount) queued message\(t.pendingInboxCount == 1 ? "" : "s") for \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
+                        Text("Hive delivers these automatically once \(t.harness) is free. Keep \(t.harness) out of fullscreen on the same Space to post directly into its prompt box.").font(inter(12)).foregroundStyle(Ink.muted)
                     }
                     Spacer(minLength: 6)
-                    Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize().help("Run \(t.harness) CLI in the background to deliver saved Hive messages")
-                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize().help("Bring the \(t.harness) desktop app forward")
+                    Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Delivering…" : "Deliver now") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize().help("Deliver queued Hive messages to \(t.harness) now")
+                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize().help("Bring \(t.harness) to the front")
                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
             }
             if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }
