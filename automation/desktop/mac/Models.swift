@@ -482,7 +482,6 @@ struct ObjectItem: Identifiable, Equatable {
             return nil
         }.prefix(3).joined(separator: ", ")
     }
-    var dataDict: [String: Any] { (try? JSONSerialization.jsonObject(with: Data(dataJson.utf8)) as? [String: Any]) ?? [:] }
 }
 struct RuleCodeRef: Identifiable, Equatable, Hashable {
     let path: String; let line: Int; let kind: String
@@ -582,13 +581,6 @@ struct Fact: Identifiable, Equatable {
         if section == "Playbooks" { return "playbooks" }
         let c = category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return c.isEmpty ? "general" : c
-    }
-}
-struct UsageEvent: Identifiable, Equatable {
-    let id: String; let at: Int64; let taskId, logId: Int; let sessionTitle, project, trigger, kind, note, defaultAction, changedTo: String
-    static func parse(_ r: [String: Any], idx: Int) -> UsageEvent {
-        let at = (r["at"] as? NSNumber)?.int64Value ?? 0, tid = (r["task_id"] as? NSNumber)?.intValue ?? 0, lid = (r["log_id"] as? NSNumber)?.intValue ?? 0
-        return UsageEvent(id: "\(at)-\(tid)-\(lid)-\(idx)", at: at, taskId: tid, logId: lid, sessionTitle: r["session_title"] as? String ?? "", project: r["project"] as? String ?? "", trigger: r["trigger"] as? String ?? "", kind: r["kind"] as? String ?? "shown", note: r["note"] as? String ?? "", defaultAction: r["default_action"] as? String ?? "", changedTo: r["changed_to"] as? String ?? "")
     }
 }
 struct AlwaysOnAgent: Identifiable, Equatable {
@@ -1081,4 +1073,17 @@ struct PendingTtsDownload: Equatable {
     let text: String
     let label: String
     let sizeMb: Int
+}
+
+struct SpecialistItem: Identifiable, Equatable {
+    let id: Int; let domain, title, description, status, prompt: String
+    let taskId, agentId, useCount: Int; let lastUsedAt: Int64; let projects: [String]
+    var itemKey: String { id > 0 ? "obj:\(id)" : "dom:\(domain):\(taskId)" }
+    init(_ r: [String: Any]) {
+        id = (r["id"] as? NSNumber)?.intValue ?? 0; domain = r["domain"] as? String ?? ""; title = r["title"] as? String ?? ""
+        description = r["description"] as? String ?? ""; status = r["status"] as? String ?? "dormant"; prompt = r["prompt"] as? String ?? ""
+        taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0; agentId = (r["agent_id"] as? NSNumber)?.intValue ?? 0
+        useCount = (r["use_count"] as? NSNumber)?.intValue ?? 0; lastUsedAt = (r["last_used_at"] as? NSNumber)?.int64Value ?? 0
+        projects = (r["projects"] as? [String]) ?? []
+    }
 }

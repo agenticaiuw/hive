@@ -258,7 +258,12 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const chain = Array.isArray(det?.thread_chain) ? det.thread_chain : [];
   const priors = chain.filter(c => Number(c.id) < Number(inspected.id));
   const priorHtml = priors.length
-    ? `<div class="thread-stack">${priors.map(pr => `<details class="thread-prior"><summary><span style="color:${pr.status === 'done' ? 'var(--good)' : 'var(--honey)'}">${pr.status === 'done' ? '✓' : '○'}</span><strong style="flex:1;min-width:0;color:var(--fg);font-weight:550">${esc(pr.title || '')}</strong>${pr.updated ? `<small style="color:var(--faint);flex:none">${esc(ago(now, pr.updated))}</small>` : ''}<button type="button" class="btn" style="min-height:22px;padding:0 8px;font-size:11px" onclick="event.stopPropagation();openPanelTask(${pr.id})">Open</button></summary><div class="thread-prior-body">${pr.outcome ? renderRichOutcomeHtml(pr.outcome, esc) : '<small style="color:var(--faint)">No outcome recorded.</small>'}</div></details>`).join('')}</div>`
+    ? `<div class="thread-stack">${priors.map(pr => {
+        const pt = pTasks.find(x => Number(x.id) === Number(pr.id)), un = pt ? isPanelTaskUnread(pt) : false;
+        const mark = un ? '<i style="width:6px;height:6px;border-radius:50%;background:var(--honey);flex:none"></i>' : `<span style="color:var(--faint)">${pr.status === 'done' ? '✓' : '○'}</span>`;
+        const onT = un ? ` ontoggle="if(this.open&&window.setPanelTaskReviewed)setPanelTaskReviewed(${pr.id},true)"` : '';
+        return `<details class="thread-prior"${onT}><summary>${mark}<strong style="flex:1;min-width:0;color:${un ? 'var(--fg)' : 'var(--faint)'};font-weight:${un ? 600 : 400}">${esc(pr.title || '')}</strong>${pr.updated ? `<small style="color:${un ? 'var(--honey)' : 'var(--faint)'};flex:none">${esc(ago(now, pr.updated))}</small>` : ''}</summary><div class="thread-prior-body">${pr.outcome ? renderRichOutcomeHtml(pr.outcome, esc) : '<small style="color:var(--faint)">No outcome recorded.</small>'}</div></details>`;
+      }).join('')}</div>`
     : '';
   const followUps = Array.isArray(det?.follow_ups) ? det.follow_ups : [];
   const followUpsHtml = followUps.length
@@ -418,7 +423,7 @@ export function createOptimisticHomeStore() {
   };
 }
 
-export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
+export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc, api, openChat, tick, note }) {
   const aps = state.approvals || [], agents = [], scheduled = [], now = state.now || Date.now();
   const unreadCount = ts => { const hasCk = ts.some(x => x.mode === 'checklist'); const vis = hasCk ? ts.filter(x => x.mode === 'checklist' || x.mode === 'external') : ts; return vis.reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0); };
   const maxRecent = ts => ts.reduce((m, x) => Math.max(m, recent(x) || 0), 0);
@@ -471,12 +476,33 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
       : `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Synced ${plural(appCal, 'block')} &amp; ${plural(appRem, 'reminder')}</span></button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" onclick="undoPlan()">Undo sync</button><button type="button" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">Hide notice</button></div></details></div>`;
     planCard = `<div class="label">Life Coach</div><div class="card">${body}</div>`;
   }
+  const specs = Array.isArray(state.specialists) ? state.specialists.filter(x => x && x.title) : [];
+  if (typeof globalThis !== 'undefined' && api && openChat && tick) {
+    globalThis.__hiveSpecs = specs;
+    globalThis.summonSpecialist = async idx => {
+      const sp = (globalThis.__hiveSpecs || [])[idx]; if (!sp) return;
+      try {
+        if (sp.task_id > 0) { openChat(sp.task_id); if (sp.id > 0) { await api(`/api/specialists/${sp.id}/state`, { status: 'active', task_id: sp.task_id }); await tick(); } return; }
+        const r = await api('/api/tasks', { title: sp.title, quote: sp.prompt || sp.description || sp.title, mode: 'specialist' });
+        if (r?.id > 0) { if (sp.id > 0) await api(`/api/specialists/${sp.id}/state`, { status: 'active', task_id: r.id }); await tick(); openChat(r.id); }
+      } catch (e) { if (note) note(e.message || 'Could not summon specialist'); }
+    };
+    globalThis.setSpecialistState = async (id, status) => { if (!id) return; try { await api(`/api/specialists/${id}/state`, { status }); await tick(); } catch (e) { if (note) note(e.message || 'Could not update specialist'); } };
+  }
+  const specAct = specs.filter(x => x.status === 'active').length, specDorm = specs.length - specAct;
+  const specSum = [specAct ? `${specAct} active` : '', specDorm ? `${specDorm} dormant` : ''].filter(Boolean).join(', ') || `${specs.length} available`;
+  const specRows = specs.map((sp, i) => {
+    const act = sp.status === 'active', sub = sp.description || (sp.projects || []).join(', ');
+    const menu = `<details class="ov-menu"><summary aria-label="Specialist actions">•••</summary><div class="ov-pop"><button type="button" onclick="summonSpecialist(${i});this.closest('details').open=false">${sp.task_id > 0 ? 'Open session' : 'Summon'}</button>${sp.id > 0 && act ? `<button type="button" onclick="setSpecialistState(${sp.id},'dormant');this.closest('details').open=false">Mark dormant</button>` : ''}${sp.id > 0 ? `<button type="button" class="danger" onclick="setSpecialistState(${sp.id},'archived');this.closest('details').open=false">Archive</button>` : ''}</div></details>`;
+    return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="summonSpecialist(${i})"><span class="session-head"><strong>${esc(sp.title)}</strong><i class="pill ${act ? 'working' : ''}">${act ? 'Active' : 'Dormant'}</i>${sp.last_used_at > 0 ? when(sp.last_used_at) : ''}</span>${sub ? `<small>${esc(sub)}</small>` : ''}</button>${menu}</div>`;
+  }).join('');
+  const specialistsBox = !specs.length ? '' : `<details class="digest"${globalThis.__hiveSpecOpen ? ' open' : ''}><summary onclick="window.__hiveSpecOpen=!this.parentNode.open"><span>${esc(specSum)}</span><span class="end" style="display:inline-flex;align-items:center;gap:5px">Specialists <i style="display:inline-flex"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></i></span></summary><div class="card">${specRows}</div></details>`;
   return (auditPlan ? auditPlanHtml(auditPlan, esc) : '')
     + (aps.length ? approvals(aps, true) : '')
     + planCard
     + (agents.length ? `<div class="label">Agents</div>${agents.map(agent).join('')}` : '')
     + (ao ? `<div class="label">Always-On Agents</div><div class="card">${ao}</div>` : '')
-    + (aps.length || agents.length || ao || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + digest;
+    + (aps.length || agents.length || ao || specs.length || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + specialistsBox + digest;
 }
 
 export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter = 'all', pt, stepInfo, now = Date.now(), ago, esc }) {
@@ -505,7 +531,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
     return `<button type="button" class="rail-task${isDone && !unread ? ' done' : ''}${unread ? ' unread' : ''}${on ? ' on' : ''}" onclick="openPanelTask(${x.id})">${lead}<span class="rt-body"><div style="display:flex;align-items:baseline;gap:6px"><strong style="flex:1">${esc(x.title)}</strong>${cntBtn}${whenHtml}</div>${depNote}</span></button>`;
   };
   const bodyHtml = activeTab === 'tasks'
-    ? (shown.length ? (() => {
+    ? (shown.length ? (taskFilter === 'unread' ? shown.map(x => renderTaskRow(x, 1, x.id, false)).join('') : (() => {
         const openThreads = globalThis.window?.__hiveOpenThreads || new Set();
         const groups = new Map(), order = [];
         for (const x of shown) {
@@ -517,10 +543,10 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
           const items = groups.get(rk);
           if (items.length <= 1) return renderTaskRow(items[0], 1, rk, false);
           const newest = items[0], older = items.slice(1);
-          const exp = openThreads.has(rk) || older.some(o => Number(o.id) === openPanelTaskId);
+          const exp = openThreads.has(rk) || older.some(o => Number(o.id) === openPanelTaskId || isPanelTaskUnread(o));
           return renderTaskRow(newest, items.length, rk, exp) + (exp ? `<div class="rail-thread-kids">${older.map(o => renderTaskRow(o, 1, rk, false)).join('')}</div>` : '');
         }).join('');
-      })() : `<small style="color:var(--faint);padding:12px 4px;display:block">${taskFilter === 'unread' ? 'All caught up — no unread tasks.' : 'No tasks yet.'}</small>`)
+      })()) : `<small style="color:var(--faint);padding:12px 4px;display:block">${taskFilter === 'unread' ? 'All caught up — no unread tasks.' : 'No tasks yet.'}</small>`)
     : subagents.map((s, i) => {
         const dm = s.model && s.model !== pM ? s.model : '', de = s.effort && s.effort !== pE ? (s.effort === 'xhigh' ? 'Extra high' : s.effort) : '', dd = s.device && s.device !== pD ? s.device : '';
         const live = [s.activity, s.summary, s.prompt].find(x => !isGen(x)) || (s.status === 'done' ? 'Finished' : 'Working…');

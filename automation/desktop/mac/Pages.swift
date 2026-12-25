@@ -240,9 +240,10 @@ struct AgentsPage: View {
                     SectionLabel(text: "Always-On Agents")
                     systemServices
                 }
-                if s.approvals.isEmpty && agents.isEmpty && s.alwaysOnAgents.isEmpty {
+                if s.approvals.isEmpty && agents.isEmpty && s.alwaysOnAgents.isEmpty && s.specialists.isEmpty {
                     Text("No active tasks").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
+                SpecialistsFooter(s: s)
                 digestFooter(scheduled: scheduled)
             }
             .frame(maxWidth: 680, alignment: .leading).padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity)

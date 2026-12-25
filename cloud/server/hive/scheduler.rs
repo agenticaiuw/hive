@@ -168,12 +168,22 @@ impl Hive {
             if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) { self.db.run("update tasks set status='done' where id=?", args!(tid)); }
         }
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
-        for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce((select json_extract(r.context,'$.run_at') from requests r where r.id=t.request_id),0) as integer) as run_at from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(now() - 300_000)) {
+        let ts = now();
+        for t in self.db.all("select t.id, t.agent_id, coalesce(t.outcome,'') as outcome from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.status='done'", &[]) {
+            let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+            if tid <= 0 || live.contains(&aid) || self.has_unanswered_owner_messages(tid, aid) { continue; }
+            let open_ck = self.db.get("select count(*) as n from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status not in ('done','dropped')", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+            let last_done = self.db.get("select coalesce(nullif(trim(progress),''), nullif(trim(outcome),''), title) as p from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status='done' order by id desc limit 1", args!(aid)).map(|r| s(&r["p"])).unwrap_or_default();
+            if open_ck == 0 && (!last_done.is_empty() || !s(&t["outcome"]).trim().is_empty()) {
+                let p = if !last_done.is_empty() { short(&last_done, 240) } else { format!("[done] {}", short(s(&t["outcome"]).trim(), 230)) };
+                self.db.run("update tasks set status='done', why=null, need=null, progress=?, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(p, ts, tid));
+            } else { self.db.run("update tasks set status='idle', progress=case when progress like '[blocked]%' or lower(progress) like 'waiting%' then '' else progress end where id=?", args!(tid)); }
+        }
+        for q in self.db.all("select t.id, t.agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce((select json_extract(r.context,'$.run_at') from requests r where r.id=t.request_id),0) as integer) as run_at from tasks t join agents a on a.id=t.agent_id where t.status='queued' and a.status in ('idle','done') and coalesce(t.updated,t.at,0)<?", args!(ts - 300_000)) {
             let (tid, aid) = (q["id"].as_i64().unwrap_or(0), q["agent_id"].as_i64().unwrap_or(0));
-            if live.contains(&aid) || q["resume_at"].as_i64().unwrap_or(0) > now() || q["run_at"].as_i64().unwrap_or(0) > now() || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
+            if live.contains(&aid) || q["resume_at"].as_i64().unwrap_or(0) > ts || q["run_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&q)).is_empty() { continue; }
             self.db.run("update tasks set status='idle' where id=?", args!(tid));
         }
-        let ts = now();
         self.db.run(
             "update approvals set status='expired', decided_at=? where status='pending' and task_id>0 and exists (select 1 from tasks where id=approvals.task_id and status in ('done','dropped'))",
             args!(ts),

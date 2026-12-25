@@ -15,8 +15,8 @@ fn tools() -> Vec<Value> {
     let mut t = vec![
         tool("phone_unlock", "Unlock iPhone with saved passcode (blind-typed).", json!({}), &[]),
         tool("phone_screenshot", "See the iPhone screen (x/y pixels).", json!({}), &[]),
-        tool("phone_input", "Interact with iPhone: read(query?) for fast UI tree, tap(index|x,y), swipe(x,y,to_x,to_y), type(index?,text), or home.",
-            json!({"action":s("read|tap|swipe|type|home"),"query":s("filter (read)"),"index":n("element index"),"x":n("x"),"y":n("y"),"to_x":n("end x"),"to_y":n("end y"),"text":s("text"),"screenshot":{"type":"boolean"}}), &["action"]),
+        tool("phone_input", "Interact with iPhone: read(query?,bundle_id?) for fast UI tree, tap(index|x,y|taps), swipe(x,y,to_x,to_y), type(index?,text,bundle_id?), or home. Always use type (or taps batch) instead of tapping keyboard keys one by one.",
+            json!({"action":s("read|tap|swipe|type|home"),"query":s("filter (read)"),"bundle_id":s("optional foreground app bundle id for read/type"),"index":n("element index"),"x":n("x"),"y":n("y"),"taps":{"type":"array","items":{"type":"object","properties":{"x":n("x"),"y":n("y")}}},"to_x":n("end x"),"to_y":n("end y"),"text":s("text"),"screenshot":{"type":"boolean"}}), &["action"]),
         tool("phone_open_app", "Open iPhone app by bundle_id.", json!({"bundle_id":s("bundle id"),"screenshot":{"type":"boolean"}}), &["bundle_id"]),
     ];
     for x in &mut t {
@@ -472,6 +472,7 @@ mod phone {
         sid: Mutex<Option<String>>,
         scale: Mutex<Option<f64>>,
         ui: Mutex<Vec<UiElem>>,
+        kbd_taps: Mutex<u8>,
     }
     #[derive(Clone, Debug, PartialEq)]
     struct UiElem {
@@ -538,7 +539,7 @@ mod phone {
 
     impl Phone {
         pub fn new(state: PathBuf) -> Phone {
-            Phone { state, sid: Mutex::new(None), scale: Mutex::new(None), ui: Mutex::new(Vec::new()) }
+            Phone { state, sid: Mutex::new(None), scale: Mutex::new(None), ui: Mutex::new(Vec::new()), kbd_taps: Mutex::new(0) }
         }
         fn wda(&self, path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
             wda(path, method, body, secs)
@@ -706,13 +707,10 @@ mod phone {
             ])
         }
 
-        fn read_ui(&self, query: &str) -> Result<String, String> {
-            let app = self
-                .wda("/wda/activeAppInfo", "GET", None, 15)
-                .ok()
-                .and_then(|v| v["value"]["bundleId"].as_str().map(String::from))
-                .unwrap_or_default();
-            let elems = parse_ui_tree(self.in_session("/source", "GET", None, 60)?["value"].as_str().unwrap_or(""));
+        fn read_ui(&self, query: &str, bundle_id: &str) -> Result<String, String> {
+            let src = if bundle_id.trim().is_empty() { "/source".to_string() } else { format!("/source?bundleId={}", bundle_id.trim()) };
+            let elems = parse_ui_tree(self.in_session(&src, "GET", None, 60)?["value"].as_str().unwrap_or(""));
+            let app = if !bundle_id.trim().is_empty() { bundle_id.trim().to_string() } else { self.wda("/wda/activeAppInfo", "GET", None, 15).ok().and_then(|v| v["value"]["bundleId"].as_str().map(String::from)).unwrap_or_default() };
             let text = format_ui_tree(&app, &elems, query);
             *self.ui.lock().unwrap() = elems;
             Ok(text)
@@ -734,18 +732,15 @@ mod phone {
                 Ok(json!({"text":msg,"images":[self.screenshot()?]}))
             } else {
                 sleep(250);
-                let t = self.read_ui("").unwrap_or_default();
+                let t = self.read_ui("", "").unwrap_or_default();
                 Ok(json!({"text": if t.is_empty() { msg.into() } else { format!("{msg}\n{t}") }}))
             }
         }
 
         pub fn call(&self, tool: &str, a: &Value) -> Result<Value, String> {
             let f = |k: &str| a[k].as_f64().unwrap_or(0.0);
-            let op = if tool == "phone_input" {
-                a["action"].as_str().unwrap_or("")
-            } else {
-                tool.strip_prefix("phone_").unwrap_or(tool)
-            };
+            let op = if tool == "phone_input" { a["action"].as_str().unwrap_or("") } else { tool.strip_prefix("phone_").unwrap_or(tool) };
+            if op != "tap" || a["index"].is_u64() || a["taps"].is_array() { *self.kbd_taps.lock().unwrap() = 0; }
             match op {
                 "unlock" => {
                     let r = self.unlock();
@@ -754,19 +749,25 @@ mod phone {
                         .map_err(|e| format!("The phone didn't unlock ({e}). Don't retry; stop and say why."))
                 }
                 "screenshot" => Ok(json!({"text":"The iPhone's screen.","images":[self.screenshot()?]})),
-                "read" => Ok(json!({"text": self.read_ui(a["query"].as_str().unwrap_or(""))?})),
+                "read" => Ok(json!({"text": self.read_ui(a["query"].as_str().unwrap_or(""), a["bundle_id"].as_str().unwrap_or(""))?})),
                 "tap" => {
-                    if let Some(i) = a["index"].as_u64() {
+                    if let Some(arr) = a["taps"].as_array().filter(|v| !v.is_empty()) {
+                        for (idx, pt) in arr.iter().take(48).enumerate() {
+                            let (x, y) = self.points(pt["x"].as_f64().unwrap_or(0.0), pt["y"].as_f64().unwrap_or(0.0))?;
+                            self.tap_point(x, y)?;
+                            if idx + 1 < arr.len() { sleep(60); }
+                        }
+                        self.finish(&format!("Tapped {} points.", arr.len().min(48)), a["screenshot"].as_bool().unwrap_or(true))
+                    } else if let Some(i) = a["index"].as_u64() {
                         let e = self.cached_elem(i as usize)?;
                         self.tap_point(e.cx, e.cy)?;
-                        self.finish(
-                            &format!("Tapped [{i}] {} {:?}.", e.role, e.label),
-                            a["screenshot"].as_bool().unwrap_or(false),
-                        )
+                        self.finish(&format!("Tapped [{i}] {} {:?}.", e.role, e.label), a["screenshot"].as_bool().unwrap_or(false))
                     } else {
                         let (x, y) = self.points(f("x"), f("y"))?;
                         self.tap_point(x, y)?;
-                        self.finish("Tapped.", a["screenshot"].as_bool().unwrap_or(true))
+                        let streak = { let mut k = self.kbd_taps.lock().unwrap(); if y >= 520 { *k = k.saturating_add(1); } else { *k = 0; } *k };
+                        let (msg, def_shot) = if streak >= 2 { ("Tapped.\nEFFICIENCY WARNING: Do not tap on-screen keyboard keys one letter at a time. Call phone_input(action=\"type\", text=\"...\", bundle_id=\"<app.bundle.id>\") to type the full string in one call, or pass taps:[{x,y},...] to batch taps with one final screenshot.", false) } else { ("Tapped.", true) };
+                        self.finish(msg, a["screenshot"].as_bool().unwrap_or(def_shot))
                     }
                 }
                 "swipe" => {
@@ -789,7 +790,9 @@ mod phone {
                         shot = false;
                     }
                     let chars: Vec<String> = a["text"].as_str().unwrap_or("").chars().map(String::from).collect();
-                    self.in_session("/wda/keys", "POST", Some(json!({"value":chars})), 120)?;
+                    let mut pay = json!({"value": chars});
+                    if let Some(bid) = a["bundle_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) { pay["bundleId"] = json!(bid); }
+                    self.in_session("/wda/keys", "POST", Some(pay), 120)?;
                     self.finish(&msg, a["screenshot"].as_bool().unwrap_or(shot))
                 }
                 "home" => {

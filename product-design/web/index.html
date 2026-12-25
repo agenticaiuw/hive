@@ -749,7 +749,7 @@ function paint(html) {
 const isScheduled = (t, now = state.now || Date.now()) => isScheduledBase(t, PENDING, now);
 const fmtSchedule = (t, now = state.now || Date.now()) => fmtScheduleBase(t, now);
 function renderHome() {
-  paint(homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }));
+  paint(homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, isReviewed, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc, api, openChat, tick, note }));
 }
 const newAgent = folder => go('agents').then(() => { syncComposer(true); $(folder ? '#s-folder' : '#prompt').focus(); });
 const closeSession = (btn,id) => endTasks(btn, siblings(byId.get(id)).filter(waiting), 'Closed from Board');

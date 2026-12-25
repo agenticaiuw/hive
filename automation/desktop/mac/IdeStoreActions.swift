@@ -26,7 +26,7 @@ extension IdeStore {
         show(.agents)
     }
     func openOrchestrator() {
-        catchupTaskId = nil; focusLogId = 0; viewingOrchestrator = true
+        focusLogId = 0; viewingOrchestrator = true
         selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all"
         page = .chat; sessionTab = .activity
         resetRemoteChat(keepCached: nil)
@@ -155,9 +155,6 @@ extension IdeStore {
         }
         replyTargets.removeAll { $0.id == item.id }
     }
-    func removeFollowUp(id: Int) {
-        replyTargets.removeAll { $0.id == id }
-    }
     func clearFollowUp() {
         replyTargets.removeAll()
     }
@@ -189,7 +186,7 @@ extension IdeStore {
         }
     }
     func openHiveTarget(_ target: String) {
-        if target == "hive://catchup-close" { catchupTaskId = nil; refreshState(); return }
+        if target == "hive://catchup-close" { refreshState(); return }
         if target == "hive://orchestrator" { openOrchestrator(); return }
         if target == "hive://apps" { show(.apps); return }
         if target == "hive://devices" || target == "hive://settings" || target.hasPrefix("hive://settings?") {
@@ -225,7 +222,7 @@ extension IdeStore {
                 if parts.count > 1, let q = parts[1].split(separator: "&").first(where: { $0.hasPrefix("log=") }) {
                     lid = Int(q.dropFirst(4)) ?? 0
                 }
-                catchupTaskId = nil; open(task: tid, focusLogId: lid); return
+                open(task: tid, focusLogId: lid); return
             }
         }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
@@ -287,7 +284,6 @@ extension IdeStore {
         return nil
     }
     func open(task id: Int, focusLogId: Int = 0) {
-        catchupTaskId = nil
         self.focusLogId = focusLogId
         openSession(id, preferActivity: focusLogId > 0)
     }
@@ -660,16 +656,7 @@ extension IdeStore {
         }
     }
 
-    func addRule(scope: String = "") {
-        let t = ruleInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; ruleInput = ""
-        let check = ruleCheck.trimmingCharacters(in: .whitespacesAndNewlines); ruleCheck = ""
-        Task { _ = await api("POST", "/api/rules", body: ["text": t, "quote": t, "scope": scope, "check_cmd": check]); refreshState() }
-    }
     func deleteRule(_ id: Int) { Task { _ = await api("DELETE", "/api/rules/\(id)"); refreshState() } }
-    func revokeAutoAllow(_ id: Int) {
-        autoAllows.removeAll { $0.id == id }
-        Task { _ = await api("DELETE", "/api/objects/\(id)"); refreshState() }
-    }
     func setAutonomyMode(_ mode: String) {
         autonomyMode = mode
         Task {
@@ -684,20 +671,8 @@ extension IdeStore {
         Task {
             if let v = await api("POST", "/api/approvals/policy", body: ["tool": tool, "action": action, "allow": allow]) as? [String: Any] {
                 if let rows = v["approval_policies"] as? [[String: Any]] { approvalPolicies = rows.map(ApprovalPolicyItem.init) }
-                if let rows = v["auto_allows"] as? [[String: Any]] { autoAllows = rows.map(ObjectItem.init) }
             }
             refreshState()
-        }
-    }
-    func loadUsage(kind: String, id: Int) {
-        guard id > 0 else { return }
-        let key = "\(kind):\(id)"; guard !usageLoading.contains(key) else { return }
-        usageLoading.insert(key)
-        Task {
-            defer { usageLoading.remove(key) }
-            if let r = await api("GET", "/api/telemetry/usage?kind=\(kind)&id=\(id)") as? [String: Any], let evs = r["events"] as? [[String: Any]] {
-                usageCache[key] = evs.enumerated().map { UsageEvent.parse($0.element, idx: $0.offset) }
-            } else if usageCache[key] == nil { usageCache[key] = [] }
         }
     }
     func overrideRule(_ id: Int) {
@@ -861,24 +836,6 @@ extension IdeStore {
                   inspectedSubagent?.id == sub.id else { return }
             let next = Self.entries(resp["log"] as? [[String: Any]] ?? [], inTask: true)
             if next != subagentLog { subagentLog = next }
-        }
-    }
-    func resolveTargetPath(_ raw: String, scope: String = "") -> String? {
-        let p = (raw.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
-        guard !p.isEmpty else { return nil }
-        if p.hasPrefix("/") { return FileManager.default.fileExists(atPath: p) ? p : nil }
-        var roots = [activeCwd, NSHomeDirectory() + "/hive"] + projects.map(\.path)
-        if scope.hasPrefix("folder:") { roots.insert(String(scope.dropFirst(7)), at: 0) }
-        else if scope.hasPrefix("project:"), let path = projects.first(where: { $0.slug == String(scope.dropFirst(8)) })?.path { roots.insert(path, at: 0) }
-        return roots.filter { !$0.isEmpty }.lazy.map { URL(fileURLWithPath: ($0 as NSString).appendingPathComponent(p)).standardized.path }.first { FileManager.default.fileExists(atPath: $0) }
-    }
-    func openTarget(_ target: String, scope: String = "") {
-        let t = target.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
-        if let u = URL(string: t), ["http", "https"].contains(u.scheme ?? "") { NSWorkspace.shared.open(u); return }
-        guard let path = resolveTargetPath(t, scope: scope) else { flash("File not found locally: \(t)"); return }
-        let u = URL(fileURLWithPath: path)
-        if ["app", "command", "tool", "workflow"].contains(u.pathExtension.lowercased()) || !NSWorkspace.shared.open(u) {
-            NSWorkspace.shared.activateFileViewerSelecting([u])
         }
     }
     func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
@@ -1045,14 +1002,6 @@ extension IdeStore {
     func tweakApp(_ slug: String) {
         Task { if let r = await api("POST", "/api/apps/\(slug)/tweak", body: [:]) as? [String: Any], let id = r["id"] as? Int { refreshState(); open(task: id) } }
     }
-    func scoutOssAddons() {
-        let prompt = "Scout broadly across GitHub and the open-source ecosystem for high-utility, permissively-licensed open-source tools that everyday people currently pay SaaS/desktop companies for or struggle to install — across ANY category (creative/media/design, documents/PDF, file conversion, utilities, productivity, developer, data, audio/video, etc.). Check existing Marketplace add-ons (`ui(action='search_addons')`) first to avoid duplicates, pick the highest-impact gaps, and package clean agent-discoverable Hive Add-ons with visual Workspaces via `ui(action='publish_app')`."
-        Task {
-            if let r = await api("POST", "/api/sessions", body: ["title": "Scout Open-Source Add-ons", "prompt": prompt, "provider": provider, "model": model, "effort": effort == "default" ? "" : effort, "node": "mac", "nodes": ["vm"]], timeout: 30) as? [String: Any], let id = r["id"] as? Int {
-                refreshState(); open(task: id)
-            }
-        }
-    }
     // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
     func viewMessage(_ task: Int, _ type: String, _ body: [String: Any], coachReceipt: ((Bool, Bool) -> Void)? = nil) {
@@ -1084,8 +1033,7 @@ extension IdeStore {
                 if let r = await api("POST", "/api/tasks/\(tid)/catchup/action", body: body, timeout: 30) as? [String: Any] {
                     if r["close"] as? Bool == true { show(.agents) }
                     else if let nid = (r["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != tid { open(task: nid) }
-                    else { catchupRev += 1 }
-                } else { catchupRev += 1 }
+                }
                 refreshState()
             }
             return
@@ -1316,15 +1264,9 @@ extension IdeStore {
         }
         return voiceSettings
     }
-    func refreshCalendarStatus() {
-        let granted = EKEventStore.authorizationStatus(for: .event) == .fullAccess
-            || EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
-        if calendarConnected != granted { calendarConnected = granted }
-    }
     func syncAppleCalendarOverlay() {
         let evOk = EKEventStore.authorizationStatus(for: .event) == .fullAccess
         let remOk = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
-        if calendarConnected != (evOk || remOk) { calendarConnected = evOk || remOk }
         guard evOk || remOk else { return }
         guard Date().timeIntervalSince(lastCalendarSync) > 300 else { return }
         lastCalendarSync = Date()
@@ -1440,6 +1382,29 @@ extension IdeStore {
                 } else {
                     me.flash(String(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(90)))
                 }
+            }
+        }
+    }
+    func summonSpecialist(_ sp: SpecialistItem) {
+        if sp.taskId > 0 {
+            open(task: sp.taskId)
+            if sp.id > 0 { Task { _ = await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": "active", "task_id": sp.taskId]); refreshState() } }
+            return
+        }
+        Task {
+            let prompt = sp.prompt.isEmpty ? (sp.description.isEmpty ? sp.title : sp.description) : sp.prompt
+            guard let r = await api("POST", "/api/tasks", body: ["title": sp.title, "quote": prompt, "mode": "specialist"]) as? [String: Any],
+                  let tid = (r["id"] as? NSNumber)?.intValue, tid > 0 else { flash("Could not summon \(sp.title)"); return }
+            if sp.id > 0 { _ = await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": "active", "task_id": tid]) }
+            refreshState(); open(task: tid)
+        }
+    }
+    func setSpecialistState(_ sp: SpecialistItem, status: String) {
+        guard sp.id > 0 else { return }
+        Task {
+            if await api("POST", "/api/specialists/\(sp.id)/state", body: ["status": status]) != nil {
+                flash(status == "archived" ? "Archived \(sp.title)" : (status == "dormant" ? "Marked \(sp.title) dormant" : "Activated \(sp.title)"))
+                refreshState()
             }
         }
     }

@@ -266,20 +266,6 @@ extension IdeStore {
         }
     }
 
-    func installServerTts(thenSpeak: (text: String, label: String)? = nil) {
-        guard !ttsInstallingServer else { return }
-        ttsInstallingServer = true; flash("Installing Kokoro TTS on Hive Server (~310 MB)…")
-        Task { [weak self] in
-            guard let self else { return }
-            let r = await self.api("POST", "/api/tts/install", body: [:], timeout: 300) as? [String: Any]
-            self.ttsInstallingServer = false; self.refreshTtsStatus()
-            if r?["ok"] as? Bool == true {
-                self.flash("Server Kokoro TTS is ready.")
-                if let pending = thenSpeak { self.playSpokenText(pending.text, label: pending.label) }
-            } else { self.flash(self.lastFailure.isEmpty ? "Couldn’t install server TTS." : self.lastFailure) }
-        }
-    }
-
     func finishTtsPlayback(session: Int) {
         guard session == ttsSessionSeq else { return }
         Self.macTtsSound = nil; ttsSpeaking = false; ttsLabel = ""

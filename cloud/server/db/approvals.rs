@@ -229,13 +229,13 @@ pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i6
     let prog = if approved { "Approved — continuing…" } else { "Approval updated — continuing…" };
     if agent_id > 0 {
         hive.db.run(
-            "update tasks set status='working', why=null, need=null, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and status='needs' and coalesce(needs_is_error,0)=0",
+            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and ((status='needs' and coalesce(needs_is_error,0)=0) or (status='working' and (progress like '[blocked]%' or lower(progress) like 'waiting%')))",
             args!(prog, ts, agent_id),
         );
     }
     if task_id > 0 {
         hive.db.run(
-            "update tasks set status='working', why=null, need=null, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs' and coalesce(needs_is_error,0)=0",
+            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and ((status='needs' and coalesce(needs_is_error,0)=0) or (status='working' and (progress like '[blocked]%' or lower(progress) like 'waiting%')))",
             args!(prog, ts, task_id),
         );
     }

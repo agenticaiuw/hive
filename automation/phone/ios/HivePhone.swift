@@ -205,7 +205,10 @@ final class Runner {
             }
             return (200, png.base64EncodedString())
         case ("GET", "window/size"): return (200, ["width": Int(scr.width), "height": Int(scr.height)])
-        case ("GET", "source"): do { return (200, Tree.xml(try tree(target().1), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
+        case ("GET", "source"):
+            let qbid = URLComponents(string: "http://x/\(path)")?.queryItems?.first(where: { $0.name == "bundleId" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let app = !qbid.isEmpty ? { remember(qbid); return XCUIApplication(bundleIdentifier: qbid) }() : target().1
+            do { return (200, Tree.xml(try tree(app), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
         case ("POST", "elements"): return search(b, scr)
         case ("POST", _) where c.count == 3 && c[0] == "element" && c[2] == "value": return type(into: c[1], Runner.text(b))
         case ("POST", "actions"): return touch(b)
@@ -220,7 +223,17 @@ final class Runner {
             }
             return (200, NSNull())
         case ("POST", "wda/homescreen"): stale = Set(candidates.filter { XCUIApplication(bundleIdentifier: $0).state == .runningForeground }); XCUIDevice.shared.press(.home); return (200, NSNull())
-        case ("POST", "wda/keys"): target().1.typeText(Runner.text(b)); return (200, NSNull())
+        case ("POST", "wda/keys"):
+            let txt = Runner.text(b), bid = (b["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let (tid, app): (String, XCUIApplication) = !bid.isEmpty ? { remember(bid); return (bid, XCUIApplication(bundleIdentifier: bid)) }() : target()
+            app.typeText(txt)
+            if failure != nil && bid.isEmpty && tid == Runner.springboard {
+                let firstErr = failure ?? ""
+                for rid in recent where XCUIApplication(bundleIdentifier: rid).state == .runningForeground { failure = nil; XCUIApplication(bundleIdentifier: rid).typeText(txt); if failure == nil { return (200, NSNull()) } }
+                failure = nil
+                return Runner.fail(400, "focus error", "Foreground app is unknown to Hive Phone (\(firstErr)). Pass bundle_id to phone_input(action='type') or call phone_open_app first.")
+            }
+            return (200, NSNull())
         case ("POST", "wda/apps/activate"):
             guard let id = b["bundleId"] as? String, !id.isEmpty else { return Runner.fail(400, "invalid argument", "no bundleId") }
             XCUIApplication(bundleIdentifier: id).activate(); stale.remove(id); if failure == nil { remember(id) }; return (200, NSNull())

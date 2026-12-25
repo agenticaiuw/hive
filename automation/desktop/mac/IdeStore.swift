@@ -10,12 +10,12 @@ final class IdeStore: ObservableObject {
     @Published var searching = false
     @Published var macUpdateAvailable = false; @Published var macUpdateStaged = false; @Published var macUpdateNeedsRestart = false; @Published var macUpdateInstalling = false
     @Published var macUpdateDetail = ""; var applyingUpdateRestart = false
-    @Published var draftSavedAt: Int64 = 0
     var powerObserversInstalled = false
     @Published var projects: [ProjectItem] = []
     @Published var tasks: [TaskItem] = []
     @Published var loadedTask: TaskItem? = nil
     @Published var alwaysOnAgents: [AlwaysOnAgent] = []
+    @Published var specialists: [SpecialistItem] = []
     @Published var nodes: [NodeItem] = []
     @Published var now: Int64 = 0
     @Published var planning = false
@@ -60,7 +60,6 @@ final class IdeStore: ObservableObject {
     @Published var ttsLabel: String = ""
     @Published var ttsStatus = TtsStatusInfo()
     @Published var ttsInstallingLocal = false
-    @Published var ttsInstallingServer = false
     @Published var pendingTtsDownload: PendingTtsDownload? = nil
     var ttsAllowSystemVoiceSession = false
     var ttsSessionSeq: Int = 0
@@ -69,8 +68,6 @@ final class IdeStore: ObservableObject {
     @Published var viewingOrchestrator = false
     @Published var lifeViewRev: Int64 = 0
     @Published var showIndexLife = false
-    @Published var catchupTaskId: Int? = nil
-    @Published var catchupRev: Int64 = 0
     var uiDrafts: [String: String] = [:]
     var uiDraftTimestamps: [String: Int64] = [:]
     var dirtyDraftKeys: Set<String> = []
@@ -93,13 +90,11 @@ final class IdeStore: ObservableObject {
     @Published var settingsTab = "general"
     @Published var idea = ""
     var lastCalendarSync: Date = .distantPast
-    @Published var calendarConnected = false
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
     @Published var harnesses: [HarnessItem] = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
     @Published var coachPrompt: CoachNextPrompt? { didSet { if coachPrompt != oldValue { CoachNextHUD.shared.update(coachPrompt) } } }
-    @Published var autoAllows: [ObjectItem] = []
     @Published var approvalPolicies: [ApprovalPolicyItem] = []
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
@@ -224,7 +219,6 @@ final class IdeStore: ObservableObject {
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         uiDrafts[k] = text
         uiDraftTimestamps[k] = ts
-        draftSavedAt = ts
         defaults.set(uiDrafts, forKey: "hive.ui_drafts")
         defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
         guard syncSelection else { return }
@@ -361,13 +355,9 @@ final class IdeStore: ObservableObject {
     @Published var statusNote = ""
     @Published var termInput = ""
     @Published var termLog = ""
-    @Published var ruleInput = ""
-    @Published var ruleCheck = ""
     @Published var auditPlan: CodebaseAuditPlan? = nil
     @Published var loadingAuditPlan = false
     @Published var knowledgeHealth: KnowledgeHealth? = nil
-    @Published var usageCache: [String: [UsageEvent]] = [:]
-    @Published var usageLoading: Set<String> = []
     // Whether Hive Server answers (from /api/state and the daemon's ~/.config/hive/status.json), and macOS permission resets.
     @Published var serverOnline = true
     @Published var connectionError = ""
@@ -873,10 +863,6 @@ final class IdeStore: ObservableObject {
                     }.filter { $0.status == "pending" }
                     if next != approvals { approvals = next }
                 }
-                if let rows = v["auto_allows"] as? [[String: Any]] {
-                    let next = rows.map(ObjectItem.init)
-                    if next != autoAllows { autoAllows = next }
-                }
                 if let rows = v["approval_policies"] as? [[String: Any]] {
                     let next = rows.map(ApprovalPolicyItem.init)
                     if next != approvalPolicies { approvalPolicies = next }
@@ -912,6 +898,10 @@ final class IdeStore: ObservableObject {
                 if let ao = v["always_on_agents"] as? [[String: Any]] {
                     let next = ao.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty }
                     if next != alwaysOnAgents { alwaysOnAgents = next }
+                }
+                if let sp = v["specialists"] as? [[String: Any]] {
+                    let next = sp.map(SpecialistItem.init).filter { !$0.title.isEmpty }
+                    if next != specialists { specialists = next }
                 }
                 let nextPlanning = (v["planning"] as? Bool) ?? false
                 if nextPlanning != planning { planning = nextPlanning }
@@ -1292,13 +1282,6 @@ final class IdeStore: ObservableObject {
         return s
     }
     func isDoneReviewed(_ t: TaskItem) -> Bool { t.status != "done" || (t.reviewedAt > 0 && t.reviewedAt >= t.updated) }
-    func restoreReview(_ t: TaskItem) {
-        Task {
-            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": false]) as? [String: Any]
-            if r?["ok"] as? Bool != true { flash("Couldn’t restore review") }
-            refreshState()
-        }
-    }
     func setPinned(_ t: TaskItem, pinned: Bool) {
         for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) {
             tasks[i].pinned = pinned

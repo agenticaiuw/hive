@@ -907,11 +907,11 @@ struct SubagentsRail: View {
                                 Text(unreadOnly ? "All caught up — no unread tasks." : "No tasks yet.")
                                     .font(inter(12)).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
                             }
-                            let grouped = Self.groupThreads(shownTasks)
+                            let grouped = unreadOnly ? shownTasks.map { TaskThreadGroup(rootId: $0.id, head: $0, older: []) } : Self.groupThreads(shownTasks)
                             ForEach(grouped, id: \.head.id) { thread in
                                 let item = thread.head
                                 let kids = thread.older
-                                let isOpen = expandedThreads.contains(thread.rootId)
+                                let isOpen = expandedThreads.contains(thread.rootId) || kids.contains { IdeStore.isPanelTaskUnread($0) || $0.id == selectedTaskId }
                                 VStack(alignment: .leading, spacing: 6) {
                                     taskSidebarRow(item, threadCount: kids.isEmpty ? 0 : kids.count + 1, threadOpen: isOpen, onToggleThread: {
                                         if isOpen { expandedThreads.remove(thread.rootId) } else { expandedThreads.insert(thread.rootId) }

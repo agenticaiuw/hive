@@ -663,30 +663,32 @@ struct TaskOutcomeWorkspaceView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             ForEach(priorChain) { prev in
                                 let isOpen = expandedThreadIds.contains(prev.id)
+                                let prevTask = sessionTasks.first(where: { $0.id == prev.id })
+                                let prevUnread = prevTask.map(IdeStore.isPanelTaskUnread) ?? false
                                 VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 8) {
-                                        Button {
-                                            if isOpen { expandedThreadIds.remove(prev.id) } else { expandedThreadIds.insert(prev.id) }
-                                        } label: {
-                                            HStack(spacing: 7) {
-                                                Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                                Text(prev.title).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
-                                                Spacer(minLength: 4)
-                                                if prev.updated > 0 { Text(IdeStore.ago(s.now, prev.updated)).font(inter(10.5)).foregroundStyle(Ink.faint) }
-                                            }.contentShape(Rectangle())
-                                        }.buttonStyle(HandPlain()).handCursor()
-                                        Button("Open") {
-                                            if let onSelectTask { onSelectTask(prev.id) } else { s.open(task: prev.id) }
-                                        }.buttonStyle(Pill()).fixedSize()
-                                    }
+                                    Button {
+                                        if isOpen { expandedThreadIds.remove(prev.id) } else {
+                                            expandedThreadIds.insert(prev.id)
+                                            if let pt = prevTask, prevUnread { s.setTaskReviewed(pt, reviewed: true, silent: true) }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 7) {
+                                            Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                            if prevUnread { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
+                                            else { Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint) }
+                                            Text(prev.title).font(inter(12.5, prevUnread ? .semibold : .regular)).foregroundStyle(prevUnread ? Ink.text : Ink.faint).lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            if prev.updated > 0 { Text(IdeStore.ago(s.now, prev.updated)).font(inter(10.5)).foregroundStyle(prevUnread ? Ink.honey : Ink.faint) }
+                                        }.contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor()
                                     if isOpen && !prev.outcome.isEmpty {
                                         Hair()
                                         RichOutcomeView(markdown: prev.outcome, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) })
                                     }
                                 }
                                 .padding(.horizontal, 12).padding(.vertical, 8)
-                                .background(Ink.card.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                                .background(Ink.card.opacity(prevUnread ? 0.95 : 0.55), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(prevUnread ? Ink.honey.opacity(0.35) : Ink.line))
                             }
                         }
                     }
