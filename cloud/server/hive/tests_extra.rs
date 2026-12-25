@@ -740,3 +740,58 @@ fn metadata_only_app_updates_and_gated_marketplace_republish_work_end_to_end() {
     done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv.join();
 }
+
+#[test]
+fn approval_single_surface_clears_waiting_and_prevents_race_reprompt() {
+    let hive = make_test_hive();
+    let req_id = hive.db.run("insert into requests(text,node,context,status,at) values('Delete old items','mac','{}','done',?)", args!(now()));
+    let root_tid = hive.add_task(req_id, &json!({"title":"Cleanup items","quote":"Delete old items","nodes":["browser"],"mode":"direct"}));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Cleanup','working',?,?)", args!(root_tid, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
+    let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Delete redundant items","quote":"Delete old items"}), aid, root_tid).unwrap())).unwrap();
+    let ck_tid = added["tasks"][0]["id"].as_i64().unwrap();
+
+    // 1. Floating approval prevents duplicate ask_owner / end_tasks options / open_clarify_for / #hive-decision.
+    let rh = s(&hive.tool_inner("request_help", &json!({"kind":"approval","text":"Delete 74 old playlists","preview":"Permanent deletion preview","target_app":"Safari","target_url":"https://example.com"}), aid, root_tid).unwrap());
+    let apr_id = rh.split("[approval=").nth(1).unwrap().split(']').next().unwrap().to_string();
+    assert!(ops::has_pending_approval(&hive, aid, ck_tid));
+    assert!(hive.tool_inner("ask_owner", &json!({"question":"Confirm?","grounded_in":"Checked","options":[{"label":"Yes"}]}), aid, root_tid).is_err());
+    // end_tasks(done=false) succeeds WITHOUT forcing fake options and leaves no open clarification card.
+    let paused: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":ck_tid,"done":false,"why":"Waiting for approval","need":"Approve delete"}), aid, root_tid).unwrap())).unwrap();
+    assert_eq!(paused["updated"][0]["waiting_on_approval"], json!(true));
+    assert!(ops::open_clarify_for(&hive, ck_tid).is_null());
+    let root_row = hive.db.get("select * from tasks where id=?", args!(root_tid)).unwrap();
+    assert!(!crate::db::catchup_view::task_view_with_summary(&hive, &root_row).contains("id=\"hive-decision\""));
+
+    // 2. Race condition: owner approves in floating window WHILE worker is still mid-turn (in `running`).
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(aid, Arc::clone(&slot));
+    let dec = ops::decide_approval(&hive, &apr_id, &json!({"action":"approve"})).unwrap();
+    assert_eq!(s(&dec["status"]), "approved");
+    // Checklist subtask waiting on approval was cleared immediately AND queued_owner saved the wakeup.
+    let ck_after = hive.db.get("select status, why, need from tasks where id=?", args!(ck_tid)).unwrap();
+    assert_eq!((s(&ck_after["status"]).as_str(), ck_after["why"].is_null(), ck_after["need"].is_null()), ("working", true, true));
+    assert!(hive.db.get("select 1 from messages where kind='queued_owner' and seen=0 and to_agent=?", args!(aid)).is_some(), "mid-turn approval must queue wakeup instead of dropping");
+    // Late end_tasks(done=false) or ask_owner in the same turn is rejected with ALREADY APPROVED directive.
+    let late_err = hive.tool_inner("end_tasks", &json!({"task":ck_tid,"done":false,"why":"Wait","need":"Approve","options":[{"label":"Delete"}]}), aid, root_tid).unwrap_err();
+    assert!(late_err.contains("ALREADY APPROVED"), "expected ALREADY APPROVED directive, got: {late_err}");
+    // Late finish(done=false) does NOT strand root_tid in `needs`; removes running slot and wakes cleanly.
+    hive.running.lock().unwrap().remove(&aid);
+    assert!(hive.finish(aid, root_tid, &json!({"done":false,"why":"Wait","need":"Approve","options":[{"label":"Delete"}]})));
+    assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"]), "needs");
+
+    // 3. Calling request_help(kind="approval") again for the same already-approved action reuses it without re-prompting.
+    let rh2 = s(&hive.tool_inner("request_help", &json!({"kind":"approval","text":"Delete 74 old playlists","preview":"Permanent deletion preview","target_app":"Safari","target_url":"https://example.com"}), aid, root_tid).unwrap());
+    assert!(rh2.contains("ALREADY APPROVED"), "expected approval reuse, got: {rh2}");
+
+    // 4. Normal clarification returns full untruncated >160-char question and custom HTML Workspace never injects #hive-decision.
+    let long_q = "Approve deleting the 74 old redundant items after verifying that every single kept item is safely organized into the 13 new topic collections while all 26 music collections and 65 saved collections remain completely untouched.";
+    assert!(long_q.chars().count() > 180);
+    ops::save_clarification(&hive, ck_tid, "Need choice", long_q, &json!([{"label":"Proceed","recommended":true},{"label":"Keep some"}]));
+    let cl = ops::open_clarify_for(&hive, ck_tid);
+    assert_eq!(s(&cl["question"]), long_q, "open_clarify_for must return untruncated question instead of 160-char title");
+    hive.db.run("update tasks set status='needs', why='Need choice', need=?, view_html='<div id=\"app\">Custom</div>' where id=?", args!(long_q, ck_tid));
+    let ck_row = hive.db.get("select * from tasks where id=?", args!(ck_tid)).unwrap();
+    let rendered = crate::db::catchup_view::task_view_with_summary(&hive, &ck_row);
+    assert!(rendered.contains("Custom") && !rendered.contains("id=\"hive-decision\""), "custom HTML Workspace must not inject duplicate #hive-decision");
+}

@@ -120,6 +120,9 @@ impl Hive {
             let _ = self.message_task(task_id, 0, text, "owner");
         } else {
             if task_id > 0 { self.log(aid, task_id, 0, "owner", text); }
+            if event == "approval" && task_id > 0 && !self.is_dup_owner_msg(task_id, text, "queue") {
+                self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_owner',1,?,0)", args!(now(), aid, task_id, text));
+            }
             self.bump();
         }
     }
@@ -1398,17 +1401,21 @@ impl Hive {
                 self.log(agent, task, 0, "progress", &prog);
                 self.log(0, task, 0, "worker", &format!("Task #{task} ({}) waiting on {wait_lbl}", short(&title, 100)));
             } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
+                if let Some(apr) = self.turn_decided_approval(agent, task) { self.resume_from_decided_approval(agent, task, &apr); return true; }
+                let has_apr = ops::has_pending_approval(self, agent, task);
                 let (why, need) = (s(&e["why"]), s(&e["need"]));
-                let prog = format!("[blocked] {}", short(&need, 240));
-                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=?", args!(i64::from(e["is_error"] == true), why, need, prog, now(), task));
-                ops::save_clarification(self, task, &why, &need, &e["options"]);
+                let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
+                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=?", args!(i64::from(e["is_error"] == true), if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, prog, now(), task));
+                if !has_apr { ops::save_clarification(self, task, &why, &need, &e["options"]); }
                 ops::expire_takeover_approvals(self, agent);
                 self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
                 self.advance_or_set_agent_status(agent, "idle");
-                self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
-                self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
-                if !self.local.is_empty() {
-                    self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
+                if !has_apr {
+                    self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+                    self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
+                    if !self.local.is_empty() {
+                        self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
+                    }
                 }
             } else { return false; }
         }

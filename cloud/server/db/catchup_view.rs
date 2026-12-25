@@ -198,10 +198,13 @@ pub fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
     let custom = custom_task_view(hive, r);
     if r["status"] == "needs" && !ops::is_needs_error_row(r) {
         let tid = r["id"].as_i64().unwrap_or(0);
+        let aid = r["agent_id"].as_i64().unwrap_or(0);
+        if ops::has_pending_approval(hive, aid, tid) || !custom.trim().is_empty() {
+            return custom;
+        }
         let clarify = ops::open_clarify_for(hive, tid);
         if !needs_decision(&custom, &s(&r["view_state"]), &clarify) { return custom; }
-        let panel = render_decision_view(tid, &s(&r["title"]), &s(&r["why"]), &s(&r["need"]), &clarify, !custom.trim().is_empty());
-        return if custom.trim().is_empty() { panel } else { format!("{panel}\n{custom}") };
+        return render_decision_view(tid, &s(&r["title"]), &s(&r["why"]), &s(&r["need"]), &clarify, false);
     }
     custom
 }

@@ -650,6 +650,7 @@ impl Hive {
                     };
                     let row = ops::create_approval_full(self, (task, agent), (name, action), (&summary, &detail, &ph), (&target_app, &target_url), &preview_html, &exec_json);
                     let aid = s(&row["id"]);
+                    self.record_created_approval(agent, &aid);
                     let extra = if matches!(action, "publish_action" | "outbound_message") {
                         " Before the owner approves, make sure the approval popup renders the exact recipients/audience, subject, and full body or HTML (`preview` + `preview_html` via `request_help(kind=\"approval\", ...)` or on the tool call)."
                     } else if !exec_json.is_empty() {
@@ -657,7 +658,7 @@ impl Hive {
                     } else {
                         ""
                     };
-                    return Err(format!("Blocked one-way door [approval={aid}]: {summary}.{extra} Wait for the owner to approve in Hive, then retry with approval_id=\"{aid}\"."));
+                    return Err(format!("Blocked one-way door [approval={aid}]: {summary}.{extra} Wait for the owner to respond in the floating approval popup (do NOT create a duplicate Workspace choice card), then retry with approval_id=\"{aid}\"."));
                 }
             }
         }
@@ -819,6 +820,12 @@ impl Hive {
         match name {
             "ask_owner" => {
                 if task <= 0 { return Err("ask_owner requires an active task.".into()); }
+                if let Some(apr) = self.turn_decided_approval(agent, task) {
+                    return Err(Self::approval_decision_directive(&apr));
+                }
+                if ops::has_pending_approval(self, agent, task) {
+                    return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into());
+                }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
                 let opts = Self::normalize_ask_options(&a["options"])?;
@@ -900,7 +907,15 @@ impl Hive {
                 } else {
                     s(&a["node"])
                 };
-                return ops::request_help_with_preview(self, actor, &k, &s(&a["text"]), &node_or_target, &s(&a["preview"]), &s(&a["preview_html"])).map(|m| json!(m));
+                let msg = ops::request_help_with_preview(self, actor, &k, &s(&a["text"]), &node_or_target, &s(&a["preview"]), &s(&a["preview_html"]))?;
+                if matches!(k.as_str(), "rescue" | "approval") {
+                    if let Some(rest) = msg.split("[approval=").nth(1) {
+                        if let Some(apr_id) = rest.split(']').next() {
+                            self.record_created_approval(agent, apr_id);
+                        }
+                    }
+                }
+                return Ok(json!(msg));
             }
             "report_progress" => {
                 let st = s(&a["session_title"]);
@@ -1131,6 +1146,20 @@ impl Hive {
                             self.db.run("update tasks set status='waiting_on', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
                             ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
                             closed.push(json!({"id": tid, "status": "waiting_on"}));
+                            continue;
+                        }
+                        if let Some(apr) = self.turn_decided_approval(agent, tid) {
+                            return Err(Self::approval_decision_directive(&apr));
+                        }
+                        if ops::has_pending_approval(self, agent, tid) {
+                            let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
+                            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+                            self.db.run(
+                                "update tasks set status='needs', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', updated=? where id=?",
+                                args!(out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), ts, tid),
+                            );
+                            ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
+                            closed.push(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
                             continue;
                         }
                         let (why, need) = (s(&item["why"]), s(&item["need"]));

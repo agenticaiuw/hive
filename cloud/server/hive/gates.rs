@@ -72,6 +72,11 @@ pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix:
         "Watchdog check-in",
         "Quick check-in:",
         "Approved & running ",
+        "Owner APPROVED approval ",
+        "Owner DENIED approval ",
+        "Owner IGNORED approval ",
+        "Owner COMPLETED ",
+        "Clarification selected:",
         "The task isn't finished",
         "Your previous provider turn",
         "Quota limit reset window reached",
@@ -648,6 +653,24 @@ impl Hive {
         }
         let is_goal = self.is_goal_task(task);
         let active_tokens = self.db.active_thread_tokens(agent);
+        let end_not_done = end.as_ref().is_none_or(|e| e["done"] != true);
+        if end_not_done && err.is_none_or(|e| e.trim().is_empty()) {
+            if let Some(apr) = self.turn_decided_approval(agent, task) {
+                self.resume_from_decided_approval(agent, task, &apr);
+                return;
+            }
+            if ops::has_pending_approval(self, agent, task) {
+                // Floating approval popup is active — park cleanly without nudging the worker or creating a duplicate Workspace choice card.
+                self.db.run("update tasks set status='needs', needs_is_error=0, why='', need='', progress='Waiting for approval in floating window', view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task));
+                ops::resolve_open_clarifications(self, task, agent, "pending_approval");
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                self.nudges.lock().unwrap().remove(&agent);
+                self.rechecked.lock().unwrap().remove(&agent);
+                self.evidence.lock().unwrap().remove(&agent);
+                self.bump();
+                return;
+            }
+        }
         let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
         match (end, gate) {
             (Some(_), Some(Err((tag, mut msg)))) => {

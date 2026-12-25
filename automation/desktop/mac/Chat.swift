@@ -1322,7 +1322,7 @@ struct ChatView: View {
     }
     private var hasChecklistTasks: Bool {
         guard let t = s.task, let sess = s.sessions.first(where: { $0.id == t.groupKey }) else { return false }
-        return sess.tasks.contains { $0.mode == "checklist" }
+        return sess.tasks.contains { $0.mode == "checklist" } && !sess.tasks.contains { $0.mode == "external" }
     }
     private var rows: [Row] {
         var out: [Row] = []

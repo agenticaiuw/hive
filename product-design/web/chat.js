@@ -211,9 +211,15 @@ export function inferredTaskProvider(t) {
 }
 export const taskDisplayEffort = t => { const e = String(t?.agent_effort || '').trim(); return e && e !== 'default' ? e : ''; };
 export const clarifyKey = t => JSON.stringify([Number(t?.id || 0), t?.clarify?.question || t?.need || '', (t?.clarify?.options || []).map(o => o?.label || '')]);
-export function activeDecisionTask(sessionTask, selectedTask, byId, answeredKeys) {
+export function hasPendingApprovalFor(t, approvals = []) {
+  if (!t) return false;
+  if (t.has_pending_approval) return true;
+  const tid = Number(t.id || 0), aid = Number(t.agent_id || 0);
+  return (approvals || []).some(a => a?.status === 'pending' && ((tid > 0 && Number(a.task_id) === tid) || (aid > 0 && Number(a.agent_id) === aid)));
+}
+export function activeDecisionTask(sessionTask, selectedTask, byId, answeredKeys, approvals = []) {
   const t = selectedTask || sessionTask;
-  if (!t || t.status !== 'needs' || !t.workspace_decision || isNeedsError(t)) return null;
+  if (!t || t.status !== 'needs' || !t.workspace_decision || isNeedsError(t) || hasPendingApprovalFor(t, approvals)) return null;
   const ctid = Number(t.clarify?.task_id || 0);
   if (ctid > 0 && ctid !== Number(t.id) && byId?.get(ctid)?.status !== 'needs') return null;
   return answeredKeys?.get(Number(t.id)) === clarifyKey(t) ? null : t;

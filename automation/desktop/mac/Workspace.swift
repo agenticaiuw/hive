@@ -87,9 +87,10 @@ struct Workspace: View {
     var body: some View {
         let sessionKey = s.task?.groupKey ?? (s.selectedChat.map { "\($0)" } ?? "")
         let sessionTasks = s.task.flatMap { t in s.sessions.first { $0.id == t.groupKey }?.tasks } ?? []
-        let checklistTasks = sessionTasks.filter { $0.mode == "checklist" }
+        let hasChecklist = sessionTasks.contains { $0.mode == "checklist" }
+        let visibleSessionTasks = BoardSession.visiblePanelTasks(in: sessionTasks)
         let hasCustomApp = s.task?.hasView ?? false
-        let panelTasks = checklistTasks.isEmpty ? ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : []) : checklistTasks
+        let panelTasks = hasChecklist ? visibleSessionTasks : ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : [])
         let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
         let taskFirstDefault = !panelTasks.isEmpty && !(hasCustomApp && showLiveApp)
         let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
@@ -1188,81 +1189,6 @@ struct WorkspaceReplies: View {
 
     private func reply(_ entry: ChatEntry) -> some View {
         MessageView(e: entry, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
-    }
-}
-
-/// Choice buttons stage the selection. Plain-text prompts collapse to one calm expandable strip so they never clip the Workspace.
-struct WorkspaceDecision: View {
-    let task: TaskItem
-    @Binding var selection: ClarifyOption?
-    @State private var expanded = false
-
-    private var hasExtra: Bool {
-        (!task.why.isEmpty && !task.decisionPrompt.localizedCaseInsensitiveContains(task.why.prefix(24))) || task.decisionPrompt.count > 92
-    }
-
-    var body: some View {
-        if task.clarifyOptions.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
-                    Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
-                    Text(task.decisionPrompt)
-                        .font(inter(13, .medium)).foregroundStyle(Ink.text)
-                        .lineLimit(expanded ? nil : 1).truncationMode(.tail)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if hasExtra {
-                        Button { expanded.toggle() } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(Ink.muted)
-                                .rotationEffect(.degrees(expanded ? 90 : 0))
-                                .frame(width: 22, height: 22).contentShape(Rectangle())
-                        }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
-                    }
-                }
-                if expanded, !task.why.isEmpty, !task.decisionPrompt.localizedCaseInsensitiveContains(task.why.prefix(24)) {
-                    Text(task.why).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
-                        .padding(.leading, 14)
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 8)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
-            .onChange(of: task.id) { _, _ in expanded = false }
-        } else {
-            ViewThatFits(in: .vertical) {
-                content.fixedSize(horizontal: false, vertical: true)
-                ScrollView { content }
-            }.frame(maxHeight: 175).fixedSize(horizontal: false, vertical: true)
-                .padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.honey.opacity(0.42)))
-        }
-    }
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(task.decisionPrompt).font(inter(14, .semibold)).lineSpacing(2).textSelection(.enabled)
-            if !task.why.isEmpty && !task.decisionPrompt.localizedCaseInsensitiveContains(task.why.prefix(24)) {
-                Text(task.why).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).lineSpacing(2).textSelection(.enabled)
-            }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 8)], spacing: 8) {
-                ForEach(task.clarifyOptions) { option in
-                    let on = selection == option
-                    Button { selection = on ? nil : option } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Ink.honey : Ink.muted)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(option.label).font(inter(13, .semibold))
-                                if !option.detail.isEmpty { Text(option.detail).font(inter(12)).foregroundStyle(Ink.muted) }
-                                if option.recommended { Text("Recommended").font(inter(11.5, .medium)).foregroundStyle(Ink.honey) }
-                            }
-                        }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(9).background(on ? Ink.honeyBg : Ink.hover, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(on ? Ink.honey : Ink.line))
-                    }.buttonStyle(HandPlain()).accessibilityValue(on ? "Selected" : "Unselected")
-                }
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

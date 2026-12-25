@@ -179,6 +179,69 @@ pub fn is_always_allowed(hive: &Hive, tool: &str, action: &str) -> bool {
     ).is_some()
 }
 
+pub fn has_pending_approval(hive: &Hive, agent_id: i64, task_id: i64) -> bool {
+    if agent_id > 0 && task_id > 0 {
+        hive.db.get("select 1 from approvals where status='pending' and (agent_id=? or task_id=?) limit 1", args!(agent_id, task_id)).is_some()
+    } else if agent_id > 0 {
+        hive.db.get("select 1 from approvals where status='pending' and agent_id=? limit 1", args!(agent_id)).is_some()
+    } else if task_id > 0 {
+        hive.db.get("select 1 from approvals where status='pending' and task_id=? limit 1", args!(task_id)).is_some()
+    } else {
+        false
+    }
+}
+
+pub fn recent_decided_approval(hive: &Hive, ids: &[String], agent_id: i64, task_id: i64, since_ms: i64) -> Option<Value> {
+    for id in ids.iter().rev() {
+        if let Some(row) = hive.db.get(
+            "select * from approvals where id=? and status in ('approved','used','denied','commented','resolved_by_owner') limit 1",
+            args!(id.as_str()),
+        ) {
+            return Some(row);
+        }
+    }
+    if since_ms <= 0 { return None; }
+    if agent_id > 0 && task_id > 0 {
+        hive.db.get(
+            "select * from approvals where status in ('approved','used','denied','commented','resolved_by_owner') and decided_at>=? and (agent_id=? or task_id=?) order by decided_at desc limit 1",
+            args!(since_ms, agent_id, task_id),
+        )
+    } else if agent_id > 0 {
+        hive.db.get(
+            "select * from approvals where status in ('approved','used','denied','commented','resolved_by_owner') and decided_at>=? and agent_id=? order by decided_at desc limit 1",
+            args!(since_ms, agent_id),
+        )
+    } else if task_id > 0 {
+        hive.db.get(
+            "select * from approvals where status in ('approved','used','denied','commented','resolved_by_owner') and decided_at>=? and task_id=? order by decided_at desc limit 1",
+            args!(since_ms, task_id),
+        )
+    } else {
+        None
+    }
+}
+
+/// Immediately clear any session-wide waiting (`needs`) state and open clarification cards once
+/// the owner resolves a floating approval so no stale Workspace prompt can linger behind.
+pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i64, approved: bool, reason: &str) {
+    if has_pending_approval(hive, agent_id, task_id) { return; }
+    let ts = now();
+    let prog = if approved { "Approved — continuing…" } else { "Approval updated — continuing…" };
+    if agent_id > 0 {
+        hive.db.run(
+            "update tasks set status='working', why=null, need=null, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and status='needs' and coalesce(needs_is_error,0)=0",
+            args!(prog, ts, agent_id),
+        );
+    }
+    if task_id > 0 {
+        hive.db.run(
+            "update tasks set status='working', why=null, need=null, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs' and coalesce(needs_is_error,0)=0",
+            args!(prog, ts, task_id),
+        );
+    }
+    resolve_open_clarifications(hive, task_id, agent_id, reason);
+}
+
 pub fn expire_takeover_approvals(hive: &Hive, agent: i64) {
     let ts = now();
     if agent > 0 {
@@ -229,6 +292,7 @@ pub fn auto_resolve_satisfied_approvals(hive: &Hive) {
             ).is_some();
             if resolved {
                 changed = true;
+                clear_session_waiting_on_approval(hive, aid, tid, true, "approval_auto_resolved");
                 if tid > 0 {
                     hive.log(0, tid, 0, "owner", &format!("Auto-resolved approval {id} ({action}): {why}"));
                 }
@@ -278,6 +342,7 @@ pub fn resolve_matching_approvals(hive: &Arc<Hive>, event_kind: &str, detail: &s
         ).is_some();
         if !updated { continue; }
         resolved_ids.push(id.clone());
+        clear_session_waiting_on_approval(hive, aid, tid, true, "approval_resolved_by_owner");
         let msg = if det.is_empty() { format!("Owner completed {ev} directly") } else { det.to_string() };
         if tid > 0 {
             hive.log(0, tid, 0, "owner", &format!("Completed directly ({id}): {msg}"));
@@ -481,8 +546,10 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
         _ => return Err("Approve, ignore, or send a non-empty comment.".into()),
     };
     let tid = ex["task_id"].as_i64().unwrap_or(0);
+    let aid_ex = ex["agent_id"].as_i64().unwrap_or(0);
     if !comment.is_empty() && approved.is_none() {
         hive.db.run("update approvals set status='commented', comment=?, decided_at=? where id=?", args!(comment, now(), id));
+        clear_session_waiting_on_approval(hive, aid_ex, tid, true, "approval_commented");
         if tid > 0 { hive.message_task(tid, 0, comment, "owner")?; }
         else { hive.log(0, 0, 0, "owner", &format!("Regarding approval {id}: {comment}")); }
         hive.bump();
@@ -519,6 +586,7 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     row["always_allow_saved"] = json!(always);
     row["can_always_allow"] = json!(!ASK_FIRST.contains(&action_k.as_str()));
     let aid = ex["agent_id"].as_i64().unwrap_or(0);
+    clear_session_waiting_on_approval(hive, aid, tid, approved, if approved { "approval_approved" } else if ignored { "approval_ignored" } else { "approval_denied" });
     if let Some((exec_tool, exec_args, silent_flag)) = direct_spec {
         let task_settled = tid > 0 && hive.db.get("select status from tasks where id=?", args!(tid))
             .is_some_and(|r| matches!(s(&r["status"]).as_str(), "done" | "idle"));
@@ -615,10 +683,13 @@ pub fn resolve_open_clarifications(hive: &Hive, task_id: i64, agent_id: i64, rea
 
 pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
     if task_id <= 0 { return Value::Null; }
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+    if has_pending_approval(hive, aid, task_id) { return Value::Null; }
     if let Some(row) = open_clarify_row(hive, task_id) {
         let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
         if d["options"].as_array().is_some_and(|a| !a.is_empty()) {
-            return json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": s(&row["title"]), "why": s(&d["why"]), "options": d["options"]});
+            let full_q = { let q = s(&d["question"]); if !q.trim().is_empty() { q } else { s(&row["title"]) } };
+            return json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": full_q, "why": s(&d["why"]), "options": d["options"]});
         }
     }
     Value::Null
@@ -629,7 +700,7 @@ pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, opti
     if task_id <= 0 || opts.is_empty() { return; }
     let (ts, scope) = (now(), format!("task:{task_id}"));
     hive.db.run("update objects set status='superseded', updated=? where kind='clarification_trajectory' and scope=? and status='open'", args!(ts, &scope));
-    let data = json!({"task_id": task_id, "why": short(why.trim(), 300), "question": short(need.trim(), 300), "options": opts});
+    let data = json!({"task_id": task_id, "why": short(why.trim(), 400), "question": short(need.trim(), 600), "options": opts});
     let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "open", "title": short(need.trim(), 160), "data": data}));
 }
 

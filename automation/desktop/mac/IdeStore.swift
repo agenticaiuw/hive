@@ -97,7 +97,6 @@ final class IdeStore: ObservableObject {
     @Published var apps: [AppItem] = []
     @Published var market: [AppItem]? = nil
     @Published var harnesses: [HarnessItem] = []
-    @Published var deferredApprovals: Set<String> = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
     @Published var coachPrompt: CoachNextPrompt? { didSet { if coachPrompt != oldValue { CoachNextHUD.shared.update(coachPrompt) } } }
     @Published var autoAllows: [ObjectItem] = []
@@ -836,6 +835,7 @@ final class IdeStore: ObservableObject {
                                 let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
                             }, clarifyTaskId: ((r["clarify"] as? [String: Any])?["task_id"] as? NSNumber)?.intValue ?? 0,
                             needsIsError: r["needs_is_error"] as? Bool,
+                            hasPendingApproval: (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1),
                             isSystemService: (r["is_system_service"] as? Bool) ?? false,
                             reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
                             checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
@@ -866,7 +866,7 @@ final class IdeStore: ObservableObject {
                     let flag = { (r: [String: Any], k: String) -> Bool in (r[k] as? Bool) ?? ((r[k] as? NSNumber)?.intValue == 1) }
                     let next = rows.map { r in
                         let canAlways = (r["can_always_allow"] as? Bool) ?? (r["can_always_allow"] as? NSNumber).map { $0.intValue != 0 }
-                        return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
+                        return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
                                             summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
                                             taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"), canAlwaysAllow: canAlways,
                                             directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"))

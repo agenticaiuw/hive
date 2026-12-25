@@ -190,7 +190,7 @@ struct TaskStatus: View {
     let t: TaskItem
     var body: some View {
         let isErr = t.status == "needs" && t.effectiveNeedsIsError
-        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose")) : t.status.capitalized,
+        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.hasPendingApproval ? "Approval" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose"))) : t.status.capitalized,
             color: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honey : isErr ? Ink.alert : Ink.muted,
             fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
     }

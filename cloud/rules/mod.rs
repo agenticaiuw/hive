@@ -254,7 +254,7 @@ pub fn rule_category(r: &Value, low: &str) -> &'static str {
     if ["dark-mode", "hig", "ellips", "overflow", "three-dot", "dropdown", "popover", "scrim", "backdrop", "middle-dot", "keyboard shortcut", "viewport", "subtractive", "filler subtitles", "master-detail", "pointing-hand", "cursor: pointer", "pill/badge"].iter().any(|k| low.contains(k)) { return "ui"; }
     if ["mac computer control", "virtual display", "codex computer use"].iter().any(|k| low.contains(k)) { return "mac_control"; }
     if ["beat-synced", "demo video", "swoosh", "beat 1", "downbeat"].iter().any(|k| low.contains(k)) { return "video"; }
-    if ["apple calendar", "apple reminder", "outbound email", "newsletter", "6-digit otp", "compose or rewrite"].iter().any(|k| low.contains(k)) { return "comms"; }
+    if ["apple calendar", "apple reminder", "outbound email", "newsletter", "6-digit otp", "compose or rewrite", "never compose", "leave all wording", "ghostwrit", "on my behalf", "behalf"].iter().any(|k| low.contains(k)) { return "comms"; }
     ""
 }
 pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low: &str, tool_name: &str) -> bool {
@@ -266,7 +266,7 @@ pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low
         "ui" => is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
         "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "codex", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
         "video" => [".mp4", ".mov", ".wav", ".mp3"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "demo", "beat", "swoosh", "downbeat", "audio", "music", "ffmpeg", "timeline", "clip"].iter().any(|k| prompt_low.contains(k)),
-        "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp"].iter().any(|k| prompt_low.contains(k)),
+        "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com", "ghostwrit"].iter().any(|k| prompt_low.contains(k)),
         _ => true,
     }
 }
@@ -385,11 +385,16 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
             for (pw, idf_v) in pwords.iter().zip(p_idfs.iter()) { if rws.iter().any(|rw| word_stem_eq(rw, pw)) { score += *idf_v; m_cnt += 1; } }
             let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
             let (rel, cw) = (((score / cm).min(1.0) * (score / (score + 4.5))).sqrt(), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
-            if (m_cnt >= 2 && rel >= 0.38) || (cw >= 1.4 && ((m_cnt >= 2 && rel >= 0.25) || (m_cnt >= 1 && rel >= 0.10))) { hits.push((((rel * (1.0 + 0.45 * cw)) * 1000.0) as i64, rid(r), *r)); }
+            let cat = rule_category(r, &low);
+            let cat_neg_hit = !cat.is_empty() && cw >= 1.4 && category_matches(cat, true, target_path, &prompt_low, "");
+            if (m_cnt >= 2 && rel >= 0.38) || (cw >= 1.4 && ((m_cnt >= 2 && rel >= 0.25) || (m_cnt >= 1 && rel >= 0.10))) || cat_neg_hit {
+                let eff_rel = if cat_neg_hit { rel.max(0.42) } else { rel };
+                hits.push((((eff_rel * (1.0 + 0.45 * cw)) * 1000.0) as i64, rid(r), *r));
+            }
         }
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let (cap, mut lines, mut ids, mut used) = (max_chars.min(1200), Vec::new(), Vec::new(), 0usize);
-        for (_, id, r) in hits.into_iter().take(4) {
+        let (cap, mut lines, mut ids, mut used) = (max_chars.min(2000), Vec::new(), Vec::new(), 0usize);
+        for (_, id, r) in hits.into_iter().take(6) {
             let line = fmt(r);
             if used + line.len() + 1 > cap && !lines.is_empty() { break; }
             used += line.len() + 1; if id > 0 { ids.push(id); } lines.push(line);

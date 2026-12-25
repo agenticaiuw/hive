@@ -625,3 +625,26 @@ test('approvalPrimaryAction shows Publish now for direct-exec publish_addon appr
   assert.equal(act.label, 'Publish now');
   assert.match(act.note, /Marketplace/i);
 });
+
+test('pending approval suppresses duplicate Web decision cards, clipped Waiting-on copy deduplicates, and mixed external+checklist tasks stay visible', async () => {
+  const { activeDecisionTask, hasPendingApprovalFor } = await load();
+  const { taskOutcomeWorkspaceHtml, homePageHtml } = await import('../../product-design/web/panels.js');
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const longNeed = 'Approve deleting the 74 old redundant items after verifying every kept item is safely organized into the 13 topic lists while all music lists remain untouched.';
+  const clippedQ = longNeed.slice(0, 157) + '…';
+  const baseTask = { id: 2328, agent_id: 564, title: 'Delete old items', status: 'needs', mode: 'checklist', workspace_decision: true, why: 'Waiting for owner approval', need: longNeed, clarify: { task_id: 2328, question: clippedQ, options: [{ label: 'Delete all', recommended: true }] }, updated: 500 };
+  const apr = { id: 'apr-1', task_id: 2086, agent_id: 564, status: 'pending' };
+  assert.equal(hasPendingApprovalFor(baseTask, [apr]), true);
+  assert.equal(activeDecisionTask(baseTask, baseTask, new Map([[2328, baseTask]]), new Map(), [apr]), null);
+  assert.equal(activeDecisionTask({ ...baseTask, has_pending_approval: true }, null, new Map(), new Map(), []), null);
+  const aprHtml = taskOutcomeWorkspaceHtml({ inspected: { ...baseTask, has_pending_approval: true }, det: { updated: 500, outcome: '' }, pTasks: [], hasCanvas: false, loading: false, failed: false, ttsSpeaking: false, followUpQueued: false, now: 1000, ago: () => '1m', esc });
+  assert.ok(!aprHtml.includes('>Waiting on<') && aprHtml.includes('approval banner above'), 'pending approval must suppress duplicate Waiting on copy');
+  const normHtml = taskOutcomeWorkspaceHtml({ inspected: baseTask, det: { updated: 500, outcome: 'Verified live list.' }, pTasks: [], hasCanvas: false, loading: false, failed: false, ttsSpeaking: false, followUpQueued: false, now: 1000, ago: () => '1m', esc });
+  assert.ok(!normHtml.includes('>Waiting on<') && normHtml.includes('Verified live list.'), 'long need matching clipped clarify question must not duplicate Waiting on');
+  const extUnread = { id: 2331, mode: 'external', status: 'done', updated: 2000, reviewed_at: 0, title: 'Homepage plan' };
+  const ckRead = { id: 2303, mode: 'checklist', status: 'done', updated: 1500, reviewed_at: 1500, title: 'Prototypes' };
+  const hHtml = homePageHtml({ state: { approvals: [], always_on_agents: [], life_planner: { mode: 'off' }, now: 9000 }, sessions: [[extUnread, ckRead]], auditPlan: null, digestOpen: false, planHidAt: 0, isBgSvc: () => false, waiting: () => false, isScheduled: () => false, fmtSchedule: () => '', sessionTitle: t => t.title, originPill: () => '', recent: t => t.updated, metaLine: () => '', approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc });
+  assert.match(hHtml, /1 unread/, 'external unread tasks must not be hidden by merged checklist tasks');
+  const idxHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'index.html'), 'utf8');
+  assert.ok(idxHtml.includes("x.mode === 'checklist' || x.mode === 'external'"), 'index.html panelTasksFor must preserve external tasks alongside checklist tasks');
+});

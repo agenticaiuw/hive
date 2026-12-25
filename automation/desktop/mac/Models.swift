@@ -121,6 +121,7 @@ struct TaskItem: Identifiable, Equatable {
     var clarifyOptions: [ClarifyOption] = []
     var clarifyTaskId = 0
     var needsIsError: Bool? = nil
+    var hasPendingApproval = false
     var isSystemService = false
     var reviewedAt: Int64 = 0
     var checkedAt: Int64 = 0
@@ -282,11 +283,11 @@ struct OutboundPreview: Equatable {
 
 struct ApprovalItem: Identifiable, Equatable {
     static let askFirstActions: Set<String> = ["payment_card", "destructive_shell", "git_push", "install_addon", "publish_addon", "outbound_message", "publish_action", "restart_hive", "one_way_door"]
-    let id: String; let taskId: Int; let tool, action, summary, targetApp, targetUrl, status: String
+    let id: String; let taskId: Int; let agentId: Int; let tool, action, summary, targetApp, targetUrl, status: String
     let taskTitle: String, detail: String?, previewHtml: String; let canAlwaysAllow: Bool
     let directExec: Bool; let directExecSilent: Bool
-    init(id: String, taskId: Int, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, previewHtml: String = "", canAlwaysAllow: Bool? = nil, directExec: Bool = false, directExecSilent: Bool = false) {
-        self.id = id; self.taskId = taskId; self.tool = tool; self.action = action; self.summary = summary
+    init(id: String, taskId: Int, agentId: Int = 0, tool: String, action: String, summary: String, targetApp: String, targetUrl: String, status: String, taskTitle: String, detail: String?, previewHtml: String = "", canAlwaysAllow: Bool? = nil, directExec: Bool = false, directExecSilent: Bool = false) {
+        self.id = id; self.taskId = taskId; self.agentId = agentId; self.tool = tool; self.action = action; self.summary = summary
         self.targetApp = targetApp; self.targetUrl = targetUrl; self.status = status; self.taskTitle = taskTitle; self.detail = detail
         self.previewHtml = previewHtml
         self.canAlwaysAllow = canAlwaysAllow ?? !Self.askFirstActions.contains(action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
@@ -639,7 +640,11 @@ struct BoardSession: Identifiable {
     var id: String { focus.groupKey }
     var title: String { focus.displayTitle }
     var pinned: Bool { tasks.contains { $0.pinned } }
-    var visibleTasks: [TaskItem] { let c = tasks.filter { $0.mode == "checklist" }; return c.isEmpty ? tasks : c }
+    static func visiblePanelTasks(in tasks: [TaskItem]) -> [TaskItem] {
+        let hasChecklist = tasks.contains { $0.mode == "checklist" }
+        return hasChecklist ? tasks.filter { $0.mode == "checklist" || $0.mode == "external" } : tasks
+    }
+    var visibleTasks: [TaskItem] { Self.visiblePanelTasks(in: tasks) }
     @MainActor var unreadCount: Int { visibleTasks.filter(IdeStore.isPanelTaskUnread).count }
     @MainActor var hasUnread: Bool {
         unreadCount > 0 || (IdeStore.pending.contains(focus.status) && !AgentsPage.isScheduled(focus) && !AgentsPage.isSessionReviewed(focus))

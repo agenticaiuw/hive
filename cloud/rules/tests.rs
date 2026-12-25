@@ -369,12 +369,20 @@ fn glob_matches_top_level_comma_separated_patterns() {
     assert!(glob_matches("*.css,*.html,*.swift,*.kt,*.cs", "product-design/web/app.css"));
     assert!(glob_matches("*runner.rs,*lib.rs,*chat.js", "cloud/lib.rs"));
     assert!(!glob_matches("*.css,*.html,*.swift", "cloud/lib.rs"));
-    // High-consequence global negative guardrails must never be pruned just because acks == 0.
+    // High-consequence global negative guardrails must never be pruned just because acks == 0,
+    // and comms guardrails must fire on social posting prompts even with zero literal token overlap.
     let rules = vec![
-        json!({"id": 297, "scope": "", "exposures": 80, "acks": 0, "text": "Never require human approval for deleting temporary/scratch files, and always route external publish actions through Hive's floating approval gate."}),
+        json!({"id": 275, "scope": "", "text": "Never send any email or message without explicit approval."}),
+        json!({"id": 284, "scope": "", "text": "For any communication on my behalf, give feedback only. Never compose or rewrite even one sentence, including emails, messages, announcements, newsletters, forms, outreach, templates, or drafts. Leave all wording to the user."}),
+        json!({"id": 297, "scope": "", "exposures": 80, "acks": 0, "text": "Never require human approval for deleting temporary/scratch files, and always route external publish or post actions through Hive's floating approval gate."}),
+        json!({"id": 303, "scope": "", "text": "Always confirm via Hive's floating approval popup before sending any outbound email, announcement, newsletter, or post."}),
     ];
-    let (_, ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 1400);
-    assert_eq!(ids, vec![297]);
+    let (_, s_ids) = select_context_rules(&rules, "session_start", "/repo", "", true, 1400);
+    assert!(s_ids.contains(&297));
+    let (_, p_ids) = select_context_rules(&rules, "on_prompt", "/repo", "How can we make this go viral again? Should I post on Threads?", false, 1400);
+    assert!(p_ids.contains(&284), "comms negative guardrail must fire on social post prompt without literal word overlap: {p_ids:?}");
+    let (_, full_p_ids) = select_context_rules(&rules, "session_start", "/repo", "How can we make this go viral again? Should I post on Threads?", true, 1800);
+    assert!(full_p_ids.contains(&284), "comms category must match social post prompts in full selection: {full_p_ids:?}");
 }
 
 #[allow(unexpected_cfgs)]

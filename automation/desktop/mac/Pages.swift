@@ -231,9 +231,6 @@ struct AgentsPage: View {
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                     .padding(.top, 4)
                 }
-                if !s.approvals.isEmpty {
-                    ForEach(s.approvals) { ApprovalCard(a: $0, s: s) }
-                }
                 lifePlanCard
                 if !agents.isEmpty {
                     SectionLabel(text: "Agents")

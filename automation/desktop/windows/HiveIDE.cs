@@ -41,7 +41,7 @@ sealed record ClarifyOpt(int Index, string Label, string Detail, bool Recommende
 sealed record TaskItem(int Id, string Title, string Status, string Project, string Need, long Updated, string Mode = "",
     int AgentId = 0, string AgentRole = "", string AgentKind = "", string AgentName = "", int ToolCalls = 0, int ToolErrors = 0,
     string Quote = "", string Outcome = "", string Progress = "", bool HasView = false, string LastLog = "", string Why = "", long RequestId = 0,
-    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false, long ReviewedAt = 0, int UnreadUpdates = 0) {
+    int ChecksPassed = 0, int ChecksFailed = 0, string DiffStat = "", string ContextTrigger = "", string ContextNote = "", string ContextRules = "", int ContextRuleCount = 0, long Tokens = 0, string Device = "", string SessionTitle = "", int ParentTaskId = 0, string Provider = "", string AgentModel = "", string AgentEffort = "", List<ClarifyOpt>? Clarify = null, bool? NeedsIsError = null, bool IsSystemService = false, long ReviewedAt = 0, int UnreadUpdates = 0, bool HasPendingApproval = false) {
     public bool IsDoneReviewed => Status != "done" || ReviewedAt >= Updated;
     public bool IsBackgroundService => IsSystemService || Title.StartsWith("Index My Life (Incremental", StringComparison.OrdinalIgnoreCase);
     public bool EffectiveNeedsIsError => NeedsIsError ?? false;
@@ -83,7 +83,7 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     }
     private string ContextRulesPreview => ContextRules.Length == 0 ? "" : ContextRules.Split(", ", StringSplitOptions.RemoveEmptyEntries) is var list && list.Length <= 3 ? ContextRules : string.Join(", ", list.Take(3)) + $", +{list.Length - 3}";
 }
-sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null) {
+sealed record ApprovalItem(string Id, int Task, string Tool, string Action, string Summary, string TargetApp, string TargetUrl, string Title, string? Detail, bool? CanAlwaysAllowFlag = null, int AgentId = 0) {
     public bool Rescue => Tool == "human_rescue";
     public bool CanAlwaysAllow => !Rescue && (CanAlwaysAllowFlag ?? Action is not ("payment_card" or "destructive_shell" or "git_push" or "install_addon" or "publish_addon" or "outbound_message" or "one_way_door" or "rescue"));
 }
@@ -515,7 +515,7 @@ public sealed partial class MainWindow : Window {
             Str(n, "last_log_who") is "command" or "tool-item" ? "" : Summary(Str(n, "last_log")), Summary(Str(n, "why")), Num(n, "request_id"),
             (int)Num(n, "checks_passed"), (int)Num(n, "checks_failed"), Str(n, "diff_stat").Trim(), Str(ci, "trigger"), Str(ci, "note").Trim(),
             string.Join(", ", ruleIds.Select(id => $"R{id}")), ruleCount, tok, Str(n, "device"), Str(n, "session_title"), (int)Num(n, "parent_task_id"),
-            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null, Flag(n, "is_system_service"), Num(n, "reviewed_at"), (int)Num(n, "unread_updates"));
+            Str(n, "provider") is { Length: > 0 } pv ? pv : Str(n, "agent_kind"), Str(n, "agent_model"), Str(n, "agent_effort"), clarify, n?["needs_is_error"] is JsonValue nv && nv.TryGetValue<bool>(out var ne) ? ne : null, Flag(n, "is_system_service"), Num(n, "reviewed_at"), (int)Num(n, "unread_updates"), Flag(n, "has_pending_approval"));
     }
 
     private static DataOrigin ParseOrigin(JsonNode? o) => o is JsonObject ? new((int)Num(o, "task_id"), Str(o, "session_title"), Str(o, "source"), Str(o, "context"), Num(o, "recorded_at")) : DataOrigin.Empty;
@@ -567,7 +567,7 @@ public sealed partial class MainWindow : Window {
                 _approvals.Clear();
                 if (obj["approvals"] is JsonArray apr) foreach (var n in apr) if (Str(n, "status") == "pending") {
                     bool? canAlways = n?["can_always_allow"] is JsonValue cv ? (cv.TryGetValue<bool>(out var cb) ? cb : Val(cv) != 0) : null;
-                    _approvals.Add(new(Str(n, "id"), (int)Num(n, "task_id"), Str(n, "tool"), Str(n, "action"), Str(n, "summary"), Str(n, "target_app"), Str(n, "target_url"), Str(n, "task_title"), n?["detail"]?.ToString(), canAlways));
+                    _approvals.Add(new(Str(n, "id"), (int)Num(n, "task_id"), Str(n, "tool"), Str(n, "action"), Str(n, "summary"), Str(n, "target_app"), Str(n, "target_url"), Str(n, "task_title"), n?["detail"]?.ToString(), canAlways, (int)Num(n, "agent_id")));
                 }
                 _nodes.Clear();
                 if (obj["nodes"] is JsonArray ns) foreach (var n in ns) _nodes.Add(new(Str(n, "name"), Str(n, "kind"), Num(n, "seen")));

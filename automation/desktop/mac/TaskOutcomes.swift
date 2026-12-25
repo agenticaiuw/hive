@@ -574,6 +574,7 @@ struct TaskOutcomeWorkspaceView: View {
             let r = norm($0)
             guard !r.isEmpty else { return false }
             if c == r || r.hasPrefix(c) || (c.count >= 20 && r.contains(c)) { return true }
+            if r.count >= 40 && c.hasPrefix(r) { return true }
             return c.count <= r.count + 24 && (c.hasPrefix(r) || (r.count >= 20 && c.contains(r)))
         }
     }
@@ -581,6 +582,10 @@ struct TaskOutcomeWorkspaceView: View {
         let detailOutcome = detail?.outcome ?? ""
         let fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome)
         guard item.status == "needs" else { return ("", "", item.status == "done" ? fullOutcome : (!item.progress.isEmpty ? item.progress : fullOutcome), false) }
+        if item.hasPendingApproval {
+            let cleanOutcome = stripBlockedPrefix(fullOutcome)
+            return ("", "", cleanOutcome, false)
+        }
         let hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty), prompt = item.decisionPrompt
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
@@ -778,7 +783,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                             }
                         } else if bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
-                            Text(isNeeds ? (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.") : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
+                            Text(isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
                                 .font(inter(13)).foregroundStyle(Ink.faint)
                         }
                         if !fullDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

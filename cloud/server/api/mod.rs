@@ -686,10 +686,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let tid = id(2);
             let mut payload = b.clone();
             if payload["done"] != true {
+                let task_aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+                let has_pending_apr = ops::has_pending_approval(hive, task_aid, tid);
                 let mut deps = crate::hive::Hive::parse_depends_on(&payload["depends_on"]);
                 for d in crate::hive::Hive::parse_depends_on(&payload["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
                 let eff_deps = if !deps.is_empty() { deps } else { hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| hive.task_deps(&r)).unwrap_or_default() };
-                if hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
+                if has_pending_apr {
+                    if let Some(m) = payload.as_object_mut() { m.remove("options"); }
+                } else if hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
                     match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
                         Ok(opts) => { payload["options"] = json!(opts); }
                         Err(e) => return Res::err(400, &e),

@@ -154,9 +154,10 @@ public sealed partial class MainWindow {
     private void RenderNeeds() {
         _needsStack.Children.Clear();
         if (_page != "chat") return;   // a task's state never shows over the other pages
+        var hasApr = (TaskItem t) => t.HasPendingApproval || _approvals.Any(a => (a.Task > 0 && a.Task == t.Id) || (t.AgentId > 0 && a.AgentId > 0 && a.AgentId == t.AgentId));
         if (_selectedChat == null && _runTarget == "all" && !_direct && !_dashboard) {
-            foreach (var nt in _tasks.Where(x => x.Status == "needs").Take(2)) _needsStack.Children.Add(NeedsCard(nt));
-        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur && (cur.Status == "needs" || (cur.Status == "queued" && cur.Why.Length > 0)) && cur.NeedsSummary.Length > 0 && !(_dashboard && cur.HasView && !cur.EffectiveNeedsIsError)) {
+            foreach (var nt in _tasks.Where(x => x.Status == "needs" && !hasApr(x)).Take(2)) _needsStack.Children.Add(NeedsCard(nt));
+        } else if (_selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) is { } cur && !hasApr(cur) && (cur.Status == "needs" || (cur.Status == "queued" && cur.Why.Length > 0)) && cur.NeedsSummary.Length > 0 && !(_dashboard && cur.HasView && !cur.EffectiveNeedsIsError)) {
             var isErr = cur.EffectiveNeedsIsError;
             var box = new StackPanel();
             box.Children.Add(new TextBlock { Text = isErr ? cur.NeedsSummary : (cur.Need.Length > 0 ? cur.Need : cur.Why), FontSize = 13, TextWrapping = TextWrapping.Wrap, LineHeight = 19, MaxHeight = isErr ? 240 : 42, TextTrimming = TextTrimming.CharacterEllipsis });

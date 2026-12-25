@@ -891,6 +891,12 @@ impl Hive {
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
+        {
+            let mut m = self.evidence.lock().unwrap();
+            let ev = m.entry(agent).or_default();
+            ev.turn_started_at = now();
+            ev.created_approvals.clear();
+        }
         let eng = self.resolve_engine(&s(&task["provider"]))?;
         let (cwd, token) = (self.cwd(&task), crate::api::random(24));
         if let Ok(o) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", "HEAD"]).output() {

@@ -40,6 +40,8 @@ pub(super) struct TurnEvidence {
     pub(super) needs_add_task: Option<String>,
     pub(super) seen_jit_rules: HashSet<i64>,
     pub(super) pending_follows_up: i64,
+    pub(super) turn_started_at: i64,
+    pub(super) created_approvals: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -1130,5 +1132,50 @@ impl Hive {
         }
         if woken > 0 { self.bump(); }
         json!({"ok": true, "woken": woken, "pending": failed})
+    }
+
+    pub(super) fn record_created_approval(&self, agent: i64, id: &str) {
+        let id = id.trim();
+        if agent <= 0 || id.is_empty() { return; }
+        let mut g = self.evidence.lock().unwrap();
+        let ev = g.entry(agent).or_default();
+        if ev.turn_started_at <= 0 { ev.turn_started_at = now(); }
+        if !ev.created_approvals.iter().any(|x| x == id) { ev.created_approvals.push(id.to_string()); }
+    }
+
+    pub(super) fn turn_decided_approval(&self, agent: i64, task: i64) -> Option<Value> {
+        let (ids, since) = self.evidence.lock().unwrap().get(&agent)
+            .map(|e| (e.created_approvals.clone(), e.turn_started_at))
+            .unwrap_or_default();
+        if ids.is_empty() && since <= 0 { return None; }
+        crate::ops::recent_decided_approval(self, &ids, agent, task, since)
+    }
+
+    pub(super) fn approval_decision_directive(apr: &Value) -> String {
+        let (id, st, sum, com) = (s(&apr["id"]), s(&apr["status"]), s(&apr["summary"]), s(&apr["comment"]));
+        let note = if com.trim().is_empty() { String::new() } else { format!(" Note: {}", com.trim()) };
+        if matches!(st.as_str(), "approved" | "used" | "resolved_by_owner") {
+            format!("Owner ALREADY APPROVED approval {id} ({sum}){note} — do NOT pause or ask again in Workspace. Proceed immediately.")
+        } else if st == "commented" {
+            format!("Owner ALREADY commented on approval {id} ({sum}){note} — follow their feedback instead of pausing with a duplicate prompt.")
+        } else {
+            format!("Owner ALREADY DECLINED/IGNORED approval {id} ({sum}){note} — do NOT pause or ask again; skip the declined action.")
+        }
+    }
+
+    pub(super) fn resume_from_decided_approval(self: &Arc<Self>, agent: i64, task: i64, apr: &Value) {
+        let msg = Self::approval_decision_directive(apr);
+        if self.db.get("select 1 from messages where kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?)) limit 1", args!(task, agent, agent)).is_none() {
+            self.db.run(
+                "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_owner',1,?,0)",
+                args!(now(), agent, task, msg),
+            );
+        }
+        self.monitors.lock().unwrap().remove(&task);
+        self.nudges.lock().unwrap().remove(&agent);
+        self.rechecked.lock().unwrap().remove(&agent);
+        self.evidence.lock().unwrap().remove(&agent);
+        self.bump();
+        let _ = self.drain_queued_messages(agent, task);
     }
 }

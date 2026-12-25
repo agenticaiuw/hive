@@ -566,6 +566,9 @@ pub mod hook {
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
+        #[cfg(test)]
+        let ov: Option<String> = None;
+        #[cfg(not(test))]
         let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok();
         handle_with_override(e, cli_harness, cli_event, hive, seen_file, ov.as_deref())
     }

@@ -240,9 +240,10 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const fullOutcome = detailOut || (isNeeds && loading && !inspected.outcome_complete ? '' : itemOut), fullHtml = String(det?.outcome_html || '').trim(), fullDiff = String(det?.outcome_diff || '').trim(), fullQuote = det?.quote || inspected.quote || '';
   const fullWhy = det?.why || inspected.why || '', fullNeed = det?.need || inspected.need || '', stripB = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').trim();
   const normW = s => stripB(s).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[….]+$/g, '').trim();
-  const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
-  const hasClarify = isNeeds && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question), cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
-  const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
+  const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (r.length >= 40 && c.startsWith(r)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
+  const hasPendingApr = Boolean(inspected.has_pending_approval);
+  const hasClarify = isNeeds && !hasPendingApr && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question), cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
+  const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
   const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : (inspected.progress || fullOutcome));
   const depIds = parseDependsOn(det || inspected);
@@ -298,7 +299,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
     ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale)
       ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.'}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
+      : (!bodyText && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
   const fmtDur = secs => {
     const s = Math.max(0, Math.floor(Number(secs) || 0));
     if (s < 60) return `${s}s`;
@@ -419,7 +420,7 @@ export function createOptimisticHomeStore() {
 
 export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt, isBgSvc, waiting, isScheduled, fmtSchedule, sessionTitle, originPill, recent, metaLine, approvals, auditPlanHtml, ago, plural, esc }) {
   const aps = state.approvals || [], agents = [], scheduled = [], now = state.now || Date.now();
-  const unreadCount = ts => { const c = ts.filter(x => x.mode === 'checklist'); return (c.length ? c : ts).reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0); };
+  const unreadCount = ts => { const hasCk = ts.some(x => x.mode === 'checklist'); const vis = hasCk ? ts.filter(x => x.mode === 'checklist' || x.mode === 'external') : ts; return vis.reduce((n, x) => n + (isPanelTaskUnread(x) ? 1 : 0), 0); };
   const maxRecent = ts => ts.reduce((m, x) => Math.max(m, recent(x) || 0), 0);
   for (const ts of sessions) {
     const t = ts[0];

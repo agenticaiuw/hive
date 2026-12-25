@@ -692,8 +692,14 @@ struct Composer: View {
     @State private var answeredClarifyKey: String? = nil
     @State private var expandDecisionOverCanvas = false
     static func clarifyKey(for t: TaskItem) -> String { "\(t.id)|\(t.decisionPrompt)|\(t.clarifyOptions.map(\.label).joined(separator: "\u{1F}"))" }
-    static func activeDecision(dashboard: Bool, sessionTask: TaskItem?, selectedOutcomeTask: TaskItem?, allTasks: [TaskItem], answeredKey: String?) -> TaskItem? {
+    static func hasMatchingApproval(_ t: TaskItem, in approvals: [ApprovalItem]) -> Bool {
+        t.hasPendingApproval || approvals.contains { a in
+            a.status == "pending" && ((a.taskId > 0 && a.taskId == t.id) || (t.agentId > 0 && a.agentId > 0 && a.agentId == t.agentId))
+        }
+    }
+    static func activeDecision(dashboard: Bool, sessionTask: TaskItem?, selectedOutcomeTask: TaskItem?, allTasks: [TaskItem], answeredKey: String?, pendingApprovals: [ApprovalItem] = []) -> TaskItem? {
         guard dashboard, let t = selectedOutcomeTask ?? sessionTask, t.status == "needs", t.workspaceDecision, !t.effectiveNeedsIsError else { return nil }
+        if hasMatchingApproval(t, in: pendingApprovals) { return nil }
         if t.clarifyTaskId > 0 && t.clarifyTaskId != t.id, allTasks.first(where: { $0.id == t.clarifyTaskId })?.status != "needs" { return nil }
         return answeredKey == clarifyKey(for: t) ? nil : t
     }
@@ -702,7 +708,7 @@ struct Composer: View {
     }
     private var collapseDecisionOverCanvas: Bool { Self.shouldCollapseDecisionOverCanvas(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId) }
     private var focusedTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } ?? s.task }
-    private var decision: TaskItem? { Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: answeredClarifyKey) }
+    private var decision: TaskItem? { Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
         guard let selectedOption, decision?.clarifyOptions.contains(selectedOption) == true else { return nil }
         return selectedOption
@@ -861,7 +867,7 @@ struct Composer: View {
     }
 
     var body: some View {
-        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
+        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, !Self.hasMatchingApproval(task, in: s.approvals), answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
             Button("Reply in Workspace") { s.sessionTab = .workspace }.buttonStyle(Pill(primary: true))
                 .padding(.vertical, 16).frame(maxWidth: .infinity)
         } else {
@@ -873,7 +879,7 @@ struct Composer: View {
         VStack(spacing: 8) {
             // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
             if home && !s.dashboard {
-                ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" }.prefix(2)) { t in
+                ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" && !Self.hasMatchingApproval($0, in: s.approvals) }.prefix(2)) { t in
                     let isErr = t.effectiveNeedsIsError
                     Button { s.open(task: t.id) } label: {
                         VStack(alignment: .leading, spacing: 2) {
@@ -910,7 +916,7 @@ struct Composer: View {
                         ComposerDecisionCard(task: t, selection: $selectedOption)
                     }
                 }
-            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError) {
+            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !Self.hasMatchingApproval(t, in: s.approvals), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError) {
                 let isErr = t.effectiveNeedsIsError
                 VStack(alignment: .leading, spacing: 6) {
                     if isErr {

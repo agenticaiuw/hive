@@ -267,7 +267,7 @@ pub fn request_help_with_preview(hive: &Hive, actor: Actor, kind: &str, text: &s
         let (app, url) = node.split_once('|').unwrap_or((node, ""));
         let ph = crate::api::hash(&format!("rescue:{}:{}:{text}", app.trim(), url.trim()));
         let row = create_approval(hive, (actor.task_id, actor.agent_id), ("human_rescue", "rescue"), (text, node, &ph), (app, url));
-        return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Wait for owner confirmation before retrying.", s(&row["id"]), app.trim(), url.trim()));
+        return Ok(format!("Human rescue popup shown [approval={}]: click it on Mac to jump straight to {} {}. Stop and wait for owner confirmation — do NOT create a duplicate Workspace choice card via ask_owner or end_tasks(done=false, options=...).", s(&row["id"]), app.trim(), url.trim()));
     }
     if kind == "approval" {
         let (app, url) = node.split_once('|').unwrap_or((node, ""));
@@ -277,8 +277,14 @@ pub fn request_help_with_preview(hive: &Hive, actor: Actor, kind: &str, text: &s
             [url.trim(), app.trim()].into_iter().find(|x| !x.is_empty()).unwrap_or("").to_string()
         };
         let ph = crate::api::hash(&format!("approval:{}:{}:{text}:{}:{}", app.trim(), url.trim(), short(&detail, 240), short(preview_html, 240)));
+        if let Some(prev) = hive.db.get(
+            "select id from approvals where status in ('approved','used') and task_id=? and tool='publish_approval' and payload_hash=? and decided_at>? order by decided_at desc limit 1",
+            args!(actor.task_id, &ph, now() - 900_000),
+        ) {
+            return Ok(format!("Owner ALREADY APPROVED this action [approval={}] — proceed immediately without asking again.", s(&prev["id"])));
+        }
         let row = create_approval_with_html(hive, (actor.task_id, actor.agent_id), ("publish_approval", "publish_action"), (text, &detail, &ph), (app, url), preview_html);
-        return Ok(format!("Floating approval popup shown [approval={}]: waiting for owner to review the exact rendered preview and approve or ignore before proceeding.", s(&row["id"])));
+        return Ok(format!("Floating approval popup shown [approval={}]: waiting for owner to respond in the floating window. Stop now — do NOT call ask_owner or end_tasks(done=false, options=...) to create a duplicate Workspace prompt; Hive will wake you automatically once they decide.", s(&row["id"])));
     }
     if kind == "capability" && node.is_empty() { return Err("Name the needed node kind.".into()); }
     if actor.task_id > 0 && hive.db.get("select count(*) as n from messages where from_task=? and to_task=0 and at>?", args!(actor.task_id, reset_at(hive, actor.task_id, actor.task_id))).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= MAX_HELP_PER_TASK {
@@ -347,10 +353,14 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     for row in &mut rows {
         enrich_task_deps(hive, row);
         let is_err = is_needs_error_row(row);
+        let tid = row["id"].as_i64().unwrap_or(0);
+        let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+        let has_apr = has_pending_approval(hive, aid, tid);
         row["needs_is_error"] = json!(is_err);
+        row["has_pending_approval"] = json!(has_apr);
         if s(&row["status"]) == "needs" {
-            row["clarify"] = open_clarify_for(hive, row["id"].as_i64().unwrap_or(0));
-            if !is_err { row["has_view"] = json!(1); }
+            row["clarify"] = if has_apr { Value::Null } else { open_clarify_for(hive, tid) };
+            if !is_err && !has_apr { row["has_view"] = json!(1); }
         }
     }
     rows

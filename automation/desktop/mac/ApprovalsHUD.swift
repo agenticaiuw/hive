@@ -239,14 +239,27 @@ struct ApprovalCard: View {
 
 struct ApprovalStack: View {
     let items: [ApprovalItem]
+    @State private var index = 0
     var body: some View {
-        let wide = items.first?.outboundPreview?.hasHtml == true
+        let safeIdx = min(max(0, index), max(0, items.count - 1))
+        let current = items.indices.contains(safeIdx) ? items[safeIdx] : nil
+        let wide = current?.outboundPreview?.hasHtml == true
         VStack(alignment: .trailing, spacing: 8) {
-            ForEach(items.prefix(1)) { ApprovalCard(a: $0, s: IdeStore.shared) }
-            if items.count > 1 { Button("\(items.count - 1) more in Hive") { NSApp.activate(); IdeStore.shared.openHive() }.buttonStyle(Pill()) }
+            if let current { ApprovalCard(a: current, s: IdeStore.shared) }
+            if items.count > 1 {
+                HStack(spacing: 8) {
+                    Text("\(safeIdx + 1) of \(items.count) approvals").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                    Spacer(minLength: 4)
+                    Button { index = (safeIdx - 1 + items.count) % items.count } label: { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Previous approval")
+                    Button { index = (safeIdx + 1) % items.count } label: { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Next approval")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+            }
         }
         .frame(width: wide ? 480 : 420).fixedSize(horizontal: false, vertical: true)
         .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
+        .onChange(of: items.map(\.id)) { _, _ in if index >= items.count { index = 0 } }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.resize($0) }
     }
 }
@@ -258,13 +271,12 @@ final class ApprovalHUD {
     private var host: FirstClickHostingView<ApprovalStack>?
 
     func update(_ pending: [ApprovalItem]) {
-        let items = pending.filter { !IdeStore.shared.deferredApprovals.contains($0.id) }
-        guard !items.isEmpty else { panel?.orderOut(nil); return }
-        if let host { host.rootView = ApprovalStack(items: items) } else {
+        guard !pending.isEmpty else { panel?.orderOut(nil); return }
+        if let host { host.rootView = ApprovalStack(items: pending) } else {
             let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
-            let h = FirstClickHostingView(rootView: ApprovalStack(items: items))
+            let h = FirstClickHostingView(rootView: ApprovalStack(items: pending))
             p.contentView = h; panel = p; host = h
         }
         guard let panel, let host else { return }
