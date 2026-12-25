@@ -548,6 +548,7 @@ impl Hive {
             let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, task)).is_some();
             if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
         }
+        if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
@@ -595,6 +596,68 @@ impl Hive {
             }
         }
         Ok(diff_stat)
+    }
+
+    /// Reject broken/fabricated `/api/files/...` links or un-uploaded local markdown images in a task outcome before closing Done.
+    pub(crate) fn check_outcome_file_refs(&self, outcome: &str) -> Result<(), String> {
+        if !(outcome.contains("/api/files/") || outcome.contains("api/files/") || outcome.contains("![")) { return Ok(()); }
+        let mut stripped = String::with_capacity(outcome.len());
+        let mut in_fence = false;
+        for line in outcome.lines() {
+            if line.trim_start().starts_with("```") { in_fence = !in_fence; continue; }
+            if in_fence { continue; }
+            let mut in_code = false;
+            for ch in line.chars() {
+                if ch == '`' { in_code = !in_code; continue; }
+                if !in_code { stripped.push(ch); }
+            }
+            stripped.push('\n');
+        }
+        let check_api_ref = |raw_url: &str, api_tail: &str| -> Result<(), String> {
+            let clean = api_tail.split(['?', '#']).next().unwrap_or(api_tail).trim();
+            let mut dec = Vec::with_capacity(clean.len());
+            let bs = clean.as_bytes();
+            let mut i = 0;
+            while i < bs.len() {
+                if bs[i] == b'%' && i + 2 < bs.len() {
+                    if let Ok(v) = u8::from_str_radix(&clean[i + 1..i + 3], 16) { dec.push(v); i += 3; continue; }
+                }
+                dec.push(bs[i]); i += 1;
+            }
+            let fid = String::from_utf8_lossy(&dec).trim().to_string();
+            let ok = if fid.is_empty() || fid.starts_with('.') || fid.contains(['/', '\\']) || fid.contains("..") {
+                false
+            } else if let Ok(id_num) = fid.parse::<i64>() {
+                id_num > 0 && self.db.get("select name from files where id=?", args!(id_num))
+                    .is_some_and(|f| self.state.join("files").join(format!("{id_num}-{}", s(&f["name"]))).is_file())
+            } else {
+                self.state.join("files").join(&fid).is_file()
+            };
+            if !ok {
+                return Err(format!("Broken file reference `{raw_url}` in outcome: no such file exists on the Hive server. Pass the real local image path directly (e.g. `![caption](/absolute/path/to/shot.png)` — Hive auto-uploads existing local images on `end_tasks`) or upload via `POST /api/files` first."));
+            }
+            Ok(())
+        };
+        let b = stripped.as_bytes();
+        let mut pos = 0;
+        while let Some(rel) = stripped[pos..].find("](") {
+            let close_br = pos + rel;
+            let is_img = stripped[..close_br].rfind('[').is_some_and(|ob| ob > 0 && b[ob - 1] == b'!');
+            let url_start = close_br + 2;
+            let (mut j, mut depth, mut cp) = (url_start, 0usize, None);
+            while j < b.len() { match b[j] { b'\n' => break, b'(' => depth += 1, b')' if depth == 0 => { cp = Some(j); break; } b')' => depth -= 1, _ => {} } j += 1; }
+            let Some(cp) = cp else { pos = url_start; continue; };
+            let raw = stripped[url_start..cp].trim();
+            let url = raw.strip_prefix('<').and_then(|x| x.strip_suffix('>')).unwrap_or(raw).trim();
+            let low = url.to_ascii_lowercase();
+            if let Some(tail) = url.strip_prefix("/api/files/").or_else(|| url.strip_prefix("api/files/")).or_else(|| url.find("/api/files/").map(|k| &url[k + "/api/files/".len()..])) {
+                check_api_ref(url, tail)?;
+            } else if is_img && !url.is_empty() && !low.starts_with("http://") && !low.starts_with("https://") && !low.starts_with("data:image/") && !low.starts_with("/app/") {
+                return Err(format!("Image `{url}` was not uploaded to Hive (`/api/files/...`). Verify the local file exists at that exact path (Hive MCP auto-uploads existing local images on `end_tasks`) or upload it via `POST /api/files` first."));
+            }
+            pos = cp + 1;
+        }
+        Ok(())
     }
 
     pub(crate) fn backoff_retry_secs(attempt: u32) -> u64 {
@@ -858,14 +921,17 @@ mod hygiene_and_dependency_tests {
     use crate::{db::Db, hive::Engine};
     #[test]
     fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
-        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let state = std::env::temp_dir().join(format!("hive-gates-test-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        std::fs::write(state.join("files").join("preview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
         let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
         let tid = hive.add_task(req, &json!({"title": "Outcome Hygiene", "quote": "Outcome Hygiene", "nodes": ["vm"], "mode": "direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Outcome Hygiene','working',?,?)", args!(tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
-        let (hidden, inverted, good) = ("Installed font.\n<details><summary>Render</summary>![Sample](/api/files/preview.png)</details>", format!("{}\n<details><summary>Details</summary>Four brief bullets.</details>", "Long verbose setup narrative explaining every step ".repeat(16)), "Installed font and opened ready-to-type sample.\n\n![Sample](/api/files/preview.png)");
+        let (hidden, inverted, broken, good) = ("Installed font.\n<details><summary>Render</summary>![Sample](/api/files/preview.png)</details>", format!("{}\n<details><summary>Details</summary>Four brief bullets.</details>", "Long verbose setup narrative explaining every step ".repeat(16)), "Fixed modal.\n\n![QR](/api/files/staging_qa/01_qr.png)", "Installed font and opened ready-to-type sample.\n\n![Sample](/api/files/preview.png)");
         assert!(gate_completion(&json!({"done": true, "outcome": "Done cleanly."}), &TurnEvidence::default()).is_none() && hive.instructions(&hive.db.get("select * from tasks where id=?", args!(tid)).unwrap()).contains("visible screenshots/links above `<details>`"));
-        assert_eq!((hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": hidden})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": inverted})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": good})).is_ok()), ("outcome hygiene", "outcome hygiene", true));
+        assert_eq!((hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": hidden})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": inverted})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": broken})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": good})).is_ok()), ("outcome hygiene", "outcome hygiene", "broken outcome file reference", true));
         let cid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Install font", "estimated_mins": 5}), aid, tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
         assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": hidden}), aid, tid).unwrap_err().contains("Do not hide screenshots or images") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": inverted}), aid, tid).unwrap_err().contains("Outcome is inverted") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": good}), aid, tid).is_ok());
         // Unresolved owner secret/key prerequisite blocks done=true until paused (needs) or tracked via an open assignee='owner' task.
@@ -883,5 +949,6 @@ mod hygiene_and_dependency_tests {
         hive.tool_inner("end_tasks", &json!({"task": t_dep, "done": false, "why": "Need deploy approval", "need": "Approve deploy?", "options": [{"label": "Approve", "recommended": true}]}), aid, tid).unwrap();
         let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
         assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

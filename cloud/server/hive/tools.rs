@@ -17,7 +17,7 @@ impl Hive {
             let mut t: Vec<Value> = self.tools_for(&self.task_kinds(&task)).iter().map(tools::for_mcp).collect();
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
-                p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (![caption](/api/files/...)) and preview links directly visible above any <details>—NEVER hide images inside <details>. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
+                p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (`![caption](/abs/path/to/shot.png)` auto-uploaded to `/api/files/<id>`, or verified `/api/files/<id>`) and preview links directly visible above any <details>—NEVER hide images inside <details> or invent un-uploaded `/api/files/...` paths. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
                 p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
@@ -1091,6 +1091,7 @@ impl Hive {
                             let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_some();
                             if !has_open_owner { return Err(format!("Task #{tid} outcome rejected: {err}")); }
                         }
+                        if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
                         // Prevent reusing the exact same screenshot image across different checklist tasks in one session.
                         let mut img_urls = Vec::new();
                         let mut scan = out.as_str();

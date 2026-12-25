@@ -59,7 +59,7 @@ fn tools() -> Vec<Value> {
         tool("start_tasks", "Mark one or more Hive tasks as actively started (status='working', stamps started_at if unset, optional estimated_mins) and return elapsed/started timing info.", json!({"task":n("Task id (single task)"),"estimated_mins":n("Optional estimated duration in minutes"),"tasks":{"type":"array","description":"Batch list of task IDs or {task, estimated_mins?} objects","items":{"oneOf":[{"type":"integer"},{"type":"object","properties":{"task":n("Task id"),"estimated_mins":n("Estimated minutes")},"required":["task"]}]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("handoff", "Hand work to another AI agent (set optional provider/model/effort/folder to spawn a live agent visible on Hive's Board; set standalone=true to spawn an independent top-level Hive Home agent instead of a nested child subagent; when a VM is connected, runs on the VM and edits the owner's local device directly by default unless sync_workspace=true explicitly transfers the workspace to the VM; optional run_at/delay_minutes/repeat_every_mins/approved_draft schedules write-only or recurring execution on the always-on server so it survives laptop sleep — never hunt for SSH/SCP) or omit provider to route through Hive's orchestrator.", json!({"request":s("What to do"),"session":s("Parent conversation ID from Hive hook context"),"title":s("Optional concise title for Hive's Board"),"provider":s("Optional target provider id (omit for server default)"),"model":s("Optional model id (omit for provider default)"),"effort":s("Optional reasoning effort supported by the provider"),"folder":s("Optional local workspace folder for direct execution or device editing"),"project":s("Optional project slug"),"estimated_mins":n("Optional estimated duration in minutes (auto-filled from historical median if omitted)"),"standalone":{"type":"boolean","description":"Set true to spawn an independent top-level Hive agent on Hive Home (parent_task=0) instead of a nested child subagent"},"remote":{"type":"boolean","description":"Run on your always-on Hive Server (default true when a VM is connected; edits the owner's device directly unless sync_workspace=true)"},"sync_workspace":{"type":"boolean","description":"When remote=true and folder is set, transfer the entire workspace onto the VM instead of editing the owner's device directly (default false)"},"delay_minutes":n("Optional delay in minutes before starting on the always-on Hive Server"),"run_at":s("Optional schedule time: ISO-8601 (e.g. 2026-12-17T09:00-06:00) or relative (+2h, +1d)"),"repeat_every_mins":n("Optional recurring interval in minutes"),"approved_draft":{"type":"boolean","description":"True when owner already reviewed & approved the exact draft/action upfront for write-only headless execution"},"task":n("Existing task id"),"goal":s("Goal"),"decisions":s("Decisions"),"done":s("Done"),"open":s("Open"),"context":s("Context (never raw transcripts)")}), &["request"]),
         tool("sessions", "Agent-to-agent bus: list live Hive sessions or send a message (wakes Hive workers, resumes idle Claude/Codex CLI sessions, and immediately wakes any agent running `hive wait --task <id>` in the background).", json!({"action":s("list|message"),"task":n("Session/task id"),"text":s("Message")}), &["action"]),
-        tool("end_tasks", &format!("Finish one or more Hive tasks (single {{task, done, outcome, outcome_html?, outcome_diff?, depends_on?, influences?}} or batch tasks:[{{task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, influences?}}, ...]). Put the COMPLETE rich deliverable directly in the task outcome: structured Markdown/tables/links `[Label](hive://...)` and screenshots `![caption](/api/files/...)` in `outcome`, optional dark-mode interactive HTML widgets in `outcome_html`, and optional unified git diffs in `outcome_diff`; cite [R<id>] or [M<id>] and pass `influences` whenever a rule or memory changed your action. {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable in rich Markdown (tables, clickable [Label](hive://...) links, rendered screenshots ![caption](/api/files/...))"),"outcome_html":s("Optional self-contained dark-mode interactive HTML widget/visualization embedded directly inside this Task's outcome"),"outcome_diff":s("Optional unified git diff rendered with colored +/- file blocks directly inside this Task's outcome"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs when done=false to move this task into waiting_on status until they finish","items":{"type":"integer"}},"options":{"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"influences":{"type":"array","description":"Optional contrastive deltas ONLY when an injected rule or memory changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object","properties":{"kind":s("rule|memory"),"id":n("Rule or memory id"),"title":s("Optional label"),"default_action":s("What you would have done without it"),"changed_to":s("What you did instead because of it")},"required":["id","default_action","changed_to"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, influences?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable in Markdown"),"outcome_html":s("Optional dark-mode interactive HTML widget"),"outcome_diff":s("Optional unified git diff"),"why":s("Why stopped"),"need":s("Owner need"),"depends_on":{"type":"array","items":{"type":"integer"}},"influences":{"type":"array","items":{"type":"object"}}},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
+        tool("end_tasks", &format!("Finish one or more Hive tasks (single {{task, done, outcome, outcome_html?, outcome_diff?, depends_on?, influences?}} or batch tasks:[{{task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, influences?}}, ...]). Put the COMPLETE rich deliverable directly in the task outcome: structured Markdown/tables/links `[Label](hive://...)` and screenshots `![caption](/abs/path/to/shot.png)` (Hive auto-uploads real local images to `/api/files/<id>` on `end_tasks` — never invent un-uploaded `/api/files/...` paths) in `outcome`, optional dark-mode interactive HTML widgets in `outcome_html`, and optional unified git diffs in `outcome_diff`; cite [R<id>] or [M<id>] and pass `influences` whenever a rule or memory changed your action. {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable in rich Markdown (tables, clickable [Label](hive://...) links, rendered screenshots via real local paths ![caption](/abs/path/to/shot.png) auto-uploaded to /api/files/<id>, or verified /api/files/<id> URLs)"),"outcome_html":s("Optional self-contained dark-mode interactive HTML widget/visualization embedded directly inside this Task's outcome"),"outcome_diff":s("Optional unified git diff rendered with colored +/- file blocks directly inside this Task's outcome"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs when done=false to move this task into waiting_on status until they finish","items":{"type":"integer"}},"options":{"type":"array","description":"Optional 1-3 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"influences":{"type":"array","description":"Optional contrastive deltas ONLY when an injected rule or memory changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object","properties":{"kind":s("rule|memory"),"id":n("Rule or memory id"),"title":s("Optional label"),"default_action":s("What you would have done without it"),"changed_to":s("What you did instead because of it")},"required":["id","default_action","changed_to"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, influences?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable in Markdown"),"outcome_html":s("Optional dark-mode interactive HTML widget"),"outcome_diff":s("Optional unified git diff"),"why":s("Why stopped"),"need":s("Owner need"),"depends_on":{"type":"array","items":{"type":"integer"}},"influences":{"type":"array","items":{"type":"object"}}},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("task_status", "List this session's tasks, or inspect a specific task or request. Save new durable corrections with add_rule even when continuing a task.", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, resume, clarify, view, view_action, view_state, open_app, ui_html) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|resume|clarify|view|view_action|view_state|open_app|ui_html"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(panel_meta)),
         tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md), update local app metadata (update_app_meta), or search/install/republish a Marketplace Add-on (publish_addon is approval-gated). Before hand-coding a common editor, viewer, or tool Workspace (`task_view`), search Marketplace via `ui(action='search_addons', query=...)` and reuse/install any strong match via `ui(action='install_addon', slug=...)` + `ui(action='use_interface', slug=..., state=...)`. Publish `task_view` ONLY when the task produces a genuine visual/media/spatial artifact, visual decision comparison, or live localhost app (`url`). NEVER fabricate text status reports, architecture summary cards, or task checklists here (those belong in Tasks via `end_tasks` — omit `task_view` completely on backend/bugfix tasks with no visual artifact, or call `clear_view` to remove a stale one). Keep uncollapsed canvas text <=240 words (<=45 words per paragraph/bullet) and put specs/logs/rationale inside `<details>`. Keep view/tab/preview toggles local JS (or `hive.setState`), and call `hive.action({kind, label, ...})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first).", json!({"action":s("task_view|clear_view|kit_guide|use_interface|list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon"),"task":n("Task id (defaults to this session's latest active task)"),"url":s("Optional live localhost project dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or direct-manipulation controls; <=240 uncollapsed words; optional on publish_app when updating an existing app)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"kind":s("interface|addon"),"category":s("category"),"tags":{"type":"array","items":{"type":"string"},"description":"tags"},"oss_engines":{"type":"array","items":{"type":"string"},"description":"CLI/OSS engines"},"author":s("author"),"repo_url":s("repo URL"),"preview_url":s("preview URL"),"how_to_use":s("usage instructions"),"tweakable":{"type":"boolean","description":"whether owner agents may tweak this app"},"approval_id":s("optional approval ID when retrying a gated action"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
@@ -370,7 +370,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 if done && raw_outcome.trim().is_empty() && outcome_html.trim().is_empty() && outcome_diff.trim().is_empty() {
                     return Err(format!("Cannot mark task #{tid} done without a concrete `outcome`, `outcome_html`, or `outcome_diff` describing what has ALREADY been delivered, rendered, or verified."));
                 }
-                let outcome = upload_local_outcome_images(raw_outcome, hive);
+                let outcome = upload_local_outcome_images_in(raw_outcome, &folder, &sess_id, &default_brain_roots(), hive);
                 let mut body = json!({"done":done,"outcome":outcome,"outcome_html":outcome_html,"outcome_diff":outcome_diff,"why":item["why"].as_str().unwrap_or(""),"need":item["need"].as_str().unwrap_or("")});
                 if !item["depends_on"].is_null() { body["depends_on"] = item["depends_on"].clone(); }
                 if item["options"].is_array() { body["options"] = item["options"].clone(); }
@@ -928,7 +928,61 @@ fn local_outcome_image_path(raw_url: &str) -> Option<String> {
     } else if (raw.starts_with('/') && !raw.starts_with("/api/")) || raw.starts_with("~/") || is_win_abs_path(raw) { Some(norm(raw)) } else { None }
 }
 
-fn upload_local_outcome_images(outcome: &str, hive: Hive) -> String {
+fn is_outcome_image_file(p: &std::path::Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg")) && p.is_file()
+}
+
+fn default_brain_roots() -> Vec<std::path::PathBuf> {
+    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(|h| {
+        let b = std::path::PathBuf::from(h);
+        vec![b.join(".gemini/antigravity/brain"), b.join(".gemini/antigravity-cli/brain")]
+    }).unwrap_or_default()
+}
+
+fn resolve_local_outcome_image(raw_url: &str, folder: &str, session: &str, brain_roots: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    if let Some(lp) = local_outcome_image_path(raw_url) {
+        let p = std::path::PathBuf::from(lp);
+        if is_outcome_image_file(&p) { return Some(p); }
+    }
+    let raw = raw_url.trim().strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw_url.trim()).trim();
+    let rel_raw = if let Some(s) = raw.strip_prefix("/api/files/").or_else(|| raw.strip_prefix("api/files/")) {
+        let dec = percent_decode(s.split(['?', '#']).next().unwrap_or(s));
+        let clean = dec.trim_start_matches('/');
+        if clean.is_empty() || clean.chars().all(|c| c.is_ascii_digit()) { return None; }
+        clean.to_string()
+    } else if raw.is_empty() || raw.starts_with('/') || raw.starts_with('#') || raw.contains("://") || raw.starts_with("mailto:") || raw.starts_with("data:") {
+        return None;
+    } else {
+        let dec = percent_decode(raw.split(['?', '#']).next().unwrap_or(raw));
+        dec.trim_start_matches("./").to_string()
+    };
+    if rel_raw.is_empty() || rel_raw.contains("..") || rel_raw.starts_with('/') || is_win_abs_path(&rel_raw) { return None; }
+    let sid = session.trim().rsplit(':').next().unwrap_or("").trim();
+    let mut cands = Vec::new();
+    if !folder.trim().is_empty() { cands.push(std::path::PathBuf::from(folder).join(&rel_raw)); }
+    if !sid.is_empty() && !sid.contains(['/', '\\', '.']) {
+        for br in brain_roots { cands.push(br.join(sid).join("scratch").join(&rel_raw)); cands.push(br.join(sid).join(&rel_raw)); }
+    }
+    cands.push(std::env::temp_dir().join(&rel_raw));
+    if let Some(hit) = cands.into_iter().find(|p| is_outcome_image_file(p)) { return Some(hit); }
+    if rel_raw.contains(['/', '\\']) {
+        for br in brain_roots {
+            let Ok(rd) = std::fs::read_dir(br) else { continue };
+            for ent in rd.flatten().take(128) {
+                let b = ent.path();
+                for sub in [b.join("scratch").join(&rel_raw), b.join(&rel_raw)] {
+                    if is_outcome_image_file(&sub) { return Some(sub); }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn upload_local_outcome_images(outcome: &str, hive: Hive) -> String { upload_local_outcome_images_in(outcome, "", "", &[], hive) }
+
+fn upload_local_outcome_images_in(outcome: &str, folder: &str, session: &str, brain_roots: &[std::path::PathBuf], hive: Hive) -> String {
     if !outcome.contains("](") { return outcome.to_string(); }
     let (mut uploaded, b, mut out, mut pos) = (std::collections::HashMap::<std::path::PathBuf, Option<String>>::new(), outcome.as_bytes(), String::with_capacity(outcome.len()), 0);
     while let Some(rel) = outcome[pos..].find('[') {
@@ -941,9 +995,8 @@ fn upload_local_outcome_images(outcome: &str, hive: Hive) -> String {
         let (url_start, mut j, mut depth, mut cp) = (cb + 2, cb + 2, 0usize, None);
         while j < b.len() { match b[j] { b'\n' => break, b'(' => depth += 1, b')' if depth == 0 => { cp = Some(j); break; } b')' => depth -= 1, _ => {} } j += 1; }
         let Some(cp) = cp else { out.push_str(&outcome[pos..url_start]); pos = url_start; continue; };
-        let rewritten = local_outcome_image_path(outcome[url_start..cp].trim()).and_then(|lp| {
-            let p = std::path::Path::new(&lp);
-            if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg")) || !p.is_file() { return None; }
+        let rewritten = resolve_local_outcome_image(outcome[url_start..cp].trim(), folder, session, brain_roots).and_then(|lp| {
+            let p = lp.as_path();
             uploaded.entry(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())).or_insert_with(|| {
                 let data = std::fs::read(p).ok().filter(|d| !d.is_empty() && d.len() <= 15 * 1024 * 1024)?;
                 let safe: String = p.file_name().and_then(|n| n.to_str()).unwrap_or("image.png").chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
@@ -1373,6 +1426,15 @@ mod tests {
         assert_eq!(out, format!("Done [ok].\n![A](/api/files/9001)\n![B](/api/files/9001)\n![C](/api/files/77)\n![D](/api/files/9001)\n![E](/api/files/9001)\n- [`shot.png`](/api/files/9001) — before\n- [`preview (1).png`](/api/files/9002) — after\n- [notes]({hive_doc})\n- [Rules](hive://knowledge?tab=rules)"));
         assert_eq!(uploads.borrow().len(), 2, "unique local images must upload once each: {:?}", uploads.borrow());
         for (raw, exp) in [("hive://file?path=%2FUsers%2Fyou%2Fmy%20shot%20%281%29.png", Some("/Users/you/my shot (1).png")), ("hive://file?foo=1&path=%2FUsers%2Fyou%2Fshot.png&bar=2#top", Some("/Users/you/shot.png")), ("hive://file?other=1", None), ("hive://knowledge?tab=rules", None), ("hive:///Users/you/a%20b.png", Some("/Users/you/a b.png")), (r"/api/filesC:\Users\you\shot.png", Some(r"C:\Users\you\shot.png")), ("/api/files/C:/Users/you/shot.png", Some("C:/Users/you/shot.png")), (r"/api/files/C:\Users\you\shot.png", Some(r"C:\Users\you\shot.png")), ("/api/files/home/you/my%20shot.png", Some("/home/you/my shot.png")), ("file:///C:/Users/you/shot.png", Some("C:/Users/you/shot.png")), (r"file://C:\Users\you\shot.png", Some(r"C:\Users\you\shot.png")), (r"C:\Users\you\shot.png", Some(r"C:\Users\you\shot.png")), ("/api/files/77", None), ("https://example.com/a.png", None)] { assert_eq!(local_outcome_image_path(raw).as_deref(), exp, "raw={raw}"); }
+        let (ws, br) = (dir.join("ws"), dir.join("brain"));
+        let (ws_shot, br_shot) = (ws.join("shots/ui.png"), br.join("other-conv/scratch/staging_qa/01_qr.png"));
+        std::fs::create_dir_all(ws_shot.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(br_shot.parent().unwrap()).unwrap();
+        std::fs::write(&ws_shot, b"\x89PNG\r\n\x1a\nws").unwrap();
+        std::fs::write(&br_shot, b"\x89PNG\r\n\x1a\nbr").unwrap();
+        let md_rel = "Fixed.\n![QR](/api/files/staging_qa/01_qr.png)\n![UI](shots/ui.png)\n![Already](/api/files/77)";
+        let out_rel = upload_local_outcome_images_in(md_rel, &ws.to_string_lossy(), "antigravity:main-conv", std::slice::from_ref(&br), &hive);
+        assert_eq!(out_rel, "Fixed.\n![QR](/api/files/9001)\n![UI](/api/files/9001)\n![Already](/api/files/77)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

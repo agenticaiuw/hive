@@ -18,9 +18,17 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
     let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap();
     assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 2));
-    hive.tool_inner("end_tasks", &json!({"task":s1_id,"done":true,"outcome":"Done\n![A](/api/files/proof-a.png)"}), nt_aid, nt_tid).unwrap();
+    let fdir = hive.state.join("files");
+    std::fs::create_dir_all(&fdir).unwrap();
+    std::fs::write(fdir.join("proof-a.png"), b"\x89PNG\r\n\x1a\na").unwrap();
+    std::fs::write(fdir.join("proof-b.png"), b"\x89PNG\r\n\x1a\nb").unwrap();
+    assert!(hive.tool_inner("end_tasks", &json!({"task":s1_id,"done":true,"outcome":"Done\n![Broken](/api/files/staging_qa_52bd6c8/01_qr_popup.png)"}), nt_aid, nt_tid).unwrap_err().contains("Broken file reference"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task":s1_id,"done":true,"outcome":"Done\n![Missing](/api/files/999999)"}), nt_aid, nt_tid).unwrap_err().contains("Broken file reference"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task":s1_id,"done":true,"outcome":"Done\n![Local](/tmp/never-uploaded.png)"}), nt_aid, nt_tid).unwrap_err().contains("was not uploaded to Hive"));
+    hive.tool_inner("end_tasks", &json!({"task":s1_id,"done":true,"outcome":"Done (example syntax `![x](/api/files/fake.png)` ignored)\n![A](/api/files/proof-a.png)"}), nt_aid, nt_tid).unwrap();
     assert!(hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-a.png)"}), nt_aid, nt_tid).unwrap_err().contains("Duplicate visual proof"));
     hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-b.png)"}), nt_aid, nt_tid).unwrap();
+    let _ = std::fs::remove_file(fdir.join("proof-a.png")); let _ = std::fs::remove_file(fdir.join("proof-b.png"));
     assert_eq!((hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "trash /tmp/foo"})), hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "rm -rf ~/Documents"})), crate::db::life_coach_ext::unuploaded_local_paths("notes. /Users/you/Library/Group Containers/shared/IMG_0018.jpeg\n/Users/you/Library/Group Containers/shared/IMG_0019.jpeg").len()), (hive_protocol::rules::EffectClass::ReversibleLocal, hive_protocol::rules::EffectClass::IrreversibleDestructive, 2));
     hive.drop_task(f1_id); assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(f2_id)).unwrap()["status"])), ("dropped".into(), "dropped".into()));
 }

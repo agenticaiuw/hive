@@ -330,7 +330,7 @@ enum RichOutcomeParser {
         return (low.hasPrefix("http://") || low.hasPrefix("https://")) && isImageFilename(h)
     }
     static func extractImageLinks(from markdown: String) -> [OutcomeImageItem] {
-        guard let re = try? NSRegularExpression(pattern: #"(!?)\[([^\]]+)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)"#) else { return [] }
+        guard let re = try? NSRegularExpression(pattern: #"(!?)\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)"#) else { return [] }
         var out: [OutcomeImageItem] = [], seen: Set<String> = [], inCode = false
         for line in markdown.components(separatedBy: "\n") {
             if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle(); continue }
@@ -570,7 +570,7 @@ private struct CollapsibleOutcomeSection: View {
 private struct OutcomeImageCard: View {
     private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
     let caption, source: String; var compact = false; let onOpenLink: (String) -> Void
-    @State private var picture: NSImage?; @State private var loadDone = false
+    @State private var picture: NSImage?; @State private var loadDone = false; @State private var reloadToken = 0
     init(caption: String, source: String, compact: Bool = false, onOpenLink: @escaping (String) -> Void) {
         self.caption = caption; self.source = source; self.compact = compact; self.onOpenLink = onOpenLink
         let cached = Self.cache.object(forKey: source as NSString); _picture = State(initialValue: cached); _loadDone = State(initialValue: cached != nil)
@@ -581,14 +581,15 @@ private struct OutcomeImageCard: View {
             if let d = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: loc) }).value { return d }
             if src.apiPath == nil && loc.deletingLastPathComponent().lastPathComponent == "files" {
                 let nm = loc.lastPathComponent, api = nm.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }.map { "/api/files/\($0)" } ?? "/api/files/\(nm)"
-                if let d = await IdeStore.shared.apiData("GET", api) { return d }
+                if let d = await IdeStore.shared.apiData("GET", api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api) { return d }
             }
         }
         if let api = src.apiPath {
-            if let d = await IdeStore.shared.apiData("GET", api) { return d }
-            if let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token), let (d, _) = try? await URLSession.shared.data(from: u) { return d }
+            let encApi = api.contains("%") ? api : (api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
+            if let d = await IdeStore.shared.apiData("GET", encApi) { return d }
+            if let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token), let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200 { return d }
         }
-        if let r = src.remoteURL, src.apiPath == nil, let (d, _) = try? await URLSession.shared.data(from: r) { return d }
+        if let r = src.remoteURL, src.apiPath == nil, let (d, resp) = try? await URLSession.shared.data(from: r), (resp as? HTTPURLResponse)?.statusCode == 200 { return d }
         return nil
     }
     var body: some View {
@@ -606,17 +607,26 @@ private struct OutcomeImageCard: View {
                 }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
                     Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) }; Button("Open in Preview") { onOpenLink(source) }
                 }
+            } else if !loadDone {
+                HStack(spacing: 7) {
+                    Spinner()
+                    Text(title).font(inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             } else {
-                Button { onOpenLink(source) } label: {
-                    HStack(spacing: 7) {
-                        if !loadDone { Spinner() } else { Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(Ink.link) }
-                        Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                    }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 10))
-                }.buttonStyle(HandPlain()).handCursor().help("Open image")
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.badge.exclamationmark").font(.system(size: 12.5)).foregroundStyle(Ink.faint)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                        Text("Image unavailable on server").font(inter(11)).foregroundStyle(Ink.faint)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Retry") { reloadToken += 1 }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link).handCursor()
+                }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
         }
-        .task(id: source) {
-            if let cached = Self.cache.object(forKey: source as NSString) { picture = cached; loadDone = true; return }
+        .task(id: "\(source)#\(reloadToken)") {
+            if reloadToken == 0, let cached = Self.cache.object(forKey: source as NSString) { picture = cached; loadDone = true; return }
             picture = nil; loadDone = false
             if let d = await loadBytes(OutcomeImageSource.resolve(source)), let img = NSImage(data: d), !Task.isCancelled { store(img) } else if !Task.isCancelled { loadDone = true }
         }

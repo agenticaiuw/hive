@@ -238,10 +238,11 @@ extension IdeStore {
     nonisolated static func serverFileURL(for target: String, base: String, token: String) -> URL? {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (t.hasPrefix("/api/") || t.hasPrefix("/app/")), !base.isEmpty else { return nil }
-        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let sep = t.contains("?") ? "&" : "?"
+        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/")), parts = t.split(separator: "?", maxSplits: 1)
+        let encPath = String(parts[0]).contains("%") ? String(parts[0]) : (String(parts[0]).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(parts[0]))
+        let full = parts.count > 1 ? "\(encPath)?\(parts[1])" : encPath, sep = parts.count > 1 ? "&" : "?"
         let encKey = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        return URL(string: "\(cleanBase)\(t)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")")
+        return URL(string: "\(cleanBase)\(full)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")")
     }
     func openExternalApp(for agentName: String, harness: String = "") {
         let low = "\(agentName) \(harness)".lowercased()
