@@ -652,7 +652,7 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
             if let ws = self.socket {
                 if self.wsPingPending { self.wsPingPending = false; self.reconnect(ws); return }
                 self.wsPingPending = true
-                ws.sendPing { err in DispatchQueue.main.async { self.wsPingPending = false; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
+                ws.sendPing { [weak self] err in DispatchQueue.main.async { guard let self, ws == self.socket else { return }; self.wsPingPending = false; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
             } else if self.pairing != nil && !self.refused {
                 if self.reconnectWork == nil { self.connect() } else { self.probeServerNow() }
             }
@@ -698,7 +698,15 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     }
 #endif
 
-    func retryNow() { reconnectWork?.cancel(); reconnectWork = nil; guard pairing != nil else { return }; if socket == nil { connect() } else { probeServerNow() } }
+    func retryNow() {
+        reconnectWork?.cancel(); reconnectWork = nil; guard pairing != nil else { return }
+        guard let ws = socket else { connect(); return }
+        probeServerNow()
+        if !wsPingPending {
+            wsPingPending = true
+            ws.sendPing { [weak self] err in DispatchQueue.main.async { guard let self, ws == self.socket else { return }; self.wsPingPending = false; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
+        }
+    }
 
     func disconnect() {
         Pairing.clear()
@@ -896,6 +904,11 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
 #if !HIVE_APPSTORE
                             self.update = (cmd["update"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "itms-services" ? $0 : nil }; self.changed()
 #endif
+                        } else if let ping = cmd["ping"], !(ping is NSNull) {
+                            self.wsConnected = true; self.retry = 0
+                            if let pong = safeJSONString(["pong": ping]) {
+                                ws.send(.string(pong)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
+                            }
                         } else { self.forward(cmd, ws) }
                     }
                     self.receive(ws)

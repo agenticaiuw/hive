@@ -105,7 +105,7 @@ pub fn save_passcode(state: &Path, passcode: &str) -> Result<(), String> {
     if !(4..=32).contains(&passcode.len()) || !passcode.bytes().all(|b| (b'!'..=b'~').contains(&b)) {
         return Err("That isn't a passcode.".into());
     }
-    let dev = phone::wda("/wda/device/info", "GET", None, 30).map_err(|_| "Open Hive Phone on the iPhone first.")?;
+    let dev = phone::wda("/wda/device/info", "GET", None, phone::TIMEOUT_ACTION).map_err(|_| "Open Hive Phone on the iPhone first.")?;
     hive_protocol::write_private_atomic(
         &state.join(phone::PASSCODE),
         json!({"device":dev["value"]["uuid"],"passcode":passcode}).to_string().as_bytes(),
@@ -128,17 +128,52 @@ mod link {
         time::{Duration, Instant},
     };
 
+    const PING_INTERVAL: Duration = Duration::from_secs(12);
+    const STALE_TIMEOUT: Duration = Duration::from_secs(28);
+
     struct Link {
         id: u64,
         out: Sender<String>,
         pending: HashMap<u64, Sender<(u16, String)>>,
         chunks: HashMap<u64, (u16, usize, Vec<Option<String>>)>,
+        last_rx: Instant,
+        rx_seq: u64,
+        stale_after: Duration,
+    }
+    impl Link {
+        fn new(id: u64, out: Sender<String>, stale_after: Duration) -> Self {
+            Self { id, out, pending: HashMap::new(), chunks: HashMap::new(), last_rx: Instant::now(), rx_seq: 0, stale_after }
+        }
+        fn stale(&self) -> bool { self.last_rx.elapsed() > self.stale_after }
     }
     static LINK: Mutex<Option<Link>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    #[cfg(test)]
+    pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
+
+    fn touch_rx(me: u64) {
+        if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me) {
+            l.last_rx = Instant::now();
+            l.rx_seq = l.rx_seq.wrapping_add(1);
+        }
+    }
+    fn fresh(me: u64) -> bool {
+        let mut g = LINK.lock().unwrap();
+        if g.as_ref().is_some_and(|l| l.id == me && l.stale()) { *g = None; }
+        g.as_ref().is_some_and(|l| l.id == me)
+    }
+    fn clear_if(me: u64) {
+        let mut g = LINK.lock().unwrap();
+        if g.as_ref().is_some_and(|l| l.id == me) { *g = None; }
+    }
+    fn send_to(me: u64, msg: String) -> bool {
+        LINK.lock().unwrap().as_ref().filter(|l| l.id == me).is_some_and(|l| l.out.send(msg).is_ok())
+    }
 
     pub fn connected() -> bool {
-        LINK.lock().unwrap().is_some()
+        let mut g = LINK.lock().unwrap();
+        if g.as_ref().is_some_and(Link::stale) { *g = None; }
+        g.is_some()
     }
 
     pub fn accept(key: &str) -> String {
@@ -151,38 +186,55 @@ mod link {
         )
     }
 
+    #[cfg(test)]
     pub fn call(method: &str, path: &str, body: &str, secs: u64) -> Result<(u16, String), String> {
-        let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
-        {
-            let mut g = LINK.lock().unwrap();
-            let l = g.as_mut().ok_or("phone offline: Hive Phone isn't connected")?;
-            if l.pending.len() >= 4 {
-                return Err("the phone is busy".into());
-            }
-            l.pending.insert(id, tx);
-            l.out
-                .send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string())
-                .map_err(|_| "phone disconnected")?;
-        }
-        let r = rx.recv_timeout(Duration::from_secs(secs));
-        if let Some(l) = LINK.lock().unwrap().as_mut() {
-            l.pending.remove(&id);
-            l.chunks.remove(&id);
-        }
-        r.map_err(|e| {
-            if e == RecvTimeoutError::Timeout { "phone request timed out" } else { "phone disconnected" }.into()
-        })
+        call_timeout(method, path, body, Duration::from_secs(secs))
     }
 
-    fn spawn_update_check(me: u64, tell: Sender<String>, version: String, build: u64) {
+    pub(crate) fn call_timeout(method: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
+        let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let (link_id, rx_before) = {
+            let mut g = LINK.lock().unwrap();
+            if g.as_ref().is_some_and(Link::stale) { *g = None; }
+            let l = g.as_mut().ok_or("phone offline: Hive Phone isn't connected")?;
+            if l.pending.len() >= 4 { return Err("the phone is busy".into()); }
+            let (lid, seq) = (l.id, l.rx_seq);
+            l.pending.insert(id, tx);
+            if l.out.send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string()).is_err() {
+                *g = None;
+                return Err("phone disconnected".into());
+            }
+            (lid, seq)
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(v) => Ok(v),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut g = LINK.lock().unwrap();
+                let mut evicted = false;
+                if let Some(l) = g.as_mut().filter(|l| l.id == link_id) {
+                    l.pending.remove(&id);
+                    l.chunks.remove(&id);
+                    if l.rx_seq == rx_before { *g = None; evicted = true; }
+                }
+                Err(if evicted { "phone unresponsive: timed out with no response" } else { "phone request timed out" }.into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == link_id) {
+                    l.pending.remove(&id);
+                    l.chunks.remove(&id);
+                }
+                Err("phone disconnected".into())
+            }
+        }
+    }
+
+    fn spawn_update_check(me: u64, version: String, build: u64) {
         std::thread::spawn(move || {
             let mut told = None;
             while LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me) {
                 let link = crate::update(&version, build);
                 if told.as_ref() != Some(&link) {
-                    if tell.send(json!({"update":link}).to_string()).is_err() {
-                        break;
-                    }
+                    if !send_to(me, json!({"update":link}).to_string()) { break; }
                     told = Some(link);
                 }
                 std::thread::sleep(Duration::from_secs(60));
@@ -190,131 +242,128 @@ mod link {
         });
     }
 
-    pub fn device(mut conn: TcpStream, version: String, build: u64) {
+    pub fn device(conn: TcpStream, version: String, build: u64) {
+        device_with_timeouts(conn, version, build, PING_INTERVAL, STALE_TIMEOUT);
+    }
+
+    pub(crate) fn device_with_timeouts(mut conn: TcpStream, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
-        let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new(), chunks: HashMap::new() });
-        let ours = move || LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me);
-        spawn_update_check(me, tell, version, build);
+        *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
+        spawn_update_check(me, version, build);
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
-        let (mut buf, mut msg, mut heard, mut chunk) = (Vec::new(), Vec::new(), Instant::now(), vec![0u8; 64 << 10]);
+        conn.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let (mut buf, mut msg, mut last_ping, mut chunk) = (Vec::new(), Vec::new(), Instant::now(), vec![0u8; 64 << 10]);
         let _ = (|| -> Result<(), String> {
-            while ours() {
-                while let Ok(t) = rx.try_recv() {
-                    frame(&mut conn, 1, t.as_bytes()).map_err(|e| e.to_string())?;
+            while fresh(me) {
+                while let Ok(t) = rx.try_recv() { frame(&mut conn, 1, t.as_bytes()).map_err(|e| e.to_string())?; }
+                if last_ping.elapsed() >= ping_every {
+                    frame(&mut conn, 9, b"hb").map_err(|e| e.to_string())?;
+                    last_ping = Instant::now();
                 }
                 match conn.read(&mut chunk) {
                     Ok(0) => return Err("closed".into()),
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        heard = Instant::now();
-                    }
+                    Ok(n) => { buf.extend_from_slice(&chunk[..n]); touch_rx(me); }
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
                     Err(e) => return Err(e.to_string()),
                 }
                 while let Some((fin, op, p, used)) = parse(&buf)? {
                     buf.drain(..used);
                     match op {
-                        0 | 1 | 2 => {
-                            msg.extend_from_slice(&p);
-                            if fin {
-                                answer(&msg);
-                                msg.clear();
-                            }
-                        }
+                        0..=2 => { msg.extend_from_slice(&p); if fin { handle_inbound(me, &msg); msg.clear(); } }
                         8 => return Ok(()),
                         9 => frame(&mut conn, 10, &p).map_err(|e| e.to_string())?,
+                        10 => touch_rx(me),
                         _ => {}
                     }
                 }
-                if heard.elapsed() > Duration::from_secs(60) {
-                    return Err("silent".into());
-                }
             }
+            let _ = frame(&mut conn, 8, &[]);
             Ok(())
         })();
-        let mut g = LINK.lock().unwrap();
-        if g.as_ref().is_some_and(|l| l.id == me) {
-            *g = None;
-        }
+        let _ = conn.shutdown(std::net::Shutdown::Both);
+        clear_if(me);
     }
 
     /// Registers an Edge-tunneled iPhone WebSocket bridge synchronously (so `connected()` is true
     /// before the 101 upgrade completes) and forwards JSON text messages bidirectionally until close.
     pub fn device_bridge(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64) {
+        device_bridge_with_timeouts(bridge, version, build, PING_INTERVAL, STALE_TIMEOUT);
+    }
+
+    pub(crate) fn device_bridge_with_timeouts(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
-        let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new(), chunks: HashMap::new() });
-        spawn_update_check(me, tell, version, build);
+        *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
+        spawn_update_check(me, version, build);
         let (edge_rx, edge_tx) = (bridge.rx, bridge.tx);
+        let poll = (ping_every / 3).min(stale_after / 3).min(Duration::from_millis(250)).max(Duration::from_millis(10));
         std::thread::spawn(move || {
-            while let Ok(t) = out_rx.recv() {
-                if edge_tx.send(t).is_err() {
-                    break;
+            let (mut last_ping, mut seq) = (Instant::now(), 0u64);
+            while fresh(me) {
+                match out_rx.recv_timeout(poll) {
+                    Ok(t) => if edge_tx.send(t).is_err() { break; },
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                if !fresh(me) { break; }
+                if last_ping.elapsed() >= ping_every {
+                    seq += 1;
+                    if edge_tx.send(json!({"ping": seq}).to_string()).is_err() { break; }
+                    last_ping = Instant::now();
                 }
             }
-            let mut g = LINK.lock().unwrap();
-            if g.as_ref().is_some_and(|l| l.id == me) {
-                *g = None;
-            }
+            clear_if(me);
         });
         std::thread::spawn(move || {
-            while let Ok(t) = edge_rx.recv() {
-                if !LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me) {
-                    break;
+            while fresh(me) {
+                match edge_rx.recv_timeout(poll) {
+                    Ok(t) => { touch_rx(me); handle_inbound(me, t.as_bytes()); }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                answer(t.as_bytes());
             }
-            let mut g = LINK.lock().unwrap();
-            if g.as_ref().is_some_and(|l| l.id == me) {
-                *g = None;
-            }
+            clear_if(me);
         });
     }
 
-    fn answer(text: &[u8]) {
-        let Ok(v) = serde_json::from_slice::<Value>(text) else {
-            return;
-        };
-        let Some(id) = v["id"].as_str().and_then(|i| i.parse::<u64>().ok()) else {
-            return;
-        };
+    fn handle_inbound(me: u64, text: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<Value>(text) else { return };
+        if !v["ping"].is_null() { let _ = send_to(me, json!({"pong": v["ping"]}).to_string()); return; }
+        if !v["pong"].is_null() { return; }
+        answer(me, v);
+    }
+
+    fn answer(me: u64, v: Value) {
+        let Some(id) = v["id"].as_str().and_then(|i| i.parse::<u64>().ok()) else { return };
         let status = v["status"].as_u64().unwrap_or(502) as u16;
         if let (Some(idx), Some(total), Some(part)) = (
             v["chunk_idx"].as_u64().map(|n| n as usize),
             v["chunk_total"].as_u64().map(|n| n as usize),
             v["chunk"].as_str(),
         ) {
-            if total == 0 || total > 64 || idx >= total {
-                return;
-            }
+            if total == 0 || total > 64 || idx >= total { return; }
             let done = {
                 let mut g = LINK.lock().unwrap();
-                let Some(l) = g.as_mut() else { return };
+                let Some(l) = g.as_mut().filter(|l| l.id == me) else { return };
                 let entry = l.chunks.entry(id).or_insert_with(|| (status, total, vec![None; total]));
-                if entry.1 != total {
-                    *entry = (status, total, vec![None; total]);
-                }
+                if entry.1 != total { *entry = (status, total, vec![None; total]); }
                 entry.2[idx] = Some(part.to_string());
                 if entry.2.iter().all(Option::is_some) {
                     let (st, _, parts) = l.chunks.remove(&id).unwrap();
                     let full: String = parts.into_iter().flatten().collect();
                     l.pending.remove(&id).map(|tx| (tx, st, full))
-                } else {
-                    None
-                }
+                } else { None }
             };
-            if let Some((tx, st, full)) = done {
-                tx.send((st, full)).ok();
-            }
+            if let Some((tx, st, full)) = done { tx.send((st, full)).ok(); }
             return;
         }
-        if let Some(tx) = LINK.lock().unwrap().as_mut().and_then(|l| l.pending.remove(&id)) {
+        if let Some(tx) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me).and_then(|l| l.pending.remove(&id)) {
             tx.send((status, v["body"].as_str().unwrap_or("").into())).ok();
         }
     }
 
-    fn parse(b: &[u8]) -> Result<Option<(bool, u8, Vec<u8>, usize)>, String> {
+    type WsFrame = (bool, u8, Vec<u8>, usize);
+
+    fn parse(b: &[u8]) -> Result<Option<WsFrame>, String> {
         if b.len() < 2 {
             return Ok(None);
         }
@@ -360,14 +409,13 @@ mod link {
     #[cfg(test)]
     mod tests {
         use super::*;
-        static LINK_TEST_GUARD: Mutex<()> = Mutex::new(());
         #[test]
         fn accepts_the_rfc_example() {
             assert_eq!(accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         }
         #[test]
         fn passes_calls_to_the_phone_and_back() {
-            let _guard = LINK_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap();
             std::thread::spawn(move || device(l.accept().unwrap().0, "dev".into(), 0));
@@ -420,7 +468,7 @@ mod link {
         }
         #[test]
         fn device_bridge_connects_roundtrips_and_disconnects_cleanly() {
-            let _guard = LINK_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
             let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
             device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0);
             assert!(connected(), "connected() must be true immediately after device_bridge registers");
@@ -445,6 +493,50 @@ mod link {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(!connected(), "connected() must return to false immediately on bridge close");
+        }
+        #[test]
+        fn stale_tcp_and_bridge_links_ping_and_evict_when_silent() {
+            let _guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            // 1. Direct TCP WebSocket: sends RFC 6455 Ping (op=9), stays alive on Pong (op=10), evicts on silence.
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            std::thread::spawn(move || device_with_timeouts(l.accept().unwrap().0, "dev".into(), 0, Duration::from_millis(50), Duration::from_millis(160)));
+            let mut phone = TcpStream::connect(addr).unwrap();
+            phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            while !connected() { std::thread::sleep(Duration::from_millis(5)); }
+            let (mut buf, mut c) = (Vec::new(), [0u8; 4096]);
+            let mut next_frame = |p: &mut TcpStream| loop {
+                if let Some((_, op, data, used)) = parse(&buf).unwrap() { buf.drain(..used); return (op, data); }
+                let n = p.read(&mut c).unwrap(); assert!(n > 0); buf.extend_from_slice(&c[..n]);
+            };
+            assert_eq!(next_frame(&mut phone).0, 1); // initial {"update":null}
+            let (ping_op, payload) = next_frame(&mut phone);
+            assert_eq!(ping_op, 9, "server must send periodic WebSocket Ping frames");
+            let m = [1u8, 2, 3, 4];
+            let mut pong = vec![0x80 | 10, 0x80 | (payload.len() as u8)];
+            pong.extend(m); pong.extend(payload.iter().enumerate().map(|(k, x)| x ^ m[k % 4]));
+            phone.write_all(&pong).unwrap();
+            std::thread::sleep(Duration::from_millis(90));
+            assert!(connected(), "fresh pong must keep TCP link connected");
+            let t0 = Instant::now();
+            while connected() && t0.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(15)); }
+            assert!(!connected(), "stale TCP link with no pong past timeout must be evicted");
+            drop(phone);
+            // 2. Cloudflare Edge bridge: sends JSON ping, stays alive on pong, evicts + closes outbound on silence.
+            let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
+            device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(50), Duration::from_millis(160));
+            assert_eq!(serde_json::from_str::<Value>(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(), json!({"update": null}));
+            let ping: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+            assert!(ping["ping"].is_u64(), "bridge must send periodic ping keepalive: {ping}");
+            in_tx.send(json!({"pong": ping["ping"]}).to_string()).unwrap();
+            std::thread::sleep(Duration::from_millis(90));
+            assert!(connected(), "pong reply must keep Edge bridge link alive");
+            let t1 = Instant::now();
+            while connected() && t1.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(15)); }
+            assert!(!connected(), "stale Edge bridge link with no pong must be evicted");
+            let closed = (0..10).any(|_| matches!(out_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Disconnected)));
+            assert!(closed, "evicted bridge must drop outbound channel to close Edge tunnel");
+            drop(in_tx);
         }
         #[test]
         fn reads_masked_frames_whole_or_waits() {
@@ -484,7 +576,11 @@ mod phone {
         enabled: bool,
     }
 
+    pub(crate) const TIMEOUT_FAST: u64 = 10;
+    pub(crate) const TIMEOUT_ACTION: u64 = 15;
+    pub(crate) const TIMEOUT_SCREENSHOT: u64 = 18;
     const DOWN: &str = "The iPhone isn't connected to Hive: open Hive Phone on the iPhone.";
+    const UNRESPONSIVE: &str = "iPhone automation didn't respond (iOS may have suspended Hive Phone while another app was open). Reopen Hive Phone or tap Resume automation on your iPhone.";
     const PROMPT: &str = "type == 'XCUIElementTypeStaticText' AND visible == 1 AND (label CONTAINS[c] 'enter passcode' OR label CONTAINS[c] 'enter iphone passcode')";
     const NOT_LOCK: [&str; 13] = [
         "incorrect",
@@ -512,7 +608,11 @@ mod phone {
     }
 
     pub fn wda(path: &str, method: &str, body: Option<Value>, secs: u64) -> Result<Value, String> {
-        let res = match link::call(method, path, &body.map(|b| b.to_string()).unwrap_or_default(), secs) {
+        wda_timeout(path, method, body, Duration::from_secs(secs))
+    }
+
+    fn wda_timeout(path: &str, method: &str, body: Option<Value>, timeout: Duration) -> Result<Value, String> {
+        let res = match link::call_timeout(method, path, &body.map(|b| b.to_string()).unwrap_or_default(), timeout) {
             Err(e) => Err(e),
             Ok((st, text)) => {
                 let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
@@ -529,8 +629,10 @@ mod phone {
             let l = f.to_lowercase();
             if ["offline", "disconnected", "not connected", "unavailable"].iter().any(|w| l.contains(w)) {
                 DOWN.into()
+            } else if l.contains("unresponsive") {
+                UNRESPONSIVE.into()
             } else if l.contains("timed out") {
-                format!("iPhone timed out on {method} {path} after {secs}s; inspect screen before retrying.")
+                format!("iPhone automation didn't respond to {method} {path} within {}s (foreground app may be blocking automation). Reopen Hive Phone or inspect the screen before retrying.", timeout.as_secs().max(1))
             } else {
                 f.lines().next().unwrap_or("").chars().take(300).collect()
             }
@@ -546,19 +648,12 @@ mod phone {
         }
 
         fn session(&self) -> Result<String, String> {
-            if let Some(s) = self.sid.lock().unwrap().clone() {
-                return Ok(s);
-            }
-            let st = self.wda("/status", "GET", None, 30)?;
+            if let Some(s) = self.sid.lock().unwrap().clone() { return Ok(s); }
+            let st = self.wda("/status", "GET", None, TIMEOUT_FAST)?;
             let sid = match st["sessionId"].as_str() {
                 Some(s) => s.into(),
                 None => {
-                    let m = self.wda(
-                        "/session",
-                        "POST",
-                        Some(json!({"capabilities":{"alwaysMatch":{"shouldWaitForQuiescence":false}}})),
-                        60,
-                    )?;
+                    let m = self.wda("/session", "POST", Some(json!({"capabilities":{"alwaysMatch":{"shouldWaitForQuiescence":false}}})), TIMEOUT_ACTION)?;
                     m["sessionId"].as_str().or(m["value"]["sessionId"].as_str()).ok_or("no phone session")?.to_string()
                 }
             };
@@ -579,39 +674,31 @@ mod phone {
         }
 
         fn screenshot(&self) -> Result<String, String> {
-            let b64 = self.wda("/screenshot", "GET", None, 45)?["value"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("no screenshot")?
-                .to_string();
-            if let Some(h) = hive_protocol::b64::decode(&b64[..b64.len().min(44)]).filter(|h| h.len() >= 24) {
-                let w_px = u32::from_be_bytes([h[16], h[17], h[18], h[19]]) as f64;
-                if let Some(pw) = self
-                    .in_session("/window/size", "GET", None, 30)
-                    .ok()
-                    .and_then(|v| v["value"]["width"].as_f64())
-                    .filter(|x| *x > 0.0)
-                {
-                    *self.scale.lock().unwrap() = Some(w_px / pw);
+            let b64 = self.wda("/screenshot", "GET", None, TIMEOUT_SCREENSHOT)?["value"]
+                .as_str().filter(|s| !s.is_empty()).ok_or("no screenshot")?.to_string();
+            if self.scale.lock().unwrap().is_none() {
+                if let Some(h) = hive_protocol::b64::decode(&b64[..b64.len().min(44)]).filter(|h| h.len() >= 24) {
+                    let w_px = u32::from_be_bytes([h[16], h[17], h[18], h[19]]) as f64;
+                    if let Some(pw) = self.in_session("/window/size", "GET", None, TIMEOUT_FAST).ok().and_then(|v| v["value"]["width"].as_f64()).filter(|x| *x > 0.0) {
+                        *self.scale.lock().unwrap() = Some(w_px / pw);
+                    }
                 }
             }
             Ok(format!("data:image/png;base64,{b64}"))
         }
 
         fn points(&self, x: f64, y: f64) -> Result<(i64, i64), String> {
-            if self.scale.lock().unwrap().is_none() {
-                self.screenshot()?;
-            }
+            if self.scale.lock().unwrap().is_none() { self.screenshot()?; }
             let s = self.scale.lock().unwrap().unwrap_or(1.0);
             Ok(((x / s).round() as i64, (y / s).round() as i64))
         }
 
         fn locked(&self) -> Result<bool, String> {
-            self.wda("/wda/locked", "GET", None, 30)?["value"].as_bool().ok_or("lock state unknown".into())
+            self.wda("/wda/locked", "GET", None, TIMEOUT_FAST)?["value"].as_bool().ok_or("lock state unknown".into())
         }
 
         fn touch(&self, moves: Vec<Value>) -> Result<(), String> {
-            self.in_session("/actions", "POST", Some(json!({"actions":[{"type":"pointer","id":"finger","parameters":{"pointerType":"touch"},"actions":moves}]})), 120).map(|_| ())
+            self.in_session("/actions", "POST", Some(json!({"actions":[{"type":"pointer","id":"finger","parameters":{"pointerType":"touch"},"actions":moves}]})), TIMEOUT_ACTION).map(|_| ())
         }
 
         fn passcode(&self) -> Result<String, String> {
@@ -622,33 +709,24 @@ mod phone {
             if self.state.join(PAUSED).exists() {
                 return Err(no_entry("Unlocking is paused; re-save passcode on dashboard (Nodes)."));
             }
-            if self.wda("/wda/device/info", "GET", None, 30)?["value"]["uuid"] != saved["device"] {
+            if self.wda("/wda/device/info", "GET", None, TIMEOUT_FAST)?["value"]["uuid"] != saved["device"] {
                 return Err(no_entry("Hive Phone reinstalled; re-save passcode on dashboard."));
             }
             Ok(saved["passcode"].as_str().unwrap_or("").into())
         }
 
         fn unlock(&self) -> Result<(), String> {
-            if !self.locked()? {
-                return Ok(());
-            }
+            if !self.locked()? { return Ok(()); }
             let pin = self.passcode()?;
             let find = |q: &str| -> Result<Vec<Value>, String> {
-                Ok(self.in_session("/elements", "POST", Some(json!({"using":"predicate string","value":q})), 30)?
-                    ["value"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default())
+                Ok(self.in_session("/elements", "POST", Some(json!({"using":"predicate string","value":q})), TIMEOUT_ACTION)?["value"].as_array().cloned().unwrap_or_default())
             };
             if find(PROMPT)?.is_empty() {
-                self.in_session("/wda/pressButton", "POST", Some(json!({"name":"home"})), 30)?;
+                self.in_session("/wda/pressButton", "POST", Some(json!({"name":"home"})), TIMEOUT_FAST)?;
                 sleep(400);
-                let sz = self.in_session("/window/size", "GET", None, 30)?;
-                let (w, h) =
-                    (sz["value"]["width"].as_f64().unwrap_or(0.0), sz["value"]["height"].as_f64().unwrap_or(0.0));
-                if !(w > 0.0 && h > 0.0) {
-                    return Err(no_entry("No screen size."));
-                }
+                let sz = self.in_session("/window/size", "GET", None, TIMEOUT_FAST)?;
+                let (w, h) = (sz["value"]["width"].as_f64().unwrap_or(0.0), sz["value"]["height"].as_f64().unwrap_or(0.0));
+                if !(w > 0.0 && h > 0.0) { return Err(no_entry("No screen size.")); }
                 let x = (w / 2.0).round();
                 self.touch(vec![
                     json!({"type":"pointerMove","duration":0,"x":x,"y":(h-11.0).round()}),
@@ -658,28 +736,22 @@ mod phone {
                 ])?;
                 let until = Instant::now() + Duration::from_secs(6);
                 while find(PROMPT)?.is_empty() {
-                    if !self.locked()? {
-                        return Ok(());
-                    }
-                    if Instant::now() > until {
-                        return Err(no_entry("Passcode keypad did not appear."));
-                    }
+                    if !self.locked()? { return Ok(()); }
+                    if Instant::now() > until { return Err(no_entry("Passcode keypad did not appear.")); }
                     sleep(200);
                 }
             }
-            if self.wda("/wda/activeAppInfo", "GET", None, 30)?["value"]["bundleId"] != "com.apple.springboard" {
+            if self.wda("/wda/activeAppInfo", "GET", None, TIMEOUT_FAST)?["value"]["bundleId"] != "com.apple.springboard" {
                 return Err(no_entry("Not on system passcode screen."));
             }
-            let labels = visible_labels(self.in_session("/source", "GET", None, 60)?["value"].as_str().unwrap_or(""));
+            let labels = visible_labels(self.in_session("/source", "GET", None, TIMEOUT_ACTION)?["value"].as_str().unwrap_or(""));
             if NOT_LOCK.iter().any(|w| labels.contains(w))
                 || !(labels.contains("enter passcode") || labels.contains("enter iphone passcode"))
             {
                 return Err(no_entry("Not plain unlock prompt."));
             }
             let fields = find("type == 'XCUIElementTypeSecureTextField' AND visible == 1")?;
-            if fields.len() != 1 {
-                return Err(no_entry("Passcode screen does not show one secure field."));
-            }
+            if fields.len() != 1 { return Err(no_entry("Passcode screen does not show one secure field.")); }
             let field = fields[0]["ELEMENT"]
                 .as_str()
                 .or(fields[0]["element-6066-11e4-a52e-4f735466cecf"].as_str())
@@ -687,13 +759,10 @@ mod phone {
                 .ok_or_else(|| no_entry("Invalid passcode field."))?
                 .to_string();
             std::fs::write(self.state.join(PAUSED), "").map_err(|e| no_entry(&format!("Couldn't pause ({e}).")))?;
-            self.in_session(&format!("/element/{field}/value"), "POST", Some(json!({"value":[pin]})), 30)?;
+            self.in_session(&format!("/element/{field}/value"), "POST", Some(json!({"value":[pin]})), TIMEOUT_ACTION)?;
             for _ in 0..12 {
                 sleep(500);
-                if !self.locked()? {
-                    std::fs::remove_file(self.state.join(PAUSED)).ok();
-                    return Ok(());
-                }
+                if !self.locked()? { std::fs::remove_file(self.state.join(PAUSED)).ok(); return Ok(()); }
             }
             Err("iPhone didn't confirm unlock. Unlocking paused; re-save passcode on dashboard.".into())
         }
@@ -709,8 +778,8 @@ mod phone {
 
         fn read_ui(&self, query: &str, bundle_id: &str) -> Result<String, String> {
             let src = if bundle_id.trim().is_empty() { "/source".to_string() } else { format!("/source?bundleId={}", bundle_id.trim()) };
-            let elems = parse_ui_tree(self.in_session(&src, "GET", None, 60)?["value"].as_str().unwrap_or(""));
-            let app = if !bundle_id.trim().is_empty() { bundle_id.trim().to_string() } else { self.wda("/wda/activeAppInfo", "GET", None, 15).ok().and_then(|v| v["value"]["bundleId"].as_str().map(String::from)).unwrap_or_default() };
+            let elems = parse_ui_tree(self.in_session(&src, "GET", None, TIMEOUT_ACTION)?["value"].as_str().unwrap_or(""));
+            let app = if !bundle_id.trim().is_empty() { bundle_id.trim().to_string() } else { self.wda("/wda/activeAppInfo", "GET", None, TIMEOUT_FAST).ok().and_then(|v| v["value"]["bundleId"].as_str().map(String::from)).unwrap_or_default() };
             let text = format_ui_tree(&app, &elems, query);
             *self.ui.lock().unwrap() = elems;
             Ok(text)
@@ -792,21 +861,21 @@ mod phone {
                     let chars: Vec<String> = a["text"].as_str().unwrap_or("").chars().map(String::from).collect();
                     let mut pay = json!({"value": chars});
                     if let Some(bid) = a["bundle_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) { pay["bundleId"] = json!(bid); }
-                    self.in_session("/wda/keys", "POST", Some(pay), 120)?;
+                    self.in_session("/wda/keys", "POST", Some(pay), TIMEOUT_ACTION)?;
                     self.finish(&msg, a["screenshot"].as_bool().unwrap_or(shot))
                 }
                 "home" => {
                     if self.locked()? {
                         return Err("iPhone locked; call phone_unlock first.".into());
                     }
-                    self.wda("/wda/homescreen", "POST", Some(json!({})), 120)?;
+                    self.wda("/wda/homescreen", "POST", Some(json!({})), TIMEOUT_ACTION)?;
                     self.finish("Home screen.", a["screenshot"].as_bool().unwrap_or(true))
                 }
                 "open_app" => {
                     if self.locked()? {
                         return Err("iPhone locked; call phone_unlock first.".into());
                     }
-                    self.in_session("/wda/apps/activate", "POST", Some(json!({"bundleId":a["bundle_id"]})), 120)?;
+                    self.in_session("/wda/apps/activate", "POST", Some(json!({"bundleId":a["bundle_id"]})), TIMEOUT_ACTION)?;
                     self.finish("Opened.", a["screenshot"].as_bool().unwrap_or(true))
                 }
                 _ => Err(format!("no phone tool {tool}")),
@@ -999,6 +1068,24 @@ mod phone {
                     && filtered.contains("[2] button \"Continue\" @(195,242)")
                     && !filtered.contains("topsecret")
             );
+        }
+        #[test]
+        fn hung_wda_request_times_out_within_budget_and_evicts_unresponsive_link() {
+            const _: () = assert!(TIMEOUT_FAST <= 15 && TIMEOUT_ACTION <= 15 && TIMEOUT_SCREENSHOT <= 20);
+            let _guard = link::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let ((_in_tx, in_rx), (out_tx, out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
+            link::device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_secs(5), Duration::from_secs(30));
+            assert!(link::connected());
+            let _ = out_rx.recv_timeout(Duration::from_secs(2)).unwrap(); // initial {"update":null}
+            let t0 = Instant::now();
+            let err = wda_timeout("/screenshot", "GET", None, Duration::from_millis(120)).unwrap_err();
+            assert!(t0.elapsed() < Duration::from_secs(1) && err == UNRESPONSIVE, "unexpected timeout result: {:?} ({err})", t0.elapsed());
+            assert!(!link::connected(), "unresponsive link with zero traffic must be evicted on timeout");
+            // Subsequent phone tool call fails immediately as offline instead of hanging again.
+            let p = Phone::new(std::env::temp_dir());
+            let t1 = Instant::now();
+            let err2 = p.call("phone_input", &json!({"action": "read"})).unwrap_err();
+            assert!(t1.elapsed() < Duration::from_millis(50) && err2 == DOWN, "expected immediate offline error, got: {err2}");
         }
     }
 }

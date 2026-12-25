@@ -209,7 +209,7 @@ final class Runner {
             let qbid = URLComponents(string: "http://x/\(path)")?.queryItems?.first(where: { $0.name == "bundleId" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !qbid.isEmpty { remember(qbid) }
             let app = qbid.isEmpty ? target().1 : XCUIApplication(bundleIdentifier: qbid)
-            do { return (200, Tree.xml(try tree(app), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
+            do { return (200, Tree.xml(try tree(app, scr), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
         case ("POST", "elements"): return search(b, scr)
         case ("POST", _) where c.count == 3 && c[0] == "element" && c[2] == "value": return type(into: c[1], Runner.text(b))
         case ("POST", "actions"): return touch(b)
@@ -273,9 +273,32 @@ final class Runner {
         return !UIApplication.shared.isProtectedDataAvailable
     }
 
-    private func tree(_ app: XCUIApplication) throws -> Node {
-        func n(_ s: XCUIElementSnapshot) -> Node { Node(type: s.elementType.rawValue, name: s.identifier, label: s.label, value: s.value.map { "\($0)" } ?? "", enabled: s.isEnabled, frame: s.frame, children: s.children.map(n)) }
-        return n(try app.snapshot())
+    private func tree(_ app: XCUIApplication, _ scr: CGRect) throws -> Node {
+        func clip(_ s: String) -> String { s.count > 512 ? String(s.prefix(512)) : s }
+        func walk(_ s: XCUIElementSnapshot, _ depth: Int, _ budget: inout Int) -> Node? {
+            guard budget > 0 else { return nil }
+            let raw = s.elementType.rawValue, f = s.frame, kids = depth < 28 ? s.children : []
+            if kids.isEmpty && !Tree.visibleFrame(f, scr)
+                && raw != XCUIElement.ElementType.textField.rawValue
+                && raw != XCUIElement.ElementType.secureTextField.rawValue
+                && raw != XCUIElement.ElementType.searchField.rawValue {
+                return nil
+            }
+            budget -= 1
+            let val = s.value.map { clip("\($0)") } ?? ""
+            var out: [Node] = []
+            if raw == XCUIElement.ElementType.webView.rawValue {
+                let limit = min(budget, 600); var sub = limit
+                for c in kids where sub > 0 { if let child = walk(c, depth + 1, &sub) { out.append(child) } }
+                budget -= limit - sub
+            } else {
+                for c in kids where budget > 0 { if let child = walk(c, depth + 1, &budget) { out.append(child) } }
+            }
+            return Node(type: raw, name: clip(s.identifier), label: clip(s.label), value: val, enabled: s.isEnabled, frame: f, children: out)
+        }
+        let root = try app.snapshot()
+        var budget = 1500
+        return walk(root, 0, &budget) ?? Node(type: root.elementType.rawValue, name: clip(root.identifier), label: clip(root.label), value: "", enabled: root.isEnabled, frame: root.frame, children: [])
     }
     private func search(_ b: [String: Any], _ scr: CGRect) -> (Int, Any) {
         let v = b["value"] as? String ?? ""
@@ -287,7 +310,7 @@ final class Runner {
         default: return Runner.fail(400, "invalid selector", "Hive Phone searches by predicate string, accessibility id or class name")
         }
         let (id, app) = target(), root: Node
-        do { root = try tree(app) } catch { return Runner.fail(500, "unknown error", "\(error)") }
+        do { root = try tree(app, scr) } catch { return Runner.fail(500, "unknown error", "\(error)") }
         let (nodes, why) = Tree.find(root, fmt, scr)
         guard let nodes else { return Runner.fail(400, "invalid selector", why ?? "bad predicate") }
         if found.count > 1000 { found = [:] }
@@ -332,7 +355,8 @@ struct Node { var type: UInt; var name, label, value: String; var enabled: Bool;
 enum Tree {
     static let types = ["Any","Other","Application","Group","Window","Sheet","Drawer","Alert","Dialog","Button","RadioButton","RadioGroup","CheckBox","DisclosureTriangle","PopUpButton","ComboBox","MenuButton","ToolbarButton","Popover","Keyboard","Key","NavigationBar","TabBar","TabGroup","Toolbar","StatusBar","Table","TableRow","TableColumn","Outline","OutlineRow","Browser","CollectionView","Slider","PageIndicator","ProgressIndicator","ActivityIndicator","SegmentedControl","Picker","PickerWheel","Switch","Toggle","Link","Image","Icon","SearchField","ScrollView","ScrollBar","StaticText","TextField","SecureTextField","DatePicker","TextView","Menu","MenuItem","MenuBar","MenuBarItem","Map","WebView","IncrementArrow","DecrementArrow","Timeline","RatingIndicator","ValueIndicator","SplitGroup","Splitter","RelevanceIndicator","ColorWell","HelpTag","Matte","DockItem","Ruler","RulerMarker","Grid","LevelIndicator","Cell","LayoutArea","LayoutItem","Handle","Stepper","Tab","TouchBar","StatusItem"]
     static func typeName(_ r: UInt) -> String { "XCUIElementType" + (r < types.count ? types[Int(r)] : "Other") }
-    static func visible(_ n: Node, _ scr: CGRect) -> Bool { n.frame.width > 0 && n.frame.height > 0 && n.frame.intersects(scr) }
+    static func visibleFrame(_ f: CGRect, _ scr: CGRect) -> Bool { f.width > 0 && f.height > 0 && f.intersects(scr) }
+    static func visible(_ n: Node, _ scr: CGRect) -> Bool { visibleFrame(n.frame, scr) }
     static func attributes(_ n: Node, _ scr: CGRect) -> [String: Any] {
         let f = n.frame; return ["type": typeName(n.type), "name": n.name, "label": n.label, "value": n.value, "enabled": n.enabled, "visible": visible(n, scr), "x": num(f.minX), "y": num(f.minY), "width": num(f.width), "height": num(f.height)]
     }
