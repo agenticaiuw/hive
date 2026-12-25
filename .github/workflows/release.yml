@@ -63,6 +63,7 @@ jobs:
     needs: [gate]
     if: github.repository == 'agenticaiuw/hive' && needs.gate.outputs.run == 'true'
     runs-on: macos-15-intel
+    timeout-minutes: 35
     # Signed with the repo's Developer ID and notarized with its App Store Connect key, here and only here: every Mac downloads
     # this build (Safari runs Hive for Safari only from a notarized app). People download Hive-Mac.dmg (Hive.app alone, to
     # double-click: it installs itself into Applications and opens, and sets the Mac up as their Hive Server, which it carries,
@@ -95,16 +96,27 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           echo "$MAC_CERT" | base64 -d > cert.p12 && echo "$ASC_KEY_P8" | base64 -d > key.p8
-          security create-keychain -p ci ci.keychain && security list-keychains -d user -s ci.keychain && security unlock-keychain -p ci ci.keychain
-          security import cert.p12 -k ci.keychain -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign && rm cert.p12
-          security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain > /dev/null
-          id=$(security find-identity -v -p codesigning | awk '/Developer ID Application/ { print $2; exit }')
+          security create-keychain -p ci ci.keychain
+          security set-keychain-settings -lut 7200 ci.keychain
+          security default-keychain -d user -s ci.keychain
+          security list-keychains -d user -s ci.keychain
+          security unlock-keychain -p ci ci.keychain
+          security import cert.p12 -k ci.keychain -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productsign && rm cert.p12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci ci.keychain > /dev/null
+          id=$(security find-identity -v -p codesigning ci.keychain | awk '/Developer ID Application/ { print $2; exit }')
+          [ -n "$id" ] || { echo "::error::No Developer ID Application identity in ci.keychain"; exit 1; }
           notarize() { xcrun notarytool submit "$1" --key key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --wait | tee notary.log; grep -q "status: Accepted" notary.log; }
+          echo "Packaging & signing Hive.app..."
+          security unlock-keychain -p ci ci.keychain
           automation/desktop/package.sh mac out/Hive.app out/hive-macos out/hive-server-macos
+          echo "Notarizing Hive.app..."
           ditto -c -k --keepParent out/Hive.app app.zip && notarize app.zip && xcrun stapler staple out/Hive.app
           ditto -c -k --keepParent out/Hive.app out/Hive-Mac.zip
-          codesign -s "$id" -o runtime --timestamp out/hive-server-macos
+          echo "Packaging & signing Hive Server.app..."
+          security unlock-keychain -p ci ci.keychain
+          codesign -f -s "$id" --keychain ci.keychain -o runtime --timestamp out/hive-server-macos
           cloud/server/package.sh mac "out/Hive Server.app" out/hive-server-macos
+          echo "Notarizing Hive Server.app..."
           mkdir s && cp -R out/hive-server-macos "out/Hive Server.app" s/ && ditto -c -k s server.zip && notarize server.zip
           xcrun stapler staple "out/Hive Server.app"
           ditto -c -k --keepParent "out/Hive Server.app" out/hive-server-macos.zip
@@ -113,12 +125,16 @@ jobs:
           mkdmg() { for i in 1 2 3; do rm -f "$3" && hdiutil create -volname "$1" -srcfolder "$2" -format UDZO "$3" && return 0; sleep 3; done; return 1; }
           mkdir sdmg && mv "out/Hive Server.app" sdmg/
           mkdmg "Install Hive Server" sdmg out/Hive-Server.dmg
-          codesign -s "$id" --timestamp out/Hive-Server.dmg && notarize out/Hive-Server.dmg && xcrun stapler staple out/Hive-Server.dmg
+          security unlock-keychain -p ci ci.keychain
+          echo "Notarizing Hive-Server.dmg..."
+          codesign -f -s "$id" --keychain ci.keychain --timestamp out/Hive-Server.dmg && notarize out/Hive-Server.dmg && xcrun stapler staple out/Hive-Server.dmg
           rm -rf sdmg
           # The same for the Hive app: double-clicked, it installs itself, puts the disk image away and opens (automation/desktop/mac.rs).
           mkdir dmg && mv out/Hive.app dmg/
           mkdmg "Install Hive" dmg out/Hive-Mac.dmg
-          codesign -s "$id" --timestamp out/Hive-Mac.dmg && notarize out/Hive-Mac.dmg && xcrun stapler staple out/Hive-Mac.dmg
+          security unlock-keychain -p ci ci.keychain
+          echo "Notarizing Hive-Mac.dmg..."
+          codesign -f -s "$id" --keychain ci.keychain --timestamp out/Hive-Mac.dmg && notarize out/Hive-Mac.dmg && xcrun stapler staple out/Hive-Mac.dmg
           rm -rf key.p8 app.zip server.zip notary.log s dmg
       # What people download must open with macOS's plain "downloaded from the internet" question, never "Apple could not
       # verify it is free of malware". This checks each one as a browser would leave it, and stops the release if any fails.
