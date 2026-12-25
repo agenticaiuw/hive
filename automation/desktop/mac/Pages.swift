@@ -208,11 +208,12 @@ struct AgentsPage: View {
         return p.isEmpty ? "Scheduled" : p
     }
     var body: some View {
-        let g = Self.homeGroups(HomeComposer.visibleSessions(s.sessions))
-        let agents = g.agents, scheduled = g.scheduled
-        ScrollView {
-            VStack(alignment: .leading, spacing: 6) {
-                HomeComposer(s: s)
+        let g = Self.homeGroups(HomeComposer.visibleSessions(s.sessions)), agents = g.agents, scheduled = g.scheduled
+        Group {
+            if s.focusLayout { FocusHomeView(s: s) } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HomeComposer(s: s)
                 if !wake.enabled && !wakePromptDismissed {
                     HStack(spacing: 10) {
                         Image(systemName: "waveform").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.honey)
@@ -262,6 +263,8 @@ struct AgentsPage: View {
                     }.frame(width: 820, height: 560).background(Ink.bg)
                 }
             }
+        }
+        }
         }
         .onAppear {
             if s.selectedChat != nil || s.direct || !s.attachedPath.isEmpty {
@@ -1047,6 +1050,10 @@ struct DevicesPage: View {
                             } else {
                                 Tag(text: "Up to date", color: Ink.good, fill: Ink.goodBg); Button("Check for Updates") { s.refreshMacUpdateAvailability(announce: true) }.buttonStyle(Pill())
                             }
+                        }
+                        Hair()
+                        devRow("rectangle.grid.1x2", "Home & Session layout", s.focusLayout ? "Focus mode — 3 calm Home chunks, honest active timing & separated personal follow-ups" : "Classic mode — full activity stream on Home and flat session sidebar") {
+                            HStack(spacing: 4) { filterPill("Focus", active: s.focusLayout) { s.focusLayout = true }; filterPill("Classic", active: !s.focusLayout) { s.focusLayout = false } }
                         }
                         Hair()
                         devRow("square.and.arrow.up", "Share & Migrate Hive Setup", "Export PII-scrubbed Apps, rules & theme, or import with automatic migration") {

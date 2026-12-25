@@ -370,6 +370,7 @@ final class IdeStore: ObservableObject {
     @Published var tccScreen = true
     @Published var tccFda = false
     @Published var developerMode = false
+    @Published var focusLayout = true { didSet { defaults.set(focusLayout, forKey: "hive.focusLayout") } }
     @Published var autonomyMode = "standard"
     @Published var startingLocal = false
     @Published var localAgySignedIn = true; @Published var signingInLocalAgy = false; @Published var retryingExternalWakes = false
@@ -445,6 +446,7 @@ final class IdeStore: ObservableObject {
     init(defaults: UserDefaults = .standard, startPolling: Bool = true) {
         self.defaults = defaults
         self.syncSelection = startPolling
+        self.focusLayout = defaults.object(forKey: "hive.focusLayout") as? Bool ?? true
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
@@ -842,7 +844,12 @@ final class IdeStore: ObservableObject {
                             threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
                             estimatedMins: (r["estimated_mins"] as? NSNumber)?.intValue ?? 0,
                             startedAt: (r["started_at"] as? NSNumber)?.int64Value ?? 0,
-                            completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0
+                            completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0,
+                            assignee: (r["assignee"] as? String ?? "agent").lowercased(),
+                            dueAt: (r["due_at"] as? NSNumber)?.int64Value ?? 0,
+                            activeMins: (r["active_mins"] as? NSNumber)?.doubleValue ?? 0,
+                            humanWaitMins: (r["human_wait_mins"] as? NSNumber)?.doubleValue ?? 0,
+                            timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1)
                         )
                     }
                     if next.contains(where: { $0.codexThreadID != nil }) {

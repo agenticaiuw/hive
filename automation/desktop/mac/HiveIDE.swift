@@ -376,6 +376,7 @@ struct TopBar: View {
                     HStack(spacing: 5) { if s.loadingAuditPlan { Spinner() }; Text(s.loadingAuditPlan ? "Scanning…" : (s.auditPlan == nil ? "Audit codebase" : "Hide audit")) }
                 }.buttonStyle(Pill()).disabled(s.loadingAuditPlan).help("Scan this project and build an interactive audit plan")
             }
+            if s.page == .agents || (chat && (t != nil || s.inFolder)) { FocusLayoutToggle(s: s) }
             if t != nil || s.inFolder {
                 Button { showSessionMenu.toggle() } label: {
                     HStack(spacing: 6) { Text("Session"); Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)) }

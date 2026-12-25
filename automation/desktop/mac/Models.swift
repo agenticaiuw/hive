@@ -135,9 +135,9 @@ struct TaskItem: Identifiable, Equatable {
     var dependsOn: [Int] = []
     var followsUpId = 0
     var threadRootId = 0
-    var estimatedMins = 0
-    var startedAt: Int64 = 0
-    var completedAt: Int64 = 0
+    var estimatedMins = 0; var startedAt: Int64 = 0; var completedAt: Int64 = 0
+    var assignee = "agent"; var dueAt: Int64 = 0; var activeMins: Double = 0; var humanWaitMins: Double = 0; var timingPaused = false
+    var isOwnerTask: Bool { assignee == "owner" }
     static func formatDuration(_ secs: Int64) -> String {
         let s = max(0, secs)
         if s < 60 { return "\(s)s" }
@@ -146,7 +146,14 @@ struct TaskItem: Identifiable, Equatable {
         let h = m / 60, rm = m % 60
         return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
     }
+    func honestTiming(nowMs: Int64) -> (active: String, state: String) {
+        let activeSecs: Int64 = activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : (startedAt > 0 && !timingPaused && status != "needs" && status != "waiting_on" ? max(0, ((status == "done" ? max(completedAt, updated) : nowMs) - startedAt) / 1000) : 0)
+        let activeStr = activeSecs > 0 ? "\(Self.formatDuration(activeSecs)) active" : (estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : "")
+        let stateStr = (timingPaused || status == "needs") ? "Waiting on you" : (status == "waiting_on" ? "Up next" : (status == "working" ? "Running" : ""))
+        return (activeStr, stateStr)
+    }
     func timingBadge(nowMs: Int64) -> String {
+        if activeMins > 0 || timingPaused { let h = honestTiming(nowMs: nowMs); return [h.active, h.state].filter { !$0.isEmpty }.joined(separator: " — ") }
         let est = estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : ""
         let actual: String = {
             if status == "done", startedAt > 0 {

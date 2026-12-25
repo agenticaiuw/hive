@@ -90,9 +90,11 @@ struct Workspace: View {
         let hasCustomApp = s.task?.hasView ?? false
         let panelTasks = hasChecklist ? visibleSessionTasks : ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : [])
         let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
+        let focusSplitPanel = s.focusLayout ? IdeStore.splitFocusTasks(sortedPanelTasks) : (agent: sortedPanelTasks, personal: [])
+        let defaultPanelList = focusSplitPanel.agent.isEmpty ? sortedPanelTasks : focusSplitPanel.agent
         let taskFirstDefault = !panelTasks.isEmpty && (s.sessionTab == .tasks || !hasCustomApp)
         let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
-        let activeTaskId = taskFirstDefault ? (inspectedTaskId ?? rememberedId ?? sortedPanelTasks.first?.id) : nil
+        let activeTaskId = taskFirstDefault ? (inspectedTaskId ?? rememberedId ?? defaultPanelList.first?.id) : nil
         let inspectedTask = activeTaskId.flatMap { id in panelTasks.first(where: { $0.id == id }) }
         let hasRail = s.selectedChat != nil && (!s.subagents.isEmpty || !panelTasks.isEmpty) && !s.onHome && !(s.inFolder && s.auditPlan != nil)
         let draftKey = s.activeDraftKey
@@ -117,6 +119,7 @@ struct Workspace: View {
                     if !s.subagents.isEmpty && !sideRail && !s.onHome && !(s.inFolder && s.auditPlan != nil) { SubagentsBar(s: s).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4).frame(maxWidth: .infinity) }
                     if s.inFolder, let plan = s.auditPlan { CodebaseAuditView(plan: plan, s: s) }
                     else if s.dashboard && !s.inFolder {
+                        if s.focusLayout, let hdrTask = inspectedTask ?? s.task { FocusSessionHeader(item: hdrTask, s: s, leadingInset: (sideRail && !subRailOpen) ? 132 : 0) }
                         if let item = inspectedTask, taskFirstDefault {
                             TaskOutcomeWorkspaceView(
                                 item: item,
@@ -145,10 +148,11 @@ struct Workspace: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .topLeading) {
                     if sideRail && !subRailOpen {
-                        let unreadTasks = panelTasks.filter(IdeStore.isPanelTaskUnread).count
-                        let activeTasks = panelTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
+                        let railTasks = s.focusLayout ? IdeStore.splitFocusTasks(panelTasks).agent : panelTasks
+                        let unreadTasks = railTasks.filter(IdeStore.isPanelTaskUnread).count
+                        let activeTasks = railTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
                         let pillLabel = !panelTasks.isEmpty && !s.subagents.isEmpty ? "Tasks & Subagents" : (!panelTasks.isEmpty ? "Tasks" : "Subagents")
-                        let badgeNum = (unreadTasks + activeTasks) > 0 ? (unreadTasks + activeTasks) : (s.subagents.count + panelTasks.count)
+                        let badgeNum = (unreadTasks + activeTasks) > 0 ? (unreadTasks + activeTasks) : (s.subagents.count + railTasks.count)
                         Button { subRailOpen = true } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "sidebar.left").font(.system(size: 11.5, weight: .medium)); Text(pillLabel).font(inter(12, .medium))
@@ -847,8 +851,10 @@ struct SubagentsRail: View {
     var body: some View {
         let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
         let sortedTasks = IdeStore.sortPanelTasks(tasks)
-        let unreadCount = sortedTasks.filter(IdeStore.isPanelTaskUnread).count
-        let activeCount = sortedTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
+        let split = s.focusLayout ? IdeStore.splitFocusTasks(sortedTasks) : (agent: sortedTasks, personal: [])
+        let agentTasks = split.agent, personalTasks = split.personal
+        let unreadCount = agentTasks.filter(IdeStore.isPanelTaskUnread).count
+        let activeCount = agentTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
         let both = !tasks.isEmpty && !s.subagents.isEmpty
         VStack(spacing: 0) {
             if let sub = s.inspectedSubagent {
@@ -870,7 +876,7 @@ struct SubagentsRail: View {
                 SubagentHistoryBody(sub: sub, s: s, opened: $openedSteps)
             } else {
                 HStack(spacing: 8) {
-                    let taskBadge = (unreadCount + activeCount) > 0 ? (unreadCount + activeCount) : sortedTasks.count
+                    let taskBadge = (unreadCount + activeCount) > 0 ? (unreadCount + activeCount) : agentTasks.count
                     if both {
                         HStack(spacing: 2) {
                             railTab("Tasks", count: taskBadge, highlight: unreadCount > 0, active: activeTab == 0) { selectedTab = 0 }
@@ -920,8 +926,8 @@ struct SubagentsRail: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         if activeTab == 0 {
-                            let shownTasks = unreadOnly ? sortedTasks.filter(IdeStore.isPanelTaskUnread) : sortedTasks
-                            if shownTasks.isEmpty {
+                            let shownTasks = unreadOnly ? agentTasks.filter(IdeStore.isPanelTaskUnread) : agentTasks
+                            if shownTasks.isEmpty && personalTasks.isEmpty {
                                 Text(unreadOnly ? "All caught up — no unread tasks." : "No tasks yet.")
                                     .font(inter(12)).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
                             }
@@ -942,6 +948,9 @@ struct SubagentsRail: View {
                                         }.padding(.leading, 14)
                                     }
                                 }
+                            }
+                            if !personalTasks.isEmpty {
+                                FocusPersonalDisclosure(items: personalTasks, selectedTaskId: selectedTaskId, s: s, onSelectTask: onSelectTask)
                             }
                         } else {
                             ForEach(s.subagents) { sub in
@@ -1010,7 +1019,8 @@ struct SubagentsRail: View {
             return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
         }
         let refNow = nowMs > 0 ? nowMs : Int64(Date().timeIntervalSince1970 * 1000)
-        let elapsedMins = item.startedAt > 0 ? Int(max(0, refNow - item.startedAt) / 60_000) : 0
+        let activeFromServer = item.activeMins > 0 ? Int(item.activeMins.rounded()) : 0
+        let elapsedMins = activeFromServer > 0 ? activeFromServer : (item.startedAt > 0 ? Int(max(0, refNow - item.startedAt) / 60_000) : 0)
         let estMins = max(0, item.estimatedMins)
         if elapsedMins > 0 && estMins > 0 { return "Running (\(fmtMins(elapsedMins)) / ~\(fmtMins(estMins)))" }
         if elapsedMins > 0 { return "Running (\(fmtMins(elapsedMins)))" }
