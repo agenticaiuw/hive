@@ -830,8 +830,23 @@ struct ChatTests {
         let cands = AntigravityBridge.candidateTitles(for: agySid2, fallbackTitles: ["Antigravity", "Hive", "Fallback Session"], home: agyHome.path, mapPath: agyHome.appendingPathComponent("missing.json").path)
         precondition(cands == ["Migrate Project To Cloudflare", "Fallback Session"], "SQLite title must rank first and generic titles must be filtered: \(cands)")
         precondition(AntigravityBridge.titlesMatch(windowTitle: "Migrate Project To Cloudf...", expected: "Migrate Project To Cloudflare") && AntigravityBridge.titlesMatch(windowTitle: "hive — Review \"Live\" PRs", expected: "Review \"Live\" PRs") && !AntigravityBridge.titlesMatch(windowTitle: "Antigravity", expected: "Antigravity") && !AntigravityBridge.titlesMatch(windowTitle: "Other Chat", expected: "Migrate Project To Cloudflare"))
-        let snap0 = AntigravityBridge.ActivitySnapshot(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_IDLE")
-        precondition(!AntigravityBridge.didAdvance(from: snap0, to: snap0) && AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 120, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_IDLE")) && AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING")))
+        let snap0 = AntigravityBridge.ActivitySnapshot(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING")
+        // Busy agent tool outputs growing transcriptSize/stepCount MUST NOT falsely confirm desktop_ui delivery (prevents silent drop of rapid messages).
+        precondition(!AntigravityBridge.didAdvance(from: snap0, to: snap0) && !AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 420, stepCount: 8, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING")))
+        precondition(!AntigravityBridge.didAdvance(from: .init(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_IDLE"), to: .init(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING")))
+        precondition(AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t2", status: "CASCADE_RUN_STATUS_RUNNING")))
+        let txDir = agyHome.appendingPathComponent(".gemini/antigravity/brain/\(agySid)/.system_generated/logs")
+        try! FileManager.default.createDirectory(at: txDir, withIntermediateDirectories: true)
+        let txFile = txDir.appendingPathComponent("transcript.jsonl")
+        let baseLine = "{\"type\":\"GENERIC\",\"content\":\"tool output\"}\n"
+        try! baseLine.write(to: txFile, atomically: true, encoding: .utf8)
+        let bSz = UInt64(baseLine.utf8.count)
+        let toolLine = "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"thinking\"}\n"
+        try! (baseLine + toolLine).write(to: txFile, atomically: true, encoding: .utf8)
+        precondition(!AntigravityBridge.didAdvance(from: .init(transcriptSize: bSz, stepCount: 1, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING"), to: .init(transcriptSize: UInt64((baseLine + toolLine).utf8.count), stepCount: 2, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING"), sid: agySid, sentText: "sure this looks good", home: agyHome.path), "Tool/planner lines must NOT count as delivered USER_INPUT")
+        let uiLine = "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nsure this looks good\\n</USER_REQUEST>\"}\n"
+        try! (baseLine + toolLine + uiLine).write(to: txFile, atomically: true, encoding: .utf8)
+        precondition(AntigravityBridge.didAdvance(from: .init(transcriptSize: bSz, stepCount: 1, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING"), to: .init(transcriptSize: UInt64((baseLine + toolLine + uiLine).utf8.count), stepCount: 3, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING"), sid: agySid, sentText: "sure this looks good", home: agyHome.path), "Matching appended USER_INPUT must confirm desktop_ui delivery")
         let dirtyPath = agyHome.appendingPathComponent("inbox-dirty.json").path
         AntigravityBridge.markInboxDirty(agentName: "antigravity:\(agySid)", path: dirtyPath, nowMs: 12345)
         let dirtyDict = (try? JSONDecoder().decode([String: Int64].self, from: Data(contentsOf: URL(fileURLWithPath: dirtyPath)))) ?? [:]

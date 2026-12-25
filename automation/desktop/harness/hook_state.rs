@@ -46,7 +46,7 @@ pub(super) fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Ma
 }
 pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
     let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" "); if clean.is_empty() { return; }
-    mutate(p, session, |s, _| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); s.remove("active_subagents"); s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
+    mutate(p, session, |s, now| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); if let Some(m) = s.get_mut("active_subagents").and_then(Value::as_object_mut) { prune_subs(m, now); if m.is_empty() { s.remove("active_subagents"); } } s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
 }
 pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); }); } }
 pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
@@ -150,7 +150,7 @@ pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tna
     let (sid, doc, now) = (sub_id.trim(), read_doc(p), now_secs()); if sid.is_empty() { return None; }
     let owner = (!parent_hint.trim().is_empty() && doc["sessions"][sid_key(parent_hint)]["subagent_tasks"].get(sid).is_some()).then(|| sid_key(parent_hint).to_string()).or_else(|| doc["sessions"].as_object()?.iter().find_map(|(k, v)| v["subagent_tasks"].get(sid).and_then(|e| e["tid"].as_i64().filter(|&n| n > 0)).map(|_| k.clone())))?;
     let e = doc["sessions"][&owner]["subagent_tasks"].get(sid)?; let (tid, nm, hb) = (e["tid"].as_i64().filter(|&n| n > 0)?, e["name"].as_str().unwrap_or("").to_string(), e["hb_at"].as_u64().unwrap_or(0)); if hb > 0 && now.saturating_sub(hb) < interval_secs { return None; }
-    mutate(p, &owner, |s, ts| { if let Some(m) = s.get_mut("subagent_tasks").and_then(Value::as_object_mut).and_then(|m| m.get_mut(sid)).and_then(Value::as_object_mut) { m.insert("hb_at".into(), json!(ts)); m.insert("at".into(), json!(ts)); } });
+    mutate(p, &owner, |s, ts| { subs_mut(s, ts).insert(sid.into(), json!(ts)); if let Some(m) = s.get_mut("subagent_tasks").and_then(Value::as_object_mut).and_then(|m| m.get_mut(sid)).and_then(Value::as_object_mut) { m.insert("hb_at".into(), json!(ts)); m.insert("at".into(), json!(ts)); } });
     let base = tname.rsplit("__").next().unwrap_or(tname).trim(); let sum = cap_chars(&if !cmd.trim().is_empty() { format!("Running: {}", cmd.trim().lines().next().unwrap_or("")) } else if !target.trim().is_empty() { format!("{} {}", if base.contains("edit") || base.contains("write") || base.contains("replace") { "Editing" } else { "Reading" }, target.trim().rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")) } else if !base.is_empty() { format!("Running {base}") } else { "Working…".into() }, 120);
     Some((tid, json!({"id": sid, "name": nm, "status": "working", "heartbeat": true, "summary": sum})))
 }
@@ -163,8 +163,14 @@ pub fn track_subagent_end(p: &Path, session: &str, id: &str) {
             if !key.is_empty() && m.remove(key).is_none() { if let Some(ph) = m.iter().filter(|(k, _)| k.starts_with("call_") || k.starts_with("toolu_") || k.starts_with("sub-")).min_by_key(|(_, v)| v.as_u64().unwrap_or(0)).map(|(k, _)| k.clone()) { m.remove(&ph); } }
             m.is_empty()
         });
-        if empty { s.remove("active_subagents"); s.remove("waiting_bg_at"); s.remove("bg_parallel_sig"); }
+        if empty { s.remove("active_subagents"); s.remove("waiting_bg_at"); s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); }
     });
+}
+pub fn active_pinned_task_ids(p: &Path, session: &str) -> std::collections::HashSet<i64> {
+    let (now, doc) = (now_secs(), read_doc(p));
+    let s = &doc["sessions"][sid_key(session)];
+    let (Some(act), Some(tm)) = ((!session.trim().is_empty()).then(|| s["active_subagents"].as_object()).flatten(), s["subagent_tasks"].as_object()) else { return Default::default(); };
+    act.iter().filter(|(_, v)| v.as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= SUBAGENT_TTL)).filter_map(|(k, _)| tm.get(k).and_then(|e| e["tid"].as_i64()).filter(|&n| n > 0)).collect()
 }
 pub fn active_subagent_count(p: &Path, session: &str) -> usize {
     let now = now_secs();
@@ -172,7 +178,6 @@ pub fn active_subagent_count(p: &Path, session: &str) -> usize {
 }
 pub fn mark_waiting_bg(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, now| { s.insert("waiting_bg_at".into(), json!(now)); s.remove("stop_blocks"); }); } }
 fn has_waiting_bg_timer(p: &Path, session: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)]["waiting_bg_at"].as_u64().is_some_and(|t| t > 0 && now_secs().saturating_sub(t) <= SUBAGENT_TTL) }
-pub fn is_waiting_bg(p: &Path, session: &str) -> bool { active_subagent_count(p, session) > 0 || has_waiting_bg_timer(p, session) }
 pub fn invalidate_cache(p: &Path, key: &str) { let mut doc = read_doc(p); if doc["cache"].as_object_mut().and_then(|m| m.remove(key)).is_some() { if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(p, &jb); } } }
 pub fn clear_stop_blocks(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.remove("stop_blocks"); }); } }
 pub fn clear_parallel_nudge(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); }); } }
@@ -239,12 +244,33 @@ pub fn open_task_lines(rows: &[Value]) -> String {
 }
 fn tasks_sig(indep: &[(i64, String)]) -> String { let mut p: Vec<String> = indep.iter().map(|(id, t)| if *id > 0 { format!("{id}") } else { t.clone() }).collect(); p.sort(); format!("{:016x}", fnv1a(&p.join(","))) }
 pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Value]) -> Option<String> {
-    let indep = (!session.trim().is_empty() && !is_waiting_bg(p, session)).then(|| independent_open_tasks(tasks)).filter(|v| v.len() >= 2)?;
-    let sig = tasks_sig(&indep);
+    if session.trim().is_empty() { return None; }
+    let active_bg = active_subagent_count(p, session);
+    if active_bg == 0 && has_waiting_bg_timer(p, session) { return None; }
+    let indep = independent_open_tasks(tasks);
+    if indep.len() < 2 || active_bg >= indep.len() { return None; }
+    let sig = format!("{active_bg}:{}", tasks_sig(&indep));
     if read_doc(p)["sessions"][sid_key(session)]["parallel_nudged_sig"].as_str() == Some(sig.as_str()) { return None; }
     mutate(p, session, |s, _| { s.insert("parallel_nudged_sig".into(), json!(sig)); });
-    let list = indep.iter().take(4).map(|(id, t)| if *id > 0 { format!("#{id} {t}") } else { t.clone() }).collect::<Vec<_>>().join("; ");
-    Some(format!("Parallel subagent gate: {} independent open tasks are queued with zero active subagents running ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially.", indep.len()))
+    let pinned = active_pinned_task_ids(p, session);
+    let shown: Vec<&(i64, String)> = { let u: Vec<_> = indep.iter().filter(|(id, _)| *id <= 0 || !pinned.contains(id)).collect(); if u.is_empty() { indep.iter().collect() } else { u } };
+    let list = shown.iter().take(4).map(|(id, t)| if *id > 0 { format!("#{id} {t}") } else { t.clone() }).collect::<Vec<_>>().join("; ");
+    let bg = if active_bg == 0 { "zero active subagents running".into() } else { format!("only {active_bg} active subagent(s) running") };
+    Some(format!("Parallel subagent gate: {} independent open tasks are queued with {bg} ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially.", indep.len()))
+}
+pub fn uncovered_working_warning(p: &Path, session: &str, tasks: &[Value], prompt: &str) -> Option<String> {
+    if session.trim().is_empty() { return None; }
+    let pinned = active_pinned_task_ids(p, session);
+    let uncovered: Vec<String> = tasks.iter()
+        .filter(|t| t["status"].as_str() == Some("working") && t["assignee"].as_str() != Some("owner") && t["blocked_by"].as_array().is_none_or(|b| b.is_empty()))
+        .filter(|t| !t["quote"].as_str().is_some_and(|q| quote_matches(q, prompt)))
+        .filter_map(|t| {
+            let id = t["id"].as_i64().filter(|&n| n > 0 && !pinned.contains(&n))?;
+            let title = cap_chars(&t["title"].as_str().unwrap_or("").trim().replace('\n', " "), 70);
+            Some(if title.is_empty() { format!("#{id}") } else { format!("#{id} {title}") })
+        })
+        .take(4).collect();
+    (!uncovered.is_empty()).then(|| format!("Existing `working` task(s) with no active subagent ({}): do NOT abandon them when switching to this new prompt — spawn parallel subagents for independent tracks or pause/finish them via `end_tasks`.", uncovered.join(", ")))
 }
 pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
     let safe: String = session.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
@@ -443,10 +469,20 @@ mod tests {
         mark_prompt_cleared(&clr, "s1", "Pre-tracked ask"); set_pending_prompt(&clr, "s1", "Pre-tracked ask"); assert!(pending_prompt(&clr, "s1").is_none());
         let two = vec![json!({"id":10,"status":"open","title":"Task Alpha"}), json!({"id":11,"status":"working","title":"Task Beta"}), json!({"id":12,"status":"open","assignee":"owner","title":"Human task"}), json!({"id":13,"status":"waiting_on","title":"Dep task"}), json!({"id":14,"status":"needs","title":"Paused ask"}), json!({"id":15,"status":"idle","progress":"Paused by owner.","title":"Owner paused"})];
         assert!(independent_open_tasks(&two).len() == 2 && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_some_and(|m| m.contains("2 independent open tasks") && m.contains("#10 Task Alpha") && m.contains("#11 Task Beta")) && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_none());
-        clear_parallel_nudge(&clr, "p1"); track_subagent_start(&clr, "p1", "call_1");
-        assert!(active_subagent_count(&clr, "p1") == 1 && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_none());
-        track_subagent_rekey(&clr, "p1", "call_1", "sub-conv-1"); track_subagent_end(&clr, "p1", "sub-conv-1");
-        assert!(active_subagent_count(&clr, "p1") == 0 && !is_waiting_bg(&clr, "p1") && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_some());
+        clear_parallel_nudge(&clr, "p1"); track_subagent_start(&clr, "p1", "call_1"); remember_subagent_task(&clr, "p1", &["call_1"], 10, "Alpha Worker");
+        let mut three = two.clone(); three.push(json!({"id":16,"status":"working","title":"Task Gamma"}));
+        assert!(active_subagent_count(&clr, "p1") == 1 && parallel_subagent_gate(&clr, "p1", "browser_open", &three).is_some_and(|m| m.contains("3 independent open tasks") && m.contains("only 1 active subagent") && m.contains("#11 Task Beta") && m.contains("#16 Task Gamma") && !m.contains("#10 Task Alpha")) && parallel_subagent_gate(&clr, "p1", "browser_open", &three).is_none());
+        track_subagent_start(&clr, "p1", "call_2");
+        assert!(active_subagent_count(&clr, "p1") == 2 && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_none());
+        track_subagent_start(&clr, "p1", "call_3");
+        assert!(active_subagent_count(&clr, "p1") == 3 && parallel_subagent_gate(&clr, "p1", "browser_open", &three).is_none());
+        for cid in ["call_2", "call_3"] { track_subagent_end(&clr, "p1", cid); }
+        track_subagent_rekey(&clr, "p1", "call_1", "sub-conv-1");
+        assert!(uncovered_working_warning(&clr, "p1", &three, "Switch to unrelated prompt").is_some_and(|w| w.contains("#11 Task Beta") && w.contains("#16 Task Gamma") && !w.contains("#10")));
+        record_prompt(&clr, "p1", "Follow-up prompt while subagent active");
+        assert!(active_subagent_count(&clr, "p1") == 1 && active_pinned_task_ids(&clr, "p1").contains(&10));
+        track_subagent_end(&clr, "p1", "sub-conv-1");
+        assert!(active_subagent_count(&clr, "p1") == 0 && !has_waiting_bg_timer(&clr, "p1") && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_some());
         let open_only = vec![json!({"id":20,"status":"open","title":"Fix stroke distortion"}), json!({"id":21,"status":"open","title":"Benchmark SSR rewrite"}), json!({"id":22,"status":"waiting_on","title":"Follow-up"})];
         assert!(matches!(evaluate_stop_gate(&clr, "s-open", true, &open_only, None, "INV"), StopDecision::Block(r) if r.contains("#20") && r.contains("Fix stroke distortion") && r.contains("#21") && r.contains("Benchmark SSR rewrite") && r.contains("PARALLEL SUBAGENT COMMAND") && !r.contains("#22")));
         assert!(matches!(evaluate_stop_gate(&clr, "s-open", true, &open_only, None, "INV"), StopDecision::Block(r) if r.contains("SECOND STOP ATTEMPT BLOCKED")));

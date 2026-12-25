@@ -446,10 +446,11 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
 
 pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
     let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
-    let (aid, is_done, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]) == "done", !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
-    let (who, txt, prog, mut new_prog) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>);
+    let (aid, cur_st, is_done, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), s(&row["status"]) == "done", !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
+    let (who, txt, prog, mut new_prog, mut reopen_sub) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>, false);
     if who == "subagent" {
         let sv = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({})); let (sid, sst, mut snm, ssum, mut updated) = (s(&sv["id"]), s(&sv["status"]), s(&sv["name"]), s(&sv["summary"]), false);
+        reopen_sub = !matches!(sst.as_str(), "done" | "error") && matches!(cur_st.as_str(), "open" | "idle");
         if sv["heartbeat"] == true && !sid.is_empty() { if let Some(prev) = hive.db.all("select id, text from log where task_id=? and who='subagent' order by id desc limit 24", args!(tid)).into_iter().find(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok().is_some_and(|v| s(&v["id"]) == sid || (!s(&v["call_id"]).is_empty() && s(&v["call_id"]) == sid))) { let mut m = serde_json::from_str::<Value>(&s(&prev["text"])).unwrap_or_else(|_| json!({})); if snm.is_empty() { snm = s(&m["name"]); } else { m["name"] = json!(snm.clone()); }; if !ssum.is_empty() { m["summary"] = json!(ssum.clone()); }; m["status"] = json!(if sst.is_empty() { "working" } else { sst.as_str() }); hive.db.run("update log set at=?, text=? where id=?", args!(ts, m.to_string(), prev["id"].as_i64().unwrap_or(0))); updated = true; } }
         if !updated && !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
         if !is_done {
@@ -463,7 +464,7 @@ pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
             if !prog.trim().is_empty() { new_prog = Some(hive_protocol::short(ops::summary_text(&prog), 240)); } else if !has_out && ((who == "owner" && b["resume"] != true) || (who != "owner" && !multi())) { new_prog = Some(hive_protocol::short(ops::summary_text(&txt), 240)); }
         }
     }
-    if let Some(p) = new_prog { hive.db.run("update tasks set progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(p, ts, ts, tid)); } else { hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(ts, ts, tid)); }
+    if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), p, ts, ts, tid)); } else { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), ts, ts, tid)); }
     if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
     if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
     if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }

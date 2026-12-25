@@ -76,10 +76,24 @@ enum AntigravityBridge {
         return ActivitySnapshot(transcriptSize: size, stepCount: row?.stepCount ?? 0, lastUserInputTime: row?.lastUserInputTime ?? "", status: row?.status ?? "")
     }
 
-    static func didAdvance(from before: ActivitySnapshot, to after: ActivitySnapshot) -> Bool {
-        after.transcriptSize > before.transcriptSize || after.stepCount > before.stepCount
-            || (!after.lastUserInputTime.isEmpty && after.lastUserInputTime != before.lastUserInputTime)
-            || (before.status != "CASCADE_RUN_STATUS_RUNNING" && after.status == "CASCADE_RUN_STATUS_RUNNING")
+    static func didAdvance(from before: ActivitySnapshot, to after: ActivitySnapshot, sid: String = "", sentText: String = "", home: String = NSHomeDirectory()) -> Bool {
+        if !after.lastUserInputTime.isEmpty && after.lastUserInputTime != before.lastUserInputTime { return true }
+        guard !sid.isEmpty, after.transcriptSize > before.transcriptSize else { return false }
+        let tx = (home as NSString).appendingPathComponent(".gemini/antigravity/brain/\(sid)/.system_generated/logs/transcript.jsonl")
+        guard let fh = FileHandle(forReadingAtPath: tx) else { return false }
+        defer { try? fh.close() }
+        do { try fh.seek(toOffset: before.transcriptSize) } catch { return false }
+        let chunk = (try? fh.read(upToCount: 65_536)) ?? Data()
+        guard let tail = String(data: chunk, encoding: .utf8), !tail.isEmpty else { return false }
+        let needle = String(norm(sentText).prefix(40))
+        return tail.split(separator: "\n").contains { line in
+            guard line.contains("\"USER_INPUT\""),
+                  let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  (obj["type"] as? String) == "USER_INPUT" else { return false }
+            if needle.isEmpty { return true }
+            let body = norm((obj["content"] as? String) ?? (obj["text"] as? String) ?? "")
+            return body.contains(needle)
+        }
     }
 
     static func appendLocalAttachmentHints(text: String, localFiles: [URL]) -> String {
@@ -146,7 +160,7 @@ enum AntigravityBridge {
         let before = activitySnapshot(for: sid); var savedClip: String?; var writtenCount = 0
         DispatchQueue.main.sync { let pb = NSPasteboard.general; savedClip = pb.string(forType: .string); pb.clearContents(); pb.setString(text, forType: .string); writtenCount = pb.changeCount }
         postKey(9, flags: .maskCommand); Thread.sleep(forTimeInterval: 0.06); postKey(36)
-        var accepted = false; for _ in 0..<10 { Thread.sleep(forTimeInterval: 0.08); if didAdvance(from: before, to: activitySnapshot(for: sid)) { accepted = true; break } }
+        var accepted = false; for _ in 0..<10 { Thread.sleep(forTimeInterval: 0.08); if didAdvance(from: before, to: activitySnapshot(for: sid), sid: sid, sentText: text) { accepted = true; break } }
         DispatchQueue.main.sync { let pb = NSPasteboard.general; if pb.changeCount == writtenCount { pb.clearContents(); if let savedClip { pb.setString(savedClip, forType: .string) } } }
         if let p = prevApp, !p.isTerminated, p.bundleIdentifier == Bundle.main.bundleIdentifier { p.activate(options: [.activateAllWindows]) }
         return accepted

@@ -1086,3 +1086,49 @@ fn external_waiting_on_and_idle_abandoned_task_guards() {
     hive.external_idle(aid2); assert!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid2)).is_empty());
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn orphaned_external_sibling_tasks_demote_to_open_while_active_subagents_stay_working() {
+    let state = std::env::temp_dir().join(format!("hive-ext-orphan-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let (sess, ts, m) = ("antigravity:sess-orphan", now(), 60_000i64);
+    let t_fresh = hive.add_task(0, &json!({"title":"Untouched sibling task","mode":"external","agent":sess}));
+    let t_worked = hive.add_task(0, &json!({"title":"Previously worked then abandoned","mode":"external","agent":sess}));
+    let t_sub_ok = hive.add_task(0, &json!({"title":"Active subagent task","mode":"external","agent":sess}));
+    let t_sub_old = hive.add_task(0, &json!({"title":"Stale vanished subagent task","mode":"external","agent":sess}));
+    let t_head = hive.add_task(0, &json!({"title":"Current parent head task","mode":"external","agent":sess}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(t_head)).unwrap()["agent_id"].as_i64().unwrap();
+    // Backdate creation/start timestamps and seed realistic activity & subagent logs.
+    for (tid, age) in [(t_fresh, 9), (t_worked, 14), (t_sub_ok, 10), (t_sub_old, 40), (t_head, 12)] {
+        hive.db.run("update tasks set at=?, started_at=?, phase_changed_at=?, active_ms=0, updated=? where id=?", args!(ts - age * m, ts - age * m, ts - age * m, ts, tid));
+        hive.db.run("update log set at=? where task_id=?", args!(ts - age * m, tid));
+    }
+    // t_worked had real work + a subagent that finished 8m ago (no active subagent now).
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Did initial pass')", args!(ts - 10 * m, aid, t_worked));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 11 * m, aid, t_worked, json!({"id":"call_w1","call_id":"call_w1","status":"working","name":"W1"}).to_string()));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 8 * m, aid, t_worked, json!({"id":"sub-w1","call_id":"call_w1","status":"done","name":"W1"}).to_string()));
+    // t_sub_ok has a live working subagent within 30m (started 6m ago).
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 6 * m, aid, t_sub_ok, json!({"id":"sub-live","status":"working","name":"Live Worker"}).to_string()));
+    // t_sub_old had a working subagent 35m ago (>30m stale).
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 35 * m, aid, t_sub_old, json!({"id":"sub-dead","status":"working","name":"Dead Worker"}).to_string()));
+    hive.tick();
+    let row = |id: i64| hive.db.get("select status, started_at, active_ms, phase_changed_at, updated from tasks where id=?", args!(id)).unwrap();
+    assert_eq!(s(&row(t_head)["status"]), "working", "agent current task_id stays working");
+    assert_eq!(s(&row(t_sub_ok)["status"]), "working", "sibling with active working subagent stays working");
+    assert_eq!((s(&row(t_fresh)["status"]).as_str(), row(t_fresh)["started_at"].as_i64(), row(t_fresh)["active_ms"].as_i64()), ("open", Some(0), Some(0)));
+    assert_eq!(s(&row(t_sub_old)["status"]), "open", "sibling with >30m stale subagent demotes to open");
+    let wr = row(t_worked);
+    assert_eq!(s(&wr["status"]), "open");
+    assert!(wr["active_ms"].as_i64().unwrap() >= 5 * m && wr["active_ms"].as_i64().unwrap() <= 7 * m, "should freeze active_ms at last activity (~6m), got {:?}", wr);
+    // Subsequent external_check_in refreshes agent + head task ONLY and NEVER flips demoted open siblings back to working!
+    let prev_upd = row(t_fresh)["updated"].as_i64().unwrap();
+    hive.external_check_in(aid);
+    assert_eq!((s(&row(t_fresh)["status"]).as_str(), row(t_fresh)["updated"].as_i64(), s(&row(t_worked)["status"]).as_str(), s(&row(t_head)["status"]).as_str()), ("open", Some(prev_upd), "open", "working"));
+    // Enriched timing stays frozen on demoted open tasks (no fake growing stopwatch).
+    let mut snap = vec![wr.clone(), row(t_fresh)];
+    snap[0]["id"] = json!(t_worked); snap[1]["id"] = json!(t_fresh);
+    crate::db::manager_autopsy::enrich_tasks_timing(&hive, &mut snap, ts + 20 * m);
+    assert_eq!((snap[0]["active_ms"].as_i64(), snap[1]["active_ms"].as_i64()), (wr["active_ms"].as_i64(), Some(0)));
+    std::fs::remove_dir_all(state).ok();
+}
