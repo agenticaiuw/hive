@@ -221,12 +221,13 @@ function runDiffChecks(doc, eventName, diffData, opts = {}) {
     } else if (check.kind === 'ui_dom' && check.script) {
       const uiChanged = opts.forceUi || diffData.files.some(f => globMatches(diffGlob, f));
       if (!uiChanged) continue;
-      if (!findChrome()) {
+      const chromePath = findChrome();
+      if (!chromePath) {
         if (opts.forceUi) bucket.push(`[${rule.id}] Chrome/Chromium binary not found for --ui verification.`);
         else warnings.push(`[${rule.id}] skipped ui_dom (no headless Chrome/Chromium installed in this environment).`);
         continue;
       }
-      const res = spawnSync(process.execPath, [path.join(ROOT, check.script)], { cwd: ROOT, encoding: 'utf8', timeout: 90_000 });
+      const res = spawnSync(process.execPath, [path.join(ROOT, check.script)], { cwd: ROOT, env: { ...process.env, CHROME_PATH: chromePath }, encoding: 'utf8', timeout: 90_000 });
       if (res.status !== 0) {
         const tail = ((res.stderr || '') + (res.stdout || '')).trim().slice(-500);
         bucket.push(`[${rule.id}] UI verifier failed:\n${tail}`);

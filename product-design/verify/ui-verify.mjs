@@ -61,7 +61,7 @@ if (klmOnly) {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WEB = path.join(ROOT, 'product-design/web'), PD = path.join(ROOT, 'product-design');
-const CHROME = [process.env.CHROME_PATH, '/opt/chromium/chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium'].find(p => p && fs.existsSync(p));
+const CHROME = [process.env.CHROME_PATH, '/opt/chromium/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Chromium.app/Contents/MacOS/Chromium'].find(p => p && fs.existsSync(p));
 if (!CHROME) { console.error('ui-verify: headless Chromium not found'); process.exit(2); }
 
 const now = Date.now();
@@ -96,10 +96,31 @@ const server = http.createServer((req, res) => {
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 const userDataDir = `/tmp/hive-ui-verify-${process.pid}-${Date.now()}`;
-const chrome = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank'], { stdio: ['ignore', 'pipe', 'pipe'] });
+fs.mkdirSync(userDataDir, { recursive: true });
+const chrome = spawn(CHROME, [
+  '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+  '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+  '--disable-extensions', '--disable-sync', '--mute-audio', '--disable-crash-reporter',
+  '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+  `--user-data-dir=${userDataDir}`, 'about:blank',
+], { stdio: ['ignore', 'pipe', 'pipe'] });
 const wsUrl = await new Promise((resolve, reject) => {
-  let buf = ''; const to = setTimeout(() => reject(new Error('Chromium startup timeout')), 15000);
-  chrome.stderr.on('data', d => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) { clearTimeout(to); resolve(m[1]); } });
+  let buf = '', done = false;
+  const finish = (err, val) => {
+    if (done) return;
+    done = true; clearTimeout(to); clearInterval(poll);
+    err ? reject(err) : resolve(val);
+  };
+  const to = setTimeout(() => finish(new Error(`Chromium startup timeout (${CHROME}): ${buf.trim().slice(-400)}`)), 30000);
+  const poll = setInterval(() => {
+    try {
+      const lines = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+      if (lines[0] && lines[1]) finish(null, `ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}`);
+    } catch {}
+  }, 200);
+  chrome.stderr.on('data', d => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) finish(null, m[1]); });
+  chrome.on('error', err => finish(new Error(`Chromium spawn error (${CHROME}): ${err.message}`)));
+  chrome.on('exit', (code, sig) => finish(new Error(`Chromium exited (${code ?? sig}) before DevTools ready (${CHROME}): ${buf.trim().slice(-400)}`)));
 });
 const targets = await (await fetch(wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '/json/list'))).json();
 const ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
