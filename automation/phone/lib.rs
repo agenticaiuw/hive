@@ -34,7 +34,7 @@ pub fn start(state: PathBuf, conf: hive_protocol::Conf) {
             hive_protocol::Node {
                 kind: "phone",
                 name: "iPhone".into(),
-                package: "hive-server",
+                package: "",
                 tools: tools(),
                 notes: "The owner's iPhone: phone_* tools.".into(),
             },

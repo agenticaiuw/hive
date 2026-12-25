@@ -56,14 +56,8 @@ pub fn start(c: Config, say: &dyn Fn(&str)) -> Result<std::thread::JoinHandle<()
     if c.repo.is_none() {
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
-            let want = ureq::get(&format!("{}/version", hive_protocol::RELEASES))
-                .call()
-                .ok()
-                .and_then(|r| r.into_string().ok())
-                .unwrap_or_default();
-            let (want, have) = (want.trim(), hive_protocol::VERSION);
-            if want.len() >= 7 && !want.starts_with(have) && !have.starts_with(want) {
-                if let Err(e) = hive_protocol::download("hive-server", want) {
+            if let Some(want) = hive_protocol::latest_release_update() {
+                if let Err(e) = hive_protocol::download("hive-server", &want) {
                     eprintln!("update to {want}: {e}");
                 }
             }

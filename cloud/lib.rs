@@ -343,7 +343,7 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
     let (mut last_hello, mut tried, mut last_rel, mut err_streak) = (
         Instant::now() - Duration::from_secs(3600),
         (String::new(), Instant::now()),
-        Instant::now() - Duration::from_secs(1800),
+        Instant::now(),
         0u32,
     );
     loop {
@@ -352,13 +352,14 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
                 Ok((200, v)) => {
                     last_hello = Instant::now();
                     err_streak = 0;
-                    let srv_diff = should_update(DEVICES, v["version"].as_str().unwrap_or(""));
-                    let want = if (srv_diff && last_rel.elapsed() > Duration::from_secs(300)) || last_rel.elapsed() > Duration::from_secs(1800) {
+                    let can_upd = can_self_update(node.package);
+                    let srv_diff = can_upd && should_update(DEVICES, v["version"].as_str().unwrap_or(""));
+                    let want = if can_upd && ((srv_diff && last_rel.elapsed() > Duration::from_secs(300)) || last_rel.elapsed() > Duration::from_secs(1800)) {
                         last_rel = Instant::now();
                         latest_release_update().unwrap_or_default()
                     } else { String::new() };
                     let again = tried.0 != want || tried.1.elapsed() > Duration::from_secs(600);
-                    if should_update(DEVICES, &want) && again && !UPDATING.swap(true, SeqCst) {
+                    if can_upd && should_update(VERSION, &want) && again && !UPDATING.swap(true, SeqCst) {
                         tried = (want.clone(), Instant::now());
                         let pkg = node.package;
                         std::thread::spawn(move || {
@@ -444,71 +445,56 @@ fn check_moved_conf(c: &Conf) {
 }
 
 fn should_update(have: &str, want: &str) -> bool {
-    !want.is_empty()
-        && have != "dev"
-        && want != "dev"
-        && !want.starts_with(have)
-        && !have.starts_with(want)
+    !want.is_empty() && have != "dev" && want != "dev" && !want.starts_with(have) && !have.starts_with(want)
 }
-
 fn parse_http_date(raw: &str) -> Option<u64> {
-    // RFC 2822 / IMF-fixdate: "Sun, 13 Dec 2026 03:43:22 GMT"
     let toks: Vec<&str> = raw.split_whitespace().collect();
     if toks.len() < 5 { return None; }
     let d: i64 = toks[1].parse().ok()?;
-    let m: i64 = match toks[2] {
-        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6,
-        "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
-        _ => return None,
-    };
+    let m: i64 = match toks[2] { "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4, "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8, "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12, _ => return None };
     let mut y: i64 = toks[3].parse().ok()?;
     let mut t = toks[4].split(':');
     let (hh, mm, ss): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-    if !(1..=31).contains(&d) || !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..=60).contains(&ss) || y < 1970 {
-        return None;
-    }
+    if !(1..=31).contains(&d) || !(0..24).contains(&hh) || !(0..60).contains(&mm) || !(0..=60).contains(&ss) || y < 1970 { return None; }
     if m <= 2 { y -= 1; }
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = m + if m > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let (era, yoe, mp) = (y.div_euclid(400), y.rem_euclid(400), m + if m > 2 { -3 } else { 9 });
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1 - 719_468;
     u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
 }
-
 fn should_update_from_release(have: &str, have_ts: u64, want: &str, rel_ts: u64) -> bool {
     should_update(have, want) && (have_ts == 0 || rel_ts > have_ts.saturating_add(120))
 }
-
-fn latest_release_update() -> Option<String> {
-    if DEVICES == "dev" { return None; }
+fn can_self_update_with(package: &str, have: &str, has_repo: bool) -> bool { !package.is_empty() && have != "dev" && !has_repo }
+fn can_self_update(package: &str) -> bool { can_self_update_with(package, VERSION, std::env::var_os("HIVE_REPO").is_some()) }
+fn check_update_cooldown(stamp: &Path, want: &str, now_s: u64) -> Result<(), String> {
+    if let Ok(raw) = std::fs::read_to_string(stamp) {
+        let mut it = raw.split_whitespace();
+        let (ts, prev) = (it.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), it.next().unwrap_or(""));
+        if now_s < ts.saturating_add(600) || (prev == want && now_s < ts.saturating_add(86_400)) {
+            return Err(format!("self-update cooldown active for {want} (last {prev} at {ts})"));
+        }
+    }
+    let _ = std::fs::write(stamp, format!("{now_s} {want}"));
+    Ok(())
+}
+pub fn latest_release_update() -> Option<String> {
+    if VERSION == "dev" { return None; }
     let resp = release("version").ok()?;
     let rel_ts = resp.header("last-modified").and_then(parse_http_date)?;
     let want = resp.into_string().ok()?.trim().to_string();
-    let have_ts = BUILD_TS.parse::<u64>().unwrap_or(0);
-    should_update_from_release(DEVICES, have_ts, &want, rel_ts).then_some(want)
+    should_update_from_release(VERSION, BUILD_TS.parse::<u64>().unwrap_or(0), &want, rel_ts).then_some(want)
 }
-
 fn is_installed_app_path(app: &Path) -> bool {
-    app.file_name().is_some_and(|n| n == "Hive.app")
-        && app.parent().is_some_and(|p| p == Path::new("/Applications") || p.ends_with("Applications"))
+    app.file_name().is_some_and(|n| n == "Hive.app") && app.parent().is_some_and(|p| p == Path::new("/Applications") || p.ends_with("Applications"))
 }
-
-fn restart_self() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = restart(exe);
-    }
-}
-
+fn restart_self() { if let Ok(exe) = std::env::current_exe() { let _ = restart(exe); } }
 fn app() -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    std::env::current_exe().ok()?.ancestors().find(|d| d.extension().is_some_and(|x| x == "app")).map(PathBuf::from)
+    cfg!(target_os = "macos").then(|| std::env::current_exe().ok()?.ancestors().find(|d| d.extension().is_some_and(|x| x == "app")).map(PathBuf::from)).flatten()
 }
-
 pub fn download(package: &str, want: &str) -> Result<(), String> {
+    if !can_self_update(package) || !should_update(VERSION, want) { return Err(format!("skipping self-update for {package:?} ({VERSION} -> {want})")); }
+    let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    check_update_cooldown(&std::env::temp_dir().join(format!("hive-self-update-{package}.stamp")), want, now_s)?;
     if package == "hive" {
         if let Some(a) = app() {
             if !is_installed_app_path(&a) || !a.exists() {
@@ -635,19 +621,17 @@ mod update_tests {
 
     #[test]
     fn skips_dev_and_matching_versions() {
-        assert!(!should_update("dev", "980e1d512846"));
-        assert!(!should_update("980e1d512846", "dev"));
-        assert!(!should_update("980e1d512846", ""));
-        assert!(!should_update("980e1d512846", "980e1d5"));
-        assert!(!should_update("980e1d5", "980e1d512846"));
-        assert!(should_update("111111111111", "980e1d512846"));
-        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
-        assert_eq!(parse_http_date("Sun, 13 Dec 2026 03:43:22 GMT"), Some(1_797_133_402));
-        assert!(parse_http_date("bad date").is_none());
-        // Monotonic release check never downgrades a newer local build, and updates on newer published releases.
-        assert!(!should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_133_402));
-        assert!(!should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_200_060));
-        assert!(should_update_from_release("aaaaaaaaaaaa", 1_797_133_402, "bbbbbbbbbbbb", 1_797_134_000));
+        assert!(!should_update("dev", "980e1d512846") && !should_update("980e1d512846", "dev") && !should_update("980e1d512846", ""));
+        assert!(!should_update("980e1d512846", "980e1d5") && !should_update("980e1d5", "980e1d512846") && should_update("111111111111", "980e1d512846"));
+        assert_eq!((parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), parse_http_date("Sun, 13 Dec 2026 03:43:22 GMT"), parse_http_date("bad date")), (Some(0), Some(1_797_133_402), None));
+        assert!(!should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_133_402) && !should_update_from_release("aaaaaaaaaaaa", 1_797_200_000, "bbbbbbbbbbbb", 1_797_200_060));
+        assert!(!should_update_from_release("13a860efff99", 1_797_133_402, "13a860efff99", 1_797_134_000) && should_update_from_release("aaaaaaaaaaaa", 1_797_133_402, "bbbbbbbbbbbb", 1_797_134_000));
+        assert!(!can_self_update_with("", "13a860efff99", false) && !can_self_update_with("hive-server", "13a860efff99", true) && !can_self_update_with("hive", "dev", false) && can_self_update_with("hive", "13a860efff99", false));
+        let st = std::env::temp_dir().join(format!("hive-upd-cd-{}.stamp", std::process::id()));
+        let _ = std::fs::remove_file(&st);
+        assert!(check_update_cooldown(&st, "13a860efff99", 10_000).is_ok() && check_update_cooldown(&st, "13a860efff99", 10_005).is_err());
+        assert!(check_update_cooldown(&st, "bbbbbbbbbbbb", 10_200).is_err() && check_update_cooldown(&st, "13a860efff99", 11_000).is_err() && check_update_cooldown(&st, "bbbbbbbbbbbb", 10_700).is_ok());
+        let _ = std::fs::remove_file(&st);
     }
 
     #[test]
