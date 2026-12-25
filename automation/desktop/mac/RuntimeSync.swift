@@ -42,22 +42,78 @@ extension IdeStore {
 
     enum MacUpdatePhase: Equatable { case upToDate, available, readyToRestart }
     nonisolated static var pendingUpdateBundlePath: String { NSHomeDirectory() + "/.config/hive/pending-update/Hive.app" }
+    nonisolated static let latestReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
+    nonisolated static let latestReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
+    nonisolated static let remoteCheckInterval: TimeInterval = 600
+    static var remoteReleaseSha: String? = nil
+    private static var remoteReleaseIsAncestor = false, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false
+
     nonisolated static func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool) -> MacUpdatePhase {
         staleOnDisk ? .readyToRestart : (newerSourceAvailable ? .available : (stagedPending ? .readyToRestart : .upToDate))
     }
 
-    func refreshMacUpdateAvailability(announce: Bool = false) {
+    nonisolated static func validGitSha(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), (7...12).contains(s.count),
+              s.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else { return nil }
+        return s
+    }
+
+    nonisolated static func sameGitSha(_ a: String?, _ b: String?) -> Bool {
+        guard let x = validGitSha(a), let y = validGitSha(b) else { return false }
+        let n = min(x.count, y.count); return x.prefix(n) == y.prefix(n)
+    }
+
+    nonisolated static func bundleGitSha(at bundlePath: String) -> String? {
+        validGitSha(NSDictionary(contentsOfFile: (bundlePath as NSString).appendingPathComponent("Contents/Info.plist"))?["HiveGitSha"] as? String)
+    }
+
+    nonisolated static func isRemoteReleaseNewer(runningSha: String?, remoteSha: String?, pendingSha: String?, stagedPending: Bool, staleOnDisk: Bool, newerLocalSource: Bool, remoteAlreadyAncestor: Bool = false) -> Bool {
+        guard !staleOnDisk, !stagedPending, !newerLocalSource, let run = validGitSha(runningSha), let rem = validGitSha(remoteSha),
+              !sameGitSha(run, rem), !remoteAlreadyAncestor else { return false }
+        return !(validGitSha(pendingSha).map { sameGitSha($0, rem) } ?? false)
+    }
+
+    private func evaluateLocalAndCachedUpdate() -> (runDate: Date, runSha: String?, stale: Bool, stagedPending: Bool, newerLocalSource: Bool, remoteAvailable: Bool) {
         let fm = FileManager.default, exeDate: (String) -> Date? = { (try? fm.attributesOfItem(atPath: $0)[.modificationDate]) as? Date }
         let runDate = exeDate(Bundle.main.executableURL?.path ?? "/Applications/Hive.app/Contents/MacOS/HiveIDE") ?? .distantPast
         let pendingDate = exeDate(Self.pendingUpdateBundlePath + "/Contents/MacOS/HiveIDE"), sourceDate = exeDate(NSHomeDirectory() + "/hive/target/Hive.app/Contents/MacOS/HiveIDE")
+        let runSha = Self.validGitSha(Bundle.main.object(forInfoDictionaryKey: "HiveGitSha") as? String), pendingSha = Self.bundleGitSha(at: Self.pendingUpdateBundlePath)
         let stale = VoiceEngine.isExecutableStaleOnDisk(), stagedPending = pendingDate.map { $0.timeIntervalSince(runDate) > 5 } ?? false
-        let newerSource = sourceDate.map { $0.timeIntervalSince(stagedPending ? max(runDate, pendingDate ?? runDate) : runDate) > 5 } ?? false
-        let phase = Self.macUpdatePhase(staleOnDisk: stale, stagedPending: stagedPending, newerSourceAvailable: newerSource)
+        let newerLocalSource = sourceDate.map { $0.timeIntervalSince(stagedPending ? max(runDate, pendingDate ?? runDate) : runDate) > 5 } ?? false
+        let remoteSha = Self.remoteReleaseSha
+        let remoteAvailable = Self.isRemoteReleaseNewer(runningSha: runSha, remoteSha: remoteSha, pendingSha: pendingSha, stagedPending: stagedPending, staleOnDisk: stale, newerLocalSource: newerLocalSource, remoteAlreadyAncestor: Self.remoteReleaseIsAncestor)
+        let phase = Self.macUpdatePhase(staleOnDisk: stale, stagedPending: stagedPending, newerSourceAvailable: newerLocalSource || remoteAvailable)
         macUpdateAvailable = phase == .available; macUpdateStaged = stagedPending && phase == .readyToRestart; macUpdateNeedsRestart = phase == .readyToRestart
         if phase == .readyToRestart { macUpdateDetail = stale ? "Update installed on disk — restart Hive when ready" : "Installed — restart Hive when ready (or applies on next quit)" }
-        else if phase == .available { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; macUpdateDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
+        else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; macUpdateDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
+        else if remoteAvailable, let sha = remoteSha { macUpdateDetail = "New GitHub release (\(sha.prefix(7))) — installs without restarting" }
         else { macUpdateDetail = "Up to date" }
-        if announce { flash(macUpdateDetail) }
+        return (runDate, runSha, stale, stagedPending, newerLocalSource, remoteAvailable)
+    }
+
+    func refreshMacUpdateAvailability(announce: Bool = false) {
+        let local = evaluateLocalAndCachedUpdate()
+        if local.stale || local.stagedPending || local.newerLocalSource { if announce { flash(macUpdateDetail) }; return }
+        let now = Date(), due = local.runSha != nil && !Self.remoteCheckInFlight && now.timeIntervalSince(Self.lastRemoteReleaseCheck) >= Self.remoteCheckInterval
+        guard announce || due else { return }
+        if announce { flash("Checking GitHub Releases…") }
+        Self.lastRemoteReleaseCheck = now; Self.remoteCheckInFlight = true
+        let runSha = local.runSha
+        Task.detached(priority: .utility) {
+            let req = URLRequest(url: Self.latestReleaseVersionURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            let fetchedSha: String?
+            if let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 { fetchedSha = Self.validGitSha(String(data: data, encoding: .utf8)) } else { fetchedSha = nil }
+            let repoDir = NSHomeDirectory() + "/hive"
+            let isAncestor = (fetchedSha != nil && runSha != nil && FileManager.default.fileExists(atPath: repoDir + "/.git"))
+                && ((try? Self.spawnTool("/usr/bin/git", ["-C", repoDir, "merge-base", "--is-ancestor", fetchedSha!, runSha!], wait: true)) == 0)
+            await MainActor.run { [weak self] in
+                Self.remoteCheckInFlight = false; Self.lastRemoteReleaseCheck = Date()
+                if let rem = fetchedSha { Self.remoteReleaseSha = rem; Self.remoteReleaseIsAncestor = isAncestor }
+                guard let self else { return }
+                _ = self.evaluateLocalAndCachedUpdate()
+                if announce { self.flash(fetchedSha == nil && !self.macUpdateAvailable && !self.macUpdateNeedsRestart ? "Couldn’t reach GitHub Releases" : self.macUpdateDetail) }
+            }
+        }
     }
 
     func flushAllDraftsSynchronously() {
@@ -73,31 +129,61 @@ extension IdeStore {
         if wait { p.waitUntilExit(); return p.terminationStatus }; return 0
     }
 
+    nonisolated private static func stageNotarizedApp(from source: String, to pending: String, minExeDate: Date, unnotarizedError: String) -> String? {
+        let fm = FileManager.default, pendingDir = (pending as NSString).deletingLastPathComponent
+        do {
+            if try spawnTool("/usr/sbin/spctl", ["-a", "-t", "exec", "-vv", source], wait: true) != 0 { return unnotarizedError }
+            let tmp = pendingDir + "/.Hive.app.tmp.\(ProcessInfo.processInfo.processIdentifier)"
+            try? fm.createDirectory(atPath: pendingDir, withIntermediateDirectories: true); try? fm.removeItem(atPath: tmp)
+            if try spawnTool("/usr/bin/ditto", ["--noqtn", source, tmp], wait: true) != 0 { try? fm.removeItem(atPath: tmp); return "Couldn’t stage Hive.app update" }
+            let exe = tmp + "/Contents/MacOS/HiveIDE"
+            if (((try? fm.attributesOfItem(atPath: exe)[.modificationDate]) as? Date) ?? .distantPast) < minExeDate { try? fm.setAttributes([.modificationDate: minExeDate], ofItemAtPath: exe) }
+            try? fm.removeItem(atPath: pending); try fm.moveItem(atPath: tmp, toPath: pending)
+            return nil
+        } catch { return "Install failed: \(error.localizedDescription)" }
+    }
+
+    nonisolated private static func standaloneInstallScript(reopen: Bool) -> String {
+        let reopenCmd = reopen ? "open /Applications/Hive.app; " : ""
+        return "sleep 0.6; for _ in $(seq 1 60); do pgrep -x HiveIDE >/dev/null || break; sleep 0.1; done; pgrep -x HiveIDE >/dev/null && exit 3; /usr/sbin/spctl -a -t exec -vv \"$1\" >/dev/null 2>&1 || exit 1; staged=\"/Applications/.Hive.app.staging.$$\"; old=\"/Applications/.Hive.app.old.$$\"; rm -rf \"$staged\" \"$old\"; /usr/bin/ditto --noqtn \"$1\" \"$staged\" || exit 1; ([ ! -d /Applications/Hive.app ] || mv /Applications/Hive.app \"$old\") && mv \"$staged\" /Applications/Hive.app || { [ -d \"$old\" ] && [ ! -d /Applications/Hive.app ] && mv \"$old\" /Applications/Hive.app; rm -rf \"$staged\"; exit 1; }; rm -rf \"$old\" \"$HOME/.config/hive/pending-update\"; \(reopenCmd)launchctl kickstart -k \"gui/$(id -u)/app.hive.daemon\" >/dev/null 2>&1 || true"
+    }
+
     /// Install-only: verifies notarization and stages the update without quitting or restarting Hive.
     func installMacApp() {
         guard !macUpdateInstalling else { return }
         flushAllDraftsSynchronously()
-        let source = NSHomeDirectory() + "/hive/target/Hive.app", pending = Self.pendingUpdateBundlePath, pendingDir = (pending as NSString).deletingLastPathComponent, fm = FileManager.default
-        guard fm.fileExists(atPath: source) else {
+        let state = evaluateLocalAndCachedUpdate()
+        let source = NSHomeDirectory() + "/hive/target/Hive.app", pending = Self.pendingUpdateBundlePath, minDate = max(Date(), state.runDate.addingTimeInterval(10))
+        let useLocal = FileManager.default.fileExists(atPath: source) && state.newerLocalSource
+        guard useLocal || (state.remoteAvailable && Self.remoteReleaseSha != nil) else {
             if let u = URL(string: "https://github.com/agenticaiuw/hive/releases/latest") { NSWorkspace.shared.open(u); flash("Opened latest Hive release") }
             return
         }
-        macUpdateInstalling = true; flash("Installing update in background (Hive will stay open)…")
+        macUpdateInstalling = true
+        flash(useLocal ? "Installing update in background (Hive will stay open)…" : "Downloading Hive \(Self.remoteReleaseSha!.prefix(7)) in background (Hive will stay open)…")
         Task.detached(priority: .userInitiated) {
-            var errMsg: String? = nil
-            do {
-                if try Self.spawnTool("/usr/sbin/spctl", ["-a", "-t", "exec", "-vv", source], wait: true) != 0 {
-                    errMsg = "Can’t install unnotarized build — run package.sh mac first"
-                } else {
-                    let tmp = pendingDir + "/.Hive.app.tmp.\(ProcessInfo.processInfo.processIdentifier)"
-                    try? fm.createDirectory(atPath: pendingDir, withIntermediateDirectories: true); try? fm.removeItem(atPath: tmp)
-                    if try Self.spawnTool("/usr/bin/ditto", ["--noqtn", source, tmp], wait: true) != 0 { try? fm.removeItem(atPath: tmp); errMsg = "Couldn’t stage Hive.app update" }
-                    else { try? fm.removeItem(atPath: pending); try fm.moveItem(atPath: tmp, toPath: pending) }
-                }
-            } catch { errMsg = "Install failed: \(error.localizedDescription)" }
-            let finalErr = errMsg; await MainActor.run {
+            let errMsg: String?
+            if useLocal {
+                errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized build — run package.sh mac first")
+            } else {
+                let fm = FileManager.default, dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)"
+                let zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
+                defer { try? fm.removeItem(atPath: dlDir) }
+                do {
+                    try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
+                    let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: Self.latestReleaseZipURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
+                    guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release from GitHub"]) }
+                    try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
+                    guard try Self.spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
+                    let unpackedApp = unpackDir + "/Hive.app"
+                    guard fm.fileExists(atPath: unpackedApp) else { throw NSError(domain: "HiveUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded archive missing Hive.app"]) }
+                    errMsg = Self.stageNotarizedApp(from: unpackedApp, to: pending, minExeDate: minDate, unnotarizedError: "Downloaded build failed notarization check")
+                } catch { errMsg = error.localizedDescription }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.macUpdateInstalling = false
-                if let finalErr { self.flash(finalErr); return }
+                if let errMsg { self.flash(errMsg); return }
                 self.refreshMacUpdateAvailability(); self.flash("Update installed — click Restart Hive whenever you’re ready")
             }
         }
@@ -108,12 +194,14 @@ extension IdeStore {
         flushAllDraftsSynchronously(); applyingUpdateRestart = true
         let pending = Self.pendingUpdateBundlePath, src = FileManager.default.fileExists(atPath: pending) ? pending : (NSHomeDirectory() + "/hive/target/Hive.app")
         let pkg = NSHomeDirectory() + "/hive/automation/desktop/package.sh", logPath = NSHomeDirectory() + "/.config/hive/last-install.log"
-        if FileManager.default.fileExists(atPath: src) && FileManager.default.fileExists(atPath: pkg) {
+        if FileManager.default.fileExists(atPath: src) {
+            let hasPkg = FileManager.default.fileExists(atPath: pkg)
             flash("Restarting Hive to apply update…")
             Task { [weak self] in
                 _ = await self?.api("POST", "/api/approvals/resolve-event", body: ["event": "restart_hive", "detail": "Owner clicked Restart Hive to apply installed update"], timeout: 3)
                 do {
-                    _ = try Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.4; HIVE_APPROVE_RESTART=1 /bin/sh \"$1\" mac-install \"$2\" >\"$3\" 2>&1' _ \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1 &", "_", pkg, src, logPath], extraEnv: ["HIVE_APPROVE_RESTART": "1"])
+                    if hasPkg { _ = try Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.4; HIVE_APPROVE_RESTART=1 /bin/sh \"$1\" mac-install \"$2\" >\"$3\" 2>&1' _ \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1 &", "_", pkg, src, logPath], extraEnv: ["HIVE_APPROVE_RESTART": "1"]) }
+                    else { _ = try Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c '\(Self.standaloneInstallScript(reopen: true))' _ \"$1\" >\"$2\" 2>&1 </dev/null &", "_", src, logPath]) }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { AppDelegate.quitCompletely() }
                 } catch { self?.applyingUpdateRestart = false; self?.flash("Restart failed: \(error.localizedDescription)") }
             }
@@ -128,8 +216,9 @@ extension IdeStore {
     func applyStagedUpdateOnQuitIfPending() {
         guard !applyingUpdateRestart else { return }
         let pending = Self.pendingUpdateBundlePath, pkg = NSHomeDirectory() + "/hive/automation/desktop/package.sh", logPath = NSHomeDirectory() + "/.config/hive/last-install.log"
-        guard FileManager.default.fileExists(atPath: pending), FileManager.default.fileExists(atPath: pkg) else { return }
-        _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.8; /bin/sh \"$1\" mac-install --if-closed \"$2\" >\"$3\" 2>&1' _ \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1 &", "_", pkg, pending, logPath])
+        guard FileManager.default.fileExists(atPath: pending) else { return }
+        if FileManager.default.fileExists(atPath: pkg) { _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.8; /bin/sh \"$1\" mac-install --if-closed \"$2\" >\"$3\" 2>&1' _ \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1 &", "_", pkg, pending, logPath]) }
+        else { _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c '\(Self.standaloneInstallScript(reopen: false))' _ \"$1\" >\"$2\" 2>&1 </dev/null &", "_", pending, logPath]) }
     }
 
     func installPowerObservers() {

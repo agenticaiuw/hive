@@ -1,6 +1,10 @@
-# Agent-triggered, tagged, or daily (09:00 UTC when main changed) releases under `latest`: server, desktop app, and browser extension.
+# Automatic (on green check on main), agent-triggered, tagged, or daily (09:00 UTC fallback) releases under `latest`: server, desktop app, and browser extension.
 name: release
 on:
+  workflow_run:
+    workflows: ["check"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish: { description: "Publish to release", type: boolean, default: true }
@@ -27,16 +31,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          WF_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WF_EVENT: ${{ github.event.workflow_run.event }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           run=true
-          branch=$([ "${{ github.ref_type }}" = "branch" ] && echo "${GITHUB_REF_NAME}" || echo "main")
-          ok=$(gh run list -w check.yml -b "$branch" -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
-          if [ "$ok" != "success" ]; then
-            echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            if [ "$WF_CONCLUSION" != "success" ] || [ "$WF_EVENT" = "pull_request" ]; then
+              echo "Skipping release for workflow_run (event=$WF_EVENT, conclusion=$WF_CONCLUSION)."; run=false
+            elif [ "$WF_SHA" != "$GITHUB_SHA" ]; then
+              ok=$(gh run list -w check.yml -b main -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+              if [ "$ok" != "success" ]; then
+                echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
+              fi
+            fi
+          else
+            branch=$([ "${{ github.ref_type }}" = "branch" ] && echo "${GITHUB_REF_NAME}" || echo "main")
+            ok=$(gh run list -w check.yml -b "$branch" -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+            if [ "$ok" != "success" ]; then
+              echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
+            fi
           fi
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$run" = "true" ]; then
+          if ( [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_run" ] ) && [ "$run" = "true" ]; then
             cur=$(gh release download latest -p version -O - 2>/dev/null | tr -d '\r\n' || true)
-            if [ "$cur" = "${GITHUB_SHA::12}" ]; then run=false; fi
+            if [ "$cur" = "${GITHUB_SHA::12}" ]; then
+              echo "Skipping duplicate release: latest is already ${GITHUB_SHA::12}."; run=false
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
   mac:
@@ -159,7 +179,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.os }}", path: out }
   publish:
-    if: github.repository == 'agenticaiuw/hive' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish != false))
+    if: github.repository == 'agenticaiuw/hive' && (github.event_name == 'schedule' || github.event_name == 'workflow_run' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish != false))
     needs: [mac, windows, linux]
     runs-on: ubuntu-latest
     steps:

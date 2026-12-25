@@ -268,7 +268,7 @@ mod scoped_tests {
         let dir = std::env::temp_dir().join(format!("hive-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("src")).unwrap();
         for (rel, body) in files { let p = dir.join(rel); if let Some(par) = p.parent() { std::fs::create_dir_all(par).unwrap(); } std::fs::write(p, body).unwrap(); }
-        for a in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]] { assert!(Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success()); }
+        for a in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["add", "."], &["commit", "-qm", "init"]] { assert!(Command::new("git").arg("-C").arg(&dir).args(a).status().unwrap().success()); }
         let ds = dir.to_string_lossy().into_owned();
         (dir, ds)
     }
@@ -348,7 +348,7 @@ mod scoped_tests {
         git(&["checkout", "-q", &main_branch]);
         std::fs::write(dir.join("src/local.rs"), "pub fn loc() {}\n").unwrap();
         git(&["add", "src/local.rs"]); commit("local commit");
-        git(&["merge", "--no-commit", "--no-ff", "upstream-pr"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "merge", "--no-commit", "--no-ff", "upstream-pr"]);
         assert!(git_merge_in_progress(&ds));
         // Active merge with > 300 staged lines passes both bloat_report_staged and bloat_report_scoped.
         assert!(bloat_report_staged(&ds).is_none());
