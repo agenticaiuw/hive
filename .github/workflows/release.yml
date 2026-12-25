@@ -170,15 +170,21 @@ jobs:
           $wgVer = "1.0.$commits"
           $tag = if ("${{ inputs.canary }}" -eq "true") { "canary" } elseif ("${{ github.ref }}" -like "refs/tags/v*") { "${{ github.ref_name }}" } else { "latest" }
           $url = "https://github.com/${{ github.repository }}/releases/download/$tag/Hive-Windows.zip"
-          $argsList = @("-OutDir", "out", "-Version", $msixVer, "-WinGetVersion", $wgVer, "-InstallerUrl", $url)
+          $params = @{
+            OutDir        = "out"
+            Version       = $msixVer
+            WinGetVersion = $wgVer
+            InstallerUrl  = $url
+          }
           $certFile = ""
           if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX)) {
             $certFile = Join-Path $env:RUNNER_TEMP "hive-win.pfx"
             [IO.File]::WriteAllBytes($certFile, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
-            $argsList += @("-CertPath", $certFile, "-CertPassword", $env:WINDOWS_CERT_PASSWORD)
+            $params.CertPath = $certFile
+            $params.CertPassword = $env:WINDOWS_CERT_PASSWORD
           }
           try {
-            & automation/desktop/windows/package-msix.ps1 @argsList
+            & automation/desktop/windows/package-msix.ps1 @params
           } finally {
             if ($certFile -and (Test-Path $certFile)) { Remove-Item $certFile -Force }
           }
