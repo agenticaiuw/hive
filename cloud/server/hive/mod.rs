@@ -1218,7 +1218,34 @@ impl Hive {
         (woken, failed)
     }
 
-    pub fn sweep_unseen_external_inboxes(self: &Arc<Self>) -> usize { self.wake_external_candidates(15_000, 30, false).0 }
+    pub(crate) fn actionable_external_tasks(&self, agent: i64) -> Vec<Value> {
+        if agent <= 0 { return Vec::new(); }
+        self.db.all("select id, title, status, coalesce(updated,at,0) as updated, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status in ('open','working','idle') and coalesce(progress,'')!='Paused by owner.' order by id asc", args!(agent))
+            .into_iter().filter(|row| self.unresolved_deps(&self.task_deps(row)).is_empty()).collect()
+    }
+    pub(crate) fn maybe_nudge_abandoned_external_tasks(self: &Arc<Self>, agent: i64) -> bool {
+        let Some(a) = (agent > 0).then(|| self.db.get("select name, role, kind from agents where id=?", args!(agent))).flatten() else { return false };
+        let (aname, open, ts) = (s(&a["name"]), self.actionable_external_tasks(agent), now());
+        if (s(&a["role"]) != "external" && s(&a["kind"]) != "claude") || Self::cli_resume_args(&aname, "x").is_none() || open.is_empty() || !open.iter().any(|t| ts.saturating_sub(t["updated"].as_i64().unwrap_or(0)) <= 1_800_000) || self.db.get("select 1 from messages where to_agent=? and kind='inbox' and seen=0 limit 1", args!(agent)).is_some() { return false; }
+        let mut ids: Vec<i64> = open.iter().filter_map(|t| t["id"].as_i64()).filter(|&n| n > 0).collect(); ids.sort_unstable();
+        let marker = format!("[abandoned-tasks:{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        if self.db.get("select 1 from log where agent_id=? and who='hive-nudge' and at>=? and (at>=? or instr(text,?)>0) limit 1", args!(agent, ts - 1_800_000, ts - 120_000, &marker)).is_some() || self.db.get("select count(*) as n from log where agent_id=? and who='hive-nudge' and at>=?", args!(agent, ts - 1_800_000)).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= 2 { return false; }
+        let (first_tid, list) = (open[0]["id"].as_i64().unwrap_or(0), open.iter().take(6).map(|t| format!("- #{} [{}] {}", t["id"], s(&t["status"]), short(&s(&t["title"]), 100))).collect::<Vec<_>>().join("\n"));
+        let par = if open.len() >= 2 { format!("\nPARALLEL SUBAGENT COMMAND: {} independent actionable tasks remain — immediately launch parallel subagents via `invoke_subagent` RIGHT NOW (one per independent task/workstream) instead of stopping or working sequentially.", open.len()) } else { String::new() };
+        let msg = format!("From hive about task #{first_tid}: Session went idle with unfinished actionable tasks still open:\n{list}{par}\nResume now, finish remaining work, and close each verified task via `end_tasks` (or pause explicitly with `done=false, why, need`).");
+        let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, first_tid, &msg));
+        self.log(agent, first_tid, 0, "hive-nudge", &format!("{marker} Enqueued bounded resume nudge for {} open task(s).", open.len()));
+        #[cfg(not(test))] self.schedule_external_resume(&aname, first_tid, msg_id, &msg, true);
+        #[cfg(test)] let _ = msg_id;
+        true
+    }
+    pub fn sweep_unseen_external_inboxes(self: &Arc<Self>) -> usize {
+        let ts = now();
+        for a in self.db.all("select id from agents where (role='external' or kind='claude') and status='idle' and coalesce(updated,at,0)>=? and coalesce(updated,at,0)<=? order by id desc limit 12", args!(ts - 1_800_000, ts - 60_000)) {
+            if let Some(aid) = a["id"].as_i64().filter(|&id| id > 0 && !self.is_external_recently_active(id, 60_000)) { let _ = self.maybe_nudge_abandoned_external_tasks(aid); }
+        }
+        self.wake_external_candidates(15_000, 30, false).0
+    }
     pub fn retry_pending_external_wakes(self: &Arc<Self>) -> Value { let (w, f) = self.wake_external_candidates(0, 0, true); json!({"ok": true, "woken": w, "pending": f}) }
 
     pub(super) fn record_created_approval(&self, agent: i64, id: &str) {

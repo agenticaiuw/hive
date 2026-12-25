@@ -1062,3 +1062,27 @@ fn task_log_exposes_queued_vs_read_delivery_receipts_for_owner_messages() {
     assert_eq!(after["log"].as_array().unwrap().iter().find(|r| r["text"] == "Queued message").unwrap()["delivery"], json!("read"));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn external_waiting_on_and_idle_abandoned_task_guards() {
+    let state = std::env::temp_dir().join(format!("hive-ext-abandoned-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let sess = "antigravity:sess-guard";
+    let (t1, t2) = (hive.add_task(0, &json!({"title":"Fix glyph averaging","mode":"external","agent":sess})), hive.add_task(0, &json!({"title":"Benchmark SSR rewrite","mode":"external","agent":sess})));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(t1)).unwrap()["agent_id"].as_i64().unwrap();
+    let (t_dep, t_own) = (hive.add_task(0, &json!({"title":"Donations UX","mode":"external","agent":sess,"depends_on":[t1]})), hive.add_task(0, &json!({"title":"Owner review","mode":"external","agent":sess,"assignee":"owner"})));
+    hive.reconcile_statuses();
+    assert_eq!((s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str(), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64(), crate::db::ops::session_tasks(&hive, sess, true).iter().find(|t| t["id"] == t_own).unwrap()["assignee"].as_str()), ("working", Some(t2), Some("owner")));
+    hive.end_task(t2, &json!({"done":false,"why":"Review","need":"Approve"})).unwrap(); hive.reconcile_statuses();
+    assert_eq!((s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str(), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64()), ("working", Some(t1)));
+    hive.db.run("update tasks set status='open' where id=?", args!(t2)); hive.external_idle(aid);
+    let nudges = hive.db.all("select text from messages where to_agent=? and kind='inbox' and seen=0", args!(aid));
+    assert!(nudges.len() == 1 && s(&nudges[0]["text"]).contains("PARALLEL SUBAGENT COMMAND") && s(&nudges[0]["text"]).contains(&format!("#{t1}")) && s(&nudges[0]["text"]).contains(&format!("#{t2}")) && !s(&nudges[0]["text"]).contains(&format!("#{t_dep}")) && !s(&nudges[0]["text"]).contains(&format!("#{t_own}")));
+    hive.db.run("update messages set seen=1 where to_agent=?", args!(aid)); assert!(!hive.maybe_nudge_abandoned_external_tasks(aid));
+    let c1 = hive.add_task(0, &json!({"title":"Human only","mode":"external","agent":"antigravity:sess-clean","assignee":"owner"}));
+    let aid2 = hive.db.get("select agent_id from tasks where id=?", args!(c1)).unwrap()["agent_id"].as_i64().unwrap();
+    let _c2 = hive.add_task(0, &json!({"title":"Wait dep","mode":"external","agent":"antigravity:sess-clean","depends_on":[c1]}));
+    hive.external_idle(aid2); assert!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid2)).is_empty());
+    std::fs::remove_dir_all(state).ok();
+}
