@@ -1,4 +1,4 @@
-//! Task timing estimate calibration, execution timeline, and dependency graph analytics.
+//! Task timing estimate calibration, active vs human-wait time decomposition, execution timeline, and dependency graph analytics.
 use crate::{db::now, hive::Hive};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
@@ -7,6 +7,27 @@ use std::fmt::Write as _;
 
 const DAY_MS: i64 = 86_400_000;
 const COLS: &str = "id,coalesce(project,'') as project,coalesce(title,'') as title,coalesce(status,'open') as status,coalesce(assignee,'agent') as assignee,coalesce(mode,'worker') as mode,coalesce(estimated_mins,0) as estimated_mins,coalesce(started_at,0) as started_at,coalesce(completed_at,0) as completed_at,coalesce(at,0) as at,coalesce(updated,0) as updated,coalesce(depends_on,0) as depends_on,coalesce(depends_on_json,'') as depends_on_json,coalesce(follows_up_id,0) as follows_up_id";
+const TIMING_WHO_SQL: &str = "('needs you','owner','agent','done','progress','tool-item','command','hive','handoff')";
+
+/// Decomposed task duration separating true agent active time from human/dependency wait time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TaskDuration {
+    pub started_at: i64,
+    pub ended_at: i64,
+    pub wall_ms: i64,
+    pub human_wait_ms: i64,
+    pub active_ms: i64,
+    pub in_human_wait: bool,
+}
+
+impl TaskDuration {
+    pub fn wall_secs(self) -> i64 { self.wall_ms / 1000 }
+    pub fn active_secs(self) -> i64 { self.active_ms / 1000 }
+    pub fn human_wait_secs(self) -> i64 { self.human_wait_ms / 1000 }
+    pub fn wall_mins(self) -> f64 { rnd(self.wall_ms as f64 / 60_000.0, 100.0) }
+    pub fn active_mins(self) -> f64 { rnd(self.active_ms as f64 / 60_000.0, 100.0) }
+    pub fn human_wait_mins(self) -> f64 { rnd(self.human_wait_ms as f64 / 60_000.0, 100.0) }
+}
 
 fn rnd(v: f64, k: f64) -> f64 { (v * k).round() / k }
 fn role_of(raw: &str) -> &'static str { if raw.trim().eq_ignore_ascii_case("owner") { "owner" } else { "agent" } }
@@ -14,26 +35,148 @@ fn dur(m: f64) -> String { if m >= 60.0 { format!("{:.1}h", m / 60.0) } else if 
 fn rel(ts: i64, now_ms: i64) -> String { let dm = (now_ms - ts).max(0) / 60_000; if dm < 2 { "now".into() } else if dm < 60 { format!("{dm}m ago") } else if dm < 1440 { format!("{}h ago", dm / 60) } else { format!("{}d ago", dm / 1440) } }
 fn median(vals: &[f64]) -> f64 { if vals.is_empty() { return 1.0; } let mut v = vals.to_vec(); v.sort_by(|a, b| a.total_cmp(b)); let m = v.len() / 2; if v.len().is_multiple_of(2) { (v[m - 1] + v[m]) / 2.0 } else { v[m] } }
 fn esc(raw: &str) -> String { raw.chars().fold(String::with_capacity(raw.len()), |mut o, c| { match c { '&' => o.push_str("&amp;"), '<' => o.push_str("&lt;"), '>' => o.push_str("&gt;"), '"' => o.push_str("&quot;"), '\'' => o.push_str("&#39;"), '\u{00B7}' => o.push('-'), _ => o.push(c) } o }) }
-fn timing(r: &Value, ts: i64) -> (i64, i64, f64) { let (st, s0, d0) = (s(&r["status"]), r["started_at"].as_i64().unwrap_or(0), r["completed_at"].as_i64().unwrap_or(0)); if s0 <= 0 { return (0, 0, 0.0); } let end = if d0 > s0 { d0 } else if st == "done" { r["updated"].as_i64().unwrap_or(ts).max(s0) } else { ts.max(s0) }; (s0, end, rnd((end - s0).max(0) as f64 / 60_000.0, 100.0)) }
+
+pub fn is_wait_progress_text(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low.starts_with("[blocked]") || low.starts_with("[needs]") || low.starts_with("waiting on ") || low.starts_with("waiting for approval") || low.starts_with("waiting for owner")
+}
+fn is_pause_hive(text: &str) -> bool { text.trim().eq_ignore_ascii_case("Paused by owner.") }
+fn is_resume_hive(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    low == "resumed by owner." || low.contains("unblocked") || low.starts_with("switched to ") || low.starts_with("scheduled time arrived")
+}
+
+/// Returns true when active work time exceeds 2x the estimate and meets the minimum active threshold.
+pub fn is_overrun(estimated_mins: i64, active_mins: f64, min_active_mins: f64) -> bool {
+    estimated_mins > 0 && active_mins >= min_active_mins && active_mins > (estimated_mins as f64) * 2.0
+}
+
+/// Computes active milliseconds inside `[a, b]` after subtracting overlap with human-wait intervals.
+pub fn active_span_between(a: i64, b: i64, waits: &[(i64, i64)]) -> i64 {
+    if b <= a { return 0; }
+    let mut overlap = 0i64;
+    for &(ws, we) in waits {
+        let (lo, hi) = (a.max(ws), b.min(we));
+        if hi > lo { overlap += hi - lo; }
+    }
+    (b - a - overlap).max(0)
+}
+
+/// Decomposes wall clock duration into `(TaskDuration, human_wait_intervals)` from chronological `(at, who, text)` logs.
+pub fn compute_duration_and_waits(status: &str, started_at: i64, completed_at: i64, updated: i64, now_ms: i64, logs: &[(i64, String, String)]) -> (TaskDuration, Vec<(i64, i64)>) {
+    if started_at <= 0 { return (TaskDuration::default(), Vec::new()); }
+    let end_ms = if completed_at > started_at { completed_at } else if status == "done" { updated.max(started_at) } else { now_ms.max(started_at) };
+    let wall_ms = (end_ms - started_at).max(0);
+    if wall_ms == 0 {
+        return (TaskDuration { started_at, ended_at: end_ms, wall_ms: 0, human_wait_ms: 0, active_ms: 0, in_human_wait: matches!(status, "needs" | "waiting_on") }, Vec::new());
+    }
+    let (mut wait_start, mut waits, mut last_active_at, mut had_log) = (None::<i64>, Vec::<(i64, i64)>::new(), started_at, false);
+    for (raw_at, who, text) in logs {
+        if *raw_at > end_ms { continue; }
+        let t = (*raw_at).max(started_at);
+        had_log = true;
+        let w = who.as_str();
+        let enters_wait = w == "needs you" || (w == "hive" && is_pause_hive(text)) || (w == "progress" && is_wait_progress_text(text));
+        if enters_wait {
+            if wait_start.is_none() { wait_start = Some(t); }
+            continue;
+        }
+        let resumes_work = matches!(w, "owner" | "agent" | "done" | "progress" | "tool-item" | "command" | "handoff") || (w == "hive" && is_resume_hive(text));
+        if resumes_work {
+            if let Some(ws) = wait_start.take() {
+                if t > ws { waits.push((ws, t)); }
+            }
+            if t > last_active_at { last_active_at = t; }
+        }
+    }
+    let mut in_human_wait = matches!(status, "needs" | "waiting_on");
+    if let Some(ws) = wait_start {
+        let close_at = if status == "working" && updated > ws && updated < end_ms { updated } else { if status != "done" { in_human_wait = true; } end_ms };
+        if close_at > ws { waits.push((ws, close_at)); }
+    } else if matches!(status, "needs" | "waiting_on") {
+        let tail_start = if updated >= started_at && updated <= end_ms { updated.max(last_active_at) } else if had_log { last_active_at } else { started_at };
+        if end_ms > tail_start { waits.push((tail_start, end_ms)); }
+    }
+    let human_wait_ms: i64 = waits.iter().map(|(a, b)| (b - a).max(0)).sum::<i64>().clamp(0, wall_ms);
+    let active_ms = (wall_ms - human_wait_ms).max(0);
+    (TaskDuration { started_at, ended_at: end_ms, wall_ms, human_wait_ms, active_ms, in_human_wait }, waits)
+}
+
+fn fetch_timing_logs_batch(hive: &Hive, task_ids: &[i64]) -> HashMap<i64, Vec<(i64, String, String)>> {
+    let mut by_task: HashMap<i64, Vec<(i64, String, String)>> = HashMap::new();
+    let mut unique: Vec<i64> = task_ids.iter().copied().filter(|&id| id > 0).collect();
+    unique.sort_unstable(); unique.dedup();
+    for chunk in unique.chunks(200) {
+        let in_list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let sql = format!("select task_id, at, who, substr(coalesce(text,''),1,120) as text from log where task_id in ({in_list}) and who in {TIMING_WHO_SQL} order by task_id asc, at asc, id asc");
+        for r in hive.db.all(&sql, &[]) {
+            let tid = r["task_id"].as_i64().unwrap_or(0);
+            if tid > 0 { by_task.entry(tid).or_default().push((r["at"].as_i64().unwrap_or(0), s(&r["who"]), s(&r["text"]))); }
+        }
+    }
+    by_task
+}
+
+/// Batch-computes `(TaskDuration, human_wait_intervals)` for a slice of task rows without N+1 queries.
+pub fn task_durations_with_waits_batch(hive: &Hive, tasks: &[Value], now_ms: i64) -> HashMap<i64, (TaskDuration, Vec<(i64, i64)>)> {
+    let ids: Vec<i64> = tasks.iter().filter(|r| r["started_at"].as_i64().unwrap_or(0) > 0).filter_map(|r| r["id"].as_i64()).collect();
+    let logs = fetch_timing_logs_batch(hive, &ids);
+    let mut out = HashMap::with_capacity(tasks.len());
+    for r in tasks {
+        let tid = r["id"].as_i64().unwrap_or(0);
+        if tid <= 0 { continue; }
+        let res = compute_duration_and_waits(&s(&r["status"]), r["started_at"].as_i64().unwrap_or(0), r["completed_at"].as_i64().unwrap_or(0), r["updated"].as_i64().unwrap_or(0), now_ms, logs.get(&tid).map(Vec::as_slice).unwrap_or(&[]));
+        out.insert(tid, res);
+    }
+    out
+}
+
+/// Batch-computes decomposed `TaskDuration` for a slice of task rows.
+pub fn task_durations_batch(hive: &Hive, tasks: &[Value], now_ms: i64) -> HashMap<i64, TaskDuration> {
+    task_durations_with_waits_batch(hive, tasks, now_ms).into_iter().map(|(k, (d, _))| (k, d)).collect()
+}
+
+/// Computes decomposed `TaskDuration` for a single task row.
+pub fn task_duration(hive: &Hive, task: &Value, now_ms: i64) -> TaskDuration {
+    let tid = task["id"].as_i64().unwrap_or(0);
+    let s0 = task["started_at"].as_i64().unwrap_or(0);
+    if tid <= 0 || s0 <= 0 { return TaskDuration::default(); }
+    let logs = fetch_timing_logs_batch(hive, &[tid]);
+    compute_duration_and_waits(&s(&task["status"]), s0, task["completed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0), now_ms, logs.get(&tid).map(Vec::as_slice).unwrap_or(&[])).0
+}
+
+fn recent_done_rows(hive: &Hive, estimated_only: bool) -> Vec<Value> {
+    let est_cond = if estimated_only { "and coalesce(estimated_mins,0)>0 " } else { "" };
+    hive.db.all(
+        &format!("select id,coalesce(project,'') as project,coalesce(status,'done') as status,coalesce(estimated_mins,0) as estimated_mins,coalesce(started_at,0) as started_at,coalesce(completed_at,0) as completed_at,coalesce(updated,0) as updated from tasks where status='done' and coalesce(quote,'')!='Imported session' {est_cond}and coalesce(started_at,0)>0 and coalesce(completed_at,0)>coalesce(started_at,0) and coalesce(completed_at,0)>=? order by completed_at desc limit 1000"),
+        args!(now().saturating_sub(30 * DAY_MS)),
+    )
+}
 fn recent_ratios(hive: &Hive, project: &str) -> Vec<f64> {
-    let (proj, mut all_r, mut proj_r) = (project.trim(), Vec::new(), Vec::new());
-    for r in hive.db.all("select coalesce(project,'') as p,coalesce(estimated_mins,0) as e,coalesce(started_at,0) as s,coalesce(completed_at,0) as c from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(estimated_mins,0)>0 and coalesce(started_at,0)>0 and coalesce(completed_at,0)>coalesce(started_at,0) and coalesce(completed_at,0)>=? order by completed_at desc limit 1000", args!(now().saturating_sub(30 * DAY_MS))) {
-        let (e, a) = (r["e"].as_i64().unwrap_or(0) as f64, (r["c"].as_i64().unwrap_or(0) - r["s"].as_i64().unwrap_or(0)) as f64 / 60_000.0);
-        if e > 0.0 && a > 0.0 { all_r.push(a / e); if !proj.is_empty() && s(&r["p"]).trim().eq_ignore_ascii_case(proj) { proj_r.push(a / e); } }
+    let (proj, rows, ts) = (project.trim(), recent_done_rows(hive, true), now());
+    let durs = task_durations_batch(hive, &rows, ts);
+    let (mut all_r, mut proj_r) = (Vec::new(), Vec::new());
+    for r in &rows {
+        let (tid, e) = (r["id"].as_i64().unwrap_or(0), r["estimated_mins"].as_i64().unwrap_or(0) as f64);
+        let a = durs.get(&tid).map(|d| d.active_ms as f64 / 60_000.0).unwrap_or(0.0);
+        if e > 0.0 && a > 0.0 { all_r.push(a / e); if !proj.is_empty() && s(&r["project"]).trim().eq_ignore_ascii_case(proj) { proj_r.push(a / e); } }
     }
     if proj_r.len() >= 3 { proj_r } else { all_r }
 }
 fn hint_for(n: usize, med: f64) -> String { if n < 3 { String::new() } else if med >= 1.15 { format!("Recent tasks averaged {med:.2}x estimated duration — scale estimates up accordingly.") } else if med <= 0.85 { format!("Recent tasks averaged {med:.2}x estimated duration — tighten estimates accordingly.") } else { format!("Recent tasks averaged {med:.2}x estimated duration — current estimation pace is well calibrated.") } }
 
-/// Returns the project's recent 30-day median completed task duration (clamped 3..=120 mins),
-/// falling back to the global 30-day median, or 10 mins when no completed history exists.
+/// Returns the project's recent 30-day median active completed task duration (clamped 3..=120 mins),
+/// excluding human-wait time, falling back to the global 30-day median or 10 mins.
 pub fn default_estimate_mins(hive: &Hive, project: &str) -> i64 {
-    let (proj, mut all_d, mut proj_d) = (project.trim(), Vec::new(), Vec::new());
-    for r in hive.db.all("select coalesce(project,'') as p,coalesce(started_at,0) as s,coalesce(completed_at,0) as c from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(started_at,0)>0 and coalesce(completed_at,0)>coalesce(started_at,0) and coalesce(completed_at,0)>=? order by completed_at desc limit 1000", args!(now().saturating_sub(30 * DAY_MS))) {
-        let mins = (r["c"].as_i64().unwrap_or(0) - r["s"].as_i64().unwrap_or(0)) as f64 / 60_000.0;
+    let (proj, rows, ts) = (project.trim(), recent_done_rows(hive, false), now());
+    let durs = task_durations_batch(hive, &rows, ts);
+    let (mut all_d, mut proj_d) = (Vec::new(), Vec::new());
+    for r in &rows {
+        let tid = r["id"].as_i64().unwrap_or(0);
+        let mins = durs.get(&tid).map(|d| d.active_ms as f64 / 60_000.0).unwrap_or(0.0);
         if mins > 0.0 {
             all_d.push(mins);
-            if !proj.is_empty() && s(&r["p"]).trim().eq_ignore_ascii_case(proj) { proj_d.push(mins); }
+            if !proj.is_empty() && s(&r["project"]).trim().eq_ignore_ascii_case(proj) { proj_d.push(mins); }
         }
     }
     let pick = if !proj_d.is_empty() { &proj_d } else { &all_d };
@@ -44,26 +187,29 @@ pub fn calibrate_estimate_mins(hive: &Hive, project: &str, raw_est_mins: i64) ->
 /// Returns a calibration guidance hint when >= 3 completed estimated samples exist for this project or globally.
 pub fn calibration_hint(hive: &Hive, project: &str) -> Option<String> { let r = recent_ratios(hive, project); let h = hint_for(r.len(), rnd(median(&r).clamp(0.25, 4.0), 100.0)); (!h.is_empty()).then_some(h) }
 
-/// Builds estimate calibration, execution timeline, and task dependency DAG analytics.
+/// Builds active-time estimate calibration, execution timeline, and task dependency DAG analytics.
 pub fn build_analytics(hive: &Hive, days: i64, project_filter: &str) -> Value {
     let (ts, window_days, pf) = (now(), if days <= 0 { 30 } else { days.clamp(1, 365) }, project_filter.trim());
     let (cutoff, base) = (ts.saturating_sub(window_days.saturating_mul(DAY_MS)), format!("select {COLS} from tasks where coalesce(status,'')!='dropped' and coalesce(quote,'')!='Imported session'"));
     let rows = hive.db.all(&format!("{base} and (status!='done' or coalesce(completed_at,0)>=? or coalesce(updated,0)>=? or coalesce(started_at,0)>=?) and (?='' or lower(trim(coalesce(project,'')))=lower(?)) order by id asc limit 1000"), args!(cutoff, cutoff, cutoff, pf, pf));
-    let (mut ratios, mut abs_err, mut w25) = (Vec::new(), 0.0f64, 0usize);
+    let mut durs = task_durations_batch(hive, &rows, ts);
+    let (mut ratios, mut abs_err, mut w25, mut excl_wait_ms) = (Vec::new(), 0.0f64, 0usize, 0i64);
     let mut groups: BTreeMap<String, (String, Vec<f64>, f64, f64)> = BTreeMap::new();
     let (mut tl_rows, mut by_id, mut keep) = (Vec::new(), HashMap::new(), BTreeSet::new());
     for r in rows {
         let (tid, st, proj, est, s0, c0) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]), s(&r["project"]).trim().to_string(), r["estimated_mins"].as_i64().unwrap_or(0), r["started_at"].as_i64().unwrap_or(0), r["completed_at"].as_i64().unwrap_or(0));
         if tid <= 0 { continue; }
-        if st == "done" && est > 0 && s0 > 0 && c0 > s0 && c0 >= cutoff {
-            let (ef, af) = (est as f64, (c0 - s0) as f64 / 60_000.0);
+        let d = durs.get(&tid).copied().unwrap_or_default();
+        if st == "done" && est > 0 && s0 > 0 && c0 > s0 && c0 >= cutoff && d.active_ms > 0 {
+            let (ef, af) = (est as f64, d.active_ms as f64 / 60_000.0);
+            excl_wait_ms += d.human_wait_ms;
             ratios.push(af / ef); abs_err += (af - ef).abs(); if (af - ef).abs() <= ef * 0.25 + 1e-9 { w25 += 1; }
             let g = groups.entry(proj.to_ascii_lowercase()).or_insert_with(|| (proj.clone(), Vec::new(), 0.0, 0.0));
             g.1.push(af / ef); g.2 += ef; g.3 += af;
         }
         if s0 > 0 && (c0 >= cutoff || (c0 == 0 && (s0 >= cutoff || st != "done"))) {
-            let (_, end, act) = timing(&r, ts);
-            tl_rows.push((s0, tid, json!({"id": tid, "title": s(&r["title"]), "project": proj, "assignee": role_of(&s(&r["assignee"])), "status": st, "started_at": s0, "completed_at": end, "estimated_mins": est, "actual_mins": act, "ratio": if est > 0 { json!(rnd(act / est as f64, 100.0)) } else { Value::Null }})));
+            let act = d.active_mins();
+            tl_rows.push((s0, tid, json!({"id": tid, "title": s(&r["title"]), "project": proj, "assignee": role_of(&s(&r["assignee"])), "status": st, "started_at": s0, "completed_at": d.ended_at, "estimated_mins": est, "actual_mins": act, "active_mins": act, "active_secs": d.active_secs(), "human_wait_mins": d.human_wait_mins(), "human_wait_secs": d.human_wait_secs(), "wall_mins": d.wall_mins(), "wall_secs": d.wall_secs(), "ratio": if est > 0 { json!(rnd(act / est as f64, 100.0)) } else { Value::Null }})));
         }
         if st != "done" || c0 >= cutoff || r["updated"].as_i64().unwrap_or(0) >= cutoff { if st != "done" && role_of(&s(&r["assignee"])) == "owner" { keep.insert(tid); } by_id.insert(tid, r); }
     }
@@ -80,11 +226,13 @@ pub fn build_analytics(hive: &Hive, days: i64, project_filter: &str) -> Value {
         let fu = row["follows_up_id"].as_i64().unwrap_or(0);
         if fu > 0 && fu != tid && seen.insert((fu, tid)) { if !by_id.contains_key(&fu) { missing.push(fu); } edges.push((fu, tid, "follows_up")); }
     }
-    for mid in missing { if let Entry::Vacant(e) = by_id.entry(mid) { if let Some(r) = hive.db.get(&format!("{base} and id=?"), args!(mid)) { e.insert(r); } } }
+    let mut extra_rows = Vec::new();
+    for mid in missing { if let Entry::Vacant(e) = by_id.entry(mid) { if let Some(r) = hive.db.get(&format!("{base} and id=?"), args!(mid)) { extra_rows.push(r.clone()); e.insert(r); } } }
+    if !extra_rows.is_empty() { durs.extend(task_durations_batch(hive, &extra_rows, ts)); }
     edges.retain(|&(u, v, _)| by_id.contains_key(&u) && by_id.contains_key(&v)); edges.sort_unstable_by_key(|&(u, v, _)| (u, v));
     for &(u, v, _) in &edges { keep.insert(u); keep.insert(v); }
-    let nodes: Vec<Value> = keep.into_iter().filter_map(|id| by_id.get(&id).map(|r| json!({"id": id, "title": s(&r["title"]), "project": s(&r["project"]), "status": s(&r["status"]), "assignee": role_of(&s(&r["assignee"])), "estimated_mins": r["estimated_mins"].as_i64().unwrap_or(0), "actual_mins": timing(r, ts).2}))).collect();
-    json!({"window_days": window_days, "project_filter": pf, "generated_at": ts, "calibration": {"sample_count": n, "median_ratio": med, "mean_abs_error_mins": if n > 0 { rnd(abs_err / n as f64, 10.0) } else { 0.0 }, "within_25pct_rate": if n > 0 { rnd(w25 as f64 / n as f64, 1000.0) } else { 0.0 }, "by_project": by_project, "calibration_prompt_hint": hint_for(n, med)}, "timeline": timeline, "graph": {"nodes": nodes, "edges": edges.into_iter().map(|(from, to, kind)| json!({"from": from, "to": to, "kind": kind})).collect::<Vec<_>>()}})
+    let nodes: Vec<Value> = keep.into_iter().filter_map(|id| by_id.get(&id).map(|r| { let d = durs.get(&id).copied().unwrap_or_default(); json!({"id": id, "title": s(&r["title"]), "project": s(&r["project"]), "status": s(&r["status"]), "assignee": role_of(&s(&r["assignee"])), "estimated_mins": r["estimated_mins"].as_i64().unwrap_or(0), "actual_mins": d.active_mins(), "active_mins": d.active_mins(), "active_secs": d.active_secs(), "human_wait_mins": d.human_wait_mins(), "human_wait_secs": d.human_wait_secs()}) })).collect();
+    json!({"window_days": window_days, "project_filter": pf, "generated_at": ts, "calibration": {"sample_count": n, "median_ratio": med, "mean_abs_error_mins": if n > 0 { rnd(abs_err / n as f64, 10.0) } else { 0.0 }, "within_25pct_rate": if n > 0 { rnd(w25 as f64 / n as f64, 1000.0) } else { 0.0 }, "excluded_human_wait_mins": rnd(excl_wait_ms as f64 / 60_000.0, 10.0), "by_project": by_project, "calibration_prompt_hint": hint_for(n, med)}, "timeline": timeline, "graph": {"nodes": nodes, "edges": edges.into_iter().map(|(from, to, kind)| json!({"from": from, "to": to, "kind": kind})).collect::<Vec<_>>()}})
 }
 
 fn push_bar(o: &mut String, tid: i64, title: &str, extra: &str, (est, act, mv, rat): (f64, f64, f64, f64)) {
@@ -121,10 +269,11 @@ fn render_tl(tl: &[Value], now_ms: i64) -> String {
         for (_, tr) in tracks {
             o.push_str(r#"<div class="lt">"#);
             for it in tr {
-                let (id, title, proj, st, est, act, sa, ca) = (it["id"].as_i64().unwrap_or(0), s(&it["title"]), s(&it["project"]), s(&it["status"]), it["estimated_mins"].as_i64().unwrap_or(0), it["actual_mins"].as_f64().unwrap_or(0.0), it["started_at"].as_i64().unwrap_or(s_min), it["completed_at"].as_i64().unwrap_or(e_max));
+                let (id, title, proj, st, est, act, hw, sa, ca) = (it["id"].as_i64().unwrap_or(0), s(&it["title"]), s(&it["project"]), s(&it["status"]), it["estimated_mins"].as_i64().unwrap_or(0), it["actual_mins"].as_f64().unwrap_or(0.0), it["human_wait_mins"].as_f64().unwrap_or(0.0), it["started_at"].as_i64().unwrap_or(s_min), it["completed_at"].as_i64().unwrap_or(e_max));
                 let left = ((sa - s_min).max(0) as f64 / span * 100.0).clamp(0.0, 98.5); let width = ((ca - sa).max(0) as f64 / span * 100.0).clamp(1.5, 100.0).min(100.0 - left);
                 let es = if est > 0 { format!("est {est}m ({:.2}x)", it["ratio"].as_f64().unwrap_or(act / est as f64)) } else { "unestimated".into() };
-                let tip = esc(&format!("{} | {} | {role} ({st}) | actual {} | {es}", title.trim(), if proj.is_empty() { "General" } else { proj.as_str() }, dur(act)));
+                let wait_note = if hw >= 0.5 { format!(" (excl. {} human wait)", dur(hw)) } else { String::new() };
+                let tip = esc(&format!("{} | {} | {role} ({st}) | active {}{wait_note} | {es}", title.trim(), if proj.is_empty() { "General" } else { proj.as_str() }, dur(act)));
                 let _ = write!(o, r#"<div class="blk {role}{}" data-id="{id}" style="left:{left:.2}%;width:{width:.2}%" data-tip="{tip}" title="{tip}">{}</div>"#, if st != "done" { " live" } else { "" }, if width >= 7.0 { esc(&short(title.trim(), 22)) } else { String::new() });
             }
             o.push_str("</div>");
