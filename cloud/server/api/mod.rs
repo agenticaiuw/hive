@@ -590,9 +590,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
             let subagents = task_subagents(hive, task.as_ref(), &sub_rows, &nodes);
+            let min_unseen_at = if aid > 0 { hive.db.get("select min(at) as ma from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).and_then(|r| r["ma"].as_i64()).unwrap_or(0) } else { 0 };
+            let is_ext_task = task.as_ref().is_some_and(|t| s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
             for row in &mut log {
                 let w = s(&row["who"]);
-                if w == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } }
+                if w == "owner" && aid > 0 {
+                    if min_unseen_at > 0 && row["at"].as_i64().unwrap_or(0) >= min_unseen_at.saturating_sub(2_000) { row["delivery"] = json!("queued"); }
+                    else if is_ext_task { row["delivery"] = json!("read"); }
+                } else if w == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } }
                 else if !all && matches!(w.as_str(), "session input" | "model input") {
                     let t = s(&row["text"]);
                     if t.chars().nth(2000).is_some() {
@@ -1349,7 +1354,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     }
                 }
             }
-            Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status from tasks where agent_id=? and status in ('working','needs','waiting_on')", args!(aid))}))
+            Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status,coalesce(assignee,'agent') as assignee from tasks where agent_id=? and status in ('open','working','idle','needs','waiting_on')", args!(aid))}))
         }
         ("GET", ["api", "device", "tools"]) => Res::json(&hive.device_tools()),
         ("POST", ["api", "device", "call"]) => match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {

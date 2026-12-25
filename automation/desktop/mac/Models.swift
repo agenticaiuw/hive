@@ -44,7 +44,7 @@ struct ChatEntry: Identifiable, Equatable {
     var stepKind = "", stepBadge = "", stepInput = "", stepOutput = ""
     var stepAdded = 0, stepRemoved = 0
     var originTask = 0, truncated = false
-    var at: Int64 = 0
+    var at: Int64 = 0, delivery = ""
     var inputLabel: String? {
         switch who {
         case "session input": return "Agent instructions"

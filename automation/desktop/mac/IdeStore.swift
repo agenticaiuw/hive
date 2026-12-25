@@ -986,7 +986,7 @@ final class IdeStore: ObservableObject {
     func applyLog(target: Int?, folder: String) {
         var next = Self.entries(rawRows, inTask: target != nil)
         let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
-        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000))) }
+        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000), delivery: p.sent ? "queued" : "sending")) }
         if next != log { log = next }
         let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
         if newest != latestRowId { latestRowId = newest }
@@ -1224,7 +1224,7 @@ final class IdeStore: ObservableObject {
                 guard selectedChat == target && chatFolder == folder && !direct else { return }
                 var next = built
                 let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
-                for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000))) }
+                for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000), delivery: p.sent ? "queued" : "sending")) }
                 if next != log { log = next }
                 let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
                 if newest != latestRowId { latestRowId = newest }
@@ -1392,7 +1392,7 @@ final class IdeStore: ObservableObject {
                 }
             }
             guard ["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) else {
-                var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0)
+                var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0, delivery: row["delivery"] as? String ?? "")
                 if e.inputLabel != nil { e.text = raw }
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "

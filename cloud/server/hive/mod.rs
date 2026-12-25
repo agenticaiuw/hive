@@ -1076,7 +1076,10 @@ impl Hive {
         let agent_row = self.db.get("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
             .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
-        if cli == "agy" && aid > 0 && saved_thread.is_empty() && self.is_external_recently_active(aid, 90_000) { return Err("busy"); }
+        if cli == "agy" && aid > 0 && saved_thread.is_empty() && self.is_external_recently_active(aid, 90_000) {
+            self.mark_mac_inbox_dirty(sid);
+            return Err("busy");
+        }
         let unseen = if aid > 0 { self.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc limit 12", args!(aid)) } else { Vec::new() };
         let delivered_ids: Vec<i64> = if unseen.is_empty() { vec![msg_id] } else { unseen.iter().filter_map(|r| r["id"].as_i64()).collect() };
         let combined_msgs: Vec<String> = if unseen.is_empty() { vec![msg.to_string()] } else { unseen.iter().map(|r| s(&r["text"])).filter(|t| !t.trim().is_empty()).collect() };
@@ -1156,12 +1159,21 @@ impl Hive {
         true
     }
 
+    pub(crate) fn mark_mac_inbox_dirty(self: &Arc<Self>, sid: &str) {
+        let sid = sid.trim();
+        if sid.is_empty() || cfg!(test) { return; }
+        let Some(node) = self.db.all("select id, kind, name, seen, tools from nodes where kind='mac' order by seen desc limit 4", &[]).into_iter().find(node_online) else { return };
+        let py = "import json,os,sys,time; p,s=os.path.expanduser(sys.argv[1]),sys.argv[2]; os.makedirs(os.path.dirname(p),exist_ok=True); d={}\ntry: d=json.load(open(p))\nexcept Exception: pass\nd[s]=max(int(time.time()*1000),int(d.get(s,0))+1); tmp=p+'.tmp'; open(tmp,'w').write(json.dumps(d)); os.replace(tmp,p)";
+        let cmd = format!("command -v python3 >/dev/null 2>&1 && python3 -c {} '~/.config/hive/inbox-dirty.json' {}", Self::shell_quote(py), Self::shell_quote(sid));
+        let _ = self.call_node(&node, "mac_shell", &json!({"command": cmd, "timeout": 8}), 0, 10);
+    }
+
     #[cfg(not(test))]
     pub(crate) fn schedule_external_resume(self: &Arc<Self>, agent_name: &str, task_id: i64, msg_id: i64, msg: &str, was_idle: bool) {
         if Self::cli_resume_args(agent_name, msg).is_none() { return; }
         let (me, name, text) = (self.clone(), agent_name.to_string(), msg.to_string());
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(if was_idle { 800 } else { 6_000 }));
+            std::thread::sleep(Duration::from_millis(if was_idle { 800 } else { 1_000 }));
             if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
                 if !matches!(reason, "already_seen" | "busy") && (was_idle || matches!(reason, "agy_not_signed_in" | "cli_missing")) { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
             }

@@ -1035,3 +1035,30 @@ fn browser_open_prefers_active_task_over_newer_done_task_and_type_password_rejec
     assert!(err_null_uncached.contains("empty/null result") && !err_null_uncached.contains("Typed saved login"));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn task_log_exposes_queued_vs_read_delivery_receipts_for_owner_messages() {
+    let state = std::env::temp_dir().join(format!("hive-owner-receipts-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-rcpt','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Receipt test','hi','[]','normal','working',?,'external',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'owner','Earlier message')", args!(aid, tid, ts - 10_000));
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'owner','Queued message')", args!(aid, tid, ts));
+    let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Queued message',0)", args!(ts, aid, tid));
+    let tok = "t".repeat(48);
+    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), ts));
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
+    let req = |p: &str| crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() });
+    let before: Value = serde_json::from_slice(&req(&format!("/api/tasks/{tid}")).body).unwrap();
+    let rows = before["log"].as_array().unwrap();
+    assert_eq!(rows.iter().find(|r| r["text"] == "Earlier message").unwrap()["delivery"], json!("read"));
+    assert_eq!(rows.iter().find(|r| r["text"] == "Queued message").unwrap()["delivery"], json!("queued"));
+    hive.db.run("update messages set seen=1 where id=?", args!(mid));
+    let after: Value = serde_json::from_slice(&req(&format!("/api/tasks/{tid}")).body).unwrap();
+    assert_eq!(after["log"].as_array().unwrap().iter().find(|r| r["text"] == "Queued message").unwrap()["delivery"], json!("read"));
+    std::fs::remove_dir_all(state).ok();
+}

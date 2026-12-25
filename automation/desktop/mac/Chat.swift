@@ -1032,9 +1032,12 @@ struct MessageView: View, Equatable {
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18))
                     .frame(maxWidth: 560, alignment: .trailing)
-                let ts = Prose.formatTimestamp(e.at)
-                if !ts.isEmpty {
-                    Text(ts).font(inter(10.5)).foregroundStyle(Ink.faint).padding(.trailing, 6)
+                let ts = Prose.formatTimestamp(e.at), dlv = e.delivery == "queued" ? "Queued (agent busy)" : (e.delivery == "sending" ? "Sending…" : (e.delivery == "read" ? "Read" : ""))
+                if !ts.isEmpty || !dlv.isEmpty {
+                    HStack(spacing: 6) {
+                        if !dlv.isEmpty { Text(dlv).font(inter(10.5, e.delivery == "queued" ? .medium : .regular)).foregroundStyle(e.delivery == "queued" ? Ink.honey : Ink.faint) }
+                        if !ts.isEmpty { Text(ts).font(inter(10.5)).foregroundStyle(Ink.faint) }
+                    }.padding(.trailing, 6)
                 }
             }.frame(maxWidth: .infinity, alignment: .trailing)
         } else {

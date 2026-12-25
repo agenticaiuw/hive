@@ -222,6 +222,16 @@ fn main() {
         }
         Some("detect") => println!("{}", connect::detect_json()),
         Some("doctor") => println!("{}", status::doctor_json()),
+        Some("wait-inbox") => {
+            let sid = args.get(1).map(|s| s.trim()).unwrap_or("");
+            if sid.is_empty() { fail("usage: hive wait-inbox <session-id> [--timeout <secs>]".into()); }
+            let timeout = args.windows(2).find(|w| w[0] == "--timeout").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(1200).clamp(1, 3600);
+            let dirty = hive_protocol::conf_path("inbox-dirty");
+            match wait_for_inbox_dirty(&dirty, sid, timeout) {
+                Some(ts) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
+                None => println!("HIVE_INBOX_TIMEOUT:{sid}"),
+            }
+        }
         Some("local-start") => match local::start_headless() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
         Some("reconnect-vm") => match local::reconnect_vm() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
         Some("connect") => match connect::run(args.get(1).map(|s| s.as_str()).unwrap_or("all")) {
@@ -357,7 +367,7 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        Some("--version") => println!("{}", hive_protocol::DEVICES),
+        Some("--version") => println!("{}", hive_protocol::VERSION),
         None | Some("daemon") => {
             #[allow(unused_variables)]
             let background = args.iter().any(|a| a == "--background");
@@ -1310,4 +1320,36 @@ mod instance_tests {
         assert_eq!((restored.server.as_str(), restored.token.as_str(), bak.exists()), ("https://hive-edge.example.workers.dev", "tok-vm", false));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn wait_for_inbox_dirty_wakes_immediately_on_timestamp_bump() {
+        let path = std::env::temp_dir().join(format!("hive-wait-inbox-test-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"sess-a":1000}"#).unwrap();
+        let p2 = path.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::fs::write(&p2, r#"{"sess-a":1005}"#).unwrap();
+        });
+        assert_eq!(super::wait_for_inbox_dirty(&path, "sess-a", 3), Some(1005));
+        t.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn read_inbox_dirty_ts(path: &std::path::Path, sid: &str) -> i64 {
+    std::fs::read_to_string(path).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get(sid).and_then(|x| x.as_i64()))
+        .unwrap_or(0)
+}
+
+fn wait_for_inbox_dirty(path: &std::path::Path, sid: &str, timeout_secs: u64) -> Option<i64> {
+    let base = read_inbox_dirty_ts(path, sid);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while std::time::Instant::now() < deadline {
+        let cur = read_inbox_dirty_ts(path, sid);
+        if cur > base { return Some(cur); }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    None
 }
