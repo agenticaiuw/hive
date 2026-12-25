@@ -878,32 +878,48 @@ extension IdeStore {
         if !rows.contains(where: { ["agent", "worker"].contains(($0["who"] as? String) ?? "") }) && !sub.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { rows.append(["id": (rows.last?["id"] as? Int ?? rows.count) + 1, "who": "agent", "text": sub.summary]) }
         return rows
     }
-    private func fetchSubagentEntries(_ sub: SubagentItem, tid: Int) async -> [ChatEntry] {
-        let pAgent = (task?.agentName.contains(":") == true ? task?.agentName : nil) ?? "\((task?.agentKind.isEmpty == false ? task?.agentKind : task?.provider) ?? ""):"
+    private func fetchLocalSubagent(_ sub: SubagentItem, tid: Int) async -> (String, [[String: Any]]) {
+        let sib = task.flatMap { cur in cur.agentName.contains(":") ? cur : (cur.agentId > 0 ? tasks.first(where: { $0.agentId == cur.agentId && $0.agentName.contains(":") }) : nil) }
+        let pAgent = (sib?.agentName.contains(":") == true ? sib?.agentName : nil) ?? "\((task?.agentKind.isEmpty == false ? task?.agentKind : task?.provider) ?? ""):"
         let bin = Self.hiveBin
-        let local = await Task.detached(priority: .userInitiated) { () -> (String, [[String: Any]]) in
+        return await Task.detached(priority: .userInitiated) { () -> (String, [[String: Any]]) in
             let r = Self.resolveLocalSubagent(sub, parentAgent: pAgent)
             guard !r.id.isEmpty, !r.id.hasPrefix("sub-"), !r.id.hasPrefix("toolu_"), !r.id.hasPrefix("call_") else { return (r.prompt, []) }
             let obj = (try? JSONSerialization.jsonObject(with: Data(Self.runSync(bin, ["transcript", "\(r.kind):\(r.id)", "0", "\(tid)", "0"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1.utf8))) as? [String: Any]
             return (r.prompt, (obj?["found"] as? Bool == true ? obj?["rows"] as? [[String: Any]] : nil) ?? [])
         }.value
-        let enc = sub.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sub.id
-        let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
-        let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
-        return Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: sub, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
     }
     func openSubagentHistory(_ sub: SubagentItem) {
         if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
         guard let tid = selectedChat, tid > 0 else { return }
         let live = subagents.first(where: { $0.id == sub.id }) ?? sub
         inspectedSubagent = live; subagentLog = []; loadingSubagent = true
-        Task { defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }; let next = await fetchSubagentEntries(live, tid: tid); if inspectedSubagent?.id == live.id { subagentLog = next } }
+        Task {
+            defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }
+            let local = await fetchLocalSubagent(live, tid: tid)
+            if inspectedSubagent?.id == live.id && !local.1.isEmpty {
+                subagentLog = Self.entries(Self.mergeSubagentLog(local: local.1, server: [], sub: live, extraPrompt: local.0), inTask: true)
+                loadingSubagent = false
+            }
+            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
+            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
+            let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id && merged != subagentLog { subagentLog = merged }
+        }
     }
     func refreshInspectedSubagent() {
         guard let sub = inspectedSubagent, sub.kind != "child_task", let tid = selectedChat, tid > 0 else { return }
         let live = subagents.first(where: { $0.id == sub.id }) ?? sub
         if live != sub { inspectedSubagent = live }
-        Task { let next = await fetchSubagentEntries(live, tid: tid); if inspectedSubagent?.id == live.id && next != subagentLog { subagentLog = next } }
+        Task {
+            let local = await fetchLocalSubagent(live, tid: tid)
+            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
+            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
+            let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id && next != subagentLog { subagentLog = next }
+        }
     }
     func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
     func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {

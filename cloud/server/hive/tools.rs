@@ -120,7 +120,7 @@ impl Hive {
         let rec = |st: &str, out: &str| self.log(0, 0, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":a,"status":st,"output":short(out, 2000)}).to_string());
         rec("inProgress", "");
         let res = match name {
-            "inspect" => ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| v.to_string()),
+            "inspect" => ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"])).map(|v| self.annotate_inspect_coordinator(v).to_string()),
             "history" => Ok(serde_json::to_string(&self.history(&s(&a["query"]), &s(&a["project"]), a["before"].as_i64().filter(|n| *n > 0).unwrap_or(i64::MAX), 10)).unwrap_or_default()),
             "memory" => ops::memory(self, a).map(|v| v.to_string()),
             "objects" => self.run_objects_tool(a),
@@ -827,7 +827,7 @@ impl Hive {
                     );
                 }
                 return ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
-                    .map(|v| json!(v.to_string()));
+                    .map(|v| json!(self.annotate_inspect_coordinator(v).to_string()));
             }
             "browser_devices" => {
                 if check_node {
@@ -853,7 +853,9 @@ impl Hive {
             "life_coach" => return crate::db::life_coach_ext::run_life_coach_tool(self, a).map(|m| json!(m)),
             "handoff" => {
                 if s(&a["action"]).trim() == "list" {
-                    return Ok(json!(serde_json::to_string(&ops::list_sessions_for(self, task, agent)).unwrap_or_default()));
+                    let mut rows = ops::list_sessions_for(self, task, agent);
+                    self.annotate_session_coordinators(&mut rows);
+                    return Ok(json!(serde_json::to_string(&rows).unwrap_or_default()));
                 }
                 let to_tid = a["task"].as_i64().ok_or("give the task id")?;
                 let res = ops::handoff(self, actor, to_tid, &s(&a["kind"]), &s(&a["text"])).map(|m| json!(m))?;

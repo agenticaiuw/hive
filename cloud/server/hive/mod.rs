@@ -93,6 +93,7 @@ pub struct Hive {
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
     pub(crate) sent_ids: Mutex<HashMap<String, (Instant, Value)>>,
     pub(super) external_active: Mutex<HashMap<i64, i64>>,
+    pub(super) coordinator_leases: Mutex<HashMap<i64, (String, bool, i64)>>,
     pub(super) tool_task_affinity: Mutex<HashMap<String, (i64, i64)>>,
 }
 
@@ -398,6 +399,7 @@ impl Hive {
             rule_refs_cache: Mutex::new(HashMap::new()),
             sent_ids: Mutex::new(HashMap::new()),
             external_active: Mutex::new(HashMap::new()),
+            coordinator_leases: Mutex::new(HashMap::new()),
             tool_task_affinity: Mutex::new(HashMap::new()),
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
@@ -987,8 +989,54 @@ impl Hive {
     }
 
     pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
-    pub(crate) fn clear_external_active(&self, aid: i64) { if aid > 0 { self.external_active.lock().unwrap().remove(&aid); } }
+    pub(crate) fn clear_external_active(&self, aid: i64) { if aid > 0 { self.external_active.lock().unwrap().remove(&aid); self.coordinator_leases.lock().unwrap().remove(&aid); } }
     pub(crate) fn is_external_recently_active(&self, aid: i64, window_ms: i64) -> bool { aid > 0 && self.external_active.lock().unwrap().get(&aid).is_some_and(|&ts| now().saturating_sub(ts) <= window_ms) }
+    pub(crate) fn claim_coordinator_lease(&self, aid: i64, runtime: &str, primary: bool) -> Result<String, String> {
+        let rt = runtime.trim();
+        if aid <= 0 || rt.is_empty() { return Ok(String::new()); }
+        let ts = now();
+        let mut g = self.coordinator_leases.lock().unwrap();
+        if g.len() > 256 { g.retain(|_, (_, _, seen)| ts.saturating_sub(*seen) <= 180_000); }
+        if let Some((holder, holder_primary, seen)) = g.get(&aid) {
+            if ts.saturating_sub(*seen) <= 180_000 && holder != rt && (*holder_primary || !primary) {
+                return Err(holder.clone());
+            }
+        }
+        g.insert(aid, (rt.to_string(), primary, ts));
+        Ok(rt.to_string())
+    }
+    pub(crate) fn active_coordinator(&self, aid: i64) -> Option<(String, bool)> {
+        if aid <= 0 { return None; }
+        let ts = now();
+        let mut g = self.coordinator_leases.lock().unwrap();
+        match g.get(&aid) {
+            Some((rt, primary, seen)) if ts.saturating_sub(*seen) <= 180_000 => Some((rt.clone(), *primary)),
+            Some(_) => { g.remove(&aid); None }
+            None => None,
+        }
+    }
+    pub(crate) fn attach_coordinator_lease(&self, row: &mut Value, aid: i64) {
+        if let Some((coord, primary)) = self.active_coordinator(aid) {
+            row["active_coordinator"] = json!(coord);
+            row["coordinator_primary"] = json!(primary);
+        }
+    }
+    pub(crate) fn annotate_session_coordinators(&self, rows: &mut [Value]) {
+        if self.coordinator_leases.lock().unwrap().is_empty() { return; }
+        for r in rows {
+            let aid = r["agent_id"].as_i64().filter(|&a| a > 0)
+                .or_else(|| crate::ops::resolve_session_agent(self, &s(&r["agent_name"])).map(|(a, _)| a))
+                .unwrap_or(0);
+            self.attach_coordinator_lease(r, aid);
+        }
+    }
+    pub(crate) fn annotate_inspect_coordinator(&self, mut v: Value) -> Value {
+        if self.coordinator_leases.lock().unwrap().is_empty() { return v; }
+        if let Some(aid) = v["task"]["agent_id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(&mut v["task"], aid); }
+        if let Some(aid) = v["worker"]["id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(&mut v["worker"], aid); }
+        if let Some(ws) = v["workers"].as_array_mut() { for w in ws { if let Some(aid) = w["id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(w, aid); } } }
+        v
+    }
 
     pub fn sync_external_agent_meta(&self, aid: i64, provider: &str, model: &str, effort: &str) -> bool {
         let (prov, mdl, eff) = (short(provider.trim(), 48), short(model.trim(), 96), short(effort.trim(), 32));
@@ -1076,16 +1124,16 @@ impl Hive {
         let cd = if cwd.trim().is_empty() { String::new() } else { format!("if [ -d {c} ]; then cd {c}; fi; ", c = Self::shell_quote(cwd.trim())) };
         let py_tail = "import json,os,sys; p=sys.argv[1]; f=open(p,'rb'); sz=os.path.getsize(p); (f.seek(sz-40960),f.readline()) if sz>40960 else None; rows=[( 'Owner' if v.get('type')=='USER_INPUT' else 'Agent', (v.get('content') or v.get('text') or '').strip()[:420]) for raw in f for v in [json.loads(raw)] if v.get('type') in ('USER_INPUT','PLANNER_RESPONSE') and (v.get('content') or v.get('text') or '').strip()]; print('\\nRecent Antigravity Desktop context (tail):\\n'+'\\n'.join(f'- {w}: {c}' for w,c in rows[-6:])) if rows else None";
         let py_dirty = "import json,os,sys,time; p=os.path.expanduser(sys.argv[1]); d={}\ntry: d=json.load(open(p))\nexcept Exception: pass\nnow=int(time.time()*1000)\nfor s in sys.argv[2:]:\n if s: d[s]=max(now,int(d.get(s,0))+1)\ntmp=p+'.tmp'; open(tmp,'w').write(json.dumps(d)); os.replace(tmp,p)";
-        let py_live = "import os,sys,time; p=sys.argv[1]; sys.exit(0 if os.path.isfile(p) and (time.time()-os.path.getmtime(p))<=20 else 1)";
+        let py_live = "import os,sys,time; now=time.time(); sys.exit(0 if any(p and os.path.isfile(p) and (now-os.path.getmtime(p))<=60 for p in sys.argv[1:]) else 1)";
         format!(
             concat!(
                 "PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v agy >/dev/null 2>&1 || {{ echo HIVE_ERR:CLI_MISSING; exit 1; }}; agy login --status >/dev/null 2>&1 || {{ echo HIVE_ERR:AGY_NOT_SIGNED_IN; exit 1; }}; {cd}",
                 "SID={sid}; SAVED={saved}; MDL={mdl}; DIRTY=\"$HOME/.config/hive/inbox-dirty.json\"; PIDF=\"$HOME/.config/hive/agy-wake-$SID.pid\"; DB=\"$HOME/.gemini/antigravity/conversation_summaries.db\"; mkdir -p \"$HOME/.config/hive\" 2>/dev/null || true; ",
                 "mark_dirty() {{ command -v python3 >/dev/null 2>&1 && python3 -c {pdirty} \"$DIRTY\" \"$SID\" \"$SAVED\" 2>/dev/null || true; }}; ",
                 "if [ -f \"$PIDF\" ]; then opid=$(cat \"$PIDF\" 2>/dev/null); if [ -n \"$opid\" ] && kill -0 \"$opid\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; rm -f \"$PIDF\"; fi; ",
-                "TF=\"$HOME/.gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl\"; ",
-                "if [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {plive} \"$TF\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; ",
-                "if [ -z \"$SAVED\" ] && [ -f \"$DB\" ] && command -v sqlite3 >/dev/null 2>&1 && pgrep -x Antigravity >/dev/null 2>&1; then case \"$SID\" in *[!A-Za-z0-9_-]*) ;; *) st=$(sqlite3 -init /dev/null -batch -noheader -readonly \"$DB\" \"select status from conversation_summaries where conversation_id='$SID' and killed=0 limit 1;\" 2>/dev/null || true); if [ \"$st\" = \"CASCADE_RUN_STATUS_RUNNING\" ]; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi ;; esac; fi; ",
+                "TF=\"$HOME/.gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl\"; CTF=\"\"; [ -n \"$SAVED\" ] && CTF=\"$HOME/.gemini/antigravity-cli/brain/$SAVED/.system_generated/logs/transcript.jsonl\"; ",
+                "if {{ [ -f \"$TF\" ] || {{ [ -n \"$CTF\" ] && [ -f \"$CTF\" ]; }}; }} && command -v python3 >/dev/null 2>&1 && python3 -c {plive} \"$TF\" \"$CTF\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; ",
+                "if [ -f \"$DB\" ] && command -v sqlite3 >/dev/null 2>&1 && pgrep -x Antigravity >/dev/null 2>&1; then case \"$SID\" in *[!A-Za-z0-9_-]*) ;; *) st=$(sqlite3 -init /dev/null -batch -noheader -readonly \"$DB\" \"select status from conversation_summaries where conversation_id='$SID' and killed=0 limit 1;\" 2>/dev/null || true); if [ \"$st\" = \"CASCADE_RUN_STATUS_RUNNING\" ]; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi ;; esac; fi; ",
                 "CL=$(agy conversations list --limit 0 2>/dev/null || true); PF=$(mktemp /tmp/hive-agy-p.XXXXXX); LOG=$(mktemp /tmp/hive-agy-l.XXXXXX); ",
                 "if printf '%s' \"$CL\" | grep -Fq \"$SID\"; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && printf '%s' \"$CL\" | grep -Fq \"$SAVED\"; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else TGT=\"\"; printf '%s' {seed} >\"$PF\"; [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {py} \"$TF\" >>\"$PF\" 2>/dev/null || true; fi; ",
                 "launch() {{ M=\"$1\"; P=\"$(cat \"$PF\")\"; set -- --output-format stream-json --dangerously-skip-permissions --disable-slash-commands; [ -n \"$M\" ] && set -- \"$@\" --model \"$M\"; [ -n \"$TGT\" ] && set -- \"$@\" --conversation \"$TGT\"; HIVE_SESSION_OVERRIDE=\"$SID\" nohup /bin/sh -c 'PF_PID=\"$1\"; PR=\"$2\"; shift 2; agy \"$@\" --print \"$PR\"; rc=$?; rm -f \"$PF_PID\"; exit \"$rc\"' _ \"$PIDF\" \"$P\" \"$@\" </dev/null >\"$LOG\" 2>&1 & pid=$!; printf '%s' \"$pid\" >\"$PIDF\"; }}; ",
@@ -1117,7 +1165,7 @@ impl Hive {
         let agent_row = self.db.get("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
             .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
-        if cli == "agy" && aid > 0 && saved_thread.is_empty() && self.is_external_recently_active(aid, 90_000) { self.mark_mac_inbox_dirty(&[sid, &saved_thread]); return Err("busy"); }
+        if cli == "agy" && aid > 0 && self.is_external_recently_active(aid, 90_000) { self.mark_mac_inbox_dirty(&[sid, &saved_thread]); return Err("busy"); }
         let unseen = if aid > 0 { self.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc limit 12", args!(aid)) } else { Vec::new() };
         let delivered_ids: Vec<i64> = if unseen.is_empty() { vec![msg_id] } else { unseen.iter().filter_map(|r| r["id"].as_i64()).collect() };
         let combined_msgs: Vec<String> = if unseen.is_empty() { vec![msg.to_string()] } else { unseen.iter().map(|r| s(&r["text"])).filter(|t| !t.trim().is_empty()).collect() };

@@ -1132,3 +1132,124 @@ fn orphaned_external_sibling_tasks_demote_to_open_while_active_subagents_stay_wo
     assert_eq!((snap[0]["active_ms"].as_i64(), snap[1]["active_ms"].as_i64()), (wr["active_ms"].as_i64(), Some(0)));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
+    let state = std::env::temp_dir().join(format!("hive-dual-coord-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8800".into());
+    let tok = "l".repeat(48);
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac:test", now()));
+    let tid = hive.add_task(0, &json!({"title":"Dual coordinator test","quote":"q","mode":"external","agent":"antigravity:desk-1","project":"demo"}));
+    let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
+    hive.db.run("update agents set thread='cli-saved-9', status='working' where id=?", args!(aid));
+
+    // 1. try_resume_external_cli_detail returns Err("busy") when recently active EVEN WHEN agents.thread is non-empty.
+    let m1 = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: wait for active turn',0)", args!(now(), aid, tid));
+    hive.external_check_in(aid);
+    assert_eq!(hive.try_resume_external_cli_detail("antigravity:desk-1", tid, m1, "From owner: wait for active turn"), Err("busy"));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(m1)).unwrap()["seen"].as_i64(), Some(0));
+    hive.db.run("update messages set seen=1 where id=?", args!(m1));
+
+    // 2. remote_agy_wake_cmd checks SQLite CASCADE_RUN_STATUS_RUNNING even with non-empty SAVED and uses 60s dual transcript guard.
+    let wake_cmd = Hive::remote_agy_wake_cmd("desk-1", "cli-saved-9", "", &state.to_string_lossy(), "hi", "seed");
+    assert!(!wake_cmd.contains("[ -z \"$SAVED\" ] && [ -f \"$DB\" ]") && wake_cmd.contains("<=60") && !wake_cmd.contains("<=20") && wake_cmd.contains(".gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl") && wake_cmd.contains(".gemini/antigravity-cli/brain/$SAVED/.system_generated/logs/transcript.jsonl"), "unexpected wake_cmd: {wake_cmd}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = state.join("wake-home");
+        let bin_dir = tmp.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let stub_agy = bin_dir.join("agy");
+        std::fs::write(&stub_agy, "#!/bin/sh\nif [ \"$1\" = \"login\" ] || [ \"$1\" = \"conversations\" ]; then exit 0; fi\necho '{\"event\":\"init\",\"conversation_id\":\"stub-cli-99\"}'\n").unwrap();
+        std::fs::set_permissions(&stub_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let desk_tf = tmp.join(".gemini/antigravity/brain/desk-1/.system_generated/logs/transcript.jsonl");
+        let cli_tf = tmp.join(".gemini/antigravity-cli/brain/cli-saved-9/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(desk_tf.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cli_tf.parent().unwrap()).unwrap();
+        std::fs::write(&desk_tf, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"thinking\"}\n").unwrap();
+        let set_age = |p: &std::path::Path, age_secs: i64| {
+            let py = format!("import os,sys,time; t=time.time()-{}; os.utime(sys.argv[1],(t,t))", age_secs);
+            assert!(std::process::Command::new("python3").args(["-c", &py, &p.to_string_lossy()]).status().unwrap().success());
+        };
+        let run_wake = || std::process::Command::new("/bin/sh").env("HOME", &tmp).args(["-c", &wake_cmd]).output().unwrap();
+        // 35s-old Desktop transcript still blocks wake under 60s window.
+        set_age(&desk_tf, 35);
+        let o1 = run_wake();
+        assert!(!o1.status.success() && String::from_utf8_lossy(&o1.stdout).contains("HIVE_WAKE_BUSY"), "expected 35s Desktop transcript busy: {:?}", o1);
+        // Stale Desktop transcript (>60s) + fresh 30s CLI transcript still blocks wake.
+        set_age(&desk_tf, 90);
+        std::fs::write(&cli_tf, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"cli thinking\"}\n").unwrap();
+        set_age(&cli_tf, 30);
+        let o2 = run_wake();
+        assert!(!o2.status.success() && String::from_utf8_lossy(&o2.stdout).contains("HIVE_WAKE_BUSY"), "expected 30s CLI transcript busy: {:?}", o2);
+        // Both transcripts stale (>60s) -> wake proceeds cleanly.
+        set_age(&cli_tf, 90);
+        let o3 = run_wake();
+        assert!(o3.status.success() && String::from_utf8_lossy(&o3.stdout).contains("HIVE_CLI_THREAD:stub-cli-99"), "expected wake ok: {:?}", o3);
+        // Stale transcripts + SQLite CASCADE_RUN_STATUS_RUNNING STILL blocks wake even with SAVED="cli-saved-9".
+        if std::process::Command::new("sqlite3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let db_p = tmp.join(".gemini/antigravity/conversation_summaries.db");
+            let sql = "create table conversation_summaries(conversation_id text, status text, killed integer); insert into conversation_summaries values('desk-1','CASCADE_RUN_STATUS_RUNNING',0);";
+            assert!(std::process::Command::new("sqlite3").args([&db_p.to_string_lossy(), sql]).status().unwrap().success());
+            let stub_pgrep = bin_dir.join("pgrep");
+            std::fs::write(&stub_pgrep, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&stub_pgrep, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let o4 = run_wake();
+            assert!(!o4.status.success() && String::from_utf8_lossy(&o4.stdout).contains("HIVE_WAKE_BUSY"), "expected SQLite RUNNING busy even with non-empty SAVED: {:?}", o4);
+        }
+    }
+
+    // 3. Single-coordinator lease state machine across /api/inbox, /api/tasks, /api/sessions, handoff(list), inspect.
+    let get = |path: &str, qs: &[(&str, &str)]| -> Value {
+        let res = crate::api::handle(&hive, crate::http::Req {
+            method: "GET".into(), path: path.into(),
+            query: qs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: [("host".into(), "127.0.0.1:8800".into()), ("authorization".into(), format!("Bearer {tok}"))].into_iter().collect(),
+            body: vec![], peer: "127.0.0.1".into(),
+        });
+        assert_eq!(res.status, 200, "GET {path} failed: {}", String::from_utf8_lossy(&res.body));
+        serde_json::from_slice(&res.body).unwrap()
+    };
+    hive.external_idle(aid);
+    assert!(hive.active_coordinator(aid).is_none());
+    // CLI acquires when idle; competing CLI conflicts.
+    let r_cli = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-1"), ("primary", "0")]);
+    assert_eq!((r_cli["active_coordinator"].as_str(), r_cli.get("coordinator_conflict")), (Some("cli-1"), None));
+    let r_cli2 = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-2"), ("primary", "0")]);
+    assert_eq!((r_cli2["coordinator_conflict"].as_bool(), r_cli2["active_coordinator"].as_str(), r_cli2["messages"].as_array().unwrap().len()), (Some(true), Some("cli-1"), 0));
+    // Desktop (primary=1) preempts CLI cleanly.
+    let r_desk = get("/api/inbox", &[("session", "desk-1"), ("runtime", "desk-1"), ("primary", "1")]);
+    assert_eq!((r_desk["active_coordinator"].as_str(), r_desk.get("coordinator_conflict")), (Some("desk-1"), None));
+    // Owner message arrives; displaced CLI gets empty messages + conflict, leaves seen=0 intact, and cannot idle Desktop.
+    let m2 = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: ship cleanly',0)", args!(now(), aid, tid));
+    let r_disp = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-1"), ("primary", "0")]);
+    assert_eq!((r_disp["coordinator_conflict"].as_bool(), r_disp["active_coordinator"].as_str(), r_disp["messages"].as_array().unwrap().len()), (Some(true), Some("desk-1"), 0));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(m2)).unwrap()["seen"].as_i64(), Some(0));
+    let r_disp_idle = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-1"), ("primary", "0"), ("idle", "1")]);
+    assert_eq!((r_disp_idle["coordinator_conflict"].as_bool(), hive.active_coordinator(aid)), (Some(true), Some(("desk-1".into(), true))));
+    // Desktop drains the unread message cleanly.
+    let r_drain = get("/api/inbox", &[("session", "desk-1"), ("runtime", "desk-1"), ("primary", "1")]);
+    assert_eq!((r_drain["active_coordinator"].as_str(), r_drain["messages"].as_array().unwrap().len(), hive.db.get("select seen from messages where id=?", args!(m2)).unwrap()["seen"].as_i64()), (Some("desk-1"), 1, Some(1)));
+    // task_status endpoints (/api/tasks/{id}, /api/tasks?session=...), /api/sessions, handoff(list), and inspect expose active_coordinator.
+    let t_detail = get(&format!("/api/tasks/{tid}"), &[]);
+    assert_eq!((t_detail["task"]["active_coordinator"].as_str(), t_detail["task"]["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
+    let t_list = get("/api/tasks", &[("session", "desk-1")]);
+    assert_eq!((t_list[0]["active_coordinator"].as_str(), t_list[0]["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
+    let s_list = get("/api/sessions", &[]);
+    let s_row = s_list.as_array().unwrap().iter().find(|r| r["id"].as_i64() == Some(tid)).unwrap();
+    assert_eq!((s_row["active_coordinator"].as_str(), s_row["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
+    let h_list: Vec<Value> = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"list"}), 0, 0).unwrap())).unwrap();
+    let h_row = h_list.iter().find(|r| r["id"].as_i64() == Some(tid)).unwrap();
+    assert_eq!((h_row["active_coordinator"].as_str(), h_row["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
+    let insp: Value = serde_json::from_str(&hive.run_orchestrator_tool("inspect", &json!({"kind":"task","id":tid})).1).unwrap();
+    assert_eq!((insp["task"]["active_coordinator"].as_str(), insp["task"]["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
+    // Legacy hook without runtime= param remains backward compatible.
+    assert!(get("/api/inbox", &[("session", "desk-1")]).get("coordinator_conflict").is_none());
+    // Desktop goes idle -> releases lease -> new CLI continuation can acquire cleanly.
+    let _ = get("/api/inbox", &[("session", "desk-1"), ("runtime", "desk-1"), ("primary", "1"), ("idle", "1")]);
+    assert!(hive.active_coordinator(aid).is_none());
+    let r_next = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-2"), ("primary", "0")]);
+    assert_eq!((r_next["active_coordinator"].as_str(), r_next.get("coordinator_conflict")), (Some("cli-2"), None));
+    std::fs::remove_dir_all(state).ok();
+}

@@ -1160,6 +1160,7 @@ struct SubagentHistoryBody: View {
         }
         return out
     }
+    @State private var visibleCount = 60
     var body: some View {
         if s.loadingSubagent {
             VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1172,11 +1173,15 @@ struct SubagentHistoryBody: View {
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let tailStepsId: Int? = { if case .steps(let id, _)? = rows.last { return id }; return nil }()
+            let list = rows, shown = list.count > visibleCount ? Array(list.suffix(visibleCount)) : list
+            let tailStepsId: Int? = { if case .steps(let id, _)? = shown.last { return id }; return nil }()
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 12) {
+                        if shown.count < list.count {
+                            Button("Show earlier steps (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill())
+                        }
+                        ForEach(shown) { row in
                             switch row {
                             case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
                             case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
@@ -1184,13 +1189,13 @@ struct SubagentHistoryBody: View {
                         }
                         if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(inter(12)).foregroundStyle(Ink.faint) } }
                         Color.clear.frame(height: 1).id("sub-bottom")
-                    }.padding(14)
-                }
+                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: sub.id) { opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                .onChange(of: sub.id) { visibleCount = 60; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                 .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                 .onChange(of: s.subagentLog.count) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-            }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

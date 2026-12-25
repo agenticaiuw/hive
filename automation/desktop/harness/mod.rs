@@ -498,11 +498,12 @@ pub mod hook {
         let t = text.trim();
         (!t.is_empty()).then(|| if agy { json!({"injectSteps":[{"systemMessage":{"systemMessage":t}}]}) } else { json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":t}}) })
     }
-    fn inbox_url(session: &str, agy: bool, extra: &str) -> String {
-        let mut url = format!("/api/inbox?session={}{}", urlencode(session), if extra.is_empty() { String::new() } else { format!("&{extra}") });
+    fn inbox_url(session: &str, agy: bool, rt: &str, primary: bool, extra: &str) -> String {
+        let mut url = format!("/api/inbox?session={}{}{}", urlencode(session), if extra.is_empty() { String::new() } else { format!("&{extra}") }, if rt.is_empty() { String::new() } else { format!("&runtime={}&primary={}", urlencode(rt), u8::from(primary)) });
         if agy { url.push_str("&provider=antigravity"); if let Some((m, e)) = detect_agy_model_effort(session) { url.push_str(&format!("&model={}", urlencode(&m))); if !e.is_empty() { url.push_str(&format!("&effort={}", urlencode(&e))); } } }
         url
     }
+    fn conflict_notice(r: &Value) -> Option<String> { (r["coordinator_conflict"] == true).then(|| format!("Single-coordinator lease: active runtime {} owns this Hive session right now — do NOT edit files, spawn subagents, or claim tasks; stand down immediately.", r["active_coordinator"].as_str().filter(|s| !s.is_empty()).unwrap_or("another runtime"))) }
     fn inbox_texts(r: &Value) -> Vec<&str> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty())).collect() }
     fn stop_msg_reply(agy: bool, msgs: &[&str]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
@@ -556,14 +557,12 @@ pub mod hook {
     fn observe_subagent_tool(hive: Hive, state_path: &Path, session: &str, e: &Value, tname: &str, is_post: bool) -> bool {
         let (base, args) = (norm_tool_base(e, tname), [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"]]);
         if base == "manage_subagents" {
-            if !is_post && first_str(&args, &["Action", "action"]).eq_ignore_ascii_case("kill") { for cid in args.iter().flat_map(|o| o["ConversationIds"].as_array().or(o["conversation_ids"].as_array()).into_iter().flatten()).filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != session) { hook_state::track_subagent_end(state_path, session, cid); post_subagent(hive, state_path, session, json!({"id": cid, "status": "done", "summary": "Stopped"})); } }
+            let act = first_str(&args, &["Action", "action"]).to_ascii_lowercase();
+            if !is_post && act == "kill" { for cid in args.iter().flat_map(|o| o["ConversationIds"].as_array().or(o["conversation_ids"].as_array()).into_iter().flatten()).filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != session) { hook_state::track_subagent_end(state_path, session, cid); post_subagent(hive, state_path, session, json!({"id": cid, "status": "done", "summary": "Stopped"})); } }
+            else if is_post && act == "list" { hook_state::sync_subagents_list(state_path, session, &[&e["tool_response"], &e["toolResult"], &e["result"], &e["output"], &e["response"]]); }
             return false;
         }
-        if base == "send_message" && !is_post {
-            let rec = first_str(&args, &["Recipient", "recipient"]);
-            if !rec.is_empty() && rec != session { hook_state::track_subagent_start(state_path, session, &rec); post_subagent(hive, state_path, session, json!({"id": rec, "status": "working", "summary": hive_protocol::short(&first_str(&args, &["Message", "message"]), 200)})); }
-            return false;
-        }
+        if base == "send_message" { let rec = first_str(&args, &["Recipient", "recipient"]); if !rec.is_empty() && rec != session { hook_state::track_subagent_start(state_path, session, &rec); if !is_post { post_subagent(hive, state_path, session, json!({"id": rec, "status": "working", "summary": hive_protocol::short(&first_str(&args, &["Message", "message"]), 200)})); } } return false; }
         let prompt = hive_protocol::short(&first_str(&args, &["Prompt", "prompt", "message", "Message"]), 4000);
         if !matches!(base.as_str(), "invoke_subagent" | "spawn_agent") && !(matches!(base.as_str(), "agent" | "task") && (!prompt.is_empty() || !first_str(&args, &["subagent_type", "description"]).is_empty())) { return false; }
         let (name, raw_m) = (hive_protocol::short(&first_str(&args, &["Role", "role", "description", "subagent_type", "TypeName", "type_name", "name"]), 72), first_str(&args, &["Model", "model"]));
@@ -587,25 +586,16 @@ pub mod hook {
         post_subagent(hive, state_path, session, json!({"id": id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": if is_err { "error" } else if is_async { "working" } else { "done" }, "model": model, "prompt": prompt, "summary": sum}));
         true
     }
-    fn check_stop_inbox(hive: Hive, session: &str, agy: bool, mark_idle: bool) -> Option<Value> {
-        if let Some(reply) = hive("GET", &inbox_url(session, agy, ""), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r))) { return Some(reply); }
-        mark_idle.then(|| hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)))).flatten()
+    fn check_stop_inbox(hive: Hive, session: &str, agy: bool, rt: &str, primary: bool, mark_idle: bool) -> Option<Option<Value>> {
+        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, primary, ""), None) { if r["coordinator_conflict"] == true { return Some(None); } else if let Some(reply) = stop_msg_reply(agy, &inbox_texts(&r)) { return Some(Some(reply)); } }
+        mark_idle.then(|| hive("GET", &inbox_url(session, agy, rt, primary, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)))).flatten().map(Some)
     }
-    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str, agy: bool) -> (Value, Vec<Value>, Vec<Value>, bool) {
+    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str, agy: bool, rt: &str, primary: bool) -> (Value, Vec<Value>, Vec<Value>, bool, Option<String>) {
         let rules_res = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None);
-        let reachable = rules_res.is_ok();
-        let raw_rules = rules_res.unwrap_or(Value::Null);
-        let mut tasks = if !session.is_empty() {
-            hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
-        } else { Vec::new() };
-        let mut msgs = Vec::new();
-        if !session.is_empty() {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) {
-                msgs = r["messages"].as_array().cloned().unwrap_or_default();
-                if tasks.is_empty() { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); }
-            }
-        }
-        (raw_rules, tasks, msgs, reachable)
+        let (reachable, raw_rules, mut msgs, mut conflict) = (rules_res.is_ok(), rules_res.unwrap_or(Value::Null), Vec::new(), None);
+        let mut tasks = if !session.is_empty() { hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default() } else { Vec::new() };
+        if !session.is_empty() { if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, primary, ""), None) { conflict = conflict_notice(&r); msgs = r["messages"].as_array().cloned().unwrap_or_default(); if tasks.is_empty() { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); } } }
+        (raw_rules, tasks, msgs, reachable, conflict)
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
@@ -626,7 +616,7 @@ pub mod hook {
         let env_sid = (!delegated).then_some(ov).flatten()
             .map(|v| { let t = v.trim(); t.split_once(':').map(|(_, r)| r).unwrap_or(t).trim().to_string() })
             .filter(|s| !s.is_empty());
-        let (session, prompt_sid) = (env_sid.as_deref().unwrap_or(raw_sid), if raw_sid.is_empty() { env_sid.as_deref().unwrap_or(raw_sid) } else { raw_sid });
+        let (primary, session, prompt_sid) = (env_sid.is_none(), env_sid.as_deref().unwrap_or(raw_sid), if raw_sid.is_empty() { env_sid.as_deref().unwrap_or(raw_sid) } else { raw_sid });
         let folder = if delegated { raw_folder } else { hook_state::session_folder(&state_path, session).unwrap_or(raw_folder) };
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
         if let Some(sf) = seen_file.filter(|_| !delegated).map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &folder, session); }
@@ -638,17 +628,19 @@ pub mod hook {
 
         if event == "PreToolUse" {
             let mut notes = Vec::new();
-            if !delegated && seen.inbox_due(session) {
+            if !delegated && seen.inbox_due(prompt_sid) {
                 if agy {
-                    if let Ok(r) = hive("GET", &inbox_url(session, true, "peek=1"), None) {
+                    if let Ok(r) = hive("GET", &inbox_url(session, true, raw_sid, primary, "peek=1"), None) {
+                        if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
                         let msgs = inbox_texts(&r);
                         if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
-                            let consumed: Vec<String> = hive("GET", &inbox_url(session, true, ""), None).ok().map(|c| inbox_texts(&c).into_iter().map(String::from).collect()).unwrap_or_default();
+                            let consumed: Vec<String> = hive("GET", &inbox_url(session, true, raw_sid, primary, ""), None).ok().map(|c| inbox_texts(&c).into_iter().map(String::from).collect()).unwrap_or_default();
                             let delivered = if consumed.is_empty() { msgs.into_iter().map(String::from).collect() } else { consumed };
                             return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
-                } else if let Ok(r) = hive("GET", &inbox_url(session, false, ""), None) {
+                } else if let Ok(r) = hive("GET", &inbox_url(session, false, raw_sid, primary, ""), None) {
+                    if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
                     for txt in inbox_texts(&r) { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
                 }
             }
@@ -803,7 +795,7 @@ pub mod hook {
             let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, prompt_sid) } else { None };
             match hook_state::evaluate_stop_gate(&state_path, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
-                hook_state::StopDecision::Allow { mark_idle, skip_checks: true } => return check_stop_inbox(hive, session, agy, mark_idle),
+                hook_state::StopDecision::Allow { mark_idle, skip_checks: true } => return check_stop_inbox(hive, session, agy, raw_sid, primary, mark_idle).flatten(),
                 hook_state::StopDecision::Allow { .. } => {}
             }
             if !folder.is_empty() && Path::new(&folder).is_dir() {
@@ -825,19 +817,20 @@ pub mod hook {
                     if n >= 15 && !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Checkpoint commit reminder: {n} uncommitted files in `{folder}` — verify tests and commit/push this milestone before stopping.")})); }
                 }
             }
-            if let Some(wake) = check_stop_inbox(hive, session, agy, false) { return Some(wake); }
+            if let Some(wake) = check_stop_inbox(hive, session, agy, raw_sid, primary, false) { return wake; }
             if open_res.is_ok() {
                 hook_state::prune_prompts(&state_path, session);
                 hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             }
-            return hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)));
+            return hive("GET", &inbox_url(session, agy, raw_sid, primary, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)));
         }
 
         if delegated && event != "SessionStart" { return None; }
         let (mut out, in_ws) = (String::new(), !folder.is_empty() || !project.is_empty());
         if event == "SessionStart" {
-            let (raw_rs, tasks, _, reachable) = fetch_scope(hive, &folder, &project, if delegated { "" } else { session }, agy);
+            let (raw_rs, tasks, _, reachable, conflict) = fetch_scope(hive, &folder, &project, if delegated { "" } else { session }, agy, raw_sid, primary);
+            if !delegated { if let Some(c) = conflict { return emit(agy, out_event, &c); } }
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
             let c = super::read_set::format_contracts(&rs_path, &folder, 900);
             if !c.is_empty() { out += &format!("{c}\n"); }
@@ -860,7 +853,8 @@ pub mod hook {
         let (inv, prompt) = (e["invocationNum"].as_i64().unwrap_or(0), e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim());
         if prompt.starts_with("<CONTEXT_SUMMARY>") {
             seen.clear_compacted(session);
-            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session, agy);
+            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, &folder, &project, session, agy, raw_sid, primary);
+            if let Some(c) = conflict { return emit(agy, out_event, &c); }
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
@@ -885,8 +879,9 @@ pub mod hook {
         // Codex reports bypassPermissions for the owner's full-access chats too.
         let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &format!("{:016x}", fnv1a(prompt))) {
+            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, &folder, &project, session, agy, raw_sid, primary);
+            if let Some(c) = conflict { seen.dirty = false; return emit(agy, out_event, &c); }
             if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
-            let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session, agy);
             let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
             inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
             if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
@@ -917,8 +912,8 @@ pub mod hook {
             }
             return emit(agy, out_event, &out);
         }
-        if !session.is_empty() && (inv == 0 || seen.inbox_due(session)) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) { for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); } }
+        if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid)) {
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, raw_sid, primary, ""), None) { if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); } }
         }
         emit(agy, out_event, &out)
     }
@@ -1470,24 +1465,28 @@ pub mod hook {
 
         #[test]
         fn hive_session_override_binds_cli_wake_hooks_without_duplicating_prompt_or_hijacking_subagents() {
-            let dir = std::env::temp_dir().join(format!("hive-ov-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("hive-ov-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
             let (dir_s, seen_p, calls) = (dir.to_string_lossy().to_string(), dir.join("seen.json"), std::cell::RefCell::new(Vec::<String>::new()));
             let hive = |_m: &str, p: &str, _b: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[{"text":"Check embed link"}],"tasks":[{"id":77,"status":"needs","title":"Pick layout"}]}) } else { json!([]) }) };
             let out = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"[Hive Seamless Continuation]\nCheck embed link","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap();
             let txt = out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(calls.borrow().iter().any(|c| c.contains("session=desk-parent-1")) && !txt.contains("Message: Check embed link") && !calls.borrow().iter().any(|c| c.contains("/api/tasks/77/progress")), "calls={calls:?} txt={txt}");
+            assert!(calls.borrow().iter().any(|c| c.contains("session=desk-parent-1") && c.contains("runtime=cli-child-9&primary=0")) && !txt.contains("Message: Check embed link") && !calls.borrow().iter().any(|c| c.contains("/api/tasks/77/progress")), "calls={calls:?} txt={txt}");
             let before = calls.borrow().len();
             let _ = handle_with_override(&json!({"hookEventName":"SessionStart","conversationId":"sub-2","rootConversationId":"cli-child-9","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
             assert!(!calls.borrow()[before..].iter().any(|c| c.contains("desk-parent-1")));
-            let empty_hive = |_m: &str, _p: &str, _b: Option<&Value>| Ok(json!([]));
+            let empty_hive = |_m: &str, p: &str, _b: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(json!([])) };
             let desk_ev = json!({"hookEventName":"PreInvocation","conversationId":"desk-parent-1","workspacePaths":[&dir_s],"lastUserInput":"Ship the bridge fix cleanly","invocationNum":1});
-            assert!(handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None).is_some());
+            assert!(handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None).is_some() && calls.borrow().iter().any(|c| c.contains("runtime=desk-parent-1&primary=1")));
             hook_state::mark_task_recorded(&seen_p.with_file_name("hook-state.json"), "desk-parent-1", false);
             let _ = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"Follow-up via CLI wake","invocationNum":1}), "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
             assert!(handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None).is_none() && hook_state::pending_prompt(&seen_p.with_file_name("hook-state.json"), "desk-parent-1").is_none());
             let _ = std::fs::remove_file(&seen_p); let _ = handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None);
             assert!(hook_state::pending_prompt(&seen_p.with_file_name("hook-state.json"), "desk-parent-1").is_none());
+            let (c_calls, pre_cli) = (std::cell::RefCell::new(Vec::<String>::new()), json!({"hookEventName":"PreToolUse","conversationId":"cli-child-9","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Target":"x","Replacement":"y"}}}));
+            let c_hive = |_m: &str, p: &str, _b: Option<&Value>| { c_calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"desk-parent-1"}) } else { json!([]) }) };
+            let (d1, d2) = (handle_with_override(&pre_cli, "antigravity", "PreToolUse", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap(), handle_with_override(&pre_cli, "antigravity", "PreToolUse", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap());
+            let pi = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"Keep editing","invocationNum":2}), "antigravity", "PreInvocation", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap();
+            assert!(d1["decision"] == "deny" && d2["decision"] == "deny" && d1["reason"].as_str().unwrap().contains("desk-parent-1") && d1["reason"].as_str().unwrap().contains("stand down") && !c_calls.borrow().iter().take(2).any(|c| c.starts_with("/api/inbox") && !c.contains("peek=1")) && pi["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Single-coordinator lease"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

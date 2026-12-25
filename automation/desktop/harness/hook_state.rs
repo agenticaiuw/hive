@@ -154,6 +154,37 @@ pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tna
     let base = tname.rsplit("__").next().unwrap_or(tname).trim(); let sum = cap_chars(&if !cmd.trim().is_empty() { format!("Running: {}", cmd.trim().lines().next().unwrap_or("")) } else if !target.trim().is_empty() { format!("{} {}", if base.contains("edit") || base.contains("write") || base.contains("replace") { "Editing" } else { "Reading" }, target.trim().rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")) } else if !base.is_empty() { format!("Running {base}") } else { "Working…".into() }, 120);
     Some((tid, json!({"id": sid, "name": nm, "status": "working", "heartbeat": true, "summary": sum})))
 }
+pub fn sync_subagents_list(p: &Path, session: &str, resp: &[&Value]) {
+    if session.trim().is_empty() { return; }
+    let mut raw = String::new();
+    for v in resp {
+        if let Some(s) = v.as_str() { raw = s.into(); break; }
+        if let Some(s) = v["output"].as_str().or(v["text"].as_str()).or(v["content"].as_str()) { raw = s.into(); break; }
+    }
+    let Some(si) = raw.find('[') else { return; };
+    let Some(ei) = raw.rfind(']') else { return; };
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(&raw[si..=ei]) else { return; };
+    let (mut live, mut idle) = (Vec::<String>::new(), Vec::<String>::new());
+    for item in arr {
+        let Some(cid) = item["conversationId"].as_str().or(item["conversation_id"].as_str()).map(str::trim).filter(|s| !s.is_empty() && *s != session) else { continue };
+        match item["state"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+            "running" | "waiting_for_dependents" | "working" => live.push(cid.into()),
+            "idle" | "done" | "completed" | "error" | "failed" | "stopped" => idle.push(cid.into()),
+            _ => {}
+        }
+    }
+    if live.is_empty() && idle.is_empty() { return; }
+    mutate(p, session, |s, now| {
+        if !s.get("active_subagents").is_some_and(Value::is_object) { s.insert("active_subagents".into(), json!({})); }
+        let empty = s.get_mut("active_subagents").and_then(Value::as_object_mut).is_none_or(|m| {
+            prune_subs(m, now);
+            for id in &idle { m.remove(id); }
+            for id in &live { m.insert(id.clone(), json!(now)); }
+            m.is_empty()
+        });
+        if !live.is_empty() { s.remove("stop_blocks"); } else if empty { s.remove("active_subagents"); }
+    });
+}
 pub fn track_subagent_end(p: &Path, session: &str, id: &str) {
     if session.trim().is_empty() { return; }
     let key = id.trim();
@@ -272,6 +303,15 @@ pub fn uncovered_working_warning(p: &Path, session: &str, tasks: &[Value], promp
         .take(4).collect();
     (!uncovered.is_empty()).then(|| format!("Existing `working` task(s) with no active subagent ({}): do NOT abandon them when switching to this new prompt — spawn parallel subagents for independent tracks or pause/finish them via `end_tasks`.", uncovered.join(", ")))
 }
+fn wait_inbox_bin_for(mac_bundle: Option<&Path>, exe: Option<&Path>) -> String {
+    let pick = mac_bundle.filter(|p| p.is_file()).or_else(|| exe.filter(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("hive")))).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "hive".into());
+    if pick.contains(' ') { format!("'{pick}'") } else { pick }
+}
+pub fn resolved_hive_bin() -> String {
+    let mac = cfg!(target_os = "macos").then(|| Path::new("/Applications/Hive.app/Contents/MacOS/hive"));
+    let exe = std::env::current_exe().ok();
+    wait_inbox_bin_for(mac, exe.as_deref())
+}
 pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
     let safe: String = session.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     let Some(pid) = (!safe.is_empty()).then(|| p.parent().and_then(|d| std::fs::read_to_string(d.join(format!("wait-inbox-{safe}.pid"))).ok())).flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else { return false; };
@@ -296,7 +336,8 @@ pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value
             }
             if active_bg > 0 && !session.trim().is_empty() && indep.len() <= active_bg && !wait_inbox_watcher_alive(p, session) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
                 mutate(p, session, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
-                return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"hive wait-inbox {} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately.", session.trim()));
+                let bin = resolved_hive_bin();
+                return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{bin} wait-inbox {} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately.", session.trim()));
             }
             return StopDecision::Allow { mark_idle: false, skip_checks: true };
         }
@@ -483,6 +524,13 @@ mod tests {
         assert!(active_subagent_count(&clr, "p1") == 1 && active_pinned_task_ids(&clr, "p1").contains(&10));
         track_subagent_end(&clr, "p1", "sub-conv-1");
         assert!(active_subagent_count(&clr, "p1") == 0 && !has_waiting_bg_timer(&clr, "p1") && parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_some());
+        let list_out = json!({"output": "You have 3 active subagent(s):\n[{\"conversationId\":\"sub-run-1\",\"state\":\"running\"},{\"conversationId\":\"sub-wait-2\",\"state\":\"waiting_for_dependents\"},{\"conversationId\":\"sub-idle-3\",\"state\":\"idle\"}]"});
+        sync_subagents_list(&clr, "p1", &[&list_out]);
+        assert_eq!(active_subagent_count(&clr, "p1"), 2);
+        let list_done = json!({"output": "[{\"conversationId\":\"sub-run-1\",\"state\":\"idle\"},{\"conversationId\":\"sub-wait-2\",\"state\":\"running\"}]"});
+        sync_subagents_list(&clr, "p1", &[&list_done]);
+        assert_eq!(active_subagent_count(&clr, "p1"), 1);
+        track_subagent_end(&clr, "p1", "sub-wait-2");
         let open_only = vec![json!({"id":20,"status":"open","title":"Fix stroke distortion"}), json!({"id":21,"status":"open","title":"Benchmark SSR rewrite"}), json!({"id":22,"status":"waiting_on","title":"Follow-up"})];
         assert!(matches!(evaluate_stop_gate(&clr, "s-open", true, &open_only, None, "INV"), StopDecision::Block(r) if r.contains("#20") && r.contains("Fix stroke distortion") && r.contains("#21") && r.contains("Benchmark SSR rewrite") && r.contains("PARALLEL SUBAGENT COMMAND") && !r.contains("#22")));
         assert!(matches!(evaluate_stop_gate(&clr, "s-open", true, &open_only, None, "INV"), StopDecision::Block(r) if r.contains("SECOND STOP ATTEMPT BLOCKED")));
@@ -494,7 +542,11 @@ mod tests {
         track_subagent_end(&clr, "s-part", "unrekeyed-cid-1");
         assert!(matches!(evaluate_stop_gate(&clr, "s-part", true, &open_only, None, "INV"), StopDecision::Block(_)));
         let one_open = vec![json!({"id":29,"status":"working","title":"Solo bg task"})]; track_subagent_start(&clr, "s-wait", "call_w");
-        assert!(matches!(evaluate_stop_gate(&clr, "s-wait", true, &one_open, None, "INV"), StopDecision::Block(r) if r.contains("hive wait-inbox s-wait")));
+        let exp_cmd = format!("{} wait-inbox s-wait --timeout 1200", resolved_hive_bin());
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait", true, &one_open, None, "INV"), StopDecision::Block(r) if r.contains(&exp_cmd)));
+        let fake_mac = clr.parent().unwrap().join("fake-hive-bin"); std::fs::write(&fake_mac, b"").unwrap();
+        assert_eq!((wait_inbox_bin_for(Some(&fake_mac), None), wait_inbox_bin_for(None, Some(Path::new("/usr/local/bin/hive"))), wait_inbox_bin_for(None, Some(Path::new("/tmp/deps/hive-abc123"))), wait_inbox_bin_for(None, Some(Path::new("/opt/My Hive/hive")))), (fake_mac.to_string_lossy().into_owned(), "/usr/local/bin/hive".into(), "hive".into(), "'/opt/My Hive/hive'".into()));
+        let _ = std::fs::remove_file(&fake_mac);
         let wpid = clr.parent().unwrap().join("wait-inbox-s-wait-ok.pid"); std::fs::write(&wpid, std::process::id().to_string()).unwrap(); track_subagent_start(&clr, "s-wait-ok", "call_w2");
         assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true })); let _ = std::fs::remove_file(&wpid);
         let par_tasks = vec![json!({"id":301,"status":"working","title":"Install downloaded Alpha Sans (.ttf) font on MacBook and select it in active app/document","quote":"Install font and select in Pages"}), json!({"id":302,"status":"working","title":"Design & implement instant pre-generated AlphaSans-Regular.ttf download","quote":"Make font download instant"}), json!({"id":303,"status":"working","title":"Deploy owner-approved @demo X link, post-round coffee copy, and V7 updates","quote":"Deploy V7 and coffee copy"}), json!({"id":304,"status":"working","title":"Complete Stage 2 Svelte 5 + SvelteKit 2 + TypeScript SSR migration (direct D1 + parity, verify on demo-svelte.pages.dev)","quote":"Finish stage 2 sveltekit migration"})];
