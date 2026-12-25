@@ -1005,7 +1005,8 @@ impl Hive {
                             .unwrap_or(follows_up_id)
                     } else { 0 };
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
-                    let est_mins = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
+                    let raw_est = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
+                    let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { 0 };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
                         else if !auto_deps.is_empty() || (!writes.is_empty() && unmet_dep) { "waiting_on" }
@@ -1032,7 +1033,7 @@ impl Hive {
                         active_fps.retain(|(id, _)| *id != old_id);
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": init_status, "assignee": assignee});
-                    if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); }
+                    if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); if est_mins != raw_est { entry["raw_estimated_mins"] = json!(raw_est); } }
                     if due_at > 0 { entry["due_at"] = json!(due_at); }
                     if !dep_ids.is_empty() { entry["depends_on"] = json!(dep_ids); }
                     if !writes.is_empty() { entry["writes"] = json!(writes); }
@@ -1057,7 +1058,8 @@ impl Hive {
                 if !auto_wired_notes.is_empty() { resp["auto_wired"] = json!(auto_wired_notes); }
                 let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
-                if open_indep >= 3 {
+                if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
+                if open_indep >= 2 {
                     resp["tip"] = json!(format!("You now have {open_indep} independent open tracks — proactively call `spawn_subagent(title, prompt)` for read-only research, audits, or verification tracks so they run in parallel without waiting for the owner to ask."));
                 }
                 return Ok(json!(resp.to_string()));

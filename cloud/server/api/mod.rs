@@ -505,6 +505,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             Res::json(&json!(rows))
         }
+        ("GET", ["api", "tasks", "analytics"]) => Res::json(&crate::db::timing_analytics::build_analytics(hive, req.q("days").parse().unwrap_or(30), req.q("project"))),
+        ("GET", ["api", "tasks", "analytics", "view"]) => Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::timing_analytics::render_analytics_html(&crate::db::timing_analytics::build_analytics(hive, req.q("days").parse().unwrap_or(30), req.q("project"))), json!({"home":"/api/tasks/analytics"})))
+            .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
         ("GET", ["api", "tasks", _]) if req.q("view") == "popup" => {
             let Some(card) = hive.db.get(
                 "select t.id, t.title, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
@@ -647,7 +650,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let txt = if s(&b["mode"]) == "plan" { format!("[PLAN MODE: outline a plan and wait before editing]\n{}", s(&b["text"])) } else { s(&b["text"]) };
             let fu_id = b["follows_up_task_id"].as_i64().unwrap_or(0);
             let want_queue = b["queue"] == true || s(&b["delivery"]) == "queue";
-            let res = if want_queue { hive.queue_owner_message(tid, &txt, fu_id) } else { hive.message_task_with_followup(tid, 0, &txt, "owner", fu_id).map(|()| json!({"ok":true,"queued":false})) };
+            let desktop_delivered = !want_queue && s(&b["delivery"]) == "desktop_ui";
+            let res = if want_queue { hive.queue_owner_message(tid, &txt, fu_id) } else { hive.message_task_with_delivery(tid, 0, &txt, "owner", fu_id, desktop_delivered).map(|()| json!({"ok":true,"queued":false,"delivery":if desktop_delivered { "desktop_ui" } else { "server" }})) };
             ok_or(res.map(|out| {
                 crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("msg:{tid}:{cmid}"), out.clone()); }
@@ -662,7 +666,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if !cmid.is_empty() {
                 if let Some(cached) = hive.dedup_sent_get(&format!("clarify:{tid}:{cmid}")) { return Res::json(&cached); }
             }
+            let desktop_delivered = s(&b["delivery"]) == "desktop_ui";
             ok_or(ops::answer_clarification(hive, tid, &b).inspect(|out| {
+                if desktop_delivered { hive.db.run("update messages set seen=1 where id=(select max(id) from messages where to_task=? and kind='inbox' and seen=0)", args!(tid)); }
                 crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("clarify:{tid}:{cmid}"), out.clone()); }
             }), 400)

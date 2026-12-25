@@ -415,16 +415,12 @@ impl Hive {
             &[],
         ) {
             let (aid, tid) = (a["id"].as_i64().unwrap_or(0), a["task_id"].as_i64().unwrap_or(0));
-            if aid <= 0 || self.running.lock().unwrap().contains_key(&aid) {
-                continue;
-            }
-            if tid > 0 {
-                self.db.run("update tasks set updated=? where id=?", args!(now(), tid));
-            }
-            self.spawn_turn(
-                aid,
-                "Hive restarted while you were working. Carry on with your task.".into(),
-            );
+            if aid <= 0 || self.running.lock().unwrap().contains_key(&aid) { continue; }
+            if tid > 0 { self.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
+            if self.drain_queued_messages(aid, tid) { continue; }
+            let pending = self.db.get("select text from log where agent_id=?1 and who='owner' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('agent','done')),0) order by id desc limit 1", args!(aid)).map(|r| s(&r["text"])).unwrap_or_default();
+            let prompt = if pending.trim().is_empty() { "Hive restarted while you were working. Carry on with your task.".into() } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}", short(pending.trim(), 1200)) };
+            self.spawn_turn(aid, prompt);
         }
         for q in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%)'", &[]) {
             let tid = q["id"].as_i64().unwrap_or(0);
@@ -1013,6 +1009,10 @@ impl Hive {
     }
 
     pub fn message_task_with_followup(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64) -> Result<(), String> {
+        self.message_task_with_delivery(task_id, request, text, from, follows_up_task_id, false)
+    }
+
+    pub fn message_task_with_delivery(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool) -> Result<(), String> {
         let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         if s(&task["status"]) == "dropped" && from != "owner" { return Ok(()); }
         if from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(()); }
@@ -1046,16 +1046,17 @@ impl Hive {
         }
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
-        let was_needs = s(&task["status"]) == "needs";
+        let (was_needs, ts) = (s(&task["status"]) == "needs", now());
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
-            let (was_idle, ts) = (matches!(s(&a["status"]).as_str(), "idle" | "done"), now());
+            let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
             self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
             if !has_unmet {
                 let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
                 self.db.run(sql, args!(ts, task_id));
             }
-            if from == "owner" { self.db.run("update tasks set reviewed_at=0, updated=? where id=?", args!(ts, task_id)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+            if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+            if desktop_delivered { self.bump(); return Ok(()); }
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
             self.bump();
@@ -1066,33 +1067,35 @@ impl Hive {
             return Ok(());
         }
         if from == "handoff" && was_needs {
-            self.db.run("update tasks set updated=? where id=?", args!(now(), task_id));
+            self.db.run("update tasks set updated=? where id=?", args!(ts, task_id));
             self.bump();
             return Ok(());
         }
         if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on") {
-            let sql = if was_needs { "update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, updated=? where id=?" };
-            self.db.run(sql, args!(now(), task_id));
+            let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=?" };
+            self.db.run(sql, args!(ts, task_id));
         }
-        if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
-        if a["task_id"] != task["id"] {
+        if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+        let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
+        if is_ck && root_tid > 0 && root_tid != task_id {
+            self.db.run("update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('idle','needs','done','dropped','queued')", args!(ts, root_tid));
+        } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy {
-                self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), task_id));
+                self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id));
                 self.bump();
                 return Ok(());
             }
-            self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, now(), agent));
+            self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, ts, agent));
         }
         let _lock = self.assignments.lock().unwrap();
+        self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         self.kill_running(agent);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
-        if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) {
-            ev.gate_rejections = 0;
-            ev.last_gate_tag.clear();
-        }
-        self.spawn_turn(agent, format!("Message from {from}: {text}"));
+        if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.gate_rejections = 0; ev.last_gate_tag.clear(); }
+        let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("Message from {from} about task #{task_id}: {text}") } else { format!("Message from {from}: {text}") };
+        self.spawn_turn(agent, prompt);
         Ok(())
     }
 
