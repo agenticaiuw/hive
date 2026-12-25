@@ -223,13 +223,15 @@ fn main() {
         Some("detect") => println!("{}", connect::detect_json()),
         Some("doctor") => println!("{}", status::doctor_json()),
         Some("wait-inbox") => {
-            let sid = args.get(1).map(|s| s.trim()).unwrap_or("");
-            if sid.is_empty() { fail("usage: hive wait-inbox <session-id> [--timeout <secs>]".into()); }
+            let mut sids: Vec<String> = args.iter().skip(1).filter(|s| !s.starts_with('-') && !s.chars().all(|c| c.is_ascii_digit())).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if let Ok(ov) = std::env::var("HIVE_SESSION_OVERRIDE") { if !ov.trim().is_empty() && !sids.iter().any(|x| x == ov.trim()) { sids.push(ov.trim().into()); } }
+            if sids.is_empty() { fail("usage: hive wait-inbox <session-id> [alias-id...] [--timeout <secs>]".into()); }
             let timeout = args.windows(2).find(|w| w[0] == "--timeout").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(1200).clamp(1, 3600);
             let dirty = hive_protocol::conf_path("inbox-dirty");
-            match wait_for_inbox_dirty(&dirty, sid, timeout) {
-                Some(ts) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
-                None => println!("HIVE_INBOX_TIMEOUT:{sid}"),
+            let _guards = write_wait_inbox_pids(&sids);
+            match wait_for_inbox_dirty_any(&dirty, &sids, timeout) {
+                Some((sid, ts)) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
+                None => println!("HIVE_INBOX_TIMEOUT:{}", sids[0]),
             }
         }
         Some("local-start") => match local::start_headless() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
@@ -1324,31 +1326,37 @@ mod instance_tests {
     #[test]
     fn wait_for_inbox_dirty_wakes_immediately_on_timestamp_bump() {
         let path = std::env::temp_dir().join(format!("hive-wait-inbox-test-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"sess-a":1000}"#).unwrap();
+        std::fs::write(&path, r#"{"sess-a":1000,"sess-b":1000}"#).unwrap();
         let p2 = path.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(120));
-            std::fs::write(&p2, r#"{"sess-a":1005}"#).unwrap();
+            std::fs::write(&p2, r#"{"sess-a":1000,"sess-b":1005}"#).unwrap();
         });
-        assert_eq!(super::wait_for_inbox_dirty(&path, "sess-a", 3), Some(1005));
+        assert_eq!(super::wait_for_inbox_dirty_any(&path, &["sess-a".into(), "sess-b".into()], 3), Some(("sess-b".into(), 1005)));
         t.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
 }
 
-fn read_inbox_dirty_ts(path: &std::path::Path, sid: &str) -> i64 {
-    std::fs::read_to_string(path).ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get(sid).and_then(|x| x.as_i64()))
-        .unwrap_or(0)
+struct PidFileGuard(Vec<std::path::PathBuf>);
+impl Drop for PidFileGuard { fn drop(&mut self) { for p in &self.0 { let _ = std::fs::remove_file(p); } } }
+fn write_wait_inbox_pids(sids: &[String]) -> PidFileGuard {
+    let Some(dir) = hive_protocol::conf_path("inbox-dirty").parent().map(std::path::Path::to_path_buf) else { return PidFileGuard(Vec::new()); };
+    let _ = std::fs::create_dir_all(&dir);
+    let pid = std::process::id().to_string();
+    PidFileGuard(sids.iter().filter_map(|s| {
+        let safe: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+        (!safe.is_empty()).then(|| dir.join(format!("wait-inbox-{safe}.pid"))).filter(|p| std::fs::write(p, &pid).is_ok())
+    }).collect())
 }
-
-fn wait_for_inbox_dirty(path: &std::path::Path, sid: &str, timeout_secs: u64) -> Option<i64> {
-    let base = read_inbox_dirty_ts(path, sid);
+fn read_inbox_dirty_ts(path: &std::path::Path, sid: &str) -> i64 {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get(sid).and_then(|x| x.as_i64())).unwrap_or(0)
+}
+fn wait_for_inbox_dirty_any(path: &std::path::Path, sids: &[String], timeout_secs: u64) -> Option<(String, i64)> {
+    let bases: Vec<(String, i64)> = sids.iter().map(|s| (s.clone(), read_inbox_dirty_ts(path, s))).collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     while std::time::Instant::now() < deadline {
-        let cur = read_inbox_dirty_ts(path, sid);
-        if cur > base { return Some(cur); }
+        for (sid, base) in &bases { let cur = read_inbox_dirty_ts(path, sid); if cur > *base { return Some((sid.clone(), cur)); } }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     None

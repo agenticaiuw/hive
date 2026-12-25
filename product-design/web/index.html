@@ -469,7 +469,7 @@ function message(r, sources) {
       }
       return `<div>${esc(p)}</div>`;
     }).join('');
-    const ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Queued (agent busy)</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
+    const ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Delivering…</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
     return `<div class="msg me" style="flex-direction:column;align-items:flex-end;gap:3px"><div>${parts}</div>${(ts || dlv) ? `<div style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--faint);padding-right:6px">${dlv}${ts ? `<time>${esc(ts)}</time>` : ''}</div>` : ''}</div>`;
   }
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Waiting</span>' : '';
