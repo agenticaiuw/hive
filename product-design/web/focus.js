@@ -46,20 +46,26 @@ export const getUiLayout = () => { try { return localStorage.getItem(LAYOUT_KEY)
 export const setUiLayout = m => { const v = m === 'classic' ? 'classic' : 'focus'; try { localStorage.setItem(LAYOUT_KEY, v); } catch {} return v; };
 
 const fmtMins = m => { const n = Math.max(0, Number(m) || 0); if (n > 0 && n < 1) return `${Math.max(1, Math.round(n * 60))}s`; const r = Math.round(n); return r < 60 ? `${r}m` : (r % 60 ? `${Math.floor(r / 60)}h ${r % 60}m` : `${Math.floor(r / 60)}h`); };
+const fmtDurMs = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60), r = s % 60; return m < 1 ? `${s}s` : m < 60 ? (r ? `${m}m ${r}s` : `${m}m`) : (m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`); };
 const fmtClock = ms => { if (!(ms > 0)) return ''; try { return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }); } catch { return ''; } };
 const cleanLine = s => String(s || '').replace(/^\s*\[(?:blocked|working|done)\]\s*/i, '').replace(/[*#`]+/g, '').replace(/\s+/g, ' ').trim();
 
 export function formatHonestTiming(task, det, now = Date.now()) {
   const src = (det && (det.active_mins != null || det.active_ms != null)) ? det : (task || {});
   const est = Number(det?.estimated_mins || task?.estimated_mins || 0), st = String(task?.status || src.status || '');
-  const rawAct = src.active_mins != null ? Number(src.active_mins) : (src.active_ms > 0 ? src.active_ms / 60000 : null);
+  const rawActMs = src.active_ms > 0 ? Number(src.active_ms) : (src.active_mins != null ? Number(src.active_mins) * 60000 : null);
   const wait = src.human_wait_mins != null ? Number(src.human_wait_mins) : (src.human_wait_ms > 0 ? src.human_wait_ms / 60000 : 0);
   const paused = Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
   const sAt = Number(det?.started_at || task?.started_at || 0), cAt = Number(det?.completed_at || task?.completed_at || 0);
+  const actMs = rawActMs != null && rawActMs > 0 ? rawActMs : (st === 'done' && sAt > 0 && cAt >= sAt ? cAt - sAt : (st === 'working' && sAt > 0 && !paused ? Math.max(0, now - sAt) : 0));
   let activeText = '';
-  if (rawAct != null && rawAct > 0) activeText = `${fmtMins(rawAct)} active`;
-  else if (st === 'done' && sAt > 0 && cAt >= sAt) activeText = `${fmtMins((cAt - sAt) / 60000)} active`;
-  else if (st === 'working' && sAt > 0 && !paused) activeText = `${fmtMins(Math.max(0, now - sAt) / 60000)} active`;
+  if (!paused && wait < 1 && (est > 0 || actMs > 0)) {
+    const parts = [];
+    if (est > 0) parts.push(`Est ${fmtMins(est)}`);
+    if (actMs > 0) parts.push(`${st === 'done' ? 'Took' : 'Elapsed'} ${fmtDurMs(actMs)}`);
+    return { activeText: parts.join(' / '), waitText: '', paused: false };
+  }
+  if (actMs > 0) activeText = `${fmtMins(actMs / 60000)} active`;
   else if (est > 0) activeText = `Est ${fmtMins(est)}`;
   const waitText = paused && st === 'needs' ? (wait >= 1 ? `waiting on you (${fmtMins(wait)})` : 'waiting on you')
     : paused && st === 'waiting_on' ? 'waiting'
