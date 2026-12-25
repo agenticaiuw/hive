@@ -40,7 +40,7 @@ enum UnifiedMarkdownBuilder {
         if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
         guard depth < 4 else { return NSMutableAttributedString(string: raw, attributes: baseAttrs) }
         // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*
-        let pattern = #"\[([^\]]+)\]\(((?:hive://|file://|https?://|mailto:|/api/files/)[^)\s]+)\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
+        let pattern = #"!?\[([^\]]+)\]\(((?:hive://|file://|https?://|mailto:|/api/files/|/app/|/(?:Users|home|var|tmp|private)/|~/)[^)\s]+)\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
         guard let re = try? NSRegularExpression(pattern: pattern) else {
             return NSMutableAttributedString(string: raw, attributes: baseAttrs)
         }
@@ -289,14 +289,64 @@ struct UnifiedMarkdownView: NSViewRepresentable {
     }
 }
 
+struct OutcomeImageItem: Equatable, Identifiable { let caption, source: String; var id: String { "\(source)|\(caption)" } }
+
+struct OutcomeImageSource: Equatable {
+    let apiPath: String?; let localURL, remoteURL: URL?; let displayName: String
+    static func resolve(_ raw: String) -> OutcomeImageSource {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), p = (t.hasPrefix("<") && t.hasSuffix(">")) ? String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : t
+        let low = p.lowercased(), nm: (String) -> String = { let n = ($0 as NSString).lastPathComponent; return n.isEmpty ? "Image" : n }
+        if low.hasPrefix("http://") || low.hasPrefix("https://") {
+            if let r = p.range(of: "/api/files/") { let api = String(p[r.lowerBound...]); return .init(apiPath: api, localURL: nil, remoteURL: URL(string: p), displayName: nm(api)) }
+            let u = URL(string: p); return .init(apiPath: nil, localURL: nil, remoteURL: u, displayName: nm(u?.lastPathComponent ?? ""))
+        }
+        if low.hasPrefix("/api/files/") || low.hasPrefix("api/files/") {
+            let api = p.hasPrefix("/") ? p : "/\(p)", rest = String(api.dropFirst("/api/files".count))
+            let loc = ["/Users/", "/home/", "/var/", "/tmp/", "/private/"].contains(where: { rest.hasPrefix($0) }) ? URL(fileURLWithPath: rest.removingPercentEncoding ?? rest) : nil
+            return .init(apiPath: api, localURL: loc, remoteURL: nil, displayName: nm(loc?.path ?? api))
+        }
+        if let loc = IdeStore.localFileURL(for: p) { return .init(apiPath: nil, localURL: loc, remoteURL: nil, displayName: nm(loc.path)) }
+        return .init(apiPath: nil, localURL: nil, remoteURL: nil, displayName: "Image")
+    }
+}
+
 enum RichOutcomeBlock: Equatable {
     case document(String)
     case diff(String)
     case image(String, String)
+    case imageGallery([OutcomeImageItem])
     case collapsible(String, String)
 }
 
 enum RichOutcomeParser {
+    private static let rasterExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+    static func isImageFilename(_ s: String) -> Bool { rasterExts.contains(((String((s.split(separator: "?", maxSplits: 1).first ?? s[...]).split(separator: "#", maxSplits: 1).first ?? "")) as NSString).pathExtension.lowercased()) }
+    static func isImageLink(isBang: Bool, label: String, href: String) -> Bool {
+        let h = href.trimmingCharacters(in: .whitespacesAndNewlines), low = h.lowercased()
+        guard !h.isEmpty else { return false }
+        if isBang { return true }
+        if low.hasPrefix("/api/files/") || low.hasPrefix("api/files/") || ((low.hasPrefix("http://") || low.hasPrefix("https://")) && low.contains("/api/files/")) { return isImageFilename(h) || isImageFilename(label) }
+        if let loc = IdeStore.localFileURL(for: h) { return isImageFilename(loc.path) || isImageFilename(label) }
+        return (low.hasPrefix("http://") || low.hasPrefix("https://")) && isImageFilename(h)
+    }
+    static func extractImageLinks(from markdown: String) -> [OutcomeImageItem] {
+        guard let re = try? NSRegularExpression(pattern: #"(!?)\[([^\]]+)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)"#) else { return [] }
+        var out: [OutcomeImageItem] = [], seen: Set<String> = [], inCode = false
+        for line in markdown.components(separatedBy: "\n") {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inCode.toggle(); continue }
+            if inCode { continue }
+            let ns = line as NSString
+            for m in re.matches(in: line, range: NSRange(location: 0, length: ns.length)) where ns.substring(to: m.range.location).filter({ $0 == "`" }).count % 2 == 0 {
+                let hr = m.range(at: 3).location != NSNotFound ? m.range(at: 3) : m.range(at: 4)
+                guard hr.location != NSNotFound else { continue }
+                let href = ns.substring(with: hr).trimmingCharacters(in: .whitespacesAndNewlines)
+                let clean = ns.substring(with: m.range(at: 2)).replacingOccurrences(of: #"[`*_]+"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isImageLink(isBang: m.range(at: 1).length > 0, label: clean, href: href), seen.insert(href).inserted else { continue }
+                out.append(OutcomeImageItem(caption: clean.isEmpty ? OutcomeImageSource.resolve(href).displayName : clean, source: href))
+            }
+        }
+        return out
+    }
     /// Coalesce all contiguous headings, paragraphs, bullets, links, code, and tables into one continuous
     /// `.document` block so drag-selection for Quote spans across every paragraph and table cell uninterrupted.
     static func parse(_ raw: String) -> [RichOutcomeBlock] {
@@ -307,10 +357,14 @@ enum RichOutcomeParser {
         var inCode = false
         let flushDoc = {
             let txt = docLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !txt.isEmpty { blocks.append(.document(txt)) }
+            if !txt.isEmpty {
+                blocks.append(.document(txt))
+                let gallery = extractImageLinks(from: txt)
+                if !gallery.isEmpty { blocks.append(.imageGallery(gallery)) }
+            }
             docLines.removeAll()
         }
-        let imgRe = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$"#)
+        let imgRe = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)$"#)
         let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
         let allLines = stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var idx = 0
@@ -370,7 +424,8 @@ enum RichOutcomeParser {
                 continue
             }
             if let imgRe, let m = imgRe.firstMatch(in: trim, range: NSRange(trim.startIndex..., in: trim)),
-               let r1 = Range(m.range(at: 1), in: trim), let r2 = Range(m.range(at: 2), in: trim) {
+               let r1 = Range(m.range(at: 1), in: trim),
+               let r2 = Range(m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3), in: trim) {
                 flushDoc()
                 blocks.append(.image(String(trim[r1]), String(trim[r2])))
                 continue
@@ -512,10 +567,67 @@ private struct CollapsibleOutcomeSection: View {
     }
 }
 
+private struct OutcomeImageCard: View {
+    private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
+    let caption, source: String; var compact = false; let onOpenLink: (String) -> Void
+    @State private var picture: NSImage?; @State private var loadDone = false
+    init(caption: String, source: String, compact: Bool = false, onOpenLink: @escaping (String) -> Void) {
+        self.caption = caption; self.source = source; self.compact = compact; self.onOpenLink = onOpenLink
+        let cached = Self.cache.object(forKey: source as NSString); _picture = State(initialValue: cached); _loadDone = State(initialValue: cached != nil)
+    }
+    private func store(_ img: NSImage) { Self.cache.setObject(img, forKey: source as NSString, cost: max(1, Int(img.size.width * img.size.height * 4))); picture = img; loadDone = true }
+    private func loadBytes(_ src: OutcomeImageSource) async -> Data? {
+        if let loc = src.localURL {
+            if let d = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: loc) }).value { return d }
+            if src.apiPath == nil && loc.deletingLastPathComponent().lastPathComponent == "files" {
+                let nm = loc.lastPathComponent, api = nm.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }.map { "/api/files/\($0)" } ?? "/api/files/\(nm)"
+                if let d = await IdeStore.shared.apiData("GET", api) { return d }
+            }
+        }
+        if let api = src.apiPath {
+            if let d = await IdeStore.shared.apiData("GET", api) { return d }
+            if let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token), let (d, _) = try? await URLSession.shared.data(from: u) { return d }
+        }
+        if let r = src.remoteURL, src.apiPath == nil, let (d, _) = try? await URLSession.shared.data(from: r) { return d }
+        return nil
+    }
+    var body: some View {
+        let resolved = OutcomeImageSource.resolve(source), title = caption.isEmpty ? resolved.displayName : caption
+        Group {
+            if let picture {
+                Button { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
+                            .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
+                        if compact || !caption.isEmpty {
+                            HStack(spacing: 6) { Text(title).font(inter(11.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
+                        }
+                    }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
+                }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
+                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) }; Button("Open in Preview") { onOpenLink(source) }
+                }
+            } else {
+                Button { onOpenLink(source) } label: {
+                    HStack(spacing: 7) {
+                        if !loadDone { Spinner() } else { Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(Ink.link) }
+                        Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                    }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 10))
+                }.buttonStyle(HandPlain()).handCursor().help("Open image")
+            }
+        }
+        .task(id: source) {
+            if let cached = Self.cache.object(forKey: source as NSString) { picture = cached; loadDone = true; return }
+            picture = nil; loadDone = false
+            if let d = await loadBytes(OutcomeImageSource.resolve(source)), let img = NSImage(data: d), !Task.isCancelled { store(img) } else if !Task.isCancelled { loadDone = true }
+        }
+    }
+}
+
 struct RichOutcomeView: View {
     let markdown: String
     let onQuote: (String) -> Void
     let onOpenLink: (String) -> Void
+    private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
     var body: some View {
         let blocks = RichOutcomeParser.parse(markdown)
         VStack(alignment: .leading, spacing: 14) {
@@ -527,13 +639,15 @@ struct RichOutcomeView: View {
                 case let .diff(patch):
                     DiffOutcomeView(diff: patch)
                 case let .image(caption, path):
-                    VStack(alignment: .leading, spacing: 5) {
-                        AttachmentPreview(path: path)
-                        if !caption.isEmpty { Text(caption).font(inter(11.5)).foregroundStyle(Ink.muted) }
+                    OutcomeImageCard(caption: caption, source: path, compact: false, onOpenLink: onOpenLink)
+                case let .imageGallery(items):
+                    if items.count == 1, let only = items.first {
+                        OutcomeImageCard(caption: only.caption, source: only.source, compact: false, onOpenLink: onOpenLink)
+                    } else {
+                        LazyVGrid(columns: galleryCols, alignment: .leading, spacing: 10) {
+                            ForEach(items) { item in OutcomeImageCard(caption: item.caption, source: item.source, compact: true, onOpenLink: onOpenLink) }
+                        }
                     }
-                    .padding(8)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
                 case let .collapsible(summary, body):
                     CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, onQuote: onQuote, onOpenLink: onOpenLink)
                 }

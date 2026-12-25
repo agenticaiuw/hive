@@ -267,20 +267,19 @@ extension IdeStore {
     nonisolated static func localFileURL(for target: String) -> URL? {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
-        if t.hasPrefix("hive:///") {
-            let raw = String(t.dropFirst("hive://".count))
-            let path = (raw.removingPercentEncoding ?? raw) as NSString
-            return URL(fileURLWithPath: path.expandingTildeInPath)
+        if t.lowercased().hasPrefix("hive://file?") {
+            let raw = URLComponents(string: t)?.queryItems?.first(where: { $0.name == "path" })?.value
+                ?? t.split(separator: "?", maxSplits: 1).dropFirst().first.flatMap { String($0.split(separator: "#", maxSplits: 1).first ?? $0).split(separator: "&").first(where: { $0.hasPrefix("path=") }) }.map { let v = String($0.dropFirst(5)); return v.removingPercentEncoding ?? v }
+            guard let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
+            return URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
         }
+        if t.hasPrefix("hive:///") { let r = String(t.dropFirst("hive://".count)); return URL(fileURLWithPath: ((r.removingPercentEncoding ?? r) as NSString).expandingTildeInPath) }
         if t.hasPrefix("file://") {
             if let u = URL(string: t), u.isFileURL { return u }
-            let raw = String(t.dropFirst("file://".count))
-            let path = (raw.removingPercentEncoding ?? raw) as NSString
-            return URL(fileURLWithPath: path.expandingTildeInPath)
+            let r = String(t.dropFirst("file://".count))
+            return URL(fileURLWithPath: ((r.removingPercentEncoding ?? r) as NSString).expandingTildeInPath)
         }
-        if t.hasPrefix("/") || t.hasPrefix("~") {
-            return URL(fileURLWithPath: (t as NSString).expandingTildeInPath)
-        }
+        if (t.hasPrefix("/") && !t.hasPrefix("/api/") && !t.hasPrefix("/app/")) || t.hasPrefix("~") { return URL(fileURLWithPath: (t as NSString).expandingTildeInPath) }
         return nil
     }
     func open(task id: Int, focusLogId: Int = 0) {

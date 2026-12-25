@@ -558,23 +558,65 @@ export function renderDiffOutcomeHtml(raw, esc) {
   }).join('');
 }
 
+const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+function decodeHiveFileHref(rawHref) {
+  const href = String(rawHref || '').replace(/&amp;/g, '&').trim();
+  if (/^hive:\/\/file\?/i.test(href)) {
+    const m = href.slice(href.indexOf('?') + 1).split('#')[0].split('&').find(kv => kv.startsWith('path='));
+    if (!m) return null;
+    let d = m.slice(5); try { d = decodeURIComponent(d); } catch {}
+    if (!d) return null;
+    return { localPath: d, target: `hive://${(d.startsWith('/') ? d : `/${d}`).split('/').map(encodeURIComponent).join('/')}` };
+  }
+  if (!href.startsWith('hive:///') && !href.startsWith('file://')) return null;
+  let d = href.slice(7).replace(/^localhost(?=\/)/i, ''); try { d = decodeURIComponent(d); } catch {}
+  return { localPath: d, target: href };
+}
+function isWebOutcomeImage(href, plainLabel, isBang = false) {
+  const clean = String(href || '').replace(/&amp;/g, '&').trim();
+  if (!clean || /^(?:hive|file):/i.test(clean)) return false;
+  if (isBang) return /^(?:\/(?:api|app)\/|https?:\/\/|data:image\/)/i.test(clean);
+  const noQ = clean.split(/[?#]/)[0];
+  return /^(?:https?:\/\/[^/]+)?\/api\/files\//i.test(clean) ? (OUTCOME_IMG_EXT.test(noQ) || OUTCOME_IMG_EXT.test(plainLabel)) : (/^https?:\/\//i.test(clean) && OUTCOME_IMG_EXT.test(noQ));
+}
+
 export function renderRichOutcomeHtml(raw, esc) {
+  const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
+  const shotBtn = (srcEsc, capEsc, compact = false) => {
+    const alt = capEsc || 'Evidence screenshot';
+    const st = compact ? ' style="margin:0;max-width:240px;text-align:left;color:var(--fg)"' : '';
+    const imgSt = compact ? ' style="width:100%;max-height:165px;object-fit:contain;background:var(--bg)"' : '';
+    return `<button type="button" class="ev-shot"${st} onclick="openLightbox('${jsAttr(srcEsc)}','${jsAttr(alt)}')"><img src="${srcEsc}" alt="${alt}" loading="lazy"${imgSt}>${capEsc ? `<span>${capEsc}</span>` : ''}</button>`;
+  };
+  let gallery = [], gallerySeen = new Set();
   const inline = s => {
     let out = esc(s);
     out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/)[^)\s]+)\)/g, (_, lbl, href) =>
-      `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${href.replace(/'/g, '&#39;')}')">${lbl} ›</a>`);
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, lbl, href) =>
-      `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
-    out = out.replace(/\[([^\]]+)\]\((\/(?:api|app)\/[^)\s]+)\)/g, (_, lbl, href) =>
-      `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
+      const f = decodeHiveFileHref(href);
+      const t = f ? esc(f.target) : href, title = f ? ` title="${esc(f.localPath)}"` : '';
+      return `<a href="${t}" class="hive-jump"${title} onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
+    });
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:https?:\/\/|\/(?:api|app)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, lbl, href) => {
+      const plain = lbl.replace(/<[^>]+>/g, '').trim();
+      if (isWebOutcomeImage(href, plain, !!bang)) {
+        if (!gallerySeen.has(href)) { gallerySeen.add(href); gallery.push({ srcEsc: href, capEsc: plain }); }
+        return `<a href="${href}" target="_blank" rel="noopener" onclick="event.preventDefault();openLightbox('${jsAttr(href)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`;
+      }
+      return `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`;
+    });
     return out;
   };
   const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
   const out = [];
   let inCode = false, codeLang = '', codeBuf = [], listTag = '', tbl = [];
-  const flushList = () => { if (listTag) { out.push(`</${listTag}>`); listTag = ''; } };
+  const flushGallery = () => {
+    if (!gallery.length) return;
+    out.push(`<div class="ev-gallery" style="display:flex;flex-wrap:wrap;gap:10px;margin:8px 0 14px;align-items:flex-start">${gallery.map(g => shotBtn(g.srcEsc, g.capEsc, gallery.length > 1)).join('')}</div>`);
+    gallery = []; gallerySeen = new Set();
+  };
+  const flushList = () => { if (listTag) { out.push(`</${listTag}>`); listTag = ''; flushGallery(); } };
   const flushTable = () => {
     if (!tbl.length) return;
     const rows = tbl.filter(r => !/^\|?\s*[-:| ]+\|?\s*$/.test(r));
@@ -583,12 +625,11 @@ export function renderRichOutcomeHtml(raw, esc) {
       const head = cells(rows[0]);
       out.push(`<table><thead><tr>${head.map(c => `<th>${inline(c)}</th>`).join('')}</tr></thead><tbody>${rows.slice(1).map(r => `<tr>${cells(r).map(c => `<td>${inline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
     }
-    tbl = [];
+    tbl = []; flushGallery();
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i], t = line.trim();
-    if (t.startsWith('```')) {
-      flushList(); flushTable();
+    if (t.startsWith('```')) { flushList(); flushTable(); flushGallery();
       if (inCode) {
         const body = codeBuf.join('\n');
         const isDiff = codeLang === 'diff' || (body.includes('\n@@ ') && (body.includes('+++ ') || body.includes('diff --git ')));
@@ -598,8 +639,7 @@ export function renderRichOutcomeHtml(raw, esc) {
       continue;
     }
     if (inCode) { codeBuf.push(line); continue; }
-    if (/^<details\b[^>]*>/i.test(t)) {
-      flushList(); flushTable();
+    if (/^<details\b[^>]*>/i.test(t)) { flushList(); flushTable(); flushGallery();
       const inner = [t.replace(/^<details\b[^>]*>/i, '')];
       let depth = 1;
       if (/<\/details>/i.test(inner[0])) { inner[0] = inner[0].replace(/<\/details>[\s\S]*$/i, ''); depth = 0; }
@@ -616,19 +656,19 @@ export function renderRichOutcomeHtml(raw, esc) {
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
       if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
       if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc)}</div></details>`);
-      continue;
+      flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
     flushTable();
     const imgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$/);
     if (imgM) {
-      flushList();
-      const cap = imgM[1], src = imgM[2];
-      out.push(`<button type="button" class="ev-shot" onclick="openLightbox('${esc(src)}','${esc(cap || 'Evidence screenshot')}')"><img src="${esc(src)}" alt="${esc(cap || 'Evidence screenshot')}" loading="lazy">${cap ? `<span>${esc(cap)}</span>` : ''}</button>`);
+      flushList(); flushGallery();
+      const cap = imgM[1], src = imgM[2], f = decodeHiveFileHref(src);
+      out.push(f ? `<a href="${esc(f.target)}" class="hive-jump" title="${esc(f.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(f.target))}')">${esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')} ›</a>` : shotBtn(esc(src), esc(cap)));
       continue;
     }
     const hM = t.match(/^(#{1,3})\s+(.+)$/);
-    if (hM) { flushList(); const lvl = hM[1].length; out.push(`<h${lvl}>${inline(hM[2])}</h${lvl}>`); continue; }
+    if (hM) { flushList(); const lvl = hM[1].length; out.push(`<h${lvl}>${inline(hM[2])}</h${lvl}>`); flushGallery(); continue; }
     const ulM = t.match(/^[-*•]\s+(.+)$/);
     if (ulM) { if (listTag !== 'ul') { flushList(); listTag = 'ul'; out.push('<ul>'); } out.push(`<li>${inline(ulM[1])}</li>`); continue; }
     const olM = t.match(/^\d+\.\s+(.+)$/);
@@ -636,10 +676,10 @@ export function renderRichOutcomeHtml(raw, esc) {
     flushList();
     if (!t) continue;
     if (/^---+$/.test(t)) { out.push('<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">'); continue; }
-    out.push(`<p>${inline(t)}</p>`);
+    out.push(`<p>${inline(t)}</p>`); flushGallery();
   }
   if (inCode && codeBuf.length) out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`);
-  flushList(); flushTable();
+  flushList(); flushTable(); flushGallery();
   return `<div class="md-rich">${out.join('')}</div>`;
 }
 
