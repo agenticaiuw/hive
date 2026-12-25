@@ -1275,8 +1275,8 @@ pub fn find_local_transcript(home: &std::path::Path, agent_name: &str) -> Option
     let sid = sid.trim();
     if sid.is_empty() || sid.contains('/') || sid.contains('\\') || sid.contains("..") { return None; }
     match kind {
-        "antigravity" => ["transcript_full.jsonl", "transcript.jsonl"].into_iter()
-            .map(|f| home.join(".gemini/antigravity/brain").join(sid).join(".system_generated/logs").join(f))
+        "antigravity" => [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"].into_iter()
+            .flat_map(|root| ["transcript_full.jsonl", "transcript.jsonl"].into_iter().map(move |f| home.join(root).join(sid).join(".system_generated/logs").join(f)))
             .find(|p| p.is_file()).map(|p| ("antigravity", p)),
         "claude" => std::fs::read_dir(home.join(".claude/projects")).into_iter().flatten().flatten()
             .map(|d| d.path().join(format!("{sid}.jsonl"))).find(|p| p.is_file()).map(|p| ("claude", p)),

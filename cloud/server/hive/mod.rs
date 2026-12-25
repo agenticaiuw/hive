@@ -1136,22 +1136,22 @@ impl Hive {
         let harness = agent_name.split_once(':').map(|(p, _)| match p { "antigravity" => "Antigravity", "claude" => "Claude Code", "codex" => "Codex", _ => p }).unwrap_or("External agent");
         let (why, need) = match reason {
             "agy_not_signed_in" => (
-                "Saved your reply in Hive, but Antigravity CLI on your Mac isn’t signed in yet so Hive couldn’t wake this idle session automatically.",
-                "Click Sign in to Antigravity below once (one-time browser sign-in) and Hive will automatically wake this session and deliver your saved reply.",
+                "Saved your reply in Hive, but Antigravity on your Mac isn’t signed in yet so Hive couldn’t deliver it automatically.",
+                "Click Sign in to Antigravity below once (one-time browser sign-in) and Hive will deliver your saved reply automatically.",
             ),
             "cli_missing" => (
-                "Saved your reply in Hive, but the external CLI wasn’t found on your Mac so Hive couldn’t wake this idle session automatically.",
+                "Saved your reply in Hive, but the external CLI wasn’t found on your Mac so Hive couldn’t deliver it automatically.",
                 "Install the CLI on your Mac or continue directly in the external app to deliver your saved reply.",
             ),
             _ => (
-                "Saved your reply in Hive, but Hive couldn’t wake this idle external session automatically (Mac node offline or CLI exited).",
-                "Click Retry wake below once your Mac is connected, or open the external app to deliver your saved reply.",
+                "Saved your reply in Hive, but Hive couldn’t deliver it while your Mac was offline or busy.",
+                "Click Deliver now below once your Mac is connected, or open the app to continue.",
             ),
         };
         let prog = format!("[blocked] {need}");
         self.db.run("update tasks set status='needs', needs_is_error=1, why=?, need=?, progress=?, updated=? where id=? and status in ('working','open')", args!(why, need, prog, ts, task_id));
         if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
-        self.log(aid, task_id, 0, "hive", &format!("Couldn’t wake {harness}: {why} {need}"));
+        self.log(aid, task_id, 0, "hive", &format!("Couldn’t deliver to {harness}: {why} {need}"));
         self.bump();
         true
     }

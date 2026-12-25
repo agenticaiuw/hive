@@ -654,10 +654,17 @@ fn large_local_transcript_initial_load_seeks_tail_and_caps_rows() {
     assert!(buf.len() > 700_000);
     std::fs::write(&p, &buf).unwrap();
     let (off, rows) = hive_protocol::read_local_transcript_delta(&dir, "antigravity:conv-tail", 1, 0, 0).expect("delta");
+    // Also verify Antigravity CLI (`agy --hub` / `agy -p`) brain root resolves cleanly.
+    let cli_logs = dir.join(".gemini/antigravity-cli/brain/conv-cli/.system_generated/logs");
+    std::fs::create_dir_all(&cli_logs).unwrap();
+    std::fs::write(cli_logs.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\",\"content\":\"hello from agy cli\"}\n").unwrap();
+    let (_, cli_rows) = hive_protocol::read_local_transcript_delta(&dir, "antigravity:conv-cli", 1, 0, 0).expect("cli delta");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(rows.len() <= 120 && !rows.is_empty(), "expected tail cap <= 120 rows, got {}", rows.len());
     assert_eq!(off, buf.len() as u64);
     assert!(rows.last().unwrap()["text"].as_str().unwrap().contains("msg 2000"));
+    assert_eq!(cli_rows.len(), 1);
+    assert_eq!(cli_rows[0]["text"], "hello from agy cli");
 }
 
 #[test]

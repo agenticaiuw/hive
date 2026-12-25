@@ -859,7 +859,7 @@ struct Composer: View {
         guard t.agentRole == "external", t.effectiveNeedsIsError else { return "" }
         let combined = "\(t.why) \(t.need)"
         let mentionsAgy = t.agentName.hasPrefix("antigravity:") || combined.localizedCaseInsensitiveContains("antigravity") || combined.localizedCaseInsensitiveContains("agy")
-        let mentionsWake = combined.localizedCaseInsensitiveContains("Saved your reply in Hive") || combined.localizedCaseInsensitiveContains("Retry wake") || combined.localizedCaseInsensitiveContains("wake this idle")
+        let mentionsWake = combined.localizedCaseInsensitiveContains("Saved your reply in Hive") || combined.localizedCaseInsensitiveContains("Deliver now") || combined.localizedCaseInsensitiveContains("Retry wake") || combined.localizedCaseInsensitiveContains("wake this idle")
         if mentionsAgy && (!localAgySignedIn || combined.localizedCaseInsensitiveContains("signed in") || combined.localizedCaseInsensitiveContains("Sign in to Antigravity")) {
             return "agy_sign_in"
         }

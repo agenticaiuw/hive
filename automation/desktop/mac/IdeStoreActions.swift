@@ -913,21 +913,21 @@ extension IdeStore {
             let signedIn = ok
             await MainActor.run {
                 me.signingInLocalAgy = false; me.localAgySignedIn = signedIn; me.statusNote = ""
-                if signedIn { me.flash("Antigravity signed in — waking waiting sessions…"); me.retryExternalWakes() }
+                if signedIn { me.flash("Antigravity signed in — delivering queued messages…"); me.retryExternalWakes() }
                 else { me.flash("Antigravity sign-in didn’t finish yet. Try again when ready.") }
             }
         }
     }
     func retryExternalWakes() {
         guard !retryingExternalWakes else { return }
-        retryingExternalWakes = true; statusNote = "Waking waiting sessions…"
+        retryingExternalWakes = true; statusNote = "Delivering queued messages…"
         Task {
             defer { retryingExternalWakes = false }
             refreshLocalAgyAuth()
             let r = await api("POST", "/api/external/retry-wakes", body: [:], timeout: 30) as? [String: Any]
             statusNote = ""
             let woken = (r?["woken"] as? NSNumber)?.intValue ?? 0, pending = (r?["pending"] as? NSNumber)?.intValue ?? 0
-            flash(woken > 0 ? "Woke \(woken) waiting session\(woken == 1 ? "" : "s")." : (pending > 0 ? (!localAgySignedIn ? "Sign in to Antigravity first." : "Couldn’t wake yet — check Mac connection.") : "No waiting sessions left to wake."))
+            flash(woken > 0 ? "Delivered to \(woken) session\(woken == 1 ? "" : "s")." : (pending > 0 ? (!localAgySignedIn ? "Sign in to Antigravity first." : "Couldn’t deliver yet — check Mac connection.") : "No queued messages left."))
             refreshState(); refreshChat()
         }
     }
