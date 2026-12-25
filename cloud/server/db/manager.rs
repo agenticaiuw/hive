@@ -577,6 +577,7 @@ mod tests {
         assert!(build_manager_input(&hive, 0).to_string().len() < 4000, "manager payload must omit raw data_json blobs");
         record_manager_status(&hive, "idle", None, true); assert!(!manager_llm_due(&hive), "must not re-run LLM right after run");
         for i in 0..25 { crate::memory::save_profile(&hive.db, &format!("m_{i}"), "val").unwrap(); }
+        hive.db.run("update memory set updated=updated+10 where key like 'm_%'", &[]);
         assert!(manager_llm_due(&hive), ">=25 mutations must unlock LLM pass");
         for _ in 0..4 { hive.log(0, 0, 0, "manager_llm", "pass"); }
         assert!(!manager_llm_due(&hive), "daily manager_llm budget cap (4/day) must halt");
