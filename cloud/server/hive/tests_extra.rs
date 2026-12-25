@@ -837,3 +837,31 @@ fn phone_device_auth_working_pending_inbox_csp_and_pid_guard() {
     assert!(wake_sh.contains("agy-wake-$SID.pid") && wake_sh.contains("kill -0"));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn desktop_ui_delivery_logs_working_skips_inbox_and_cli_wake() {
+    let state = std::env::temp_dir().join(format!("hive-desktop-ui-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8800".into());
+    let tok = "d".repeat(48);
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac:test", now()));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','t','{}','direct','')", args!(now()));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-desk','idle',?,?)", args!(now(), now()));
+    let tid = hive.add_task(rid, &json!({"title":"Desktop Conv","quote":"q","status":"done","mode":"external"}));
+    hive.db.run("update tasks set agent_id=?, status='done', progress='Old summary', reviewed_at=? where id=?", args!(aid, now(), tid));
+    let post = |path: &str, body: Value| crate::api::handle(&hive, crate::http::Req { method: "POST".into(), path: path.into(), query: Default::default(), headers: [("host".into(), "127.0.0.1:8800".into()), ("authorization".into(), format!("Bearer {tok}"))].into_iter().collect(), body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into() });
+    let r = post(&format!("/api/tasks/{tid}/message"), json!({"text":"Continue in Antigravity Desktop","delivery":"desktop_ui"}));
+    assert_eq!((r.status, serde_json::from_slice::<Value>(&r.body).unwrap()["delivery"].as_str()), (200, Some("desktop_ui")));
+    let t = hive.db.get("select status, progress, reviewed_at from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!((s(&t["status"]).as_str(), s(&t["progress"]).as_str(), t["reviewed_at"].as_i64(), s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]).as_str()), ("working", "", Some(0), "working"));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='Continue in Antigravity Desktop'", args!(tid)).is_some());
+    assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 0);
+    ops::save_clarification(&hive, tid, "Pick mode", "Which mode?", &json!([{"label":"Fast","recommended":true},{"label":"Full"}]));
+    hive.db.run("update tasks set status='needs' where id=?", args!(tid));
+    assert_eq!(post(&format!("/api/tasks/{tid}/clarify"), json!({"option_index":0,"choice":"Fast","delivery":"desktop_ui"})).status, 200);
+    assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]).as_str(), hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len()), ("working", 0));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text like 'Clarification selected: Fast%'", args!(tid)).is_some());
+    assert_eq!(post(&format!("/api/tasks/{tid}/message"), json!({"text":"Fallback via CLI wake"})).status, 200);
+    assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 1);
+    std::fs::remove_dir_all(state).ok();
+}

@@ -10,12 +10,19 @@ export function stripTrailingEndTurn(raw) {
   }
   return s;
 }
+function markStaleRunning(task, logs) {
+  const working = task?.status === 'working';
+  let lastTurn = -1;
+  for (let i = logs.length - 1; i >= 0; i--) { const w = String(logs[i]?.who || ''); if (w.startsWith('owner') || w === 'agent' || w === 'done') { lastTurn = i; break; } }
+  const stale = (r, i) => r?.who === 'tool-item' && String(r.text || '').includes('inProgress') && (!working || i < lastTurn);
+  return logs.some(stale) ? logs.map((r, i) => stale(r, i) ? { ...r, _staleRunning: true } : r) : logs;
+}
 // Route the selected Hive task's replies without changing the source transcript
 // or its pagination cursors. External sessions keep their original transcript.
 export function sessionContent(task, rows) {
   const replies = [], logs = [];
   const managed = task?.id > 0 && task.agent_role !== 'external' && task.mode !== 'external';
-  if (!managed) return { replies, logs: rows };
+  if (!managed) return { replies, logs: markStaleRunning(task, rows) };
   const seen = new Set();
   for (const row of rows) {
     if (row.task_id && row.task_id !== task.id) { logs.push(row); continue; }
@@ -33,7 +40,7 @@ export function sessionContent(task, rows) {
     const question = logs.findLastIndex(r => r.who === 'needs you' && (!r.task_id || r.task_id === task.id));
     if (question >= 0) logs.splice(question, 1);
   }
-  return { replies: replies.reverse(), logs };
+  return { replies: replies.reverse(), logs: markStaleRunning(task, logs) };
 }
 
 export function splitWorkspaceReplies(rows, replies, checkedLogId = 0, pinnedIds = null) {
@@ -681,7 +688,7 @@ export function stepInfo(r) {
   if (r.who === 'tool-item') try {
     const v = JSON.parse(r.text), name = String(v.tool || v.command || v.type || 'step'), low = name.toLowerCase();
     const args = (v.arguments && typeof v.arguments === 'object') ? v.arguments : {};
-    const badge = v.status === 'failed' ? 'failed' : v.status === 'inProgress' ? 'running' : '';
+    const badge = v.status === 'failed' ? 'failed' : (v.status === 'inProgress' && !r._staleRunning) ? 'running' : '';
     const output = String(v.output || '').trim().slice(0, 12000);
     const pick = (...ks) => ks.map(k => String(args[k] ?? '').trim()).find(Boolean) || '';
     if (['edit_file', 'write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'write'].includes(low)) {

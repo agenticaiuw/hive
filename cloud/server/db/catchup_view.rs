@@ -362,21 +362,25 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     if targets.is_empty() { return Err("Give `task` id or non-empty `tasks` array for start_tasks.".into()); }
     let (ts, mut started) = (now(), Vec::with_capacity(targets.len()));
     for (tid, est) in targets {
-        let Some(row) = hive.db.get("select id, title, status, coalesce(assignee,'agent') as assignee, coalesce(agent_id,0) as agent_id, coalesce(started_at,0) as started_at, coalesce(estimated_mins,0) as estimated_mins from tasks where id=?", args!(tid)) else {
+        let Some(row) = hive.db.get("select id, title, status, coalesce(mode,'worker') as mode, coalesce(assignee,'agent') as assignee, coalesce(agent_id,0) as agent_id, coalesce(started_at,0) as started_at, coalesce(estimated_mins,0) as estimated_mins from tasks where id=?", args!(tid)) else {
             return Err(format!("No such task #{tid}."));
         };
-        let is_owner_or_bound = s(&row["assignee"]) == "owner" || row["agent_id"].as_i64().unwrap_or(0) > 0;
+        let (aid, title) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["title"]));
+        let is_owner_or_bound = s(&row["assignee"]) == "owner" || aid > 0;
         let sql = if is_owner_or_bound {
             "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?"
         } else {
             "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?"
         };
         hive.db.run(sql, args!(ts, est, est, ts, tid));
+        if s(&row["mode"]) == "checklist" && aid > 0 && !title.trim().is_empty() {
+            hive.db.run("update tasks set progress=?, updated=? where agent_id=? and coalesce(mode,'worker')!='checklist' and status='working'", args!(format!("Working on {}", short(title.trim(), 180)), ts, aid));
+        }
         if !is_owner_or_bound { let _ = hive.start_now(tid); }
         let eff_started = row["started_at"].as_i64().filter(|&v| v > 0).unwrap_or(ts);
         let eff_est = if est > 0 { est } else { row["estimated_mins"].as_i64().unwrap_or(0) };
         let elapsed_mins = (ts - eff_started).max(0) / 60_000;
-        started.push(json!({"id": tid, "title": s(&row["title"]), "status": "working", "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
+        started.push(json!({"id": tid, "title": title, "status": "working", "started_at": eff_started, "estimated_mins": eff_est, "elapsed_mins": elapsed_mins}));
     }
     hive.bump();
     Ok(json!({"ok": true, "started": started}))
@@ -809,5 +813,15 @@ mod tests {
         hive.log(aid, legacy_tid, 0, "agent", &format!("{long_prop}\n{{\"done\":false,\"why\":\"Need sign-off\",\"need\":\"Approve?\"}}"));
         let legacy_out = task_outcome_payload(&hive, legacy_tid).unwrap();
         assert_eq!(s(&legacy_out["outcome"]), long_prop);
+
+        // 5. Bug 1 + Bug 3 regression: start_tasks refreshes root progress; checklist clarification mid-turn clears stale progress and wakes worker without swallowing or hijacking agents.task_id; resume_working preserves unanswered owner replies.
+        hive.db.run("update tasks set status='working', progress='[working] 30m stale progress' where id=?", args!(root_tid));
+        start_tasks_batch(&hive, &json!({"task": t_prereq})).unwrap();
+        assert_eq!(s(&hive.db.get("select progress from tasks where id=?", args!(root_tid)).unwrap()["progress"]), "Working on Build API");
+        ops::answer_clarification(&hive, t_pause, &json!({"option_index": 0, "choice": "Approve & build"})).unwrap();
+        assert_eq!((s(&hive.db.get("select progress from tasks where id=?", args!(root_tid)).unwrap()["progress"]), s(&hive.db.get("select status from tasks where id=?", args!(t_pause)).unwrap()["status"]), hive.db.get("select task_id from agents where id=?", args!(aid)).unwrap()["task_id"].as_i64()), (String::new(), "working".into(), Some(root_tid)));
+        assert!(hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid)).is_some_and(|r| s(&r["text"]).contains("Clarification selected: Approve & build")));
+        hive.resume_working();
+        assert!(hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid)).is_some_and(|r| s(&r["text"]).contains("Clarification selected: Approve & build")));
     }
 }

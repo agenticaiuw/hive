@@ -1324,22 +1324,27 @@ struct ChatView: View {
         guard let t = s.task, let sess = s.sessions.first(where: { $0.id == t.groupKey }) else { return false }
         return sess.tasks.contains { $0.mode == "checklist" } && !sess.tasks.contains { $0.mode == "external" }
     }
+    private var footerStatus: String {
+        guard let t = s.task, t.status == "working" else { return "" }
+        let raw = t.progress.trimmingCharacters(in: .whitespacesAndNewlines), p = raw.hasPrefix("[working] ") ? String(raw.dropFirst(10)) : raw
+        if !p.isEmpty && !p.hasPrefix("[done] ") && !p.hasPrefix("[blocked] ") && !p.hasPrefix("[needs] ") { return p }
+        return s.sessions.first(where: { $0.id == t.groupKey })?.tasks.first(where: { $0.mode == "checklist" && $0.status == "working" }).map { "Working on \($0.title)" } ?? ""
+    }
     private var rows: [Row] {
-        var out: [Row] = []
-        var lastMsg = ""
-        let suppressAgentWalls = hasChecklistTasks && !showAgentChatReplies
-        for e in s.executionLog {
-            if e.who == "worker", e.text.hasPrefix("Task #"), (e.text.contains("blocker:") || e.text.contains("needs owner:")) { continue }
-            if suppressAgentWalls && e.who == "agent" { continue }
-            if e.who == "tool" || e.who == "progress" {
-                if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
-                else { out.append(.steps(e.id, [e])) }
+        var out: [Row] = [], lastMsg = ""
+        let log = s.executionLog, suppressAgentWalls = hasChecklistTasks && !showAgentChatReplies
+        let lastTurn = log.lastIndex { $0.who.hasPrefix("owner") || $0.who == "agent" || $0.who == "done" } ?? -1
+        for (i, raw) in log.enumerated() {
+            if raw.who == "worker", raw.text.hasPrefix("Task #"), (raw.text.contains("blocker:") || raw.text.contains("needs owner:")) { continue }
+            if suppressAgentWalls && raw.who == "agent" { continue }
+            if raw.who == "tool" || raw.who == "progress" {
+                var e = raw; if e.stepBadge == "running" && (!s.waiting || i < lastTurn) { e.stepBadge = "" }
+                if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) } else { out.append(.steps(e.id, [e])) }
                 continue
             }
-            let norm = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !norm.isEmpty && norm == lastMsg && e.who != "owner" && e.inputLabel == nil { continue }
-            lastMsg = norm
-            out.append(.message(e))
+            let norm = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !norm.isEmpty && norm == lastMsg && raw.who != "owner" && raw.inputLabel == nil { continue }
+            lastMsg = norm; out.append(.message(raw))
         }
         return out
     }
@@ -1409,12 +1414,8 @@ struct ChatView: View {
                     .id(row.id)
                 }
                 if s.waiting {
-                    HStack(spacing: 8) {
-                        Spinner()
-                        if !s.activeChatStatus.isEmpty && !(s.task?.lastLogWho == "agent" && !s.workspaceReplies.isEmpty) {
-                            Text(s.activeChatStatus).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2)
-                        }
-                    }.padding(.vertical, 3)
+                    let st = footerStatus
+                    HStack(spacing: 8) { Spinner(); if !st.isEmpty { Text(st).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) } }.padding(.vertical, 3)
                 }
                 Color.clear.frame(height: 1).id("end")
                     .onAppear { if #unavailable(macOS 15.0) { following = true } }
@@ -1476,7 +1477,7 @@ struct ChatView: View {
                 VStack(spacing: 10) {
                     if s.loadingChat || s.waiting {
                         Spinner()
-                        Text(s.loadingChat ? "Loading logs…" : (s.activeChatStatus.isEmpty ? "Working…" : s.activeChatStatus))
+                        Text(s.loadingChat ? "Loading logs…" : (footerStatus.isEmpty ? "Working…" : footerStatus))
                             .font(inter(13)).foregroundStyle(Ink.faint).lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 420)
                     } else if !s.chatError.isEmpty {
                         Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)

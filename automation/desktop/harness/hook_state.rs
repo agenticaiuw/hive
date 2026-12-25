@@ -83,7 +83,11 @@ pub fn mark_task_recorded_with(p: &Path, session: &str, allow_prepay: bool, quot
     });
 }
 pub fn set_session_folder(p: &Path, session: &str, folder: &str) { let f = super::canonical_folder(folder); if !session.trim().is_empty() && !f.is_empty() { mutate(p, session, |s, _| { s.insert("folder".into(), json!(f)); }); } }
-pub fn session_folder(p: &Path, session: &str) -> Option<String> { (!session.trim().is_empty()).then(|| read_doc(p)["sessions"][sid_key(session)]["folder"].as_str().map(super::canonical_folder)).flatten().filter(|s| !s.is_empty()) }
+pub fn session_folder(p: &Path, session: &str) -> Option<String> {
+    #[cfg(not(test))]
+    if !session.trim().is_empty() { cache_antigravity_desktop_title(session); }
+    (!session.trim().is_empty()).then(|| read_doc(p)["sessions"][sid_key(session)]["folder"].as_str().map(super::canonical_folder)).flatten().filter(|s| !s.is_empty())
+}
 pub fn mark_waiting_bg(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, now| { s.insert("waiting_bg_at".into(), json!(now)); }); } }
 pub fn is_waiting_bg(p: &Path, session: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)]["waiting_bg_at"].as_u64().is_some_and(|t| t > 0 && now_secs().saturating_sub(t) <= 600) }
 pub fn record_touched(p: &Path, session: &str, files: &[(String, isize)]) {
@@ -177,3 +181,72 @@ pub fn mark_approval_consumed(p: &Path, session: &str, hash: &str, id: &str) {
     });
 }
 pub fn is_approval_consumed(p: &Path, session: &str, id: &str) -> bool { !id.trim().is_empty() && str_list(&read_doc(p)["sessions"][sid_key(session)]["consumed_approvals"]).iter().any(|x| x == id.trim()) }
+
+fn extract_agy_title(v: &Value) -> Option<String> {
+    let c = v.get("conversation").filter(|c| c.is_object()).unwrap_or(v);
+    [c["annotations"]["title"].as_str(), c["state"]["summary"].as_str()].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from)
+}
+pub fn cache_antigravity_desktop_title(sid: &str) {
+    let sid = sid.trim();
+    if sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_whitespace) { return; }
+    let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) else { return };
+    cache_antigravity_desktop_title_at(&hive_protocol::conf_path("agy-desktop-titles"), sid, &addr, &tok);
+}
+pub(crate) fn cache_antigravity_desktop_title_at(path: &Path, sid: &str, addr: &str, tok: &str) {
+    let (sid, addr, tok) = (sid.trim(), addr.trim(), tok.trim());
+    if sid.is_empty() || addr.is_empty() || tok.is_empty() { return; }
+    let (now, mut doc) = (now_secs(), read_doc(path));
+    if doc[sid]["title"].as_str().is_some_and(|t| !t.trim().is_empty()) && doc[sid]["updated"].as_u64().is_some_and(|u| u > 0 && now.saturating_sub(u) < 300) { return; }
+    let host = addr.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+    let Ok(resp) = ureq::post(&format!("http://{host}/product.v1.ConversationService/GetConversation")).timeout(std::time::Duration::from_secs(1))
+        .set("Content-Type", "application/json").set("Connect-Protocol-Version", "1").set("x-antigravity-csrf-token", tok)
+        .send_string(&json!({"conversationId": sid}).to_string()) else { return };
+    let Some(title) = resp.into_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| extract_agy_title(&v)) else { return };
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(sid.into(), json!({"title": title, "updated": now}));
+        if map.len() > 256 {
+            let mut ks: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v["updated"].as_u64().unwrap_or(0))).collect();
+            ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(map.len() - 256) { map.remove(&k); }
+        }
+    }
+    if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(path, &jb); }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+    #[test]
+    fn agy_desktop_title_cache_fetches_and_respects_ttl() {
+        assert_eq!(extract_agy_title(&json!({"annotations":{"title":"Custom"},"state":{"summary":"Auto"}})).as_deref(), Some("Custom"));
+        assert_eq!(extract_agy_title(&json!({"annotations":{"title":" "},"state":{"summary":"Auto Summary"}})).as_deref(), Some("Auto Summary"));
+        assert_eq!(extract_agy_title(&json!({"conversation":{"state":{"summary":"Wrapped"}}})).as_deref(), Some("Wrapped"));
+        assert_eq!(extract_agy_title(&json!({})), None);
+        cache_antigravity_desktop_title("");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (addr, hits) = (l.local_addr().unwrap().to_string(), Arc::new(AtomicUsize::new(0)));
+        let hb = Arc::clone(&hits);
+        let srv = std::thread::spawn(move || for i in 0..2 {
+            let Ok((mut s, _)) = l.accept() else { break };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let (mut req, mut buf) = (String::new(), [0u8; 4096]);
+            while !req.contains('}') {
+                match s.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => req.push_str(&String::from_utf8_lossy(&buf[..n])) }
+            }
+            assert!(req.starts_with("POST /product.v1.ConversationService/GetConversation ") && req.to_ascii_lowercase().contains("connect-protocol-version: 1") && req.to_ascii_lowercase().contains("x-antigravity-csrf-token: tok-123") && req.contains("\"conversationId\":\"conv-ttl\""));
+            hb.fetch_add(1, Ordering::SeqCst);
+            let body = if i == 0 { r#"{"annotations":{"title":""},"state":{"summary":"Review And Merge PRs"}}"# } else { r#"{"annotations":{"title":"Renamed"},"state":{"summary":"Old"}}"# };
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        });
+        let p = std::env::temp_dir().join(format!("hive-agy-titles-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        cache_antigravity_desktop_title_at(&p, "conv-ttl", &addr, "tok-123");
+        assert_eq!((read_doc(&p)["conv-ttl"]["title"].as_str(), hits.load(Ordering::SeqCst)), (Some("Review And Merge PRs"), 1));
+        cache_antigravity_desktop_title_at(&p, "conv-ttl", &addr, "tok-123");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        write_atomic(&p, &serde_json::to_vec(&json!({"conv-ttl":{"title":"Stale","updated":now_secs().saturating_sub(400)}})).unwrap());
+        cache_antigravity_desktop_title_at(&p, "conv-ttl", &addr, "tok-123");
+        assert_eq!((read_doc(&p)["conv-ttl"]["title"].as_str(), hits.load(Ordering::SeqCst)), (Some("Renamed"), 2));
+        let _ = srv.join(); let _ = std::fs::remove_file(&p);
+    }
+}
