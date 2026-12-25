@@ -320,7 +320,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const timingText = estPart && actPart ? `${estPart} / ${actPart}` : (actPart || estPart);
   const mainBody = renderedBody + loadNote;
   return `<div class="task-ws">
-    <div class="task-ws-head">${hasCanvas ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12.5px" onclick="closePanelTask()">‹ Live App</button>` : ''}<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingText ? `<span class="badge" style="color:var(--muted)">${esc(timingText)}</span>` : ''}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
+    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingText ? `<span class="badge" style="color:var(--muted)">${esc(timingText)}</span>` : ''}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
     ${priorHtml}
     <h2 class="task-ws-title">${esc(inspected.title)}</h2>
     ${depHtml}

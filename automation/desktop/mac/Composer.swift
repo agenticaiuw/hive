@@ -963,16 +963,16 @@ struct Composer: View {
                     .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.38)))
             }
             VoiceStatus(target: .composer)
-            if !isCoach, let t = s.task, t.agentRole == "external", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
+            if !isCoach, let t = s.task, t.agentRole == "external", t.status != "working", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
                 HStack(spacing: 10) {
                     Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(t.pendingInboxCount) saved message\(t.pendingInboxCount == 1 ? "" : "s") waiting to wake \(t.harness)").font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
-                        Text("Click Retry wake to continue automatically, or open \(t.harness) directly.").font(inter(12)).foregroundStyle(Ink.muted)
+                        Text("Retry wake runs \(t.harness) CLI in the background for Hive; Open \(t.harness) brings the desktop app forward.").font(inter(12)).foregroundStyle(Ink.muted)
                     }
                     Spacer(minLength: 6)
-                    Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize()
-                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize()
+                    Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Waking…" : "Retry wake") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize().help("Run \(t.harness) CLI in the background to deliver saved Hive messages")
+                    Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize().help("Bring the \(t.harness) desktop app forward")
                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
             }
             if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }

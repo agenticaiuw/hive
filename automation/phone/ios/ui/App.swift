@@ -4,6 +4,7 @@ import AudioToolbox
 import AVFoundation
 import CoreText
 import Foundation
+import Network
 import Security
 import Speech
 import SwiftUI
@@ -441,9 +442,12 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #if !HIVE_APPSTORE
         install.isHidden = link.update == nil; actions.isHidden = retryBtn.isHidden && install.isHidden
         let pcActive = link.calls != nil, pcStarting = link.phoneControlRequested && !pcActive
-        phoneBtn.configuration?.baseForegroundColor = pcActive ? Dashboard.accent : (pcStarting ? Dashboard.text : Dashboard.muted)
-        control.text = link.control; controlRow.isHidden = !link.phoneControlPrompted || pcActive
-        card.isHidden = pcActive || (link.control.isEmpty && !link.phoneControlPrompted)
+        let pcOffline = pcActive && !link.wsConnected
+        phoneBtn.configuration?.baseForegroundColor = pcActive ? (pcOffline ? Dashboard.alert : Dashboard.accent) : (pcStarting ? Dashboard.text : Dashboard.muted)
+        control.text = pcOffline ? (link.wsRefused ? "Phone control key expired — tap Retry or pair again." : "Phone control offline — reconnecting…") : link.control
+        controlRow.isHidden = !link.phoneControlPrompted || pcActive
+        card.isHidden = (pcActive && !pcOffline) || (!pcOffline && link.control.isEmpty && !link.phoneControlPrompted)
+        if pcOffline { retryBtn.isHidden = false; actions.isHidden = false }
 #else
         actions.isHidden = retryBtn.isHidden
 #endif
@@ -607,9 +611,9 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         changed()
     }
 #endif
-    private(set) var pairing: Pairing?, wsConnected = false, httpConnected = false, hostOffline = false, refused = false, pairNote = "", migrationReason: PairingMigrationReason?
+    private(set) var pairing: Pairing?, wsConnected = false, httpConnected = false, hostOffline = false, refused = false, wsRefused = false, pairNote = "", migrationReason: PairingMigrationReason?
     private var wsSession: URLSession?, httpSession: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false, probeGen = 0, infoCheckedFor: String?
-    private var reconnectWork: DispatchWorkItem?, probeWork: DispatchWorkItem?, observersInstalled = false
+    private var reconnectWork: DispatchWorkItem?, probeWork: DispatchWorkItem?, observersInstalled = false, wsPingPending = false, pathMonitor: NWPathMonitor?
     private(set) var activeBase: URL?
     static var version: String { (Bundle.main.object(forInfoDictionaryKey: "HiveVersion") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "dev" }
     var connected: Bool { wsConnected || (httpConnected && !hostOffline && !refused) }
@@ -631,6 +635,12 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
             observersInstalled = true
             for n in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] { NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.appDidBecomeActive() } }
             NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.syncManagedConfig() }
+            let mon = NWPathMonitor()
+            mon.pathUpdateHandler = { [weak self] path in
+                guard path.status == .satisfied else { return }
+                DispatchQueue.main.async { guard let self, self.pairing != nil, !self.wsConnected else { return }; self.retry = 0; self.retryNow() }
+            }
+            mon.start(queue: DispatchQueue.global(qos: .utility)); pathMonitor = mon
         }
         if pairing != nil { connect() } else { changed() }
 #if !HIVE_APPSTORE
@@ -639,8 +649,13 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
         if UserDefaults.standard.bool(forKey: WakeWordListener.prefKey) { WakeWordListener.shared.setEnabled(true) { _ in } }
         Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if let ws = self.socket { ws.sendPing { err in DispatchQueue.main.async { if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } } }
-            else if self.pairing != nil && !self.refused { self.probeServerNow() }
+            if let ws = self.socket {
+                if self.wsPingPending { self.wsPingPending = false; self.reconnect(ws); return }
+                self.wsPingPending = true
+                ws.sendPing { err in DispatchQueue.main.async { self.wsPingPending = false; if err != nil { self.reconnect(ws) } else { self.retry = 0; self.failing = false } } }
+            } else if self.pairing != nil && !self.refused {
+                if self.reconnectWork == nil { self.connect() } else { self.probeServerNow() }
+            }
         }
     }
 
@@ -745,7 +760,7 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
             pairing = nil; migrationReason = boot.migrationReason ?? .unreachableLoopback; pairNote = boot.note ?? "Pair again to reconnect."; changed(); return
         }
         activeBase = base; changed(); probeServerNow()
-        if wsSession == nil { let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30; wsSession = URLSession(configuration: cfg, delegate: self, delegateQueue: .main) }
+        if wsSession == nil { let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30; cfg.waitsForConnectivity = true; wsSession = URLSession(configuration: cfg, delegate: self, delegateQueue: .main) }
         var comps = URLComponents(url: base.appendingPathComponent("phone/device"), resolvingAgainstBaseURL: false)!; comps.scheme = base.scheme == "https" ? "wss" : "ws"
         var r = URLRequest(url: comps.url!)
         r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("phone:iphone", forHTTPHeaderField: "X-Hive-Node")
@@ -755,7 +770,7 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
 #else
         r.setValue("poweruser", forHTTPHeaderField: "X-Hive-Edition")
 #endif
-        let ws = wsSession!.webSocketTask(with: r); ws.maximumMessageSize = 2 << 20; socket = ws; ws.resume(); receive(ws)
+        let ws = wsSession!.webSocketTask(with: r); ws.maximumMessageSize = 16 << 20; socket = ws; ws.resume(); receive(ws)
     }
 
     func probeServerNow() {
@@ -823,7 +838,7 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     }
 
     public func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol p: String?) {
-        guard webSocketTask == socket else { return }; wsConnected = true; hostOffline = false; failing = false; retry = 0; refused = false; changed(); probeServerNow()
+        guard webSocketTask == socket else { return }; wsConnected = true; wsRefused = false; wsPingPending = false; hostOffline = false; failing = false; retry = 0; refused = false; changed(); probeServerNow()
 #if !HIVE_APPSTORE
         sendDeveloperIdentity()
 #endif
@@ -851,13 +866,18 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     }
 
     private func reconnect(_ ws: URLSessionWebSocketTask) {
-        guard ws == socket else { return }; socket = nil; failing = true; wsConnected = false
+        guard ws == socket else { return }; socket = nil; failing = true; wsConnected = false; wsPingPending = false
         let http = ws.response as? HTTPURLResponse, st = http?.statusCode ?? 0
         if let http { observeHTTPResponse(http, data: nil) }
-        if (st == 401 || st == 403) && !httpConnected { refused = true }
+        if st == 401 || st == 403 { wsRefused = true; if !httpConnected { refused = true } }
         probeServerNow(); ws.cancel(with: .goingAway, reason: nil); changed()
-        let delay = refused ? 60 : (httpConnected ? 45 : min(30, 1 << min(retry, 5))); retry += 1
-        reconnectWork?.cancel(); let work = DispatchWorkItem { [weak self] in guard let self, self.socket == nil, self.pairing != nil else { return }; self.connect() }
+#if !HIVE_APPSTORE
+        let pcActive = calls != nil
+#else
+        let pcActive = false
+#endif
+        let delay = pcActive ? min(10, 1 << min(retry, 3)) : (refused ? 60 : (httpConnected ? 45 : min(30, 1 << min(retry, 5)))); retry += 1
+        reconnectWork?.cancel(); let work = DispatchWorkItem { [weak self] in guard let self, self.socket == nil, self.pairing != nil else { return }; self.reconnectWork = nil; self.connect() }
         reconnectWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
 
@@ -915,8 +935,37 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
 
     private func reply(_ id: String, _ st: Int, _ txt: String, _ ws: URLSessionWebSocketTask) {
         let (s, t) = txt.utf8.count > 12 << 20 ? (502, "{\"error\":\"response too large\"}") : (st, txt)
-        guard let str = safeJSONString(["id": id, "status": s, "body": t]) else { return }
-        ws.send(.string(str)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
+        // Stay strictly below Cloudflare Workers' 1 MiB incoming WebSocket frame limit by chunking large payloads.
+        let chunkLimit = 384 * 1024
+        if t.utf8.count <= chunkLimit {
+            guard let str = safeJSONString(["id": id, "status": s, "body": t]) else { return }
+            ws.send(.string(str)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
+            return
+        }
+        var chunks: [String] = []
+        var idx = t.startIndex
+        while idx < t.endIndex {
+            var bytes = 0
+            var end = idx
+            while end < t.endIndex {
+                let next = t.index(after: end)
+                let step = t[end..<next].utf8.count
+                if bytes + step > chunkLimit && end > idx { break }
+                bytes += step; end = next
+            }
+            chunks.append(String(t[idx..<end])); idx = end
+        }
+        func sendNext(_ i: Int) {
+            guard i < chunks.count, ws == self.socket else { return }
+            guard let frame = safeJSONString(["id": id, "status": s, "chunk_idx": i, "chunk_total": chunks.count, "chunk": chunks[i]]) else { return }
+            ws.send(.string(frame)) { [weak self] err in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if err != nil { self.reconnect(ws) } else { sendNext(i + 1) }
+                }
+            }
+        }
+        sendNext(0)
     }
 
     func sendVoiceRequest(_ text: String) async -> String {

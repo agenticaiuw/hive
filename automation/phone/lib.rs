@@ -132,6 +132,7 @@ mod link {
         id: u64,
         out: Sender<String>,
         pending: HashMap<u64, Sender<(u16, String)>>,
+        chunks: HashMap<u64, (u16, usize, Vec<Option<String>>)>,
     }
     static LINK: Mutex<Option<Link>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -166,6 +167,7 @@ mod link {
         let r = rx.recv_timeout(Duration::from_secs(secs));
         if let Some(l) = LINK.lock().unwrap().as_mut() {
             l.pending.remove(&id);
+            l.chunks.remove(&id);
         }
         r.map_err(|e| {
             if e == RecvTimeoutError::Timeout { "phone request timed out" } else { "phone disconnected" }.into()
@@ -191,7 +193,7 @@ mod link {
     pub fn device(mut conn: TcpStream, version: String, build: u64) {
         let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
+        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new(), chunks: HashMap::new() });
         let ours = move || LINK.lock().unwrap().as_ref().is_some_and(|l| l.id == me);
         spawn_update_check(me, tell, version, build);
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
@@ -242,7 +244,7 @@ mod link {
     pub fn device_bridge(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64) {
         let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         let tell = out.clone();
-        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new() });
+        *LINK.lock().unwrap() = Some(Link { id: me, out, pending: HashMap::new(), chunks: HashMap::new() });
         spawn_update_check(me, tell, version, build);
         let (edge_rx, edge_tx) = (bridge.rx, bridge.tx);
         std::thread::spawn(move || {
@@ -274,12 +276,41 @@ mod link {
         let Ok(v) = serde_json::from_slice::<Value>(text) else {
             return;
         };
-        if let Some(tx) = v["id"]
-            .as_str()
-            .and_then(|i| i.parse::<u64>().ok())
-            .and_then(|id| LINK.lock().unwrap().as_mut().and_then(|l| l.pending.remove(&id)))
-        {
-            tx.send((v["status"].as_u64().unwrap_or(502) as u16, v["body"].as_str().unwrap_or("").into())).ok();
+        let Some(id) = v["id"].as_str().and_then(|i| i.parse::<u64>().ok()) else {
+            return;
+        };
+        let status = v["status"].as_u64().unwrap_or(502) as u16;
+        if let (Some(idx), Some(total), Some(part)) = (
+            v["chunk_idx"].as_u64().map(|n| n as usize),
+            v["chunk_total"].as_u64().map(|n| n as usize),
+            v["chunk"].as_str(),
+        ) {
+            if total == 0 || total > 64 || idx >= total {
+                return;
+            }
+            let done = {
+                let mut g = LINK.lock().unwrap();
+                let Some(l) = g.as_mut() else { return };
+                let entry = l.chunks.entry(id).or_insert_with(|| (status, total, vec![None; total]));
+                if entry.1 != total {
+                    *entry = (status, total, vec![None; total]);
+                }
+                entry.2[idx] = Some(part.to_string());
+                if entry.2.iter().all(Option::is_some) {
+                    let (st, _, parts) = l.chunks.remove(&id).unwrap();
+                    let full: String = parts.into_iter().flatten().collect();
+                    l.pending.remove(&id).map(|tx| (tx, st, full))
+                } else {
+                    None
+                }
+            };
+            if let Some((tx, st, full)) = done {
+                tx.send((st, full)).ok();
+            }
+            return;
+        }
+        if let Some(tx) = LINK.lock().unwrap().as_mut().and_then(|l| l.pending.remove(&id)) {
+            tx.send((status, v["body"].as_str().unwrap_or("").into())).ok();
         }
     }
 
@@ -402,6 +433,12 @@ mod link {
                 .send(json!({ "id": asked["id"], "status": 200, "body": "{\"value\":{\"ready\":true}}" }).to_string())
                 .unwrap();
             assert_eq!(caller.join().unwrap().unwrap(), (200, "{\"value\":{\"ready\":true}}".to_string()));
+            // Chunked multi-frame response reassembly (keeps large screenshots/trees below Edge 1 MiB frame limits).
+            let caller2 = std::thread::spawn(|| call("GET", "/screenshot", "", 5));
+            let asked2: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+            in_tx.send(json!({ "id": asked2["id"], "status": 200, "chunk_idx": 1, "chunk_total": 2, "chunk": "WORLD\"}" }).to_string()).unwrap();
+            in_tx.send(json!({ "id": asked2["id"], "status": 200, "chunk_idx": 0, "chunk_total": 2, "chunk": "{\"value\":\"HELLO_" }).to_string()).unwrap();
+            assert_eq!(caller2.join().unwrap().unwrap(), (200, "{\"value\":\"HELLO_WORLD\"}".to_string()));
             drop(in_tx);
             let t0 = Instant::now();
             while connected() && t0.elapsed() < Duration::from_secs(2) {

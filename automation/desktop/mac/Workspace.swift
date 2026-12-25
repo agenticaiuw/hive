@@ -50,7 +50,6 @@ struct Workspace: View {
     @State private var focusComposerToken = 0
     @State private var subRailOpen = true
     @State private var inspectedTaskId: Int? = nil
-    @State private var showLiveApp = false
     @State private var keepUnreadIds: Set<Int> = []
     private func addQuote(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,10 +76,9 @@ struct Workspace: View {
         if inspectedTaskId != nextId { finishInspecting(inspectedTaskId, in: panelTasks) }
         inspectedTaskId = nextId
         if let nextId {
-            showLiveApp = false
             s.rememberOpenedTask(nextId, forSession: sessionKey)
             s.fetchTaskOutcome(nextId)
-            if s.sessionTab == .activity { s.sessionTab = .workspace }
+            s.sessionTab = .tasks
         }
     }
 
@@ -92,9 +90,9 @@ struct Workspace: View {
         let hasCustomApp = s.task?.hasView ?? false
         let panelTasks = hasChecklist ? visibleSessionTasks : ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : [])
         let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
-        let taskFirstDefault = !panelTasks.isEmpty && !(hasCustomApp && showLiveApp)
+        let taskFirstDefault = !panelTasks.isEmpty && (s.sessionTab == .tasks || !hasCustomApp)
         let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
-        let activeTaskId = inspectedTaskId ?? (taskFirstDefault ? (rememberedId ?? sortedPanelTasks.first?.id) : nil)
+        let activeTaskId = taskFirstDefault ? (inspectedTaskId ?? rememberedId ?? sortedPanelTasks.first?.id) : nil
         let inspectedTask = activeTaskId.flatMap { id in panelTasks.first(where: { $0.id == id }) }
         let hasRail = s.selectedChat != nil && (!s.subagents.isEmpty || !panelTasks.isEmpty) && !s.onHome && !(s.inFolder && s.auditPlan != nil)
         let draftKey = s.activeDraftKey
@@ -110,7 +108,7 @@ struct Workspace: View {
                         selectedTaskId: activeTaskId,
                         onSelectTask: { selectPanelTask($0, in: panelTasks, sessionKey: sessionKey) },
                         onQuote: addQuote,
-                        onLeaveTasks: { if hasCustomApp { showLiveApp = true; selectPanelTask(nil, in: panelTasks, sessionKey: sessionKey) } }
+                        onLeaveTasks: { if hasCustomApp { s.sessionTab = .workspace; selectPanelTask(nil, in: panelTasks, sessionKey: sessionKey) } }
                     )
                     .frame(width: s.inspectedSubagent != nil ? min(430, geo.size.width * 0.40) : 300)
                     Rectangle().fill(Ink.line).frame(width: 1)
@@ -123,12 +121,10 @@ struct Workspace: View {
                             TaskOutcomeWorkspaceView(
                                 item: item,
                                 sessionTasks: panelTasks,
-                                hasCustomApp: hasCustomApp,
                                 keptUnread: keepUnreadIds.contains(item.id),
                                 s: s,
                                 onQuote: addQuote,
                                 onSelectTask: { selectPanelTask($0, in: panelTasks, sessionKey: sessionKey) },
-                                onBack: hasCustomApp ? { showLiveApp = true; selectPanelTask(nil, in: panelTasks, sessionKey: sessionKey) } : nil,
                                 onToggleKeepUnread: {
                                     if IdeStore.isPanelTaskUnread(item) {
                                         if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
@@ -178,7 +174,6 @@ struct Workspace: View {
             .onChange(of: s.selectedChat) { oldChat, _ in
                 finishInspecting(inspectedTaskId ?? oldChat, in: panelTasks)
                 inspectedTaskId = nil
-                showLiveApp = false
                 keepUnreadIds.removeAll()
             }
             .onDisappear { finishInspecting(inspectedTaskId ?? s.selectedChat, in: panelTasks) }
@@ -716,8 +711,18 @@ struct TaskDashboard: NSViewRepresentable {
                 }
             }
         }
+        private func openExternalWorkspaceURL(_ u: URL) {
+            let sc = (u.scheme ?? "").lowercased()
+            if ["http", "https"].contains(sc) { NSWorkspace.shared.open(u); return }
+            if sc == TaskDashboard.base.scheme, u.path.hasPrefix("/api/files/"), !u.path.contains(".."), let node = IdeStore.shared.node {
+                let sep = (u.query?.isEmpty == false) ? "&" : "?"
+                let qs = (u.query?.isEmpty == false) ? "?\(u.query!)" : ""
+                let k = node.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? node.token
+                if let target = URL(string: "\(node.base)\(u.path)\(qs)\(sep)key=\(k)") { NSWorkspace.shared.open(target) }
+            }
+        }
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if let u = action.request.url, ["http", "https"].contains((u.scheme ?? "").lowercased()) { NSWorkspace.shared.open(u) }; return nil
+            if let u = action.request.url { openExternalWorkspaceURL(u) }; return nil
         }
         func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
             let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = parameters.allowsDirectories; p.allowsMultipleSelection = parameters.allowsMultipleSelection
@@ -745,11 +750,12 @@ struct TaskDashboard: NSViewRepresentable {
             let sc = (url.scheme ?? "").lowercased(), localHttp = sc == "http" && Self.isLocalHost(url.host)
             if action.shouldPerformDownload { return (localHttp || sc == "blob" || sc == "data" || sc == TaskDashboard.base.scheme) ? .download : .cancel }
             if sc == "blob" || sc == "data" || sc == "about" { return .allow }
-            if action.navigationType == .linkActivated, ["http", "https"].contains(sc) {
-                if action.targetFrame == nil || action.targetFrame?.isMainFrame == true || !localHttp { NSWorkspace.shared.open(url); return .cancel }
+            if action.navigationType == .linkActivated, (["http", "https"].contains(sc) || (sc == TaskDashboard.base.scheme && url.path.hasPrefix("/api/files/"))) {
+                if action.targetFrame == nil || action.targetFrame?.isMainFrame == true || !localHttp { openExternalWorkspaceURL(url); return .cancel }
                 return .allow
             }
             if localHttp && action.targetFrame?.isMainFrame == false { return .allow }
+            if sc == TaskDashboard.base.scheme && action.targetFrame?.isMainFrame == false && url.path.hasPrefix("/api/files/") && !url.path.contains("..") { return .allow }
             return (sc == TaskDashboard.base.scheme && (url.path == "/" || url.path.hasPrefix("/__doc/") || (url.path.hasPrefix("/api/tasks/") && (url.path.hasSuffix("/view") || url.path.hasSuffix("/outcome/view"))))) ? .allow : .cancel
         }
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {

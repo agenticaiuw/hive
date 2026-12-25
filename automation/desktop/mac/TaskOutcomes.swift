@@ -549,10 +549,10 @@ struct TaskSettingControl: Identifiable, Equatable {
 }
 
 struct TaskOutcomeWorkspaceView: View {
-    let item: TaskItem; var sessionTasks: [TaskItem] = []; let hasCustomApp, keptUnread: Bool
+    let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool
     @ObservedObject var s: IdeStore
     let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
-    let onBack: (() -> Void)?; let onToggleKeepUnread: () -> Void
+    let onToggleKeepUnread: () -> Void
     @State private var showOriginalQuote = false; @State private var showRecalled = false
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
     @State private var expandedThreadIds: Set<Int> = []; @State private var showSteps = false
@@ -613,12 +613,6 @@ struct TaskOutcomeWorkspaceView: View {
         let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                if let onBack, hasCustomApp {
-                    Button(action: onBack) {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Live App").font(inter(12.5, .medium)) }
-                            .foregroundStyle(Ink.muted).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor()
-                }
                 if isWaitingOn {
                     HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 10.5, weight: .medium)); Text(statusText).font(inter(11.5, .semibold)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()

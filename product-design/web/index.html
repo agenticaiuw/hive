@@ -23,7 +23,7 @@
     <div id="objective" hidden><button class="tab back-arrow" data-view="agents" aria-label="Back to Home" title="Back to Home"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px"><path d="M10.5 3.5 6 8l4.5 4.5"/></svg></button><h1 id="title"></h1><span id="status" class="pill"></span></div>
     <nav class="end" id="actions">
       <button id="top-tts-stop" type="button" class="tab tts-stop" hidden onclick="stopReadAloud()" title="Stop reading aloud (Esc)">■ Stop<span class="kbd">Esc</span></button>
-      <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="chat">Logs</button></div>
+      <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks" hidden>Tasks</button><button class="tab" data-pane="chat">Logs</button></div>
       <details id="more" hidden><summary class="tab">Session ▾</summary><div>
       <button id="pause-btn" class="tab" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="tab" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
@@ -326,8 +326,8 @@ function renderTop() {
   const showIframe = view === 'chat' && !!chat && p === 'dashboard' && hasCanvas(t);
   $('#canvas').hidden = !showIframe;
   $('#view').classList.toggle('workspace', !!chat && p === 'dashboard');
-  const activePane = isCoach ? coachPane : p;
-  document.querySelectorAll('#panes .tab').forEach(b => { b.classList.toggle('on', b.dataset.pane === activePane); b.setAttribute('aria-pressed', b.dataset.pane === activePane); });
+  const splitLive = !isCoach && !!chat && hasCanvas(t) && panelTasksFor(t).length > 0, activePane = isCoach ? coachPane : (splitLive && p === 'dashboard' && openPanelTaskId ? 'tasks' : p);
+  document.querySelectorAll('#panes .tab').forEach(b => { if (b.dataset.pane === 'tasks') b.hidden = !splitLive; if (b.dataset.pane === 'dashboard') b.textContent = splitLive ? 'Live App' : 'Workspace'; b.classList.toggle('on', b.dataset.pane === activePane); b.setAttribute('aria-pressed', b.dataset.pane === activePane); });
 }
 const needsText = t => [t?.why, t?.need].map(x => (x || '').trim()).filter((x, i, a) => x && (!i || !x.toLowerCase().includes(a[0].slice(0, 24).toLowerCase()))).join(' — ');
 const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'install_addon', 'publish_addon', 'outbound_message', 'publish_action', 'restart_hive', 'one_way_door']);
@@ -1063,7 +1063,7 @@ addEventListener('message', e => {
   const ep = isCatchupEmbed ? `/api/tasks/${chat}/catchup/action` : `/api/tasks/${chat}/action`;
   api(ep, body || {}).then(() => { if (isCatchupEmbed) { dashAt = ''; tick(); } }).catch(err => note(err.message));
 });
-function setPane(p) { gen++; if (view === 'coach') panes.coach = p; else panes[chat] = p; viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); refresh(true); }
+function setPane(p) { gen++; if (view === 'coach') { panes.coach = p; } else if (p === 'tasks') { panes[chat] = 'dashboard'; const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), last = Number(readLastPanelTasks()[String(chat)] || 0), pick = list.find(x => Number(x.id) === last) || list[0]; if (pick) { openPanelTask(pick.id); return; } } else { if (p === 'dashboard') openPanelTaskId = 0; panes[chat] = p; } viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); renderSubRail(); refresh(true); }
 async function refresh(stick) {
   const g = gen;
   if (view === 'chat') {

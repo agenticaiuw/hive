@@ -190,7 +190,20 @@ final class Runner {
         switch (m, c.joined(separator: "/")) {
         case ("GET", "status"): return (200, ["ready": true, "message": "Hive Phone is ready", "state": "success", "os": ["name": "iOS", "version": UIDevice.current.systemVersion]])
         case ("POST", "session"): session = UUID().uuidString; found = [:]; return (200, ["sessionId": session, "capabilities": ["device": "iphone"]])
-        case ("GET", "screenshot"): return (200, XCUIScreen.main.screenshot().pngRepresentation.base64EncodedString())
+        case ("GET", "screenshot"):
+            let shot = XCUIScreen.main.screenshot()
+            let img = shot.image
+            let png: Data
+            if img.scale > 1.5 {
+                let fmt = UIGraphicsImageRendererFormat()
+                fmt.scale = 1.0
+                fmt.opaque = true
+                let scaled = UIGraphicsImageRenderer(size: img.size, format: fmt).image { _ in img.draw(in: CGRect(origin: .zero, size: img.size)) }
+                png = scaled.pngData() ?? shot.pngRepresentation
+            } else {
+                png = shot.pngRepresentation
+            }
+            return (200, png.base64EncodedString())
         case ("GET", "window/size"): return (200, ["width": Int(scr.width), "height": Int(scr.height)])
         case ("GET", "source"): do { return (200, Tree.xml(try tree(target().1), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
         case ("POST", "elements"): return search(b, scr)

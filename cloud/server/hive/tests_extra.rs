@@ -795,3 +795,45 @@ fn approval_single_surface_clears_waiting_and_prevents_race_reprompt() {
     let rendered = crate::db::catchup_view::task_view_with_summary(&hive, &ck_row);
     assert!(rendered.contains("Custom") && !rendered.contains("id=\"hive-decision\""), "custom HTML Workspace must not inject duplicate #hive-decision");
 }
+
+#[test]
+fn phone_device_auth_working_pending_inbox_csp_and_pid_guard() {
+    let state = std::env::temp_dir().join(format!("hive-extra-fixes-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok();
+    std::fs::create_dir_all(&state).unwrap();
+    let db = Db::open(":memory:");
+    let hive = Hive::new(db, state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), "http://127.0.0.1:8800".into());
+    std::fs::write(state.join("phone-token"), "p".repeat(64)).unwrap();
+    let tok = "u".repeat(48);
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac:test", now()));
+    let mk = |path: &str, h: &[(&str, &str)]| crate::http::Req {
+        method: "GET".into(), path: path.into(), query: Default::default(),
+        headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: vec![], peer: "127.0.0.1".into(),
+    };
+    // 1. /phone/device accepts valid Hive bearer token (authed) as well as phone-token, while rejecting unauthed 401.
+    let unauthed = crate::api::handle(&hive, mk("/phone/device", &[("host", "127.0.0.1:8800")]));
+    assert_eq!(unauthed.status, 401);
+    let via_authed = crate::api::handle(&hive, mk("/phone/device", &[("host", "127.0.0.1:8800"), ("authorization", &format!("Bearer {tok}")), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")]));
+    assert_eq!(via_authed.status, 101, "valid Hive bearer token must upgrade /phone/device");
+    // 2. Active working external session must NOT report pending_inbox_count > 0; idle external session DOES.
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','t','{}','direct','')", args!(now()));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-w','working',?,?)", args!(now(), now()));
+    let tid = hive.add_task(rid, &json!({"title":"Active Ext","quote":"q","status":"working","mode":"external"}));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+    hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'hello',0)", args!(now(), aid, tid));
+    let st_work: Value = serde_json::from_slice(&crate::api::handle(&hive, mk("/api/state", &[("host", "127.0.0.1:8800"), ("authorization", &format!("Bearer {tok}"))])).body).unwrap();
+    assert_eq!(st_work["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["pending_inbox_count"], json!(0));
+    hive.db.run("update agents set status='idle' where id=?", args!(aid));
+    hive.bump();
+    let st_idle: Value = serde_json::from_slice(&crate::api::handle(&hive, mk("/api/state", &[("host", "127.0.0.1:8800"), ("authorization", &format!("Bearer {tok}"))])).body).unwrap();
+    assert_eq!(st_idle["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["pending_inbox_count"], json!(1));
+    // 3. Task view CSP allows {host}/api/files/ in frame-src so HTML prototype galleries render inside iframes.
+    hive.db.run("update tasks set view_html='<iframe src=\"/api/files/demo.html\"></iframe>' where id=?", args!(tid));
+    let vw = crate::api::handle(&hive, mk(&format!("/api/tasks/{tid}/view"), &[("host", "127.0.0.1:8800"), ("authorization", &format!("Bearer {tok}"))]));
+    let csp = vw.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")).map(|(_, v)| v.as_str()).unwrap_or("");
+    assert!(csp.contains("frame-src 'self' 127.0.0.1:8800/api/files/"), "missing /api/files/ in frame-src: {csp}");
+    // 4. remote_agy_wake_cmd guards against duplicate concurrent CLI wakes via per-session PID file.
+    let wake_sh = Hive::remote_agy_wake_cmd("sess-pid", "", "", "/tmp", "hi", "seed");
+    assert!(wake_sh.contains("agy-wake-$SID.pid") && wake_sh.contains("kill -0"));
+    std::fs::remove_dir_all(state).ok();
+}

@@ -843,7 +843,7 @@ pub mod hook {
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
             if reachable {
                 hook_state::record_prompt(&state_path, session, prompt); hook_state::set_flag_val(&state_path, session, "acted", false); hook_state::set_flag_val(&state_path, session, "paused_needs", false);
-                for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } }
+                if env_sid.is_none() { for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } } }
                 append_open_tasks(&mut out, &tasks);
                 if in_ws || !tasks.is_empty() {
                     if !prompt.trim().is_empty() && !hook_state::prompt_tracked_in_tasks(prompt, &tasks) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
@@ -1475,10 +1475,10 @@ pub mod hook {
             let dir = std::env::temp_dir().join(format!("hive-ov-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let (dir_s, seen_p, calls) = (dir.to_string_lossy().to_string(), dir.join("seen.json"), std::cell::RefCell::new(Vec::<String>::new()));
-            let hive = |_m: &str, p: &str, _b: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[{"text":"Check embed link"}],"tasks":[]}) } else { json!([]) }) };
+            let hive = |_m: &str, p: &str, _b: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[{"text":"Check embed link"}],"tasks":[{"id":77,"status":"needs","title":"Pick layout"}]}) } else { json!([]) }) };
             let out = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"[Hive Seamless Continuation]\nCheck embed link","invocationNum":0}), "antigravity", "PreInvocation", &hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap();
             let txt = out["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
-            assert!(calls.borrow().iter().any(|c| c.contains("session=desk-parent-1")) && !txt.contains("Message: Check embed link"), "calls={calls:?} txt={txt}");
+            assert!(calls.borrow().iter().any(|c| c.contains("session=desk-parent-1")) && !txt.contains("Message: Check embed link") && !calls.borrow().iter().any(|c| c.contains("/api/tasks/77/progress")), "calls={calls:?} txt={txt}");
             let before = calls.borrow().len();
             let _ = handle_with_override(&json!({"hookEventName":"SessionStart","conversationId":"sub-2","rootConversationId":"cli-child-9","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
             assert!(!calls.borrow()[before..].iter().any(|c| c.contains("desk-parent-1")));

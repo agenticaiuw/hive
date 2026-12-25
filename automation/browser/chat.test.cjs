@@ -647,4 +647,5 @@ test('pending approval suppresses duplicate Web decision cards, clipped Waiting-
   assert.match(hHtml, /1 unread/, 'external unread tasks must not be hidden by merged checklist tasks');
   const idxHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'index.html'), 'utf8');
   assert.ok(idxHtml.includes("x.mode === 'checklist' || x.mode === 'external'"), 'index.html panelTasksFor must preserve external tasks alongside checklist tasks');
+  assert.ok(!normHtml.includes('‹ Live App') && idxHtml.includes('data-pane="tasks"') && idxHtml.includes("splitLive ? 'Live App' : 'Workspace'"), 'Live App / Tasks / Logs top tabs must replace awkward ‹ Live App back button');
 });

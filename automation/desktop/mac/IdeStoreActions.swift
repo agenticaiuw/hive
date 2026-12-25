@@ -313,7 +313,8 @@ extension IdeStore {
         runTarget = attachedPath.isEmpty ? "all" : "local"
         showTerm = false; termLog = ""; termInput = ""; auditPlan = nil
         resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
-        sessionTab = (fresh || inFolder || preferActivity) ? .activity : .workspace
+        let openTasks = id.flatMap { tid in sessions.first { $0.focus.id == tid || $0.tasks.contains { $0.id == tid } }?.tasks }.map(BoardSession.visiblePanelTasks) ?? []
+        sessionTab = (fresh || inFolder || preferActivity) ? .activity : (!openTasks.isEmpty ? .tasks : .workspace)
         suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }

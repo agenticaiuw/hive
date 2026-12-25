@@ -354,8 +354,15 @@ struct TopBar: View {
                 if t.isSubagentTask && t.parentTaskId > 0 {
                     Button("← Parent session") { s.open(task: t.parentTaskId) }.buttonStyle(Pill()).fixedSize().help("Return to parent session")
                 }
+                let sessTasks = s.sessions.first { $0.id == t.groupKey }?.tasks ?? []
+                let splitLive = t.hasView && !BoardSession.visiblePanelTasks(in: sessTasks).isEmpty
                 HStack(spacing: 2) {
-                    tabButton("Workspace", on: s.sessionTab == .workspace || s.sessionTab == .tasks) { s.sessionTab = .workspace }
+                    if splitLive {
+                        tabButton("Live App", on: s.sessionTab == .workspace) { s.sessionTab = .workspace }
+                        tabButton("Tasks", on: s.sessionTab == .tasks) { s.sessionTab = .tasks }
+                    } else {
+                        tabButton("Workspace", on: s.sessionTab != .activity) { s.sessionTab = sessTasks.isEmpty ? .workspace : .tasks }
+                    }
                     tabButton("Logs", on: s.sessionTab == .activity) { s.sessionTab = .activity; s.refreshChat() }
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             } else if s.page == .coach {

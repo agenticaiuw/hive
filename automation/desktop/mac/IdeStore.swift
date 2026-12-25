@@ -119,7 +119,7 @@ final class IdeStore: ObservableObject {
     @Published var direct = false      // writing the first message of a new Direct Session
     @Published var sessionTab: SessionTab = .workspace
     var dashboard: Bool {
-        get { sessionTab == .workspace }
+        get { sessionTab != .activity }
         set { sessionTab = newValue ? .workspace : .activity }
     }
     @Published var page = Page.agents
