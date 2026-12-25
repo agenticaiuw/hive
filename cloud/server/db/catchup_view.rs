@@ -387,7 +387,7 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
 }
 
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
-    let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
+    let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
     let aid = row["agent_id"].as_i64().unwrap_or(0);
     let (created_at, updated_at, mode) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), s(&row["mode"]));
     let mut recalled: Vec<Value> = Vec::new();
@@ -457,6 +457,7 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     if st == "needs" { row["clarify"] = ops::open_clarify_for(hive, tid); }
     ops::enrich_task_deps(hive, &mut row);
+    crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, now());
     let controls = crate::db::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
     row["recalled"] = json!(recalled);
@@ -622,6 +623,7 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     });
     snap["is_subagent"] = json!(is_subagent);
     snap["parent_task_id"] = json!(task["parent_task_id"].as_i64().unwrap_or(0));
+    crate::db::manager_autopsy::enrich_target_from_task(hive, &task, &mut snap, now());
     Ok(snap)
 }
 

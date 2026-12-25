@@ -436,6 +436,7 @@ pub mod kb_view;
 pub mod life_coach_ext;
 pub mod life_os;
 pub mod manager;
+pub mod manager_autopsy;
 pub mod memory;
 pub mod ops;
 pub mod planner_view;
