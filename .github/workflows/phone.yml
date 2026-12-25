@@ -82,7 +82,7 @@ jobs:
   ipa:
     needs: [gate]
     if: needs.gate.outputs.run == 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.IOS_CERTIFICATE != '' }}
@@ -92,6 +92,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 }
+      - name: Select Xcode 26 if installed
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          [ -n "$x" ] && sudo xcode-select -s "$x/Contents/Developer" || true
+          xcodebuild -version
       - if: env.FAST_RESIGN != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -186,12 +191,17 @@ jobs:
   appstore:
     needs: [gate, ipa]
     if: needs.ipa.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.udid == ''
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       DIST_SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && secrets.IOS_DIST_CERTIFICATE != '' && secrets.APPSTORE_PROFILE_APP != '' && secrets.APPSTORE_PROFILE_SAFARI != '' }}
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 }
+      - name: Select Xcode 26 if installed
+        run: |
+          x=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          [ -n "$x" ] && sudo xcode-select -s "$x/Contents/Developer" || true
+          xcodebuild -version
       - name: Import Apple Distribution certificate and App Store profiles
         if: env.DIST_SIGN == 'true'
         env:
