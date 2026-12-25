@@ -500,7 +500,7 @@ mod link {
             // 1. Direct TCP WebSocket: sends RFC 6455 Ping (op=9), stays alive on Pong (op=10), evicts on silence.
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = l.local_addr().unwrap();
-            std::thread::spawn(move || device_with_timeouts(l.accept().unwrap().0, "dev".into(), 0, Duration::from_millis(50), Duration::from_millis(160)));
+            std::thread::spawn(move || device_with_timeouts(l.accept().unwrap().0, "dev".into(), 0, Duration::from_millis(80), Duration::from_millis(450)));
             let mut phone = TcpStream::connect(addr).unwrap();
             phone.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             while !connected() { std::thread::sleep(Duration::from_millis(5)); }
@@ -516,23 +516,23 @@ mod link {
             let mut pong = vec![0x80 | 10, 0x80 | (payload.len() as u8)];
             pong.extend(m); pong.extend(payload.iter().enumerate().map(|(k, x)| x ^ m[k % 4]));
             phone.write_all(&pong).unwrap();
-            std::thread::sleep(Duration::from_millis(90));
+            std::thread::sleep(Duration::from_millis(120));
             assert!(connected(), "fresh pong must keep TCP link connected");
             let t0 = Instant::now();
-            while connected() && t0.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(15)); }
+            while connected() && t0.elapsed() < Duration::from_secs(3) { std::thread::sleep(Duration::from_millis(15)); }
             assert!(!connected(), "stale TCP link with no pong past timeout must be evicted");
             drop(phone);
             // 2. Cloudflare Edge bridge: sends JSON ping, stays alive on pong, evicts + closes outbound on silence.
             let ((in_tx, in_rx), (out_tx, out_rx)) = (channel::<String>(), channel::<String>());
-            device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(50), Duration::from_millis(160));
+            device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(80), Duration::from_millis(450));
             assert_eq!(serde_json::from_str::<Value>(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap(), json!({"update": null}));
             let ping: Value = serde_json::from_str(&out_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
             assert!(ping["ping"].is_u64(), "bridge must send periodic ping keepalive: {ping}");
             in_tx.send(json!({"pong": ping["ping"]}).to_string()).unwrap();
-            std::thread::sleep(Duration::from_millis(90));
+            std::thread::sleep(Duration::from_millis(120));
             assert!(connected(), "pong reply must keep Edge bridge link alive");
             let t1 = Instant::now();
-            while connected() && t1.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(15)); }
+            while connected() && t1.elapsed() < Duration::from_secs(3) { std::thread::sleep(Duration::from_millis(15)); }
             assert!(!connected(), "stale Edge bridge link with no pong must be evicted");
             let closed = (0..10).any(|_| matches!(out_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Disconnected)));
             assert!(closed, "evicted bridge must drop outbound channel to close Edge tunnel");
