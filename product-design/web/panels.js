@@ -266,7 +266,7 @@ export function parseDependsOn(t) {
   return out;
 }
 
-export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc }) {
+export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc }) {
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
@@ -290,7 +290,8 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const hasClarify = isNeeds && !hasPendingApr && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question), cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
   const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
-  const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : (inspected.progress || fullOutcome));
+  const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome);
+  const liveProgress = (!isDone && !isNeeds && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || ''])) ? cleanProg : '';
   const depIds = parseDependsOn(det || inspected);
   const depHtml = depIds.length
     ? `<div class="dep-bar"><span>Depends on:</span>${depIds.map(did => {
@@ -331,15 +332,28 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const recalledHtml = recalled.length
     ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span><small style="margin-left:auto;color:var(--faint)">Review</small></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
     : '';
-  const steps = Array.isArray(det?.steps) ? det.steps : [];
+  const rawSteps = Array.isArray(det?.steps) ? det.steps : [], isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
+  const steps = [], subIdx = new Map(), foldedSubs = [];
+  for (const st of rawSteps) {
+    if (st.who !== 'subagent') { steps.push({ st, sub: null }); continue; }
+    let o = {}; try { o = JSON.parse(st.text || '{}'); } catch {}
+    const k = String(o.id || `s-${st.id}`), cid = String(o.call_id || ''), np = normSP(o.prompt), nm = String(o.name || '').trim(), rawSt = String(o.status || 'working'), sum = isGenSub(o.summary) ? '' : String(o.summary || '').trim();
+    const hit = subIdx.get(k) ?? (cid ? subIdx.get(cid) : undefined) ?? (np.length >= 16 ? foldedSubs.findIndex(x => (isTmpId(x.id) || isTmpId(k)) && x.np === np) : -1);
+    if (hit !== undefined && hit >= 0) { const e = foldedSubs[hit]; if (!isTmpId(k) && isTmpId(e.id)) e.id = k; subIdx.set(k, hit); if (cid) subIdx.set(cid, hit); if (nm && nm !== 'Subagent' && (!e.name || e.name === 'Subagent')) e.name = nm; if (rawSt && (rawSt !== 'working' || !/^(done|error)$/i.test(e.status) || Number(st.at || 0) > e.at + 2000)) e.status = rawSt; if (sum) e.summary = sum; if (String(o.prompt || '').length > e.prompt.length) e.prompt = String(o.prompt || ''); if (Number(st.at || 0) >= e.at) { e.at = Number(st.at || 0); steps[e.rowIdx].st = st; } }
+    else { const idx = foldedSubs.length; subIdx.set(k, idx); if (cid) subIdx.set(cid, idx); const e = { rowIdx: steps.length, id: k, cid, np, name: nm || 'Subagent', status: rawSt, prompt: String(o.prompt || ''), summary: sum, at: Number(st.at || 0) }; foldedSubs.push(e); steps.push({ st, sub: e }); }
+  }
+  for (const e of foldedSubs) { const lv = (subagents || []).find(x => x.id === e.id || (e.cid && x.id === e.cid) || (e.np.length >= 16 && normSP(x.prompt) === e.np)); if (lv) { if (lv.status && (lv.status !== 'working' || !/^(done|error)$/i.test(e.status) || Number(lv.updated || 0) >= e.at)) e.status = lv.status; if (!isGenSub(lv.activity || lv.summary)) e.summary = String(lv.activity || lv.summary).trim(); if (lv.name && lv.name !== 'Subagent') e.name = lv.name; e.at = Math.max(e.at, Number(lv.updated || 0)); } }
+  const activeSubs = !isDone ? foldedSubs.filter(e => isSubWork(e.status)) : [];
+  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent'))) ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:12.5px;color:var(--muted)">${inspected.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(liveProgress)}</span></div>` : '';
+  const activeSubsHtml = activeSubs.map(e => `<div class="sub-live-card" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px"><strong style="font-size:12.5px">${esc(e.name)}</strong><i class="pill working">Working</i>${e.at ? `<small style="color:var(--faint)">${esc(ago(now, e.at))}</small>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`).join('');
   const stepsHtml = steps.length
-    ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(st => {
-        const info = stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' };
-        const hasBody = Boolean(info.input || info.output || info.detail);
+    ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
+        const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : sub.status, added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
+        const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub ? `<i class="pill ${isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'needs' : 'done')}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : (sub.status === 'error' ? 'Error' : 'Done'))}</i>` : '';
         const stat = (info.added > 0 ? `<span class="step-add">+${info.added}</span>` : '') + (info.removed > 0 ? `<span class="step-del">-${info.removed}</span>` : '');
-        const when = st.at ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, st.at))}</small>` : '';
-        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}"><span>${esc(info.label)}</span>${stat}${when}</div></div>`;
-        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none"><span>${esc(info.label)}</span>${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
+        const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
+        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}"><span>${esc(info.label)}</span>${bdg}${stat}${when}</div></div>`;
+        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none"><span>${esc(info.label)}</span>${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
       }).join('')}</div></details>`
     : '';
   const embedHtml = fullHtml ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="/api/tasks/${inspected.id}/outcome/view" title="${esc(inspected.title)}"></iframe>` : '';
@@ -349,9 +363,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
     ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale)
       ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
-  const mainBody = renderedBody + loadNote;
+  const mainBody = liveProgHtml + activeSubsHtml + renderedBody + loadNote;
   return `<div class="task-ws">
     <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingHtml}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
     ${priorHtml}

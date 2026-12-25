@@ -113,8 +113,46 @@ pub fn track_subagent_start(p: &Path, session: &str, id: &str) {
     if !session.trim().is_empty() { let k = id.trim(); mutate(p, session, |s, now| { s.remove("stop_blocks"); s.remove("paused_needs"); if k.is_empty() { s.insert("waiting_bg_at".into(), json!(now)); } else { subs_mut(s, now).insert(k.into(), json!(now)); } }); }
 }
 pub fn track_subagent_rekey(p: &Path, session: &str, old_id: &str, new_id: &str) {
-    let (ok, nk) = (old_id.trim(), new_id.trim());
-    if !session.trim().is_empty() && !nk.is_empty() { mutate(p, session, |s, now| { let m = subs_mut(s, now); let ts = if !ok.is_empty() { m.remove(ok).and_then(|v| v.as_u64()).unwrap_or(now) } else { now }; m.insert(nk.into(), json!(ts)); }); }
+    let (ok, nk) = (old_id.trim(), new_id.trim()); if session.trim().is_empty() || nk.is_empty() { return; }
+    mutate(p, session, |s, now| { let m = subs_mut(s, now); let ts = (!ok.is_empty()).then(|| m.remove(ok).and_then(|v| v.as_u64())).flatten().unwrap_or(now); m.insert(nk.into(), json!(ts)); if let Some(pr) = (!ok.is_empty()).then(|| s.get("subagent_tasks").and_then(|v| v.get(ok)).cloned()).flatten().filter(|v| v["tid"].as_i64().unwrap_or(0) > 0) { if let Some(tm) = s.entry("subagent_tasks").or_insert_with(|| json!({})).as_object_mut() { tm.insert(nk.into(), json!({"tid": pr["tid"], "name": pr["name"].as_str().unwrap_or(""), "at": now, "hb_at": pr["hb_at"].as_u64().unwrap_or(0)})); } } });
+}
+pub(crate) fn match_tokens(text: &str) -> std::collections::HashSet<String> {
+    let (stop, tld, mut out) = (|w: &str| matches!(w, "the"|"and"|"for"|"with"|"from"|"that"|"this"|"into"|"your"|"have"|"will"|"are"|"was"|"were"|"been"|"not"|"all"|"but"|"can"|"our"|"his"|"her"|"its"|"out"|"now"|"new"|"one"|"two"|"use"|"using"|"via"|"per"|"after"|"before"|"when"|"where"|"what"|"why"|"how"|"make"|"run"|"get"|"set"|"add"|"check"|"fix"|"open"|"read"|"list"|"true"|"false"|"null"|"none"|"action"|"args"|"tool"|"task"|"tasks"|"session"|"agent"|"subagent"|"working"|"done"|"status"|"error"|"output"|"input"|"text"|"json"|"data"|"file"|"files"|"path"|"code"|"work"|"engineer"|"helper"|"worker"|"please"|"should"|"must"|"only"|"also"|"just"|"then"|"than"|"over"|"onto"|"about"), |s: &str| matches!(s, "com"|"org"|"net"|"io"|"dev"|"app"|"ai"|"co"|"edu"|"gov"|"me"|"gg"|"xyz"|"site"|"cloud"), std::collections::HashSet::new());
+    let push = |out: &mut std::collections::HashSet<String>, raw: &str| { let low = raw.to_ascii_lowercase(); if low.chars().count() < 2 || stop(&low) { return; } out.insert(low.clone()); if low.len() >= 4 && low.ends_with('s') && !low.ends_with("ss") && !low.ends_with("us") && !low.ends_with("is") { let st = &low[..low.len() - 1]; if st.len() >= 2 && !stop(st) { out.insert(st.into()); } } };
+    let push_id = |out: &mut std::collections::HashSet<String>, piece: &str| { push(out, piece); let (ch, mut st): (Vec<char>, _) = (piece.chars().collect(), 0); for i in 1..ch.len() { if (ch[i-1].is_ascii_lowercase() && ch[i].is_ascii_uppercase()) || (ch[i-1].is_ascii_uppercase() && ch[i].is_ascii_uppercase() && ch.get(i+1).is_some_and(|c| c.is_ascii_lowercase())) { push(out, &ch[st..i].iter().collect::<String>()); st = i; } } if st > 0 { push(out, &ch[st..].iter().collect::<String>()); } };
+    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '<'|'>'|'('|')'|'['|']'|'{'|'}'|'"'|'\''|','|';')) {
+        let span = raw.trim_matches(|c: char| matches!(c, '.'|':'|'!'|'?'|'`')); if span.is_empty() { continue; }
+        let rest = span.strip_prefix("https://").or_else(|| span.strip_prefix("http://")).unwrap_or(span); let (is_url, (hp, pp)) = (rest.len() != span.len(), if rest.len() != span.len() { rest.split_once('/').unwrap_or((rest, "")) } else { (span, "") }); let host = hp.split(['?','#',':']).next().unwrap_or(hp).to_ascii_lowercase(); let ls: Vec<&str> = host.split('.').collect();
+        if (is_url || (!span.contains('/') && ls.len() >= 3)) && ls.len() >= 2 && ls.last().is_some_and(|t| tld(t)) && ls.iter().all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) { out.insert(host.clone()); for p in ls[0].split('-').chain(pp.split(|c: char| !c.is_alphanumeric())) { if !p.is_empty() { push_id(&mut out, p); } } } else { for p in span.split(|c: char| !c.is_alphanumeric()) { push_id(&mut out, p); } }
+    }
+    out
+}
+pub fn best_matching_task_id(tasks: &[Value], primary: &str, secondary: &str) -> Option<i64> {
+    let valid: Vec<i64> = tasks.iter().filter_map(|t| t["id"].as_i64().filter(|&n| n > 0)).collect();
+    let find_ref = |txt: &str| { let (bs, mut f, mut i) = (txt.as_bytes(), Vec::new(), 0); while i < bs.len() { if bs[i] == b'#' && (i == 0 || !bs[i-1].is_ascii_alphanumeric()) { let mut e = i + 1; while e < bs.len() && bs[e].is_ascii_digit() { e += 1; } if let Ok(id) = txt[i+1..e].parse::<i64>() { if valid.contains(&id) && !f.contains(&id) { f.push(id); } } i = e; } else { i += 1; } } (f.len() == 1).then(|| f[0]) };
+    if valid.len() < 2 { return None; } else if let Some(id) = find_ref(primary).or_else(|| find_ref(secondary)) { return Some(id); }
+    let (p_toks, mut df) = (match_tokens(primary), std::collections::HashMap::<String, usize>::new()); let s_toks: std::collections::HashSet<String> = match_tokens(secondary).into_iter().filter(|t| !p_toks.contains(t)).collect();
+    let docs: Vec<_> = tasks.iter().filter_map(|t| { let id = t["id"].as_i64().filter(|&n| n > 0)?; let tt = match_tokens(t["title"].as_str().unwrap_or("")); let qt: std::collections::HashSet<String> = match_tokens(t["quote"].as_str().unwrap_or("")).into_iter().filter(|w| !tt.contains(w)).collect(); for w in tt.iter().chain(qt.iter()) { *df.entry(w.clone()).or_insert(0) += 1; } Some((id, tt, qt)) }).collect();
+    let n = docs.len(); if (p_toks.is_empty() && s_toks.is_empty()) || n < 2 { return None; }
+    docs.iter().filter_map(|(id, tt, qt)| { let mut sc = 0usize; for (toks, qw) in [(&p_toks, 2usize), (&s_toks, 1usize)] { for w in toks { let tw = if tt.contains(w) { 2 } else if qt.contains(w) { 1 } else { 0 }; let d = df.get(w).copied().unwrap_or(n); if tw > 0 && d < n { sc += qw * tw * ((n * 100) / d + w.len().min(12) * 5); } } } (sc > 0).then_some((sc, *id)) }).max_by_key(|(sc, _)| *sc).map(|(_, id)| id)
+}
+pub fn remember_subagent_task(p: &Path, session: &str, ids: &[&str], tid: i64, name: &str) {
+    let (ks, nm): (Vec<String>, String) = (ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect(), name.trim().into());
+    if !session.trim().is_empty() && tid > 0 && !ks.is_empty() { mutate(p, session, |s, now| { let Some(m) = s.entry("subagent_tasks").or_insert_with(|| json!({})).as_object_mut() else { return }; m.retain(|_, v| v["at"].as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= 86_400)); for k in ks { let (pn, ph) = (m.get(&k).and_then(|v| v["name"].as_str()).unwrap_or("").to_string(), m.get(&k).and_then(|v| v["hb_at"].as_u64()).unwrap_or(0)); m.insert(k, json!({"tid": tid, "name": if !nm.is_empty() { nm.as_str() } else { pn.as_str() }, "at": now, "hb_at": ph})); } if m.len() > 64 { let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect(); all.sort_by_key(|(_, ts)| *ts); for (k, _) in all.into_iter().take(m.len() - 64) { m.remove(&k); } } }); }
+}
+pub fn subagent_task(p: &Path, session: &str, ids: &[&str]) -> Option<(i64, String)> { let m = (!session.trim().is_empty()).then(|| read_doc(p))?["sessions"][sid_key(session)]["subagent_tasks"].as_object()?.clone(); ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).find_map(|k| m.get(k).and_then(|v| v["tid"].as_i64().filter(|&n| n > 0).map(|tid| (tid, v["name"].as_str().unwrap_or("").into())))) }
+pub fn resolve_subagent_task(p: &Path, session: &str, payload: &Value, tasks: &[Value]) -> Option<(i64, String)> {
+    let (id, cid, nm) = (payload["id"].as_str().unwrap_or("").trim(), payload["call_id"].as_str().unwrap_or("").trim(), payload["name"].as_str().unwrap_or("").trim());
+    if let Some((tid, prev)) = subagent_task(p, session, &[id, cid]) { remember_subagent_task(p, session, &[id, cid], tid, nm); return Some((tid, if !nm.is_empty() { nm.into() } else { prev })); }
+    let tid = best_matching_task_id(tasks, nm, &format!("{}\n{}", payload["prompt"].as_str().unwrap_or(""), payload["summary"].as_str().unwrap_or(""))).or_else(|| tasks.first().and_then(|t| t["id"].as_i64()).filter(|&n| n > 0))?; remember_subagent_task(p, session, &[id, cid], tid, nm); Some((tid, nm.into()))
+}
+pub fn subagent_heartbeat_payload(p: &Path, parent_hint: &str, sub_id: &str, tname: &str, target: &str, cmd: &str, interval_secs: u64) -> Option<(i64, Value)> {
+    let (sid, doc, now) = (sub_id.trim(), read_doc(p), now_secs()); if sid.is_empty() { return None; }
+    let owner = (!parent_hint.trim().is_empty() && doc["sessions"][sid_key(parent_hint)]["subagent_tasks"].get(sid).is_some()).then(|| sid_key(parent_hint).to_string()).or_else(|| doc["sessions"].as_object()?.iter().find_map(|(k, v)| v["subagent_tasks"].get(sid).and_then(|e| e["tid"].as_i64().filter(|&n| n > 0)).map(|_| k.clone())))?;
+    let e = doc["sessions"][&owner]["subagent_tasks"].get(sid)?; let (tid, nm, hb) = (e["tid"].as_i64().filter(|&n| n > 0)?, e["name"].as_str().unwrap_or("").to_string(), e["hb_at"].as_u64().unwrap_or(0)); if hb > 0 && now.saturating_sub(hb) < interval_secs { return None; }
+    mutate(p, &owner, |s, ts| { if let Some(m) = s.get_mut("subagent_tasks").and_then(Value::as_object_mut).and_then(|m| m.get_mut(sid)).and_then(Value::as_object_mut) { m.insert("hb_at".into(), json!(ts)); m.insert("at".into(), json!(ts)); } });
+    let base = tname.rsplit("__").next().unwrap_or(tname).trim(); let sum = cap_chars(&if !cmd.trim().is_empty() { format!("Running: {}", cmd.trim().lines().next().unwrap_or("")) } else if !target.trim().is_empty() { format!("{} {}", if base.contains("edit") || base.contains("write") || base.contains("replace") { "Editing" } else { "Reading" }, target.trim().rsplit('/').take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/")) } else if !base.is_empty() { format!("Running {base}") } else { "Working…".into() }, 120);
+    Some((tid, json!({"id": sid, "name": nm, "status": "working", "heartbeat": true, "summary": sum})))
 }
 pub fn track_subagent_end(p: &Path, session: &str, id: &str) {
     if session.trim().is_empty() { return; }
@@ -161,29 +199,16 @@ pub fn session_base_head(p: &Path, folder: &str, session: &str) -> String {
     let (doc, key) = (read_doc(p), format!("bh:{}", super::canonical_folder(folder)));
     if let Some(h) = doc["sessions"][sid_key(session)][&key].as_str().map(str::trim).filter(|s| !s.is_empty()) { return h.into(); }
     if !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return String::new(); }
-    let Ok(o) = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output() else { return String::new() };
-    if !o.status.success() { return String::new(); }
-    let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let head = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if !head.is_empty() { let h = head.clone(); mutate(p, session, |s, _| { s.insert(key, json!(h)); }); }
     head
 }
 pub fn advance_base_head_if_clean(p: &Path, folder: &str, session: &str) {
-    if folder.is_empty() || session.trim().is_empty() || !Path::new(folder).is_dir() { return; }
-    if !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) || hive_protocol::rules::git_merge_in_progress(folder) { return; }
-    let Ok(st) = std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output() else { return };
-    if !st.status.success() || !String::from_utf8_lossy(&st.stdout).trim().is_empty() { return; }
-    let Ok(o) = std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output() else { return };
-    if !o.status.success() { return; }
-    let head = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    if head.is_empty() { return; }
+    if folder.is_empty() || session.trim().is_empty() || !Path::new(folder).is_dir() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) || hive_protocol::rules::git_merge_in_progress(folder) { return; }
+    let clean = std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok().is_some_and(|st| st.status.success() && String::from_utf8_lossy(&st.stdout).trim().is_empty());
+    let Some(head) = clean.then(|| std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())).flatten().filter(|h| !h.is_empty()) else { return };
     let key = format!("bh:{}", super::canonical_folder(folder));
-    let cur = read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim).unwrap_or("").to_string();
-    if cur != head {
-        mutate(p, session, |s, _| {
-            s.insert(key, json!(head));
-            s.remove("touched");
-        });
-    }
+    if read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim) != Some(head.as_str()) { mutate(p, session, |s, _| { s.insert(key, json!(head)); s.remove("touched"); }); }
 }
 pub fn check_growth(folder: &str, session: &str) -> Result<(), String> {
     let path = default_path(); let touched = touched_files(&path, session);
@@ -221,6 +246,12 @@ pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Valu
     let list = indep.iter().take(4).map(|(id, t)| if *id > 0 { format!("#{id} {t}") } else { t.clone() }).collect::<Vec<_>>().join("; ");
     Some(format!("Parallel subagent gate: {} independent open tasks are queued with zero active subagents running ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially.", indep.len()))
 }
+pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
+    let safe: String = session.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+    let Some(pid) = (!safe.is_empty()).then(|| p.parent().and_then(|d| std::fs::read_to_string(d.join(format!("wait-inbox-{safe}.pid"))).ok())).flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else { return false; };
+    #[cfg(unix)] { std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success()) }
+    #[cfg(not(unix))] { true }
+}
 pub enum StopDecision { Allow { mark_idle: bool, skip_checks: bool }, Block(String) }
 pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision {
     if has_flag(p, session, "paused_needs") { set_flag_val(p, session, "paused_needs", false); return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
@@ -236,6 +267,10 @@ pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value
                     mutate(p, session, |s, _| { s.insert("bg_parallel_sig".into(), json!(bg_sig)); });
                     return StopDecision::Block(format!("Parallel execution check: only {active_bg} active subagent(s) running while {} independent actionable tasks remain:\n{list}\nLaunch parallel subagents right now via `invoke_subagent` for any remaining independent tasks (disjoint files/scopes) instead of serializing them; stop again only if the running subagent(s) already cover every remaining task.", indep.len()));
                 }
+            }
+            if active_bg > 0 && !session.trim().is_empty() && indep.len() <= active_bg && !wait_inbox_watcher_alive(p, session) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
+                mutate(p, session, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
+                return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"hive wait-inbox {} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately.", session.trim()));
             }
             return StopDecision::Allow { mark_idle: false, skip_checks: true };
         }
@@ -272,24 +307,12 @@ pub fn pending_approval(p: &Path, session: &str, hash: &str) -> Option<String> {
 }
 pub fn set_pending_approval(p: &Path, session: &str, hash: &str, id: &str) {
     if hash.trim().is_empty() || id.trim().is_empty() { return; }
-    mutate(p, session, |s, now| {
-        s.insert(approval_key(hash), json!({"id": id.trim(), "at": now}));
-        let mut ks: Vec<(String, u64)> = s.iter().filter(|(k, _)| k.starts_with("approval:")).map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect();
-        if ks.len() > 16 { let n = ks.len() - 16; ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(n) { s.remove(&k); } }
-    });
+    mutate(p, session, |s, now| { s.insert(approval_key(hash), json!({"id": id.trim(), "at": now})); let mut ks: Vec<(String, u64)> = s.iter().filter(|(k, _)| k.starts_with("approval:")).map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect(); if ks.len() > 16 { let n = ks.len() - 16; ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(n) { s.remove(&k); } } });
 }
 pub fn clear_pending_approval(p: &Path, session: &str, hash: &str) { if !hash.trim().is_empty() { mutate(p, session, |s, _| { s.remove(&approval_key(hash)); }); } }
 pub fn mark_approval_consumed(p: &Path, session: &str, hash: &str, id: &str) {
     let id = id.trim();
-    mutate(p, session, |s, _| {
-        if !hash.trim().is_empty() { s.remove(&approval_key(hash)); }
-        if !id.is_empty() {
-            let mut c = str_list(s.get("consumed_approvals").unwrap_or(&Value::Null));
-            if !c.iter().any(|x| x == id) { c.push(id.into()); }
-            if c.len() > 32 { c.drain(0..c.len() - 32); }
-            s.insert("consumed_approvals".into(), json!(c));
-        }
-    });
+    mutate(p, session, |s, _| { if !hash.trim().is_empty() { s.remove(&approval_key(hash)); } if !id.is_empty() { let mut c = str_list(s.get("consumed_approvals").unwrap_or(&Value::Null)); if !c.iter().any(|x| x == id) { c.push(id.into()); } if c.len() > 32 { c.drain(0..c.len() - 32); } s.insert("consumed_approvals".into(), json!(c)); } });
 }
 pub fn is_approval_consumed(p: &Path, session: &str, id: &str) -> bool { !id.trim().is_empty() && str_list(&read_doc(p)["sessions"][sid_key(session)]["consumed_approvals"]).iter().any(|x| x == id.trim()) }
 
@@ -434,6 +457,17 @@ mod tests {
         assert!(matches!(evaluate_stop_gate(&clr, "s-part", true, &open_only, None, "INV"), StopDecision::Block(r) if r.contains("only 1 active subagent")) && matches!(evaluate_stop_gate(&clr, "s-part", true, &open_only, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true }));
         track_subagent_end(&clr, "s-part", "unrekeyed-cid-1");
         assert!(matches!(evaluate_stop_gate(&clr, "s-part", true, &open_only, None, "INV"), StopDecision::Block(_)));
+        let one_open = vec![json!({"id":29,"status":"working","title":"Solo bg task"})]; track_subagent_start(&clr, "s-wait", "call_w");
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait", true, &one_open, None, "INV"), StopDecision::Block(r) if r.contains("hive wait-inbox s-wait")));
+        let wpid = clr.parent().unwrap().join("wait-inbox-s-wait-ok.pid"); std::fs::write(&wpid, std::process::id().to_string()).unwrap(); track_subagent_start(&clr, "s-wait-ok", "call_w2");
+        assert!(matches!(evaluate_stop_gate(&clr, "s-wait-ok", true, &one_open, None, "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true })); let _ = std::fs::remove_file(&wpid);
+        let par_tasks = vec![json!({"id":301,"status":"working","title":"Install downloaded Alpha Sans (.ttf) font on MacBook and select it in active app/document","quote":"Install font and select in Pages"}), json!({"id":302,"status":"working","title":"Design & implement instant pre-generated AlphaSans-Regular.ttf download","quote":"Make font download instant"}), json!({"id":303,"status":"working","title":"Deploy owner-approved @demo X link, post-round coffee copy, and V7 updates","quote":"Deploy V7 and coffee copy"}), json!({"id":304,"status":"working","title":"Complete Stage 2 Svelte 5 + SvelteKit 2 + TypeScript SSR migration (direct D1 + parity, verify on demo-svelte.pages.dev)","quote":"Finish stage 2 sveltekit migration"})];
+        assert_eq!((best_matching_task_id(&par_tasks, "Approved Live Deploy Engineer (V7 + @demo + Coffee Copy)", "Deploy V7 updates and coffee copy"), best_matching_task_id(&par_tasks, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer", "Complete Svelte 5 SSR migration"), best_matching_task_id(&par_tasks, "Pages Font Installer", "Open Pages and select installed font on MacBook"), best_matching_task_id(&par_tasks, "Instant Download Worker", "Pre-generate AlphaSans-Regular.ttf instant download"), best_matching_task_id(&par_tasks, "Worker", "Finish #302 cleanly"), best_matching_task_id(&par_tasks, "Pages", "")), (Some(303), Some(304), Some(301), Some(302), Some(302), Some(301)));
+        assert_eq!(resolve_subagent_task(&clr, "match-s", &json!({"id":"call_svelte","call_id":"call_svelte","name":"SvelteKit Stage 2 Direct-D1 & Full Parity Engineer","prompt":"Migrate to SvelteKit 2 SSR"}), &par_tasks), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into())));
+        track_subagent_rekey(&clr, "match-s", "call_svelte", "sub-uuid-304");
+        assert_eq!(subagent_heartbeat_payload(&clr, "", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).map(|(t, v)| (t, v["name"].as_str().unwrap().to_string(), v["summary"].as_str().unwrap().to_string())), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into(), "Editing src/App.svelte".into())));
+        assert!(subagent_heartbeat_payload(&clr, "match-s", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).is_none());
+        assert_eq!(resolve_subagent_task(&clr, "match-s", &json!({"id":"sub-uuid-304","status":"done","summary":"Stopped"}), &par_tasks), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into())));
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }
 }

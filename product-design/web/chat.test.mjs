@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml } from './chat.js';
-import { coachLogsHtml, homePageHtml } from './panels.js';
+import { coachLogsHtml, homePageHtml, taskOutcomeWorkspaceHtml } from './panels.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -34,4 +34,17 @@ test('Life Coach Workspace, Logs, and Home render full untruncated replies (>1,5
   vm.runInContext('dismissCoachReply(5000)', ctx); assert.equal(els['lp-reply-host'].innerHTML, '');
   vm.runInContext(`updatePlanner(${JSON.stringify({ lp: { mode: 'propose', coach: { last_reply: 'Newer coach note', last_at: 6000, thread: [{ at: 6000, user: '', coach: 'Newer coach note' }] }, plan: { local_now: '2026-12-25T14:00:00-06:00', items: [] } } })})`, ctx);
   assert.ok(els['lp-reply-host'].innerHTML.includes('Newer coach note'));
+});
+
+test('taskOutcomeWorkspaceHtml preserves existing outcome when working and surfaces active deduplicated subagents', () => {
+  const inspected = { id: 2684, title: 'Diagnose plateau', status: 'working', outcome: 'Summary diagnosis', progress: 'Running verification pass', updated: 5000 };
+  const det = { id: 2684, outcome: 'Full root-cause diagnosis with metrics and verified fix.', updated: 5000, steps: [
+    { id: 1, at: 4000, who: 'subagent', text: JSON.stringify({ id: 'call_1', call_id: 'call_1', name: 'SvelteKit Engineer', status: 'working', prompt: 'Complete Stage 2 SvelteKit SSR migration' }) },
+    { id: 2, at: 4500, who: 'subagent', text: JSON.stringify({ id: 'sub-9', call_id: 'call_1', name: 'SvelteKit Engineer', status: 'working', prompt: 'Complete Stage 2 SvelteKit SSR migration', summary: 'Editing src/App.svelte' }) },
+    { id: 3, at: 4600, who: 'tool-item', text: '{"tool":"mac_shell"}' },
+  ] };
+  const html = taskOutcomeWorkspaceHtml({ inspected, det, now: 5000, ago: () => '1m ago', stepInfo: st => ({ kind: 'tool', label: st.text, added: 0, removed: 0 }), esc });
+  assert.ok(html.includes('Full root-cause diagnosis with metrics and verified fix.') && html.includes('class="live-prog"') && html.includes('Running verification pass'));
+  assert.ok(html.includes('class="sub-live-card"') && html.includes('SvelteKit Engineer') && html.includes('Editing src/App.svelte') && html.includes('Activity &amp; logs</span><i class="badge">2</i>'));
+  assert.ok(!html.includes('In progress — updates will appear here.'));
 });

@@ -851,6 +851,20 @@ struct ChatTests {
         let cLogs = CoachPage.coachLogEntries(lpSt.thread, pending: lpSt.pendingMessages)
         precondition(lcU.count > 1800 && lcR.count > 2200 && lpSt.lastReply == lcP && cLogs.count == 4 && cLogs[0].text == lcU && cLogs[1].text == lcR && cLogs[2].text == lcP && cLogs[3].delivery == "sending")
         fStore.lifePlanner = lpSt; precondition(fStore.hasUnreadCoachReply); fStore.markCoachReplySeen(); precondition(!fStore.hasUnreadCoachReply)
+        // Resumed working task must preserve full existing outcome while surfacing progress separately; subagent steps deduplicate & surface active card.
+        let resItem = TaskItem(id: 26840, title: "Diagnose plateau", status: "working", project: "demo-app", need: "", updated: 5000, outcome: "Summary diagnosis", progress: "Running follow-up check")
+        let resDet = TaskOutcomeDetail(id: 26840, title: "Diagnose plateau", status: "working", quote: "", outcome: "Full root-cause diagnosis with metrics and verified fix.", outcomeHtml: "", outcomeDiff: "", why: "", need: "", updated: 5000, reviewedAt: 0, steps: [
+            TaskLogStep(id: 1, at: 4000, who: "subagent", text: "{\"id\":\"call_s1\",\"call_id\":\"call_s1\",\"name\":\"SvelteKit Engineer\",\"status\":\"working\",\"prompt\":\"Complete Stage 2 SvelteKit SSR migration\"}"),
+            TaskLogStep(id: 2, at: 4500, who: "subagent", text: "{\"id\":\"sub-uuid-7\",\"call_id\":\"call_s1\",\"name\":\"SvelteKit Engineer\",\"status\":\"working\",\"prompt\":\"Complete Stage 2 SvelteKit SSR migration\",\"summary\":\"Editing src/App.svelte\"}"),
+            TaskLogStep(id: 3, at: 4600, who: "tool-item", text: "{\"tool\":\"mac_shell\",\"status\":\"completed\"}"),
+        ])
+        let resDisp = TaskOutcomeWorkspaceView.waitingDisplay(item: resItem, detail: resDet), resNoDet = TaskOutcomeWorkspaceView.waitingDisplay(item: resItem, detail: nil)
+        precondition(resDisp.bodyText == "Full root-cause diagnosis with metrics and verified fix." && resDisp.liveProgress == "Running follow-up check" && resNoDet.bodyText == "Summary diagnosis" && resNoDet.liveProgress == "Running follow-up check")
+        let liveSub = SubagentItem(id: "sub-uuid-7", kind: "inner", name: "SvelteKit Engineer", status: "working", prompt: "Complete Stage 2 SvelteKit SSR migration", summary: "Running npm test", activity: "Running npm test", device: "Mac", model: "", effort: "", taskId: 0, updated: 4900, hasHistory: true)
+        let folded = TaskOutcomeWorkspaceView.foldSteps(for: resItem, detail: resDet, sessionSubagents: [liveSub])
+        precondition(folded.rows.count == 2 && folded.activeSubs.count == 1 && folded.activeSubs[0].id == "sub-uuid-7" && folded.activeSubs[0].liveLine == "Running npm test")
+        let doneSub = SubagentItem(id: "sub-uuid-7", kind: "inner", name: "SvelteKit Engineer", status: "done", prompt: "Complete Stage 2 SvelteKit SSR migration", summary: "All checks green", activity: "All checks green", device: "Mac", model: "", effort: "", taskId: 0, updated: 5100, hasHistory: true)
+        precondition(TaskOutcomeWorkspaceView.foldSteps(for: resItem, detail: resDet, sessionSubagents: [doneSub]).activeSubs.isEmpty)
         print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2676 untruncated Life Coach messages & proactive coach reply path, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
     }
 }

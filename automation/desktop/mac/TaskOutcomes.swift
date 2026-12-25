@@ -692,30 +692,37 @@ struct TaskOutcomeWorkspaceView: View {
             return c.count <= r.count + 24 && (c.hasPrefix(r) || (r.count >= 20 && c.contains(r)))
         }
     }
-    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool) {
-        let detailOutcome = detail?.outcome ?? ""
-        let fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome)
-        guard item.status == "needs" else { return ("", "", item.status == "done" ? fullOutcome : (!item.progress.isEmpty ? item.progress : fullOutcome), false) }
-        if item.hasPendingApproval {
-            let cleanOutcome = stripBlockedPrefix(fullOutcome)
-            return ("", "", cleanOutcome, false)
-        }
+    static func waitingDisplay(item: TaskItem, detail: TaskOutcomeDetail?, isLoading: Bool = false) -> (showWhy: String, showNeed: String, bodyText: String, hasClarifyCard: Bool, liveProgress: String) {
+        let detailOutcome = detail?.outcome ?? "", fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
+        guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
+        if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
         let hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty), prompt = item.decisionPrompt
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
         let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
-        let refs = [cleanNeed, cleanWhy, prompt], cleanOutcome = stripBlockedPrefix(fullOutcome)
-        let detailPending = isLoading || detail == nil || (item.updated > 0 && detail!.updated < item.updated)
-        let bodyText: String
-        if !cleanOutcome.isEmpty {
-            bodyText = isDuplicateWaitingCopy(cleanOutcome, of: refs) ? "" : cleanOutcome
-        } else if detailPending {
-            bodyText = ""
-        } else {
-            let prog = stripBlockedPrefix(item.progress), looksTruncated = prog.count >= 225 || prog.hasSuffix("…")
-            bodyText = (!prog.isEmpty && !looksTruncated && !isDuplicateWaitingCopy(prog, of: refs)) ? prog : ""
+        let refs = [cleanNeed, cleanWhy, prompt], cleanOutcome = stripBlockedPrefix(fullOutcome), detailPending = isLoading || detail == nil || (item.updated > 0 && detail!.updated < item.updated)
+        let bodyText = !cleanOutcome.isEmpty ? (isDuplicateWaitingCopy(cleanOutcome, of: refs) ? "" : cleanOutcome) : (detailPending ? "" : ((!cleanProg.isEmpty && cleanProg.count < 225 && !cleanProg.hasSuffix("…") && !isDuplicateWaitingCopy(cleanProg, of: refs)) ? cleanProg : ""))
+        return (showWhy, showNeed, bodyText, hasClarify, "")
+    }
+    static func foldSteps(for item: TaskItem, detail: TaskOutcomeDetail?, sessionSubagents: [SubagentItem] = []) -> (activeSubs: [SubagentItem], rows: [(step: TaskLogStep, sub: SubagentItem?)]) {
+        let normP: (String) -> String = { String($0.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(64)) }, isTmp: (String) -> Bool = { $0.hasPrefix("toolu_") || $0.hasPrefix("call_") || $0.hasPrefix("sub-") }, isGen: (String) -> Bool = { ["", "completed", "inprogress", "in_progress", "running", "working", "done", "pending", "closed", "stopped"].contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        var rows: [(step: TaskLogStep, sub: SubagentItem?)] = [], idMap: [String: Int] = [:], subs: [(rowIdx: Int, id: String, cid: String, name: String, st: String, prompt: String, sum: String, model: String, eff: String, at: Int64, step: TaskLogStep)] = []
+        for st in detail?.steps ?? [] {
+            guard st.who == "subagent", let d = st.text.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { rows.append((st, nil)); continue }
+            let sOf: (String) -> String = { (o[$0] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }; let (id, cid, nm, rawSt, pr, sum, md, ef) = (sOf("id"), sOf("call_id"), sOf("name"), sOf("status").isEmpty ? "working" : sOf("status"), sOf("prompt"), sOf("summary"), sOf("model"), sOf("effort")); let k = id.isEmpty ? "s-\(st.id)" : id, np = normP(pr)
+            if let i = idMap[k] ?? (!cid.isEmpty ? idMap[cid] : nil) ?? (np.count >= 16 ? subs.firstIndex(where: { (isTmp($0.id) || isTmp(k)) && normP($0.prompt) == np }) : nil) {
+                if !isTmp(k) && isTmp(subs[i].id) { subs[i].id = k }; idMap[k] = i; if !cid.isEmpty { idMap[cid] = i; subs[i].cid = cid }; if !nm.isEmpty && nm != "Subagent" && (subs[i].name.isEmpty || subs[i].name == "Subagent") { subs[i].name = nm }; if !rawSt.isEmpty && (rawSt != "working" || !["done", "error"].contains(subs[i].st) || st.at > subs[i].at + 2_000) { subs[i].st = rawSt }; if !isGen(sum) { subs[i].sum = sum }; if pr.count > subs[i].prompt.count { subs[i].prompt = pr }; if !md.isEmpty { subs[i].model = md }; if !ef.isEmpty { subs[i].eff = ef }; if st.at >= subs[i].at { subs[i].at = st.at; subs[i].step = st }
+            } else { idMap[k] = subs.count; if !cid.isEmpty { idMap[cid] = subs.count }; subs.append((rows.count, k, cid, nm.isEmpty ? "Subagent" : nm, rawSt, pr, isGen(sum) ? "" : sum, md, ef, st.at, st)); rows.append((st, nil)) }
         }
-        return (showWhy, showNeed, bodyText, hasClarify)
+        var built: [SubagentItem] = []
+        for e in subs {
+            let np = normP(e.prompt), live = sessionSubagents.first(where: { $0.id == e.id || (!e.cid.isEmpty && $0.id == e.cid) || (np.count >= 16 && normP($0.prompt) == np) || (!e.name.isEmpty && e.name != "Subagent" && $0.name == e.name && sessionSubagents.filter({ $0.name == e.name }).count == 1) })
+            let sub = SubagentItem(id: live?.id ?? e.id, kind: live?.kind ?? "inner", name: (live?.name.isEmpty == false && live?.name != "Subagent") ? live!.name : e.name, status: live.map { ($0.status != "working" || !["done", "error"].contains(e.st) || $0.updated >= e.at) ? $0.status : e.st } ?? e.st, prompt: (live?.prompt.count ?? 0) > e.prompt.count ? live!.prompt : e.prompt, summary: live.flatMap { !isGen($0.liveLine) ? $0.liveLine : nil } ?? e.sum, activity: live?.activity ?? e.sum, device: live?.device ?? "", model: live?.model.isEmpty == false ? live!.model : e.model, effort: live?.effort.isEmpty == false ? live!.effort : e.eff, taskId: live?.taskId ?? 0, updated: max(e.at, live?.updated ?? 0), hasHistory: live?.hasHistory ?? true)
+            built.append(sub); rows[e.rowIdx] = (TaskLogStep(id: e.step.id, at: sub.updated, who: e.step.who, text: e.step.text), sub)
+        }
+        var active = SubagentItem.sorted(built.filter { item.status != "done" && $0.isWorking })
+        if item.status != "done" && active.isEmpty && item.progress.hasPrefix("Subagent") { active = SubagentItem.sorted(sessionSubagents.filter { $0.isWorking && !$0.name.isEmpty && item.progress.contains($0.name) }) }
+        return (active, rows)
     }
 
     var body: some View {
@@ -725,6 +732,7 @@ struct TaskOutcomeWorkspaceView: View {
         let fullHtml = detail?.outcomeHtml ?? "", fullDiff = detail?.outcomeDiff ?? "", fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
         let isFetching = s.loadingTaskOutcomes.contains(item.id)
         let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
+        let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), activeSubs = folded.activeSubs, stepRows = folded.rows
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if isWaitingOn {
@@ -884,6 +892,18 @@ struct TaskOutcomeWorkspaceView: View {
                         let detailMissing = detail == nil || (item.updated > 0 && detail!.updated < item.updated)
                         let stale = (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
                         let timedOut = loadTimedOut && stale
+                        if !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent")) {
+                            HStack(spacing: 8) { if item.status == "working" { Spinner() }; Text(w.liveProgress).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                        }
+                        ForEach(activeSubs) { sub in
+                            Button { s.openSubagentHistory(sub) } label: {
+                                HStack(spacing: 8) {
+                                    Spinner()
+                                    VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sub.name).font(inter(12.5, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Tag(text: "Working", color: Ink.honey, fill: Ink.honeyBg).fixedSize(); if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(inter(10.5)).foregroundStyle(Ink.faint) } }; Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2) }.frame(maxWidth: .infinity, alignment: .leading)
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
+                            }.buttonStyle(HandPlain()).handCursor()
+                        }
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
                         if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(inter(12.5)).foregroundStyle(Ink.muted) }
@@ -892,7 +912,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(inter(12)).foregroundStyle(Ink.faint)
                                 Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                             }
-                        } else if bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
+                        } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
                             Text(isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
                                 .font(inter(13)).foregroundStyle(Ink.faint)
                         }
@@ -981,36 +1001,33 @@ struct TaskOutcomeWorkspaceView: View {
                             }
                         }
                     }
-                    let steps = detail?.steps ?? []
-                    if !steps.isEmpty {
+                    if !stepRows.isEmpty {
                         Hair()
                         VStack(alignment: .leading, spacing: 8) {
                             Button { showSteps.toggle() } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
-                                        .rotationEffect(.degrees(showSteps ? 90 : 0))
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
                                     Text("Activity & logs").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
-                                    Tag(text: "\(steps.count)", color: Ink.muted, fill: Ink.hover).fixedSize()
+                                    Tag(text: "\(stepRows.count)", color: Ink.muted, fill: Ink.hover).fixedSize()
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
                             if showSteps {
                                 VStack(alignment: .leading, spacing: 0) {
-                                    ForEach(Array(steps.enumerated()), id: \.element.id) { idx, st in
-                                        let parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
-                                        let label = (parsed?.text.isEmpty == false) ? parsed!.text : st.text
-                                        let hasDetail = (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false)
-                                        let isExp = expandedStepIds.contains(st.id)
+                                    ForEach(Array(stepRows.enumerated()), id: \.element.step.id) { idx, row in
+                                        let st = row.step, sub = row.sub, parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
+                                        let label = sub.map { "Subagent: \($0.name)\($0.liveLine.isEmpty ? "" : " — \($0.liveLine)")" } ?? ((parsed?.text.isEmpty == false) ? parsed!.text : st.text)
+                                        let hasDetail = sub != nil || (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false), isExp = expandedStepIds.contains(st.id)
                                         VStack(alignment: .leading, spacing: 5) {
                                             Button {
+                                                if let sub { s.openSubagentHistory(sub); return }
                                                 guard hasDetail else { return }
                                                 if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
                                             } label: {
                                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                                    if hasDetail {
-                                                        Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
-                                                    }
+                                                    if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) } else if sub?.isWorking == true { Spinner() }
                                                     Text(label).font(mono(11.5)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    if let sub { Tag(text: sub.isWorking ? "Working" : (sub.status == "error" ? "Error" : "Done"), color: sub.isWorking ? Ink.honey : (sub.status == "error" ? Ink.alert : Ink.good), fill: sub.isWorking ? Ink.honeyBg : (sub.status == "error" ? Ink.alertBg : Ink.goodBg)).fixedSize() }
                                                     if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(10.5)).foregroundStyle(Ink.good).fixedSize() }
                                                     if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(10.5)).foregroundStyle(Ink.alert).fixedSize() }
                                                     if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(inter(10.5)).foregroundStyle(Ink.faint).fixedSize() }
@@ -1018,21 +1035,12 @@ struct TaskOutcomeWorkspaceView: View {
                                             }.buttonStyle(HandPlain()).handCursor()
                                             if isExp, let p = parsed {
                                                 VStack(alignment: .leading, spacing: 6) {
-                                                    if !p.stepInput.isEmpty {
-                                                        Text(p.stepInput).font(mono(11)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                                    }
-                                                    if !p.stepOutput.isEmpty {
-                                                        Text(p.stepOutput).font(mono(11)).foregroundStyle(Ink.faint).textSelection(.enabled)
-                                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                                    }
-                                                }
-                                                .padding(.leading, 12)
-                                                .overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+                                                    if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(11)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                                    if !p.stepOutput.isEmpty { Text(p.stepOutput).font(mono(11)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                                }.padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
                                             }
-                                        }
-                                        .padding(.vertical, 6)
-                                        if idx + 1 < steps.count { Hair().opacity(0.45) }
+                                        }.padding(.vertical, 6)
+                                        if idx + 1 < stepRows.count { Hair().opacity(0.45) }
                                     }
                                 }
                             }

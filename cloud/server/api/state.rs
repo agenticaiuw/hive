@@ -328,9 +328,9 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
         let k = if s(&v["id"]).is_empty() { format!("s-{}", r["id"]) } else { s(&v["id"]) };
         if !parent_thread.is_empty() && k == parent_thread { continue; }
         let (at, raw_st) = (r["at"].as_i64().unwrap_or(0), if s(&v["status"]).is_empty() { "working".into() } else { s(&v["status"]) });
-        let st = if raw_st == "working" && (!parent_active || (at > 0 && now() - at >= 600_000)) { "done".into() } else { raw_st };
+        let st = if raw_st == "working" && (!parent_active || (at > 0 && now() - at >= 1_800_000)) { "done".into() } else { raw_st };
         let clean_sum = if is_generic_sub_summary(&s(&v["summary"])) { String::new() } else { s(&v["summary"]) };
-        upsert(json!({"id":k,"kind":"inner","task_id":0,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}), &s(&v["call_id"]));
+        upsert(json!({"id":k,"kind":"inner","task_id":0,"source_task_id":r["task_id"].as_i64().unwrap_or(0),"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}), &s(&v["call_id"]));
     }
     if let Some(t) = task {
         let ((kind, thread), working) = (task_session_kind_thread(t), s(&t["status"]) == "working");
@@ -444,6 +444,32 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
     }
 }
 
+pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
+    let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    let (aid, is_done, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]) == "done", !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
+    let (who, txt, prog, mut new_prog) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>);
+    if who == "subagent" {
+        let sv = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({})); let (sid, sst, mut snm, ssum, mut updated) = (s(&sv["id"]), s(&sv["status"]), s(&sv["name"]), s(&sv["summary"]), false);
+        if sv["heartbeat"] == true && !sid.is_empty() { if let Some(prev) = hive.db.all("select id, text from log where task_id=? and who='subagent' order by id desc limit 24", args!(tid)).into_iter().find(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok().is_some_and(|v| s(&v["id"]) == sid || (!s(&v["call_id"]).is_empty() && s(&v["call_id"]) == sid))) { let mut m = serde_json::from_str::<Value>(&s(&prev["text"])).unwrap_or_else(|_| json!({})); if snm.is_empty() { snm = s(&m["name"]); } else { m["name"] = json!(snm.clone()); }; if !ssum.is_empty() { m["summary"] = json!(ssum.clone()); }; m["status"] = json!(if sst.is_empty() { "working" } else { sst.as_str() }); hive.db.run("update log set at=?, text=? where id=?", args!(ts, m.to_string(), prev["id"].as_i64().unwrap_or(0))); updated = true; } }
+        if !updated && !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
+        if !is_done {
+            let cs = if is_generic_sub_summary(&ssum) || ssum.eq_ignore_ascii_case("stopped") { String::new() } else { ssum.trim().to_string() };
+            new_prog = if matches!(sst.as_str(), "done" | "error") { if !cs.is_empty() { Some(format!("Subagent {}: {}", if sst == "error" { "error" } else { "finished" }, hive_protocol::short(&cs, 180))) } else if cur_prog.starts_with("Subagent") { Some(String::new()) } else { None } } else if !snm.is_empty() && !cs.is_empty() { Some(format!("Subagent ({snm}): {}", hive_protocol::short(&cs, 180))) } else if !snm.is_empty() { Some(format!("Subagent: {snm}")) } else if !cs.is_empty() { Some(format!("Subagent: {}", hive_protocol::short(&cs, 200))) } else { None };
+        }
+    } else {
+        if !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
+        if b["log_only"] != true && !is_done && !matches!(who.as_str(), "command" | "tool-item" | "tool") {
+            let multi = || aid > 0 && hive.db.get("select count(*) as n from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status in ('open','working','idle','needs')", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= 2;
+            if !prog.trim().is_empty() { new_prog = Some(hive_protocol::short(ops::summary_text(&prog), 240)); } else if !has_out && ((who == "owner" && b["resume"] != true) || (who != "owner" && !multi())) { new_prog = Some(hive_protocol::short(ops::summary_text(&txt), 240)); }
+        }
+    }
+    if let Some(p) = new_prog { hive.db.run("update tasks set progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(p, ts, ts, tid)); } else { hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(ts, ts, tid)); }
+    if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
+    if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
+    if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
+    hive.bump(); Res::json(&json!({"ok":true}))
+}
+
 pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
     match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
         Ok(v) => {
@@ -555,6 +581,15 @@ mod tests {
         hive.log(0, child_tid, 0, "agent", "Child completed work");
         let ch_log = serde_json::from_slice::<Value>(&subagent_history(&hive, tid, &format!("task:{child_tid}")).body).unwrap()["log"].as_array().unwrap().clone();
         assert!(ch_log.iter().any(|r| r["who"] == "owner" && r["text"] == "Full child Hive brief") && ch_log.iter().any(|r| r["who"] == "agent" && r["text"] == "Child completed work"));
+        let (t_out, t_sib) = (hive.add_task(0, &json!({"title":"Diagnose plateau","provider":"antigravity"})), hive.add_task(0, &json!({"title":"Complete Svelte 5 cutover","provider":"antigravity"})));
+        hive.db.run("update tasks set agent_id=?, status='working', outcome='Real diagnosis outcome', progress='Original progress' where id=?", args!(aid, t_out)); hive.db.run("update tasks set agent_id=?, status='working', progress='' where id=?", args!(aid, t_sib));
+        assert_eq!((handle_task_progress(&hive, t_out, &json!({"who":"agent","text":"Unrelated session wrap-up"})).status, handle_task_progress(&hive, t_sib, &json!({"who":"agent","text":"Unrelated session wrap-up"})).status), (200, 200));
+        let r_out = hive.db.get("select outcome, progress from tasks where id=?", args!(t_out)).unwrap();
+        assert_eq!((s(&r_out["outcome"]).as_str(), s(&r_out["progress"]).as_str(), s(&hive.db.get("select progress from tasks where id=?", args!(t_sib)).unwrap()["progress"]).as_str()), ("Real diagnosis outcome", "Original progress", ""));
+        assert_eq!((handle_task_progress(&hive, t_sib, &json!({"who":"subagent","text":json!({"id":"sub-hb-1","name":"SvelteKit Engineer","status":"working","prompt":"Finish SSR"}).to_string()})).status, handle_task_progress(&hive, t_sib, &json!({"who":"subagent","text":json!({"id":"sub-hb-1","status":"working","heartbeat":true,"summary":"Editing src/App.svelte"}).to_string()})).status), (200, 200));
+        assert_eq!((s(&hive.db.get("select progress from tasks where id=?", args!(t_sib)).unwrap()["progress"]).as_str(), hive.db.all("select id from log where task_id=? and who='subagent'", args!(t_sib)).len()), ("Subagent (SvelteKit Engineer): Editing src/App.svelte", 1));
+        assert_eq!(handle_task_progress(&hive, t_sib, &json!({"who":"subagent","text":json!({"id":"sub-hb-1","status":"done","summary":"Stopped"}).to_string()})).status, 200);
+        assert_eq!(s(&hive.db.get("select progress from tasks where id=?", args!(t_sib)).unwrap()["progress"]).as_str(), "");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

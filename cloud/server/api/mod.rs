@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use crate::tools;
 mod state;
 #[cfg(test)] use state::subagent_tail_activity;
-use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, provider_quotas, subagent_history, task_subagents};
+use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
 
 const DASHBOARD: &str = include_str!("../../../product-design/web/index.html");
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
@@ -582,9 +582,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
             };
             let mut sub_rows = if is_sess && aid > 0 {
-                hive.db.all("select id, at, who, text from log where who='subagent' and task_id in (select id from tasks where agent_id=?) order by id desc limit 80", args!(aid))
+                hive.db.all("select id, at, task_id, who, text from log where who='subagent' and task_id in (select id from tasks where agent_id=?) order by id desc limit 80", args!(aid))
             } else {
-                hive.db.all("select id, at, who, text from log where who='subagent' and task_id=? order by id desc limit 80", args!(tid))
+                hive.db.all("select id, at, task_id, who, text from log where who='subagent' and task_id=? order by id desc limit 80", args!(tid))
             };
             sub_rows.reverse();
             for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
@@ -681,24 +681,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("clarify:{tid}:{cmid}"), out.clone()); }
             }), 400)
         }
-        ("POST", ["api", "tasks", _, "progress"]) => {
-            let tid = id(2);
-            let Some(row) = hive.db.get("select agent_id from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
-            let aid = row["agent_id"].as_i64().unwrap_or(0);
-            let (who, txt, prog) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]));
-            if !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
-            let p = if !prog.trim().is_empty() { ops::summary_text(&prog).to_owned() }
-                else if matches!(who.as_str(), "command" | "tool-item" | "tool") { String::new() }
-                else { hive_protocol::short(ops::summary_text(&txt), 240) };
-            let ts = now();
-            if !p.trim().is_empty() { hive.db.run("update tasks set progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(p, ts, ts, tid)); }
-            else { hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(ts, ts, tid)); }
-            if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, updated=? where id=? and status='needs'", args!(now(), tid)); }
-            if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
-            if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
-            hive.bump();
-            Res::json(&json!({"ok":true}))
-        }
+        ("POST", ["api", "tasks", _, "progress"]) => handle_task_progress(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "end"]) => {
             let tid = id(2);
             let mut payload = b.clone();
@@ -1358,10 +1341,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"messages":rows,"tasks":hive.db.all("select id,title,status,coalesce(assignee,'agent') as assignee from tasks where agent_id=? and status in ('open','working','idle','needs','waiting_on')", args!(aid))}))
         }
         ("GET", ["api", "device", "tools"]) => Res::json(&hive.device_tools()),
-        ("POST", ["api", "device", "call"]) => match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {
-            Ok((text, images)) => Res::json(&json!({"ok": true, "text": text, "images": images})),
-            Err(e) => Res::err(400, &e),
-        },
+        ("POST", ["api", "device", "call"]) => {
+            let hint = b["task"].as_i64().or_else(|| b["task_id"].as_i64()).unwrap_or(0);
+            if hint > 0 { hive.note_device_task_hint(&s(&b["session"]), &s(&b["tool"]), hint); }
+            match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {
+                Ok((text, images)) => Res::json(&json!({"ok": true, "text": text, "images": images})),
+                Err(e) => Res::err(400, &e),
+            }
+        }
         ("POST", ["api", "reinstall"]) => match ops::reinstall(hive, Actor::owner(), b["pull"].as_bool().unwrap_or(true)) {
             Ok(v) => Res::json(&json!({"ok": true, "text": v.message, "message": v.message, "commit": v.commit, "previous": v.previous, "changes": v.changes})),
             Err(e) => Res::err(500, &e),

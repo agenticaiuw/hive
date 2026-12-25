@@ -507,15 +507,20 @@ pub mod hook {
     fn stop_msg_reply(agy: bool, msgs: &[&str]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
         let Some((step, reply)) = latest else { return };
-        let open_empty = open_tasks.as_array().is_some_and(Vec::is_empty);
+        let open = open_tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let open_empty = open.is_empty();
         // R326 parity: when all tasks are closed via end_tasks, do not echo a long chat wall back into Hive Logs.
         if open_empty && reply.chars().count() > 280 { return; }
         let (prefix, val) = (format!("agy_reply:{session}="), format!("{step}:{:016x}", fnv1a(&reply)));
         if seen.has(&format!("{prefix}{val}")) { return; }
-        let first_id = |v: &Value| v.as_array().and_then(|a| a.first()).and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
-        let Some(tid) = first_id(open_tasks).or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| first_id(&v))) else { return };
+        let first_id = |v: &[Value]| v.first().and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
+        let tid = hook_state::best_matching_task_id(open, "", &reply).or_else(|| first_id(open))
+            .or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| v.as_array().and_then(|a| first_id(a))));
+        let Some(tid) = tid else { return };
         let capped = if open_empty { hive_protocol::short(&reply, 280) } else { hive_protocol::short(&reply, 6000) };
-        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "agent", "text": capped}))).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
+        let log_only = open.len() != 1 || !open[0]["outcome"].as_str().unwrap_or("").trim().is_empty();
+        let body = if log_only { json!({"who": "agent", "text": capped, "log_only": true}) } else { json!({"who": "agent", "text": capped}) };
+        if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&body)).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
     }
     fn first_str(objs: &[&Value], keys: &[&str]) -> String { objs.iter().flat_map(|o| keys.iter().filter_map(move |k| o[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))).next().unwrap_or("").into() }
     fn extract_subagent_cid(v: &Value, parent: &str) -> String {
@@ -537,21 +542,26 @@ pub mod hook {
         }
         String::new()
     }
-    fn post_subagent(hive: Hive, session: &str, payload: Value) {
+    fn post_subagent(hive: Hive, state_path: &Path, session: &str, mut payload: Value) {
         if session.is_empty() { return; }
-        let first_id = |v: &Value| v.as_array().and_then(|a| a.first()).and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
-        let Some(tid) = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| first_id(&v)).or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| first_id(&v))) else { return };
+        let (id, cid) = (payload["id"].as_str().unwrap_or("").to_string(), payload["call_id"].as_str().unwrap_or("").to_string());
+        let hit = hook_state::subagent_task(state_path, session, &[&id, &cid])
+            .or_else(|| hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| hook_state::resolve_subagent_task(state_path, session, &payload, v.as_array().map(Vec::as_slice).unwrap_or(&[]))))
+            .or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| hook_state::resolve_subagent_task(state_path, session, &payload, v.as_array().map(Vec::as_slice).unwrap_or(&[]))));
+        let Some((tid, nm)) = hit else { return };
+        if payload["name"].as_str().unwrap_or("").trim().is_empty() && !nm.is_empty() { payload["name"] = json!(nm); }
+        hook_state::remember_subagent_task(state_path, session, &[&id, &cid], tid, payload["name"].as_str().unwrap_or(""));
         let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": payload.to_string()})));
     }
     fn observe_subagent_tool(hive: Hive, state_path: &Path, session: &str, e: &Value, tname: &str, is_post: bool) -> bool {
         let (base, args) = (norm_tool_base(e, tname), [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"]]);
         if base == "manage_subagents" {
-            if !is_post && first_str(&args, &["Action", "action"]).eq_ignore_ascii_case("kill") { for cid in args.iter().flat_map(|o| o["ConversationIds"].as_array().or(o["conversation_ids"].as_array()).into_iter().flatten()).filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != session) { hook_state::track_subagent_end(state_path, session, cid); post_subagent(hive, session, json!({"id": cid, "status": "done", "summary": "Stopped"})); } }
+            if !is_post && first_str(&args, &["Action", "action"]).eq_ignore_ascii_case("kill") { for cid in args.iter().flat_map(|o| o["ConversationIds"].as_array().or(o["conversation_ids"].as_array()).into_iter().flatten()).filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && *s != session) { hook_state::track_subagent_end(state_path, session, cid); post_subagent(hive, state_path, session, json!({"id": cid, "status": "done", "summary": "Stopped"})); } }
             return false;
         }
         if base == "send_message" && !is_post {
             let rec = first_str(&args, &["Recipient", "recipient"]);
-            if !rec.is_empty() && rec != session { hook_state::track_subagent_start(state_path, session, &rec); post_subagent(hive, session, json!({"id": rec, "status": "working", "summary": hive_protocol::short(&first_str(&args, &["Message", "message"]), 200)})); }
+            if !rec.is_empty() && rec != session { hook_state::track_subagent_start(state_path, session, &rec); post_subagent(hive, state_path, session, json!({"id": rec, "status": "working", "summary": hive_protocol::short(&first_str(&args, &["Message", "message"]), 200)})); }
             return false;
         }
         let prompt = hive_protocol::short(&first_str(&args, &["Prompt", "prompt", "message", "Message"]), 4000);
@@ -563,7 +573,7 @@ pub mod hook {
         let pre_id = if !call_id.is_empty() { call_id.clone() } else { fb.clone() };
         if !is_post {
             hook_state::track_subagent_start(state_path, session, &pre_id);
-            post_subagent(hive, session, json!({"id": pre_id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": "working", "model": model, "prompt": prompt, "summary": ""}));
+            post_subagent(hive, state_path, session, json!({"id": pre_id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": "working", "model": model, "prompt": prompt, "summary": ""}));
             return true;
         }
         let resp = [&e["tool_response"], &e["toolResult"], &e["result"], &e["output"], &e["response"]];
@@ -574,7 +584,7 @@ pub mod hook {
         if !is_async || is_err { hook_state::track_subagent_end(state_path, session, &pre_id); hook_state::track_subagent_end(state_path, session, &id); }
         else if !out_cid.is_empty() { hook_state::track_subagent_rekey(state_path, session, &pre_id, &out_cid); }
         if is_async && out_cid.is_empty() && sum.is_empty() && !is_err { return true; }
-        post_subagent(hive, session, json!({"id": id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": if is_err { "error" } else if is_async { "working" } else { "done" }, "model": model, "prompt": prompt, "summary": sum}));
+        post_subagent(hive, state_path, session, json!({"id": id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": if is_err { "error" } else if is_async { "working" } else { "done" }, "model": model, "prompt": prompt, "summary": sum}));
         true
     }
     fn check_stop_inbox(hive: Hive, session: &str, agy: bool, mark_idle: bool) -> Option<Value> {
@@ -715,7 +725,7 @@ pub mod hook {
                 if matches!(bt.as_str(), "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(&state_path, session); }
                 else if matches!(bt.as_str(), "invoke_subagent" | "run_workflow" | "spawn_subagent" | "spawn_agent" | "agent" | "swarm") { if !tracked { hook_state::track_subagent_start(&state_path, session, &format!("sub-{bt}-{:016x}", fnv1a(&e.to_string()))); } }
                 else if !can_run_before_add_tasks(e, &tname) && (is_work_tool(e, &tname, is_edit) || bt.starts_with("browser_")) { let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)); if let Some(reason) = hook_state::parallel_subagent_gate(&state_path, session, &bt, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); } }
-            }
+            } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), &tname, target, shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
             if !agy {
                 let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
                 if !target.is_empty() || !tname.is_empty() || !cmd_s.is_empty() || !dom_s.is_empty() {
@@ -744,7 +754,7 @@ pub mod hook {
 
         if event == "PostToolUse" {
             let (notes, tname) = (super::read_set::on_post_tool(&rs_path, session, &folder, e), tool_name(e));
-            if !delegated { let _ = observe_subagent_tool(hive, &state_path, session, e, tname, true); }
+            if !delegated { let _ = observe_subagent_tool(hive, &state_path, session, e, tname, true); } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), tname, &touched_path(e, &folder), shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
             if !folder.is_empty() && matches!(tname, "edit_file" | "write_file" | "Edit" | "Write" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" | "apply_patch") { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
@@ -754,7 +764,7 @@ pub mod hook {
                 hook_state::track_subagent_end(&state_path, parent, &sub_id);
                 let err = e["error"].as_str().map(str::trim).unwrap_or("");
                 let sum = if !err.is_empty() { hive_protocol::short(err, 2000) } else { hive_protocol::short(&first_str(&[e], &["last_assistant_message", "summary", "output"]), 2000) };
-                post_subagent(hive, parent, json!({"id": sub_id, "name": hive_protocol::short(&first_str(&[e], &["role", "Role", "agent_type", "name"]), 72), "status": if !err.is_empty() { "error" } else { "done" }, "summary": sum}));
+                post_subagent(hive, &state_path, parent, json!({"id": sub_id, "name": hive_protocol::short(&first_str(&[e], &["role", "Role", "agent_type", "name"]), 72), "status": if !err.is_empty() { "error" } else { "done" }, "summary": sum}));
             }
             return None;
         }
@@ -769,7 +779,7 @@ pub mod hook {
                         let (model, effort) = if agy { detect_agy_model_effort(raw_sid).unwrap_or_default() } else { (String::new(), String::new()) };
                         let sum = if agy { super::detect_agy_latest_reply(raw_sid).map(|(_, t)| hive_protocol::short(&t, 2000)).unwrap_or_default() } else { hive_protocol::short(&first_str(&[e], &["last_assistant_message", "transcript_last_reply", "summary"]), 2000) };
                         let st = if reason == "ERROR" || e["error"].as_str().is_some_and(|s| !s.trim().is_empty()) { "error" } else { "done" };
-                        post_subagent(hive, parent, json!({"id": raw_sid, "name": hive_protocol::short(&first_str(&[e], &["role", "Role", "agent_type"]), 72), "status": st, "model": model, "effort": effort, "prompt": prompt, "summary": sum}));
+                        post_subagent(hive, &state_path, parent, json!({"id": raw_sid, "name": hive_protocol::short(&first_str(&[e], &["role", "Role", "agent_type"]), 72), "status": st, "model": model, "effort": effort, "prompt": prompt, "summary": sum}));
                     }
                 }
                 return None;
@@ -1301,19 +1311,19 @@ pub mod hook {
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
             let sh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":78,"has_view":1}]) } else { json!([]) });
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
-            let subs_logged = std::cell::RefCell::new(Vec::<Value>::new());
+            let subs_logged = std::cell::RefCell::new(Vec::<(String, Value)>::new());
             let mh = |m: &str, p: &str, b: Option<&Value>| {
-                if m == "POST" && p == "/api/tasks/1/progress" { if let Some(v) = b { if v["who"] == "subagent" { subs_logged.borrow_mut().push(serde_json::from_str(v["text"].as_str().unwrap_or("{}")).unwrap_or(Value::Null)); } } }
-                Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Task A"},{"id":2,"status":"working","title":"Task B"}]) } else { json!([]) })
+                if m == "POST" && p.starts_with("/api/tasks/") && p.ends_with("/progress") { if let Some(v) = b { if v["who"] == "subagent" { subs_logged.borrow_mut().push((p.to_string(), serde_json::from_str(v["text"].as_str().unwrap_or("{}")).unwrap_or(Value::Null))); } } }
+                Ok(if p.starts_with("/api/tasks") { json!([{"id":1,"status":"working","title":"Task A"},{"id":2,"status":"working","title":"Audit CSS styles"}]) } else { json!([]) })
             };
             assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Handle first workstream now","invocationNum":0}), "antigravity", "PreInvocation", &mh, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("2 independent tasks are open — immediately launch parallel subagents"));
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"update_focus","args":{"focus":"working"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"invoke_subagent","args":{"Prompt":"x"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).unwrap()["decision"] == "deny" && subs_logged.borrow().is_empty());
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"First workstream","quote":"Handle first workstream now","folder":&dir2_s}}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_tasks","Arguments":{"title":"Keep quoted events inline","quote":"Also keep quoted Life Coach events inline without newlines"}}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none());
             assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Also keep quoted Life Coach events inline without newlines","invocationNum":2}), "antigravity", "PreInvocation", &mh, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains(&canonical_folder(&dir2_s)));
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"id":"toolu_1","name":"invoke_subagent","args":{"Role":"CSS Auditor","TypeName":"self","Prompt":"audit styles","Model":"flash"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"q1","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &mh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("only 1 active subagent") && handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"q1","terminationReason":"NO_TOOL_CALL"}), "antigravity", "Stop", &mh, Some(&seen)).is_none());
-            assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"id":"toolu_1","name":"invoke_subagent","args":{"Role":"CSS Auditor","Prompt":"audit styles"}},"result":{"conversationId":"sub-cid-9"}}), "antigravity", "PostToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"manage_subagents","args":{"Action":"kill","ConversationIds":["sub-cid-9"]}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hook_event_name":"SubagentStop","session_id":"q1","agent_id":"ag-7","agent_type":"Explore","last_assistant_message":"Found 2 bugs"}), "claude", "SubagentStop", &mh, Some(&seen)).is_none());
+            assert!(handle_with_seen(&json!({"hookEventName":"PostToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"id":"toolu_1","name":"invoke_subagent","args":{"Role":"CSS Auditor","Prompt":"audit styles"}},"result":{"conversationId":"sub-cid-9"}}), "antigravity", "PostToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PostToolUse","rootConversationId":"q1","conversationId":"sub-cid-9","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"src/app.css"}}}), "antigravity", "PostToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PostToolUse","rootConversationId":"q1","conversationId":"sub-cid-9","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"src/app.css"}}}), "antigravity", "PostToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"manage_subagents","args":{"Action":"kill","ConversationIds":["sub-cid-9"]}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hook_event_name":"SubagentStop","session_id":"q1","agent_id":"ag-7","agent_type":"Explore","last_assistant_message":"Found 2 bugs"}), "claude", "SubagentStop", &mh, Some(&seen)).is_none());
             let sl = subs_logged.borrow();
-            assert_eq!((sl.len(), sl[0]["id"].as_str(), sl[0]["name"].as_str(), sl[0]["status"].as_str(), sl[1]["id"].as_str(), sl[1]["call_id"].as_str(), sl[2]["status"].as_str(), sl[3]["id"].as_str(), sl[3]["summary"].as_str()), (4, Some("toolu_1"), Some("CSS Auditor"), Some("working"), Some("sub-cid-9"), Some("toolu_1"), Some("done"), Some("ag-7"), Some("Found 2 bugs")));
+            assert!(sl.len() == 5 && (sl[0].0.as_str(), sl[0].1["id"].as_str(), sl[0].1["name"].as_str(), sl[0].1["status"].as_str(), sl[1].0.as_str(), sl[1].1["id"].as_str(), sl[1].1["call_id"].as_str()) == ("/api/tasks/2/progress", Some("toolu_1"), Some("CSS Auditor"), Some("working"), "/api/tasks/2/progress", Some("sub-cid-9"), Some("toolu_1")) && (sl[2].0.as_str(), sl[2].1["heartbeat"].as_bool(), sl[2].1["summary"].as_str(), sl[3].0.as_str(), sl[3].1["status"].as_str(), sl[4].1["id"].as_str(), sl[4].1["summary"].as_str()) == ("/api/tasks/2/progress", Some(true), Some("Editing src/app.css"), "/api/tasks/2/progress", Some("done"), Some("ag-7"), Some("Found 2 bugs")));
             assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"q1","workspacePaths":[&dir_s],"lastUserInput":"Now update the unrelated database migration script","invocationNum":3}), "antigravity", "PreInvocation", &mh, Some(&seen)).is_some() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"b.rs"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).is_none() && handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"q1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Target":"x","Replacement":"y"}}}), "antigravity", "PreToolUse", &mh, Some(&seen)).unwrap()["decision"] == "deny");
             let (cp, hits) = (seen.with_file_name("hook-state.json"), AtomicUsize::new(0));
             assert_eq!(hook_state::cached_get(&cp, "locks", 20, || { hits.fetch_add(1, Ordering::SeqCst); Ok(json!([{"lock":"x"}])) }), json!([{"lock":"x"}]));
@@ -1415,8 +1425,9 @@ pub mod hook {
             sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([{"id":77}]), Some((10, "First answer".into())));
             sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([{"id":77}]), Some((10, "First answer".into())));
             sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([]), Some((14, "Second answer".into())));
+            sync_agy_reply_with("s-reply", &mut sc, &hive, &json!([{"id":77,"title":"Diagnose coverage plateau","outcome":"Root cause found"},{"id":78,"title":"Svelte 5 cutover"}]), Some((15, "Running approved Svelte 5 cutover now.".into())));
             let posts: Vec<(String, Value)> = calls.borrow().iter().filter(|(c, _)| c.starts_with("POST /api/tasks/")).cloned().collect();
-            assert_eq!((posts.len(), posts[0].0.as_str(), posts[0].1["who"].as_str(), posts[0].1["text"].as_str(), posts[1].0.as_str(), posts[1].1["text"].as_str()), (2, "POST /api/tasks/77/progress", Some("agent"), Some("First answer"), "POST /api/tasks/88/progress", Some("Second answer")));
+            assert_eq!((posts.len(), posts[0].0.as_str(), posts[0].1["who"].as_str(), posts[0].1["text"].as_str(), posts[0].1.get("log_only"), posts[1].0.as_str(), posts[1].1["text"].as_str(), posts[1].1["log_only"].as_bool(), posts[2].0.as_str(), posts[2].1["log_only"].as_bool()), (3, "POST /api/tasks/77/progress", Some("agent"), Some("First answer"), None, "POST /api/tasks/88/progress", Some("Second answer"), Some(true), "POST /api/tasks/78/progress", Some(true)));
             std::fs::remove_dir_all(&dir).ok();
         }
 
