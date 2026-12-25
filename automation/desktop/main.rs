@@ -389,6 +389,7 @@ fn main() {
             if !background {
                 daemon_guard::watch_parent();
             }
+            hive_protocol::process::start_orphan_browser_reaper();
             harness::mcp::start_http_daemon();
             connect::auto();
             loop {
@@ -690,8 +691,9 @@ mod local {
         c.arg("ui").env("HIVE_JOINABLE", "1").env_remove("HIVE_REPO").env_remove("HIVE_STATE").env_remove("HIVE_ADDR").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }
-        let mut child = c.spawn().map_err(|e| format!("Couldn't start Hive Server's setup: {e}"))?;
-        let out = child.stdout.take().unwrap();
+        let mut guard = hive_protocol::process::ProcessGroupGuard::spawn(c)
+            .map_err(|e| format!("Couldn't start Hive Server's setup: {e}"))?;
+        let out = guard.child_mut().and_then(|ch| ch.stdout.take()).unwrap();
         let ((url_tx, url_rx), (tkt_tx, tkt_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
         std::thread::spawn(move || {
             let mut sent_url = false;
@@ -705,15 +707,16 @@ mod local {
         open(&url);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3 * 3600) {
-            if up() { return Ok(Setup::Here); }
-            if let Ok(Some(st)) = child.try_wait() {
+            if up() { guard.disarm_process(); return Ok(Setup::Here); }
+            if let Ok(Some(st)) = guard.try_wait() {
+                guard.disarm_process();
                 if st.code() == Some(ELSEWHERE) { return Ok(Setup::Elsewhere(tkt_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default())); }
                 for _ in 0..20 { if up() { return Ok(Setup::Here); } std::thread::sleep(Duration::from_millis(500)); }
                 return Err("Hive Server's setup closed before finishing.".into());
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        child.kill().ok();
+        guard.terminate_now();
         Err("Hive Server's setup didn't finish.".into())
     }
 

@@ -4,8 +4,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { findChrome, launchHeadlessBrowser } from './headless-browser.mjs';
 
 const args = new Set(process.argv.slice(2));
 const klmOnly = args.has('--klm'), jsonOnly = args.has('--json');
@@ -61,7 +61,7 @@ if (klmOnly) {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const WEB = path.join(ROOT, 'product-design/web'), PD = path.join(ROOT, 'product-design');
-const CHROME = [process.env.CHROME_PATH, '/opt/chromium/chrome', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Chromium.app/Contents/MacOS/Chromium'].find(p => p && fs.existsSync(p));
+const CHROME = findChrome();
 if (!CHROME) { console.error('ui-verify: headless Chromium not found'); process.exit(2); }
 
 const now = Date.now();
@@ -95,46 +95,23 @@ const server = http.createServer((req, res) => {
 
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
-const userDataDir = `/tmp/hive-ui-verify-${process.pid}-${Date.now()}`;
-fs.mkdirSync(userDataDir, { recursive: true });
-const chrome = spawn(CHROME, [
-  '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
-  '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
-  '--disable-extensions', '--disable-sync', '--mute-audio', '--disable-crash-reporter',
-  '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
-  `--user-data-dir=${userDataDir}`, 'about:blank',
-], { stdio: ['ignore', 'pipe', 'pipe'] });
-const wsUrl = await new Promise((resolve, reject) => {
-  let buf = '', done = false;
-  const finish = (err, val) => {
-    if (done) return;
-    done = true; clearTimeout(to); clearInterval(poll);
-    err ? reject(err) : resolve(val);
-  };
-  const to = setTimeout(() => finish(new Error(`Chromium startup timeout (${CHROME}): ${buf.trim().slice(-400)}`)), 30000);
-  const poll = setInterval(() => {
-    try {
-      const lines = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
-      if (lines[0] && lines[1]) finish(null, `ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}`);
-    } catch {}
-  }, 200);
-  chrome.stderr.on('data', d => { buf += d; const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) finish(null, m[1]); });
-  chrome.on('error', err => finish(new Error(`Chromium spawn error (${CHROME}): ${err.message}`)));
-  chrome.on('exit', (code, sig) => finish(new Error(`Chromium exited (${code ?? sig}) before DevTools ready (${CHROME}): ${buf.trim().slice(-400)}`)));
-});
-const targets = await (await fetch(wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '/json/list'))).json();
-const ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
-await new Promise(r => ws.addEventListener('open', r));
-let seq = 1; const pend = new Map(), jsErrors = [];
-ws.addEventListener('message', ev => {
-  const m = JSON.parse(ev.data);
-  if (m.method === 'Runtime.exceptionThrown') jsErrors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
-  if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); }
-});
-const cdp = (method, params = {}) => new Promise((resolve, reject) => { const id = seq++; pend.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params })); });
-await cdp('Page.enable'); await cdp('Runtime.enable');
+let browser = null, ws = null;
+const failures = [...klm.errs];
+try {
+  browser = await launchHeadlessBrowser({ chromePath: CHROME, prefix: 'hive-ui-verify', startupTimeoutMs: 30_000 });
+  const targets = await (await fetch(browser.wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '/json/list'))).json();
+  ws = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); });
+  let seq = 1; const pend = new Map(), jsErrors = [];
+  ws.addEventListener('message', ev => {
+    const m = JSON.parse(ev.data);
+    if (m.method === 'Runtime.exceptionThrown') jsErrors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    if (m.id && pend.has(m.id)) { const p = pend.get(m.id); pend.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); }
+  });
+  const cdp = (method, params = {}) => new Promise((resolve, reject) => { const id = seq++; pend.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params })); });
+  await cdp('Page.enable'); await cdp('Runtime.enable');
 
-const auditExpr = mobile => `(() => {
+  const auditExpr = mobile => `(() => {
   const parseRgb = c => { const m = String(c || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
   const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
   const isYellow = ([r, g, b, a]) => {
@@ -194,21 +171,23 @@ const auditExpr = mobile => `(() => {
   return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, unexpandableEllipsis, severeOverlaps, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
 })()`;
 
-const failures = [...klm.errs];
-for (const vp of [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }]) {
-  await cdp('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
-  await cdp('Page.navigate', { url: `${base}/#task=100` });
-  await new Promise(r => setTimeout(r, 1200));
-  await cdp('Runtime.evaluate', { expression: `window.openPanelTask?.(102);`, awaitPromise: true });
-  await new Promise(r => setTimeout(r, 500));
-  const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
-  console.log(`[ui-verify] ${vp.name}:`, JSON.stringify(r));
-  const checks = [[r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`], [!r.font.includes('Inter') || !r.interLoaded, `Inter not loaded (${r.font})`], [r.overflow > 1, `overflow ${r.overflow}px`], [r.yellowCount > 0, `${r.yellowCount} yellow accent(s)`], [r.rawSelects > 0, `${r.rawSelects} raw <select>`], [r.middleDots.length, `middle-dot: ${r.middleDots.join(', ')}`], [r.unexpandableEllipsis > 0, `${r.unexpandableEllipsis} clipped ellipsis`], [r.severeOverlaps > 0, `${r.severeOverlaps} severe overlap(s)`], [r.fittsSmall.length, `Fitts <${vp.mobile ? 36 : 28}px: ${r.fittsSmall.join(', ')}`], [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'], [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`], [r.rowClutter?.length, `row clutter: ${r.rowClutter.map(c => `${c.el}[${c.why.join('+')}]`).join(', ')}`]];
-  for (const [bad, msg] of checks) if (bad) failures.push(`${vp.name}: ${msg}`);
+  for (const vp of [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
+    await cdp('Page.navigate', { url: `${base}/#task=100` });
+    await new Promise(r => setTimeout(r, 1200));
+    await cdp('Runtime.evaluate', { expression: `window.openPanelTask?.(102);`, awaitPromise: true });
+    await new Promise(r => setTimeout(r, 500));
+    const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
+    console.log(`[ui-verify] ${vp.name}:`, JSON.stringify(r));
+    const checks = [[r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`], [!r.font.includes('Inter') || !r.interLoaded, `Inter not loaded (${r.font})`], [r.overflow > 1, `overflow ${r.overflow}px`], [r.yellowCount > 0, `${r.yellowCount} yellow accent(s)`], [r.rawSelects > 0, `${r.rawSelects} raw <select>`], [r.middleDots.length, `middle-dot: ${r.middleDots.join(', ')}`], [r.unexpandableEllipsis > 0, `${r.unexpandableEllipsis} clipped ellipsis`], [r.severeOverlaps > 0, `${r.severeOverlaps} severe overlap(s)`], [r.fittsSmall.length, `Fitts <${vp.mobile ? 36 : 28}px: ${r.fittsSmall.join(', ')}`], [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'], [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`], [r.rowClutter?.length, `row clutter: ${r.rowClutter.map(c => `${c.el}[${c.why.join('+')}]`).join(', ')}`]];
+    for (const [bad, msg] of checks) if (bad) failures.push(`${vp.name}: ${msg}`);
+  }
+  if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
+  console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);
+} finally {
+  if (browser) await browser.close({ ws });
+  else { try { ws?.close(); } catch {} }
+  server.close();
 }
-if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
-console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);
-ws.close(); chrome.kill(); server.close();
-try { fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
 console.log(`ui-verify PASSED (desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);

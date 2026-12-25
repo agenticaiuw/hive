@@ -972,7 +972,7 @@ extension IdeStore {
                 ok = Self.runSync(agy, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0
                 if ok || !p.isRunning { break }
             }
-            if p.isRunning && ok { p.terminate() }
+            if p.isRunning { p.terminate() }
             let signedIn = ok
             await MainActor.run {
                 me.signingInLocalAgy = false; me.localAgySignedIn = signedIn; me.statusNote = ""

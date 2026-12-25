@@ -866,8 +866,7 @@ impl Hive {
     pub(super) fn kill_running(&self, agent: i64) {
         if let Some(slot) = self.running.lock().unwrap().remove(&agent) {
             if let Some(mut child) = slot.lock().unwrap().take() {
-                child.kill().ok();
-                child.wait().ok();
+                hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
             }
         }
     }

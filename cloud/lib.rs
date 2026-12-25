@@ -1,5 +1,6 @@
 //! Shared Hive node protocol: HTTP client, Cloudflare Edge transport, device loop, auto-update, Base64, and MCP JSON-RPC.
 pub mod p2p;
+pub mod process;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -95,32 +96,8 @@ pub fn normalize_rel_path(raw: &str) -> String {
     }
 }
 
-pub fn run_timed_cmd(mut cmd: std::process::Command, timeout_secs: u64) -> Result<(bool, String, String), String> {
-    let mut child = cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn failed: {e}"))?;
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = out_pipe.take() { let _ = r.read_to_end(&mut b); } b });
-    let err_t = std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = err_pipe.take() { let _ = r.read_to_end(&mut b); } b });
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill(); let _ = child.wait();
-                return Err(format!("timed out after {timeout_secs}s"));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).into_owned();
-    Ok((status.success(), out, err))
+pub fn run_timed_cmd(cmd: std::process::Command, timeout_secs: u64) -> Result<(bool, String, String), String> {
+    process::run_timed_cmd(cmd, timeout_secs)
 }
 
 pub fn call(c: &Conf, method: &str, path: &str, body: Option<&Value>, secs: u64) -> Result<(u16, Value), String> {

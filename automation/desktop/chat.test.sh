@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/../.."
 testdir=$(mktemp -d)
-trap 'rm -rf "$testdir"' EXIT
+trap 'rm -rf "$testdir"' EXIT INT TERM
 for f in automation/desktop/mac/*.swift; do
     sed '/^@main$/d' "$f" > "$testdir/$(basename "$f")"
 done

@@ -586,7 +586,7 @@ pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), Str
     if !cwd.is_dir() { return Ok(()); }
     let mut c = if cfg!(windows) { let mut p = Command::new("cmd"); p.args(["/C", cmd]); p } else { let mut p = Command::new("sh"); p.args(["-c", cmd]); p };
     c.current_dir(cwd);
-    let (ok, out, err) = crate::run_timed_cmd(c, timeout_secs).map_err(|e| format!("check_cmd {e}"))?;
+    let (ok, out, err) = crate::process::run_timed_cmd_strict(c, timeout_secs).map_err(|e| format!("check_cmd {e}"))?;
     if ok { return Ok(()); }
     let msg = if !err.trim().is_empty() { err } else { out };
     Err(msg.trim().chars().take(400).collect())

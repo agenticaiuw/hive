@@ -7,14 +7,13 @@ if [ "$1" = "windows" ]; then
   mkdir -p "$out"
   cp target/release/hive.exe "$out/hive-windows.exe"
   if command -v dotnet >/dev/null 2>&1; then
-    stage=$(mktemp -d)
+    stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT INT TERM
     dotnet publish automation/desktop/windows/HiveIDE.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage"
     cp target/release/hive.exe "$stage/hive.exe"
     [ -f target/release/hive-server.exe ] && cp target/release/hive-server.exe "$stage/hive-server.exe"
     cp "$stage/HiveIDE.exe" "$out/HiveIDE-Windows.exe"
     (cd "$stage" && powershell.exe -NoProfile -Command "Compress-Archive -Path HiveIDE.exe,hive.exe,hive-server.exe -DestinationPath Hive-Windows.zip -Force" 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe hive-server.exe 2>/dev/null || zip -qr Hive-Windows.zip HiveIDE.exe hive.exe)
     [ -f "$stage/Hive-Windows.zip" ] && cp "$stage/Hive-Windows.zip" "$out/Hive-Windows.zip"
-    rm -rf "$stage"
   fi
   exit 0
 fi
@@ -23,7 +22,7 @@ if [ "$1" = "mac-pkg" ]; then
   app=${1:-target/Hive.app}; out=${2:-target/Hive-Autopilot.pkg}
   [ -d "$app" ] || { echo "Missing bundle: $app (run package.sh mac first)" >&2; exit 1; }
   ver=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || echo "1.0.0")
-  stage=$(mktemp -d)
+  stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT INT TERM
   mkdir -p "$stage/root/Applications" "$stage/root/Library/PrivilegedHelperTools" "$stage/root/Library/LaunchDaemons" "$stage/scripts"
   ditto "$app" "$stage/root/Applications/Hive.app"
   cp "$app/Contents/MacOS/hive" "$stage/root/Library/PrivilegedHelperTools/app.hive.rootd"
@@ -63,7 +62,6 @@ POST
   else
     mv "$raw_pkg" "$out"
   fi
-  rm -rf "$stage"
   echo "$out"
   exit 0
 fi
@@ -162,7 +160,7 @@ PY
 fi
 [ "$1" = "mac" ] && shift
 out=${1:-target/Hive.app}; bin=${2:-target/release/hive}; server=${3:-target/release/hive-server}
-new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d)
+new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT INT TERM
 base_n=$(git rev-list --count HEAD 2>/dev/null || echo 0); inst_n=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Hive.app/Contents/Info.plist 2>/dev/null | sed 's/.*\.//' || echo 0); [ -n "$(git status --porcelain 2>/dev/null)" ] && [ "$base_n" -le "${inst_n:-0}" ] 2>/dev/null && base_n=$((inst_n + 1)); ver="${HIVE_VERSION:-1.0.$base_n}"
 sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "")
 rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources" "$ext/Contents/MacOS" "$ext/Contents/Resources"
@@ -222,5 +220,4 @@ if [ -z "$CI" ] && [ -n "$id" ] && [ "${HIVE_SKIP_NOTARIZE:-0}" != "1" ] && xcru
   xcrun stapler staple "$new" && xcrun stapler validate "$new" && spctl -a -t exec -vv "$new"
 fi
 [ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
-rm -rf "$tmp"
 echo "$out"

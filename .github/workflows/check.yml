@@ -26,7 +26,7 @@ jobs:
           printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
       - run: |
           node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
-          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs
+          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs
           node scripts/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
   linux:
     needs: [check]

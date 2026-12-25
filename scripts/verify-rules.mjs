@@ -4,7 +4,8 @@
 //   node scripts/verify-rules.mjs [--staged | --diff [base] | --ci [--base ref] | --ui | --install-hooks | --hook pre-tool | --hook stop]
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync, spawnSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
+import { findChrome, runManagedCommand } from '../product-design/verify/headless-browser.mjs';
 
 const ROOT = execGit('rev-parse --show-toplevel') || process.cwd();
 const RULES_PATH = path.join(ROOT, 'rules.json');
@@ -122,29 +123,7 @@ function collectDiff(mode, baseRef) {
   return parsed;
 }
 
-function findChrome() {
-  const cands = [
-    process.env.CHROME_PATH,
-    '/opt/chromium/chrome',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter(Boolean);
-  for (const p of cands) { if (fs.existsSync(p)) return p; }
-  const pwRoot = path.join(process.env.HOME || '/root', '.cache', 'ms-playwright');
-  if (fs.existsSync(pwRoot)) {
-    for (const d of fs.readdirSync(pwRoot).filter(x => x.startsWith('chromium')).sort().reverse()) {
-      for (const sub of ['chrome-linux/chrome', 'chrome-linux64/chrome', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium']) {
-        const p = path.join(pwRoot, d, sub);
-        if (fs.existsSync(p)) return p;
-      }
-    }
-  }
-  return '';
-}
-
-function runDiffChecks(doc, eventName, diffData, opts = {}) {
+async function runDiffChecks(doc, eventName, diffData, opts = {}) {
   const failures = [];
   const warnings = [];
   const exemptions = [];
@@ -213,7 +192,7 @@ function runDiffChecks(doc, eventName, diffData, opts = {}) {
       }
     } else if (check.kind === 'command' && check.cmd) {
       if (diffGlob !== '*' && !diffData.files.some(f => globMatches(diffGlob, f))) continue;
-      const res = spawnSync(check.cmd, { cwd: ROOT, shell: true, encoding: 'utf8', timeout: timeoutMs });
+      const res = await runManagedCommand(check.cmd, [], { cwd: ROOT, shell: true, timeoutMs });
       if (res.status !== 0) {
         const tail = ((res.stderr || '') + (res.stdout || '')).trim().slice(-400);
         bucket.push(`[${rule.id}] command failed (${check.cmd}): ${tail}`);
@@ -227,7 +206,7 @@ function runDiffChecks(doc, eventName, diffData, opts = {}) {
         else warnings.push(`[${rule.id}] skipped ui_dom (no headless Chrome/Chromium installed in this environment).`);
         continue;
       }
-      const res = spawnSync(process.execPath, [path.join(ROOT, check.script)], { cwd: ROOT, env: { ...process.env, CHROME_PATH: chromePath }, encoding: 'utf8', timeout: 90_000 });
+      const res = await runManagedCommand(process.execPath, [path.join(ROOT, check.script)], { cwd: ROOT, env: { ...process.env, CHROME_PATH: chromePath }, timeoutMs: 90_000 });
       if (res.status !== 0) {
         const tail = ((res.stderr || '') + (res.stdout || '')).trim().slice(-500);
         bucket.push(`[${rule.id}] UI verifier failed:\n${tail}`);
@@ -269,7 +248,7 @@ function handlePreToolHook(doc) {
   process.exit(0);
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--install-hooks')) {
     execSync('git config core.hooksPath .githooks', { cwd: ROOT, stdio: 'inherit' });
@@ -283,7 +262,7 @@ function main() {
     if (kind === 'pre-tool') return handlePreToolHook(doc);
     if (kind === 'stop') {
       if (process.env.HIVE_HOOK_ACTIVE === '1') process.exit(0);
-      const res = runDiffChecks(doc, 'stop', collectDiff('diff', 'HEAD'));
+      const res = await runDiffChecks(doc, 'stop', collectDiff('diff', 'HEAD'));
       if (res.failures.length) {
         console.log(JSON.stringify({ decision: 'block', reason: `rules.json violations:\n- ${res.failures.join('\n- ')}` }));
         process.exit(2);
@@ -300,7 +279,7 @@ function main() {
   const mode = isStaged ? 'staged' : 'diff';
   const eventName = isStaged ? 'pre_commit' : isCi ? 'ci' : 'stop';
   const diffData = collectDiff(mode, baseRef);
-  const { failures, warnings, exemptions } = runDiffChecks(doc, eventName, diffData, { forceUi });
+  const { failures, warnings, exemptions } = await runDiffChecks(doc, eventName, diffData, { forceUi });
   if (exemptions.length) console.log(`Exemptions (${exemptions.length}): ${exemptions.join(', ')}`);
   if (warnings.length) console.warn(`Warnings (${warnings.length}):\n  ${warnings.join('\n  ')}`);
   if (failures.length) {
@@ -310,4 +289,4 @@ function main() {
   console.log(`PASS: rules.json verified (${eventName}, ${diffData.files.length} changed file(s), ${doc.rules.length} rules loaded).`);
 }
 
-main();
+await main();

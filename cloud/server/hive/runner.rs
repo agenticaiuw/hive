@@ -714,15 +714,18 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
     }
 }
 
-fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String), String> {
+fn run_timed(c: Command, input: &str, secs: u64) -> Result<(String, String), String> {
     if input.is_empty() {
         return hive_protocol::run_timed_cmd(c, secs)
             .map(|(_, o, e)| (o, e))
             .map_err(|e| if e.starts_with("timed out") { "the planner took too long".into() } else { format!("couldn't spawn planner: {e}") });
     }
-    let mut child = c.spawn().map_err(|e| format!("couldn't spawn planner: {e}"))?;
-    let (mut stdin, mut stdout, mut stderr) =
-        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let mut guard = hive_protocol::process::ProcessGroupGuard::spawn(c)
+        .map_err(|e| format!("couldn't spawn planner: {e}"))?;
+    let (mut stdin, mut stdout, mut stderr) = {
+        let child = guard.child_mut().unwrap();
+        (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap())
+    };
     let data = input.to_string();
     std::thread::spawn(move || {
         if !data.is_empty() {
@@ -741,8 +744,7 @@ fn run_timed(mut c: Command, input: &str, secs: u64) -> Result<(String, String),
         etx.send(s).ok();
     });
     let got = rx.recv_timeout(Duration::from_secs(secs));
-    child.kill().ok();
-    child.wait().ok();
+    guard.terminate_now();
     Ok((
         got.map_err(|_| "the planner took too long".to_string())?,
         erx.recv_timeout(Duration::from_secs(2)).unwrap_or_default(),
@@ -848,8 +850,7 @@ impl Hive {
         let prev = self.running.lock().unwrap().insert(agent, slot.clone());
         if let Some(old_slot) = prev {
             if let Some(mut child) = old_slot.lock().unwrap().take() {
-                child.kill().ok();
-                child.wait().ok();
+                hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
             }
         }
         let me = self.clone();
@@ -1074,6 +1075,7 @@ impl Hive {
             cleanup(&token, &schema_file, &agy_home);
             return Ok(());
         }
+        hive_protocol::process::configure_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             cleanup(&token, &schema_file, &agy_home);
             format!("couldn't start {}: {e}", Self::engine_id(&eng))
@@ -1091,8 +1093,7 @@ impl Hive {
             }
         };
         if let Some(mut orphan) = orphan {
-            orphan.kill().ok();
-            orphan.wait().ok();
+            hive_protocol::process::kill_process_tree(&mut orphan, Duration::from_millis(300));
             cleanup(&token, &schema_file, &agy_home);
             return Ok(());
         }

@@ -8,7 +8,7 @@ if [ "$1" = "windows" ]; then
 fi
 [ "$1" = "mac" ] && shift
 out=${1:-target/Hive Server.app}; bin=${2:-target/release/hive-server}
-new="$out.new"; tmp=$(mktemp -d); ver="1.0.$(git rev-list --count HEAD 2>/dev/null || echo 0)"
+new="$out.new"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT INT TERM; ver="1.0.$(git rev-list --count HEAD 2>/dev/null || echo 0)"
 rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
 cp "$bin" "$new/Contents/MacOS/hive-server"
 for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos13 cloud/server/ServerApp.swift -o "$tmp/$a"; done
