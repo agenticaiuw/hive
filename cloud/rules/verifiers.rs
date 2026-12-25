@@ -385,6 +385,46 @@ pub fn footprints_overlap(a: &str, b: &str) -> bool {
     expand_braces(a, &mut ba).iter().any(|x| expand_braces(b, &mut bb).iter().any(|y| footprints_overlap_atom(x, y)))
 }
 
+/// Returns true when a pause reason, owner need, or owner task punts web-dashboard/browser actions
+/// back to the owner without citing a genuine human-only blocker (CAPTCHA, 2FA/Passkey, KYC/bank/SSN,
+/// or a prior failed browser/vault attempt).
+pub fn check_manual_browser_punt(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    if low.trim().is_empty() { return false; }
+    let human_gate = [
+        "captcha", "recaptcha", "hcaptcha", "turnstile", "verify you are human",
+        "2fa", "two-factor", "mfa", "passkey", "touch id", "face id", "biometric",
+        "authenticator", "sms code", "one-time code", "verification code", "security key",
+        "kyc", "ssn", "social security", "ein", "tax id", "bank account", "routing number",
+        "identity verification", "passport", "driver's license", "drivers license",
+        "approve purchase", "confirm payment", "billing approval", "credit card number",
+        "not in vault", "no saved login", "vault has no", "login failed", "after trying",
+        "attempted browser_open", "safari extension returned", "extension offline",
+        "extension disconnected", "browser_open failed",
+    ];
+    if human_gate.iter().any(|k| low.contains(k)) { return false; }
+    let dashboard_urls = [
+        "dashboard.stripe.com", "dash.cloudflare.com", "appstoreconnect.apple.com",
+        "play.google.com/console", "console.cloud.google.com", "console.aws.amazon.com",
+        "supabase.com/dashboard", "github.com/settings", "/settings/payment_methods",
+    ];
+    if dashboard_urls.iter().any(|u| low.contains(u)) { return true; }
+    let dashboard_targets = [
+        "stripe dashboard", "cloudflare dashboard", "vercel dashboard", "github dashboard",
+        "aws console", "google cloud console", "app store connect", "play console",
+        "payment methods", "developer portal", "admin dashboard", "web dashboard",
+        "in your browser", "your dashboard", "stripe settings", "cloudflare settings",
+    ];
+    let manual_actions = [
+        "toggle ", "enable ", "turn on ", "turn off ", "click ", "open ", "go to ",
+        "navigate to ", "visit ", "sign in", "log in", "paste ", "copy ", "add the key",
+        "add key", "set up ", "configure ", "flip ", "do not have your", "don't have your",
+        "no access to your", "cannot access your", "can't access your", "manually ",
+        "requires owner",
+    ];
+    dashboard_targets.iter().any(|t| low.contains(t)) && manual_actions.iter().any(|a| low.contains(a))
+}
+
 /// Auto-compiles plain-English owner rules into deterministic built-in verifier metadata when saved.
 pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
@@ -633,5 +673,12 @@ mod tests {
         assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none());
         assert!(check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none());
         assert!(check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
+        assert!(check_manual_browser_punt("Toggle Kakao Pay and WeChat Pay ON inside your Stripe Dashboard (`https://dashboard.stripe.com/settings/payment_methods`) — we do not have your Stripe login."));
+        assert!(check_manual_browser_punt("Clarify Stripe Payment Methods toggle requires owner Stripe Dashboard action"));
+        assert!(check_manual_browser_punt("Please open Cloudflare Dashboard and configure the DNS record"));
+        assert!(!check_manual_browser_punt("Attempted browser_open on dashboard.stripe.com — blocked by Stripe 2FA Passkey verification."));
+        assert!(!check_manual_browser_punt("Stripe Activate Payments needs your SSN last-4 and bank account routing number for KYC."));
+        assert!(!check_manual_browser_punt("Review Calm Rail v3 in Workspace and choose whether to implement it."));
+        assert!(!check_manual_browser_punt("Approve deploying staging build to production."));
     }
 }

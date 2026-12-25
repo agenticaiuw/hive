@@ -1450,6 +1450,7 @@ impl Hive {
             let mut passed_deps = Self::parse_depends_on(&e["depends_on"]);
             for d in Self::parse_depends_on(&e["depends_on_json"]) { if d > 0 && !passed_deps.contains(&d) { passed_deps.push(d); } }
             if !passed_deps.is_empty() { self.update_task_depends_on(task, &json!(passed_deps))?; }
+            if e["is_error"] != true && !s(&e["need"]).trim().is_empty() { self.check_browser_autonomy_before_punt(agent, task, &format!("{} {}", s(&e["why"]), s(&e["need"])))?; }
         }
         if self.finish(agent, task, e) {
             if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {

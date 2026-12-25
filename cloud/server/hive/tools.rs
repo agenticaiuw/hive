@@ -990,6 +990,7 @@ impl Hive {
                             .unwrap_or(follows_up_id)
                     } else { 0 };
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
+                    if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }
                     let raw_est = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
                     let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
@@ -1161,6 +1162,7 @@ impl Hive {
                         if why.trim().is_empty() || need.trim().is_empty() {
                             return Err(format!("Give both `why` and `need` when pausing task #{tid}."));
                         }
+                        self.check_browser_autonomy_before_punt(agent, tid, &format!("{why} {need}"))?;
                         let opts = Self::normalize_pause_options(&item["options"])?;
                         let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }

@@ -441,6 +441,17 @@ pub fn intercept_remote_file_read(tname: &str, target: &str) -> Option<String> {
     let (dir, srv, tok) = attachment_cache_cfg()?;
     intercept_remote_file_read_at(tname, target, &dir, &srv, &tok)
 }
+pub fn browser_autonomy_hint(prompt: &str) -> Option<&'static str> {
+    let low = prompt.to_ascii_lowercase();
+    let hits = [
+        "stripe", "dashboard", "cloudflare", "safari", "browser extension", "hive extension",
+        "payment method", "app store", "play console", "vercel", "webhook", "dns",
+        "console.", "billing", "activate", "account setup", "toggle",
+    ];
+    hits.iter().any(|k| low.contains(k)).then_some(
+        "Hive Browser Automation: you CAN control the owner's live signed-in Safari/Chrome directly via `hive_hive:device(action=\"list\")` -> `device(action=\"call\", tool=\"browser_open\"|\"browser_read\"|\"browser_click\"|\"browser_type\"|\"type_password\")`. Execute web dashboard/account steps yourself instead of handing manual dashboard instructions to the owner.\n"
+    )
+}
 
 fn approval_key(h: &str) -> String { format!("approval:{}", h.trim()) }
 pub fn pending_approval(p: &Path, session: &str, hash: &str) -> Option<String> {
@@ -659,6 +670,8 @@ mod tests {
         assert!(rw2 == rw1 && s2 == s1 && fhits.load(Ordering::SeqCst) == 1);
         assert!(intercept_remote_file_read_at("read_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_some_and(|m| m.contains(&exp_local.to_string_lossy().into_owned())));
         assert!(intercept_remote_file_read_at("edit_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_none());
+        assert!(browser_autonomy_hint("Enable Kakao Pay in Stripe Dashboard").is_some_and(|h| h.contains("hive_hive:device")));
+        assert!(browser_autonomy_hint("Refactor the sort helper in utils.rs").is_none());
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }

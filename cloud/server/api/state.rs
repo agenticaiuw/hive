@@ -418,6 +418,12 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
         if !title.trim().is_empty() { texts.push(title.trim().into()); }
         if !quote.trim().is_empty() && quote.trim() != title.trim() { texts.push(quote.trim().into()); }
     };
+    let check_owner_punt = |m: &Value, title: &str, quote: &str| -> Result<(), String> {
+        if crate::hive::Hive::normalize_assignee(&m["assignee"]) != "owner" { return Ok(()); }
+        let aname = s(&m["agent"]);
+        let aid = if !aname.is_empty() { hive.db.get("select id from agents where name=? order by id desc limit 1", args!(aname)).and_then(|r| r["id"].as_i64()).unwrap_or(0) } else { 0 };
+        hive.check_browser_autonomy_before_punt(aid, 0, &format!("{title} {quote}"))
+    };
     if let Some(items) = b["tasks"].as_array() {
         let (mut ids, mut created) = (Vec::new(), Vec::new());
         for item in items {
@@ -425,6 +431,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
             let mut m = item.clone();
             for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "session", "replaces", "depends_on", "assignee", "due_at", "estimated_mins", "writes", "reads"] { if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); } }
             if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
+            if let Err(e) = check_owner_punt(&m, &title, &s(&m["quote"])) { return Res::err(400, &e); }
             push_txt(&title, &s(&m["quote"]));
             let tid = match hive.try_add_task(req_id, &m) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
             ops::sync_external_folder(hive, tid, req_id); ids.push(tid); created.push(json!({"id": tid, "title": title}));
@@ -434,6 +441,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
         if !hints.is_empty() { resp["marketplace_hint"] = json!(hints.join("\n")); }
         Res::json(&resp)
     } else {
+        if let Err(e) = check_owner_punt(b, &s(&b["title"]), &s(&b["quote"])) { return Res::err(400, &e); }
         push_txt(&s(&b["title"]), &s(&b["quote"]));
         ok_or(hive.try_add_task(req_id, b).map(|id| {
             ops::sync_external_folder(hive, id, req_id);

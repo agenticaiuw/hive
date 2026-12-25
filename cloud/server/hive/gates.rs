@@ -660,6 +660,28 @@ impl Hive {
         Ok(())
     }
 
+    /// Block punting web-dashboard/browser tasks to the owner when a Hive browser extension is online
+    /// and this session has not even tried `hive_hive:device` (`browser_*`) yet.
+    pub(crate) fn check_browser_autonomy_before_punt(&self, agent: i64, task: i64, text: &str) -> Result<(), String> {
+        if !hive_protocol::rules::verifiers::check_manual_browser_punt(text) { return Ok(()); }
+        let browsers: Vec<String> = self.db
+            .all("select id, kind, coalesce(display_name, name) as name, seen from nodes where kind='browser' order by seen desc", &[])
+            .into_iter().filter(super::node_online)
+            .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).collect();
+        if browsers.is_empty() { return Ok(()); }
+        let cutoff = now() - 900_000;
+        let tried_call = agent > 0 && self.db.get("select 1 from calls where agent_id=? and tool like 'browser_%' and at>? limit 1", args!(agent, cutoff)).is_some();
+        let tried_log = (agent > 0 || task > 0) && self.db.get(
+            "select 1 from log where ((?>0 and agent_id=?) or (?>0 and task_id=?)) and who='tool-item' and text like '%browser_%' and at>? limit 1",
+            args!(agent, agent, task, task, cutoff),
+        ).is_some();
+        if tried_call || tried_log { return Ok(()); }
+        Err(format!(
+            "Do not ask the owner to manually perform web dashboard/browser steps while Hive's browser extension is online ({}). Call `hive_hive:device(action=\"list\")` then `device(action=\"call\", tool=\"browser_open\", args={{\"url\":\"...\"}})` (plus `browser_read`/`browser_click`/`browser_type` and blind vault `type_password` if login is needed) to execute it directly yourself first. Only pause or assign to the owner after genuinely trying and hitting a hard human-only gate (CAPTCHA, 2FA/Passkey, KYC/bank/SSN, or missing vault login).",
+            browsers.join(", ")
+        ))
+    }
+
     pub(crate) fn backoff_retry_secs(attempt: u32) -> u64 {
         match attempt { 0 | 1 => 300, 2 => 900, _ => 1800 }
     }
@@ -949,6 +971,16 @@ mod hygiene_and_dependency_tests {
         hive.tool_inner("end_tasks", &json!({"task": t_dep, "done": false, "why": "Need deploy approval", "need": "Approve deploy?", "options": [{"label": "Approve", "recommended": true}]}), aid, tid).unwrap();
         let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
         assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
+        // Online Hive Safari extension blocks punting Stripe Dashboard steps to the owner until browser_* is attempted or a human-only gate is hit.
+        hive.db.run("insert into nodes(id,kind,name,tools,seen) values('browser-safari','browser','Safari','[]',?)", args!(now()));
+        let stripe_punt = "Toggle Kakao Pay ON inside https://dashboard.stripe.com/settings/payment_methods — we do not have your Stripe login.";
+        let punt_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Enable Stripe wallets','Enable wallets','working',?,'checklist',1,1)", args!(req, aid));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Need dashboard toggle", "need": stripe_punt, "options": [{"label": "I'll do it", "recommended": true}]}), aid, tid).unwrap_err().contains("hive_hive:device"));
+        assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle Kakao Pay in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
+        assert!(hive.end_task(punt_tid, &json!({"done": false, "why": "Need dashboard", "need": stripe_punt, "options": [{"label": "OK"}]})).unwrap_err().contains("hive_hive:device"));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
+        hive.db.run("insert into calls(node,tool,args,status,agent_id,at) values('browser-safari','browser_open','{}','done',?,?)", args!(aid, now()));
+        assert!(hive.check_browser_autonomy_before_punt(aid, punt_tid, stripe_punt).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }
