@@ -351,7 +351,7 @@ test('popup composer embeds Image 1 chips inline in #text and persists/restores 
   assert.deepEqual([p2.comp.readText(), stored.popupDraft], ['', undefined]);
 });
 
-function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '' } = {}) {
+function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '', navigator: nav = undefined } = {}) {
   const src = code('worker.js');
   const start = src.indexOf('const agentTabs = new Map();'), end = src.indexOf('\nasync function run(', start);
   assert.ok(start >= 0 && end > start);
@@ -413,9 +413,9 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   }
   const inTabCalls = [], runJsCalls = [];
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
     {
-      api, ...hivePageFns,
+      api, ...hivePageFns, ...(nav ? { navigator: nav } : {}),
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
         ...(runtimeOrigin ? { runtime: { getURL: (p) => `${runtimeOrigin}/${p}` } } : {}),
@@ -676,9 +676,10 @@ test('Chrome/Chromium native tabGroups groups agent tabs into one blue Hive grou
   assert.equal([...fs.groups.values()][0].title, 'Hive');
 });
 
-test('Safari (no tabGroups) never calls windows.create, targets existing/fullscreen windows in background, right-aligns tabs with ● dot + blue favicon, and auto-closes cleanly', async () => {
-  // 1. Fullscreen-only Safari window: MUST NOT call windows.create; passes explicit windowId + active:false, moves to index:-1, keeps grouped:false.
-  const fs = makeAgentTabHarness({ hasSession: false, windows: [[7, { id: 7, state: 'fullscreen', focused: true }]] });
+test('Safari (no tabGroups) never calls windows.create, targets existing/fullscreen windows in background, right-aligns tabs with ● dot without polluting Safari favicon cache, and auto-closes cleanly', async () => {
+  // 1. Fullscreen-only Safari window: MUST NOT call windows.create; passes explicit windowId + active:false, moves to index:-1, keeps grouped:false & skipFavicon:true.
+  const fs = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://safari-test-ext', windows: [[7, { id: 7, state: 'fullscreen', focused: true }]] });
+  assert.equal(fs.ctx.isSafariBrowser(), true);
   await Promise.all([
     fs.ctx.RUN.browser_open({ url: 'https://first.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
     fs.ctx.RUN.browser_open({ url: 'https://second.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
@@ -691,9 +692,13 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   assert.deepEqual(plain(fs.moved), [[200, { index: -1 }], [201, { index: -1 }]]);
   assert.equal(fs.tabs.get(101).active, true, 'owner active tab stays untouched in front');
   const badgeCalls = fs.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
-  assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === false), 'Safari tabs must pass grouped=false so ● dot and blue Hive favicon stay applied');
+  assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === false && c.args[3] === '' && c.args[4] === true), 'Safari tabs must pass grouped=false, empty icon URL, and skipFavicon=true so site favicons are never poisoned in Safari Favicon Cache');
   assert.equal('hiveAgentWindowId' in fs.localStore, false, 'dead hiveAgentWindowId state must not be stored');
-  // Execute the actual badgeAgentPage call captured for Safari to verify ● prefix + blue favicon + bar + pill are applied (not stripped).
+  // tabs.onUpdated favIconUrl changes on Safari must NOT trigger re-badging.
+  const preFavUpdate = fs.scriptCalls.length;
+  await fs.listeners.updated(200, { favIconUrl: 'https://first.example/favicon.ico' });
+  assert.equal(fs.scriptCalls.length, preFavUpdate, 'Safari must ignore site favIconUrl updates');
+  // Execute the actual badgeAgentPage call captured for Safari to verify ● prefix + frame + bar + pill are applied while original site <link rel="icon"> stays untouched.
   const mk = (tag) => {
     const attrs = {};
     return {
@@ -719,7 +724,9 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   };
   vm.runInNewContext(`(${badgeCalls[0].func.toString()})(...args)`, { window: {}, document: doc, chrome: {}, args: badgeCalls[0].args });
   assert.equal(doc.title, '● Docs');
-  assert.ok(doc.getElementById('__hive_agent_favicon')?.getAttribute('href')?.includes('%235b9bf8'));
+  assert.equal(doc.getElementById('__hive_agent_favicon'), null, 'Safari must never inject __hive_agent_favicon');
+  assert.equal(origIcon.getAttribute('rel'), 'icon', 'Safari must keep original site favicon intact');
+  assert.equal(origIcon.getAttribute('data-hive-orig-rel'), null);
   assert.ok(doc.getElementById('__hive_agent_viewport_frame') && doc.getElementById('__hive_agent_top_bar') && doc.getElementById('__hive_agent_tab_badge'));
   // Active tab in ANY window is protected from overwrite/close; inactive agent tab updates & closes cleanly.
   fs.tabs.get(200).active = true;
@@ -971,7 +978,7 @@ test('strict agent-only tab ownership refuses all interaction/read/close tools o
   }
 });
 
-test('CSP-proof agent-icon.png favicon works across strict-CSP sites & Safari, falls back to SVG, neutralizes all icon links, and restores on Take over', async () => {
+test('CSP-proof agent-icon.png favicon works on Chromium strict-CSP sites while Safari preserves site favicons untouched to avoid domain cache poisoning', async () => {
   const manifest = JSON.parse(code('manifest.json'));
   assert.ok(
     Array.isArray(manifest.web_accessible_resources)
@@ -982,20 +989,21 @@ test('CSP-proof agent-icon.png favicon works across strict-CSP sites & Safari, f
   assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 'agent-icon.png must be a valid PNG');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [64, 64], 'agent-icon.png must be 64x64');
 
-  const h = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://00000000-1111-2222-3333-444444444444' });
+  const chromeIconUrl = 'chrome-extension://abcdefghijklmnop/agent-icon.png';
   const safariIconUrl = 'safari-web-extension://00000000-1111-2222-3333-444444444444/agent-icon.png';
-  assert.equal(h.ctx.isHiveFaviconUrl(safariIconUrl), true);
-  assert.equal(h.ctx.isHiveFaviconUrl('chrome-extension://abcdefghijklmnop/agent-icon.png'), true);
-  assert.equal(h.ctx.isHiveFaviconUrl(h.ctx.HIVE_FAVICON_HREF), true);
-  assert.equal(h.ctx.isHiveFaviconUrl('https://billing.example/favicon.ico'), false);
+  const hc = makeAgentTabHarness({ nativeTabGroups: true, runtimeOrigin: 'chrome-extension://abcdefghijklmnop' });
+  assert.equal(hc.ctx.isSafariBrowser(), false);
+  assert.equal(hc.ctx.isHiveFaviconUrl(safariIconUrl), true);
+  assert.equal(hc.ctx.isHiveFaviconUrl(chromeIconUrl), true);
+  assert.equal(hc.ctx.isHiveFaviconUrl(hc.ctx.HIVE_FAVICON_HREF), true);
+  assert.equal(hc.ctx.isHiveFaviconUrl('https://billing.example/favicon.ico'), false);
 
-  await h.ctx.RUN.browser_open({ url: 'https://billing.example/home', tab: 0, _owner_label: 'Stripe CSP', _task_id: 88 });
-  const badgeCall = h.scriptCalls.find((c) => c.target?.tabId === 200 && c.func?.name === 'badgeAgentPage');
-  assert.ok(badgeCall && badgeCall.args[3] === safariIconUrl, 'markAgentTab must pass runtime.getURL("agent-icon.png") as 4th arg');
-  // tabs.onUpdated must ignore safari-web-extension://.../agent-icon.png to prevent infinite loops.
-  const preLoop = h.scriptCalls.length;
-  await h.listeners.updated(200, { favIconUrl: safariIconUrl });
-  assert.equal(h.scriptCalls.length, preLoop);
+  await hc.ctx.RUN.browser_open({ url: 'https://billing.example/home', tab: 0, _owner_label: 'Stripe CSP', _task_id: 88 });
+  const chromeBadge = hc.scriptCalls.find((c) => c.target?.tabId === 200 && c.func?.name === 'badgeAgentPage');
+  assert.ok(chromeBadge && chromeBadge.args[3] === chromeIconUrl && chromeBadge.args[4] === false, 'Chromium markAgentTab must pass chrome-extension agent-icon.png with skipFavicon=false');
+  const preLoop = hc.scriptCalls.length;
+  await hc.listeners.updated(200, { favIconUrl: chromeIconUrl });
+  assert.equal(hc.scriptCalls.length, preLoop);
 
   const mk = (tag) => {
     const attrs = {};
@@ -1026,23 +1034,50 @@ test('CSP-proof agent-icon.png favicon works across strict-CSP sites & Safari, f
     return { doc, head, links, rels };
   };
 
-  // 1. With extIconUrl -> uses CSP-proof PNG extension URL with type="image/png", neutralizes all 5 icon link types, and restores all on Take over.
+  // 1. Chromium with extIconUrl -> uses CSP-proof PNG extension URL with type="image/png", neutralizes all 5 icon link types, and restores all on Take over.
   const p1 = makeHead();
   const win1 = {};
-  vm.runInNewContext(`(${badgeCall.func.toString()})(...args)`, { window: win1, document: p1.doc, chrome: { runtime: { sendMessage: async () => {} } }, args: badgeCall.args });
+  vm.runInNewContext(`(${chromeBadge.func.toString()})(...args)`, { window: win1, document: p1.doc, chrome: { runtime: { sendMessage: async () => {} } }, args: chromeBadge.args });
   const fav1 = p1.doc.getElementById('__hive_agent_favicon');
-  assert.deepEqual([fav1?.getAttribute('rel'), fav1?.getAttribute('type'), fav1?.getAttribute('href')], ['icon', 'image/png', safariIconUrl]);
+  assert.deepEqual([fav1?.getAttribute('rel'), fav1?.getAttribute('type'), fav1?.getAttribute('href')], ['icon', 'image/png', chromeIconUrl]);
   for (const l of p1.links) assert.equal(l.getAttribute('rel'), 'hive-orig-icon');
   p1.doc.getElementById('__hive_agent_tab_badge').querySelector('.__hive_takeover').onclick();
   assert.equal(p1.doc.getElementById('__hive_agent_favicon'), null);
   assert.deepEqual(p1.links.map((l) => l.getAttribute('rel')), p1.rels, 'Take over must restore icon, shortcut icon, apple-touch-icon, apple-touch-icon-precomposed, and mask-icon');
   assert.ok(p1.links.every((l) => l.getAttribute('data-hive-orig-rel') === null));
 
-  // 2. Without extIconUrl -> cleanly falls back to HIVE_FAVICON_HREF with type="image/svg+xml".
+  // 2. Non-Safari without extIconUrl -> cleanly falls back to HIVE_FAVICON_HREF with type="image/svg+xml".
   const p2 = makeHead();
-  vm.runInNewContext(`(${h.ctx.badgeAgentPage.toString()})('Fallback', 201, false, '')`, { window: {}, document: p2.doc, chrome: {} });
+  vm.runInNewContext(`(${hc.ctx.badgeAgentPage.toString()})('Fallback', 201, false, '')`, { window: {}, document: p2.doc, chrome: {} });
   const fav2 = p2.doc.getElementById('__hive_agent_favicon');
-  assert.deepEqual([fav2?.getAttribute('rel'), fav2?.getAttribute('type'), fav2?.getAttribute('href')], ['icon', 'image/svg+xml', h.ctx.HIVE_FAVICON_HREF]);
+  assert.deepEqual([fav2?.getAttribute('rel'), fav2?.getAttribute('type'), fav2?.getAttribute('href')], ['icon', 'image/svg+xml', hc.ctx.HIVE_FAVICON_HREF]);
+
+  // 3. Safari (via safari-web-extension:// runtime OR Safari UA) skips favicon mutation completely while keeping ● title prefix, frame, top bar, and pill — and even cleans up a legacy __hive_agent_favicon if present.
+  const hs = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://00000000-1111-2222-3333-444444444444' });
+  assert.equal(hs.ctx.isSafariBrowser(), true);
+  const hsUa = makeAgentTabHarness({ hasSession: false, navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15' } });
+  assert.equal(hsUa.ctx.isSafariBrowser(), true);
+  await hs.ctx.RUN.browser_open({ url: 'https://dash.example/home', tab: 0, _owner_label: 'Edge Check', _task_id: 89 });
+  const safariBadge = hs.scriptCalls.find((c) => c.target?.tabId === 200 && c.func?.name === 'badgeAgentPage');
+  assert.deepEqual([safariBadge?.args[3], safariBadge?.args[4]], ['', true]);
+  const p3 = makeHead();
+  let obsOpts = null;
+  class SpyObs { observe(_t, o) { obsOpts = o; } takeRecords() { return []; } disconnect() {} }
+  vm.runInNewContext(`(${safariBadge.func.toString()})(...args)`, { window: {}, document: p3.doc, MutationObserver: SpyObs, chrome: {}, args: safariBadge.args });
+  assert.equal(p3.doc.title, '● Strict CSP Dashboard');
+  assert.equal(p3.doc.getElementById('__hive_agent_favicon'), null);
+  assert.deepEqual(p3.links.map((l) => l.getAttribute('rel')), p3.rels, 'Safari must leave all 5 site icon rels untouched');
+  assert.equal(obsOpts?.attributes, undefined, 'Safari observer must not watch rel/href link attribute changes');
+  assert.ok(p3.doc.getElementById('__hive_agent_viewport_frame') && p3.doc.getElementById('__hive_agent_top_bar') && p3.doc.getElementById('__hive_agent_tab_badge'));
+  // Defense in depth: even calling badgeAgentPage directly with a Safari UA or safari-web-extension:// URL refuses to touch <link rel="icon"> and cleans up any legacy injected icon.
+  const p4 = makeHead();
+  p4.links[0].setAttribute('data-hive-orig-rel', 'icon'); p4.links[0].setAttribute('rel', 'hive-orig-icon');
+  const legacy = mk('link'); legacy.setAttribute('id', '__hive_agent_favicon'); legacy.setAttribute('rel', 'icon'); legacy.setAttribute('href', hc.ctx.HIVE_FAVICON_HREF); p4.head.append(legacy);
+  vm.runInNewContext(`(${hc.ctx.badgeAgentPage.toString()})('Safari Direct', 202, false, safariUrl)`, {
+    window: {}, document: p4.doc, navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15' }, chrome: {}, safariUrl: safariIconUrl,
+  });
+  assert.equal(p4.doc.getElementById('__hive_agent_favicon'), null, 'Safari must remove any legacy __hive_agent_favicon');
+  assert.deepEqual(p4.links.map((l) => l.getAttribute('rel')), p4.rels, 'Safari must restore any legacy neutralized icon rels');
 });
 
 test('reapAgentTabs preserves tabs while owning agent has any active (working/open/needs) task, rebinds off done task, and honors <5s grace window', async () => {

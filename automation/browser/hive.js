@@ -137,10 +137,12 @@ async function pair(server, code) {
 
 export const HIVE_FAVICON_HREF = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
 
-// Self-contained page indicator (serialized via scripting.executeScript): consistent blue-hexagon favicon
-// (prefers CSP-proof extension PNG icon, falls back to SVG data URI), ● title prefix, throttled
+// Self-contained page indicator (serialized via scripting.executeScript): ● title prefix, throttled
 // MutationObserver on <head> against SPA overwrites, blue viewport frame, and pill.
-export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') {
+// Swaps the tab favicon to a blue hexagon (prefers CSP-proof extension PNG icon, falls back to SVG data URI)
+// only on browsers with tab-scoped favicons (Chrome/Chromium/Firefox); skipped on Safari so WebKit never
+// caches Hive's icon globally per domain in ~/Library/Safari/Favicon Cache across normal user tabs.
+export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '', skipFavicon = false) {
   if (window.__hiveAgentTakenOver) return;
   const clean = String(label || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent', dotTag = '● ', legacyTag = '[Hive] ';
   const stripTag = (t) => {
@@ -149,23 +151,30 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') 
     return s;
   };
   const extFav = typeof extIconUrl === 'string' ? extIconUrl.trim() : '';
+  const ua = typeof navigator === 'object' && navigator?.userAgent ? String(navigator.userAgent) : '';
+  const noFavicon = Boolean(skipFavicon)
+    || /^safari-web-extension:/i.test(extFav)
+    || (/Safari/i.test(ua) && !/Chrome|Chromium|Edg|Firefox|OPR/i.test(ua));
   const favHref = extFav || "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 28,9 28,23 16,30 4,23 4,9' fill='%23111317' stroke='%235b9bf8' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5.5' fill='%235b9bf8'/%3E%3C/svg%3E";
   const favType = extFav && !/\.svg(?:[?#]|$)/i.test(extFav) && !extFav.startsWith('data:image/svg+xml') ? 'image/png' : 'image/svg+xml';
-  window.__hiveFavHref = favHref;
-  window.__hiveFavType = favType;
+  if (noFavicon) { delete window.__hiveFavHref; delete window.__hiveFavType; }
+  else { window.__hiveFavHref = favHref; window.__hiveFavType = favType; }
   const isIconLink = (l) => {
     const r = String(l?.getAttribute?.('rel') || '').trim().toLowerCase();
     return r !== 'hive-orig-icon' && /(?:^|[\s-])icon(?:$|[\s-])/.test(r);
   };
-  const restoreHead = () => {
-    if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
-    window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
-    delete window.__hiveFavHref; delete window.__hiveFavType;
+  const restoreFavicons = () => {
     document.getElementById?.('__hive_agent_favicon')?.remove?.();
     for (const l of document.querySelectorAll?.('link[data-hive-orig-rel]') || []) {
       l.setAttribute('rel', l.getAttribute('data-hive-orig-rel') || 'icon');
       l.removeAttribute?.('data-hive-orig-rel');
     }
+  };
+  const restoreHead = () => {
+    if (window.__hiveTabThrottleTimer) { if (typeof clearTimeout === 'function') clearTimeout(window.__hiveTabThrottleTimer); delete window.__hiveTabThrottleTimer; }
+    window.__hiveTabTitleObs?.disconnect?.(); delete window.__hiveTabTitleObs; delete window.__hiveTabObsTarget;
+    delete window.__hiveFavHref; delete window.__hiveFavType;
+    restoreFavicons();
     if (document.title && (document.title.startsWith(dotTag) || document.title.startsWith(legacyTag))) document.title = stripTag(document.title);
   };
   let busy = false, burst = 0, burstAt = 0;
@@ -176,7 +185,7 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') 
     if (document.title !== next) document.title = next;
   };
   const ensureFavicon = () => {
-    if (window.__hiveAgentTakenOver || !document.head) return;
+    if (noFavicon || window.__hiveAgentTakenOver || !document.head) return;
     const curHref = window.__hiveFavHref || favHref, curType = window.__hiveFavType || favType;
     let mine = document.getElementById?.('__hive_agent_favicon') || null;
     let neutralized = 0;
@@ -209,12 +218,13 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') 
   const isRelevant = (recs) => {
     if (!Array.isArray(recs) || !recs.length) return true;
     if (document.title && !document.title.startsWith(dotTag)) return true;
-    if (document.head && !document.getElementById?.('__hive_agent_favicon')) return true;
+    if (!noFavicon && document.head && !document.getElementById?.('__hive_agent_favicon')) return true;
     for (const r of recs) {
       const t = r?.target, tag = t?.tagName?.toUpperCase?.() || '';
-      if (tag === 'TITLE' || tag === 'LINK' || t?.parentNode?.tagName?.toUpperCase?.() === 'TITLE') return true;
-      for (const n of r?.addedNodes || []) { const nt = n?.tagName?.toUpperCase?.() || ''; if (nt === 'TITLE' || nt === 'LINK') return true; }
-      for (const n of r?.removedNodes || []) { if (n?.id === '__hive_agent_favicon' || n?.tagName?.toUpperCase?.() === 'TITLE') return true; }
+      if (tag === 'TITLE' || t?.parentNode?.tagName?.toUpperCase?.() === 'TITLE') return true;
+      if (!noFavicon && tag === 'LINK') return true;
+      for (const n of r?.addedNodes || []) { const nt = n?.tagName?.toUpperCase?.() || ''; if (nt === 'TITLE' || (!noFavicon && nt === 'LINK')) return true; }
+      for (const n of r?.removedNodes || []) { if (n?.tagName?.toUpperCase?.() === 'TITLE' || (!noFavicon && n?.id === '__hive_agent_favicon')) return true; }
     }
     return false;
   };
@@ -232,13 +242,14 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '') 
     for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.();
   };
   window.__hiveAgentCleanup = cleanup;
+  if (noFavicon) restoreFavicons();
   apply();
   const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
   if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
     window.__hiveTabTitleObs?.disconnect?.();
     window.__hiveTabTitleObs = new MutationObserver(onMutate);
     window.__hiveTabObsTarget = obsTarget;
-    window.__hiveTabTitleObs.observe(obsTarget, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
+    window.__hiveTabTitleObs.observe(obsTarget, noFavicon ? { childList: true, subtree: true, characterData: true } : { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
   }
   const root = document.documentElement; if (!root) return;
   if (!document.getElementById?.('__hive_agent_style')) {

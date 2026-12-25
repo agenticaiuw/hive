@@ -128,6 +128,8 @@ const taskPriority = (s) => (s === 'working' ? 0 : s === 'needs' ? 1 : s === 'op
 let agentTabsLoaded = false, lastReapPoll = 0, reaping = false;
 const hasNativeTabGroups = () => typeof chrome.tabs?.group === 'function' && typeof chrome.tabGroups?.update === 'function';
 const agentIconUrl = () => chrome.runtime?.getURL?.('agent-icon.png') || '';
+const isSafariBrowser = () => /^safari-web-extension:/i.test(agentIconUrl())
+  || (typeof navigator === 'object' && /Safari/i.test(navigator?.userAgent || '') && !/Chrome|Chromium|Edg|Firefox|OPR/i.test(navigator?.userAgent || ''));
 const isHiveFaviconUrl = (u) => typeof u === 'string' && (
   u === HIVE_FAVICON_HREF
   || (u.startsWith('data:image/svg+xml') && u.includes('%235b9bf8'))
@@ -271,7 +273,7 @@ chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
   const m = agentTabs.get(id);
   const statusHit = ch?.status === 'loading' || ch?.status === 'complete';
   const titleHit = typeof ch?.title === 'string' && !ch.title.startsWith('● ');
-  const favHit = typeof ch?.favIconUrl === 'string' && ch.favIconUrl !== '' && !isHiveFaviconUrl(ch.favIconUrl);
+  const favHit = !isSafariBrowser() && typeof ch?.favIconUrl === 'string' && ch.favIconUrl !== '' && !isHiveFaviconUrl(ch.favIconUrl);
   if (!statusHit && !titleHit && !favHit) return;
   const now = Date.now(), prev = lastMarkMeta.get(id);
   if (ch?.status !== 'complete' && prev) {
@@ -293,9 +295,10 @@ async function markAgentTab(tabId, label, opts = {}) {
   if (hasNativeTabGroups() && !opts.skipGroup) grouped = (await ensureHiveTabGroup(tabId, opts.windowId)) != null;
   if (!isActiveAgentTab(tabId)) return;
   if (meta && meta.grouped !== grouped) { meta.grouped = grouped; syncAgentTabs(); }
-  const extIconUrl = agentIconUrl();
+  const skipFavicon = isSafariBrowser();
+  const extIconUrl = skipFavicon ? '' : agentIconUrl();
   if (chrome.scripting?.insertCSS) Promise.resolve(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' })).catch(() => {});
-  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl] })).catch(() => {});
+  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl, skipFavicon] })).catch(() => {});
 }
 async function releaseAgentTab(tabId, { markTakenOver = true } = {}) {
   await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
