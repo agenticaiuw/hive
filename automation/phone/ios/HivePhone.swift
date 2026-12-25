@@ -207,7 +207,8 @@ final class Runner {
         case ("GET", "window/size"): return (200, ["width": Int(scr.width), "height": Int(scr.height)])
         case ("GET", "source"):
             let qbid = URLComponents(string: "http://x/\(path)")?.queryItems?.first(where: { $0.name == "bundleId" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let app = !qbid.isEmpty ? { remember(qbid); return XCUIApplication(bundleIdentifier: qbid) }() : target().1
+            if !qbid.isEmpty { remember(qbid) }
+            let app = qbid.isEmpty ? target().1 : XCUIApplication(bundleIdentifier: qbid)
             do { return (200, Tree.xml(try tree(app), scr)) } catch { return Runner.fail(500, "unknown error", "\(error)") }
         case ("POST", "elements"): return search(b, scr)
         case ("POST", _) where c.count == 3 && c[0] == "element" && c[2] == "value": return type(into: c[1], Runner.text(b))
@@ -225,7 +226,8 @@ final class Runner {
         case ("POST", "wda/homescreen"): stale = Set(candidates.filter { XCUIApplication(bundleIdentifier: $0).state == .runningForeground }); XCUIDevice.shared.press(.home); return (200, NSNull())
         case ("POST", "wda/keys"):
             let txt = Runner.text(b), bid = (b["bundleId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let (tid, app): (String, XCUIApplication) = !bid.isEmpty ? { remember(bid); return (bid, XCUIApplication(bundleIdentifier: bid)) }() : target()
+            if !bid.isEmpty { remember(bid) }
+            let (tid, app) = bid.isEmpty ? target() : (bid, XCUIApplication(bundleIdentifier: bid))
             app.typeText(txt)
             if failure != nil && bid.isEmpty && tid == Runner.springboard {
                 let firstErr = failure ?? ""

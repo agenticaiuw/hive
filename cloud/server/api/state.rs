@@ -4,10 +4,7 @@ use crate::{args, db::now, hive::Hive, http::{Req, Res}, ops};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-const OUTCOME_CAP: usize = 240;
-const WHY_CAP: usize = 320;
-const NEED_CAP: usize = 500;
-const OBJ_CAP: usize = 300;
+const OUTCOME_CAP: usize = 240; const WHY_CAP: usize = 320; const NEED_CAP: usize = 500; const OBJ_CAP: usize = 300;
 fn etag_matches(req: &Req, etag: &str) -> bool { req.headers.get("if-none-match").is_some_and(|inm| inm.split(',').map(|x| x.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*")) }
 pub(super) fn handle_autonomy(hive: &Hive) -> Res { Res::json(&json!({"autonomy_mode": ops::autonomy_mode(hive), "approval_policies": ops::approval_policies(hive)})) }
 
@@ -43,10 +40,7 @@ fn compact_state_rule(mut r: Value) -> Value {
 }
 
 fn is_system_service_task(task: &Value, raw_session_title: &str) -> bool {
-    raw_session_title.starts_with("Index My Life (Incremental")
-        || ["title", "agent_name", "session_title"]
-            .iter()
-            .any(|k| s(&task[k]).starts_with("Index My Life (Incremental"))
+    raw_session_title.starts_with("Index My Life (Incremental") || ["title", "agent_name", "session_title"].iter().any(|k| s(&task[k]).starts_with("Index My Life (Incremental"))
 }
 
 pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
@@ -93,17 +87,11 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         if let Some(w) = task["why"].as_str() { task["why"] = json!(hive_protocol::short(w.trim(), WHY_CAP)); }
         task["device"] = json!(task_device_label(task, &nodes)); task["origin"] = json!(hive_protocol::task_origin_label(&s(&task["source_node"])));
         ops::enrich_task_deps(hive, task);
-        let is_err = ops::is_needs_error_row(task);
-        let tid = task["id"].as_i64().unwrap_or(0);
-        let aid = task["agent_id"].as_i64().unwrap_or(0);
+        let (is_err, tid, aid) = (ops::is_needs_error_row(task), task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
         let has_apr = (tid > 0 && pending_apr_tasks.contains(&tid)) || (aid > 0 && pending_apr_agents.contains(&aid));
-        task["needs_is_error"] = json!(is_err); task["is_system_service"] = json!(is_system_service_task(task, &raw_st)); task["has_custom_view"] = json!(task["has_view"] == 1);
-        task["has_pending_approval"] = json!(has_apr);
+        task["needs_is_error"] = json!(is_err); task["is_system_service"] = json!(is_system_service_task(task, &raw_st)); task["has_custom_view"] = json!(task["has_view"] == 1); task["has_pending_approval"] = json!(has_apr);
         if s(&task["status"]) == "needs" {
-            if has_apr {
-                task["clarify"] = Value::Null;
-                task["workspace_decision"] = json!(false);
-            } else {
+            if has_apr { task["clarify"] = Value::Null; task["workspace_decision"] = json!(false); } else {
                 task["clarify"] = ops::open_clarify_for(hive, tid);
                 if !is_err {
                     task["has_view"] = json!(1);
@@ -152,6 +140,7 @@ pub(super) fn subagent_tail_activity(path: &std::path::Path) -> String {
             if let Some(clean) = msg.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{')) { return hive_protocol::short(clean, 140); }
         }
         if v["type"] == "assistant" { for b in v["message"]["content"].as_array().into_iter().flatten().rev().filter(|b| b["type"] == "text") { if let Some(clean) = s(&b["text"]).lines().map(str::trim).find(|l| !l.is_empty()) { return hive_protocol::short(clean, 140); } } }
+        if v["type"] == "PLANNER_RESPONSE" { if let Some(clean) = s(&v["content"]).lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('{')) { return hive_protocol::short(clean, 140); } }
     }
     String::new()
 }
@@ -188,27 +177,51 @@ fn claude_subagents_in(home: &std::path::Path, sid: &str, device: &str, working:
     out
 }
 
-fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
+fn unquote_arg(v: &Value) -> String { let raw = s(v); serde_json::from_str::<String>(&raw).unwrap_or(raw).trim().to_string() }
+fn agy_arg_triple(a: &Value) -> (String, String, String) {
+    let pick = |ks: &[&str]| ks.iter().map(|k| unquote_arg(&a[*k])).find(|x| !x.is_empty()).unwrap_or_default();
+    let m = pick(&["Model", "model"]);
+    (pick(&["Role", "role", "TypeName"]), pick(&["Prompt", "prompt"]), if m.eq_ignore_ascii_case("inherit") { String::new() } else { m })
+}
+fn agy_subagents_in_dirs(dirs: &[std::path::PathBuf], conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
+    use std::io::{BufRead, BufReader};
     if conv_id.is_empty() { return vec![]; }
-    let mut dirs: Vec<std::path::PathBuf> = std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".gemini/antigravity-cli/brain")).into_iter().collect();
-    for ent in std::fs::read_dir(&hive.state).into_iter().flatten().flatten() { if ent.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-")) { dirs.push(ent.path().join(".gemini/antigravity-cli/brain")); } }
     let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
-    for brain_root in dirs {
-        let Ok(raw) = std::fs::read_to_string(brain_root.join(conv_id).join(".system_generated/logs/transcript.jsonl")) else { continue };
-        for line in raw.lines().filter(|l| l.contains("invoke_subagent")) {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            let cid = ["conversation_id", "conversationId", "subagent_conversation_id"].iter().map(|k| s(&v[k])).chain(["conversation_id", "conversationId"].iter().map(|k| s(&v["result"][k]))).find(|x| !x.is_empty() && x != conv_id).unwrap_or_default();
-            if cid.is_empty() || !seen.insert(cid.clone()) { continue; }
-            let args = if v["arguments"].is_object() { &v["arguments"] } else if v["args"].is_object() { &v["args"] } else { &v };
-            let role = ["Role", "role", "TypeName"].iter().map(|k| s(&args[k])).find(|x| !x.is_empty()).unwrap_or_else(|| format!("Subagent {}", hive_protocol::short(&cid, 10)));
-            let prompt = ["Prompt", "prompt"].iter().map(|k| s(&args[k])).find(|x| !x.is_empty()).unwrap_or_default();
-            let child_tx = brain_root.join(&cid).join(".system_generated/logs/transcript.jsonl");
-            let updated = child_tx.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-            let live = if child_tx.is_file() { subagent_tail_activity(&child_tx) } else { String::new() };
-            out.push((json!({"id":cid,"kind":"inner","task_id":0,"name":hive_protocol::short(&role, 72),"status":if working && updated > 0 && now() - updated < 120_000 {"working"} else {"done"},"model":"","effort":"","has_history":child_tx.is_file(),"prompt":hive_protocol::short(&prompt, 4000),"summary":live,"activity":live,"device":device,"updated":updated}), child_tx));
+    let mut push_sub = |root: &std::path::Path, cid: String, (role, prompt, model): (String, String, String)| {
+        if cid.is_empty() || cid == conv_id || !seen.insert(cid.clone()) { return; }
+        let (name, child_tx) = (if role.is_empty() { format!("Subagent {}", hive_protocol::short(&cid, 10)) } else { hive_protocol::short(&role, 72) }, root.join(&cid).join(".system_generated/logs/transcript.jsonl"));
+        let updated = child_tx.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let live = if child_tx.is_file() { subagent_tail_activity(&child_tx) } else { String::new() };
+        out.push((json!({"id":cid,"kind":"inner","task_id":0,"name":name,"status":if working && updated > 0 && now() - updated < 120_000 {"working"} else {"done"},"model":model,"effort":"","has_history":child_tx.is_file(),"prompt":hive_protocol::short(&prompt, 4000),"summary":live,"activity":live,"device":device,"updated":updated}), child_tx));
+    };
+    for root in dirs {
+        let Ok(f) = std::fs::File::open(root.join(conv_id).join(".system_generated/logs/transcript.jsonl")) else { continue };
+        let (mut r, mut line, mut pending) = (BufReader::new(f), String::new(), std::collections::VecDeque::<(String, String, String)>::new());
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("invoke_subagent") {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v["type"] == "PLANNER_RESPONSE" {
+                        pending.clear();
+                        for tc in v["tool_calls"].as_array().into_iter().flatten().filter(|tc| tc["name"] == "invoke_subagent") { pending.push_back(agy_arg_triple(&tc["args"])); }
+                    } else {
+                        let cid = ["conversation_id", "conversationId", "subagent_conversation_id"].iter().map(|k| s(&v[k])).chain(["conversation_id", "conversationId"].iter().map(|k| s(&v["result"][k]))).find(|x| !x.is_empty() && x != conv_id).unwrap_or_default();
+                        push_sub(root, cid, agy_arg_triple(if v["arguments"].is_object() { &v["arguments"] } else if v["args"].is_object() { &v["args"] } else { &v }));
+                    }
+                }
+            } else if line.contains("Created the following subagent:") {
+                if let Some(cid) = serde_json::from_str::<Value>(&line).ok().and_then(|v| s(&v["content"]).split("Created the following subagent:").nth(1).and_then(|a| a.find('{').and_then(|si| a[si..].find('}').and_then(|ei| serde_json::from_str::<Value>(&a[si..=si + ei]).ok()))).and_then(|o| ["conversationId", "conversation_id"].iter().map(|k| s(&o[*k])).find(|x| !x.is_empty()))) { push_sub(root, cid, pending.pop_front().unwrap_or_default()); }
+            }
+            line.clear();
         }
     }
     out
+}
+fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
+    let mut dirs = Vec::new();
+    let add = |dirs: &mut Vec<std::path::PathBuf>, base: &std::path::Path| for sub in [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"] { dirs.push(base.join(sub)); };
+    if let Ok(h) = std::env::var("HOME") { add(&mut dirs, std::path::Path::new(&h)); }
+    for ent in std::fs::read_dir(&hive.state).into_iter().flatten().flatten() { if ent.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-")) { add(&mut dirs, &ent.path()); } }
+    agy_subagents_in_dirs(&dirs, conv_id, device, working)
 }
 
 pub(super) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
@@ -244,8 +257,7 @@ pub(super) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
                         let rl = if v["payload"]["rate_limits"].is_object() { &v["payload"]["rate_limits"] } else if v["rate_limits"].is_object() { &v["rate_limits"] } else { continue };
                         let buckets: Vec<Value> = [("primary", "Primary"), ("secondary", "Secondary")].into_iter().filter_map(|(k, label)| {
                             let obj = rl[k].as_object()?;
-                            let rem = (100.0 - obj.get("used_percent").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0)).round() as i64;
-                            let mins = obj.get("window_minutes").and_then(Value::as_i64).unwrap_or(0);
+                            let (rem, mins) = ((100.0 - obj.get("used_percent").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0)).round() as i64, obj.get("window_minutes").and_then(Value::as_i64).unwrap_or(0));
                             let win = if mins >= 10080 { format!("{}d", mins / 1440) } else if mins >= 60 { format!("{}h", mins / 60) } else { format!("{mins}m") };
                             Some(json!({"group": "Codex", "id": format!("codex-{k}"), "label": format!("Codex {label} ({win})"), "window": win, "remaining_pct": rem, "resets_at": obj.get("resets_at").and_then(Value::as_i64).unwrap_or(0)}))
                         }).collect();
@@ -260,45 +272,60 @@ pub(super) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
     out
 }
 
+fn task_session_kind_thread(t: &Value) -> (String, String) {
+    let (kind, thread, aname) = (s(&t["agent_kind"]), s(&t["agent_thread"]), s(&t["agent_name"]));
+    if !thread.is_empty() { return (kind, thread); }
+    aname.split_once(':').filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()).map_or((kind, thread), |(nk, nt)| (nk.trim().into(), nt.trim().into()))
+}
+fn is_temp_sub_id(id: &str) -> bool { id.starts_with("toolu_") || id.starts_with("call_") || id.starts_with("sub-") }
+fn norm_sub_prompt(txt: &str) -> String { txt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect() }
+
 pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], nodes: &[Value]) -> Vec<Value> {
     let (tid, device) = (task.and_then(|t| t["id"].as_i64()).unwrap_or(0), task.map(|t| task_device_label(t, nodes)).unwrap_or_default());
     let (mut list, mut idx): (Vec<Value>, std::collections::HashMap<String, usize>) = (vec![], Default::default());
-    let mut upsert = |e: Value| {
+    let mut upsert = |e: Value, call_id: &str| {
         let k = s(&e["id"]); if k.is_empty() { return; }
-        if let Some(&i) = idx.get(&k) {
-            let (nn, cn) = (s(&e["name"]), s(&list[i]["name"]));
-            if !nn.is_empty() && !nn.starts_with("Subagent ") && (cn.is_empty() || cn.starts_with("Subagent ")) { list[i]["name"] = json!(nn); }
-            for f in ["status","model","effort"] { if !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
+        let ep = norm_sub_prompt(&s(&e["prompt"]));
+        let hit = idx.get(&k).copied().or_else(|| (!call_id.is_empty()).then(|| idx.get(call_id).copied()).flatten())
+            .or_else(|| (ep.len() >= 16).then(|| list.iter().position(|x| is_temp_sub_id(&s(&x["id"])) && norm_sub_prompt(&s(&x["prompt"])) == ep)).flatten());
+        if let Some(i) = hit {
+            if !is_temp_sub_id(&k) && is_temp_sub_id(&s(&list[i]["id"])) { list[i]["id"] = json!(k.clone()); }
+            idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); }
+            let (nn, cn, generic_n) = (s(&e["name"]), s(&list[i]["name"]), |n: &str| n.is_empty() || n == "Subagent" || n.starts_with("Subagent "));
+            if !generic_n(&nn) && generic_n(&cn) { list[i]["name"] = json!(nn); }
+            let (ns_st, cur_st, new_up, cur_up) = (s(&e["status"]), s(&list[i]["status"]), e["updated"].as_i64().unwrap_or(0), list[i]["updated"].as_i64().unwrap_or(0));
+            if !ns_st.is_empty() && (ns_st != "working" || !matches!(cur_st.as_str(), "done" | "error") || new_up > cur_up + 2_000) { list[i]["status"] = json!(ns_st); }
+            for f in ["model","effort"] { if !s(&e[f]).is_empty() { list[i][f] = e[f].clone(); } }
             let (na, ns) = (s(&e["activity"]), s(&e["summary"]));
             if !is_generic_sub_summary(&na) { list[i]["activity"] = json!(na); }
             if !is_generic_sub_summary(&ns) { list[i]["summary"] = json!(ns); } else if is_generic_sub_summary(&s(&list[i]["summary"])) && !is_generic_sub_summary(&s(&list[i]["activity"])) { list[i]["summary"] = list[i]["activity"].clone(); }
             if !s(&e["prompt"]).is_empty() && s(&list[i]["prompt"]).is_empty() { list[i]["prompt"] = e["prompt"].clone(); }
             if e["has_history"] == true { list[i]["has_history"] = json!(true); }
-            if e["updated"].as_i64().unwrap_or(0) > list[i]["updated"].as_i64().unwrap_or(0) { list[i]["updated"] = e["updated"].clone(); }
-        } else { idx.insert(k, list.len()); list.push(e); }
+            if new_up > cur_up { list[i]["updated"] = e["updated"].clone(); }
+        } else { let i = list.len(); idx.insert(k, i); if !call_id.is_empty() { idx.insert(call_id.into(), i); } list.push(e); }
     };
-    let (parent_thread, parent_working) = (task.map(|t| s(&t["agent_thread"])).unwrap_or_default(), task.is_some_and(|t| s(&t["status"]) == "working"));
+    let (parent_thread, parent_active) = (task.map(|t| task_session_kind_thread(t).1).unwrap_or_default(), task.is_some_and(|t| !matches!(s(&t["status"]).as_str(), "done" | "dropped")));
     for r in log.iter().filter(|r| s(&r["who"]) == "subagent") {
         let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) else { continue };
         let k = if s(&v["id"]).is_empty() { format!("s-{}", r["id"]) } else { s(&v["id"]) };
         if !parent_thread.is_empty() && k == parent_thread { continue; }
         let (at, raw_st) = (r["at"].as_i64().unwrap_or(0), if s(&v["status"]).is_empty() { "working".into() } else { s(&v["status"]) });
-        let st = if raw_st == "working" && (!parent_working || (at > 0 && now() - at >= 180_000)) { "done".into() } else { raw_st };
+        let st = if raw_st == "working" && (!parent_active || (at > 0 && now() - at >= 600_000)) { "done".into() } else { raw_st };
         let clean_sum = if is_generic_sub_summary(&s(&v["summary"])) { String::new() } else { s(&v["summary"]) };
-        upsert(json!({"id":k,"kind":"inner","task_id":0,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}));
+        upsert(json!({"id":k,"kind":"inner","task_id":0,"name":if s(&v["name"]).is_empty() {"Subagent".into()} else {s(&v["name"])},"status":st,"model":s(&v["model"]),"effort":s(&v["effort"]),"has_history":true,"prompt":s(&v["prompt"]),"summary":clean_sum,"activity":clean_sum,"device":device,"updated":at}), &s(&v["call_id"]));
     }
     if let Some(t) = task {
-        let (thread, kind, working) = (s(&t["agent_thread"]), s(&t["agent_kind"]), s(&t["status"]) == "working");
+        let ((kind, thread), working) = (task_session_kind_thread(t), s(&t["status"]) == "working");
         if !thread.is_empty() {
-            if kind == "codex" || s(&t["provider"]) == "codex" { for d in codex_homes(hive) { for (sub, _) in codex_subagents_in(&d, &thread, &device, working) { upsert(sub); } } }
-            else if kind == "claude" { if let Ok(h) = std::env::var("HOME") { for (sub, _) in claude_subagents_in(std::path::Path::new(&h), &thread, &device, working) { upsert(sub); } } }
-            else if kind == "antigravity" || kind == "agy" || s(&t["provider"]) == "antigravity" { for (sub, _) in agy_subagents_in(hive, &thread, &device, working) { upsert(sub); } }
+            if kind == "codex" || s(&t["provider"]) == "codex" { for d in codex_homes(hive) { for (sub, _) in codex_subagents_in(&d, &thread, &device, working) { upsert(sub, ""); } } }
+            else if kind == "claude" { if let Ok(h) = std::env::var("HOME") { for (sub, _) in claude_subagents_in(std::path::Path::new(&h), &thread, &device, working) { upsert(sub, ""); } } }
+            else if kind == "antigravity" || kind == "agy" || s(&t["provider"]) == "antigravity" { for (sub, _) in agy_subagents_in(hive, &thread, &device, working) { upsert(sub, ""); } }
         }
         let aname = s(&t["agent_name"]);
         for ch in hive.db.all("select t.id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.progress,t.outcome,t.updated,t.request_id,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 20", args!(tid, aname)) {
             let cid = ch["id"].as_i64().unwrap_or(0);
             let sr = hive.db.get("select text from log where task_id=? and who in ('agent','done','needs you') and text not like '%{\"%' order by id desc limit 1", args!(cid)).map(|r| s(&r["text"])).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| s(&ch["outcome"]));
-            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"name":s(&ch["title"]),"status":s(&ch["status"]),"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}));
+            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"name":s(&ch["title"]),"status":s(&ch["status"]),"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
         }
     }
     list.sort_by(|a, b| b["updated"].as_i64().unwrap_or(0).cmp(&a["updated"].as_i64().unwrap_or(0)));
@@ -307,14 +334,14 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
 
 pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
     if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Res::err(400, "Invalid subagent ID."); }
-    let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     if let Some(cid) = sub_id.strip_prefix("task-").and_then(|n| n.parse::<i64>().ok()) {
         let mut rows = hive.db.all("select * from log where task_id=? and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid));
         for r in &mut rows { hive_protocol::compact_log_row(r); }
         if !rows.iter().any(|r| s(&r["who"]) == "owner") { if let Some(ct) = hive.db.get("select t.quote, t.at, coalesce(r.text,'') as req_text from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(cid)) { let p = if s(&ct["req_text"]).len() > s(&ct["quote"]).len() { s(&ct["req_text"]) } else { s(&ct["quote"]) }; if !p.trim().is_empty() { rows.insert(0, json!({"id": 0, "at": ct["at"], "task_id": cid, "who": "owner", "text": p})); } } }
         return Res::json(&json!({"id":sub_id,"task_id":cid,"log":rows}));
     }
-    let (thread, working) = (s(&task["agent_thread"]), s(&task["status"]) == "working");
+    let ((_, thread), working, aid) = (task_session_kind_thread(&task), s(&task["status"]) == "working", task["agent_id"].as_i64().unwrap_or(0));
     let parse_match = |kind: &str, items: Vec<(Value, std::path::PathBuf)>| -> Option<Res> {
         items.into_iter().find(|(sub, rp)| s(&sub["id"]) == sub_id && rp.is_file()).map(|(sub, rp)| { let mut rows = hive_protocol::parse_transcript_file(kind, &rp, tid, 0); for r in &mut rows { hive_protocol::compact_log_row(r); } Res::json(&json!({"id":sub_id,"subagent":sub,"log":rows})) })
     };
@@ -324,9 +351,9 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         if let Some(res) = parse_match("antigravity", agy_subagents_in(hive, &thread, "", working)) { return res; }
     }
     let mut rows = vec![];
-    for r in hive.db.all("select * from log where task_id=? and who='subagent' order by id limit 500", args!(tid)) {
+    for r in hive.db.all("select * from log where who='subagent' and (task_id=?1 or (?2>0 and task_id in (select id from tasks where agent_id=?2))) order by id limit 500", args!(tid, aid)) {
         if let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) {
-            if s(&v["id"]) == sub_id || format!("s-{}", r["id"]) == sub_id {
+            if s(&v["id"]) == sub_id || s(&v["call_id"]) == sub_id || format!("s-{}", r["id"]) == sub_id {
                 if !s(&v["prompt"]).is_empty() && rows.is_empty() { rows.push(json!({"id":rows.len()+1,"who":"owner","text":s(&v["prompt"])})); }
                 if !s(&v["summary"]).is_empty() { rows.push(json!({"id":rows.len()+1,"who":"agent","text":s(&v["summary"])})); }
             }
@@ -336,8 +363,7 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
 }
 
 pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
-    let req_id = b["request"].as_i64().unwrap_or(0);
-    let mut texts: Vec<String> = Vec::new();
+    let (req_id, mut texts) = (b["request"].as_i64().unwrap_or(0), Vec::<String>::new());
     let mut push_txt = |title: &str, quote: &str| {
         if !title.trim().is_empty() { texts.push(title.trim().into()); }
         if !quote.trim().is_empty() && quote.trim() != title.trim() { texts.push(quote.trim().into()); }
@@ -345,29 +371,23 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
     if let Some(items) = b["tasks"].as_array() {
         let (mut ids, mut created) = (Vec::new(), Vec::new());
         for item in items {
-            let title = s(&item["title"]).trim().to_string();
-            if title.is_empty() { continue; }
+            let title = s(&item["title"]).trim().to_string(); if title.is_empty() { continue; }
             let mut m = item.clone();
-            for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "session", "replaces", "depends_on", "assignee", "due_at", "estimated_mins", "writes", "reads"] {
-                if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); }
-            }
+            for k in ["project", "mode", "nodes", "level", "provider", "model", "effort", "agent", "session", "replaces", "depends_on", "assignee", "due_at", "estimated_mins", "writes", "reads"] { if m[k].is_null() && !b[k].is_null() { m[k] = b[k].clone(); } }
             if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
             push_txt(&title, &s(&m["quote"]));
             let tid = match hive.try_add_task(req_id, &m) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
-            ops::sync_external_folder(hive, tid, req_id);
-            ids.push(tid); created.push(json!({"id": tid, "title": title}));
+            ops::sync_external_folder(hive, tid, req_id); ids.push(tid); created.push(json!({"id": tid, "title": title}));
         }
         if ids.is_empty() { return Res::err(400, "Give at least one task with a title."); }
-        let mut resp = json!({"id": ids[0], "ids": ids, "tasks": created});
-        let hints = ops::suggest_matching_addons(hive, &texts);
+        let (mut resp, hints) = (json!({"id": ids[0], "ids": ids, "tasks": created}), ops::suggest_matching_addons(hive, &texts));
         if !hints.is_empty() { resp["marketplace_hint"] = json!(hints.join("\n")); }
         Res::json(&resp)
     } else {
         push_txt(&s(&b["title"]), &s(&b["quote"]));
         ok_or(hive.try_add_task(req_id, b).map(|id| {
             ops::sync_external_folder(hive, id, req_id);
-            let mut resp = json!({"id": id});
-            let hints = ops::suggest_matching_addons(hive, &texts);
+            let (mut resp, hints) = (json!({"id": id}), ops::suggest_matching_addons(hive, &texts));
             if !hints.is_empty() { resp["marketplace_hint"] = json!(hints.join("\n")); }
             resp
         }), 400)
@@ -375,8 +395,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
 }
 
 pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
-    let est = b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
-    match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": est})) {
+    match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
         Ok(v) => {
             let item = &v["started"][0];
             hive.log(0, tid, 0, "tool-item", &json!({"tool": "start_tasks", "status": "completed", "arguments": {"task": tid, "estimated_mins": item["estimated_mins"]}}).to_string());
@@ -387,41 +406,52 @@ pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
 }
 
 pub(super) fn handle_owner_tasks(hive: &Hive) -> Res {
-    let mut rows = hive.db.all(
-        "select t.id, t.request_id, t.project, t.title, coalesce(t.quote,'') as quote, t.status, coalesce(t.assignee,'agent') as assignee, coalesce(t.progress,'') as progress, coalesce(t.outcome,'') as outcome, t.at, t.updated, coalesce(t.due_at,0) as due_at, coalesce(t.estimated_mins,0) as estimated_mins, coalesce(t.started_at,0) as started_at, coalesce(t.completed_at,0) as completed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.mode,'worker')!='checklist' and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), (select pt.title from tasks pt where pt.request_id=t.request_id and t.request_id>0 and pt.id!=t.id and coalesce(pt.assignee,'agent')!='owner' and pt.status!='dropped' order by pt.id asc limit 1), t.title) as session_title from tasks t where coalesce(t.assignee,'agent')='owner' and t.status!='dropped' order by case t.status when 'open' then 0 when 'working' then 1 when 'waiting_on' then 2 when 'needs' then 3 when 'done' then 4 else 5 end, case when coalesce(t.due_at,0)>0 then 0 else 1 end, coalesce(t.due_at,0) asc, t.id desc limit 200",
-        &[],
-    );
+    let mut rows = hive.db.all("select t.id, t.request_id, t.project, t.title, coalesce(t.quote,'') as quote, t.status, coalesce(t.assignee,'agent') as assignee, coalesce(t.progress,'') as progress, coalesce(t.outcome,'') as outcome, t.at, t.updated, coalesce(t.due_at,0) as due_at, coalesce(t.estimated_mins,0) as estimated_mins, coalesce(t.started_at,0) as started_at, coalesce(t.completed_at,0) as completed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.mode,'worker')!='checklist' and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), (select pt.title from tasks pt where pt.request_id=t.request_id and t.request_id>0 and pt.id!=t.id and coalesce(pt.assignee,'agent')!='owner' and pt.status!='dropped' order by pt.id asc limit 1), t.title) as session_title from tasks t where coalesce(t.assignee,'agent')='owner' and t.status!='dropped' order by case t.status when 'open' then 0 when 'working' then 1 when 'waiting_on' then 2 when 'needs' then 3 when 'done' then 4 else 5 end, case when coalesce(t.due_at,0)>0 then 0 else 1 end, coalesce(t.due_at,0) asc, t.id desc limit 200", &[]);
     for r in &mut rows {
-        let deps = hive.task_deps(r);
-        let unblocked = hive.unresolved_deps(&deps).is_empty();
+        let deps = hive.task_deps(r); let unblocked = hive.unresolved_deps(&deps).is_empty();
         ops::enrich_task_deps(hive, r);
-        r["depends_on"] = json!(deps);
-        r["unblocked"] = json!(unblocked);
-        r["has_view"] = json!(r["has_view"].as_i64().unwrap_or(0) != 0);
-        let st = hive_protocol::derive_session_title(&s(&r["session_title"]), &s(&r["project"]));
-        if !st.is_empty() { r["session_title"] = json!(st); }
+        r["depends_on"] = json!(deps); r["unblocked"] = json!(unblocked); r["has_view"] = json!(r["has_view"].as_i64().unwrap_or(0) != 0);
+        let st = hive_protocol::derive_session_title(&s(&r["session_title"]), &s(&r["project"])); if !st.is_empty() { r["session_title"] = json!(st); }
     }
     Res::json(&json!({"tasks": rows, "now": now()}))
 }
 
 pub(super) fn handle_complete_task(hive: &Arc<Hive>, tid: i64, b: &Value) -> Res {
-    let Some(row) = hive.db.get("select id, agent_id, title, status, coalesce(assignee,'agent') as assignee, coalesce(outcome,'') as outcome from tasks where id=?", args!(tid)) else {
-        return Res::err(404, "No such task.");
-    };
-    let ts = now();
-    let out_arg = s(&b["outcome"]).trim().to_string();
+    let Some(row) = hive.db.get("select id, agent_id, title, status, coalesce(assignee,'agent') as assignee, coalesce(outcome,'') as outcome from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
+    let (ts, out_arg) = (now(), s(&b["outcome"]).trim().to_string());
     let outcome = if !out_arg.is_empty() { out_arg } else if !s(&row["outcome"]).trim().is_empty() { s(&row["outcome"]) } else { "Completed by owner".into() };
-    let prog = format!("[done] {}", hive_protocol::short(&outcome, 240));
-    hive.db.run(
-        "update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?",
-        args!(outcome.clone(), prog, ts, ts, ts, tid),
-    );
-    let aid = row["agent_id"].as_i64().unwrap_or(0);
+    let (prog, aid) = (format!("[done] {}", hive_protocol::short(&outcome, 240)), row["agent_id"].as_i64().unwrap_or(0));
+    hive.db.run("update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(outcome.clone(), prog, ts, ts, ts, tid));
     hive.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, tid));
-    ops::resolve_open_clarifications(hive, tid, aid, "owner_complete");
-    hive.log(aid, tid, 0, "done", &outcome);
+    ops::resolve_open_clarifications(hive, tid, aid, "owner_complete"); hive.log(aid, tid, 0, "done", &outcome);
     let unblocked = hive.unblock_dependents(tid);
     hive.log(aid, tid, 0, "tool-item", &json!({"tool": "complete_task", "status": "completed", "arguments": {"task": tid, "assignee": s(&row["assignee"]), "unblocked": unblocked.len()}}).to_string());
-    hive.bump();
-    Res::json(&json!({"ok": true, "id": tid, "unblocked": unblocked}))
+    hive.bump(); Res::json(&json!({"ok": true, "id": tid, "unblocked": unblocked}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn agy_desktop_brain_and_logged_subagents_merge_cleanly() {
+        let dir = std::env::temp_dir().join(format!("hive-state-sub-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok();
+        let brain = dir.join(".gemini/antigravity/brain");
+        let (ptx, ctx) = (brain.join("parent-1/.system_generated/logs/transcript.jsonl"), brain.join("child-uuid-9/.system_generated/logs/transcript.jsonl"));
+        std::fs::create_dir_all(ptx.parent().unwrap()).unwrap(); std::fs::create_dir_all(ctx.parent().unwrap()).unwrap();
+        std::fs::write(&ptx, "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Role\":\"\\\"UX Auditor\\\"\",\"Prompt\":\"\\\"Inspect live sidebar layout\\\"\",\"Model\":\"\\\"flash\\\"\"}}]}\n{\"type\":\"GENERIC\",\"content\":\"Created At: now\\nCreated the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"child-uuid-9\\\"\\n}\"}\n").unwrap();
+        std::fs::write(&ctx, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Fixed sidebar truncation.\"}\n").unwrap();
+        let found = agy_subagents_in_dirs(&[brain], "parent-1", "Mac", false);
+        assert_eq!((found.len(), found[0].0["id"].as_str(), found[0].0["name"].as_str(), found[0].0["model"].as_str(), found[0].0["summary"].as_str(), found[0].0["has_history"].as_bool()), (1, Some("child-uuid-9"), Some("UX Auditor"), Some("flash"), Some("Fixed sidebar truncation."), Some(true)));
+        let (hive, ts) = (Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into()), now());
+        let task = json!({"id":1,"status":"idle","agent_kind":"claude","agent_name":"antigravity:parent-1","agent_thread":""});
+        let logs = vec![
+            json!({"id":1,"at":ts,"who":"subagent","text":json!({"id":"toolu_1","call_id":"toolu_1","name":"UX Auditor","status":"working","prompt":"Inspect live sidebar layout and spacing"}).to_string()}),
+            json!({"id":2,"at":ts+500,"who":"subagent","text":json!({"id":"child-uuid-9","name":"","status":"done","model":"gemini-4-neon","prompt":"Inspect live sidebar layout and spacing","summary":"Fixed sidebar truncation."}).to_string()}),
+            json!({"id":3,"at":ts+600,"who":"subagent","text":json!({"id":"toolu_2","call_id":"toolu_2","name":"Mobile Fixer","status":"working","prompt":"Audit iPhone composer alignment"}).to_string()}),
+        ];
+        let subs = task_subagents(&hive, Some(&task), &logs, &[]);
+        let (done, live) = (subs.iter().find(|x| x["id"] == "child-uuid-9").unwrap(), subs.iter().find(|x| x["id"] == "toolu_2").unwrap());
+        assert_eq!((subs.len(), done["name"].as_str(), done["status"].as_str(), done["summary"].as_str(), live["status"].as_str()), (2, Some("UX Auditor"), Some("done"), Some("Fixed sidebar truncation."), Some("working")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

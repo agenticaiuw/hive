@@ -43,8 +43,25 @@ export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, app
     ? `<div style="padding:8px 10px"><textarea class="ap-edit-body" rows="6" oninput="onApprovalEditInput(this)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--honey);background:var(--surface);color:var(--fg);font:13px/1.5 Inter,-apple-system,sans-serif;resize:vertical">${esc(shownBody)}</textarea><div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11.5px;color:var(--faint)"><span>${edited ? '<strong style="color:var(--honey)">Edited — Approve sends your text</strong>' : 'Editing inline'}</span><button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Done editing</button></div></div>`
     : (p.html
       ? `<iframe sandbox="" referrerpolicy="no-referrer" style="display:block;width:100%;height:175px;border:0;background:#11100e" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
-      : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5;max-height:190px;overflow:auto;padding:10px 12px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
+      : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5;max-height:220px;overflow:auto;padding:10px 12px 14px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:6px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
   return `<div style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:12.5px;padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
+}
+
+const AP_REF_RE = /https?:\/\/[^\s<>"'`)\]]+|(?<![A-Za-z0-9_./])\/api\/files\/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file:\/\/)?(?:~\/|\/(?!\/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b/gi;
+const AP_VID_RE = /\.(?:mp4|mov|m4v)$/i, AP_FILE_RE = /\.(?:mp4|mov|m4v|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)$/i;
+export function extractApprovalRefs(a, rawDetail, parsedPrev) {
+  const seen = new Set(), out = [];
+  for (const src of (parsedPrev ? [parsedPrev.plainBody, parsedPrev.html, a?.target_url] : [rawDetail, a?.target_url])) {
+    for (const m of String(src || '').matchAll(AP_REF_RE)) {
+      let raw = m[0].replace(/[.,;:!?)'"]+$/, ''); if (/^file:\/\//i.test(raw)) raw = raw.slice(7);
+      const isUrl = /^https?:\/\//i.test(raw), isSrv = raw.startsWith('/api/files/'), key = isUrl ? raw.replace(/\/+$/, '').toLowerCase() : raw;
+      if (!raw || seen.has(key)) continue; seen.add(key);
+      const base = (isUrl ? raw.replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '') : raw).split('/').pop() || '';
+      out.push({ target: raw, label: isUrl ? (AP_FILE_RE.test(base) ? base : raw.replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0]) : (isSrv && /^\d+$/.test(base) ? `File #${base}` : (base || raw)), icon: AP_VID_RE.test(base) ? '▶' : (isUrl && !AP_FILE_RE.test(base) ? '↗' : '▤'), webLink: isUrl || isSrv });
+      if (out.length >= 4) return out;
+    }
+  }
+  return out;
 }
 
 export function approvalsHtml(list, { openApprovalComments, openApprovalEdits, approvalDraftEdits, cleanApprovalSummary, canAlwaysAllow, esc }) {
@@ -55,15 +72,18 @@ export function approvalsHtml(list, { openApprovalComments, openApprovalEdits, a
     const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, approvalDraftEdits, esc });
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
     const ctx = [a.target_app, url ? url.replace(/^https?:\/\/(?:www\.)?/, '').split('/')[0] : ''].filter(Boolean).join(' — ');
-    const commentOpen = openApprovalComments.has(a.id);
+    const commentOpen = openApprovalComments.has(a.id), taskId = Number(a.task_id) > 0 ? Number(a.task_id) : 0;
     const parsedPrev = parseOutboundPreview(a, rawDetail), draft = approvalDraftEdits.get(a.id);
     const hasEdits = !!parsedPrev && !!draft && (draft.subject.trim() !== parsedPrev.subj.trim() || draft.body.trim() !== parsedPrev.plainBody.trim());
-    const primary = approvalPrimaryAction(a, hasEdits);
+    const primary = approvalPrimaryAction(a, hasEdits), refs = extractApprovalRefs(a, rawDetail, parsedPrev);
+    const chipCss = 'display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:11.5px;text-decoration:none;cursor:pointer';
+    const refsHtml = refs.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${refs.map(r => r.webLink ? `<a href="${esc(r.target)}" target="_blank" rel="noopener" title="${esc(r.target)}" style="${chipCss}"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></a>` : `<button type="button" title="Copy path: ${esc(r.target)}" style="${chipCss}" onclick="copyText(this,'${esc(r.target)}')"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></button>`).join('')}</div>` : '';
     return `<div class="banner approval" data-id="${esc(a.id)}">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><small style="color:var(--honey);flex-shrink:0">${rescue ? 'Ready for you' : 'Approval'}</small></div>
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${taskId ? `<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;padding:0;cursor:pointer" onclick="openChat(${taskId})">Open task ↗</button>` : ''}<small style="color:var(--honey)">${rescue ? 'Ready for you' : 'Approval'}</small></span></div>
       ${ctx ? `<div style="font-size:12px;color:var(--faint);margin-top:2px">${esc(ctx)}</div>` : ''}
       ${previewHtml}
-      ${detail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Show details</summary><pre class="step-detail" style="margin:6px 0 0;max-height:110px;overflow:auto">${esc(detail)}</pre></details>` : ''}
+      ${detail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Show details</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail)}</pre></details>` : ''}
+      ${refsHtml}
       <div style="font-size:11.5px;color:var(--muted);margin-top:6px">${esc(primary.note)}</div>
       <div class="acts" style="margin-top:6px">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
