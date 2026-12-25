@@ -92,6 +92,7 @@ pub(super) fn dirty_file_count(folder: &str) -> usize {
 }
 pub mod hook_state;
 mod approvals;
+mod retention;
 pub mod read_set;
 pub mod connect {
     use serde_json::{json, Value};
@@ -199,7 +200,7 @@ pub mod connect {
                 _ => {}
             }
         }
-        Ok(lines.join("\n"))
+        super::retention::ensure_history_retention(home); Ok(lines.join("\n"))
     }
     fn wire_mcp(p: &Path, bin: &str, hooks: Option<(&str, &[(&str, &str, bool)])>) -> Result<(), String> {
         edit_json(p, json!({}), |doc| {

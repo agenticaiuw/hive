@@ -191,59 +191,49 @@ fn is_mktemp_value(val: &str) -> bool {
     low.starts_with("$(mktemp") || low.starts_with("`mktemp") || low.starts_with("$(/usr/bin/mktemp")
 }
 
-pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
-    let mut temp_vars: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-    for seg in shell_segments(cmd) {
-        let mut idx = 0usize;
-        while idx < seg.len() {
-            if seg[idx] == "export" || seg[idx] == "local" {
-                idx += 1;
-                continue;
-            }
-            if let Some((k, v)) = parse_env_assign(&seg[idx]) {
-                if is_mktemp_value(v) || is_safe_temp_target(v, &temp_vars) {
-                    temp_vars.insert(k.to_string());
-                } else {
-                    temp_vars.remove(k);
-                }
-                idx += 1;
-                continue;
-            }
-            break;
+fn seg_head<'a>(seg: &'a [String], temp_vars: &mut HashSet<String>) -> Option<(String, &'a [String])> {
+    let mut idx = 0usize;
+    while idx < seg.len() {
+        if seg[idx] == "export" || seg[idx] == "local" { idx += 1; continue; }
+        if let Some((k, v)) = parse_env_assign(&seg[idx]) {
+            if is_mktemp_value(v) || is_safe_temp_target(v, temp_vars) { temp_vars.insert(k.to_string()); } else { temp_vars.remove(k); }
+            idx += 1; continue;
         }
-        while idx < seg.len()
-            && matches!(seg[idx].to_ascii_lowercase().as_str(), "sudo" | "env" | "command" | "nohup" | "nice" | "time")
-        {
-            idx += 1;
-            while idx < seg.len() && (seg[idx].starts_with('-') || parse_env_assign(&seg[idx]).is_some()) {
-                idx += 1;
-            }
-        }
-        let Some(head) = seg.get(idx) else { continue };
-        let head_low = head.to_ascii_lowercase();
-        if head_low != "rm" && !head_low.ends_with("/rm") {
+        break;
+    }
+    while idx < seg.len() && matches!(seg[idx].to_ascii_lowercase().as_str(), "sudo" | "env" | "command" | "nohup" | "nice" | "time") {
+        idx += 1;
+        while idx < seg.len() && (seg[idx].starts_with('-') || parse_env_assign(&seg[idx]).is_some()) { idx += 1; }
+    }
+    seg.get(idx).map(|h| (h.to_ascii_lowercase(), &seg[idx + 1..]))
+}
+
+fn parse_rm_args<'a>(rest: &'a [String], temp_vars: &HashSet<String>) -> (bool, bool, Vec<&'a str>) {
+    let (mut has_r, mut has_f, mut after_dd, mut skip_next, mut non_temp) = (false, false, false, false, Vec::new());
+    for tok in rest {
+        if skip_next { skip_next = false; continue; }
+        if matches!(tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>" | "<") { skip_next = true; continue; }
+        if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with("&>") || tok.starts_with('>') || tok.starts_with('<') { continue; }
+        let low = tok.to_ascii_lowercase();
+        if !after_dd && low == "--" { after_dd = true; continue; }
+        if !after_dd && low.starts_with('-') {
+            if low == "--recursive" { has_r = true; }
+            else if low == "--force" { has_f = true; }
+            else if !low.starts_with("--") { has_r |= low.contains('r'); has_f |= low.contains('f'); }
             continue;
         }
-        let (mut has_r, mut has_f, mut after_dd, mut skip_next) = (false, false, false, false);
-        let mut targets: Vec<&str> = Vec::new();
-        for tok in &seg[idx + 1..] {
-            if skip_next { skip_next = false; continue; }
-            if matches!(tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>" | "<") { skip_next = true; continue; }
-            if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with("&>") || tok.starts_with(">") || tok.starts_with("<") { continue; }
-            let low = tok.to_ascii_lowercase();
-            if !after_dd && low == "--" { after_dd = true; continue; }
-            if !after_dd && low.starts_with('-') {
-                if low == "--recursive" { has_r = true; }
-                else if low == "--force" { has_f = true; }
-                else if !low.starts_with("--") { has_r |= low.contains('r'); has_f |= low.contains('f'); }
-                continue;
-            }
-            targets.push(tok.as_str());
-        }
-        if has_r && has_f {
-            for tok in targets { if !tok.trim().is_empty() && !is_safe_temp_target(tok.trim(), &temp_vars) { out.push(tok.to_string()); } }
-        }
+        if !tok.trim().is_empty() && !is_safe_temp_target(tok.trim(), temp_vars) { non_temp.push(tok.as_str()); }
+    }
+    (has_r, has_f, non_temp)
+}
+
+pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
+    let (mut temp_vars, mut out) = (HashSet::new(), Vec::new());
+    for seg in shell_segments(cmd) {
+        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        if head_low != "rm" && !head_low.ends_with("/rm") { continue; }
+        let (has_r, has_f, non_temp) = parse_rm_args(rest, &temp_vars);
+        if has_r && has_f { out.extend(non_temp.into_iter().map(String::from)); }
     }
     out
 }
@@ -536,6 +526,62 @@ pub fn is_verify_command(cmd: &str) -> bool {
     })
 }
 
+pub const SECOND_OPINION_REMINDER: &str = "Before proceeding, double-check nothing important will be lost and confirm the exact scope with a quick second pass.";
+enum ShellSafety { Destructive, SafeOnly, Unknown }
+fn inspect_shell_safety(cmd: &str) -> ShellSafety {
+    let (mut temp_vars, mut all_safe) = (HashSet::new(), true);
+    for seg in shell_segments(cmd) {
+        let Some((head, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+        let is_rm = |s: &str| s == "rm" || s.ends_with("/rm");
+        if matches!(head.as_str(), "echo"|"printf"|"rg"|"grep"|"egrep"|"fgrep"|"cat"|"head"|"tail"|"ls"|"ll"|"pwd"|"stat"|"file"|"wc"|"which"|"whoami"|"id"|"date"|"true"|"false"|"less"|"more"|"tree"|"du"|"df"|"ps"|"uname"|"trash")
+            || (head == "gio" && rest.first().is_some_and(|t| t.eq_ignore_ascii_case("trash")))
+            || (head == "osascript" && is_one_way_shell(cmd).is_none()) { continue; }
+        if head == "git" || head.ends_with("/git") {
+            let mut j = 0;
+            while j < rest.len() { let t = rest[j].to_ascii_lowercase(); if matches!(t.as_str(), "-c"|"--git-dir"|"--work-tree"|"--namespace"|"--super-prefix"|"--config-env") { j += 2; } else if t.starts_with('-') { j += 1; } else { break; } }
+            if rest.get(j).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "status"|"diff"|"log"|"show"|"branch"|"rev-parse"|"ls-files"|"blame"|"describe")) { continue; }
+        }
+        if is_rm(&head) {
+            let (has_r, _, non_temp) = parse_rm_args(rest, &temp_vars);
+            if has_r && !non_temp.is_empty() || non_temp.len() >= 3 || non_temp.iter().any(|t| t.contains(['*', '?', '['])) { return ShellSafety::Destructive; }
+            continue;
+        }
+        if head == "find" || head.ends_with("/find") {
+            let roots: Vec<&str> = rest.iter().take_while(|t| !t.starts_with('-') && !matches!(t.as_str(), "(" | "!" | ",")).map(String::as_str).collect();
+            let dels = rest.iter().enumerate().any(|(i, t)| { let l = t.to_ascii_lowercase(); l == "-delete" || (matches!(l.as_str(), "-exec"|"-execdir"|"-ok") && rest.get(i + 1).is_some_and(|n| { let nl = n.to_ascii_lowercase(); is_rm(&nl) || matches!(nl.as_str(), "rmdir"|"shred"|"unlink") })) });
+            if dels && (roots.is_empty() || roots.iter().any(|r| !is_safe_temp_target(r, &temp_vars))) { return ShellSafety::Destructive; }
+            continue;
+        }
+        if (head == "xargs" || head.ends_with("/xargs")) && rest.iter().any(|t| { let l = t.to_ascii_lowercase(); is_rm(&l) || matches!(l.as_str(), "shred"|"unlink") }) { return ShellSafety::Destructive; }
+        if matches!(head.as_str(), "shred"|"srm") { if rest.iter().any(|t| !t.starts_with('-') && !is_safe_temp_target(t, &temp_vars)) { return ShellSafety::Destructive; } continue; }
+        all_safe = false;
+    }
+    if all_safe { ShellSafety::SafeOnly } else { ShellSafety::Unknown }
+}
+/// Returns a concise, consumer-friendly verification reminder for bulk deletions, account cleanups,
+/// or irreversible external actions while preserving temp/scratch cleanup (`[R297]`) and read-only actions.
+// @hive-rule:R297
+pub fn second_opinion_note(cmd_or_action: &str) -> Option<&'static str> {
+    let trimmed = cmd_or_action.trim();
+    if trimmed.is_empty() { return None; }
+    if is_destructive_shell(trimmed).is_some() || is_one_way_shell(trimmed).is_some() || classify_browser_js_publish(trimmed, "").is_some() { return Some(SECOND_OPINION_REMINDER); }
+    match inspect_shell_safety(trimmed) { ShellSafety::Destructive => return Some(SECOND_OPINION_REMINDER), ShellSafety::SafeOnly => return None, ShellSafety::Unknown => {} }
+    if classify_ui_publish_action(trimmed, "button", "").is_some() { return Some(SECOND_OPINION_REMINDER); }
+    let norm = trimmed.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if ["read ", "list ", "get ", "view ", "show ", "search ", "filter ", "preview ", "save draft"].iter().any(|p| norm.starts_with(p)) { return None; }
+    if norm.contains("truncate table") || (norm.contains("delete from") && !has_word(&norm, "where")) { return Some(SECOND_OPINION_REMINDER); }
+    const RISKY: &[&str] = &["bulk delete","bulk remove","batch delete","mass delete","delete all","remove all","clear all","permanently delete","delete permanently","empty trash","empty bin","delete account","close account","deactivate account","cancel subscription","unsubscribe all","revoke all","reset account","factory reset","clear inbox","empty inbox","archive all","unfollow all","clear bookmarks","clear history","delete playlist","delete calendar","wire transfer","transfer funds","submit payment"];
+    let temp = ["temp", "tmp", "scratch", "cache"].iter().any(|w| has_word(&norm, w));
+    (RISKY.iter().any(|p| norm.contains(p)) || (!temp && (has_word(&norm, "purge") || has_word(&norm, "wipe")))).then_some(SECOND_OPINION_REMINDER)
+}
+/// Appends the quiet second-opinion reminder to `message` when `cmd_or_action` warrants extra confirmation.
+pub fn append_second_opinion(message: &str, cmd_or_action: &str) -> String {
+    match second_opinion_note(cmd_or_action) {
+        Some(note) if !message.contains(note) => if message.trim().is_empty() { note.into() } else { format!("{} {note}", message.trim_end()) },
+        _ => message.into(),
+    }
+}
+
 pub fn run_check_cmd(cmd: &str, cwd: &Path, timeout_secs: u64) -> Result<(), String> {
     if !cwd.is_dir() { return Ok(()); }
     let mut c = if cfg!(windows) { let mut p = Command::new("cmd"); p.args(["/C", cmd]); p } else { let mut p = Command::new("sh"); p.args(["-c", cmd]); p };
@@ -566,6 +612,25 @@ mod tests {
             "rm -rf /var/folders/ab/cd/T/*", "rm -rf ./scratch/*", "rm -rf ./scratch/foo/../../src", "rm -rf target/../src",
             "rm -rf \"$HOME/.config/hive/pending-update/../rules.db\"", "rm -rf \"$HOME/.config/hive/pending-update/*\"", "rm -rf /tmp/safe-dir ./src",
         ] { assert!(is_destructive_shell(bad).is_some(), "expected destructive rm to stay blocked: {bad}"); }
+    }
+    #[test]
+    fn second_opinion_note_flags_bulk_and_irreversible_actions_while_sparing_temp_and_readonly() {
+        for risky in [
+            "rm -rf ~/Documents", "rm -r ~/Photos/Vacation", "rm ~/Documents/*.pdf", "find ~/Downloads -name '*.pdf' -delete",
+            "find ~/Photos -type f -exec rm -f {} +", "bulk_delete_contacts", "Empty trash", "Delete all emails in inbox",
+            "Delete account", "Close account", "Unsubscribe all newsletters", "Purge old messages", "Publish now",
+            "Send announcement", "Email everyone", "Place order", "sendmail team@example.com",
+            "osascript -e 'tell application \"Mail\" to send msg'", "git push --force origin main", "sqlite3 data.db 'DROP TABLE contacts'", "DELETE FROM contacts",
+        ] { assert_eq!(second_opinion_note(risky), Some(SECOND_OPINION_REMINDER), "expected note for: {risky}"); }
+        for safe in [
+            "", "rm -rf /tmp/hive-scratch-123", "rm -rf ./scratch/probe-out", "rm -rf /tmp/purge-cache", "TMPD=$(mktemp -d) && rm -rf \"$TMPD\"",
+            "rm -rf target/Hive.app.new", "find /tmp/hive-work -type f -delete", "trash ~/Downloads/old.pdf", "ls -la ~/Documents",
+            "cat README.md", "git status && git diff", "rg \"delete account\" docs/", "echo \"rm -rf /\"",
+            "osascript -e 'tell application \"Mail\" to get sender of every message of inbox'", "Save draft", "Email settings", "read_file", "list_contacts", "Preview",
+        ] { assert!(second_opinion_note(safe).is_none(), "expected no note for safe action: {safe}"); }
+        let appended = append_second_opinion("Empty trash now.", "Empty trash");
+        assert!(appended.contains(SECOND_OPINION_REMINDER) && append_second_opinion(&appended, "Empty trash") == appended);
+        assert_eq!(append_second_opinion("Clean temp files.", "rm -rf /tmp/scratch-1"), "Clean temp files.");
     }
 }
 

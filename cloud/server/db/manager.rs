@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const PROTECTED_OBJECT_KINDS: &[&str] = &["note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event", "approval_allow", "clarification_trajectory", "action_default", "playbook", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "life_planner_prefs", "life_planner_history", "life_coach_model", "manager_status", "compiled_brief", "hive_config", "specialist_agent"];
+const PROTECTED_OBJECT_KINDS: &[&str] = &["note", "transcript", "calendar_sync", "life_pulse", "nudge", "code_audit", "manager_decision", "hive_event", "approval_allow", "clarification_trajectory", "action_default", "playbook", "index_life_config", "life_goal", "life_signal", "knowledge_node", "opportunity", "life_plan", "life_planner_config", "life_planner_prefs", "life_planner_history", "life_coach_model", "manager_status", "compiled_brief", "hive_config", "specialist_agent", "quota_snapshot"];
 
 pub fn index_life_config(hive: &Hive) -> Value {
     let cur = hive.db.get("select data_json from objects where kind='index_life_config' and status!='deleted' order by id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
@@ -83,11 +83,68 @@ pub fn always_on_agents(hive: &Hive) -> Value {
     let orch_last = hive.db.get("select at, who, text from log where agent_id=0 and who in ('monitor','worker','orchestrator','hive','handoff') order by id desc limit 1", &[]);
     let orch_at = orch_last.as_ref().and_then(|r| r["at"].as_i64()).unwrap_or(0);
     let (orch_active, orch_sum) = (orch_at > 0 && now().saturating_sub(orch_at) < 20_000, orch_last.as_ref().map(|r| short(&s(&r["text"]), 100)).unwrap_or_else(|| "Routes ambient requests and monitors running workers".into()));
-    json!([{"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run{"consolidating"}else{"watching"},"status_label":if cm_run{"Consolidating…"}else{"Watching"},"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"retrospective_cursor_ms":ms["retrospective_cursor_ms"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"summary":cm_sum,"last_summary":ms["last_summary"],"history":history},{"id":"continuous_indexer","name":"Index My Life (Continuous)","enabled":il["enabled"],"status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gap_rows.len(),"gaps":gap_rows,"recent_runs":recent_runs},{"id":"orchestrator","name":"Orchestrator","status":if orch_active{"working"}else{"watching"},"status_label":if orch_active{"Routing…"}else{"Watching"},"last_run_at":orch_at,"summary":orch_sum}])
+    let spare_quota = spare_quota_suggestions(hive, &latest_quota_snapshot(hive));
+    json!([{"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run{"consolidating"}else{"watching"},"status_label":if cm_run{"Consolidating…"}else{"Watching"},"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"retrospective_cursor_ms":ms["retrospective_cursor_ms"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"summary":cm_sum,"last_summary":ms["last_summary"],"history":history,"spare_quota_suggestions":spare_quota},{"id":"continuous_indexer","name":"Index My Life (Continuous)","enabled":il["enabled"],"status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gap_rows.len(),"gaps":gap_rows,"recent_runs":recent_runs},{"id":"orchestrator","name":"Orchestrator","status":if orch_active{"working"}else{"watching"},"status_label":if orch_active{"Routing…"}else{"Watching"},"last_run_at":orch_at,"summary":orch_sum}])
+}
+const SPARE_QUOTA_MIN_PCT: f64 = 35.0;
+const SPARE_QUOTA_MAX_HOURS: f64 = 48.0;
+fn parse_iso_utc_ms(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if t.len() < 19 || !matches!(t.as_bytes().get(10), Some(b'T' | b't' | b' ')) { return None; }
+    let (y, mo, d, hh, mm, ss) = (t.get(0..4)?.parse::<i64>().ok()?, t.get(5..7)?.parse::<i64>().ok()?, t.get(8..10)?.parse::<i64>().ok()?, t.get(11..13)?.parse::<i64>().ok()?, t.get(14..16)?.parse::<i64>().ok()?, t.get(17..19)?.parse::<i64>().ok()?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) { return None; }
+    let y = if mo <= 2 { y - 1 } else { y };
+    let (era, yoe, doy) = (y.div_euclid(400), y.rem_euclid(400), (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1);
+    let days = era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719_468;
+    let off = t.get(19..).and_then(|s| s.find(['+', '-']).and_then(|p| {
+        let (sg, r) = (if s.as_bytes()[p] == b'-' { -1 } else { 1 }, s[p + 1..].trim());
+        let (oh, om) = r.split_once(':').unwrap_or((r.get(0..2).unwrap_or("0"), r.get(2..4).unwrap_or("0")));
+        Some(sg * (oh.parse::<i64>().ok()? * 3_600 + om.parse::<i64>().ok()? * 60))
+    })).unwrap_or(0);
+    Some((days * 86_400 + hh * 3_600 + mm * 60 + ss - off) * 1000)
+}
+fn bucket_spare_window(v: &Value, now_ms: i64, fallback: &str) -> Option<(i64, f64, String)> {
+    let rem = v.get("remaining_pct").and_then(Value::as_f64).or_else(|| v.get("remaining_fraction").and_then(Value::as_f64).map(|f| f * 100.0))?;
+    if !rem.is_finite() || rem < SPARE_QUOTA_MIN_PCT { return None; }
+    let hrs = v.get("hours_to_reset").and_then(Value::as_f64)
+        .or_else(|| v.get("resets_at").and_then(Value::as_i64).filter(|&x| x > 0).map(|t| (if t > 10_000_000_000 { t } else { t * 1000 } - now_ms) as f64 / 3_600_000.0))
+        .or_else(|| v.get("reset_time").and_then(Value::as_str).and_then(parse_iso_utc_ms).map(|ms| (ms - now_ms) as f64 / 3_600_000.0))?;
+    if !hrs.is_finite() || hrs <= 0.0 || hrs > SPARE_QUOTA_MAX_HOURS { return None; }
+    let lbl = [s(&v["label"]), s(&v["provider"]), fallback.to_string()].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_default();
+    Some((rem.clamp(0.0, 100.0).round() as i64, (hrs * 10.0).round() / 10.0, lbl))
+}
+fn best_spare_quota(quota: &Value, now_ms: i64) -> Option<(i64, f64, String)> {
+    let mut best: Option<(i64, f64, String)> = None;
+    let mut pick = |c: Option<(i64, f64, String)>| { if let Some(x) = c { if best.as_ref().is_none_or(|b| x.0 > b.0 || (x.0 == b.0 && x.1 < b.1)) { best = Some(x); } } };
+    pick(bucket_spare_window(quota, now_ms, ""));
+    if quota["quota"].is_object() { pick(bucket_spare_window(&quota["quota"], now_ms, "")); }
+    for b in quota["buckets"].as_array().into_iter().flatten() { pick(bucket_spare_window(b, now_ms, "")); }
+    for (k, p) in quota["providers"].as_object().into_iter().flatten() { pick(bucket_spare_window(p, now_ms, k)); for b in p["buckets"].as_array().into_iter().flatten() { pick(bucket_spare_window(b, now_ms, k)); } }
+    best
+}
+fn latest_quota_snapshot(hive: &Hive) -> Value {
+    hive.db.get("select data_json from objects where kind='quota_snapshot' and status!='deleted' order by updated desc, id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).filter(Value::is_object).unwrap_or_else(|| manager_status_row(hive).1["quota"].clone())
+}
+/// Suggests calm, everyday maintenance refreshes when significant unused quota will reset soon.
+pub fn spare_quota_suggestions(hive: &Hive, quota: &Value) -> Vec<Value> {
+    let Some((rem_pct, hrs, label)) = best_spare_quota(quota, now()) else { return Vec::new() };
+    let cnt = |sql: &str, a: &[Value]| hive.db.get(sql, a).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+    let saved = cnt("select count(*) as n from memory where tier in ('profile','contact') and coalesce(archived_at,0)=0", &[]);
+    let recent = cnt("select count(*) as n from tasks where status!='dropped' and coalesce(mode,'worker') not in ('background','system','service') and updated>?", args!(now().saturating_sub(7 * 86_400_000)));
+    let tidy = if saved > 0 { format!("Review {saved} saved notes and contacts to merge duplicates and archive outdated items.") } else { "Merge stale or duplicate notes and contacts so your saved details stay easy to find.".into() };
+    let reflect = if recent > 0 { format!("Run a quiet reflection pass over {recent} recent tasks that needed extra steering so future help fits your style.") } else { "Run a quiet reflection pass on recent tasks that needed extra steering so future help fits your preferences.".into() };
+    let mk = |id, title, summary: String, agent, action, optional| json!({"id":id,"title":title,"summary":summary,"agent":agent,"action":action,"category":"everyday_refresh","optional":optional,"remaining_pct":rem_pct,"hours_to_reset":hrs,"quota_label":label});
+    vec![
+        mk("tidy_knowledge_base", "Tidy Knowledge Base & duplicates", tidy, "Consolidation Manager", "consolidate", false),
+        mk("review_upcoming_week", "Review upcoming week with Life Coach", "Look over your upcoming week, rebalance calendar blocks, and tidy reminders before things get busy.".into(), "Life Coach", "life_coach_weekly_review", false),
+        mk("reflect_recent_tasks", "Reflect on recent tasks that needed extra steering", reflect, "Consolidation Manager", "offline_reflection", false),
+        mk("personal_digital_cleanup", "Clean up saved bookmarks, playlists, or inbox clutter", "Optional personal refresh: sort saved bookmarks, trim playlists, or clear everyday inbox clutter.".into(), "Personal Assistant", "personal_cleanup", true),
+    ]
 }
 pub fn health_report(hive: &Hive) -> Value {
     let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-    json!({"rules":{"active":cnt("select count(*) as n from rules where active=1 and (code is null or code='')"),"archived":cnt("select count(*) as n from rules where active=0 and coalesce(archived_at,0)>0"),"unused_exposed":cnt("select count(*) as n from rules where active=1 and (code is null or code='') and coalesce(acks,0)=0 and coalesce(exposures,hits,0)>=5 and coalesce(enforcement_mode,'')!='negative_guardrail'"),"guardrails":cnt("select count(*) as n from rules where active=1 and coalesce(enforcement_mode,'')='negative_guardrail'")},"memories":{"active":cnt("select count(*) as n from memory where tier='profile' and coalesce(archived_at,0)=0"),"contacts":cnt("select count(*) as n from memory where tier='contact' and coalesce(archived_at,0)=0"),"archived":cnt("select count(*) as n from memory where coalesce(archived_at,0)>0")},"pending_events":cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'"),"open_decisions":open_decisions(hive,""),"archived":archived_items(hive),"index_life":index_life_config(hive),"always_on_agents":always_on_agents(hive),"research_backing":research_backing()})
+    let spare_quota = spare_quota_suggestions(hive, &latest_quota_snapshot(hive));
+    json!({"rules":{"active":cnt("select count(*) as n from rules where active=1 and (code is null or code='')"),"archived":cnt("select count(*) as n from rules where active=0 and coalesce(archived_at,0)>0"),"unused_exposed":cnt("select count(*) as n from rules where active=1 and (code is null or code='') and coalesce(acks,0)=0 and coalesce(exposures,hits,0)>=5 and coalesce(enforcement_mode,'')!='negative_guardrail'"),"guardrails":cnt("select count(*) as n from rules where active=1 and coalesce(enforcement_mode,'')='negative_guardrail'")},"memories":{"active":cnt("select count(*) as n from memory where tier='profile' and coalesce(archived_at,0)=0"),"contacts":cnt("select count(*) as n from memory where tier='contact' and coalesce(archived_at,0)=0"),"archived":cnt("select count(*) as n from memory where coalesce(archived_at,0)>0")},"pending_events":cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'"),"open_decisions":open_decisions(hive,""),"archived":archived_items(hive),"index_life":index_life_config(hive),"always_on_agents":always_on_agents(hive),"spare_quota_suggestions":spare_quota,"research_backing":research_backing()})
 }
 fn item_active(hive: &Hive, itype: &str, id: i64) -> bool { id <= 0 || if itype == "memory" { hive.db.get("select 1 from memory where id=? and coalesce(archived_at,0)=0", args!(id)).is_some() } else { hive.db.get("select 1 from rules where id=? and active=1", args!(id)).is_some() } }
 fn norm_decision_title(t: &str) -> String { t.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !(w.is_empty() || matches!(*w, "rule" | "rules") || w.chars().all(|c| c.is_ascii_digit()) || (w.starts_with('r') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit())))).collect::<Vec<_>>().join(" ") }
@@ -600,5 +657,22 @@ mod tests {
         let agents = always_on_agents(&hive);
         assert_eq!((agents.as_array().unwrap().len(), agents[0]["retrospective_cursor_ms"].as_i64(), s(&agents[0]["summary"])), (3, Some(123_456), "3 friction episodes reviewed, 1 playbook updated, 1 scoped rule proposed".into()));
         assert!(backfill_pass_changes(&hive, now()).iter().any(|c| c["kind"] == "playbook") && research_backing().as_array().unwrap().iter().any(|r| s(&r["area"]).contains("Sleep-Time")));
+    }
+    #[test]
+    fn spare_quota_suggestions_gate_thresholds_and_stay_consumer_friendly() {
+        let hive = test_hive();
+        for blocked in [json!({"remaining_pct":34,"hours_to_reset":12}), json!({"remaining_pct":80,"hours_to_reset":49}), json!({"remaining_pct":80,"hours_to_reset":0}), json!({"remaining_pct":80,"hours_to_reset":-3}), json!({})] {
+            assert!(spare_quota_suggestions(&hive, &blocked).is_empty(), "expected empty for {blocked}");
+        }
+        let boundary = spare_quota_suggestions(&hive, &json!({"remaining_pct": 35, "hours_to_reset": 48}));
+        assert_eq!(boundary.iter().map(|x| s(&x["id"])).collect::<Vec<_>>(), vec!["tidy_knowledge_base", "review_upcoming_week", "reflect_recent_tasks", "personal_digital_cleanup"]);
+        let copy = boundary.iter().map(|x| format!("{} {}", s(&x["title"]), s(&x["summary"]))).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        for jargon in ["slop audit", "unit test", "pr triage", "eval harness", "pull request", "linter", " ci "] { assert!(!copy.contains(jargon), "jargon `{jargon}` in: {copy}"); }
+        let nested = json!({"providers":{"codex":{"buckets":[{"label":"Codex Primary","remaining_pct":72,"resets_at":(now()/1000)+12*3600}]}}});
+        let live = spare_quota_suggestions(&hive, &nested);
+        assert_eq!((live.len(), live[0]["remaining_pct"].as_i64(), s(&live[0]["quota_label"]), parse_iso_utc_ms("1970-01-01T00:00:00Z")), (4, Some(72), "Codex Primary".into(), Some(0)));
+        let _ = ops::put_object(&hive, &json!({"kind": "quota_snapshot", "title": "Quota", "data": nested}));
+        let rep = health_report(&hive);
+        assert_eq!((rep["spare_quota_suggestions"].as_array().unwrap().len(), rep["always_on_agents"][0]["spare_quota_suggestions"].as_array().unwrap().len()), (4, 4));
     }
 }
