@@ -1411,4 +1411,19 @@ fn external_agy_seamless_wake_aliases_cli_thread_and_builds_seed_command() {
     assert!(cmd.contains("HIVE_SESSION_OVERRIDE=\"$SID\"") && cmd.contains("HIVE_CLI_THREAD:") && cmd.contains("if [ -d '/Users/you/demo' ]") && cmd.contains("SAVED='cli-cont-99'"));
     assert_eq!(Hive::parse_cli_thread_marker("exit 0\nHIVE_CLI_THREAD:abc-123_def\n"), Some("abc-123_def".into()));
     assert_eq!(Hive::parse_cli_thread_marker("HIVE_CLI_THREAD:bad id with spaces"), None);
+    // Actually execute remote_agy_wake_cmd against a stub agy binary to verify real POSIX arg/model/env wiring.
+    let tmp = std::env::temp_dir().join(format!("hive-agy-wake-test-{}", now()));
+    let bin_dir = tmp.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let args_out = tmp.join("args.txt");
+    let stub = bin_dir.join("agy");
+    std::fs::write(&stub, format!("#!/bin/sh\nif [ \"$1\" = \"login\" ]; then exit 0; fi\nif [ \"$1\" = \"conversations\" ]; then exit 0; fi\nprintf 'OV=%s\\nARGS=%s\\n' \"$HIVE_SESSION_OVERRIDE\" \"$*\" > {}\necho '{{\"event\":\"init\",\"conversation_id\":\"stub-cli-77\"}}'\n", Hive::shell_quote(&args_out.to_string_lossy()))).unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let real_cmd = Hive::remote_agy_wake_cmd("desk-1", "", "gemini-4-neon-xhigh", &tmp.to_string_lossy(), "direct", &seed);
+    let out = std::process::Command::new("/bin/sh").env("HOME", &tmp).args(["-c", &real_cmd]).output().unwrap();
+    assert!(out.status.success(), "wake script failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(Hive::parse_cli_thread_marker(&String::from_utf8_lossy(&out.stdout)), Some("stub-cli-77".into()));
+    let rec = std::fs::read_to_string(&args_out).unwrap();
+    assert!(rec.contains("OV=desk-1") && rec.contains("--model gemini-4-neon-xhigh") && !rec.contains("--model --output-format"), "bad stub args: {rec}");
+    std::fs::remove_dir_all(&tmp).ok();
 }
