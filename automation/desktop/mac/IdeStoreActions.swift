@@ -461,6 +461,13 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
+    private func tryDeliverToAntigravityDesktop(taskId: Int, text: String) async -> Bool {
+        guard let t = tasks.first(where: { $0.id == taskId }), t.agentName.hasPrefix("antigravity:") else { return false }
+        let agent = t.agentName, title = tasks.first(where: { $0.agentName == agent && $0.mode == "external" })?.title ?? t.title
+        let ok = await Task.detached(priority: .userInitiated) { AntigravityBridge.deliverPrompt(agentName: agent, text: text, fallbackTitle: title) }.value
+        if ok { flash("Sent directly to Antigravity Desktop") }
+        return ok
+    }
     func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = []) async -> Bool {
         if page == .coach {
             return await sendToCoach(draft, files: files)
@@ -526,7 +533,12 @@ extension IdeStore {
             let reqEff = eff == "default" ? "" : eff
             let ok: Any?
             if let cid = (clarifyTaskId ?? tid), cid > 0, let option {
-                ok = await api("POST", "/api/tasks/\(cid)/clarify", body: ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId], timeout: 30, idempotent: true)
+                var cb: [String: Any] = ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId]
+                let ch = option.label.trimmingCharacters(in: .whitespacesAndNewlines), det = option.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                var reply = det.isEmpty ? "Clarification selected: \(ch)" : "Clarification selected: \(ch) — \(det)"
+                if !text.isEmpty && text.caseInsensitiveCompare(ch) != .orderedSame { reply += "\nAdditional owner note: \(text)" }
+                if !queue, await tryDeliverToAntigravityDesktop(taskId: cid, text: reply) { cb["delivery"] = "desktop_ui" }
+                ok = await api("POST", "/api/tasks/\(cid)/clarify", body: cb, timeout: 30, idempotent: true)
             } else if let tid {
                 let fus = replyTargets
                 let fuId = followUpIds.first ?? fus.first?.id ?? 0
@@ -541,6 +553,8 @@ extension IdeStore {
                     }
                     clearFollowUp()
                 }
+                let deliverText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(msgText)" : msgText
+                if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText) { mb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30, idempotent: true)
                 if let resp = ok as? [String: Any], let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid {
                     queuedMessages = qarr.map(QueuedMessageItem.init)
