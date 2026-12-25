@@ -46,7 +46,7 @@ pub(super) fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Ma
 }
 pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
     let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" "); if clean.is_empty() { return; }
-    mutate(p, session, |s, _| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
+    mutate(p, session, |s, _| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); s.remove("parallel_nudged"); s.remove("spawned_subagent"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
 }
 pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); }); } }
 pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
@@ -163,6 +163,24 @@ pub fn offline_open(p: &Path, session: &str) -> String { str_list(&read_doc(p)["
 pub fn set_flag(p: &Path, session: &str, key: &str) { set_flag_val(p, session, key, true); }
 pub fn set_flag_val(p: &Path, session: &str, key: &str, val: bool) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert(key.into(), json!(val)); }); } }
 pub fn has_flag(p: &Path, session: &str, key: &str) -> bool { !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)][key] == true }
+pub fn independent_open_tasks(tasks: &[Value]) -> Vec<(i64, String)> {
+    tasks.iter().filter(|t| t["assignee"].as_str() != Some("owner") && !matches!(t["status"].as_str(), Some("needs" | "waiting_on")) && t["blocked_by"].as_array().is_none_or(|b| b.is_empty()))
+        .map(|t| (t["id"].as_i64().unwrap_or(0), cap_chars(&t["title"].as_str().unwrap_or("").trim().replace('\n', " "), 90)))
+        .filter(|(id, title)| *id > 0 || !title.is_empty()).collect()
+}
+pub fn parallel_subagent_gate(p: &Path, session: &str, tool: &str, tasks: &[Value]) -> Option<String> {
+    if session.trim().is_empty() || has_flag(p, session, "spawned_subagent") || has_flag(p, session, "parallel_nudged") || is_waiting_bg(p, session) { return None; }
+    let indep = independent_open_tasks(tasks);
+    if indep.len() < 2 { return None; }
+    set_flag(p, session, "parallel_nudged");
+    let list = indep.iter().take(4).map(|(id, t)| if *id > 0 { format!("#{id} {t}") } else { t.clone() }).collect::<Vec<_>>().join("; ");
+    Some(format!("Parallel subagent gate: {} independent open tasks are queued with zero subagents launched yet ({list}). Launch parallel subagents right now via `invoke_subagent` (one per independent task/workstream) instead of serializing them in one thread — or retry `{tool}` only if these tasks share files/state and must run sequentially.", indep.len()))
+}
+pub fn live_inbox_steer_header(msgs: &[&str]) -> Option<&'static str> {
+    if msgs.iter().any(|t| t.starts_with("From owner")) { Some("Live message from the owner via Hive Desktop") }
+    else if msgs.iter().any(|t| t.starts_with("From ")) { Some("Live Hive A2A message") }
+    else { None }
+}
 
 fn approval_key(h: &str) -> String { format!("approval:{}", h.trim()) }
 pub fn pending_approval(p: &Path, session: &str, hash: &str) -> Option<String> {
@@ -319,6 +337,13 @@ mod tests {
         set_pending_prompt(&clr, "s1", "Check out this link"); assert!(pending_prompt(&clr, "s1").is_none());
         set_pending_prompt(&clr, "s1", "Now ship the bridge fix"); assert!(pending_prompt(&clr, "s1").is_some());
         mark_prompt_cleared(&clr, "s1", "Pre-tracked ask"); set_pending_prompt(&clr, "s1", "Pre-tracked ask"); assert!(pending_prompt(&clr, "s1").is_none());
+        let two = vec![json!({"id":10,"status":"working","title":"Stripe KRW"}), json!({"id":11,"status":"working","title":"Cloudflare analytics"}), json!({"id":12,"status":"working","assignee":"owner","title":"Human task"}), json!({"id":13,"status":"waiting_on","title":"Dep task"})];
+        assert_eq!(independent_open_tasks(&two).len(), 2);
+        let msg = parallel_subagent_gate(&clr, "p1", "browser_open", &two).unwrap();
+        assert!(msg.contains("2 independent open tasks") && msg.contains("#10 Stripe KRW") && msg.contains("#11 Cloudflare analytics"));
+        assert!(parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_none(), "one-shot retry must not loop");
+        set_flag_val(&clr, "p1", "parallel_nudged", false); set_flag(&clr, "p1", "spawned_subagent");
+        assert!(parallel_subagent_gate(&clr, "p1", "browser_open", &two).is_none(), "launching a subagent satisfies parallel gate");
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }
 }

@@ -388,7 +388,7 @@ pub mod hook {
         let tl = open_task_lines(tasks);
         if tl.is_empty() { return; }
         *out += &format!("Open Hive Tasks for this session (finish all via `end_tasks`):\n{tl}\n");
-        let indep = tasks.iter().filter(|t| t["assignee"].as_str() != Some("owner") && !matches!(t["status"].as_str(), Some("needs" | "waiting_on")) && t["blocked_by"].as_array().is_none_or(|b| b.is_empty())).count();
+        let indep = hook_state::independent_open_tasks(tasks).len();
         if indep >= 2 { *out += &format!("PARALLEL EXECUTION DIRECTIVE: {indep} independent tasks are open — immediately launch parallel subagents on disjoint files/scopes right now instead of working sequentially; only serialize tasks that share files or depend on each other.\n"); }
     }
     fn open_task_lines(rows: &[Value]) -> String {
@@ -636,10 +636,10 @@ pub mod hook {
                 if agy {
                     if let Ok(r) = hive("GET", &inbox_url(session, true, "peek=1"), None) {
                         let msgs = inbox_texts(&r);
-                        if msgs.iter().any(|t| t.starts_with("From owner")) {
+                        if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
                             let consumed: Vec<String> = hive("GET", &inbox_url(session, true, ""), None).ok().map(|c| inbox_texts(&c).into_iter().map(String::from).collect()).unwrap_or_default();
                             let delivered = if consumed.is_empty() { msgs.into_iter().map(String::from).collect() } else { consumed };
-                            return Some(deny_pretool(true, format!("Live message from the owner via Hive Desktop — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
+                            return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
                 } else if let Ok(r) = hive("GET", &inbox_url(session, false, ""), None) {
@@ -653,7 +653,7 @@ pub mod hook {
             let inner = inner_mcp_tool(e, &tname);
             if !delegated && (task_tracking_call(e, &tname).is_some() || inner.ends_with("set_project_workspace")) {
                 let (quotes, exp_folder) = extract_task_meta(e);
-                if let Some(prepay) = task_tracking_call(e, &tname) { hook_state::mark_task_recorded_with(&state_path, prompt_sid, prepay, &quotes); }
+                if let Some(prepay) = task_tracking_call(e, &tname) { hook_state::mark_task_recorded_with(&state_path, prompt_sid, prepay, &quotes); hook_state::set_flag_val(&state_path, session, "parallel_nudged", false); }
                 if !exp_folder.is_empty() && exp_folder != folder && (Path::new(&exp_folder).is_dir() || !Path::new(&folder).is_dir()) {
                     hook_state::set_session_folder(&state_path, session, &exp_folder);
                     if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &exp_folder, session); }
@@ -714,7 +714,9 @@ pub mod hook {
                 }
             }
             if !delegated {
-                if matches!(tname.rsplit("__").next().unwrap_or(&tname), "invoke_subagent" | "run_workflow" | "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(&state_path, session); }
+                let bt = norm_tool_base(e, &tname);
+                if matches!(bt.as_str(), "invoke_subagent" | "run_workflow" | "spawn_subagent" | "spawn_agent" | "agent" | "swarm" | "schedule" | "swarm_wait") { hook_state::mark_waiting_bg(&state_path, session); if !matches!(bt.as_str(), "schedule" | "swarm_wait") { hook_state::set_flag(&state_path, session, "spawned_subagent"); } }
+                else if !can_run_before_add_tasks(e, &tname) && (is_work_tool(e, &tname, is_edit) || bt.starts_with("browser_")) { let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)); if let Some(reason) = hook_state::parallel_subagent_gate(&state_path, session, &bt, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); } }
                 observe_subagent_tool(hive, session, e, &tname, false);
             }
             if !agy {
@@ -1359,6 +1361,8 @@ pub mod hook {
             calls.borrow_mut().clear();
             let denied = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-steer","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"b.rs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
             assert!(denied["decision"] == "deny" && denied["reason"].as_str().unwrap().contains("Switch approach now") && inbox.borrow().is_empty() && calls.borrow().iter().any(|p| p.contains("peek=1")) && calls.borrow().iter().any(|p| p.starts_with("/api/inbox?") && !p.contains("peek=1")));
+            *inbox.borrow_mut() = vec![json!({"id":21,"text":"From worker #1 about task #5: Enable multi-subagents now"})];
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-a2a","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"b.rs"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Live Hive A2A message"));
             let old_msgs = std::cell::RefCell::new(vec![json!({"id":3,"text":"From owner about task #9: Stop deploy"})]);
             let old_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages": std::mem::take(&mut *old_msgs.borrow_mut()), "tasks": []}) } else { json!([]) });
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-legacy","workspacePaths":[&dir_s],"toolCall":{"name":"read_file","args":{"Path":"c.rs"}}}), "antigravity", "PreToolUse", &old_hive, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Stop deploy"));
