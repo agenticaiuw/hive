@@ -649,9 +649,9 @@ pub fn is_needs_error_row(row: &Value) -> bool {
 
 fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
     raw.as_array().into_iter().flatten().filter_map(|o| {
-        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) { return Some(json!({"label": short(txt, 120), "detail": "", "recommended": false})); }
+        if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) { return Some(json!({"label": short(txt, 180), "detail": "", "recommended": false})); }
         let lbl = s(&o["label"]);
-        (!lbl.trim().is_empty()).then(|| json!({"label": short(lbl.trim(), 120), "detail": short(s(&o["detail"]).trim(), 220), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
+        (!lbl.trim().is_empty()).then(|| json!({"label": short(lbl.trim(), 180), "detail": short(s(&o["detail"]).trim(), 600), "recommended": o["recommended"] == true, "preference_key": s(&o["preference_key"]).trim(), "preference_value": s(&o["preference_value"]).trim()}))
     }).take(5).collect()
 }
 
