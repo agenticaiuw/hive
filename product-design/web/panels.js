@@ -363,7 +363,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], replyTar
   const estPart = estMins > 0 ? `Est ${fmtDur(estMins * 60)}` : '';
   const actPart = isDone && startedAt > 0 && completedAt >= startedAt
     ? `Took ${fmtDur((completedAt - startedAt) / 1000)}`
-    : inspected.status === 'working' && startedAt > 0
+    : !isDone && inspected.status !== 'dropped' && startedAt > 0
       ? `Elapsed ${fmtDur(Math.max(0, (now || Date.now()) - startedAt) / 1000)}`
       : '';
   const timingText = estPart && actPart ? `${estPart} / ${actPart}` : (actPart || estPart);

@@ -236,7 +236,8 @@ public sealed partial class MainWindow {
             content.Children.Add(detBox);
         }
         var input = Edit(13);
-        var steer = DockPair(Pill("Send", () => send("comment")), Dock.Right, Field(input, "Add a comment or steer…", 32));
+        DockPanel steer = null!;
+        steer = DockPair(Pill("Send", () => send("comment")), Dock.Right, Field(input, "Add a comment or steer…", 32));
         steer.Margin = new(0, 8, 0, 0);
         steer.Visibility = Visibility.Collapsed;
         async Task send(string action, bool alwaysAllow = false) {

@@ -149,10 +149,11 @@ struct TaskItem: Identifiable, Equatable {
     func timingBadge(nowMs: Int64) -> String {
         let est = estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : ""
         let actual: String = {
-            if status == "done", startedAt > 0, completedAt >= startedAt {
-                return "Took \(Self.formatDuration((completedAt - startedAt) / 1000))"
+            if status == "done", startedAt > 0 {
+                let end = completedAt >= startedAt ? completedAt : (updated >= startedAt ? updated : 0)
+                if end >= startedAt { return "Took \(Self.formatDuration((end - startedAt) / 1000))" }
             }
-            if status == "working", startedAt > 0 {
+            if status != "done" && status != "dropped", startedAt > 0 {
                 let elapsed = max(0, nowMs - startedAt) / 1000
                 return "Elapsed \(Self.formatDuration(elapsed))"
             }

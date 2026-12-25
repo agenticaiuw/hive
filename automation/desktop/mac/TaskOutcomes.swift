@@ -617,12 +617,12 @@ struct TaskOutcomeWorkspaceView: View {
                     HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 10.5, weight: .medium)); Text(statusText).font(inter(11.5, .semibold)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
                 } else { Tag(text: statusText, color: statusColor, fill: statusFill).fixedSize() }
-                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5)).foregroundStyle(Ink.faint) }
                 let timing = item.timingBadge(nowMs: s.now)
                 if !timing.isEmpty {
-                    Text(timing).font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                    Text(timing).font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.muted)
                         .padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
                 }
+                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint) }
                 Spacer(minLength: 8)
                 Button { s.speakTaskOutcome(item) } label: {
                     HStack(spacing: 5) {

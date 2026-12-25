@@ -25,6 +25,20 @@ fn recent_ratios(hive: &Hive, project: &str) -> Vec<f64> {
 }
 fn hint_for(n: usize, med: f64) -> String { if n < 3 { String::new() } else if med >= 1.15 { format!("Recent tasks averaged {med:.2}x estimated duration — scale estimates up accordingly.") } else if med <= 0.85 { format!("Recent tasks averaged {med:.2}x estimated duration — tighten estimates accordingly.") } else { format!("Recent tasks averaged {med:.2}x estimated duration — current estimation pace is well calibrated.") } }
 
+/// Returns the project's recent 30-day median completed task duration (clamped 3..=120 mins),
+/// falling back to the global 30-day median, or 10 mins when no completed history exists.
+pub fn default_estimate_mins(hive: &Hive, project: &str) -> i64 {
+    let (proj, mut all_d, mut proj_d) = (project.trim(), Vec::new(), Vec::new());
+    for r in hive.db.all("select coalesce(project,'') as p,coalesce(started_at,0) as s,coalesce(completed_at,0) as c from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(started_at,0)>0 and coalesce(completed_at,0)>coalesce(started_at,0) and coalesce(completed_at,0)>=? order by completed_at desc limit 1000", args!(now().saturating_sub(30 * DAY_MS))) {
+        let mins = (r["c"].as_i64().unwrap_or(0) - r["s"].as_i64().unwrap_or(0)) as f64 / 60_000.0;
+        if mins > 0.0 {
+            all_d.push(mins);
+            if !proj.is_empty() && s(&r["p"]).trim().eq_ignore_ascii_case(proj) { proj_d.push(mins); }
+        }
+    }
+    let pick = if !proj_d.is_empty() { &proj_d } else { &all_d };
+    if pick.is_empty() { 10 } else { (median(pick).round() as i64).clamp(3, 120) }
+}
 /// Applies project (or global fallback) median ratio when >= 3 samples exist, clamped to [0.5x, 3.0x] and >= 1 min.
 pub fn calibrate_estimate_mins(hive: &Hive, project: &str, raw_est_mins: i64) -> i64 { if raw_est_mins <= 0 { return 0; } let r = recent_ratios(hive, project); if r.len() < 3 { raw_est_mins } else { ((raw_est_mins as f64) * median(&r).clamp(0.5, 3.0)).round().max(1.0) as i64 } }
 /// Returns a calibration guidance hint when >= 3 completed estimated samples exist for this project or globally.
@@ -211,5 +225,48 @@ mod tests {
         let (rj, rv) = (api::handle(&h2, mk("/api/tasks/analytics")), api::handle(&h2, mk("/api/tasks/analytics/view")));
         assert_eq!((rj.status, rv.status), (200, 200));
         assert!(String::from_utf8_lossy(&rv.body).contains("hive-kit") && rv.headers.iter().any(|(k, v)| k == "Content-Security-Policy" && v.contains("default-src 'none'")));
+    }
+
+    #[test]
+    fn default_estimate_auto_fill_and_session_tasks_timing() {
+        let (hive, t0, m) = (test_hive(), now() - 2 * DAY_MS, 60_000i64);
+        assert_eq!(default_estimate_mins(&hive, "alpha-app"), 10);
+        // Ignore imported sessions, non-done rows, and >30d old history.
+        hive.db.run("insert into tasks(project,title,quote,status,started_at,completed_at,at,updated) values('alpha-app','Imp','Imported session','done',?,?,?,?)", args!(t0, t0 + 90 * m, t0, t0 + 90 * m));
+        add(&hive, ("alpha-app", "Still working", "working", "agent"), (0, t0, t0 + 50 * m), (0, "", 0));
+        add(&hive, ("alpha-app", "Old task", "done", "agent"), (0, t0 - 40 * DAY_MS, t0 - 40 * DAY_MS + 60 * m), (0, "", 0));
+        assert_eq!(default_estimate_mins(&hive, "alpha-app"), 10);
+        // Global median fallback when project has no history.
+        add(&hive, ("alpha-app", "A1", "done", "agent"), (0, t0, t0 + 20 * m), (0, "", 0));
+        add(&hive, ("alpha-app", "A2", "done", "agent"), (0, t0 + 30 * m, t0 + 70 * m), (0, "", 0));
+        add(&hive, ("alpha-app", "A3", "done", "agent"), (0, t0 + 80 * m, t0 + 110 * m), (0, "", 0));
+        assert_eq!((default_estimate_mins(&hive, "alpha-app"), default_estimate_mins(&hive, "beta-app"), default_estimate_mins(&hive, "")), (30, 30, 30));
+        // Project median overrides global median (case-insensitive); clamp to 3..=120 mins.
+        add(&hive, ("beta-app", "B1", "done", "agent"), (0, t0, t0 + 14 * m), (0, "", 0));
+        add(&hive, ("beta-app", "B2", "done", "agent"), (0, t0 + 20 * m, t0 + 38 * m), (0, "", 0));
+        assert_eq!((default_estimate_mins(&hive, "beta-app"), default_estimate_mins(&hive, "BETA-APP"), default_estimate_mins(&hive, "gamma-app")), (16, 16, 20));
+        add(&hive, ("fast-svc", "F1", "done", "agent"), (0, t0, t0 + 30_000), (0, "", 0));
+        add(&hive, ("huge-svc", "H1", "done", "agent"), (0, t0, t0 + 240 * m), (0, "", 0));
+        assert_eq!((default_estimate_mins(&hive, "fast-svc"), default_estimate_mins(&hive, "huge-svc")), (3, 120));
+        // add_tasks auto-fills omitted estimated_mins and never stores 0.
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','external','antigravity:sess-timing','working',?,?)", args!(now(), now()));
+        let ptid = hive.db.run("insert into tasks(project,title,status,agent_id,mode,at,updated) values('beta-app','Session','working',?,'worker',?,?)", args!(aid, now(), now()));
+        let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"No est task"}]}), aid, ptid).unwrap())).unwrap();
+        let ck_id = added["tasks"][0]["id"].as_i64().unwrap();
+        assert_eq!((added["tasks"][0]["estimated_mins"].as_i64(), added["tasks"][0].get("raw_estimated_mins")), (Some(16), None));
+        assert_eq!(hive.db.get("select estimated_mins from tasks where id=?", args!(ck_id)).unwrap()["estimated_mins"].as_i64(), Some(16));
+        // add_task auto-fills omitted estimated_mins (except Imported session) and honors explicit estimates.
+        let auto_tid = hive.add_task(0, &json!({"title":"Auto est task","project":"beta-app","mode":"external","agent":"antigravity:sess-timing"}));
+        let exp_tid = hive.add_task(0, &json!({"title":"Explicit est task","project":"beta-app","estimated_mins":25}));
+        let imp_tid = hive.add_task(0, &json!({"title":"Imported","quote":"Imported session","project":"beta-app"}));
+        assert_eq!(hive.db.get("select estimated_mins from tasks where id=?", args!(auto_tid)).unwrap()["estimated_mins"].as_i64(), Some(16));
+        assert_eq!(hive.db.get("select estimated_mins from tasks where id=?", args!(exp_tid)).unwrap()["estimated_mins"].as_i64(), Some(25));
+        assert_eq!(hive.db.get("select estimated_mins from tasks where id=?", args!(imp_tid)).unwrap()["estimated_mins"].as_i64(), Some(0));
+        // ops::session_tasks returns estimated_mins, started_at, completed_at.
+        let done_ts = now();
+        hive.db.run("update tasks set status='done', started_at=?, completed_at=? where id=?", args!(done_ts - 5 * m, done_ts, auto_tid));
+        let st_rows = crate::ops::session_tasks(&hive, "sess-timing", false);
+        let row = st_rows.iter().find(|r| r["id"].as_i64() == Some(auto_tid)).expect("missing session task");
+        assert_eq!((row["estimated_mins"].as_i64(), row["started_at"].as_i64(), row["completed_at"].as_i64()), (Some(16), Some(done_ts - 5 * m), Some(done_ts)));
     }
 }

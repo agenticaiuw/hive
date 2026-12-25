@@ -858,7 +858,7 @@ impl Hive {
                 if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
                 let active_kids = self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?", args!(task)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 if active_kids >= 6 { return Err("Max 6 concurrent active subagents per session; wait for one to finish first.".into()); }
-                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task});
+                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"]});
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 let started = self.start_direct_session(&req)?;
                 return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
@@ -870,14 +870,10 @@ impl Hive {
                 if s(&a["action"]).trim() == "list" {
                     return Ok(json!(serde_json::to_string(&ops::list_sessions_for(self, task, agent)).unwrap_or_default()));
                 }
-                return ops::handoff(
-                    self,
-                    actor,
-                    a["task"].as_i64().ok_or("give the task id")?,
-                    &s(&a["kind"]),
-                    &s(&a["text"]),
-                )
-                .map(|m| json!(m))
+                let to_tid = a["task"].as_i64().ok_or("give the task id")?;
+                let res = ops::handoff(self, actor, to_tid, &s(&a["kind"]), &s(&a["text"])).map(|m| json!(m))?;
+                if let Some(em) = a["estimated_mins"].as_i64().filter(|&n| n > 0) { self.db.run("update tasks set estimated_mins=? where id=?", args!(em.clamp(1, 10_080), to_tid)); }
+                return Ok(res);
             }
             "ui" => {
                 let target_tid = a["task"].as_i64().filter(|&n| n > 0).unwrap_or(task);
@@ -1006,7 +1002,7 @@ impl Hive {
                     } else { 0 };
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
                     let raw_est = spec["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080);
-                    let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { 0 };
+                    let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
                         else if !auto_deps.is_empty() || (!writes.is_empty() && unmet_dep) { "waiting_on" }
@@ -1033,7 +1029,7 @@ impl Hive {
                         active_fps.retain(|(id, _)| *id != old_id);
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": init_status, "assignee": assignee});
-                    if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); if est_mins != raw_est { entry["raw_estimated_mins"] = json!(raw_est); } }
+                    if est_mins > 0 { entry["estimated_mins"] = json!(est_mins); if raw_est > 0 && est_mins != raw_est { entry["raw_estimated_mins"] = json!(raw_est); } }
                     if due_at > 0 { entry["due_at"] = json!(due_at); }
                     if !dep_ids.is_empty() { entry["depends_on"] = json!(dep_ids); }
                     if !writes.is_empty() { entry["writes"] = json!(writes); }
@@ -1462,7 +1458,7 @@ impl Hive {
     pub(crate) fn launch_agent_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
         let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
         if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for launch_agent.".into()); }
-        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "folder": s(&a["folder"]), "project": s(&a["project"])});
+        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "folder": s(&a["folder"]), "project": s(&a["project"]), "estimated_mins": a["estimated_mins"]});
         for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
         if a["nodes"].as_array().is_some_and(|v| !v.is_empty()) { req["nodes"] = a["nodes"].clone(); }
         if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
@@ -1480,7 +1476,7 @@ impl Hive {
         if run_at_ms <= now_ms && delay <= 0 {
             return Err("Give a future run_at (ISO-8601 with timezone or +30m/+2h/+1d) or delay_minutes > 0.".into());
         }
-        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "run_at": a["run_at"], "delay_minutes": delay, "repeat_every_mins": a["repeat_every_mins"].as_i64().unwrap_or(0), "approved_draft": a["approved_draft"].as_bool().unwrap_or(false), "folder": s(&a["folder"]), "project": s(&a["project"])});
+        let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "run_at": a["run_at"], "delay_minutes": delay, "repeat_every_mins": a["repeat_every_mins"].as_i64().unwrap_or(0), "approved_draft": a["approved_draft"].as_bool().unwrap_or(false), "folder": s(&a["folder"]), "project": s(&a["project"]), "estimated_mins": a["estimated_mins"]});
         self.inherit_origin_model(&mut req, origin_task);
         let started = self.start_direct_session(&req)?;
         Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "run_at": started["run_at"], "delay_minutes": started["delay_minutes"], "repeat_every_mins": started["repeat_every_mins"]}).to_string())
