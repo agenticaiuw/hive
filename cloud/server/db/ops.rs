@@ -318,13 +318,13 @@ pub fn session_args(session: &str) -> (&str, &str) { let raw = session.trim(); (
 pub fn resolve_session_agent(hive: &Hive, session: &str) -> Option<(i64, i64)> {
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return None; }
-    let sql = format!("select a.id, a.task_id from agents a where a.kind='claude' and {SESSION_NAME_SQL} order by a.id desc limit 1");
+    let sql = format!("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status in ('working','open','needs') order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1), 0) as task_id from agents a where a.kind='claude' and {SESSION_NAME_SQL} order by a.id desc limit 1");
     hive.db.get(&sql, args!(raw, bare)).and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
 }
 pub fn resolve_active_session_task(hive: &Hive, session: &str) -> Option<(i64, i64)> {
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return None; }
-    let sql = format!("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where {SESSION_NAME_SQL} and t.status in ('working','open','idle') order by t.updated desc, t.id desc limit 1");
+    let sql = format!("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id where {SESSION_NAME_SQL} and t.status in ('working','open','needs') order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1");
     hive.db.get(&sql, args!(raw, bare)).map(|r| (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0)))
 }
 pub fn enrich_task_deps(hive: &Hive, row: &mut Value) {

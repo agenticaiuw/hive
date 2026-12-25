@@ -76,7 +76,8 @@ impl Hive {
             return Err(format!("'{name}' is not an exposed device tool. Call device(action=\"list\") to see available browser/mac/phone/windows tools."));
         }
         let sname = if session.trim().is_empty() { "external:mcp" } else { session.trim() };
-        let (aid, tid) = ops::resolve_session_agent(self, sname)
+        let (aid, tid) = ops::resolve_active_session_task(self, sname).map(|(t, a)| (a, t))
+            .or_else(|| ops::resolve_session_agent(self, sname))
             .unwrap_or_else(|| (self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'idle',?,?)", args!(sname, now(), now())), 0));
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
         let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
@@ -1124,7 +1125,7 @@ impl Hive {
                             args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, ts, tid),
                         );
                         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
-                        self.close_agent_tabs(tid);
+                        if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
                         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
                             crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
                         }
@@ -1214,13 +1215,22 @@ impl Hive {
                 if tool.is_empty() { return (if kind == "card" { crate::vm::type_card_field(&site, &field) } else { crate::vm::type_password(&site, &user) }).map(|m| json!(m)); }
                 let target = match tool.as_str() { "browser_type" => "browser_type_password", "mac_input" => "mac_type_password", "windows_input" => "windows_type_password", _ => return Err("tool must be browser_type, mac_input, or windows_input".into()) };
                 let mut args = if a["args"].is_object() { a["args"].clone() } else { serde_json::from_str::<Value>(&s(&a["args"])).ok().filter(Value::is_object).unwrap_or(json!({})) };
+                if args["browser"].is_null() && !s(&a["browser"]).is_empty() { args["browser"] = a["browser"].clone(); }
                 for (k, v) in [("kind", kind), ("site", &site), ("username", &user), ("field", &field)] { args[k] = json!(v); }
                 let r = self.tool_inner_opts(target, &args, agent, task, check_node)?;
-                return Ok(if r["error"].is_null() {
-                    let base = format!("Typed saved {kind} for {} with {tool}.", if site.is_empty() { "default" } else { &site });
-                    let detail = s(&r["text"]);
-                    json!(if detail.is_empty() || detail == "Typed password." { base } else { format!("{base} {detail}") })
-                } else { r });
+                if !r["error"].is_null() { return Err(r["error"].as_str().map(String::from).unwrap_or_else(|| r["error"].to_string())); }
+                let detail = if r.is_string() { s(&r) } else { s(&r["text"]) };
+                let (trimmed, head) = (detail.trim(), detail.trim().lines().next().unwrap_or("").trim());
+                if trimmed.is_empty() || head.eq_ignore_ascii_case("null") || head.eq_ignore_ascii_case("undefined") {
+                    if tool == "browser_type" && kind == "login" && !site.is_empty() {
+                        if let Some(u) = args["tab"].as_i64().filter(|&t| t > 0).and_then(|t| { let g = self.ui_elements.lock().unwrap(); g.get(&format!("browser:{}:{t}", s(&args["browser"]).trim())).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{t}"))).map(|(_, v)| v)).map(|v| v.0.clone()) }).filter(|u| !u.is_empty() && !crate::cred::host_matches(u, &site)) {
+                            return Err(format!("Refused to type saved password for {} on tab host {}: host mismatch (the tab is not on the requested login site).", crate::memory::normalize_host(&site), crate::memory::normalize_host(&u)));
+                        }
+                    }
+                    return Err(format!("Failed to type saved {kind} for {} with {tool}: inner tool returned an empty/null result.", if site.is_empty() { "default" } else { &site }));
+                }
+                let base = format!("Typed saved {kind} for {} with {tool}.", if site.is_empty() { "default" } else { &site });
+                return Ok(json!(if trimmed == "Typed password." { base } else { format!("{base} {trimmed}") }));
             }
             "lock" => return self.lock_files(&list(&a["files"]), agent),
             "reinstall" => { self.require_node(task, "hive")?; return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message)); }
@@ -1290,9 +1300,14 @@ impl Hive {
             }
         }
         if name == "mac_take_over" && args.is_object() { args["_dispatched_at"] = json!(now()); }
-        if name == "browser_open" && args.is_object() {
-            let lbl = self.db.get("select title from tasks where id=?", args!(task)).map(|r| short(&s(&r["title"]), 28)).unwrap_or_default();
-            if !lbl.is_empty() { args["_owner_label"] = json!(lbl); }
+        let eff_task = if name.starts_with("browser_") {
+            self.db.get("select id from tasks where id=? and status in ('working','open','needs')", args!(task)).and_then(|r| r["id"].as_i64())
+                .or_else(|| (agent > 0).then(|| self.db.get("select id from tasks where agent_id=? and status in ('working','open','needs') order by case status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, id desc limit 1", args!(agent)).and_then(|r| r["id"].as_i64())).flatten())
+                .unwrap_or(0)
+        } else { task };
+        if name.starts_with("browser_") && name != "browser_tabs" && args.is_object() {
+            if eff_task > 0 { args["_task_id"] = json!(eff_task); if name == "browser_open" { let lbl = self.db.get("select title from tasks where id=?", args!(eff_task)).map(|r| short(&s(&r["title"]), 28)).unwrap_or_default(); if !lbl.is_empty() { args["_owner_label"] = json!(lbl); } } }
+            if agent > 0 { args["_agent_id"] = json!(agent); }
         }
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
         let res = self.call_node(&node, name, &args, agent, secs);
@@ -1315,10 +1330,10 @@ impl Hive {
         if name == "browser_open" && r["error"].is_null() {
             let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
             if let Some(tid) = raw_out.strip_prefix("Tab ").and_then(|rest| rest.split(':').next()).and_then(|n| n.trim().parse::<i64>().ok()) {
-                if task > 0 && a["keep_open"] != true {
+                if eff_task > 0 && a["keep_open"] != true {
                     let entry = (s(&node["id"]), tid);
                     let mut tabs = self.agent_tabs.lock().unwrap();
-                    let list = tabs.entry(task).or_default();
+                    let list = tabs.entry(eff_task).or_default();
                     if !list.contains(&entry) { list.push(entry); }
                 }
                 let open_url = raw_out.lines().nth(1).map(str::trim).filter(|l| l.starts_with("http")).unwrap_or(&s(&a["url"])).to_string();

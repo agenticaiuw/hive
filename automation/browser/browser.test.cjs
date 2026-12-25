@@ -267,17 +267,28 @@ test('browser_type_password matches www and apex subdomains safely, rejects spoo
     const input = new FakeInput();
     const h = workerCtx({
       storage: { local: { get: async () => ({ hiveAgentTabs: [[1, { label: 'Agent' }]] }), set: async () => {} } },
-      scripting: { executeScript: async ({ func, args }) => [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { protocol: 'https:', hostname }, document: { querySelector: () => input }, HTMLInputElement: FakeInput, Event: class { constructor(type) { this.type = type; } }, InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } }, KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } } })(...args) }] },
+      scripting: {
+      executeScript: async ({ func, args }) => {
+        try { return [{ result: vm.runInNewContext(`(${func.toString()})`, { URL, location: { protocol: 'https:', hostname }, document: { querySelector: () => input }, HTMLInputElement: FakeInput, Event: class { constructor(type) { this.type = type; } }, InputEvent: class { constructor(type, opts) { this.type = type; this.data = opts?.data; } }, KeyboardEvent: class { constructor(type) { this.type = type; this.defaultPrevented = false; } } })(...args) }]; }
+        catch { return [{ result: null }]; } // Chrome & Safari swallow uncaught exceptions inside executeScript as result: null
+      },
+    },
     }).RUN;
     const msg = await h.browser_type_password({ tab: 1, i: 3, site, password: 's3cr3t', enter });
     return { msg, value: input.value, submitted, events };
   };
   const ok1 = await runPw('accounts.google.com', 'google.com', true);
+  assert.equal(ok1.msg, 'Filled the saved password.');
   assert.equal(ok1.value, 's3cr3t'); assert.equal(ok1.submitted, true); assert.ok(ok1.events.includes('input') && ok1.events.includes('change'));
   assert.equal((await runPw('www.github.com', 'github.com')).value, 's3cr3t');
-  for (const [host, site] of [['evilgoogle.com', 'google.com'], ['bank.co.uk', 'co.uk'], ['evil.login.example.com', 'login.example.com'], ['example.com', 'login.example.com']]) {
-    await assert.rejects(() => runPw(host, site), /not on the requested login site/);
+  for (const [host, site] of [['evilgoogle.com', 'google.com'], ['bank.co.uk', 'co.uk'], ['evil.login.example.com', 'login.example.com'], ['example.com', 'login.example.com'], ['other.example', 'social.example'], ['news.portal.example', 'account.portal.example']]) {
+    await assert.rejects(() => runPw(host, site), (err) => /Refused to type saved password for .* on tab host .*: host mismatch/.test(err.message) && err.message.includes(host) && err.message.includes(site) && /not on the requested login site/.test(err.message));
   }
+  const hNull = workerCtx({
+    storage: { local: { get: async () => ({ hiveAgentTabs: [[1, { label: 'Agent' }]] }), set: async () => {} } },
+    scripting: { executeScript: async () => [{ result: null }] },
+  }).RUN;
+  await assert.rejects(() => hNull.browser_type_password({ tab: 1, i: 3, site: 'social.example', password: 's3cr3t', enter: false }), /Refused to type saved password for social\.example: browser script returned no result/);
 });
 
 test('popup composer embeds Image 1 chips inline in #text and persists/restores drafts safely across close, failure, and in-flight typing', async () => {
@@ -402,7 +413,7 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   }
   const inTabCalls = [], runJsCalls = [];
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
     {
       api, ...hivePageFns,
       chrome: {
@@ -594,8 +605,9 @@ test('agent tabs reuse same-origin/capped tabs, track child tabs, re-badge on ta
   const t0 = Date.now();
   const c1 = await h.ctx.reapAgentTabs({}, { now: t0 + 15_000, force: true, fetchWorking: async () => [{ id: 42, title: 'Safari Web & Cloud Delta Sweep', status: 'working' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
   assert.deepEqual(plain(c1), []); assert.equal(h.ctx.agentTabs.get(labelOnlyId).taskId, 77);
-  // 6. Task 42 finishes (done/needs/failed/dropped) -> closes tab 200 & child 205, releases keepOpen (202) cleanly without closing, keeps takenOver (201) and active task 77 (203).
-  const c2 = await h.ctx.reapAgentTabs({}, { now: t0 + 30_000, force: true, fetchWorking: async () => [{ id: 42, status: 'needs' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
+  // 6. Task 42 pausing in needs keeps tabs alive; once done -> closes tab 200 & child 205, releases keepOpen (202) cleanly without closing, keeps takenOver (201) and active task 77 (203).
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: t0 + 25_000, force: true, fetchWorking: async () => [{ id: 42, status: 'needs' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] })), []);
+  const c2 = await h.ctx.reapAgentTabs({}, { now: t0 + 30_000, force: true, fetchWorking: async () => [{ id: 42, status: 'done' }, { id: 77, title: 'Grant Scout Daily Run', status: 'working' }] });
   assert.deepEqual(plain(c2).sort((a, b) => a - b), [200, 205]); assert.ok(h.tabs.has(discordId) && h.tabs.has(keepId) && h.tabs.has(labelOnlyId));
   assert.ok(h.scriptCalls.some((c) => c.target?.tabId === keepId && c.func?.name === 'unbadgeAgentPage'), 'finishing a task must unbadge keep_open tabs');
   // 7. Safari restart simulation: fresh worker recovers tabs from local storage (no session storage), browser_read refreshes lastUsedAt, then >3m idle TTL reaps 203!
@@ -720,8 +732,9 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   await fs.listeners.created(fs.tabs.get(205));
   assert.deepEqual(plain(fs.moved[fs.moved.length - 1]), [205, { index: -1 }]);
   assert.equal(fs.ctx.agentTabs.get(205).grouped, false);
-  // Task completes -> reapAgentTabs closes all agent tabs cleanly with zero window removals.
-  const reaped = await fs.ctx.reapAgentTabs({}, { force: true, fetchWorking: async () => [] });
+  // Grace window protects fresh tabs (<5s) even if active task list is empty; once past grace window & task done -> closes all agent tabs cleanly with zero window removals.
+  assert.deepEqual(plain(await fs.ctx.reapAgentTabs({}, { now: Date.now() + 1_000, force: true, fetchWorking: async () => [] })), []);
+  const reaped = await fs.ctx.reapAgentTabs({}, { now: Date.now() + fs.ctx.REAP_GRACE_MS + 1_000, force: true, fetchWorking: async () => [] });
   assert.deepEqual(plain(reaped).sort((a, b) => a - b), [200, 201, 205]);
   assert.deepEqual([fs.winCreated.length, fs.winRemoved.length], [0, 0]);
   assert.ok(fs.tabs.has(101) && fs.tabs.has(102));
@@ -1030,4 +1043,19 @@ test('CSP-proof agent-icon.png favicon works across strict-CSP sites & Safari, f
   vm.runInNewContext(`(${h.ctx.badgeAgentPage.toString()})('Fallback', 201, false, '')`, { window: {}, document: p2.doc, chrome: {} });
   const fav2 = p2.doc.getElementById('__hive_agent_favicon');
   assert.deepEqual([fav2?.getAttribute('rel'), fav2?.getAttribute('type'), fav2?.getAttribute('href')], ['icon', 'image/svg+xml', h.ctx.HIVE_FAVICON_HREF]);
+});
+
+test('reapAgentTabs preserves tabs while owning agent has any active (working/open/needs) task, rebinds off done task, and honors <5s grace window', async () => {
+  const h = makeAgentTabHarness({ hasSession: false });
+  await h.ctx.RUN.browser_open({ url: 'https://app.example/feed', tab: 0, _owner_label: 'Old Done Task', _task_id: 2612, _agent_id: 9 });
+  const t0 = Date.now();
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: t0 + 30_000, force: true, fetchWorking: async () => [{ id: 2578, agent_id: 9, status: 'working' }, { id: 2612, agent_id: 9, status: 'done' }] })), []);
+  assert.equal(h.ctx.agentTabs.get(200).taskId, 2578);
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: t0 + 45_000, force: true, fetchWorking: async () => [{ id: 2578, agent_id: 9, status: 'needs' }] })), []);
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: t0 + 60_000, force: true, fetchWorking: async () => [{ id: 2578, agent_id: 9, status: 'open' }] })), []);
+  await h.ctx.RUN.browser_read({ tab: 200 });
+  const touchAt = h.ctx.agentTabs.get(200).lastUsedAt;
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: touchAt + h.ctx.REAP_GRACE_MS - 500, force: true, fetchWorking: async () => [] })), []);
+  assert.deepEqual(plain(await h.ctx.reapAgentTabs({}, { now: touchAt + h.ctx.REAP_GRACE_MS + 500, force: true, fetchWorking: async () => [{ id: 2578, agent_id: 9, status: 'done' }] })), [200]);
+  assert.equal(h.tabs.has(200), false);
 });

@@ -1289,7 +1289,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             hive.db.run("update nodes set seen=? where id=?", args!(now(), nid));
             let call = hive.wait_until(25_000, || {
                 if hive.moved_to.lock().unwrap().is_some() { return Some(json!({"_moved":true})); }
-                let c = hive.db.get("select c.id,c.tool,c.args,t.id as task,t.title from calls c left join agents a on a.id=c.agent_id left join tasks t on t.id=a.task_id where c.node=? and c.status='queued' order by c.id limit 1", args!(nid))?;
+                let c = hive.db.get("select c.id,c.tool,c.args,t.id as task,t.title from calls c left join agents a on a.id=c.agent_id left join tasks t on t.id=coalesce((select at.id from tasks at where at.agent_id=c.agent_id and at.status in ('working','open','needs') order by case at.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, at.id desc limit 1), (select at.id from tasks at where at.id=a.task_id and at.status not in ('done','dropped'))) where c.node=? and c.status='queued' order by c.id limit 1", args!(nid))?;
                 hive.db.run("update calls set status='sent' where id=?", args!(c["id"].clone())); Some(c)
             });
             if call.as_ref().is_some_and(|c| c["_moved"] == true) { return Res::new(410, "application/json", json!({"error":"Moved","moved_to":hive.moved_to.lock().unwrap().clone().unwrap_or_else(|| "auto".into())}).to_string()); }

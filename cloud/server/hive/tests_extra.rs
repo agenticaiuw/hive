@@ -950,3 +950,81 @@ fn post_restart_resume_lists_active_children_and_handoff_list_prioritizes_own_ch
     assert!(api_top4.contains(&c_work) && api_top4.contains(&c_open) && api_top4.contains(&c_queued) && api_top4.contains(&c_needs) && api_rows[0]["is_child"] == json!(true), "GET /api/sessions?task= must sort own children first: {api_top4:?}");
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn browser_open_prefers_active_task_over_newer_done_task_and_type_password_rejects_mismatch_or_null() {
+    let state = std::env::temp_dir().join(format!("hive-browser-reap-pw-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = now();
+    let btok = "b".repeat(48);
+    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,?,?,?)", args!(crate::api::hash(&btok), "browser:Safari", "browser-test", ts));
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version,meta) values('browser-test','browser','Safari','',?,?,'2.0.3','{}')",
+        args!(json!([{"name":"browser_open"},{"name":"browser_read"},{"name":"browser_type"}]).to_string(), ts));
+    // Session with older working task + newer done task (agents.task_id stuck on done task).
+    let sess = "antigravity:sess-browser-reap";
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'working',?,?)", args!(sess, ts, ts));
+    let t_open = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo','Open Task','q','[\"browser\"]','normal','open',?,?,?,'external')", args!(aid, ts - 3000, ts - 3000));
+    let t_needs = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo','Needs Task','q','[\"browser\"]','normal','needs',?,?,?,'external')", args!(aid, ts - 2000, ts - 2000));
+    let t_work = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo','Active Research','q','[\"browser\"]','normal','working',?,?,?,'external')", args!(aid, ts - 1000, ts - 1000));
+    let t_done = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,at,updated,mode) values(0,'demo','Finished Newer','q','[\"browser\"]','normal','done',?,?,?,'external')", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_done, aid));
+    // 1. Session resolvers prefer working > needs > open and never bind to done.
+    assert_eq!(ops::resolve_active_session_task(&hive, sess), Some((t_work, aid)));
+    assert_eq!(ops::resolve_session_agent(&hive, sess), Some((aid, t_work)));
+    // 2. device browser_open dispatches _task_id=t_work, _agent_id=aid, _owner_label="Active Research" (NOT t_done) and registers tab under t_work.
+    let h_bg = hive.clone();
+    let seen_open = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let seen_open_bg = seen_open.clone();
+    let j1 = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if let Some(c) = h_bg.db.get("select id, args from calls where node='browser-test' and tool='browser_open' and status='queued' order by id desc limit 1", &[]) {
+                *seen_open_bg.lock().unwrap() = serde_json::from_str(&s(&c["args"])).unwrap_or(Value::Null);
+                h_bg.db.run("update calls set status='done', result=? where id=?", args!(json!({"text":"Tab 200: Login\nhttps://other.example/login"}).to_string(), c["id"]));
+                h_bg.bump();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let (open_txt, _) = hive.call_device_tool("browser_open", &json!({"url":"https://other.example/login","tab":0}), sess).unwrap();
+    j1.join().unwrap();
+    assert!(open_txt.contains("Tab 200:"));
+    let open_args = seen_open.lock().unwrap().clone();
+    assert_eq!((open_args["_task_id"].as_i64(), open_args["_agent_id"].as_i64(), open_args["_owner_label"].as_str()), (Some(t_work), Some(aid), Some("Active Research")));
+    assert!(hive.agent_tabs.lock().unwrap().get(&t_work).is_some_and(|v| v.contains(&("browser-test".into(), 200))));
+    assert!(!hive.agent_tabs.lock().unwrap().contains_key(&t_done));
+    // Verify fallback priority: working done -> needs -> open -> 0 (never done).
+    hive.db.run("update tasks set status='done' where id=?", args!(t_work));
+    assert_eq!(ops::resolve_session_agent(&hive, sess), Some((aid, t_needs)));
+    hive.db.run("update tasks set status='done' where id=?", args!(t_needs));
+    assert_eq!(ops::resolve_session_agent(&hive, sess), Some((aid, t_open)));
+    hive.db.run("update tasks set status='done' where id=?", args!(t_open));
+    assert_eq!(ops::resolve_session_agent(&hive, sess), Some((aid, 0)));
+    // 3. type_password: same-host succeeds; explicit host-mismatch error propagates; null/empty result fails with host mismatch (never "Typed saved login ... null").
+    let run_pw_call = |tab: i64, site: &str, reply: Value| -> Result<(String, Vec<String>), String> {
+        let h2 = hive.clone();
+        let j = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(c) = h2.db.get("select id from calls where node='browser-test' and tool='browser_type_password' and status='queued' order by id desc limit 1", &[]) {
+                    h2.db.run("update calls set status='done', result=? where id=?", args!(reply.to_string(), c["id"]));
+                    h2.bump();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let res = hive.call_device_tool("type_password", &json!({"kind":"login","site":site,"tool":"browser_type","args":json!({"tab":tab,"i":3,"enter":false}).to_string()}), sess);
+        j.join().unwrap();
+        res
+    };
+    let ok_msg = run_pw_call(200, "other.example", json!({"text":"Filled the saved password."})).unwrap().0;
+    assert_eq!(ok_msg, "Typed saved login for other.example with browser_type. Filled the saved password.");
+    let err_direct = run_pw_call(200, "social.example", json!({"error":"Refused to type saved password for social.example on tab host other.example: host mismatch (the tab is not on the requested login site)."})).unwrap_err();
+    assert!(err_direct.contains("social.example") && err_direct.contains("other.example") && err_direct.contains("host mismatch") && !err_direct.contains("Typed saved login"));
+    let err_null_mismatch = run_pw_call(200, "social.example", json!({"text":"null"})).unwrap_err();
+    assert!(err_null_mismatch.contains("Refused to type saved password for social.example on tab host other.example: host mismatch") && !err_null_mismatch.contains("Typed saved login"));
+    let err_null_uncached = run_pw_call(999, "social.example", json!({"text":"null"})).unwrap_err();
+    assert!(err_null_uncached.contains("empty/null result") && !err_null_uncached.contains("Typed saved login"));
+    std::fs::remove_dir_all(state).ok();
+}
