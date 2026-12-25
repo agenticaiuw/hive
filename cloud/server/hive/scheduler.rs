@@ -364,7 +364,7 @@ impl Hive {
             if attempts == 1 {
                 self.db.run("update tasks set updated=? where id=?", args!(t_now, id));
                 self.log(aid, id, 0, "hive", "Recovered orphaned worker after unexpected interruption.");
-                self.spawn_turn(aid, "Hive recovered this session after an unexpected worker interruption. Check saved state and continue.".into());
+                self.spawn_turn(aid, format!("Hive recovered this session after an unexpected worker interruption. Check saved state and continue.{}", ops::active_children_resume_note(self, id, aid)));
             } else {
                 self.pause_orphaned_worker(
                     aid,
@@ -419,7 +419,8 @@ impl Hive {
             if tid > 0 { self.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
             if self.drain_queued_messages(aid, tid) { continue; }
             let pending = self.db.get("select text from log where agent_id=?1 and who='owner' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('agent','done')),0) order by id desc limit 1", args!(aid)).map(|r| s(&r["text"])).unwrap_or_default();
-            let prompt = if pending.trim().is_empty() { "Hive restarted while you were working. Carry on with your task.".into() } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}", short(pending.trim(), 1200)) };
+            let kids = ops::active_children_resume_note(self, tid, aid);
+            let prompt = if pending.trim().is_empty() { format!("Hive restarted while you were working. Carry on with your task.{kids}") } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}{kids}", short(pending.trim(), 1200)) };
             self.spawn_turn(aid, prompt);
         }
         for q in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%)'", &[]) {

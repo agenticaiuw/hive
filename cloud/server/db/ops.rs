@@ -365,8 +365,21 @@ pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> 
     }
     rows
 }
-pub fn list_sessions(hive: &Hive) -> Vec<Value> {
-    hive.db.all("select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status, t.progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role from tasks t left join agents a on a.id=t.agent_id where t.status in ('working','open','queued','waiting_on','needs','idle') and coalesce(t.quote,'')!='Imported session' order by t.updated desc limit 50", &[])
+pub fn active_children_resume_note(hive: &Hive, task_id: i64, agent_id: i64) -> String {
+    if task_id <= 0 && agent_id <= 0 { return String::new(); }
+    let rows = hive.db.all(
+        "select t.id, case when t.status='working' and coalesce(a.status,'')='idle' then 'idle' else t.status end as status, t.title from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where t.id!=?1 and (?2<=0 or coalesce(t.agent_id,0)!=?2) and coalesce(t.mode,'worker')!='checklist' and coalesce(t.quote,'')!='Imported session' and case when t.status='working' and coalesce(a.status,'')='idle' then 'idle' else t.status end in ('working','open','queued','waiting_on','needs') and json_valid(r.context) and ((?1>0 and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1) or (?2>0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select pt.id from tasks pt where pt.agent_id=?2) or (coalesce(json_extract(r.context,'$.handoff_from'),'')!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=(select coalesce(pa.name,'') from agents pa where pa.id=?2))))) order by case t.status when 'working' then 0 when 'open' then 1 when 'queued' then 2 when 'waiting_on' then 3 else 4 end, t.id asc limit 12",
+        args!(task_id, agent_id),
+    );
+    if rows.is_empty() { return String::new(); }
+    let items: Vec<String> = rows.iter().map(|r| format!("#{} [{}] {}", r["id"].as_i64().unwrap_or(0), s(&r["status"]), short(&s(&r["title"]), 72))).collect();
+    format!("\nActive child subagents: {}. Active child subagents auto-resume on restart — check their status via handoff(action=\"list\") / task_status instead of spawning duplicates.", items.join("; "))
+}
+pub fn list_sessions(hive: &Hive) -> Vec<Value> { list_sessions_for(hive, 0, 0) }
+pub fn list_sessions_for(hive: &Hive, caller_task_id: i64, caller_agent_id: i64) -> Vec<Value> {
+    let mut rows = hive.db.all("select t.id, t.title, t.project, coalesce(t.mode,'worker') as mode, case when t.status='working' and coalesce(a.status,'')='idle' then 'idle' else t.status end as status, substr(coalesce(t.progress,''),1,140) as progress, t.provider, t.updated, a.name as agent_name, a.role as agent_role, case when json_valid(r.context) then cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) else 0 end as parent_task_id, case when coalesce(t.mode,'worker')!='checklist' and t.id!=?1 and (?2<=0 or coalesce(t.agent_id,0)!=?2) and json_valid(r.context) and ((?1>0 and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1) or (?2>0 and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select pt.id from tasks pt where pt.agent_id=?2) or (coalesce(json_extract(r.context,'$.handoff_from'),'')!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=(select coalesce(pa.name,'') from agents pa where pa.id=?2))))) then case when (case when t.status='working' and coalesce(a.status,'')='idle' then 'idle' else t.status end)='idle' then 1 else 2 end else 0 end as own_rank from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status in ('working','open','queued','waiting_on','needs','idle') and coalesce(t.quote,'')!='Imported session' order by own_rank desc, case when coalesce(t.mode,'worker')='checklist' then 1 else 0 end asc, t.updated desc, t.id desc limit 50", args!(caller_task_id, caller_agent_id));
+    for r in &mut rows { let own = r["own_rank"].as_i64().unwrap_or(0) > 0; if let Some(m) = r.as_object_mut() { m.remove("own_rank"); if own { m.insert("is_child".into(), json!(true)); } } }
+    rows
 }
 
 pub const KIT_GUIDE: &str = r#"Hive Design Kit (offline CSP — zero external scripts/CSS, dark theme only using var(--bg)/var(--surface)/var(--fg)):

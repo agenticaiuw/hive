@@ -814,7 +814,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             ok_or(ops::set_task_view_checked(hive, id(2), &html_out, &b["state"], enforce).map(|m| json!({"ok":true,"message":m})), 400)
         }
         ("GET", ["api", "ui", "kit-guide"]) => Res::json(&json!({"guide": ops::KIT_GUIDE})),
-        ("GET", ["api", "sessions"]) => Res::json(&json!(ops::list_sessions(hive))),
+        ("GET", ["api", "sessions"]) => {
+            let tid = req.q("task").parse::<i64>().unwrap_or(0);
+            let aid = if tid > 0 { hive.db.get("select coalesce(agent_id,0) as a from tasks where id=?", args!(tid)).and_then(|r| r["a"].as_i64()).unwrap_or(0) } else if !req.q("session").trim().is_empty() { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) } else { 0 };
+            Res::json(&json!(ops::list_sessions_for(hive, tid, aid)))
+        }
         ("POST", ["api", "sessions"]) => {
             let cmid = s(&b["client_msg_id"]);
             if !cmid.is_empty() {

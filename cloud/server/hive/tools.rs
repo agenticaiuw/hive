@@ -868,7 +868,7 @@ impl Hive {
             "life_coach" => return crate::db::life_coach_ext::run_life_coach_tool(self, a).map(|m| json!(m)),
             "handoff" => {
                 if s(&a["action"]).trim() == "list" {
-                    return Ok(json!(serde_json::to_string(&ops::list_sessions(self)).unwrap_or_default()));
+                    return Ok(json!(serde_json::to_string(&ops::list_sessions_for(self, task, agent)).unwrap_or_default()));
                 }
                 return ops::handoff(
                     self,

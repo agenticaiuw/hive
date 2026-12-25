@@ -865,3 +865,74 @@ fn desktop_ui_delivery_logs_working_skips_inbox_and_cli_wake() {
     assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 1);
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn post_restart_resume_lists_active_children_and_handoff_list_prioritizes_own_children() {
+    let state = std::env::temp_dir().join(format!("hive-restart-children-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let tok = "r".repeat(48);
+    hive.db.run("insert into tokens(hash,node,at) values(?,?,?)", args!(crate::api::hash(&tok), "mac:test", now()));
+    let ts = now() - 600_000;
+    let p_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','','Parent','{}','direct','')", args!(ts));
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Parent','working',?,?)", args!(ts, ts));
+    let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Parent Build','Parent','[\"vm\"]','normal','working',?,'Running',?,?,'direct')", args!(p_req, p_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(p_tid, p_aid));
+    let solo_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','','Solo','{}','direct','')", args!(ts));
+    let solo_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Solo','working',?,?)", args!(ts, ts));
+    let solo_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Solo Task','Solo','[\"vm\"]','normal','working',?,'Running',?,?,'direct')", args!(solo_req, solo_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(solo_tid, solo_aid));
+    let mk_child = |title: &str, st: &str, updated: i64| -> (i64, i64, i64) {
+        let cr = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','',?,?,'direct','')", args!(updated, title, json!({"parent_task_id": p_tid}).to_string()));
+        let ast = match st { "done" => "done", "idle" => "idle", _ => "working" };
+        let ca = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker',?,?,?,?)", args!(title, ast, updated, updated));
+        let ct = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app',?,?,'[\"vm\"]','normal',?,?,'Working',?,?,'direct')", args!(cr, title, title, st, ca, updated, updated));
+        hive.db.run("update agents set task_id=? where id=?", args!(ct, ca));
+        (ct, cr, ca)
+    };
+    let (c_work, c_work_req, c_work_aid) = mk_child("Backend Subagent", "working", ts - 50_000);
+    let (c_open, _, _) = mk_child("Frontend Subagent", "open", ts - 40_000);
+    let (c_queued, _, _) = mk_child("Queued Subagent", "queued", ts - 35_000);
+    let (c_needs, _, _) = mk_child("Blocked Subagent", "needs", ts - 32_000);
+    let (c_idle, _, _) = mk_child("Paused Subagent", "idle", ts - 25_000);
+    let (c_done, _, _) = mk_child("Finished Subagent", "done", ts - 30_000);
+    // Child subagent's internal checklist task shares c_work_req (parent_task_id = p_tid) — must NOT masquerade as a child subagent.
+    let c_work_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,at,updated,mode) values(?,'demo-app','Subagent Checklist Step','Step','[\"vm\"]','normal','working',?,'Running',?,?,'checklist')", args!(c_work_req, c_work_aid, ts, ts));
+    // Flood with 55 newer unrelated tasks (sessions + checklists with long progress) to verify own children never truncate away.
+    for i in 0..55 {
+        let mode = if i % 2 == 0 { "checklist" } else { "direct" };
+        let t = now() + i;
+        let ur = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','','Other','{}','direct','')", args!(t));
+        hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,progress,at,updated,mode) values(?,'other',?,?,'[\"vm\"]','normal','working',?,?,?,?)", args!(ur, format!("Unrelated {i}"), format!("Other {i}"), "x".repeat(260), t, t, mode));
+    }
+    // 1. resume_working includes live Hive children & anti-duplicate guidance for parent, omits done/idle children and child checklists, and omits boilerplate for solo worker.
+    hive.resume_working();
+    let p_input = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(p_aid, p_tid)).into_iter().map(|r| s(&r["text"])).collect::<Vec<_>>().join("\n");
+    assert!(p_input.contains("Hive restarted while you were working")
+        && p_input.contains("Active child subagents auto-resume on restart — check their status via handoff(action=\"list\") / task_status instead of spawning duplicates.")
+        && p_input.contains(&format!("#{c_work} [working] Backend Subagent"))
+        && p_input.contains(&format!("#{c_open} [open] Frontend Subagent"))
+        && p_input.contains(&format!("#{c_queued} [queued] Queued Subagent"))
+        && p_input.contains(&format!("#{c_needs} [needs] Blocked Subagent")), "got: {p_input}");
+    assert!(!p_input.contains(&format!("#{c_done}")) && !p_input.contains(&format!("#{c_idle}")) && !p_input.contains(&format!("#{c_work_ck}")), "done/idle/checklist must not appear in resume prompt: {p_input}");
+    let solo_input = hive.db.all("select text from log where agent_id=? and task_id=? and who='model input'", args!(solo_aid, solo_tid)).into_iter().map(|r| s(&r["text"])).collect::<Vec<_>>().join("\n");
+    assert!(solo_input.contains("Hive restarted while you were working") && !solo_input.contains("Active child subagents"), "solo worker should stay concise: {solo_input}");
+    // 2. handoff(action="list") sorts parent's own active child subagents first (ahead of idle child and 55 newer unrelated tasks), marks is_child=true only on real children, puts checklists after sessions, and caps progress length.
+    let raw_list = s(&hive.tool_inner("handoff", &json!({"action": "list"}), p_aid, p_tid).unwrap());
+    let listed: Vec<Value> = serde_json::from_str(&raw_list).unwrap();
+    assert_eq!(listed.len(), 50);
+    let top4: Vec<i64> = listed.iter().take(4).filter_map(|x| x["id"].as_i64()).collect();
+    assert!(top4.contains(&c_work) && top4.contains(&c_open) && top4.contains(&c_queued) && top4.contains(&c_needs), "active own children must sort first, got top4={top4:?}");
+    assert_eq!((listed[0]["is_child"].as_bool(), listed[0]["parent_task_id"].as_i64(), listed[4]["id"].as_i64(), listed[4]["is_child"].as_bool(), listed[5]["is_child"].is_null()), (Some(true), Some(p_tid), Some(c_idle), Some(true), true));
+    assert!(!listed.iter().any(|x| x["id"].as_i64() == Some(c_work_ck) && x["is_child"].as_bool() == Some(true)), "subagent checklist must never be flagged as is_child");
+    assert!(listed.iter().all(|x| s(&x["progress"]).chars().count() <= 140), "progress must be capped in list output");
+    let first_ck = listed.iter().position(|x| s(&x["mode"]) == "checklist");
+    let last_non_ck = listed.iter().rposition(|x| s(&x["mode"]) != "checklist");
+    if let (Some(fc), Some(ln)) = (first_ck, last_non_ck) { assert!(ln < fc, "sessions must sort before unrelated checklists"); }
+    // 3. GET /api/sessions?task=<parent> also prioritizes own child subagents first with is_child=true.
+    let api_res = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: "/api/sessions".into(), query: [("task".into(), p_tid.to_string())].into_iter().collect(), headers: [("host".into(), "127.0.0.1:8800".into()), ("authorization".into(), format!("Bearer {tok}"))].into_iter().collect(), body: vec![], peer: "127.0.0.1".into() });
+    let api_rows: Vec<Value> = serde_json::from_slice(&api_res.body).unwrap();
+    let api_top4: Vec<i64> = api_rows.iter().take(4).filter_map(|x| x["id"].as_i64()).collect();
+    assert!(api_top4.contains(&c_work) && api_top4.contains(&c_open) && api_top4.contains(&c_queued) && api_top4.contains(&c_needs) && api_rows[0]["is_child"] == json!(true), "GET /api/sessions?task= must sort own children first: {api_top4:?}");
+    std::fs::remove_dir_all(state).ok();
+}
