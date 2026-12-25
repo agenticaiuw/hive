@@ -1058,6 +1058,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
         }
         ("POST", ["api", "life", "action"]) => ok_or(crate::db::life_os::handle_action(hive, &b), 400),
+        ("GET", ["api", "life", "state"]) => Res::json(&crate::db::life_os::planner_state(hive)),
         ("POST", ["api", "life", "state"]) => Res::json(&json!({"ok": true})),
         ("POST", ["api", "life", "quiz"]) => ok_or(crate::db::life_os::record_quiz_attempt(hive, &b), 400),
         ("POST", ["api", "life", "opportunity"]) => ok_or(crate::db::life_os::execute_opportunity(hive, &b), 400),

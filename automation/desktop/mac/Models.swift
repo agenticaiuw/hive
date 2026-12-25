@@ -707,7 +707,7 @@ struct LifePlanItem: Identifiable, Equatable {
 
 }
 struct CoachTurnEntry: Identifiable, Equatable {
-    var id: String { "\(at)-\(user.prefix(24))" }
+    var id: String { "\(at)-\(user.prefix(24))-\(coach.prefix(24))" }
     let at: Int64
     let user, coach: String
     init(_ r: [String: Any]) {
@@ -717,15 +717,16 @@ struct CoachTurnEntry: Identifiable, Equatable {
     }
 }
 struct LifePlannerState: Equatable {
-    let mode, lastError, planStatus, horizon, summary: String
-    let intervalHours: Int
-    let lastRunAt, generatedAt, appliedAt: Int64
+    let mode, lastError, planStatus, horizon, summary, lastReply: String
+    let intervalHours, queuedCount: Int
+    let lastRunAt, generatedAt, appliedAt, lastAt: Int64
     let running: Bool
     let items: [LifePlanItem]
-    let thread: [CoachTurnEntry]
+    let thread, pendingMessages: [CoachTurnEntry]
     init(_ r: [String: Any] = [:]) {
         mode = r["mode"] as? String ?? "propose"
         intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 12
+        queuedCount = (r["queued_count"] as? NSNumber)?.intValue ?? 0
         lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0
         lastError = r["last_error"] as? String ?? ""
         running = r["running"] as? Bool ?? false
@@ -738,6 +739,12 @@ struct LifePlannerState: Equatable {
         items = (p["items"] as? [[String: Any]] ?? []).map(LifePlanItem.init)
         let c = r["coach"] as? [String: Any] ?? [:]
         thread = (c["thread"] as? [[String: Any]] ?? []).map(CoachTurnEntry.init)
+        pendingMessages = (r["pending_messages"] as? [[String: Any]] ?? []).map(CoachTurnEntry.init)
+        let topReply = thread.first { !$0.coach.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let rawLast = c["last_reply"] as? String ?? ""
+        lastReply = rawLast.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (topReply?.coach ?? "") : rawLast
+        let rawAt = (c["last_at"] as? NSNumber)?.int64Value ?? 0
+        lastAt = rawAt > 0 ? rawAt : (topReply?.at ?? 0)
     }
     var pendingItems: [LifePlanItem] { items.filter { $0.status == "pending" } }
     var appliedItems: [LifePlanItem] { items.filter { $0.status == "applied" && !$0.externalId.isEmpty } }

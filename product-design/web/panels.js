@@ -495,14 +495,17 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
   }).join('');
   const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
   const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
+  const lpReply = String(lp.coach?.last_reply || lp.coach?.thread?.find(x => x?.coach)?.coach || '').replace(/\s+/g, ' ').trim();
+  const lpReplySub = lpReply ? `<small style="color:var(--muted);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lpReply.slice(0, 140))}${lpReply.length > 140 ? '…' : ''}</small>` : '';
   let planCard = '';
-  if (lp.mode !== 'off' && (lp.running || lp.last_error || lpPend.length || lpShowApp)) {
+  if (lp.mode !== 'off' && (lp.running || lp.last_error || lpPend.length || lpShowApp || lpReply)) {
     const calN = lpPend.filter(i => i.kind === 'calendar').length, remN = lpPend.filter(i => i.kind !== 'calendar').length;
     const appCal = lpApp.filter(i => i.kind === 'calendar').length, appRem = lpApp.filter(i => i.kind !== 'calendar').length;
-    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Updating schedule…</span><button class="btn" onclick="openLifePlanner()">Open</button></div>'
+    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Life Coach is replying…</span><button class="btn" onclick="openLifePlanner()">Open</button></div>'
       : lp.last_error ? '<div class="row"><span>Schedule update failed. Open Life Coach to retry.</span><button class="btn" onclick="openLifePlanner()">Open</button></div>'
-      : lpPend.length ? `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Schedule ready — ${plural(calN, 'block')}, ${plural(remN, 'reminder')}</span></button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" class="danger" onclick="dismissPlan()">Dismiss drafts</button></div></details></div>`
-      : `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Synced ${plural(appCal, 'block')} &amp; ${plural(appRem, 'reminder')}</span></button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" onclick="undoPlan()">Undo sync</button><button type="button" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">Hide notice</button></div></details></div>`;
+      : lpPend.length ? `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Schedule ready — ${plural(calN, 'block')}, ${plural(remN, 'reminder')}</span>${lpReplySub}</button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" class="danger" onclick="dismissPlan()">Dismiss drafts</button></div></details></div>`
+      : lpShowApp ? `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Synced ${plural(appCal, 'block')} &amp; ${plural(appRem, 'reminder')}</span>${lpReplySub}</button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" onclick="undoPlan()">Undo sync</button><button type="button" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">Hide notice</button></div></details></div>`
+      : `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Latest message from Life Coach</span>${lpReplySub}</button></div>`;
     planCard = `<div class="label">Life Coach</div><div class="card">${body}</div>`;
   }
   const specs = Array.isArray(state.specialists) ? state.specialists.filter(x => x && x.title) : [];
@@ -651,7 +654,7 @@ export const fmtSchedule = (t, now) => {
 
 export function coachLogsHtml(thread, now, ago, esc) {
   if (!thread?.length) return '<div class="empty">No Life Coach messages yet.</div>';
-  return thread.map(x => `<div class="card" style="padding:14px;margin-bottom:10px">${x.user ? `<div style="font-size:11.5px;font-weight:600;color:var(--honey);margin-bottom:4px">You${x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div style="white-space:pre-wrap;margin-bottom:8px">${esc(x.user)}</div>` : ''}${x.coach ? `<div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px">Life Coach</div><div style="white-space:pre-wrap;color:var(--muted)">${esc(x.coach)}</div>` : ''}</div>`).join('');
+  return thread.map(x => `<div class="card" style="padding:14px;margin-bottom:10px">${x.user ? `<div style="font-size:11.5px;font-weight:600;color:var(--honey);margin-bottom:4px">You${x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px">${esc(x.user)}</div>` : ''}${x.coach ? `<div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px">Life Coach${!x.user && x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div class="rich-outcome" style="color:var(--fg)">${renderRichOutcomeHtml(x.coach, esc)}</div>` : ''}</div>`).join('');
 }
 
 export function showQuoteDialog(text, esc) {

@@ -368,7 +368,12 @@ struct TopBar: View {
             } else if s.page == .coach {
                 HStack(spacing: 2) {
                     tabButton("Workspace", on: s.coachTab == .workspace) { s.coachTab = .workspace }
-                    tabButton("Logs", on: s.coachTab == .activity) { s.coachTab = .activity }
+                    Button { s.coachTab = .activity; s.markCoachReplySeen() } label: {
+                        HStack(spacing: 5) {
+                            Text("Logs").font(inter(12.5, s.coachTab == .activity ? .semibold : .medium)).foregroundStyle(s.coachTab == .activity ? Ink.text : Ink.muted)
+                            if s.hasUnreadCoachReply && s.coachTab != .activity { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
+                        }.padding(.horizontal, 10).frame(height: 28).background(s.coachTab == .activity ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
+                    }.buttonStyle(HandPlain()).handCursor().fixedSize()
                 }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
             }
             if s.inFolder {

@@ -1109,6 +1109,9 @@ extension IdeStore {
             if task == 0, body["kind"] as? String == "open_task", let tid = (body["task_id"] as? NSNumber)?.intValue, tid > 0 {
                 open(task: tid); refreshState(); return
             }
+            if task == 0, body["kind"] as? String == "coach_open_logs" {
+                coachTab = .activity; markCoachReplySeen(); return
+            }
             if task == 0, body["kind"] as? String == "coach_focus_composer" {
                 let rawText = body["text"] as? String ?? ""
                 let isQuote = (body["quote"] as? Bool == true) || ((body["quote"] as? NSNumber)?.boolValue == true) || rawText.contains(ChatTextView.quoteStart)

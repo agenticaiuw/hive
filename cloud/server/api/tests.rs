@@ -1195,7 +1195,10 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     assert_eq!((s(&full_lt["outcome"]), s(&full_lt["why"]), s(&full_lt["need"])), (big_out, big_why, big_need));
     let slim_obj = st_slim["objects"].as_array().unwrap().iter().find(|o| o["id"] == huge_obj).unwrap();
     assert!(slim_obj.get("data_json").is_none() && s(&slim_obj["data"]["text"]).chars().count() <= 301 && s(&call_j("GET", &format!("/api/objects/{huge_obj}"), &[], b"")["data_json"]).len() > 600);
-    assert!(st_slim["life_planner"].get("prefs").is_none() && st_slim["life_planner"]["plan"].get("existing_events").is_none() && call_j("GET", "/api/life/view", &[("tab", "plan"), ("raw", "1")], b"")["lp"]["plan"]["existing_events"].as_array().unwrap().len() == 1);
+    let (lu, lc) = (format!("Owner:\n\n{}\nEU", "Priority context. ".repeat(100)), format!("Coach:\n\n{}\nEC", "Multi-paragraph advice. ".repeat(100)));
+    let mut cm = crate::db::life_os::coach_model(&hive); crate::db::life_os::append_coach_thread(&mut cm, 9_000_000, &lu, &lc, &[], json!([]), Value::Null, json!([]), 0); crate::db::life_os::upsert_singleton(&hive, "life_coach_model", "", "open", "Life Coach Model", &cm).unwrap();
+    let (lst, fst) = (call_j("GET", "/api/life/state", &[], b""), call_j("GET", "/api/state", &[("view", "dashboard")], b""));
+    assert!(st_slim["life_planner"].get("prefs").is_none() && st_slim["life_planner"]["plan"].get("existing_events").is_none() && call_j("GET", "/api/life/view", &[("tab", "plan"), ("raw", "1")], b"")["lp"]["plan"]["existing_events"].as_array().unwrap().len() == 1 && s(&lst["coach"]["thread"][0]["user"]) == lu && s(&lst["coach"]["last_reply"]) == lc && s(&fst["life_planner"]["coach"]["thread"][0]["user"]) == lu && s(&fst["life_planner"]["coach"]["thread"][0]["coach"]) == lc && s(&fst["life_planner"]["coach"]["last_reply"]) == lc);
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -1490,8 +1493,6 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified by owner"}), aid, root).unwrap();
     let ck_done = hive.db.get("select started_at, completed_at from tasks where id=?", args!(ck_o)).unwrap();
     assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "working");
-    let (_, mkt_res) = call("POST", "/api/tasks", json!({"title":"Trim video clips in media studio","quote":"trim video and edit audio clips"}));
-    let (_, rust_res) = call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"}));
-    assert!(s(&mkt_res["marketplace_hint"]).contains("media-studio") && rust_res.get("marketplace_hint").is_none());
-    std::fs::remove_dir_all(state).ok();
+    let ((_, mkt_res), (_, rust_res)) = (call("POST", "/api/tasks", json!({"title":"Trim video clips in media studio","quote":"trim video and edit audio clips"})), call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"})));
+    assert!(s(&mkt_res["marketplace_hint"]).contains("media-studio") && rust_res.get("marketplace_hint").is_none()); std::fs::remove_dir_all(state).ok();
 }

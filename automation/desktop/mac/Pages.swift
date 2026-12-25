@@ -313,14 +313,16 @@ struct AgentsPage: View {
     @ViewBuilder private var lifePlanCard: some View {
         let lp = s.lifePlanner, pending = lp.pendingItems, applied = lp.appliedItems
         let showApplied = !applied.isEmpty && lp.appliedAt > hidReceiptAt && (s.now - lp.appliedAt) < 86_400_000
+        let replyPreview = lp.lastReply.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        let showReply = s.hasUnreadCoachReply && !replyPreview.isEmpty
         if lp.mode != "off" {
             SectionLabel(text: "Life Coach")
-            Card {
+            Card { VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "calendar").font(.system(size: 13.5)).foregroundStyle(Ink.muted)
                     if lp.running {
                         Spinner()
-                        Text("Updating plan…").font(inter(13)).foregroundStyle(Ink.muted)
+                        Text("Life Coach is replying…").font(inter(13)).foregroundStyle(Ink.muted)
                         Spacer()
                         Button("Open") { s.openCoach() }.buttonStyle(Pill())
                     } else if !lp.lastError.isEmpty {
@@ -332,6 +334,7 @@ struct AgentsPage: View {
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
                                 Text("Schedule ready (\(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s"))").font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                if showReply { Tag(text: "New reply", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                                 Spacer()
                             }.contentShape(Rectangle())
                         }.buttonStyle(HandPlain()).handCursor()
@@ -344,6 +347,7 @@ struct AgentsPage: View {
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
                                 Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                                if showReply { Tag(text: "New reply", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                                 Spacer()
                             }.contentShape(Rectangle())
                         }.buttonStyle(HandPlain()).handCursor()
@@ -355,14 +359,19 @@ struct AgentsPage: View {
                     } else {
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
-                                Text("Schedule & reminders").font(inter(13)).foregroundStyle(Ink.muted).lineLimit(1)
+                                Text(showReply ? "New message from Life Coach" : "Schedule & reminders").font(inter(13, showReply ? .medium : .regular)).foregroundStyle(showReply ? Ink.text : Ink.muted).lineLimit(1)
                                 Spacer()
                                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                             }.contentShape(Rectangle())
                         }.buttonStyle(HandPlain()).handCursor()
                     }
                 }.padding(.horizontal, 14).padding(.vertical, 10)
-            }
+                if showReply && !lp.running && lp.lastError.isEmpty {
+                    Button { s.openCoach("schedule") } label: {
+                        Text(replyPreview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 38).padding(.trailing, 14).padding(.bottom, 10).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor()
+                }
+            } }
         }
     }
 
@@ -510,29 +519,47 @@ struct CoachPage: View {
         }
         return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    static func coachLogEntries(_ thread: [CoachTurnEntry]) -> [ChatEntry] {
+    static func coachLogEntries(_ thread: [CoachTurnEntry], pending: [CoachTurnEntry] = []) -> [ChatEntry] {
         let ordered = thread.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at < $1.element.at : $0.offset > $1.offset }.map(\.element)
         var out: [ChatEntry] = []
         for (i, turn) in ordered.enumerated() {
             if !turn.user.isEmpty { out.append(ChatEntry(id: i * 2 + 1, who: "owner", text: normalizeCoachUserMessage(turn.user), at: turn.at)) }
             if !turn.coach.isEmpty { out.append(ChatEntry(id: i * 2 + 2, who: "agent", text: turn.coach, at: turn.at)) }
         }
+        let base = ordered.count * 2 + 10
+        let lastSavedUser = ordered.last?.user.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        for (j, p) in pending.enumerated() {
+            let u = p.user.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !u.isEmpty && u != lastSavedUser {
+                out.append(ChatEntry(id: base + j, who: "owner", text: normalizeCoachUserMessage(u), at: p.at, delivery: j == 0 ? "sending" : "queued"))
+            }
+        }
         return out
     }
     var body: some View {
         VStack(spacing: 0) {
             if s.coachTab == .activity {
-                let entries = Self.coachLogEntries(s.lifePlanner.thread)
+                let entries = Self.coachLogEntries(s.lifePlanner.thread, pending: s.lifePlanner.running ? s.lifePlanner.pendingMessages : [])
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             ForEach(entries) { e in MessageView(e: e, source: "Life Coach", openTask: { s.open(task: $0) }, quoteText: quoteCoach).equatable().id(e.id) }
-                            if s.lifePlanner.running { HStack(spacing: 8) { Spinner(); Text("Updating plan…").font(inter(12.5)).foregroundStyle(Ink.muted) }.padding(.vertical, 3) }
+                            if s.lifePlanner.running {
+                                let q = s.lifePlanner.queuedCount
+                                HStack(spacing: 8) { Spinner(); Text(q > 0 ? "Life Coach is replying (\(q) queued)…" : "Life Coach is replying…").font(inter(12.5)).foregroundStyle(Ink.muted) }.padding(.vertical, 3)
+                            } else if !s.lifePlanner.lastError.isEmpty {
+                                HStack(spacing: 8) {
+                                    Text(s.lifePlanner.lastError).font(inter(12.5)).foregroundStyle(Ink.alert).textSelection(.enabled)
+                                    Spacer(minLength: 8)
+                                    Button("Retry") { Task { _ = await s.api("POST", "/api/life/action", body: ["kind": "planner_run", "horizon": "horizon"]); s.refreshState() } }.buttonStyle(Pill())
+                                }.padding(10).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                            }
                             Color.clear.frame(height: 1).id("end")
                         }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
                     }.defaultScrollAnchor(.bottom)
-                    .onAppear { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                    .onAppear { s.markCoachReplySeen(); DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
                     .onChange(of: entries.last?.id) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+                    .onChange(of: s.lifePlanner.lastAt) { _, _ in s.markCoachReplySeen() }
                     .onChange(of: s.lifePlanner.running) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
                 .overlay { if entries.isEmpty && !s.lifePlanner.running { VStack(spacing: 10) { Logo(size: 52); Text("No Life Coach messages yet.").font(inter(13)).foregroundStyle(Ink.faint) } } }

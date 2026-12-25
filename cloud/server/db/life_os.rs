@@ -10,6 +10,15 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 pub(crate) static PLAN_WRITE: Mutex<()> = Mutex::new(());
 static PLANNER_RUNNING: AtomicBool = AtomicBool::new(false);
 static PENDING_STEER: Mutex<std::collections::VecDeque<(String, String)>> = Mutex::new(std::collections::VecDeque::new());
+static ACTIVE_STEER: Mutex<Option<(i64, String)>> = Mutex::new(None);
+const MAX_COACH_MSG_CHARS: usize = 32_000;
+
+pub fn pending_coach_messages() -> Vec<Value> {
+    let ts = now();
+    let mut out: Vec<Value> = ACTIVE_STEER.lock().unwrap().iter().filter(|(_, m)| { let t = m.trim(); !t.is_empty() && !t.starts_with("Review this ") }).map(|(at, m)| json!({"at": *at, "user": m.trim(), "coach": ""})).collect();
+    for (i, (_, m)) in PENDING_STEER.lock().unwrap().iter().enumerate() { let t = m.trim(); if !t.is_empty() && !t.starts_with("Review this ") { out.push(json!({"at": ts + (i as i64) + 1, "user": t, "coach": ""})); } }
+    out
+}
 
 pub(crate) fn list_kind(hive: &Hive, kind: &str, limit: i64) -> Vec<Value> {
     hive.db.all("select id, kind, scope, status, title, data_json, updated from objects where kind=? and status not in ('deleted','archived') order by updated desc, id desc limit ?", args!(kind, limit))
@@ -139,11 +148,12 @@ pub fn handle_action(hive: &Arc<Hive>, body: &Value) -> Result<Value, String> {
             let mut pending = PENDING_STEER.lock().unwrap();
             let queued = PLANNER_RUNNING.swap(true, Ordering::SeqCst);
             if queued { pending.push_back((hz, inst)); }
-            else { let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, &inst); }); }
-            drop(pending);
-            hive.bump();
+            else { *ACTIVE_STEER.lock().unwrap() = Some((now(), inst.clone())); let h = hive.clone(); std::thread::spawn(move || { let _ = run_planner_cycle_claimed(&h, true, &hz, &inst); }); }
+            drop(pending); hive.bump();
             json!({"ok": true, "running": true, "queued": queued, "attachments": atts.len()})
         }
+        "coach_say" | "coach_message" => say_as_coach(hive, &if !s(&body["message"]).trim().is_empty() { s(&body["message"]) } else { s(&body["text"]) }, &s(&body["title"]))?,
+        "coach_open_logs" => json!({"ok": true}),
         "stage_thought" => {
             let text = s(&body["text"]).trim().to_string();
             if text.is_empty() { return Err("Nothing to stage.".into()); }
@@ -557,14 +567,14 @@ pub fn should_block_plan_wipe(prev_items: &[Value], new_items: &[Value], steer: 
 }
 
 pub fn append_coach_thread(cm: &mut Value, ts: i64, user_msg: &str, coach_reply: &str, attachments: &[String], saved_mem: Value, playbook: Value, gaps: Value, ws_tid: i64) {
-    let (u, c) = (short(user_msg.trim(), 8000), short(coach_reply.trim(), 4000));
+    let (u, c) = (short(user_msg.trim(), MAX_COACH_MSG_CHARS), short(coach_reply.trim(), MAX_COACH_MSG_CHARS));
     if !u.is_empty() || !c.is_empty() {
         let mut th = cm["thread"].as_array().cloned().unwrap_or_default();
         let mut entry = json!({"at": ts, "user": u, "coach": c, "attachments": attachments, "saved": saved_mem, "playbook": playbook, "gaps": gaps});
         if ws_tid > 0 { entry["workspace_edit_task_id"] = json!(ws_tid); }
         th.insert(0, entry);
         th.truncate(80);
-        while th.len() > 4 && serde_json::to_string(&th).is_ok_and(|x| x.len() > 210_000) { th.pop(); }
+        while th.len() > 4 && serde_json::to_string(&th).is_ok_and(|x| x.len() > 360_000) { th.pop(); }
         cm["thread"] = Value::Array(th);
     }
     cm["last_reply"] = json!(c);
@@ -572,6 +582,17 @@ pub fn append_coach_thread(cm: &mut Value, ts: i64, user_msg: &str, coach_reply:
     cm["last_playbook"] = playbook;
     cm["last_gaps"] = gaps;
     cm["last_at"] = json!(ts);
+}
+
+/// Direct coach-to-owner message path: records an untruncated coach note without regenerating the schedule.
+pub fn say_as_coach(hive: &Hive, message: &str, title: &str) -> Result<Value, String> {
+    let (body, head) = (message.trim(), title.trim());
+    if body.is_empty() { return Err("Message cannot be empty.".into()); }
+    let full = if head.is_empty() || body.starts_with(head) { body.to_string() } else { format!("**{head}**\n\n{body}") };
+    let (ts, mut cm) = (now(), coach_model(hive));
+    append_coach_thread(&mut cm, ts, "", &full, &[], json!([]), Value::Null, json!([]), 0);
+    save_coach_model(hive, &cm)?; hive.bump();
+    Ok(json!({"ok": true, "at": ts, "message": s(&cm["last_reply"])}))
 }
 
 pub fn maybe_dispatch_workspace_edit(hive: &Arc<Hive>, ws_req: &str, reply: &mut String) -> i64 {
@@ -601,10 +622,11 @@ pub fn planner_state(hive: &Hive) -> Value {
         None if !cs_rems.is_empty() || !cs_evs.is_empty() => Some(json!({"status":"empty","items":[],"existing_events":cs_evs,"existing_reminders":cs_rems,"available_calendars":cs_cals,"available_reminder_lists":cs_lists})),
         None => None,
     };
-    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "queued_count": PENDING_STEER.lock().unwrap().len(), "prefs": planner_prefs(hive), "coach": coach_model(hive), "owner_tasks": open_owner_tasks(hive), "plan": plan})
+    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "queued_count": PENDING_STEER.lock().unwrap().len(), "pending_messages": pending_coach_messages(), "prefs": planner_prefs(hive), "coach": coach_model(hive), "owner_tasks": open_owner_tasks(hive), "plan": plan})
 }
 
-/// Compact `life_planner` summary for `/api/state`: strips heavy Apple events/reminders/prefs.
+/// Compact `life_planner` summary for `/api/state`: strips heavy Apple events/reminders/prefs,
+/// while preserving full untruncated Life Coach conversation messages and latest coach reply.
 pub fn planner_state_compact(hive: &Hive) -> Value {
     let cfg = planner_config(hive);
     let plan = hive.db.get("select id, status, updated, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).map(|r| {
@@ -613,9 +635,18 @@ pub fn planner_state_compact(hive: &Hive) -> Value {
             .map(|i| json!({"id": s(&i["id"]), "kind": s(&i["kind"]), "title": short(&s(&i["title"]), 80), "start": s(&i["start"]), "end": s(&i["end"]), "due": s(&i["due"]), "list": s(&i["list"]), "category": s(&i["category"]), "status": s(&i["status"]), "external_id": s(&i["external_id"])})).collect();
         json!({"id": r["id"], "status": r["status"], "updated": r["updated"], "horizon": s(&d["horizon"]), "summary": short(&s(&d["summary"]), 180), "generated_at": d["generated_at"].as_i64().unwrap_or(0), "applied_at": d["applied_at"].as_i64().unwrap_or(0), "items": items})
     });
-    let thread: Vec<Value> = latest_obj(hive, "life_coach_model")["thread"].as_array().into_iter().flatten().take(20)
-        .map(|t| json!({"at": t["at"].as_i64().unwrap_or(0), "user": short(&s(&t["user"]), 600), "coach": short(&s(&t["coach"]), 800)})).collect();
-    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "queued_count": PENDING_STEER.lock().unwrap().len(), "coach": {"thread": thread}, "plan": plan})
+    let cm = coach_model(hive);
+    let mut thread: Vec<Value> = cm["thread"].as_array().into_iter().flatten().take(30).map(|t| {
+        let mut r = json!({"at": t["at"].as_i64().unwrap_or(0), "user": s(&t["user"]), "coach": s(&t["coach"])});
+        if let Some(a) = t["attachments"].as_array().filter(|a| !a.is_empty()) { r["attachments"] = Value::Array(a.clone()); }
+        if let Some(w) = t["workspace_edit_task_id"].as_i64().filter(|&n| n > 0) { r["workspace_edit_task_id"] = json!(w); }
+        r
+    }).collect();
+    while thread.len() > 4 && serde_json::to_string(&thread).is_ok_and(|x| x.len() > 220_000) { thread.pop(); }
+    let top = thread.iter().find(|t| !s(&t["coach"]).trim().is_empty());
+    let last_reply = { let r = s(&cm["last_reply"]); if !r.trim().is_empty() { r } else { top.map(|t| s(&t["coach"])).unwrap_or_default() } };
+    let last_at = cm["last_at"].as_i64().filter(|&n| n > 0).or_else(|| top.and_then(|t| t["at"].as_i64())).unwrap_or(0);
+    json!({"mode": cfg["mode"], "weekly_day": cfg["weekly_day"], "interval_hours": cfg["interval_hours"], "last_run_at": cfg["last_run_at"], "last_error": cfg["last_error"], "running": PLANNER_RUNNING.load(Ordering::SeqCst), "queued_count": PENDING_STEER.lock().unwrap().len(), "pending_messages": pending_coach_messages(), "coach": {"thread": thread, "last_reply": last_reply, "last_at": last_at}, "plan": plan})
 }
 
 pub fn normalize_iso(raw: &str, tz_off: &str) -> String {
@@ -738,24 +769,15 @@ pub fn run_planner_cycle(hive: &Arc<Hive>, force: bool, horizon_override: &str, 
 
 fn run_planner_cycle_claimed(hive: &Arc<Hive>, force: bool, horizon_override: &str, steer_instruction: &str) -> Value {
     struct Guard(bool);
-    impl Drop for Guard {
-        fn drop(&mut self) { if self.0 { PLANNER_RUNNING.store(false, Ordering::SeqCst); } }
-    }
-    let mut guard = Guard(true);
-    let (mut hz, mut text) = (horizon_override.to_string(), steer_instruction.to_string());
+    impl Drop for Guard { fn drop(&mut self) { if self.0 { *ACTIVE_STEER.lock().unwrap() = None; PLANNER_RUNNING.store(false, Ordering::SeqCst); } } }
+    let (mut guard, mut hz, mut text) = (Guard(true), horizon_override.to_string(), steer_instruction.to_string());
     loop {
+        { let mut a = ACTIVE_STEER.lock().unwrap(); if text.trim().is_empty() { *a = None; } else if a.as_ref().is_none_or(|(_, c)| c != &text) { *a = Some((now(), text.clone())); } }
         hive.bump();
         let result = run_planner_cycle_once(hive, force || !text.is_empty(), &hz, &text);
         let mut queue = PENDING_STEER.lock().unwrap();
-        if let Some(next) = next_steer(&mut queue) {
-            (hz, text) = next;
-        } else {
-            PLANNER_RUNNING.store(false, Ordering::SeqCst);
-            guard.0 = false;
-            drop(queue);
-            hive.bump();
-            return result;
-        }
+        if let Some(next) = next_steer(&mut queue) { (hz, text) = next; }
+        else { *ACTIVE_STEER.lock().unwrap() = None; PLANNER_RUNNING.store(false, Ordering::SeqCst); guard.0 = false; drop(queue); hive.bump(); return result; }
     }
 }
 
@@ -831,7 +853,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
     let missing_local_imgs = crate::db::life_coach_ext::unuploaded_local_paths(steer_instruction);
     let att_hint = if !attached_files.is_empty() { format!("ATTACHED OWNER IMAGES/FILES ({} attached — READ EVERY FILE PATH BELOW, EXTRACT EVERY SINGLE CONCRETE TASK INTO `extracted_image_tasks`, AND GIVE EVERY ONE A SCHEDULED BLOCK + REMINDER WITH `source_kind: \"attached_image\"`):\n{}\n\n", attached_files.len(), attached_files.join("\n")) } else if !missing_local_imgs.is_empty() { format!("NOTE: The owner pasted {} local Mac file path(s) ({}) that were not uploaded to the server yet — tell them clearly in `coach_reply` to re-attach those images using the paperclip or drag-and-drop in the composer so you can read every task inside them.\n\n", missing_local_imgs.len(), short(&missing_local_imgs.join(", "), 200)) } else { String::new() };
     let steer_head = if steer_instruction.trim().is_empty() { String::new() } else { format!("{att_hint}LATEST OWNER MESSAGE TO LIFE COACH (HIGHEST PRIORITY — ANSWER DIRECTLY IN `coach_reply` AND OBEY EVERY CONSTRAINT LITERALLY):\n\"\"\"\n{}\n\"\"\"\n\n", steer_instruction.trim()) };
-    let prompt = format!("{steer_head}You are Hive's owner-grounded Life Coach — a full Hive agent with live Hive MCP tools (`launch_agent`, `schedule_task`, `ui`, `memory`, `objects`, `history`, `rule`, `manage_worker`, `life_coach`). Turn ONLY the owner's actual explicit commitments, attached image tasks, and stated intentions into realistic flexible dashed time blocks distributed across TODAY and the upcoming week(s), plus bundled reminders — NEVER invent activities from the Knowledge Base.\n0. **STRICT OWNER-ORIGINATED RULE (NON-NEGOTIABLE):** Every item in `blocks`, `reminders`, and `horizon_days[].focus` MUST originate strictly from `EXPLICIT_OWNER_COMMITMENTS` (`existing_reminders`, `owner_jotted_thoughts`, `coach_messages`, `steer_instruction`, or `attached_files`). `TIMING_CONSTRAINTS_ONLY` (`active_constraints`, `circadian`, `existing_events`, `goals_for_tagging_only`) may ONLY constrain timing/windows/durations and `goal_ids` tagging — NEVER originate unrequested tasks.\n1. **STRICT HUMAN-ONLY LONG-TERM GOALS:** NEVER create, invent, infer, auto-generate, edit, or delete Long-Term Goals (`life_goal`) via any tool or action. Long-Term Goals are strictly human-authored by the owner directly in the UI (only read `goals_for_tagging_only` to tag `goal_ids`).\n2. **LAUNCH REAL HIVE AGENTS IMMEDIATELY (NEVER FAKE \"KICK OFF AGENT\" BLOCKS):** Whenever the owner asks to have agents start, do, run, scout, research, or work on tasks now, IMMEDIATELY call the core `launch_agent(title, prompt, ...)` MCP tool (once per independent task — or populate `launch_agents` if MCP is unavailable) to spawn real standalone top-level Hive agents visible immediately on Hive Home, and report each launched agent `#id` in `coach_reply`. NEVER create human calendar blocks titled `\"Kick off agent: ...\"`, `\"Start agent ...\"`, or `\"Run agent ...\"`! Leave `launch_agents` empty `[]` when no agents need launching.\n3. **TODAY FIRST + MULTI-DAY SPREAD (NEVER CRAM ONE DAY):** Check `today` and `today_remaining_window` first — whenever open awake time remains today (especially if the owner asks for today / later today), schedule 1-3 realistic ready blocks TODAY starting after `local_now + 15m` with zero overlap against `existing_events`. Then spread the remaining flexible tasks realistically across `week_days` (Tue, Wed, Thu, Fri, Sat, Sun, and next week) targeting **3-5 focused blocks (~2-4 hours) per day** with **at least 15-minute gaps** between blocks. NEVER cram 8-15 flexible tasks back-to-back onto tomorrow while Wed-Sun sit empty!\n4. **COMPLETE COVERAGE OF EVERY ATTACHED IMAGE & TEXT TASK:** Read EVERY file in `attached_files`, list EVERY distinct actionable task in `extracted_image_tasks`, and create a scheduled block (spread across today/this week/next week) plus a staged reminder (if not already in `existing_reminders`) for EVERY ONE — never silently drop tasks.\n5. **REQUIRED VERBATIM PROVENANCE:** Every block, reminder, and focus item MUST include `source_kind` (`existing_reminder` | `jotted_thought` | `owner_note` | `coach_message` | `attached_image` | `owner_task`) and `source_quote` (exact short verbatim phrase from that source or image). Use `attached_image` ONLY for tasks read from `attached_files` or carried forward from `previous_plan_items`.\n6. **UNIFIED CHECK-IN & RESCHEDULING:** If the owner says they finished something, ran over, or want a task moved to another day/week/month, update it cleanly and include finished reminders in `completed_existing_reminders` (with `external_id`, `title`, and `evidence`).\n7. **CALENDAR INTEGRITY & NO PADDING:** NEVER duplicate any existing Apple Reminder in `reminders`. Leave unscheduled time open rather than padding. Pick best-matching names from `available_calendars` (fallback `\"Hive\"`) and `available_reminder_lists`. Use brief, self-contained titles (ISO-8601 with seconds + exact `tz_offset`).\n8. **`coach_reply` & SELF-EDIT WORKSPACE:** Direct, practical, complete answer (concise bullets). Keep `playbook_card.title` empty `\"\"` unless explicitly asked for a step-by-step playbook. Emit `memory_ops` only for real owner constraints/rules, and `research_gaps` only for concrete factual gaps blocking an explicit commitment. Whenever the owner asks to change, add, fix, or customize Life Coach's own UI/workspace, populate `workspace_edit_request` with the concrete UI request (empty `\"\"` otherwise).");
+    let prompt = format!("{steer_head}You are Hive's owner-grounded Life Coach — a full Hive agent with live Hive MCP tools (`launch_agent`, `schedule_task`, `ui`, `memory`, `objects`, `history`, `rule`, `manage_worker`, `life_coach`). Turn ONLY the owner's actual explicit commitments, attached image tasks, and stated intentions into realistic flexible dashed time blocks distributed across TODAY and the upcoming week(s), plus bundled reminders — NEVER invent activities from the Knowledge Base.\n0. **STRICT OWNER-ORIGINATED RULE (NON-NEGOTIABLE):** Every item in `blocks`, `reminders`, and `horizon_days[].focus` MUST originate strictly from `EXPLICIT_OWNER_COMMITMENTS` (`existing_reminders`, `owner_jotted_thoughts`, `coach_messages`, `steer_instruction`, or `attached_files`). `TIMING_CONSTRAINTS_ONLY` (`active_constraints`, `circadian`, `existing_events`, `goals_for_tagging_only`) may ONLY constrain timing/windows/durations and `goal_ids` tagging — NEVER originate unrequested tasks.\n1. **STRICT HUMAN-ONLY LONG-TERM GOALS:** NEVER create, invent, infer, auto-generate, edit, or delete Long-Term Goals (`life_goal`) via any tool or action. Long-Term Goals are strictly human-authored by the owner directly in the UI (only read `goals_for_tagging_only` to tag `goal_ids`).\n2. **LAUNCH REAL HIVE AGENTS IMMEDIATELY (NEVER FAKE \"KICK OFF AGENT\" BLOCKS):** Whenever the owner asks to have agents start, do, run, scout, research, or work on tasks now, IMMEDIATELY call the core `launch_agent(title, prompt, ...)` MCP tool (once per independent task — or populate `launch_agents` if MCP is unavailable) to spawn real standalone top-level Hive agents visible immediately on Hive Home, and report each launched agent `#id` in `coach_reply`. NEVER create human calendar blocks titled `\"Kick off agent: ...\"`, `\"Start agent ...\"`, or `\"Run agent ...\"`! Leave `launch_agents` empty `[]` when no agents need launching.\n3. **TODAY FIRST + MULTI-DAY SPREAD (NEVER CRAM ONE DAY):** Check `today` and `today_remaining_window` first — whenever open awake time remains today (especially if the owner asks for today / later today), schedule 1-3 realistic ready blocks TODAY starting after `local_now + 15m` with zero overlap against `existing_events`. Then spread the remaining flexible tasks realistically across `week_days` (Tue, Wed, Thu, Fri, Sat, Sun, and next week) targeting **3-5 focused blocks (~2-4 hours) per day** with **at least 15-minute gaps** between blocks. NEVER cram 8-15 flexible tasks back-to-back onto tomorrow while Wed-Sun sit empty!\n4. **COMPLETE COVERAGE OF EVERY ATTACHED IMAGE & TEXT TASK:** Read EVERY file in `attached_files`, list EVERY distinct actionable task in `extracted_image_tasks`, and create a scheduled block (spread across today/this week/next week) plus a staged reminder (if not already in `existing_reminders`) for EVERY ONE — never silently drop tasks.\n5. **REQUIRED VERBATIM PROVENANCE:** Every block, reminder, and focus item MUST include `source_kind` (`existing_reminder` | `jotted_thought` | `owner_note` | `coach_message` | `attached_image` | `owner_task`) and `source_quote` (exact short verbatim phrase from that source or image). Use `attached_image` ONLY for tasks read from `attached_files` or carried forward from `previous_plan_items`.\n6. **UNIFIED CHECK-IN & RESCHEDULING:** If the owner says they finished something, ran over, or want a task moved to another day/week/month, update it cleanly and include finished reminders in `completed_existing_reminders` (with `external_id`, `title`, and `evidence`).\n7. **CALENDAR INTEGRITY & NO PADDING:** NEVER duplicate any existing Apple Reminder in `reminders`. Leave unscheduled time open rather than padding. Pick best-matching names from `available_calendars` (fallback `\"Hive\"`) and `available_reminder_lists`. Use brief, self-contained titles (ISO-8601 with seconds + exact `tz_offset`).\n8. **`coach_reply` & SELF-EDIT WORKSPACE:** `coach_reply` is your direct, untruncated voice to the owner (shown immediately in both Workspace and Logs). Give a complete, practical, well-structured Markdown answer (never cut yourself short; when the owner asks a question, talks through priorities/mental models, or doesn't need calendar edits, answer thoroughly in `coach_reply` and set `should_update_plan: false` so you reply cleanly without churning the schedule). Keep `playbook_card.title` empty `\"\"` unless explicitly asked for a step-by-step playbook. Emit `memory_ops` only for real owner constraints/rules, and `research_gaps` only for concrete factual gaps blocking an explicit commitment. Whenever the owner asks to change, add, fix, or customize Life Coach's own UI/workspace, populate `workspace_edit_request` with the concrete UI request (empty `\"\"` otherwise).");
     let input = json!({"now_ms": now(), "local_now": local_now, "today": today_day, "tomorrow": tomorrow_day, "today_remaining_window": today_remaining, "week_days": week_days, "target_day": target_day, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "EXPLICIT_OWNER_COMMITMENTS": {"steer_instruction": steer_instruction, "attached_files": attached_files, "existing_reminders": reminders_v, "existing_reminders_due_soon": due_soon_rems, "owner_jotted_thoughts": jotted, "coach_messages": recent_thread, "explicit_owner_rules": prefs}, "ALREADY_COMPLETED_EVIDENCE": {"completed_reminders": done_rems_v, "completed_work": completed_work}, "TIMING_CONSTRAINTS_ONLY": {"active_constraints": active_constraints, "circadian": timing_ctx["circadian"], "coach_sources": cmodel["sources"], "existing_events": events_v, "available_calendars": avail_cals, "available_reminder_lists": avail_lists, "goals_for_tagging_only": goals_ref, "slippage_hints": hints, "checkin_history": history.iter().take(8).collect::<Vec<_>>(), "previous_plan_items": prev["items"].clone(), "skip_titles": skip_titles}}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
     struct McpGuard<'a>(&'a Arc<Hive>, String);
@@ -851,7 +873,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
     match plan_res {
         Ok((plan, _)) => {
             let ts = now();
-            let mut reply_txt = short(s(&plan["coach_reply"]).trim(), 4000);
+            let mut reply_txt = short(s(&plan["coach_reply"]).trim(), MAX_COACH_MSG_CHARS);
             for spec in plan["launch_agents"].as_array().into_iter().flatten().take(8) {
                 if let Ok(v) = crate::db::life_coach_ext::launch_standalone_agent(hive, spec) {
                     let (tid, ttl) = (v["task_id"].as_i64().unwrap_or(0), s(&v["title"]));
@@ -934,7 +956,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
                 if let Some(warn) = should_block_plan_wipe(prev_slice, &items, steer_instruction, auto_completed_titles.len()) {
                     drop(write);
                     let _ = save_planner_config(hive, &json!({"last_run_at": ts, "last_error": warn}));
-                    if !reply_txt.contains(&warn) { if !reply_txt.is_empty() { reply_txt.push('\n'); } reply_txt.push_str(&format!("- {warn}")); cm["last_reply"] = json!(short(&reply_txt, 4000)); if let Some(top) = cm["thread"].as_array_mut().and_then(|a| a.first_mut()) { top["coach"] = json!(short(&reply_txt, 4000)); } let _ = save_coach_model(hive, &cm); }
+                    if !reply_txt.contains(&warn) { if !reply_txt.is_empty() { reply_txt.push('\n'); } reply_txt.push_str(&format!("- {warn}")); cm["last_reply"] = json!(short(&reply_txt, MAX_COACH_MSG_CHARS)); if let Some(top) = cm["thread"].as_array_mut().and_then(|a| a.first_mut()) { top["coach"] = json!(short(&reply_txt, MAX_COACH_MSG_CHARS)); } let _ = save_coach_model(hive, &cm); }
                     return json!({"ok": false, "preserved_plan": true, "warning": warn, "error": warn, "count": prev_slice.len(), "updated_plan": false, "workspace_edit_task_id": ws_tid});
                 }
                 count = items.len();
@@ -946,7 +968,15 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
             let _ = save_planner_config(hive, &json!({"last_run_at": ts, "last_error": ""}));
             json!({"ok": true, "count": count, "updated_plan": should_upd, "workspace_edit_task_id": ws_tid})
         }
-        Err(e) => { let _ = save_planner_config(hive, &json!({"last_error": e})); json!({"ok": false, "error": e}) }
+        Err(e) => {
+            let _ = save_planner_config(hive, &json!({"last_error": e}));
+            if !steer_instruction.trim().is_empty() && !steer_instruction.starts_with("Review this ") {
+                let mut cm = coach_model(hive);
+                append_coach_thread(&mut cm, now(), steer_instruction, &format!("I couldn't finish replying because of a backend error: {e}\n\nSend again or click Retry to try again."), &all_attachments, json!([]), Value::Null, json!([]), 0);
+                let _ = save_coach_model(hive, &cm);
+            }
+            json!({"ok": false, "error": e})
+        }
     }
 }
 
@@ -1291,6 +1321,14 @@ mod tests {
         assert_eq!((reconcile_completed_reminders(&hive, &mut plan_reconcile, &[]), &plan_reconcile["items"][0]["proof"]), (1, &json!("hive_task")));
         let compact = planner_state_compact(&hive);
         assert!(compact.get("prefs").is_none() && compact["plan"].get("existing_events").is_none() && compact["plan"].get("existing_reminders").is_none());
+        let (long_u, long_c) = (format!("Owner:\n\n{}\nEND_U", "Priority details and milestones. ".repeat(60)), format!("### Plan\n\n{}\nEND_C", "Structured multi-paragraph coaching guidance. ".repeat(65)));
+        let mut cm_f = coach_model(&hive);
+        append_coach_thread(&mut cm_f, 2_000_000, &long_u, &long_c, &[], json!([]), Value::Null, json!([]), 0);
+        save_coach_model(&hive, &cm_f).unwrap();
+        for st_v in [planner_state(&hive), planner_state_compact(&hive)] { assert_eq!((s(&st_v["coach"]["thread"][0]["user"]), s(&st_v["coach"]["thread"][0]["coach"]), s(&st_v["coach"]["last_reply"]), st_v["coach"]["last_at"].as_i64()), (long_u.clone(), long_c.clone(), long_c.clone(), Some(2_000_000))); }
+        assert_eq!(handle_action(&hive, &json!({"kind":"coach_say","title":"Check-In","message":format!("{}\nEND_SAY", "Direct coach guidance. ".repeat(80))})).unwrap()["ok"], true);
+        let after_say = planner_state_compact(&hive);
+        assert!(s(&after_say["coach"]["last_reply"]).contains("**Check-In**") && s(&after_say["coach"]["last_reply"]).ends_with("END_SAY") && s(&after_say["coach"]["thread"][0]["user"]).is_empty());
         let la = handle_action(&hive, &json!({"kind": "launch_agent", "title": "Research funding options", "prompt": "List upcoming open student project grants."})).unwrap();
         let ltid = la["task_id"].as_i64().unwrap();
         assert!(ltid > 0 && la["parent_task_id"] == 0 && hive.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as p from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(ltid)).unwrap()["p"].as_i64() == Some(0));

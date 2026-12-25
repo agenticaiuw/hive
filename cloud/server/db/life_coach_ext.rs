@@ -618,6 +618,10 @@ pub fn launch_standalone_agents(hive: &Arc<Hive>, items: &[Value]) -> Result<Val
 /// Unified MCP tool handler for Life Coach actions.
 pub fn run_life_coach_tool(hive: &Arc<Hive>, a: &Value) -> Result<String, String> {
     let res = match s(&a["action"]).trim() {
+        "say" | "message" | "notify" => {
+            let msg = { let m = s(&a["message"]); if !m.trim().is_empty() { m } else { s(&a["text"]) } };
+            life_os::say_as_coach(hive, &msg, &s(&a["title"]))?
+        }
         "complete_block" => complete_block_and_suggest_next(hive, a)?,
         "open_task_session" => open_or_start_task_session(hive, a, false)?,
         "prepare_task" => open_or_start_task_session(hive, a, true)?,
@@ -722,5 +726,7 @@ mod tests {
         assert_eq!((dup["task_id"].as_i64(), dup["deduped"].as_bool()), (Some(ltid), Some(true)));
         let batch = launch_standalone_agents(&hive, &[json!({"title": "Audit release notes", "prompt": "Summarize recent release notes."}), json!({"title": "Draft weekly digest", "prompt": "Prepare a concise weekly digest."})]).unwrap();
         assert_eq!(batch["count"], 2);
+        let say_v: Value = serde_json::from_str(&run_life_coach_tool(&hive, &json!({"action":"say","title":"Coach Note","message":format!("{}\nTAIL_OK", "Proactive coaching guidance. ".repeat(65))})).unwrap()).unwrap();
+        assert!(say_v["ok"] == true && s(&say_v["message"]).contains("**Coach Note**") && s(&say_v["message"]).ends_with("TAIL_OK"));
     }
 }

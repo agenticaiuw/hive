@@ -48,6 +48,9 @@ final class IdeStore: ObservableObject {
     var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var coachTab: SessionTab = .workspace
+    @Published var coachSeenReplyAt: Int64 = 0
+    var hasUnreadCoachReply: Bool { !lifePlanner.lastReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lifePlanner.lastAt > coachSeenReplyAt }
+    func markCoachReplySeen() { guard lifePlanner.lastAt > coachSeenReplyAt else { return }; coachSeenReplyAt = lifePlanner.lastAt; defaults.set(coachSeenReplyAt, forKey: "coach.seenReplyAt") }
     @Published var coachComposerFocusToken = 0
     @Published var coachPendingQuote: (id: Int, text: String)? = nil
     @Published var taskOutcomeErrors: Set<Int> = []
@@ -447,6 +450,7 @@ final class IdeStore: ObservableObject {
         self.defaults = defaults
         self.syncSelection = startPolling
         self.focusLayout = defaults.object(forKey: "hive.focusLayout") as? Bool ?? true
+        self.coachSeenReplyAt = (defaults.object(forKey: "coach.seenReplyAt") as? NSNumber)?.int64Value ?? 0
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
@@ -885,8 +889,9 @@ final class IdeStore: ObservableObject {
                 if let lp = v["life_planner"] as? [String: Any] {
                     let next = LifePlannerState(lp)
                     if next != lifePlanner {
-                        let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running)
+                        let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running || next.lastAt != lifePlanner.lastAt || next.lastReply != lifePlanner.lastReply)
                         lifePlanner = next
+                        if page == .coach && coachTab == .activity { markCoachReplySeen() }
                         if refreshPlan { lifeViewRev += 1 }
                     }
                 }

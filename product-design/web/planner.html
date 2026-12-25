@@ -82,13 +82,15 @@ body{margin:0!important;padding:0!important;overflow:hidden;background:var(--bg)
 .lp-custom:empty{display:none}.lp-custom{flex:none;padding:6px 14px;border-bottom:1px solid var(--line);background:var(--surface)}
 .lp-ev.compact{padding:2px 6px}.lp-ev.prop.compact{padding:2px 6px 2px 24px}.lp-ev.compact strong,.lp-ev.med strong{-webkit-line-clamp:1;font-size:11px;line-height:1.25}
 .lp-next-toast{flex:none;display:flex;align-items:center;gap:10px;padding:8px 14px;background:rgba(91,155,248,.10);border-bottom:1px solid rgba(91,155,248,.35);font-size:12.5px}
+.lp-reply{flex:none;display:flex;flex-direction:column;gap:6px;padding:9px 14px 10px;background:var(--surface);border-bottom:1px solid var(--line);border-left:3px solid var(--honey)}.lp-reply-hd{display:flex;align-items:center;gap:8px;min-height:22px}.lp-reply-lbl{font:600 12px/1 var(--sans);color:var(--honey)}.lp-reply-ts{font:500 11px/1 var(--mono);color:var(--faint)}
+.lp-reply-body{max-height:min(34vh,280px);overflow:auto;font:13px/1.55 var(--sans);color:var(--fg);overflow-wrap:anywhere;user-select:text}.lp-reply.expanded .lp-reply-body{max-height:min(66vh,560px)}.lp-reply-body p{margin:0 0 7px}.lp-reply-body p:last-child{margin-bottom:0}.lp-reply-body h4{margin:8px 0 4px;font:600 13.5px/1.3 var(--sans)}.lp-reply-body h4:first-child{margin-top:0}.lp-reply-body ul,.lp-reply-body ol{margin:4px 0 7px;padding-left:20px}.lp-reply-body li{margin:2px 0}.lp-reply-body code{font:500 11.5px/1.3 var(--mono);background:rgba(255,255,255,.07);padding:1px 5px;border-radius:4px}
 .lp-panel-wrap{flex:1;min-height:0;overflow:auto;padding:18px 22px;max-width:980px;width:100%;margin:0 auto;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}
 .lp-panel-hd{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}.lp-panel-hd h2{margin:0;font:600 15px/1.2 inherit;color:var(--fg)}
 .lp-list-row{display:flex;align-items:flex-start;gap:12px;padding:12px 10px;margin:0 -10px;border-bottom:1px solid var(--line);border-radius:8px;transition:background .1s}.lp-list-row:hover{background:rgba(91,155,248,.05)}
 .lp-bar-meter{height:4px;border-radius:999px;background:var(--surface-2);overflow:hidden;width:84px;flex:none}.lp-bar-meter i{display:block;height:100%;background:var(--honey)}
 .lp-doc-link{display:flex;align-items:center;gap:7px;padding:4px 0;font-size:12.5px;color:var(--honey);text-decoration:none;cursor:pointer}.lp-doc-link:hover{text-decoration:underline}
 </style>
-<div class="lp"><div class="lp-bar" id="lp-bar"></div><div id="lp-next-host"></div><div id="lp-custom"></div><div id="lp-body" style="flex:1;min-height:0;display:flex;flex-direction:column"></div><div class="lp-steer" id="lp-steer"></div></div><div id="lp-pop"></div>
+<div class="lp"><div class="lp-bar" id="lp-bar"></div><div id="lp-next-host"></div><div id="lp-reply-host"></div><div id="lp-custom"></div><div id="lp-body" style="flex:1;min-height:0;display:flex;flex-direction:column"></div><div class="lp-steer" id="lp-steer"></div></div><div id="lp-pop"></div>
 <script>
 const BOOT=/*planner*/{},PILLARS={health:['Health','#34d399','rgba(52,211,153,.10)'],meals_sleep:['Meals & Sleep','#818cf8','rgba(129,140,248,.10)'],club:['Club','#5b9bf8','rgba(91,155,248,.12)'],projects:['Projects','#38bdf8','rgba(56,189,248,.10)'],learning:['Learning','#c084fc','rgba(192,132,252,.10)'],social:['Social','#fb7185','rgba(251,113,133,.10)'],admin:['Admin','#94a3b8','rgba(148,163,184,.09)']};
 const E=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])),START_HR=6,END_HR=24,H_PX=68,pad2=n=>String(n).padStart(2,'0'),$=i=>document.getElementById(i);
@@ -363,6 +365,37 @@ function renderNextToast(){
   if($('nt-delay'))$('nt-delay').onclick=async()=>{await postLife({kind:'coach_prompt_action',action:'delay',item_id:nxt.id,minutes:30});COACH_PROMPT=null;render();};
   $('nt-x').onclick=async()=>{await postLife({kind:'coach_prompt_action',action:'dismiss'});COACH_PROMPT=null;render();};
 }
+let replyExpanded=false,hideReplyLoaded=false;
+function loadHiddenReplyAt(){
+  if(hideReplyLoaded)return hideReplyAt;hideReplyLoaded=true;let saved=0;
+  try{saved=Number(window.hive?.draft?.('planner:hideReplyAt')||0)||0;}catch(_){}
+  if(!saved){try{saved=Number(typeof localStorage!=='undefined'&&localStorage.getItem('hive_lp_hide_reply_at')||0)||0;}catch(_){}}
+  if(saved>hideReplyAt)hideReplyAt=saved;return hideReplyAt;
+}
+function dismissCoachReply(ts){hideReplyLoaded=true;hideReplyAt=Number(ts||0)||Date.now();replyExpanded=false;try{window.hive?.saveDraft?.('planner:hideReplyAt',String(hideReplyAt));}catch(_){}try{if(typeof localStorage!=='undefined')localStorage.setItem('hive_lp_hide_reply_at',String(hideReplyAt));}catch(_){}renderCoachReply();renderBar();}
+function showCoachReply(){hideReplyLoaded=true;hideReplyAt=0;try{window.hive?.clearDraft?.('planner:hideReplyAt');}catch(_){}try{if(typeof localStorage!=='undefined')localStorage.removeItem('hive_lp_hide_reply_at');}catch(_){}renderCoachReply();renderBar();}
+function latestCoachReply(){const c=COACH||{},th=Array.isArray(c.thread)?c.thread:[],top=th.find(t=>t&&String(t.coach||'').trim()),text=String(c.last_reply||'').trim()||(top?String(top.coach||'').trim():'');return text?{text,at:Number(c.last_at||top?.at||0)||0}:null;}
+function renderCoachMd(raw){
+  const inl=s=>E(s).replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*])\*([^*\n]+)\*/g,'$1<em>$2</em>');
+  let out='',lt='',p=[];const fp=()=>{if(p.length){out+=`<p>${p.map(inl).join('<br>')}</p>`;p=[];}},fl=()=>{if(lt){out+=`</${lt}>`;lt='';}};
+  for(const line of String(raw||'').replace(/\r\n/g,'\n').split('\n')){
+    const t=line.trim();if(!t){fp();fl();continue;}
+    let m=t.match(/^#{1,4}\s+(.+)$/);if(m){fp();fl();out+=`<h4>${inl(m[1])}</h4>`;continue;}
+    if((m=t.match(/^[-*•]\s+(.+)$/))){fp();if(lt!=='ul'){fl();out+='<ul>';lt='ul';}out+=`<li>${inl(m[1])}</li>`;continue;}
+    if((m=t.match(/^\d+\.\s+(.+)$/))){fp();if(lt!=='ol'){fl();out+='<ol>';lt='ol';}out+=`<li>${inl(m[1])}</li>`;continue;}
+    fl();p.push(t);
+  }
+  fp();fl();return out;
+}
+function renderCoachReply(){
+  const host=$('lp-reply-host');if(!host)return;const lr=latestCoachReply(),hid=loadHiddenReplyAt();
+  if(!lr||(lr.at>0&&lr.at<=hid)||(lr.at===0&&hid>0)){host.innerHTML='';return;}
+  const tall=lr.text.length>420||lr.text.split('\n').length>6,d=lr.at?new Date(lr.at):null,diff=lr.at?Math.max(0,Date.now()-lr.at):0;
+  const ts=!d||isNaN(d)?'':(diff<60000?'Just now':diff<3600000?`${Math.floor(diff/60000)}m ago`:d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}));
+  host.innerHTML=`<div class="lp-reply${replyExpanded?' expanded':''}" id="lp-reply-card" role="region" aria-label="Life Coach message"><div class="lp-reply-hd"><span class="lp-reply-lbl">Life Coach</span>${ts?`<span class="lp-reply-ts">${E(ts)}</span>`:''}<span style="flex:1"></span><button type="button" class="lp-oc" id="lr-quote" title="Quote into composer">Quote</button><button type="button" class="lp-oc" id="lr-logs" title="Open full conversation in Logs">Logs</button>${tall?`<button type="button" class="lp-oc" id="lr-exp">${replyExpanded?'Compact':'Expand'}</button>`:''}<button type="button" class="lp-ibtn" id="lr-x" title="Dismiss until next message">×</button></div><div class="lp-reply-body">${renderCoachMd(lr.text)}</div></div>`;
+  if($('lr-quote'))$('lr-quote').onclick=()=>quoteText(lr.text);if($('lr-logs'))$('lr-logs').onclick=()=>{window.hive?.action?.({kind:'coach_open_logs',silent:true});};
+  if($('lr-exp'))$('lr-exp').onclick=()=>{replyExpanded=!replyExpanded;renderCoachReply();};if($('lr-x'))$('lr-x').onclick=()=>dismissCoachReply(lr.at||Date.now());
+}
 const setHi=(bid,rids)=>{document.querySelectorAll('.lp-ev.hi,.lp-rrow.hi').forEach(el=>el.classList.remove('hi'));if(bid)document.querySelector(`.lp-ev[data-id="${bid}"]`)?.classList.add('hi');for(const rid of (rids||[]))document.querySelector(`.lp-rrow[data-rid="${rid}"]`)?.classList.add('hi');};
 const anchorElFor=o=>!o?null:o.kind==='goal'?document.querySelector(`[data-gid="${o.id}"]`):o.kind==='exrem'?document.querySelector(`[data-exdisc="${o.idx}"]`):(document.querySelector(`.lp-ev[data-id="${o.id}"]`)||document.querySelector(`.lp-rrow[data-rid="${o.id}"]`));
 function closePop(){editObj=null;renderPop();setHi(null,[]);resumeUpdates();}
@@ -481,7 +514,7 @@ function renderDiscoverView(){
 }
 function renderSteer(){
   const host=$('lp-steer');
-  if(HOST_COMPOSER){if(!$('coach-receipts'))host.innerHTML=`<div id="coach-receipts" role="status" aria-live="polite"></div>`;host.style.display=receipts.length?'flex':'none';}
+  if(HOST_COMPOSER){if(!$('coach-receipts'))host.innerHTML=`<div id="coach-receipts" role="status" aria-live="polite"></div>`;host.style.display=(receipts.length||LP.running||LP.last_error)?'flex':'none';}
   else if(!$('s-in')){
     host.style.display='flex';host.innerHTML=`<div id="coach-receipts" role="status" aria-live="polite"></div><div class="lp-steer-box"><textarea id="s-in" data-draft="planner:steer" rows="1" placeholder="Message Life Coach — add tasks, check in, or move any block…"></textarea><button type="button" class="lp-btn-p" id="s-go">Send</button></div>`;
     const ta=$('s-in');ta.value=steerDraft;const grow=()=>{ta.style.height='32px';ta.style.height=Math.min(Math.max(ta.scrollHeight,32),110)+'px';};grow();
@@ -557,9 +590,10 @@ function renderPop(){
     $('om-prep').onclick=async()=>{openMenu=null;renderPop();const r=await postLife({kind:'life_act',id:oid});if(r?.task_id)openTaskUrl(r.task_id);render();};
     $('om-dis').onclick=async()=>{openMenu=null;renderPop();await postLife({kind:'life_act',id:oid,mode:'dismiss'},{allowEmptyOpps:true});OPPS=(OPPS||[]).filter(x=>x.id!==oid);render();};
   }else if(openMenu==='more'){
-    const app=ITEMS.filter(i=>i.status==='applied'&&(i.external_id||i.apple_id)),pend=ITEMS.filter(i=>isDraft(i.status));
-    P.innerHTML=`<div class="lp-menu">${undoStack.length?`<button type="button" id="mo-undo"><span>Undo</span><span class="lp-rmeta">⌘Z</span></button>`:''}${redoStack.length?`<button type="button" id="mo-redo"><span>Redo</span><span class="lp-rmeta">⇧⌘Z</span></button>`:''}${undoStack.length||redoStack.length?'<div class="lp-pop-sep"></div>':''}<button type="button" id="mo-hrz">Refresh schedule</button><button type="button" id="mo-prf">Sync Apple Calendar &amp; Reminders</button><button type="button" id="mo-editws">Edit Life Coach Workspace with Agent</button>${COACH_WS?.customized?'<button type="button" id="mo-rstws">Reset custom Workspace</button>':''}${app.length?`<button type="button" id="mo-un">Undo last sync (${app.length})</button>`:''}${pend.length?`<button type="button" id="mo-dis" style="color:var(--alert)">Dismiss drafts</button>`:''}</div>`;
+    const app=ITEMS.filter(i=>i.status==='applied'&&(i.external_id||i.apple_id)),pend=ITEMS.filter(i=>isDraft(i.status)),lr=latestCoachReply(),hasHiddenReply=!!(lr&&((lr.at>0&&lr.at<=loadHiddenReplyAt())||(lr.at===0&&loadHiddenReplyAt()>0)));
+    P.innerHTML=`<div class="lp-menu">${undoStack.length?`<button type="button" id="mo-undo"><span>Undo</span><span class="lp-rmeta">⌘Z</span></button>`:''}${redoStack.length?`<button type="button" id="mo-redo"><span>Redo</span><span class="lp-rmeta">⇧⌘Z</span></button>`:''}${undoStack.length||redoStack.length?'<div class="lp-pop-sep"></div>':''}${hasHiddenReply?'<button type="button" id="mo-showreply">Show latest coach message</button>':''}<button type="button" id="mo-hrz">Refresh schedule</button><button type="button" id="mo-prf">Sync Apple Calendar &amp; Reminders</button><button type="button" id="mo-editws">Edit Life Coach Workspace with Agent</button>${COACH_WS?.customized?'<button type="button" id="mo-rstws">Reset custom Workspace</button>':''}${app.length?`<button type="button" id="mo-un">Undo last sync (${app.length})</button>`:''}${pend.length?`<button type="button" id="mo-dis" style="color:var(--alert)">Dismiss drafts</button>`:''}</div>`;
     if($('mo-undo'))$('mo-undo').onclick=()=>{openMenu=null;applyUndo(false);};if($('mo-redo'))$('mo-redo').onclick=()=>{openMenu=null;applyUndo(true);};
+    if($('mo-showreply'))$('mo-showreply').onclick=()=>{openMenu=null;renderPop();showCoachReply();};
     $('mo-hrz').onclick=()=>{openMenu=null;act({kind:'planner_run',horizon:'horizon'});};$('mo-prf').onclick=()=>{openMenu=null;act({kind:'planner_sync_proofs'});};
     $('mo-editws').onclick=async()=>{openMenu=null;const r=await postLife({kind:'coach_edit_workspace',instruction:''});if(r?.task_id)openTaskUrl(r.task_id);renderPop();};
     if($('mo-rstws'))$('mo-rstws').onclick=async()=>{openMenu=null;await postLife({kind:'coach_reset_workspace'});if(typeof location!=='undefined')location.reload();};
@@ -580,8 +614,8 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!inField&&!mod&&!e.shiftKey&&!e.isComposing){const ids=editObj?.kind==='item'?[editObj.id]:(viewMode==='task'&&activeTaskId?[activeTaskId]:pickedIds());if(ids.length){e.preventDefault();if(editObj?.kind==='item')commitItemEdit();confirmItems(ids);}return;}
   if((e.key==='Backspace'||e.key==='Delete')&&!inField&&!mod){if(editObj?.kind==='goal'){e.preventDefault();deleteGoal(editObj.id);return;}const delIds=editObj?.kind==='item'?[editObj.id]:pickedIds();if(delIds.length){e.preventDefault();deleteItemsCascade(delIds);}}
 });
-function render(){renderBar();renderNextToast();if(viewMode==='task')renderTaskWorkspace();else if(viewMode==='goals')renderGoalsView();else if(viewMode==='discover')renderDiscoverView();else renderCalendar();renderSteer();renderPop();}
-window.__plannerTest={get state(){return{ITEMS,GOALS,GOALS_REPORT,OPPS,EX_REMS,PLAN,editObj,openMenu,undoLen:undoStack.length,redoLen:redoStack.length,dayOffset,viewMode,activeTaskId,replanCount:pendingReplan.size};},loadPlan,updatePlanner,prioritizeAsap,deferLater,setItemPriority,openTaskWorkspace,confirmItems,deleteItemsCascade,applyUndo,pushUndo,openItem,openGoal,commitPop};
+function render(){renderBar();renderNextToast();renderCoachReply();if(viewMode==='task')renderTaskWorkspace();else if(viewMode==='goals')renderGoalsView();else if(viewMode==='discover')renderDiscoverView();else renderCalendar();renderSteer();renderPop();}
+window.__plannerTest={get state(){return{ITEMS,GOALS,GOALS_REPORT,OPPS,EX_REMS,PLAN,COACH,hideReplyAt,editObj,openMenu,undoLen:undoStack.length,redoLen:redoStack.length,dayOffset,viewMode,activeTaskId,replanCount:pendingReplan.size};},loadPlan,updatePlanner,prioritizeAsap,deferLater,setItemPriority,openTaskWorkspace,confirmItems,deleteItemsCascade,applyUndo,pushUndo,openItem,openGoal,commitPop,latestCoachReply,renderCoachReply,renderCoachMd,dismissCoachReply,showCoachReply};
 render();
 setInterval(()=>{const nl=$('lp-nowline');if(!nl)return;const d=new Date(),nm=d.getHours()*60+d.getMinutes();if(nm>=START_HR*60&&nm<=END_HR*60)nl.style.top=`${(nm-START_HR*60)/60*H_PX}px`;},60000);
 </script>

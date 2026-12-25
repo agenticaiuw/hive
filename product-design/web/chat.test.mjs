@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { renderRichOutcomeHtml } from './chat.js';
+import { coachLogsHtml, homePageHtml } from './panels.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -13,4 +17,21 @@ test('renderRichOutcomeHtml renders clickable dark-mode thumbnail galleries and 
   assert.ok(html.includes("openHiveTarget('hive:///Users/you/my%20shot%20(1).png')") && html.includes('title="/Users/you/my shot (1).png"') && html.includes("openHiveTarget('hive://knowledge?tab=rules')"));
   const explicitLocal = renderRichOutcomeHtml('![Preview](hive://file?path=%2FUsers%2Fyou%2Fpreview.png)', esc);
   assert.ok(!explicitLocal.includes('<img') && explicitLocal.includes("openHiveTarget('hive:///Users/you/preview.png')"));
+});
+
+test('Life Coach Workspace, Logs, and Home render full untruncated replies (>1,500 chars) and support dismiss/reopen', () => {
+  const lu = 'Owner:\n\n' + 'Long multi-paragraph scheduling question. '.repeat(48) + 'END_U_WEB';
+  const lc = '### 3-Tier Model\n\n- **Tier 1:** ' + 'High-leverage deadlines and clear actions. '.repeat(48) + 'END_C_WEB';
+  const logsHtml = coachLogsHtml([{ at: 1000, user: '', coach: lc }, { at: 900, user: lu, coach: lc }], 2000, () => '1m ago', esc);
+  assert.ok(lu.length > 1800 && lc.length > 2000 && logsHtml.includes('END_U_WEB') && logsHtml.includes('END_C_WEB') && logsHtml.includes('<h3>3-Tier Model</h3>'));
+  const homeHtml = homePageHtml({ state: { approvals: [], always_on_agents: [], life_planner: { mode: 'propose', coach: { last_reply: lc, last_at: 1000, thread: [] }, plan: { items: [] } }, now: 2000 }, sessions: [], auditPlan: null, digestOpen: false, planHidAt: 0, isBgSvc: () => false, waiting: () => false, isScheduled: () => false, fmtSchedule: () => '', isReviewed: () => false, sessionTitle: t => t.title, originPill: () => '', recent: t => t.updated, metaLine: () => '', approvals: () => '', auditPlanHtml: () => '', ago: () => '1m', plural: (n, w) => `${n} ${w}`, esc });
+  assert.ok(homeHtml.includes('Latest message from Life Coach') && homeHtml.includes('3-Tier Model'));
+  const script = fs.readFileSync(path.join(import.meta.dirname, 'planner.html'), 'utf8').match(/<script>([\s\S]*)<\/script>/)[1];
+  const els = {}, drafts = {}; const mk = id => (els[id] ??= { id, innerHTML: '', textContent: '', style: {}, value: '', querySelectorAll: () => [], dataset: {} });
+  const ctx = vm.createContext({ window: { hive: { draft: k => drafts[k] || '', saveDraft: (k, v) => { drafts[k] = v; }, clearDraft: k => { delete drafts[k]; }, action() {} }, addEventListener() {} }, document: { getElementById: mk, querySelectorAll: () => [], querySelector: () => null, addEventListener() {}, body: { style: {} } }, innerWidth: 1200, innerHeight: 800, setTimeout() { return 1; }, clearTimeout() {}, setInterval() { return 1; }, structuredClone });
+  vm.runInContext(script.replace('/*planner*/{}', JSON.stringify({ lp: { mode: 'propose', coach: { last_reply: lc, last_at: 5000, thread: [{ at: 5000, user: lu, coach: lc }] }, plan: { local_now: '2026-12-25T14:00:00-06:00', items: [] } } })), ctx);
+  assert.ok(els['lp-reply-host'].innerHTML.includes('END_C_WEB') && els['lp-reply-host'].innerHTML.includes('<h4>3-Tier Model</h4>'));
+  vm.runInContext('dismissCoachReply(5000)', ctx); assert.equal(els['lp-reply-host'].innerHTML, '');
+  vm.runInContext(`updatePlanner(${JSON.stringify({ lp: { mode: 'propose', coach: { last_reply: 'Newer coach note', last_at: 6000, thread: [{ at: 6000, user: '', coach: 'Newer coach note' }] }, plan: { local_now: '2026-12-25T14:00:00-06:00', items: [] } } })})`, ctx);
+  assert.ok(els['lp-reply-host'].innerHTML.includes('Newer coach note'));
 });
