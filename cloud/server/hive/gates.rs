@@ -544,6 +544,10 @@ impl Hive {
         if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) {
             return Err(("outcome hygiene", err));
         }
+        if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
+            let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, task)).is_some();
+            if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
+        }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
@@ -864,6 +868,13 @@ mod hygiene_and_dependency_tests {
         assert_eq!((hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": hidden})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": inverted})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": good})).is_ok()), ("outcome hygiene", "outcome hygiene", true));
         let cid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Install font", "estimated_mins": 5}), aid, tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
         assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": hidden}), aid, tid).unwrap_err().contains("Do not hide screenshots or images") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": inverted}), aid, tid).unwrap_err().contains("Outcome is inverted") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": good}), aid, tid).is_ok());
+        // Unresolved owner secret/key prerequisite blocks done=true until paused (needs) or tracked via an open assignee='owner' task.
+        let unmet = "Route deployed (falling back to fixed link until the secret STRIPE_SECRET_KEY is added via `npx wrangler secret put STRIPE_SECRET_KEY`).";
+        assert_eq!(hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": unmet})).unwrap_err().0, "unmet owner prerequisite");
+        let sec_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Wire Stripe checkout','Wire checkout','working',?,'checklist',1,1)", args!(req, aid));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).unwrap_err().contains("Unresolved owner"));
+        let _own_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,assignee,at,updated) values(?,'Add STRIPE_SECRET_KEY to Worker','Add key','open',?,'checklist','owner',1,1)", args!(req, aid));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).is_ok());
         let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}, {"title": "Global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid, tid).unwrap())).unwrap();
         let ts = b1["tasks"].as_array().unwrap();
         let (t_schema, t_r1, t_r2, t_dep, t_dep2) = (ts[0]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap(), ts[5]["id"].as_i64().unwrap(), ts[6]["id"].as_i64().unwrap());

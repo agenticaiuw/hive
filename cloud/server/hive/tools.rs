@@ -1087,6 +1087,10 @@ impl Hive {
                         if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&out) {
                             return Err(format!("Task #{tid} outcome rejected: {err}"));
                         }
+                        if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
+                            let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_some();
+                            if !has_open_owner { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+                        }
                         // Prevent reusing the exact same screenshot image across different checklist tasks in one session.
                         let mut img_urls = Vec::new();
                         let mut scan = out.as_str();

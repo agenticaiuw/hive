@@ -290,6 +290,38 @@ pub fn check_outcome_hygiene(text: &str) -> Option<String> {
     }).sum();
     ((above_words >= 75 && above_words > details_words) || above_words > 120).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
 }
+
+/// Rejects `done=true` outcomes that admit an unresolved secret, API key, env var, or manual dashboard setup step still required from the owner.
+pub fn check_unmet_owner_prereq(text: &str) -> Option<String> {
+    const CLI_CMDS: &[&str] = &["wrangler secret put", "fly secrets set", "flyctl secrets set", "vercel env add", "gh secret set", "heroku config:set", "railway variables set"];
+    const NOUNS: &[&str] = &["secret", "api key", "api_key", "secret_key", "access_token", "client_secret", "signing key", "private key", "env var", "environment variable", "credential", "webhook secret", "dns record", "cname"];
+    const UNMET: &[&str] = &[
+        "not yet set", "not set yet", "not yet configured", "not configured yet", "not yet added", "not added yet",
+        "still missing", "is missing", "are missing", "missing from", "until the secret", "until the key", "until secret",
+        "until you add", "until you set", "until you configure", "until configured", "until added", "until set",
+        "falling back to", "falls back to", "fallback until", "you need to add", "you must add", "you'll need to add",
+        "you will need to add", "must be added", "must be set", "needs to be added", "needs to be set", "needs to be configured",
+    ];
+    const RESOLVED: &[&str] = &[
+        "already set", "already added", "already configured", "now set", "now configured", "verified live",
+        "after owner added", "after you added", "added by owner", "blocks done", "rejects done", "prevents agents",
+        "verifier", "regression test", "unit test", "completion gate",
+    ];
+    let raw_low = text.to_ascii_lowercase();
+    for seg in raw_low.split(['\n', ';']).flat_map(|l| l.split(". ")) {
+        let s = seg.trim();
+        if s.is_empty() || RESOLVED.iter().any(|r| s.contains(r)) { continue; }
+        if let Some(cmd) = CLI_CMDS.iter().find(|c| s.contains(**c)) {
+            if !["ran ", "executed ", "completed ", "tested "].iter().any(|p| s.contains(p)) {
+                return Some(format!("Unresolved owner setup prerequisite (`{cmd}`) detected in a `done=true` outcome: never silently ship behind a fallback or bury a required key/secret inside a Done card — either pause with `done=false` (`why`, `need`, exact dashboard/CLI steps) or create an explicit `assignee=\"owner\"` task via `add_tasks` first and state the exact required action at the top of your reply."));
+            }
+        }
+        if let (Some(noun), Some(cue)) = (NOUNS.iter().find(|n| s.contains(**n)), UNMET.iter().find(|u| s.contains(**u))) {
+            return Some(format!("Unresolved owner prerequisite (`{noun}` / `{cue}`) detected in a `done=true` outcome: never close as `done=true` while a required key, secret, or env setup is still missing — either pause with `done=false` (`why`, `need`, exact dashboard/CLI steps) or create an explicit `assignee=\"owner\"` task via `add_tasks` first and state the required action at the top of your reply."));
+        }
+    }
+    None
+}
 fn strip_markdown_code(text: &str) -> String {
     let (mut out, mut fence) = (String::with_capacity(text.len()), None::<char>);
     for raw in text.lines() {
@@ -595,5 +627,11 @@ mod tests {
         assert!(footprints_overlap("src/api/foo_*.rs", "src/api/*_test.rs") && !footprints_overlap("src/api/*.rs", "src/api/*.md"));
         assert!(!footprints_overlap("src/**/*.rs", "src/sub/*.md") && footprints_overlap("deploy", "deploy:prod") && footprints_overlap("deploy:*", "deploy:staging"));
         assert!(!footprints_overlap("deploy:staging", "deploy:prod") && footprints_overlap("schema", "schema:users") && !footprints_overlap("schema:tasks", "schema:users"));
+        assert!(check_unmet_owner_prereq("Route supports STRIPE_SECRET_KEY (gracefully falling back to the $3 link until the secret is added).").is_some());
+        assert!(check_unmet_owner_prereq("STRIPE_SECRET_KEY is not yet set in Worker secrets — run `npx wrangler secret put STRIPE_SECRET_KEY`.").is_some());
+        assert!(check_unmet_owner_prereq("Built webhook handler; you will need to add WEBHOOK_SECRET in dashboard env vars.").is_some());
+        assert!(check_unmet_owner_prereq("Verified live multi-currency checkout after owner added STRIPE_SECRET_KEY to the Worker.").is_none());
+        assert!(check_unmet_owner_prereq("Added completion gate verifier that blocks done=true when a secret is not yet set.").is_none());
+        assert!(check_unmet_owner_prereq("All unit tests pass and UI layout is verified.").is_none());
     }
 }
