@@ -3,6 +3,8 @@ on: { push: { branches: [main] }, pull_request: {}, workflow_dispatch: {} }
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -33,6 +35,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-check-linux-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-linux-
       - run: cargo clippy -p hive-protocol -p hive-server -p hive-phone --all-targets -- -D dead_code && cargo test -p hive-protocol -p hive-server -p hive-phone
   mac:
     needs: [check]
@@ -41,6 +52,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-check-mac-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-mac-
       - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace
       - run: bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
       - run: cargo build -p hive -p hive-server && automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
@@ -53,6 +73,15 @@ jobs:
         with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}" }
       - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-check-windows-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-windows-
       - run: cargo build -p hive
       - run: cargo test -p hive -p hive-protocol -p hive-server
       - run: dotnet build automation/desktop/windows/HiveIDE.csproj -c Release

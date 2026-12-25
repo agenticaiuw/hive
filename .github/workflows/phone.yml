@@ -1,9 +1,10 @@
 # Builds Hive.ipa for iOS, uploads to `latest` release, and publishes signed OTA bundle to GitHub Pages.
 name: phone
 on:
-  push:
+  workflow_run:
+    workflows: ["check"]
+    types: [completed]
     branches: [main]
-    paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/*.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   pull_request:
     paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/*.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
@@ -14,11 +15,75 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: phone-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.chk.outputs.run }}
+      sha: ${{ steps.chk.outputs.sha }}
+    steps:
+      - if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          ref: "${{ github.event.workflow_run.head_sha }}"
+          fetch-depth: 0
+      - id: chk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WF_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WF_EVENT: ${{ github.event.workflow_run.event }}
+          WF_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            printf 'run=true\nsha=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            printf 'run=true\nsha=%s\n' "$PR_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$WF_CONCLUSION" != "success" ] || [ "$WF_EVENT" = "pull_request" ]; then
+            echo "Skipping phone build for workflow_run (event=$WF_EVENT, conclusion=$WF_CONCLUSION)."
+            printf 'run=false\nsha=%s\n' "${WF_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sha="${WF_SHA:-$GITHUB_SHA}"
+          base=""
+          prev=$(gh release download latest -p phone-version -O - --repo "${{ github.repository }}" 2>/dev/null | tr -d '\r\n' || true)
+          if [ -n "$prev" ] && git cat-file -e "${prev}^{commit}" 2>/dev/null; then
+            if git merge-base --is-ancestor HEAD "$prev" 2>/dev/null; then
+              echo "Skipping phone build: latest phone-version ($prev) already includes $sha."
+              printf 'run=false\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif git merge-base --is-ancestor "$prev" HEAD 2>/dev/null; then
+              base="$prev"
+            fi
+          fi
+          if [ -z "$base" ]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              base="HEAD~1"
+            else
+              echo "No parent commit found for $sha; running phone build."
+              printf 'run=true\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          files=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
+          if printf '%s\n' "$files" | grep -qE '^(automation/browser/([^/]+\.(js|html|png)|manifest\.json)|cloud/p2p\.rs|automation/phone/ios/.+|automation/phone/provision\.rs|product-design/web/chat\.js|product-design/icon\.png|\.github/workflows/phone\.yml)$'; then
+            echo "Phone files changed between $base and $sha; running phone build."
+            printf 'run=true\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          else
+            echo "No phone files changed between $base and $sha; skipping phone build."
+            printf 'run=false\nsha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          fi
   ipa:
+    needs: [gate]
+    if: needs.gate.outputs.run == 'true'
     runs-on: macos-latest
+    timeout-minutes: 45
     env:
       SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && secrets.IOS_CERTIFICATE != '' }}
       FAST_RESIGN: ${{ github.event_name == 'workflow_dispatch' && inputs.udid != '' }}
@@ -26,7 +91,7 @@ jobs:
       signed: ${{ env.SIGN }}
     steps:
       - uses: actions/checkout@v7
-        with: { ref: "${{ github.event.pull_request.head.sha || github.sha }}", fetch-depth: 0 }
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 }
       - if: env.FAST_RESIGN != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -90,20 +155,23 @@ jobs:
           cargo test --locked --manifest-path automation/phone/ios/Cargo.toml
           cargo build --locked --release --target aarch64-apple-ios --manifest-path automation/phone/ios/Cargo.toml
       - if: env.RESIGNED != 'true'
-        run: automation/phone/ios/build.sh
+        run: |
+          automation/phone/ios/build.sh
+          printf '%s\n' "${{ needs.gate.outputs.sha }}" > target/phone-version
       - uses: actions/upload-artifact@v7
         with:
           name: Hive
           path: |
             target/Hive.ipa
             target/Hive-Unsigned.ipa
+            target/phone-version
       - if: env.SIGN == 'true'
         uses: actions/upload-pages-artifact@v3
         with: { path: target/pages }
 
   release:
     needs: [ipa]
-    if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: needs.ipa.result == 'success' && github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -112,17 +180,18 @@ jobs:
         run: |
           gh release upload latest target/Hive.ipa --clobber --repo "${{ github.repository }}"
           [ -f target/Hive-Unsigned.ipa ] && gh release upload latest target/Hive-Unsigned.ipa --clobber --repo "${{ github.repository }}" || true
+          [ -f target/phone-version ] && gh release upload latest target/phone-version --clobber --repo "${{ github.repository }}" || true
 
   # Runs only on manual workflow_dispatch (never competing for a second macOS runner on pushes/PRs).
   appstore:
-    needs: [ipa]
-    if: github.event_name == 'workflow_dispatch' && inputs.udid == ''
+    needs: [gate, ipa]
+    if: needs.ipa.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.udid == ''
     runs-on: macos-latest
     env:
       DIST_SIGN: ${{ github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && secrets.IOS_DIST_CERTIFICATE != '' && secrets.APPSTORE_PROFILE_APP != '' && secrets.APPSTORE_PROFILE_SAFARI != '' }}
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 }
       - name: Import Apple Distribution certificate and App Store profiles
         if: env.DIST_SIGN == 'true'
         env:
@@ -163,7 +232,7 @@ jobs:
 
   pages:
     needs: [ipa]
-    if: github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.ipa.outputs.signed == 'true'
+    if: needs.ipa.result == 'success' && github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.ipa.outputs.signed == 'true'
     runs-on: ubuntu-latest
     permissions: { pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}manifest.plist" }
