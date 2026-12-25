@@ -460,11 +460,19 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
-    private func tryDeliverToAntigravityDesktop(taskId: Int, text: String) async -> Bool {
-        guard let t = tasks.first(where: { $0.id == taskId }), t.agentName.hasPrefix("antigravity:") else { return false }
-        let agent = t.agentName, title = tasks.first(where: { $0.agentName == agent && $0.mode == "external" })?.title ?? t.title
-        let ok = await Task.detached(priority: .userInitiated) { AntigravityBridge.deliverPrompt(agentName: agent, text: text, fallbackTitle: title) }.value
+    private func tryDeliverToAntigravityDesktop(taskId: Int, text: String, files: [URL] = []) async -> Bool {
+        guard let t = tasks.first(where: { $0.id == taskId }), !t.agentName.isEmpty else { return false }
+        let agent = t.agentName
+        guard agent.hasPrefix("antigravity:") else {
+            AntigravityBridge.markInboxDirty(agentName: agent)
+            return false
+        }
+        let ext = tasks.first(where: { $0.agentName == agent && $0.mode == "external" })
+        let fallbacks = [t.sessionTitle, ext?.sessionTitle ?? "", ext?.title ?? "", t.title]
+        let payload = AntigravityBridge.appendLocalAttachmentHints(text: text, localFiles: files)
+        let ok = await Task.detached(priority: .userInitiated) { AntigravityBridge.deliverPrompt(agentName: agent, text: payload, fallbackTitles: fallbacks) }.value
         if ok { flash("Sent directly to Antigravity Desktop") }
+        else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
     func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = []) async -> Bool {
@@ -536,7 +544,7 @@ extension IdeStore {
                 let ch = option.label.trimmingCharacters(in: .whitespacesAndNewlines), det = option.detail.trimmingCharacters(in: .whitespacesAndNewlines)
                 var reply = det.isEmpty ? "Clarification selected: \(ch)" : "Clarification selected: \(ch) — \(det)"
                 if !text.isEmpty && text.caseInsensitiveCompare(ch) != .orderedSame { reply += "\nAdditional owner note: \(text)" }
-                if !queue, await tryDeliverToAntigravityDesktop(taskId: cid, text: reply) { cb["delivery"] = "desktop_ui" }
+                if !queue, await tryDeliverToAntigravityDesktop(taskId: cid, text: reply, files: files) { cb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(cid)/clarify", body: cb, timeout: 30, idempotent: true)
             } else if let tid {
                 let fus = replyTargets
@@ -553,7 +561,7 @@ extension IdeStore {
                     clearFollowUp()
                 }
                 let deliverText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(msgText)" : msgText
-                if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText) { mb["delivery"] = "desktop_ui" }
+                if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText, files: files) { mb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30, idempotent: true)
                 if let resp = ok as? [String: Any], let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid {
                     queuedMessages = qarr.map(QueuedMessageItem.init)

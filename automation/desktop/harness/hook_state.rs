@@ -8,7 +8,10 @@ fn sid_key(session: &str) -> &str { let s = session.trim(); if s.is_empty() { "l
 pub(super) fn read_doc(p: &Path) -> Value { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({})) }
 fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 fn cap_chars(s: &str, max: usize) -> String { if s.chars().count() <= max { s.into() } else { s.chars().take(max.saturating_sub(1)).collect::<String>() + "…" } }
+pub(super) fn fnv1a(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
 fn norm_words(s: &str) -> String { s.replace("@[Quote]", " ").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
+fn prompt_fp(s: &str) -> String { let n = norm_words(s); if n.is_empty() { String::new() } else { format!("{:016x}", fnv1a(&n)) } }
+fn push_cleared(s: &mut serde_json::Map<String, Value>, fp: &str) { if fp.is_empty() { return; } let mut cur = str_list(s.get("cleared_prompts").unwrap_or(&Value::Null)); cur.retain(|x| x != fp); cur.push(fp.into()); if cur.len() > 24 { cur.drain(0..cur.len() - 24); } s.insert("cleared_prompts".into(), json!(cur)); }
 fn quote_matches(q: &str, p: &str) -> bool {
     let (qn, pn) = (norm_words(q), norm_words(p));
     if qn.is_empty() || pn.is_empty() { return false; }
@@ -49,14 +52,16 @@ pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { 
 pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
     let clean = cap_chars(&prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" "), 140);
     if clean.is_empty() || session.trim().is_empty() { return; }
+    let fp = prompt_fp(prompt);
     mutate(p, session, |s, now| {
         s.remove("waiting_bg_at");
+        if !fp.is_empty() && str_list(s.get("cleared_prompts").unwrap_or(&Value::Null)).iter().any(|x| x == &fp) { return; }
         let prepaid = s.get("prepaid_at").and_then(Value::as_u64).unwrap_or(0);
         let pqs = str_list(s.get("prepaid_quotes").unwrap_or(&Value::Null));
         let hit = (!pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 600 && pqs.iter().any(|q| quote_matches(q, prompt)))
             || (pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 20);
-        if hit { s.remove("prepaid_at"); s.remove("prepaid_quotes"); s.remove("pending_prompt"); }
-        else { s.insert("pending_prompt".into(), json!({"preview": clean, "at": now})); }
+        if hit { push_cleared(s, &fp); s.remove("prepaid_at"); s.remove("prepaid_quotes"); s.remove("pending_prompt"); }
+        else { s.insert("pending_prompt".into(), json!({"preview": clean, "fp": fp, "at": now})); }
     });
 }
 pub fn pending_prompt(p: &Path, session: &str) -> Option<String> {
@@ -66,12 +71,19 @@ pub fn pending_prompt(p: &Path, session: &str) -> Option<String> {
     let at = pp["at"].as_u64().unwrap_or(0);
     (at == 0 || now_secs().saturating_sub(at) <= 1800).then(|| preview.into())
 }
+fn clear_pending_in(s: &mut serde_json::Map<String, Value>, now: u64) -> bool {
+    let Some(pp) = s.remove("pending_prompt") else { return false };
+    let pfp = pp["fp"].as_str().filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| prompt_fp(pp["preview"].as_str().unwrap_or("")));
+    push_cleared(s, &pfp); s.insert("last_cleared_at".into(), json!(now)); s.remove("prepaid_at"); s.remove("prepaid_quotes"); true
+}
+pub fn mark_prompt_cleared(p: &Path, session: &str, prompt: &str) {
+    if !session.trim().is_empty() { let fp = prompt_fp(prompt); mutate(p, session, |s, now| { clear_pending_in(s, now); push_cleared(s, &fp); }); }
+}
 pub fn mark_task_recorded(p: &Path, session: &str, allow_prepay: bool) { mark_task_recorded_with(p, session, allow_prepay, &[]); }
 pub fn mark_task_recorded_with(p: &Path, session: &str, allow_prepay: bool, quotes: &[String]) {
     if session.trim().is_empty() { return; }
     mutate(p, session, |s, now| {
-        if s.remove("pending_prompt").is_some() { s.insert("last_cleared_at".into(), json!(now)); s.remove("prepaid_at"); s.remove("prepaid_quotes"); return; }
-        if !allow_prepay { return; }
+        if clear_pending_in(s, now) || !allow_prepay { return; }
         let vq: Vec<String> = quotes.iter().map(|q| norm_words(q)).filter(|n| n.len() >= 10 || n.split_whitespace().filter(|w| w.len() >= 3).count() >= 2).collect();
         if !vq.is_empty() {
             let mut cur = str_list(s.get("prepaid_quotes").unwrap_or(&Value::Null));
@@ -182,34 +194,73 @@ pub fn mark_approval_consumed(p: &Path, session: &str, hash: &str, id: &str) {
 }
 pub fn is_approval_consumed(p: &Path, session: &str, id: &str) -> bool { !id.trim().is_empty() && str_list(&read_doc(p)["sessions"][sid_key(session)]["consumed_approvals"]).iter().any(|x| x == id.trim()) }
 
+pub fn inbox_poll_due(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, session: &str) -> bool {
+    let sid = session.trim();
+    if sid.is_empty() { return false; }
+    if !has_seen_file { return true; }
+    let mut bump = |pfx: &str, val: u64| -> bool {
+        let entry = format!("{pfx}{val}");
+        if seen_list.iter().any(|k| k == &entry) { return false; }
+        seen_list.retain(|k| !k.starts_with(pfx)); seen_list.push(entry);
+        if seen_list.len() > 128 { seen_list.drain(0..seen_list.len() - 128); }
+        *dirty_flag = true; true
+    };
+    let dirty_ts = read_doc(dirty_path)[sid].as_u64().unwrap_or(0);
+    if dirty_ts > 0 && bump(&format!("ibd:{sid}="), dirty_ts) { return true; }
+    bump(&format!("ib:{sid}="), now_secs() / 5)
+}
+pub(crate) fn parse_pbtxt_title(raw: &str) -> Option<String> {
+    let mut chars = raw.split("title:").nth(1)?.trim_start().chars();
+    if chars.next() != Some('"') { return None; }
+    let (mut out, mut esc) = (String::new(), false);
+    for ch in chars { if esc { out.push(if ch == 'n' { '\n' } else { ch }); esc = false; } else if ch == '\\' { esc = true; } else if ch == '"' { break; } else { out.push(ch); } }
+    (!out.trim().is_empty()).then(|| out.trim().to_string())
+}
 fn extract_agy_title(v: &Value) -> Option<String> {
     let c = v.get("conversation").filter(|c| c.is_object()).unwrap_or(v);
     [c["annotations"]["title"].as_str(), c["state"]["summary"].as_str()].into_iter().flatten().map(str::trim).find(|s| !s.is_empty()).map(String::from)
 }
+fn write_agy_title(path: &Path, sid: &str, title: &str) {
+    let (now, mut doc, t) = (now_secs(), read_doc(path), title.trim());
+    if sid.is_empty() || t.is_empty() || (doc[sid]["title"].as_str() == Some(t) && doc[sid]["updated"].as_u64().is_some_and(|u| u > 0 && now.saturating_sub(u) < 300)) { return; }
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(sid.into(), json!({"title": t, "updated": now}));
+        if map.len() > 256 { let mut ks: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v["updated"].as_u64().unwrap_or(0))).collect(); ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(map.len() - 256) { map.remove(&k); } }
+    }
+    if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(path, &jb); }
+}
+pub(crate) fn cache_antigravity_desktop_title_from_sqlite_at(path: &Path, db_path: &Path, sid: &str) -> bool {
+    let sid = sid.trim();
+    if sid.is_empty() || !db_path.is_file() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return false; }
+    let (now, doc) = (now_secs(), read_doc(path));
+    if doc[sid]["title"].as_str().is_some_and(|t| !t.trim().is_empty()) && doc[sid]["updated"].as_u64().is_some_and(|u| u > 0 && now.saturating_sub(u) < 300) { return true; }
+    let sql = format!("select title from conversation_summaries where conversation_id='{sid}' limit 1;");
+    let Ok(out) = std::process::Command::new("sqlite3").args(["-init", "/dev/null", "-batch", "-noheader", "-readonly", &db_path.to_string_lossy(), &sql]).output() else { return false };
+    let t = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+    if !out.status.success() || t.is_empty() { return false; }
+    write_agy_title(path, sid, &t); true
+}
 pub fn cache_antigravity_desktop_title(sid: &str) {
     let sid = sid.trim();
     if sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_whitespace) { return; }
+    let path = hive_protocol::conf_path("agy-desktop-titles");
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) {
+        if let Some(t) = std::fs::read_to_string(home.join(".gemini/antigravity/annotations").join(format!("{sid}.pbtxt"))).ok().and_then(|s| parse_pbtxt_title(&s)) { write_agy_title(&path, sid, &t); return; }
+        if cache_antigravity_desktop_title_from_sqlite_at(&path, &home.join(".gemini/antigravity/conversation_summaries.db"), sid) { return; }
+    }
     let (Ok(addr), Ok(tok)) = (std::env::var("ANTIGRAVITY_LS_ADDRESS"), std::env::var("ANTIGRAVITY_CSRF_TOKEN")) else { return };
-    cache_antigravity_desktop_title_at(&hive_protocol::conf_path("agy-desktop-titles"), sid, &addr, &tok);
+    cache_antigravity_desktop_title_at(&path, sid, &addr, &tok);
 }
 pub(crate) fn cache_antigravity_desktop_title_at(path: &Path, sid: &str, addr: &str, tok: &str) {
     let (sid, addr, tok) = (sid.trim(), addr.trim(), tok.trim());
     if sid.is_empty() || addr.is_empty() || tok.is_empty() { return; }
-    let (now, mut doc) = (now_secs(), read_doc(path));
+    let (now, doc) = (now_secs(), read_doc(path));
     if doc[sid]["title"].as_str().is_some_and(|t| !t.trim().is_empty()) && doc[sid]["updated"].as_u64().is_some_and(|u| u > 0 && now.saturating_sub(u) < 300) { return; }
     let host = addr.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
     let Ok(resp) = ureq::post(&format!("http://{host}/product.v1.ConversationService/GetConversation")).timeout(std::time::Duration::from_secs(1))
         .set("Content-Type", "application/json").set("Connect-Protocol-Version", "1").set("x-antigravity-csrf-token", tok)
         .send_string(&json!({"conversationId": sid}).to_string()) else { return };
-    let Some(title) = resp.into_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| extract_agy_title(&v)) else { return };
-    if let Some(map) = doc.as_object_mut() {
-        map.insert(sid.into(), json!({"title": title, "updated": now}));
-        if map.len() > 256 {
-            let mut ks: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), v["updated"].as_u64().unwrap_or(0))).collect();
-            ks.sort_by_key(|(_, ts)| *ts); for (k, _) in ks.into_iter().take(map.len() - 256) { map.remove(&k); }
-        }
-    }
-    if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(path, &jb); }
+    if let Some(title) = resp.into_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| extract_agy_title(&v)) { write_agy_title(path, sid, &title); }
 }
 #[cfg(test)]
 mod tests {
@@ -248,5 +299,26 @@ mod tests {
         cache_antigravity_desktop_title_at(&p, "conv-ttl", &addr, "tok-123");
         assert_eq!((read_doc(&p)["conv-ttl"]["title"].as_str(), hits.load(Ordering::SeqCst)), (Some("Renamed"), 2));
         let _ = srv.join(); let _ = std::fs::remove_file(&p);
+        assert_eq!(parse_pbtxt_title(r#"title:"Migrate \"Demo\" App" last_user_view_time:{seconds:1}"#).as_deref(), Some("Migrate \"Demo\" App"));
+        let dirty = std::env::temp_dir().join(format!("hive-inbox-dirty-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&dirty);
+        let (mut seen, mut flag) = (Vec::new(), false);
+        assert!(inbox_poll_due(&mut seen, &mut flag, true, &dirty, "sess-1") && flag);
+        assert!(!inbox_poll_due(&mut seen, &mut flag, true, &dirty, "sess-1"));
+        write_atomic(&dirty, br#"{"sess-1":1001}"#);
+        assert!(inbox_poll_due(&mut seen, &mut flag, true, &dirty, "sess-1"));
+        assert!(!inbox_poll_due(&mut seen, &mut flag, true, &dirty, "sess-1"));
+        write_atomic(&dirty, br#"{"sess-1":1002}"#);
+        assert!(inbox_poll_due(&mut seen, &mut flag, true, &dirty, "sess-1"));
+        let (db, cp, clr) = (std::env::temp_dir().join(format!("hive-agy-s-{}.db", std::process::id())), std::env::temp_dir().join(format!("hive-agy-s-{}.json", std::process::id())), std::env::temp_dir().join(format!("hive-clr-{}.json", std::process::id())));
+        for f in [&dirty, &db, &cp, &clr] { let _ = std::fs::remove_file(f); }
+        if std::process::Command::new("sqlite3").args([&db.to_string_lossy(), "create table conversation_summaries(conversation_id text, title text); insert into conversation_summaries values('conv-sql','Review And Merge Pull Requests');"]).status().is_ok_and(|s| s.success()) {
+            assert!(cache_antigravity_desktop_title_from_sqlite_at(&cp, &db, "conv-sql") && read_doc(&cp)["conv-sql"]["title"].as_str() == Some("Review And Merge Pull Requests") && !cache_antigravity_desktop_title_from_sqlite_at(&cp, &db, "bad'id"));
+        }
+        set_pending_prompt(&clr, "s1", "Check out this link"); mark_task_recorded(&clr, "s1", false);
+        set_pending_prompt(&clr, "s1", "Check out this link"); assert!(pending_prompt(&clr, "s1").is_none());
+        set_pending_prompt(&clr, "s1", "Now ship the bridge fix"); assert!(pending_prompt(&clr, "s1").is_some());
+        mark_prompt_cleared(&clr, "s1", "Pre-tracked ask"); set_pending_prompt(&clr, "s1", "Pre-tracked ask"); assert!(pending_prompt(&clr, "s1").is_none());
+        for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }
 }

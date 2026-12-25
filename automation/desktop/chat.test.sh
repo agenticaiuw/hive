@@ -10,6 +10,7 @@ done
 cat > "$testdir/ChatTests.swift" <<'SWIFT'
 import AppKit
 import Foundation
+import SQLite3
 
 @main
 struct ChatTests {
@@ -797,7 +798,31 @@ struct ChatTests {
         let containerT = TaskItem(id: 2297, title: "Relay parent", status: "done", project: "hive", need: "", updated: 54, mode: "worker", agentId: 266)
         let visMixed = BoardSession.visiblePanelTasks(in: [extTask, mergedCk, containerT])
         precondition(visMixed.map(\.id) == [2331, 2303], "Merged checklist tasks must never hide external tasks in the sidebar, while still hiding worker containers: \(visMixed.map(\.id))")
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, and mixed external/checklist sidebar visibility)")
+        // AntigravityBridge: SQLite/pbtxt/cache title resolution, truncation matching, delivery advancement, attachment hints, and inbox-dirty signaling.
+        let agyHome = FileManager.default.temporaryDirectory.appendingPathComponent("hive-agy-bridge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: agyHome) }
+        let agySid = "11111111-2222-3333-4444-555555555555", agySid2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        try! FileManager.default.createDirectory(at: agyHome.appendingPathComponent(".gemini/antigravity/brain/\(agySid)"), withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: agyHome.appendingPathComponent(".gemini/antigravity/annotations"), withIntermediateDirectories: true)
+        try! "title: \"Review \\\"Live\\\" PRs\"\n".write(to: agyHome.appendingPathComponent(".gemini/antigravity/annotations/\(agySid).pbtxt"), atomically: true, encoding: .utf8)
+        var sdb: OpaquePointer?
+        precondition(sqlite3_open(agyHome.appendingPathComponent(".gemini/antigravity/conversation_summaries.db").path, &sdb) == SQLITE_OK)
+        precondition(sqlite3_exec(sdb, "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, step_count INT, last_user_input_time TEXT, status TEXT); INSERT INTO conversation_summaries VALUES('\(agySid2)','Migrate Project To Cloudflare',12,'2026-12-25T05:00:00Z','CASCADE_RUN_STATUS_IDLE');", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(sdb)
+        precondition(AntigravityBridge.desktopSessionId(from: "antigravity:\(agySid)", home: agyHome.path) == agySid && AntigravityBridge.desktopSessionId(from: "antigravity:../bad", home: agyHome.path) == nil)
+        precondition(AntigravityBridge.parseAnnotationTitle("title: \"Fix \\\"Chat\\\" Bug\" other: 1") == "Fix \"Chat\" Bug")
+        let sqlRow = AntigravityBridge.summaryDbRow(for: agySid2, home: agyHome.path)
+        precondition(sqlRow?.title == "Migrate Project To Cloudflare" && sqlRow?.stepCount == 12 && sqlRow?.status == "CASCADE_RUN_STATUS_IDLE")
+        let cands = AntigravityBridge.candidateTitles(for: agySid2, fallbackTitles: ["Antigravity", "Hive", "Fallback Session"], home: agyHome.path, mapPath: agyHome.appendingPathComponent("missing.json").path)
+        precondition(cands == ["Migrate Project To Cloudflare", "Fallback Session"], "SQLite title must rank first and generic titles must be filtered: \(cands)")
+        precondition(AntigravityBridge.titlesMatch(windowTitle: "Migrate Project To Cloudf...", expected: "Migrate Project To Cloudflare") && AntigravityBridge.titlesMatch(windowTitle: "hive — Review \"Live\" PRs", expected: "Review \"Live\" PRs") && !AntigravityBridge.titlesMatch(windowTitle: "Antigravity", expected: "Antigravity") && !AntigravityBridge.titlesMatch(windowTitle: "Other Chat", expected: "Migrate Project To Cloudflare"))
+        let snap0 = AntigravityBridge.ActivitySnapshot(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_IDLE")
+        precondition(!AntigravityBridge.didAdvance(from: snap0, to: snap0) && AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 120, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_IDLE")) && AntigravityBridge.didAdvance(from: snap0, to: .init(transcriptSize: 100, stepCount: 5, lastUserInputTime: "t1", status: "CASCADE_RUN_STATUS_RUNNING")))
+        let dirtyPath = agyHome.appendingPathComponent("inbox-dirty.json").path
+        AntigravityBridge.markInboxDirty(agentName: "antigravity:\(agySid)", path: dirtyPath, nowMs: 12345)
+        let dirtyDict = (try? JSONDecoder().decode([String: Int64].self, from: Data(contentsOf: URL(fileURLWithPath: dirtyPath)))) ?? [:]
+        precondition(dirtyDict[agySid] == 12345 && AntigravityBridge.appendLocalAttachmentHints(text: "Hi", localFiles: [tmpImg]).contains("Local attachment on Mac: \(tmpImg.path)"))
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
     }
 }
 SWIFT

@@ -280,7 +280,7 @@ pub mod hook {
         if let Some(reply) = handle_with_seen(&e, args.first().map(String::as_str).unwrap_or(""), ev, &hive, Some(&hive_protocol::conf_path("hook-seen"))) { println!("{reply}"); }
     }
 
-    fn fnv1a(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) }
+    use hook_state::fnv1a;
     fn session_id(e: &Value) -> &str { ["session_id", "sessionId", "conversation_id", "conversationId"].iter().find_map(|k| e[*k].as_str()).unwrap_or("") }
     fn root_session_id(e: &Value) -> &str { ["rootConversationId", "root_conversation_id"].iter().find_map(|k| e[*k].as_str()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| session_id(e)) }
     fn is_agy(e: &Value, cli: &str) -> bool { cli.eq_ignore_ascii_case("antigravity") || ["hookEventName", "lastUserInput", "workspacePaths", "conversationId", "invocationNum", "continuationActive"].iter().any(|k| e.get(*k).is_some()) }
@@ -308,11 +308,7 @@ pub mod hook {
             self.list.retain(|k| !k.starts_with(prefix)); self.list.push(entry); if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
             self.dirty = true; false
         }
-        fn heartbeat_due(&mut self, session: &str) -> bool {
-            if session.is_empty() { return false; }
-            let bucket = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 45).unwrap_or(0);
-            self.path.is_none() || !self.mark_once(&format!("hb:{session}:{bucket}"))
-        }
+        fn inbox_due(&mut self, session: &str) -> bool { hook_state::inbox_poll_due(&mut self.list, &mut self.dirty, self.path.is_some(), &self.path.as_ref().map(|p| p.with_file_name("inbox-dirty.json")).unwrap_or_else(|| hive_protocol::conf_path("inbox-dirty")), session) }
     }
     impl Drop for SeenCache { fn drop(&mut self) { if self.dirty { if let (Some(p), Ok(b)) = (&self.path, serde_json::to_vec(&self.list)) { write_atomic(p, &b); } } } }
     fn norm_event(raw: &str) -> &str {
@@ -511,14 +507,8 @@ pub mod hook {
         (!t.is_empty()).then(|| if agy { json!({"injectSteps":[{"systemMessage":{"systemMessage":t}}]}) } else { json!({"hookSpecificOutput":{"hookEventName":event,"additionalContext":t}}) })
     }
     fn inbox_url(session: &str, agy: bool, extra: &str) -> String {
-        let mut url = format!("/api/inbox?session={}", urlencode(session));
-        if !extra.is_empty() { url.push('&'); url.push_str(extra); }
-        if agy {
-            if let Some((m, e)) = detect_agy_model_effort(session) {
-                url.push_str(&format!("&provider=antigravity&model={}", urlencode(&m)));
-                if !e.is_empty() { url.push_str(&format!("&effort={}", urlencode(&e))); }
-            }
-        }
+        let mut url = format!("/api/inbox?session={}{}", urlencode(session), if extra.is_empty() { String::new() } else { format!("&{extra}") });
+        if agy { url.push_str("&provider=antigravity"); if let Some((m, e)) = detect_agy_model_effort(session) { url.push_str(&format!("&model={}", urlencode(&m))); if !e.is_empty() { url.push_str(&format!("&effort={}", urlencode(&e))); } } }
         url
     }
     fn inbox_texts(r: &Value) -> Vec<&str> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty())).collect() }
@@ -630,7 +620,7 @@ pub mod hook {
         let env_sid = (!delegated).then_some(ov).flatten()
             .map(|v| { let t = v.trim(); t.split_once(':').map(|(_, r)| r).unwrap_or(t).trim().to_string() })
             .filter(|s| !s.is_empty());
-        let session = env_sid.as_deref().unwrap_or(raw_sid);
+        let (session, prompt_sid) = (env_sid.as_deref().unwrap_or(raw_sid), if raw_sid.is_empty() { env_sid.as_deref().unwrap_or(raw_sid) } else { raw_sid });
         let folder = if delegated { raw_folder } else { hook_state::session_folder(&state_path, session).unwrap_or(raw_folder) };
         let (harness, project) = (if !cli_harness.is_empty() { cli_harness } else if agy { "antigravity" } else { "claude" }, infer_project(&folder));
         if let Some(sf) = seen_file.filter(|_| !delegated).map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &folder, session); }
@@ -642,7 +632,7 @@ pub mod hook {
 
         if event == "PreToolUse" {
             let mut notes = Vec::new();
-            if !delegated && seen.heartbeat_due(session) {
+            if !delegated && seen.inbox_due(session) {
                 if agy {
                     if let Ok(r) = hive("GET", &inbox_url(session, true, "peek=1"), None) {
                         let msgs = inbox_texts(&r);
@@ -663,14 +653,14 @@ pub mod hook {
             let inner = inner_mcp_tool(e, &tname);
             if !delegated && (task_tracking_call(e, &tname).is_some() || inner.ends_with("set_project_workspace")) {
                 let (quotes, exp_folder) = extract_task_meta(e);
-                if let Some(prepay) = task_tracking_call(e, &tname) { hook_state::mark_task_recorded_with(&state_path, session, prepay, &quotes); }
+                if let Some(prepay) = task_tracking_call(e, &tname) { hook_state::mark_task_recorded_with(&state_path, prompt_sid, prepay, &quotes); }
                 if !exp_folder.is_empty() && exp_folder != folder && (Path::new(&exp_folder).is_dir() || !Path::new(&folder).is_dir()) {
                     hook_state::set_session_folder(&state_path, session, &exp_folder);
                     if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &exp_folder, session); }
                 }
             }
             if is_ws_publish(e, &tname) { hook_state::set_flag_val(&state_path, session, "ws_dirty", false); hook_state::set_flag(&state_path, session, "ws_nudged"); }
-            if !delegated && is_ask_owner(e, &tname) { hook_state::mark_task_recorded(&state_path, session, false); hook_state::set_flag(&state_path, session, "paused_needs"); }
+            if !delegated && is_ask_owner(e, &tname) { hook_state::mark_task_recorded(&state_path, prompt_sid, false); hook_state::set_flag(&state_path, session, "paused_needs"); }
             if !delegated && is_pause_end(e, &tname) { hook_state::set_flag(&state_path, session, "paused_needs"); }
             if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); }
@@ -716,10 +706,10 @@ pub mod hook {
                 }
             }
             if !delegated && !can_run_before_add_tasks(e, &tname) {
-                if let Some(preview) = hook_state::pending_prompt(&state_path, session) {
+                if let Some(preview) = hook_state::pending_prompt(&state_path, prompt_sid) {
                     match hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None) {
                         Ok(_) => return Some(deny_pretool(agy, format!("Hive task tracker: call `add_tasks(session=\"{session}\", folder=\"{folder}\")` FIRST to record the owner's latest prompt before running `{tname}` (untracked prompt: \"{preview}\")."))),
-                        Err(_) => hook_state::mark_task_recorded(&state_path, session, false),
+                        Err(_) => hook_state::mark_task_recorded(&state_path, prompt_sid, false),
                     }
                 }
             }
@@ -805,8 +795,8 @@ pub mod hook {
                 if let Some(wake) = check_stop_inbox(hive, session, agy, true) { hook_state::set_flag_val(&state_path, session, "paused_needs", false); return Some(wake); }
                 return None;
             }
-            let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, session) } else { None };
-            if pending_untracked.is_none() && hook_state::is_waiting_bg(&state_path, session) { return check_stop_inbox(hive, session, agy, true); }
+            let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, prompt_sid) } else { None };
+            if pending_untracked.is_none() && hook_state::is_waiting_bg(&state_path, session) { return check_stop_inbox(hive, session, agy, false); }
             let list = match &open_res {
                 Ok(_) => open_task_lines(&agent_open),
                 Err(_) => hook_state::offline_open(&state_path, session),
@@ -841,7 +831,7 @@ pub mod hook {
             if let Some(wake) = check_stop_inbox(hive, session, agy, false) { return Some(wake); }
             if open_res.is_ok() {
                 hook_state::prune_prompts(&state_path, session);
-                hook_state::mark_task_recorded(&state_path, session, false);
+                hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if list.is_empty() && !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             }
             return hive("GET", &inbox_url(session, agy, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)));
@@ -897,7 +887,7 @@ pub mod hook {
         }
         // Codex reports bypassPermissions for the owner's full-access chats too.
         let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
-        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{session}="), &format!("{:016x}", fnv1a(prompt))) {
+        if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &format!("{:016x}", fnv1a(prompt))) {
             if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             let (raw_rs, tasks, msgs, reachable) = fetch_scope(hive, &folder, &project, session, agy);
             let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
@@ -915,24 +905,22 @@ pub mod hook {
                 if env_sid.is_none() { for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } } }
                 append_open_tasks(&mut out, &tasks);
                 if in_ws || !tasks.is_empty() {
-                    if !prompt.trim().is_empty() && !hook_state::prompt_tracked_in_tasks(prompt, &tasks) { hook_state::set_pending_prompt(&state_path, session, prompt); } else { hook_state::mark_task_recorded(&state_path, session, false); }
+                    if !prompt.trim().is_empty() && !hook_state::prompt_tracked_in_tasks(prompt, &tasks) { hook_state::set_pending_prompt(&state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(&state_path, prompt_sid, prompt); }
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
                     if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; publish `ui(action=\"task_view\")` only when visual comparison/artifact helps; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
                     else { out += &format!("Hive: log asks via `add_tasks{scope_arg}` before mutating (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
                 } else {
-                    hook_state::mark_task_recorded(&state_path, session, false);
+                    hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                     if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). {RULE_CAPTURE} {MEMORY_INVARIANT}\n"); }
                 }
             } else {
-                hook_state::record_offline(&state_path, session, prompt); hook_state::mark_task_recorded(&state_path, session, false);
+                hook_state::record_offline(&state_path, session, prompt); hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if in_ws || !tasks.is_empty() { out += "Hive offline; owner prompt queued in local hook state until Hive reconnects. Work through every open item until complete.\n"; }
             }
             return emit(agy, out_event, &out);
         }
-        if !session.is_empty() && (inv == 0 || seen.heartbeat_due(session)) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) {
-                for txt in inbox_texts(&r) { out += &format!("Message: {txt}\n"); }
-            }
+        if !session.is_empty() && (inv == 0 || seen.inbox_due(session)) {
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, ""), None) { for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); } }
         }
         emit(agy, out_event, &out)
     }
@@ -1490,6 +1478,14 @@ pub mod hook {
             let before = calls.borrow().len();
             let _ = handle_with_override(&json!({"hookEventName":"SessionStart","conversationId":"sub-2","rootConversationId":"cli-child-9","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
             assert!(!calls.borrow()[before..].iter().any(|c| c.contains("desk-parent-1")));
+            let empty_hive = |_m: &str, _p: &str, _b: Option<&Value>| Ok(json!([]));
+            let desk_ev = json!({"hookEventName":"PreInvocation","conversationId":"desk-parent-1","workspacePaths":[&dir_s],"lastUserInput":"Ship the bridge fix cleanly","invocationNum":1});
+            assert!(handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None).is_some());
+            hook_state::mark_task_recorded(&seen_p.with_file_name("hook-state.json"), "desk-parent-1", false);
+            let _ = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"Follow-up via CLI wake","invocationNum":1}), "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
+            assert!(handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None).is_none() && hook_state::pending_prompt(&seen_p.with_file_name("hook-state.json"), "desk-parent-1").is_none());
+            let _ = std::fs::remove_file(&seen_p); let _ = handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None);
+            assert!(hook_state::pending_prompt(&seen_p.with_file_name("hook-state.json"), "desk-parent-1").is_none());
             std::fs::remove_dir_all(&dir).ok();
         }
     }
