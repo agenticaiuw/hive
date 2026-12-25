@@ -504,8 +504,8 @@ pub mod hook {
         url
     }
     fn conflict_notice(r: &Value) -> Option<String> { (r["coordinator_conflict"] == true).then(|| format!("Single-coordinator lease: active runtime {} owns this Hive session right now — do NOT edit files, spawn subagents, or claim tasks; stand down immediately.", r["active_coordinator"].as_str().filter(|s| !s.is_empty()).unwrap_or("another runtime"))) }
-    fn inbox_texts(r: &Value) -> Vec<&str> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty())).collect() }
-    fn stop_msg_reply(agy: bool, msgs: &[&str]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
+    fn inbox_texts(r: &Value) -> Vec<String> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(hook_state::materialize_remote_attachments)).collect() }
+    fn stop_msg_reply(agy: bool, msgs: &[String]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
         let Some((step, reply)) = latest else { return };
         let open = open_tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -634,8 +634,8 @@ pub mod hook {
                         if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
                         let msgs = inbox_texts(&r);
                         if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
-                            let consumed: Vec<String> = hive("GET", &inbox_url(session, true, raw_sid, primary, ""), None).ok().map(|c| inbox_texts(&c).into_iter().map(String::from).collect()).unwrap_or_default();
-                            let delivered = if consumed.is_empty() { msgs.into_iter().map(String::from).collect() } else { consumed };
+                            let consumed = hive("GET", &inbox_url(session, true, raw_sid, primary, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
+                            let delivered = if consumed.is_empty() { msgs } else { consumed };
                             return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
@@ -648,6 +648,7 @@ pub mod hook {
             let target = files.first().map_or("", |(p, _)| p.as_str());
             let tname = tool_name(e).to_ascii_lowercase();
             let is_edit = tname == "apply_patch" || files.iter().any(|(_, n)| *n > 0) || ["edit", "write", "replace"].iter().any(|k| tname.contains(k));
+            if !is_edit { if let Some(msg) = hook_state::intercept_remote_file_read(&tname, target) { return Some(deny_pretool(agy, msg)); } }
             let inner = inner_mcp_tool(e, &tname);
             if !delegated && (task_tracking_call(e, &tname).is_some() || inner.ends_with("set_project_workspace")) {
                 let (quotes, exp_folder) = extract_task_meta(e);
@@ -859,9 +860,10 @@ pub mod hook {
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs {
-                let txt = m["text"].as_str().unwrap_or("").trim();
-                if !txt.is_empty() && !prompt.contains(txt) { out += &format!("Message: {txt}\n"); }
+                let raw = m["text"].as_str().unwrap_or("").trim();
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); }
             }
+            if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; }
             let tl = if reachable { hook_state::open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
             if !tl.is_empty() { out += &format!("Open Hive Tasks for this session (finish all via `end_tasks`):\n{tl}\n"); }
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
@@ -887,9 +889,10 @@ pub mod hook {
             if need_full && reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             if need_full { let c = super::read_set::format_contracts(&rs_path, &folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
             for m in &msgs {
-                let txt = m["text"].as_str().unwrap_or("").trim();
-                if !txt.is_empty() && !prompt.contains(txt) { out += &format!("Message: {txt}\n"); }
+                let raw = m["text"].as_str().unwrap_or("").trim();
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); }
             }
+            if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
             if reachable {

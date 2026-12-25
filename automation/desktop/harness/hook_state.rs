@@ -359,10 +359,87 @@ pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value
     }
     StopDecision::Block(parts.join("\n\n"))
 }
-pub fn live_inbox_steer_header(msgs: &[&str]) -> Option<&'static str> {
-    if msgs.iter().any(|t| t.starts_with("From owner")) { Some("Live message from the owner via Hive Desktop") }
-    else if msgs.iter().any(|t| t.starts_with("From ")) { Some("Live Hive A2A message") }
+pub fn live_inbox_steer_header<S: AsRef<str>>(msgs: &[S]) -> Option<&'static str> {
+    if msgs.iter().any(|t| t.as_ref().starts_with("From owner")) { Some("Live message from the owner via Hive Desktop") }
+    else if msgs.iter().any(|t| t.as_ref().starts_with("From ")) { Some("Live Hive A2A message") }
     else { None }
+}
+
+fn remote_hive_file_name(raw_path: &str) -> Option<String> {
+    let p = raw_path.trim().trim_end_matches([')', ']', ',', ';', '"', '\'', '`']);
+    let name = p.strip_prefix("/var/lib/hive/files/").or_else(|| p.strip_prefix("/api/files/"))?.trim();
+    (!name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")).then(|| name.into())
+}
+fn extract_remote_attachment_paths(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(pos) = t.find("/var/lib/hive/files/").or_else(|| t.find("/api/files/")) else { continue };
+        let cand = t[pos..].split(['`', ')', ']', '"', '\'']).next().unwrap_or("").trim();
+        if let Some(name) = remote_hive_file_name(cand) {
+            let raw = cand.trim_end_matches([',', ';']).to_string();
+            if !out.iter().any(|(r, _)| r == &raw) { out.push((raw, name)); }
+        }
+    }
+    out
+}
+fn fetch_remote_file_at(cache_dir: &Path, server: &str, token: &str, name: &str) -> Option<PathBuf> {
+    let dst = cache_dir.join(name);
+    if dst.is_file() && std::fs::metadata(&dst).is_ok_and(|m| m.len() > 0) { return Some(dst); }
+    let base = server.trim().trim_end_matches('/');
+    if base.is_empty() || token.trim().is_empty() { return None; }
+    let url = format!("{base}/api/files/{}", super::urlencode(name));
+    let Ok(resp) = ureq::get(&url).timeout(std::time::Duration::from_secs(10)).set("Authorization", &format!("Bearer {}", token.trim())).set("User-Agent", "hive-cli/1.0").call() else { return None };
+    let mut buf = Vec::new();
+    use std::io::Read;
+    if resp.into_reader().take(50 * 1024 * 1024).read_to_end(&mut buf).is_err() || buf.is_empty() { return None; }
+    write_atomic(&dst, &buf);
+    dst.is_file().then_some(dst)
+}
+pub(crate) fn materialize_remote_attachments_at(text: &str, cache_dir: &Path, server: &str, token: &str) -> (String, Vec<String>) {
+    let items = extract_remote_attachment_paths(text);
+    if items.is_empty() { return (text.to_string(), Vec::new()); }
+    let (mut rewritten, mut synced) = (text.to_string(), Vec::new());
+    for (raw, name) in items {
+        if Path::new(&raw).is_file() { continue; }
+        if let Some(local) = fetch_remote_file_at(cache_dir, server, token, &name) {
+            let ls = local.to_string_lossy().into_owned();
+            rewritten = rewritten.replace(&raw, &ls);
+            synced.push(ls);
+        }
+    }
+    (rewritten, synced)
+}
+fn attachment_cache_cfg() -> Option<(PathBuf, String, String)> {
+    #[cfg(test)] { return None; }
+    #[cfg(not(test))] {
+        let cfg = crate::p2p::load()?;
+        let dir = default_path().parent()?.join("attachments");
+        Some((dir, cfg.server, cfg.token))
+    }
+}
+pub fn materialize_remote_attachments(text: &str) -> String {
+    if !text.contains("/var/lib/hive/files/") && !text.contains("/api/files/") { return text.to_string(); }
+    let Some((dir, srv, tok)) = attachment_cache_cfg() else { return text.to_string(); };
+    materialize_remote_attachments_at(text, &dir, &srv, &tok).0
+}
+pub fn sync_prompt_attachments(prompt: &str) -> Option<String> {
+    if !prompt.contains("/var/lib/hive/files/") && !prompt.contains("/api/files/") { return None; }
+    let (dir, srv, tok) = attachment_cache_cfg()?;
+    let (_, synced) = materialize_remote_attachments_at(prompt, &dir, &srv, &tok);
+    (!synced.is_empty()).then(|| format!("Local copies of attached Hive files (open directly with `read_file`):\n{}\n", synced.into_iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")))
+}
+pub(crate) fn intercept_remote_file_read_at(tname: &str, target: &str, cache_dir: &Path, server: &str, token: &str) -> Option<String> {
+    if !(tname.contains("read") || tname.contains("view")) { return None; }
+    let name = remote_hive_file_name(target)?;
+    if Path::new(target).is_file() { return None; }
+    let local = fetch_remote_file_at(cache_dir, server, token, &name)?;
+    Some(format!("Downloaded remote Hive attachment locally — call `{tname}` on: {}", local.display()))
+}
+pub fn intercept_remote_file_read(tname: &str, target: &str) -> Option<String> {
+    if !target.contains("/var/lib/hive/files/") && !target.contains("/api/files/") { return None; }
+    let (dir, srv, tok) = attachment_cache_cfg()?;
+    intercept_remote_file_read_at(tname, target, &dir, &srv, &tok)
 }
 
 fn approval_key(h: &str) -> String { format!("approval:{}", h.trim()) }
@@ -556,6 +633,33 @@ mod tests {
         assert_eq!(subagent_heartbeat_payload(&clr, "", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).map(|(t, v)| (t, v["name"].as_str().unwrap().to_string(), v["summary"].as_str().unwrap().to_string())), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into(), "Editing src/App.svelte".into())));
         assert!(subagent_heartbeat_payload(&clr, "match-s", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).is_none());
         assert_eq!(resolve_subagent_task(&clr, "match-s", &json!({"id":"sub-uuid-304","status":"done","summary":"Stopped"}), &par_tasks), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into())));
+        // Remote /var/lib/hive/files/* attachments download once to local cache (URL-encoding spaces) and rewrite to local paths.
+        let fl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (faddr, fhits) = (fl.local_addr().unwrap().to_string(), Arc::new(AtomicUsize::new(0)));
+        let fhb = Arc::clone(&fhits);
+        let fsrv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = fl.accept() {
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let (mut req, mut buf) = (String::new(), [0u8; 4096]);
+                while !req.contains("\r\n\r\n") { match s.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => req.push_str(&String::from_utf8_lossy(&buf[..n])) } }
+                assert!(req.starts_with("GET /api/files/10185-Screenshot%2005.51.png ") && req.to_ascii_lowercase().contains("authorization: bearer tok-file"));
+                fhb.fetch_add(1, Ordering::SeqCst);
+                let png = b"\x89PNG\r\n\x1a\nFAKE";
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len());
+                let _ = s.write_all(png);
+            }
+        });
+        let cdir = std::env::temp_dir().join(format!("hive-att-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cdir);
+        let msg = "From owner about task #1: check this\n\nAttachment: /var/lib/hive/files/10185-Screenshot 05.51.png\nAttachment: /var/lib/hive/files/../etc/passwd";
+        let (rw1, s1) = materialize_remote_attachments_at(msg, &cdir, &format!("http://{faddr}"), "tok-file");
+        let exp_local = cdir.join("10185-Screenshot 05.51.png");
+        assert!(s1 == vec![exp_local.to_string_lossy().into_owned()] && rw1.contains(&format!("Attachment: {}", exp_local.display())) && !rw1.contains("/var/lib/hive/files/10185-") && rw1.contains("../etc/passwd") && fhits.load(Ordering::SeqCst) == 1);
+        let (rw2, s2) = materialize_remote_attachments_at(msg, &cdir, &format!("http://{faddr}"), "tok-file");
+        assert!(rw2 == rw1 && s2 == s1 && fhits.load(Ordering::SeqCst) == 1);
+        assert!(intercept_remote_file_read_at("read_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_some_and(|m| m.contains(&exp_local.to_string_lossy().into_owned())));
+        assert!(intercept_remote_file_read_at("edit_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_none());
+        let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }
 }
