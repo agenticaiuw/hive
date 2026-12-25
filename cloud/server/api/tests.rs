@@ -1379,9 +1379,10 @@ fn owner_dedup_unanswered_visibility_and_verified_external_cli_resume() {
         assert!(!Hive::run_local_cli_resume(&f_sh, &[], &state) && Hive::run_local_cli_resume(&o_sh, &[], &state));
     }
     let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: wake',0)", args!(crate::db::now(), aid, tid));
+    hive.clear_external_active(aid);
     assert!(!hive.try_resume_external_cli("antigravity:conv-vis", tid, mid, "From owner: wake") && hive.db.get("select seen from messages where id=?", args!(mid)).unwrap()["seen"] == 0);
     hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('mac-r','mac','Mac','','[]',?,'1')", args!(crate::db::now()));
-    for (reply, want_ok, want_seen) in [("exit 1\ncommand not found", false, 0i64), ("exit 0\n", true, 1i64)] {
+    for (reply, want_ok, want_seen) in [("exit 1\ncommand not found", false, 0i64), ("exit 0\n", false, 0i64), ("exit 2\nHIVE_WAKE_BUSY\n", false, 0i64), ("exit 0\nHIVE_CLI_DELIVERED\n", true, 1i64)] {
         let h_bg = hive.clone();
         let thr = std::thread::spawn(move || {
             let c = h_bg.wait_until(3000, || h_bg.db.get("select id, args from calls where node='mac-r' and tool='mac_shell' and status='queued' order by id desc limit 1", &[])).unwrap();
