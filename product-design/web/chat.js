@@ -279,12 +279,29 @@ export function isProviderError(task) {
   return !['completion check', 'missing workspace', 'stale workspace', 'anti-bloat', 'unverified edit', 'unrecovered failure', 'protected path', 'check_cmd failed', 'not a model or quota issue'].some(k => combined.includes(k));
 }
 
+export function rendersDecisionInline({ pane, hasCanvas = false, openPanelTaskId = 0, inFocusSummary = false, webReplyOpen = false } = {}) {
+  if (pane !== 'dashboard') return false;
+  return Boolean(openPanelTaskId) || Boolean(inFocusSummary) || Boolean(webReplyOpen) || !hasCanvas;
+}
+
 export function decisionHtml(task, selected, esc) {
   const prompt = task.clarify?.question || task.need || task.why || task.title, nc = 'white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere';
   const why = task.why && !prompt.toLowerCase().includes(task.why.slice(0,24).toLowerCase()) ? `<div>${esc(task.why)}</div>` : '';
   const options = (task.clarify?.options || []).map((o,i) =>
     `<button type="button" data-option="${i}" aria-pressed="${selected === i}" style="width:100%;${nc}"><b style="${nc}">${esc(o.label)}</b>${o.detail ? `<small style="${nc}">${esc(o.detail)}</small>` : ''}${o.recommended ? '<small class="rec">Recommended</small>' : ''}</button>`);
   return `<strong>${esc(prompt)}</strong>${why}${options.length ? `<div class="decision-options" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">${options.join('')}</div>` : ''}`;
+}
+
+export function inlineDecisionCardHtml(task, selected, esc) {
+  if (!task) return '';
+  const lbl = task.clarify?.options?.length ? 'Waiting on your decision' : 'Waiting on your reply';
+  return `<section id="inline-decision" class="inline-decision" data-task-id="${Number(task.id || 0)}" aria-label="${lbl}"><div class="inline-dec-eyebrow"><i class="dot" aria-hidden="true"></i><span>${lbl}</span></div>${decisionHtml(task, selected, esc)}</section>`;
+}
+
+export function selectedChoiceChipHtml(task, selectedIndex, esc) {
+  const opt = Number.isInteger(selectedIndex) ? task?.clarify?.options?.[selectedIndex] : null;
+  if (!opt) return '';
+  return `<div class="selected-choice-bar"><span class="sc-dot" aria-hidden="true">✓</span><span class="sc-txt">Selected: <b>${esc(opt.label)}</b></span><button type="button" class="sc-clear" data-clear-choice="1" aria-label="Clear selection">✕</button></div>`;
 }
 
 export function clarifyNeedsHtml(task, summary, esc, providers = [], inActivity = false) {

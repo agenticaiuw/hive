@@ -805,14 +805,11 @@ impl Hive {
         match name {
             "ask_owner" => {
                 if task <= 0 { return Err("ask_owner requires an active task.".into()); }
-                if let Some(apr) = self.turn_decided_approval(agent, task) {
-                    return Err(Self::approval_decision_directive(&apr));
-                }
-                if ops::has_pending_approval(self, agent, task) {
-                    return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into());
-                }
+                if let Some(apr) = self.turn_decided_approval(agent, task) { return Err(Self::approval_decision_directive(&apr)); }
+                if ops::has_pending_approval(self, agent, task) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
+                self.prepare_pause_outcome(task, "", &grounded, &q, false)?;
                 let opts = Self::normalize_ask_options(&a["options"])?;
                 if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.needs_add_task = None; }
                 let payload = json!({"done": false, "reply": q, "why": grounded, "need": q, "options": opts, "human_required": true});
@@ -1145,32 +1142,30 @@ impl Hive {
                             closed.push(json!({"id": tid, "status": "waiting_on"}));
                             continue;
                         }
-                        if let Some(apr) = self.turn_decided_approval(agent, tid) {
-                            return Err(Self::approval_decision_directive(&apr));
-                        }
+                        if let Some(apr) = self.turn_decided_approval(agent, tid) { return Err(Self::approval_decision_directive(&apr)); }
                         if ops::has_pending_approval(self, agent, tid) {
                             let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+                            let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                             self.db.run(
                                 "update tasks set status='needs', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', updated=? where id=?",
-                                args!(out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), ts, tid),
+                                args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), ts, tid),
                             );
                             ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
                             closed.push(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
                             continue;
                         }
                         let (why, need) = (s(&item["why"]), s(&item["need"]));
-                        if why.trim().is_empty() || need.trim().is_empty() {
-                            return Err(format!("Give both `why` and `need` when pausing task #{tid}."));
-                        }
+                        if why.trim().is_empty() || need.trim().is_empty() { return Err(format!("Give both `why` and `need` when pausing task #{tid}.")); }
                         self.check_browser_autonomy_before_punt(agent, tid, &format!("{why} {need}"))?;
                         let opts = Self::normalize_pause_options(&item["options"])?;
                         let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+                        let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
                         self.db.run(
                             "update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=?",
-                            args!(why.trim(), need.trim(), out.trim(), out.trim(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, ts, tid),
+                            args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, ts, tid),
                         );
                         ops::save_clarification(self, tid, why.trim(), need.trim(), &json!(opts));
                         closed.push(json!({"id": tid, "status": "needs"}));

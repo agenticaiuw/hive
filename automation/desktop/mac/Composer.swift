@@ -620,9 +620,9 @@ struct ChatEditor: NSViewRepresentable {
     }
 }
 
-/// Full-width stacked clarification card with zero ellipsis truncation (R323) and clean auto-sizing/scroll for 4+ options.
+/// Full-width stacked clarification card with zero ellipsis truncation (R323); flows naturally inline inside scrollable views or caps height over live HTML canvas.
 struct ComposerDecisionCard: View {
-    let task: TaskItem; @Binding var selection: ClarifyOption?; @State private var expanded = false
+    let task: TaskItem; @Binding var selection: ClarifyOption?; var inline = false; @State private var expanded = false
     private var distinctWhy: String {
         let w = task.why.trimmingCharacters(in: .whitespacesAndNewlines), p = task.decisionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return (!w.isEmpty && !p.localizedCaseInsensitiveContains(w.prefix(24)) && !w.localizedCaseInsensitiveContains(p.prefix(24))) ? w : ""
@@ -632,24 +632,35 @@ struct ComposerDecisionCard: View {
     var body: some View {
         if task.clarifyOptions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 8) {
-                    Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5).padding(.top, 5)
-                    Text(task.decisionPrompt).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    if hasExtra {
-                        Button { expanded.toggle() } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(expanded ? 90 : 0)).frame(width: 22, height: 22).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
+                if inline {
+                    HStack(spacing: 6) { Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5); Text("Waiting on your reply").font(inter(11.5, .semibold)).foregroundStyle(Ink.honey) }
+                    Text(task.decisionPrompt).font(inter(13.5, .semibold)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    if !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
+                } else {
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5).padding(.top, 5)
+                        Text(task.decisionPrompt).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(expanded ? nil : 2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        if hasExtra {
+                            Button { expanded.toggle() } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(expanded ? 90 : 0)).frame(width: 22, height: 22).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help(expanded ? "Collapse" : "Show details")
+                        }
                     }
+                    if expanded && !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.leading, 14) }
                 }
-                if expanded && !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.leading, 14) }
-            }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38))).onChange(of: task.id) { _, _ in expanded = false }
+            }.padding(inline ? 14 : 10).background(Ink.card, in: RoundedRectangle(cornerRadius: inline ? 14 : 12)).overlay(RoundedRectangle(cornerRadius: inline ? 14 : 12).strokeBorder(Ink.honey.opacity(inline ? 0.42 : 0.38))).onChange(of: task.id) { _, _ in expanded = false }
+        } else if inline {
+            optionsContent.padding(14).background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.honey.opacity(0.42)))
         } else {
             ViewThatFits(in: .vertical) {
                 optionsContent.fixedSize(horizontal: false, vertical: true)
-                ScrollView(.vertical, showsIndicators: true) { optionsContent.fixedSize(horizontal: false, vertical: true) }.frame(height: 280)
-            }.frame(maxHeight: 280).padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.honey.opacity(0.42)))
+                ScrollView(.vertical, showsIndicators: true) { optionsContent.fixedSize(horizontal: false, vertical: true) }.frame(height: 240)
+            }.frame(maxHeight: 240).padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.honey.opacity(0.42)))
         }
     }
     private var optionsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if inline {
+                HStack(spacing: 6) { Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5); Text("Waiting on your decision").font(inter(11.5, .semibold)).foregroundStyle(Ink.honey) }
+            }
             Text(task.decisionPrompt).font(inter(13.5, .semibold)).foregroundStyle(Ink.text).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             if !distinctWhy.isEmpty { Text(distinctWhy).font(inter(12.5)).foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             VStack(alignment: .leading, spacing: 6) {
@@ -688,8 +699,6 @@ struct Composer: View {
 
     private var isCoach: Bool { s.page == .coach }
     private var home: Bool { !isCoach && s.selectedChat == nil && s.runTarget == "all" && !s.direct }
-    @State private var selectedOption: ClarifyOption?
-    @State private var answeredClarifyKey: String? = nil
     @State private var expandDecisionOverCanvas = false
     static func clarifyKey(for t: TaskItem) -> String { "\(t.id)|\(t.decisionPrompt)|\(t.clarifyOptions.map(\.label).joined(separator: "\u{1F}"))" }
     static func hasMatchingApproval(_ t: TaskItem, in approvals: [ApprovalItem]) -> Bool {
@@ -706,12 +715,17 @@ struct Composer: View {
     static func shouldCollapseDecisionOverCanvas(dashboard: Bool, sessionHasView: Bool, activeOutcomeTaskId: Int?) -> Bool {
         dashboard && sessionHasView && activeOutcomeTaskId == nil
     }
+    static func rendersDecisionInline(dashboard: Bool, sessionHasView: Bool, activeOutcomeTaskId: Int?, inFolder: Bool = false) -> Bool {
+        guard dashboard && !inFolder else { return false }
+        return activeOutcomeTaskId != nil || !sessionHasView
+    }
     private var collapseDecisionOverCanvas: Bool { Self.shouldCollapseDecisionOverCanvas(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId) }
+    private var decisionInline: Bool { Self.rendersDecisionInline(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId, inFolder: s.inFolder) }
     private var focusedTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } ?? s.task }
-    private var decision: TaskItem? { Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: answeredClarifyKey, pendingApprovals: s.approvals) }
+    private var decision: TaskItem? { isCoach ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
-        guard let selectedOption, decision?.clarifyOptions.contains(selectedOption) == true else { return nil }
-        return selectedOption
+        guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
+        return opt
     }
     private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
     private var prompt: String {
@@ -810,19 +824,19 @@ struct Composer: View {
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil else { return false }
         let sendSig = "ui:\(target ?? -999)|\(queue)|\(option?.label ?? "")|\(composed)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
-        let prevAnswered = answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
-        if let submittedKey { answeredClarifyKey = submittedKey }
+        let prevAnswered = s.answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
+        if let submittedKey { s.answeredClarifyKey = submittedKey }
         s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
         if overrideText == nil { editorRef.view?.clearLiveText() }
-        s.clearDraftNow(dk); selectedOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
+        s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
             let ok = await s.send(composed, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
-                sentPulse = false; if answeredClarifyKey == submittedKey { answeredClarifyKey = prevAnswered }
+                sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }
                 s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk)
-                if target == s.selectedChat && selectedOption == nil { selectedOption = option }
+                if target == s.selectedChat && s.selectedClarifyOption == nil { s.selectedClarifyOption = option }
             } else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
         }
         return true
@@ -867,7 +881,7 @@ struct Composer: View {
     }
 
     var body: some View {
-        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, !Self.hasMatchingApproval(task, in: s.approvals), answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
+        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, !Self.hasMatchingApproval(task, in: s.approvals), s.answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
             Button("Reply in Workspace") { s.sessionTab = .workspace }.buttonStyle(Pill(primary: true))
                 .padding(.vertical, 16).frame(maxWidth: .infinity)
         } else {
@@ -891,7 +905,16 @@ struct Composer: View {
                     }.buttonStyle(HandPlain())
                 }
             } else if let t = decision {
-                if collapseDecisionOverCanvas && !expandDecisionOverCanvas {
+                if decisionInline {
+                    if let picked = choice {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.honey)
+                            Text("Selected: \(picked.label)").font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            Spacer(minLength: 6)
+                            Button { s.selectedClarifyOption = nil } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 20, height: 20).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Clear selection")
+                        }.padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.45)))
+                    }
+                } else if collapseDecisionOverCanvas && !expandDecisionOverCanvas {
                     Button { expandDecisionOverCanvas = true } label: {
                         HStack(spacing: 8) {
                             Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
@@ -913,17 +936,23 @@ struct Composer: View {
                                     .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
                             }.buttonStyle(HandPlain()).handCursor()
                         }
-                        ComposerDecisionCard(task: t, selection: $selectedOption)
+                        ComposerDecisionCard(task: t, selection: $s.selectedClarifyOption, inline: false)
                     }
                 }
-            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !Self.hasMatchingApproval(t, in: s.approvals), answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError) {
+            } else if let t = focusedTask, (t.status == "needs" || (t.status == "queued" && !t.why.isEmpty)), !Self.hasMatchingApproval(t, in: s.approvals), s.answeredClarifyKey != Self.clarifyKey(for: t), !t.needsSummary.isEmpty, !(s.dashboard && t.hasView && !t.effectiveNeedsIsError), !(decisionInline && s.activeOutcomeTaskId != nil && !t.effectiveNeedsIsError) {
                 let isErr = t.effectiveNeedsIsError
                 VStack(alignment: .leading, spacing: 6) {
                     if isErr {
-                        if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3) }
-                        if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
-                            Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3)
-                        }
+                        let errText = VStack(alignment: .leading, spacing: 4) {
+                            if !t.why.isEmpty { Text(t.why).font(inter(13.5, .medium)).foregroundStyle(Ink.text).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
+                            if !t.need.isEmpty && (t.why.isEmpty || !t.need.localizedCaseInsensitiveContains(t.why.prefix(24))) {
+                                Text(t.need).font(inter(13)).foregroundStyle(t.why.isEmpty ? Ink.text : Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        ViewThatFits(in: .vertical) {
+                            errText
+                            ScrollView(.vertical, showsIndicators: true) { errText }.frame(height: 140)
+                        }.frame(maxHeight: 140)
                         if t.agentRole != "external" {
                             if t.isProviderError {
                                 let alts = s.providers.filter { $0.signedIn }.sorted { $0.id == shownProviderId && $1.id != shownProviderId }
@@ -1010,11 +1039,11 @@ struct Composer: View {
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
-        .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.bottom, 16).frame(maxWidth: .infinity)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; selectedOption = nil; answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = false }
-        .onChange(of: focusedTask?.id) { _, _ in selectedOption = nil; expandDecisionOverCanvas = false }
-        .onChange(of: focusedTask?.status) { _, st in if st != "needs" { answeredClarifyKey = nil } }
-        .onChange(of: focusedTask?.decisionPrompt) { _, _ in selectedOption = nil }
+        .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.top, 8).padding(.bottom, 16).frame(maxWidth: .infinity)
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = false }
+        .onChange(of: focusedTask?.id) { _, _ in s.selectedClarifyOption = nil; expandDecisionOverCanvas = false }
+        .onChange(of: focusedTask?.status) { _, st in if st != "needs" { s.answeredClarifyKey = nil } }
+        .onChange(of: focusedTask?.decisionPrompt) { _, _ in s.selectedClarifyOption = nil }
     }
 
     // Optional folder attachment right on the unified Home composer (defaults to no folder; attaching one runs directly in that repo).

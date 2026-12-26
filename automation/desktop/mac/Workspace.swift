@@ -1223,6 +1223,7 @@ struct SubagentHistorySheet: View {
 /// Keep unread replies and whatever you're currently reading visible in order so new turns never hide text mid-read.
 struct WorkspaceReplies: View {
     let replies: [ChatEntry]
+    var inlineDecision: TaskItem? = nil
     @ObservedObject var s: IdeStore
     let onQuote: (String) -> Void
     @State private var showEarlier = false
@@ -1236,6 +1237,10 @@ struct WorkspaceReplies: View {
                 ForEach(Array(split.visible.enumerated()), id: \.element.id) { idx, entry in
                     if idx > 0 { Hair() }
                     reply(entry)
+                }
+                if let dec = inlineDecision {
+                    if !split.visible.isEmpty { Hair() }
+                    ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision")
                 }
                 if !split.earlier.isEmpty || s.hasOlder {
                     Hair()
@@ -1410,8 +1415,9 @@ struct ObjectiveDashboardView: View {
                     }
                 }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.vertical, 7)
             } else {
-                if !latest.isEmpty || s.hasOlder {
-                    WorkspaceReplies(replies: entries, s: s, onQuote: onQuote)
+                let inlineDec = Composer.activeDecision(dashboard: s.dashboard, sessionTask: t, selectedOutcomeTask: nil, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
+                if !latest.isEmpty || s.hasOlder || inlineDec != nil {
+                    WorkspaceReplies(replies: entries, inlineDecision: inlineDec, s: s, onQuote: onQuote)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 10) {

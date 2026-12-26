@@ -1,5 +1,5 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
-import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml } from './chat.js';
+import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml } from './chat.js';
 import { formatTimingPillHtml, personalRailHtml } from './focus.js';
 
 export function stepRowHtml(s, single, esc) {
@@ -266,7 +266,7 @@ export function parseDependsOn(t) {
   return out;
 }
 
-export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc }) {
+export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null }) {
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
@@ -287,7 +287,8 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const normW = s => stripB(s).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[….]+$/g, '').trim();
   const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (r.length >= 40 && c.startsWith(r)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
   const hasPendingApr = Boolean(inspected.has_pending_approval);
-  const hasClarify = isNeeds && !hasPendingApr && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question), cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
+  const cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
+  const hasClarify = isNeeds && !hasPendingApr && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
   const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
   const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome);
@@ -359,15 +360,20 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const embedHtml = fullHtml ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="/api/tasks/${inspected.id}/outcome/view" title="${esc(inspected.title)}"></iframe>` : '';
   const diffHtml = fullDiff ? `<div><div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(fullDiff, esc)}</div>` : '';
   const renderedBody = bodyText ? renderRichOutcomeHtml(bodyText, esc) : '';
+  const inlineDecHtml = inlineDecision ? inlineDecisionCardHtml(inlineDecision, selectedOptionIndex, esc) : '';
+  const hasChoiceSel = Boolean(inlineDecision && Number.isInteger(selectedOptionIndex) && inlineDecision.clarify?.options?.[selectedOptionIndex]);
+  const jumpDecisionHtml = inlineDecision
+    ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (inlineDecision.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>`
+    : '';
   const loadNote = (loading && stale)
     ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale)
       ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !inlineDecision ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const mainBody = liveProgHtml + activeSubsHtml + renderedBody + loadNote;
   return `<div class="task-ws">
-    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingHtml}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${topActions}</div>
+    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingHtml}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
     ${priorHtml}
     <h2 class="task-ws-title">${esc(inspected.title)}</h2>
     ${depHtml}
@@ -377,6 +383,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     ${embedHtml}
     ${mainBody}
     ${diffHtml}
+    ${inlineDecHtml}
     ${followUpsHtml}
     ${recalledHtml}
     ${stepsHtml}

@@ -70,7 +70,7 @@
 </main>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -173,14 +173,17 @@ const answeredClarify = new Map(), readGuard = createOptimisticReadGuard(), optH
 const focusedNeedTask = () => (openPanelTaskId ? byId.get(openPanelTaskId) : null) || (chat ? task() : null);
 const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(chat ? task() : null, openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify, state.approvals) : null;
 const currentChoice = (t = activeDecision()) => staged && pane() === 'dashboard' && t?.workspace_decision && t.id === staged.task && staged.key === JSON.stringify([t.need, t.clarify]) ? staged : null;
+const inlineDecisionActive = () => rendersDecisionInline({ pane: pane(), hasCanvas: hasCanvas(chat ? task() : null), openPanelTaskId, inFocusSummary: fx.isFocus() && !fx.inDetail(), webReplyOpen });
 if ($('#workspace-reply')) $('#workspace-reply').onclick = () => { setPane('dashboard'); $('#prompt').focus(); };
-if ($('#need')) $('#need').onclick = e => {
-  const pick = e.target.closest('[data-option]'), t = activeDecision();
+if ($('#main-col')) $('#main-col').addEventListener('click', e => {
+  if (e.target.closest('[data-clear-choice]')) { staged = null; renderTop(); document.querySelectorAll('#inline-decision [data-option]').forEach(b => b.setAttribute('aria-pressed', 'false')); const jp = document.querySelector('.decision-jump'); if (jp) jp.textContent = activeDecision()?.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed'; if ($('#view')) viewSig = $('#view').innerHTML; return; }
+  const pick = e.target.closest('#need [data-option], #inline-decision [data-option]'), t = activeDecision();
   if (!pick || !t?.workspace_decision) return;
   const index = Number(pick.dataset.option);
   staged = currentChoice(t)?.index === index ? null : { task: t.id, index, key: JSON.stringify([t.need, t.clarify]) };
-  renderTop(); $('#prompt').focus();
-};
+  renderTop(); if (inlineDecisionActive()) { document.querySelectorAll('#inline-decision [data-option]').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.option) === staged?.index))); const jp = document.querySelector('.decision-jump'); if (jp) jp.textContent = staged ? '✓ Choice selected' : (t.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed'); if ($('#view')) viewSig = $('#view').innerHTML; }
+  $('#prompt')?.focus({ preventScroll: true });
+});
 const sessionTitle = t => (t && (t.session_title || t.title)) || '';
 let offline = '', barSig = '', byId = new Map();
 const opened = new Set(), expandedRefs = new Set(), panes = { 0: 'dashboard' };
@@ -298,15 +301,14 @@ function renderTop() {
   $('#search').hidden = !!(chat || viewingOrchestrator);
   if ($('#ask')) $('#ask').hidden = viewingOrchestrator;
   const decision = !!decTask, choice = currentChoice(decTask), answeredPlain = !!(focusT && answeredClarify.get(Number(focusT.id)) === clarifyKey(focusT)), pendingApr = hasPendingApprovalFor(focusT, state.approvals);
+  const inlineDec = decision && inlineDecisionActive(), inlinePlainNeed = !decision && !isErr && p === 'dashboard' && Boolean(openPanelTaskId);
   const hideInWs = p === 'dashboard' && !!focusT?.has_view && !isErr && !openPanelTaskId;
-  const need = $('#need');
-  need.hidden = pendingApr || (!decision && (answeredPlain || hideInWs || !nt || !(focusT?.status === 'needs' || (focusT?.status === 'queued' && focusT?.why))));
-  need.classList.toggle('err', isErr);
+  const need = $('#need'), chipHtml = inlineDec && choice ? selectedChoiceChipHtml(decTask, choice.index, esc) : '';
+  need.hidden = pendingApr || (inlineDec ? !chipHtml : (inlinePlainNeed || answeredPlain || hideInWs || !nt || !(focusT?.status === 'needs' || (focusT?.status === 'queued' && focusT?.why))));
+  need.classList.toggle('err', !inlineDec && isErr); need.classList.toggle('compact-choice', inlineDec && Boolean(chipHtml));
   if (!need.hidden) {
-    const rawHtml = decision ? decisionHtml(decTask, choice?.index, esc)
-      : p === 'dashboard' && !isErr && focusT?.need ? `<strong>${esc(focusT.clarify?.question || focusT.need)}</strong>`
-      : clarifyNeedsHtml(focusT, nt, esc, providers, p !== 'dashboard');
-    const html = (decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:12.5px;font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
+    const rawHtml = inlineDec ? chipHtml : (decision ? decisionHtml(decTask, choice?.index, esc) : p === 'dashboard' && !isErr && focusT?.need ? `<strong>${esc(focusT.clarify?.question || focusT.need)}</strong>` : clarifyNeedsHtml(focusT, nt, esc, providers, p !== 'dashboard'));
+    const html = (!inlineDec && decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:12.5px;font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
     if (need.innerHTML !== html) need.innerHTML = html;
   }
   const replyInWorkspace = view === 'chat' && p !== 'dashboard' && focusT?.status === 'needs' && !isErr && !pendingApr && !answeredPlain;
@@ -768,11 +770,7 @@ const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeError
 const keepUnreadTasks = new Set();
 function toggleSubRail(open) { if (!open) openPanelTaskId = 0; subRailOpen = open; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
 function setSubRailTab(tab) { if (tab !== 'tasks') openPanelTaskId = 0; subRailTab = tab; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
-function toggleWebReply(open) {
-  webReplyOpen = typeof open === 'boolean' ? open : !webReplyOpen;
-  $('#scroll')?.classList.toggle('ws-reply-open', webReplyOpen);
-  renderObjectiveDash();
-}
+function toggleWebReply(open) { webReplyOpen = typeof open === 'boolean' ? open : !webReplyOpen; $('#scroll')?.classList.toggle('ws-reply-open', webReplyOpen); renderTop(); renderObjectiveDash(); }
 function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
   const num = Number(id) || 0; if (!num) return;
   const item = byId.get(num);
@@ -929,13 +927,14 @@ function renderObjectiveDash() {
     const autoItem = byId.get(openPanelTaskId); if (autoItem && isPanelTaskUnread(autoItem)) setPanelTaskReviewed(openPanelTaskId, true);
   }
   renderSubRail();
-  if (fx.isFocus() && !fx.inDetail()) { $('#scroll')?.classList.remove('ws-reply-open'); return paint(fx.sessionSummaryHtml({ t, pTasks, replies: sessionContent(t, rows).replies, hasCanvas: hasCanvas(t), now: state.now || Date.now(), ago })); }
+  const decT = activeDecision(), decChoice = currentChoice(decT), decIdx = decChoice?.index ?? null;
+  if (fx.isFocus() && !fx.inDetail()) { $('#scroll')?.classList.remove('ws-reply-open'); return paint(fx.sessionSummaryHtml({ t, pTasks, replies: sessionContent(t, rows).replies, hasCanvas: hasCanvas(t), now: state.now || Date.now(), ago }) + (decT ? inlineDecisionCardHtml(decT, decIdx, esc) : '')); }
   const inspected = openPanelTaskId ? pTasks.find(x => Number(x.id) === openPanelTaskId) : null;
   if (inspected) {
     $('#scroll')?.classList.add('ws-reply-open');
     const iid = Number(inspected.id), det = taskOutcomes.get(iid);
     if ((!det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid);
-    return paint((fx.isFocus() ? fx.detailBackBarHtml(t) : '') + decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc }), inspected, pTasks, esc));
+    return paint((fx.isFocus() ? fx.detailBackBarHtml(t) : '') + decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision: decT && Number(decT.id) === iid ? decT : null, selectedOptionIndex: decIdx }), inspected, pTasks, esc));
   }
   if (!webReplyOpen) $('#scroll')?.classList.remove('ws-reply-open');
   const { replies } = sessionContent(t, rows);
@@ -958,15 +957,13 @@ function renderObjectiveDash() {
     body += `<details id="earlier"><summary>Earlier replies${earlier.length ? ` (${earlier.length})` : ''}</summary>${earlier.map(r => article(r.text)).join('')}
       ${older ? '<button class="btn" onclick="loadOlder(true)">Load earlier replies</button>' : ''}</details>`;
   }
-  if (hasCanvas(t) && webReplyOpen) {
-    body = `<div style="margin-bottom:14px"><button type="button" class="btn" onclick="toggleWebReply(false)">‹ Back to Workspace</button></div>${body}`;
-  } else if (!body && !hasCanvas(t) && !t.workspace_decision) {
-    body = `<div class="empty">${t.status === 'working' ? 'Waiting for a reply…' : esc(sessionTitle(t))}</div>`;
-  }
+  const inlineReplyDec = decT && (!hasCanvas(t) || webReplyOpen) ? inlineDecisionCardHtml(decT, decIdx, esc) : '';
+  if (hasCanvas(t) && webReplyOpen) body = `<div style="margin-bottom:14px"><button type="button" class="btn" onclick="toggleWebReply(false)">‹ Back to Workspace</button></div>${body}`;
+  else if (!body && !hasCanvas(t) && !t.workspace_decision && !inlineReplyDec) body = `<div class="empty">${t.status === 'working' ? 'Waiting for a reply…' : esc(sessionTitle(t))}</div>`;
   const expanded = [...document.querySelectorAll('#view details[open]')].map(el => el.id).filter(Boolean);
   const showLive = live && (hasCanvas(t) || !isRedundantLive(live, latest));
   const liveHtml = showLive ? `<div class="live-row"><i class="dot"></i><div class="live-progress">${esc(live)}</div></div>` : '';
-  paint((fx.isFocus() && fx.inDetail() && !fx.inWorkspace() ? fx.detailBackBarHtml(t) : '') + body + liveHtml);
+  paint((fx.isFocus() && fx.inDetail() && !fx.inWorkspace() ? fx.detailBackBarHtml(t) : '') + body + inlineReplyDec + liveHtml);
   for (const id of expanded) { const el = document.getElementById(id); if (el) el.open = true; }
 }
 function setAppsTab(t) { appsTab = t; viewSig = null; renderApps(); }
@@ -1332,7 +1329,7 @@ $('#ask').onsubmit = e => {
   if (!draft.trim() && !batch.length && !option) return;
   const answeredId = dt ? Number(dt.id) : 0, answeredKey = dt ? clarifyKey(dt) : '';
   if (answeredId && answeredKey) answeredClarify.set(answeredId, answeredKey);
-  staged = null; if (dt || picked) renderTop();
+  staged = null; if (dt || picked) { renderTop(); if (pane() === 'dashboard') { viewSig = null; renderObjectiveDash(); } }
   box.value = ''; clearDraftNow(dk); files.clear(batch, dk); grow(); note(batch.length ? 'Uploading attachments…' : '');
   const clientMsgId = (crypto?.randomUUID ? crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   const isCoachSubmit = view === 'coach', flashSent = msg => { clearDraftNow(dk); note(msg); setTimeout(() => { if ($('#note')?.textContent === msg) note(''); }, 2200); };
@@ -1357,7 +1354,7 @@ $('#ask').onsubmit = e => {
     } catch (err) {
       if (optTask) { optHome.remove(optTask.id); state.tasks = state.tasks.filter(t => t.id !== optTask.id); indexTasks(); renderTop(); if (view === 'agents') renderHome(); }
       if (answeredId && answeredClarify.get(answeredId) === answeredKey) answeredClarify.delete(answeredId);
-      if ((picked || answeredId) && chat === target && !staged) { staged = picked; renderTop(); }
+      if ((picked || answeredId) && chat === target && !staged) { staged = picked; renderTop(); if (pane() === 'dashboard') { viewSig = null; renderObjectiveDash(); } }
       const merged = loadDraft(dk) ? `${draft}\n${loadDraft(dk)}` : draft;
       if (draftKey() === dk) {
         box.value = box.value ? `${draft}\n${box.value}` : draft;

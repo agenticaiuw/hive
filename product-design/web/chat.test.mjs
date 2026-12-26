@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml } from './chat.js';
+import { renderRichOutcomeHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml } from './chat.js';
 import { coachLogsHtml, homePageHtml, taskOutcomeWorkspaceHtml } from './panels.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -47,4 +47,38 @@ test('taskOutcomeWorkspaceHtml preserves existing outcome when working and surfa
   assert.ok(html.includes('Full root-cause diagnosis with metrics and verified fix.') && html.includes('class="live-prog"') && html.includes('Running verification pass'));
   assert.ok(html.includes('class="sub-live-card"') && html.includes('SvelteKit Engineer') && html.includes('Editing src/App.svelte') && html.includes('Activity &amp; logs</span><i class="badge">2</i>'));
   assert.ok(!html.includes('In progress — updates will appear here.'));
+});
+
+test('ask_owner / needs decision cards render inline inside scrollable Task Outcomes without clipping the viewport', () => {
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 42 }), true);
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: false, openPanelTaskId: 42 }), true);
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: false, openPanelTaskId: 0 }), true);
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0, inFocusSummary: true }), true);
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0, webReplyOpen: true }), true);
+  assert.equal(rendersDecisionInline({ pane: 'dashboard', hasCanvas: true, openPanelTaskId: 0 }), false);
+  assert.equal(rendersDecisionInline({ pane: 'chat', hasCanvas: false, openPanelTaskId: 42 }), false);
+
+  const longDraft = '### Draft A\n\n' + 'Full reviewable draft content that must stay readable without viewport clipping. '.repeat(25);
+  const inspected = {
+    id: 901, title: 'Review grant drafts', status: 'needs', workspace_decision: true, updated: 6000,
+    why: 'Awaiting owner approval of drafted answers.', need: 'Review Draft A above and confirm whether to submit.',
+    clarify: { task_id: 901, question: 'Review Draft A above and confirm whether to submit.', options: [
+      { label: 'Submit as drafted (Recommended)', detail: 'Submit via Safari right away.', recommended: true },
+      { label: 'Hold for edits', detail: 'Wait until I send edits.' },
+    ] },
+  };
+  const html = taskOutcomeWorkspaceHtml({
+    inspected, det: { id: 901, outcome: longDraft, updated: 6000, steps: [{ id: 1, at: 5000, who: 'agent', text: 'Prepared drafts' }] },
+    hasCanvas: true, kept: false, now: 6000, ago: () => 'now', stepInfo: st => ({ label: st.text }), esc,
+    inlineDecision: inspected, selectedOptionIndex: 0,
+  });
+  assert.ok(html.includes('id="inline-decision"') && html.includes('class="inline-decision"') && html.includes('Waiting on your decision'));
+  assert.ok(html.includes('class="btn decision-jump"') && html.includes('✓ Choice selected'));
+  assert.ok(html.includes('data-option="0" aria-pressed="true"') && html.includes('data-option="1" aria-pressed="false"'));
+  assert.ok(html.indexOf('Draft A') < html.indexOf('id="inline-decision"') && html.indexOf('id="inline-decision"') < html.indexOf('Activity &amp; logs'));
+  assert.ok(!html.includes('>Waiting on<') && !html.includes('Choose an option below to continue.'));
+  const chip = selectedChoiceChipHtml(inspected, 0, esc);
+  assert.ok(chip.includes('Selected:') && chip.includes('Submit as drafted (Recommended)') && chip.includes('data-clear-choice="1"'));
+  assert.equal(selectedChoiceChipHtml(inspected, null, esc), '');
+  assert.ok(inlineDecisionCardHtml({ id: 902, need: 'Reply with your preference' }, null, esc).includes('Waiting on your reply'));
 });

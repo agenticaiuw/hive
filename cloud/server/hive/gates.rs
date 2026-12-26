@@ -602,18 +602,7 @@ impl Hive {
     /// Reject broken/fabricated `/api/files/...` links or un-uploaded local markdown images in a task outcome before closing Done.
     pub(crate) fn check_outcome_file_refs(&self, outcome: &str) -> Result<(), String> {
         if !(outcome.contains("/api/files/") || outcome.contains("api/files/") || outcome.contains("![")) { return Ok(()); }
-        let mut stripped = String::with_capacity(outcome.len());
-        let mut in_fence = false;
-        for line in outcome.lines() {
-            if line.trim_start().starts_with("```") { in_fence = !in_fence; continue; }
-            if in_fence { continue; }
-            let mut in_code = false;
-            for ch in line.chars() {
-                if ch == '`' { in_code = !in_code; continue; }
-                if !in_code { stripped.push(ch); }
-            }
-            stripped.push('\n');
-        }
+        let stripped = hive_protocol::rules::verifiers::strip_markdown_code(outcome);
         let check_api_ref = |raw_url: &str, api_tail: &str| -> Result<(), String> {
             let clean = api_tail.split(['?', '#']).next().unwrap_or(api_tail).trim();
             let mut dec = Vec::with_capacity(clean.len());
@@ -702,6 +691,31 @@ impl Hive {
         let preview = missing.iter().take(3).map(|x| format!("\"{}\"", short(x, 80))).collect::<Vec<_>>().join("; ");
         let more = if missing.len() > 3 { format!(" (+{} more)", missing.len() - 3) } else { String::new() };
         Err(format!("Outcome lists deferred/future work not tracked as Hive tasks ({preview}{more}). Register each deferred item via add_tasks(..., depends_on=[<prereq_task_id>]) so it stays tracked in waiting_on until prerequisites finish (creating an open prerequisite/milestone task if needed), then cite the new #<id> task IDs in your outcome before closing Done."))
+    }
+
+    /// Validates a `done=false` pause/clarification outcome against dangling prior-turn pointers and
+    /// preserves rich existing outcomes (`>= 400` chars) when a shorter progress update would overwrite them.
+    pub(crate) fn prepare_pause_outcome(&self, tid: i64, new_out: &str, why: &str, need: &str, has_rich_attachment: bool) -> Result<String, String> {
+        const MARKER: &str = "\n\n---\n\n### Previous Details (Preserved)\n\n";
+        let (existing, ex_rich) = self.db
+            .get("select coalesce(outcome,'') as o, (length(trim(coalesce(outcome_html,'')))>0 or length(trim(coalesce(outcome_diff,'')))>0) as r from tasks where id=?", args!(tid))
+            .map(|r| (s(&r["o"]), r["r"].as_i64().unwrap_or(0) > 0))
+            .unwrap_or_default();
+        let (new_trim, ex_trim, prompt_txt, rich) = (new_out.trim(), existing.trim(), format!("{why}\n{need}"), has_rich_attachment || ex_rich);
+        let prepared = if new_trim.is_empty() { String::new() } else {
+            if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(new_trim, "", false) { return Err(err); }
+            if ex_trim.len() >= 400 && new_trim.len() * 2 < ex_trim.len() {
+                let compact = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                let (ex_c, new_c) = (compact(ex_trim), compact(new_trim));
+                let ex_head: String = ex_c.chars().take(80).collect();
+                if !ex_head.is_empty() && new_c.contains(&ex_head) { new_trim.to_string() }
+                else if !new_c.is_empty() && ex_c.contains(&new_c) { String::new() }
+                else { format!("{new_trim}{MARKER}{}", ex_trim.replace(MARKER, "\n\n---\n\n")) }
+            } else { new_trim.to_string() }
+        };
+        let eff = if prepared.is_empty() { ex_trim } else { prepared.as_str() };
+        if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, rich) { return Err(err); }
+        Ok(prepared)
     }
 
     /// Block punting web-dashboard/browser tasks to the owner when a Hive browser extension is online
@@ -1061,6 +1075,41 @@ mod hygiene_and_dependency_tests {
         assert!(hive.check_completion_gates(aid, root_tid, &json!({"done": true, "outcome": def_out})).is_ok());
         let cited = format!("Shipped ingestion worker.\n\n### Future Roadmap (Deferred)\n1. Build Parquet export pipeline (#{d1})\n2. Publish benchmark report (#{d2})\n");
         assert!(hive.check_completion_gates(aid, root_tid, &json!({"done": true, "outcome": cited})).is_ok());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn pause_outcome_rejects_dangling_pointers_and_preserves_rich_prior_drafts() {
+        let state = std::env::temp_dir().join(format!("hive-pause-preserve-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), "http://127.0.0.1:8790".into());
+        hive.db.run("insert into tokens(hash,node,at) values(?,'test',1)", args!(crate::api::hash("test")));
+        let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Grant drafts','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let root_tid = hive.add_task(req_id, &json!({"title": "Grant drafts", "quote": "Draft applications", "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Grant drafts','working',?,?)", args!(root_tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
+        let rich = format!("### Draft A\n{}\n\n### Draft B\n{}", "Complete application draft covering architecture, impact, and timeline. ".repeat(6), "Detailed research grant section ready for submission. ".repeat(5));
+        let post_end = |tid: i64, body: Value| crate::api::handle(&hive, crate::http::Req { method: "POST".into(), path: format!("/api/tasks/{tid}/end"), query: Default::default(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: body.to_string().into_bytes(), peer: "127.0.0.1".into() });
+        hive.db.run("update tasks set outcome=?, status='working' where id=?", args!(rich.clone(), root_tid));
+        let bad_stub = "1. First form submitted. (See full Drafts A–C in the prior grant report above — ready once you approve.)";
+        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Need approval", "need": "Approve remaining drafts", "outcome": bad_stub, "options": [{"label": "Approve", "recommended": true}]})).status, 400);
+        let after_bad = hive.db.get("select status, outcome from tasks where id=?", args!(root_tid)).unwrap();
+        assert_eq!((s(&after_bad["status"]), s(&after_bad["outcome"])), ("working".into(), rich.clone()));
+        let delta = "1. First form submitted.\n2. Remaining application drafts are ready for approval.";
+        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "options": [{"label": "Approve", "recommended": true}]})).status, 200);
+        let saved = s(&hive.db.get("select outcome from tasks where id=?", args!(root_tid)).unwrap()["outcome"]);
+        assert!(saved.starts_with(delta) && saved.contains("### Previous Details (Preserved)") && saved.contains("### Draft A") && saved.contains("### Draft B"));
+        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        hive.db.run("update tasks set outcome=? where id=?", args!(saved, sub_tid));
+        hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Updated status", "need": "Approve Draft B", "outcome": "Second status note: budget line verified.", "options": [{"label": "Approve Draft B", "recommended": true}]}), aid, root_tid).unwrap();
+        let sub_out = s(&hive.db.get("select outcome from tasks where id=?", args!(sub_tid)).unwrap()["outcome"]);
+        assert!(sub_out.starts_with("Second status note") && sub_out.matches("### Previous Details (Preserved)").count() == 1 && sub_out.contains("### Draft A"));
+        let empty_tid = hive.add_task(req_id, &json!({"title": "Email outreach", "quote": "Draft outreach", "nodes": ["vm"], "mode": "direct"}));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, empty_tid));
+        assert!(hive.tool_inner("ask_owner", &json!({"question": "Review the draft emails above and pick one", "grounded_in": "Checked inbox", "options": [{"label": "Send A", "recommended": true}]}), aid, empty_tid).is_err());
+        assert!(hive.tool_inner("ask_owner", &json!({"question": "Use SQLite or Postgres?", "grounded_in": "Checked db.rs", "options": [{"label": "SQLite", "recommended": true}, {"label": "Postgres"}]}), aid, empty_tid).is_ok());
+        hive.db.run("update tasks set outcome=?, status='working' where id=?", args!(rich, empty_tid));
+        assert!(hive.tool_inner("ask_owner", &json!({"question": "Review the draft emails above and confirm", "grounded_in": "Drafted options", "options": [{"label": "Send", "recommended": true}]}), aid, empty_tid).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

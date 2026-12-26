@@ -706,7 +706,7 @@ struct TaskOutcomeWorkspaceView: View {
         let detailOutcome = detail?.outcome ?? "", fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
         guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
         if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
-        let hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty), prompt = item.decisionPrompt
+        let prompt = item.decisionPrompt, hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
         let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
@@ -743,6 +743,8 @@ struct TaskOutcomeWorkspaceView: View {
         let isFetching = s.loadingTaskOutcomes.contains(item.id)
         let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
         let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), activeSubs = folded.activeSubs, stepRows = folded.rows
+        let inlineDecision = Composer.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: item, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
+        ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if isWaitingOn {
@@ -755,6 +757,15 @@ struct TaskOutcomeWorkspaceView: View {
                         .padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
                 }
                 if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint) }
+                if let dec = inlineDecision {
+                    let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
+                    Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: picked != nil ? "checkmark.circle.fill" : "arrow.down").font(.system(size: 9.5, weight: .semibold))
+                            Text(picked != nil ? "Choice selected" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")).font(inter(11.5, .semibold))
+                        }.foregroundStyle(Ink.honey).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.honeyBg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
+                    }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Jump to pending decision below")
+                }
                 Spacer(minLength: 8)
                 Button { s.speakTaskOutcome(item) } label: {
                     HStack(spacing: 5) {
@@ -922,7 +933,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(inter(12)).foregroundStyle(Ink.faint)
                                 Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                             }
-                        } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
+                        } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
                             Text(isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
                                 .font(inter(13)).foregroundStyle(Ink.faint)
                         }
@@ -932,6 +943,11 @@ struct TaskOutcomeWorkspaceView: View {
                                 DiffOutcomeView(diff: fullDiff)
                             }.padding(.top, 4)
                         }
+                    }
+                    if let dec = inlineDecision {
+                        ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
+                            .id("inline-decision")
+                            .padding(.top, 4)
                     }
                     let followUps = detail?.followUps ?? []
                     if !followUps.isEmpty {
@@ -1077,6 +1093,7 @@ struct TaskOutcomeWorkspaceView: View {
                 .padding(.horizontal, 24).padding(.vertical, 20)
             }
             .background(Ink.bg)
+        }
         }
         .background(Ink.bg)
         .onAppear { s.activeOutcomeTaskId = item.id; loadTimedOut = false }

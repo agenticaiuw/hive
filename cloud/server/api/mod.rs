@@ -694,17 +694,23 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let mut deps = crate::hive::Hive::parse_depends_on(&payload["depends_on"]);
                 for d in crate::hive::Hive::parse_depends_on(&payload["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
                 let eff_deps = if !deps.is_empty() { deps } else { hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| hive.task_deps(&r)).unwrap_or_default() };
+                let pausing_needs = hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true;
                 if has_pending_apr {
                     if let Some(m) = payload.as_object_mut() { m.remove("options"); }
-                } else if hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
+                } else if pausing_needs && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
                     match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
                         Ok(opts) => { payload["options"] = json!(opts); }
                         Err(e) => return Res::err(400, &e),
                     }
                 }
-                let out_html = s(&payload["outcome_html"]);
-                if !out_html.trim().is_empty() {
-                    if let Err(e) = crate::db::view_guard::validate_outcome_html(&out_html) { return Res::err(400, &e); }
+                let (out_html, out_diff) = (s(&payload["outcome_html"]), s(&payload["outcome_diff"]));
+                if !out_html.trim().is_empty() { if let Err(e) = crate::db::view_guard::validate_outcome_html(&out_html) { return Res::err(400, &e); } }
+                if pausing_needs {
+                    let (w, n) = if has_pending_apr { (String::new(), String::new()) } else { (s(&payload["why"]), s(&payload["need"])) };
+                    match hive.prepare_pause_outcome(tid, &s(&payload["outcome"]), &w, &n, !out_html.trim().is_empty() || !out_diff.trim().is_empty()) {
+                        Ok(prepared) => { payload["outcome"] = json!(prepared); }
+                        Err(e) => return Res::err(400, &e),
+                    }
                 }
             }
             ok_or(hive.end_task(tid, &payload).map(|()| {

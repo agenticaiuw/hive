@@ -18,56 +18,29 @@ pub struct VerifierViolation {
 pub fn is_worktree_cmd(cmd: &str) -> Option<&'static str> {
     for seg in cmd.split([';', '\n', '|', '&']) {
         let toks: Vec<&str> = seg.split_whitespace().collect();
-        let mut i = 0usize;
-        while i < toks.len() {
-            let t = toks[i].trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
-            let is_git = t == "git" || t.ends_with("/git");
-            if is_git {
-                let mut j = i + 1;
-                while j < toks.len() {
-                    let a = toks[j];
-                    if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
-                        j += 2;
-                        continue;
-                    }
-                    if a.starts_with('-') {
-                        j += 1;
-                        continue;
-                    }
-                    if a == "worktree" {
-                        if let Some(sub) = toks.get(j + 1).copied() {
-                            if matches!(sub, "add" | "move" | "repair") {
-                                return Some("git worktree creation/modification is banned; work directly in the existing checkout");
-                            }
-                        }
-                    }
-                    break;
+        for (i, tok) in toks.iter().enumerate() {
+            let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')'));
+            if t != "git" && !t.ends_with("/git") { continue; }
+            let mut j = i + 1;
+            while j < toks.len() {
+                let a = toks[j];
+                if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") { j += 2; continue; }
+                if a.starts_with('-') { j += 1; continue; }
+                if a == "worktree" && toks.get(j + 1).is_some_and(|sub| matches!(*sub, "add" | "move" | "repair")) {
+                    return Some("git worktree creation/modification is banned; work directly in the existing checkout");
                 }
+                break;
             }
-            i += 1;
         }
     }
     None
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let h = hex.trim().strip_prefix('#')?;
-    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+    let h = hex.trim().strip_prefix('#').filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
     match h.len() {
-        3 => {
-            let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&h[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&h[2..3], 16).ok()? * 17;
-            Some((r, g, b))
-        }
-        6 | 8 => {
-            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-            Some((r, g, b))
-        }
+        3 => Some((u8::from_str_radix(&h[0..1], 16).ok()? * 17, u8::from_str_radix(&h[1..2], 16).ok()? * 17, u8::from_str_radix(&h[2..3], 16).ok()? * 17)),
+        6 | 8 => Some((u8::from_str_radix(&h[0..2], 16).ok()?, u8::from_str_radix(&h[2..4], 16).ok()?, u8::from_str_radix(&h[4..6], 16).ok()?)),
         _ => None,
     }
 }
@@ -75,10 +48,7 @@ fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
 /// WCAG 2.1 relative luminance in `[0.0, 1.0]` for `#rgb` / `#rrggbb`.
 pub fn hex_relative_luminance(hex: &str) -> Option<f64> {
     let (r, g, b) = parse_hex_rgb(hex)?;
-    let lin = |c: u8| {
-        let v = c as f64 / 255.0;
-        if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
+    let lin = |c: u8| { let v = c as f64 / 255.0; if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
     Some(0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b))
 }
 
@@ -87,39 +57,23 @@ pub fn hex_is_banned_yellow(hex: &str) -> bool {
     let Some((ri, gi, bi)) = parse_hex_rgb(hex) else { return false };
     let (r, g, b) = (ri as f64 / 255.0, gi as f64 / 255.0, bi as f64 / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let l = (max + min) / 2.0;
-    let d = max - min;
+    let (l, d) = ((max + min) / 2.0, max - min);
     if d < 1e-6 { return false; }
     let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let mut h = if (max - r).abs() < 1e-6 {
-        ((g - b) / d) % 6.0
-    } else if (max - g).abs() < 1e-6 {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    } * 60.0;
+    let mut h = if (max - r).abs() < 1e-6 { ((g - b) / d) % 6.0 } else if (max - g).abs() < 1e-6 { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 } * 60.0;
     if h < 0.0 { h += 360.0; }
     (36.0..=68.0).contains(&h) && s >= 0.35 && l >= 0.25
 }
 
 fn scan_hex_tokens(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
+    let (mut out, bytes, mut i) = (Vec::new(), s.as_bytes(), 0);
     while i < bytes.len() {
         if bytes[i] == b'#' {
             let start = i;
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            let len = i - start - 1;
-            if matches!(len, 3 | 6 | 8) {
-                out.push(&s[start..i]);
-            }
-        } else {
-            i += 1;
-        }
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() { i += 1; }
+            if matches!(i - start - 1, 3 | 6 | 8) { out.push(&s[start..i]); }
+        } else { i += 1; }
     }
     out
 }
@@ -215,46 +169,19 @@ pub fn check_html_surface(html: &str) -> Vec<String> {
 
 /// Blocks arbitrary "N-layer / N-tier / N-pillar" framing outside fenced/inline code blocks.
 pub fn check_n_layer_framing(text: &str) -> Option<String> {
-    let mut in_fence = false;
-    for raw_line in text.lines() {
-        let mut line = raw_line;
-        if let Some(pos) = raw_line.find("```") {
-            let before = &raw_line[..pos];
-            let was_in = in_fence;
-            if raw_line.matches("```").count() % 2 == 1 {
-                in_fence = !in_fence;
-            }
-            if was_in || before.trim().is_empty() {
-                continue;
-            }
-            line = before;
-        } else if in_fence {
-            continue;
-        }
-        // Strip inline backtick code spans so regex examples or filenames aren't flagged.
-        let mut clean = String::with_capacity(line.len());
-        let mut in_tick = false;
-        for ch in line.chars() {
-            if ch == '`' { in_tick = !in_tick; clean.push(' '); }
-            else if !in_tick { clean.push(ch); }
-        }
-        let low = clean.to_ascii_lowercase();
+    for line in strip_markdown_code(text).lines() {
+        let low = line.to_ascii_lowercase();
         let bytes = low.as_bytes();
         for noun in ["layer", "tier", "pillar"] {
             let mut pos = 0;
             while let Some(idx) = low[pos..].find(noun) {
                 let abs = pos + idx;
-                let after_ok = bytes.get(abs + noun.len()).is_none_or(|b| !b.is_ascii_alphanumeric() || *b == b's');
-                if after_ok && abs >= 2 {
+                if bytes.get(abs + noun.len()).is_none_or(|b| !b.is_ascii_alphanumeric() || *b == b's') && abs >= 2 {
                     let prev = &low[..abs];
                     let ptrim = prev.trim_end_matches(['-', ' ']);
-                    let sep_len = prev.len() - ptrim.len();
-                    if sep_len <= 1 {
-                        let digit_hit = ptrim.chars().last().is_some_and(|c| ('2'..='9').contains(&c))
-                            && ptrim[..ptrim.len().saturating_sub(1)].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric());
-                        let word_hit = ["two", "three", "four", "five", "six", "seven"]
-                            .iter()
-                            .any(|w| ptrim.ends_with(w) && ptrim[..ptrim.len() - w.len()].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric()));
+                    if prev.len() - ptrim.len() <= 1 {
+                        let digit_hit = ptrim.chars().last().is_some_and(|c| ('2'..='9').contains(&c)) && ptrim[..ptrim.len().saturating_sub(1)].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric());
+                        let word_hit = ["two", "three", "four", "five", "six", "seven"].iter().any(|w| ptrim.ends_with(w) && ptrim[..ptrim.len() - w.len()].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric()));
                         if digit_hit || word_hit {
                             return Some("Avoid framing designs as arbitrary N-layer / N-tier / N-pillar taxonomies; describe concrete mechanisms and data flows directly.".into());
                         }
@@ -465,13 +392,57 @@ pub fn extract_untracked_deferred_items(outcome: &str) -> Vec<String> {
     close_sec(&mut in_sec, &mut hdr, &mut saw_child, &mut push_unique);
     items
 }
-fn strip_markdown_code(text: &str) -> String {
+
+/// Rejects vague back-references to invisible prior turns/reports/messages in `outcome` or `prompt_text`
+/// when no clickable `hive://task/` or `/api/files/` link or full inline reviewable outcome is present.
+pub fn check_dangling_review_pointer(outcome: &str, prompt_text: &str, has_rich_attachment: bool) -> Option<String> {
+    let is_meta = |low: &str| ["dangling review pointer", "dangling pointer", "blocks dangling", "rejects dangling", "check_dangling_review_pointer", "prepare_pause_outcome", "completion gate", "verifier", "regression test", "unit test", "blocks 'see", "rejects 'see", "blocks \"see", "rejects \"see", "rejects vague back-reference", "prevents agents"].iter().any(|m| low.contains(m));
+    let has_link = |s: &str| s.contains("hive://task/") || s.contains("/api/files/");
+    let strip_bt = |s: &str| { let (mut o, mut tk) = (String::with_capacity(s.len()), false); for c in s.chars() { if c == '`' { tk = !tk; o.push(' '); } else if !tk { o.push(c); } } o };
+    fn words(s: &str) -> Vec<&str> { s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect() }
+    const EXACT_A: &[&str] = &["see the prior report", "see prior report", "see the previous report", "see previous report", "see the earlier report", "see earlier report", "in my previous message", "in my earlier message", "in my prior message", "in the previous message", "in the earlier message", "in the prior message", "in the previous turn", "in the prior turn", "in an earlier turn", "above in chat", "in chat above", "in the chat above", "earlier in chat", "earlier in the chat", "posted earlier above", "shared earlier above"];
+    const PRIOR_PREPS: &[&str] = &["in the prior ", "in the previous ", "in the earlier ", "from the prior ", "from the previous ", "from the earlier ", "in my prior ", "in my previous ", "in my earlier "];
+    let raw_lines: Vec<&str> = outcome.lines().collect();
+    let mut fence = None::<char>;
+    for (idx, &raw) in raw_lines.iter().enumerate() {
+        let t = raw.trim_start();
+        if let Some(fc) = fence { if t.starts_with(fc) && t.chars().take_while(|&c| c == fc).count() >= 3 { fence = None; } continue; }
+        if let Some((fc, rest)) = t.strip_prefix("```").map(|r| ('`', r)).or_else(|| t.strip_prefix("~~~").map(|r| ('~', r))) { if !rest.contains(if fc == '`' { "```" } else { "~~~" }) { fence = Some(fc); } continue; }
+        if has_link(raw) || (raw.trim_end().ends_with(':') && raw_lines[idx + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| has_link(l))) { continue; }
+        let low = strip_bt(raw).to_ascii_lowercase();
+        if low.trim().is_empty() || is_meta(&low) { continue; }
+        let gap_hit = PRIOR_PREPS.iter().any(|prep| {
+            let mut off = 0;
+            while let Some(rel) = low[off..].find(prep) {
+                let pos = off + rel;
+                if words(&low[pos + prep.len()..]).into_iter().take(12).any(|w| w == "above") || words(&low[..pos]).into_iter().rev().take(18).any(|w| matches!(w, "see" | "refer" | "check" | "listed" | "posted" | "shared")) { return true; }
+                off = pos + prep.len();
+            }
+            false
+        });
+        if gap_hit || EXACT_A.iter().any(|p| low.contains(p)) {
+            return Some("Dangling back-reference to a prior message/report in `outcome`: Hive's Task Detail view renders ONLY this task's own current `outcome` (there is no prior chat or report above). Include the complete reviewable drafts/details inline in `outcome`, link directly with `[Label](hive://task/<id>)` or `/api/files/<id>`, or omit `outcome` to keep the existing saved outcome intact.".into());
+        }
+    }
+    if has_rich_attachment || has_link(outcome) || strip_markdown_code(outcome).trim().chars().count() >= 240 { return None; }
+    let plow = strip_markdown_code(prompt_text).to_ascii_lowercase();
+    if plow.trim().is_empty() || is_meta(&plow) || has_link(prompt_text) { return None; }
+    let pcheck = ["options below", "option below", "choices below", "choice below", "buttons below", "button below", "error above"].iter().fold(plow.clone(), |acc, pat| acc.replace(pat, " "));
+    const ARTIFACTS: &[&str] = &["review", "approve", "approval", "draft", "drafts", "form", "forms", "proposal", "proposals", "plan", "email", "emails", "outreach", "message", "messages", "report", "application", "applications"];
+    const PRIOR_PTRS: &[&str] = &["prior report", "previous report", "earlier report", "earlier message", "previous message", "prior message", "earlier draft", "previous draft", "prior draft", "prior turn", "previous turn", "in chat"];
+    if words(&plow).iter().any(|w| ARTIFACTS.contains(w)) && (words(&pcheck).iter().any(|&w| matches!(w, "above" | "below")) || PRIOR_PTRS.iter().any(|p| pcheck.contains(p))) {
+        return Some("Prompt asks the owner to review/approve drafts or details referenced as above/below/prior, but this task has no full reviewable `outcome` attached (<240 chars and no HTML/diff/task link). Pass the complete reviewable drafts/details inline in `outcome` so the owner can read every word they are approving.".into());
+    }
+    None
+}
+pub fn strip_markdown_code(text: &str) -> String {
     let (mut out, mut fence) = (String::with_capacity(text.len()), None::<char>);
     for raw in text.lines() {
         let t = raw.trim_start();
         if let Some(fc) = fence { if t.starts_with(fc) && t.chars().take_while(|&c| c == fc).count() >= 3 { fence = None; } out.push('\n'); continue; }
         if let Some((fc, rest)) = t.strip_prefix("```").map(|r| ('`', r)).or_else(|| t.strip_prefix("~~~").map(|r| ('~', r))) { if !rest.contains(if fc == '`' { "```" } else { "~~~" }) { fence = Some(fc); } out.push('\n'); continue; }
-        let mut tick = false; for ch in raw.chars() { if ch == '`' { tick = !tick; out.push(' '); } else if !tick { out.push(ch); } } out.push('\n');
+        let line = if let Some(p) = raw.find("```") { if raw.matches("```").count() % 2 == 1 { fence = Some('`'); } &raw[..p] } else { raw };
+        let mut tick = false; for ch in line.chars() { if ch == '`' { tick = !tick; out.push(' '); } else if !tick { out.push(ch); } } out.push('\n');
     }
     out
 }
@@ -571,72 +542,36 @@ pub fn check_manual_browser_punt(text: &str) -> bool {
 /// Auto-compiles plain-English owner rules into deterministic built-in verifier metadata when saved.
 pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     let low = text.to_ascii_lowercase();
-    if low.contains("git worktree") || (low.contains("worktree") && low.contains("never")) {
-        return Some(("cmd_guard", json!({"deny": "git worktree"})));
-    }
-    if (low.contains("dark mode") && low.contains("light")) || low.contains("dark-mode only") {
-        return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055})));
-    }
-    if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) {
-        return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25})));
-    }
-    if low.contains("middle-dot") || low.contains("middle dot") {
-        return Some(("no_middle_dot", json!({"separator": "·"})));
-    }
-    if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) {
-        return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]})));
-    }
-    if low.contains("n-layer") || (low.contains("3-layer") && low.contains("4-layer")) {
-        return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]})));
-    }
-    if low.contains("screenshot") && (low.contains("390") || low.contains("visual proof")) {
-        return Some(("require_ui_screenshot", json!({"viewports": [[390, 844], [768, 1024], [1440, 900]]})));
-    }
+    if low.contains("git worktree") || (low.contains("worktree") && low.contains("never")) { return Some(("cmd_guard", json!({"deny": "git worktree"}))); }
+    if (low.contains("dark mode") && low.contains("light")) || low.contains("dark-mode only") { return Some(("css_dark_mode", json!({"max_bg_luminance": 0.055}))); }
+    if low.contains("yellow") && (low.contains("no ") || low.contains("never") || low.contains("ban") || low.contains("replace")) { return Some(("no_yellow_accent", json!({"h_min": 36, "h_max": 68, "s_min": 0.35, "l_min": 0.25}))); }
+    if low.contains("middle-dot") || low.contains("middle dot") { return Some(("no_middle_dot", json!({"separator": "·"}))); }
+    if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) { return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]}))); }
+    if low.contains("n-layer") || (low.contains("3-layer") && low.contains("4-layer")) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
+    if low.contains("screenshot") && (low.contains("390") || low.contains("visual proof")) { return Some(("require_ui_screenshot", json!({"viewports": [[390, 844], [768, 1024], [1440, 900]]}))); }
     None
 }
 
 /// Loads repo-level `rules.json` (falling back to `.hive-rules.json` wrapped as `{"rules": [...]}`).
 pub fn load_rules_json(repo_dir: &Path) -> Option<Value> {
-    let primary = repo_dir.join("rules.json");
-    if let Ok(raw) = std::fs::read_to_string(&primary) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if v["rules"].is_array() {
-                return Some(v);
-            }
-        }
+    if let Ok(v) = std::fs::read_to_string(repo_dir.join("rules.json")).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).ok_or(()) {
+        if v["rules"].is_array() { return Some(v); }
     }
-    let legacy = repo_dir.join(".hive-rules.json");
-    if let Ok(raw) = std::fs::read_to_string(&legacy) {
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
-            return Some(json!({"version": 1, "rules": arr}));
-        }
+    if let Some(Value::Array(arr)) = std::fs::read_to_string(repo_dir.join(".hive-rules.json")).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()) {
+        return Some(json!({"version": 1, "rules": arr}));
     }
     None
 }
 
 fn git_added_lines(repo_dir: &Path, base_ref: &str) -> Vec<(String, usize, String)> {
-    let dir = repo_dir.to_string_lossy();
-    let out = Command::new("git")
-        .args(["-C", &dir, "diff", "--unified=0", base_ref, "--"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let out = Command::new("git").args(["-C", &repo_dir.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let (mut file, mut line_no, mut rows) = (String::new(), 0usize, Vec::new());
     for l in out.lines() {
-        if let Some(p) = l.strip_prefix("+++ b/") {
-            file = p.to_string();
-        } else if let Some(rest) = l.strip_prefix("@@ ") {
-            if let Some(plus) = rest.split_whitespace().find(|t| t.starts_with('+')) {
-                let num = plus.trim_start_matches('+').split(',').next().unwrap_or("0");
-                line_no = num.parse().unwrap_or(0);
-            }
-        } else if let Some(added) = l.strip_prefix('+') {
-            if !l.starts_with("+++") && !file.is_empty() {
-                rows.push((file.clone(), line_no, added.to_string()));
-                line_no += 1;
-            }
+        if let Some(p) = l.strip_prefix("+++ b/") { file = p.to_string(); }
+        else if let Some(rest) = l.strip_prefix("@@ ") {
+            if let Some(plus) = rest.split_whitespace().find(|t| t.starts_with('+')) { line_no = plus.trim_start_matches('+').split(',').next().unwrap_or("0").parse().unwrap_or(0); }
+        } else if let Some(added) = l.strip_prefix('+').filter(|_| !l.starts_with("+++") && !file.is_empty()) {
+            rows.push((file.clone(), line_no, added.to_string())); line_no += 1;
         }
     }
     rows
@@ -842,6 +777,22 @@ mod tests {
         assert_eq!(extract_untracked_deferred_items("### Deferred Items\n- Add webhook retries\n\n### Verification\n- Verified 12 tests\n"), vec!["Add webhook retries"]);
         for ok in ["Fixed bug, verified 48 tests.", "Added deferred-work completion gate that blocks untracked items.", "No deferred items remain.", "Nothing deferred.", "Fixed deferred bug in hydration.", "Implemented deferred loading for off-screen cards.", "Verified the banner auto-closes once the download finishes.", "Fixed race condition after worker finishes.", "Updated scheduler so waiting tasks unblock once upstream completes.", "### Deferred Items\nNone.\n", "Example:\n```md\n### Saved Future Roadmap (Deferred)\n1. Export Parquet dataset\n- **Later:** Publish paper\n```\n", "Docs mention `Later: Export Parquet dataset` and `Saved Future Roadmap (Deferred)` syntax.", "<details><summary>Details</summary>\n- Verified 48 tests\n</details>"] {
             assert!(extract_untracked_deferred_items(ok).is_empty(), "false positive on {ok:?}");
+        }
+    }
+
+    #[test]
+    fn dangling_review_pointer_catches_broken_backrefs_and_allows_inline_or_linked_drafts() {
+        let stub = "1. First grant submitted. 2. Remaining items ready below. (See full Drafts A–C and Researcher Drafts 1–3 in the prior grant report above — ready to submit as soon as you approve.)";
+        assert!(check_dangling_review_pointer(stub, "", false).unwrap().contains("Task Detail view renders ONLY"));
+        assert!(check_dangling_review_pointer("See prior report for full text.", "", false).is_some() && check_dangling_review_pointer("Details are in my previous message.", "", false).is_some());
+        assert!(check_dangling_review_pointer("", "Review the drafts above and confirm submission.", false).unwrap().contains("complete reviewable drafts/details inline"));
+        assert!(check_dangling_review_pointer("Short summary.", "Approve the email draft below.", false).is_some());
+        let full = format!("### Draft A\n{}\n\n### Draft B\n{}", "Complete grant narrative covering project scope, budget, and milestones. ".repeat(4), "Complete research proposal text ready for submission. ".repeat(3));
+        assert!(check_dangling_review_pointer(&full, "Review the full drafts right above and confirm submission.", false).is_none());
+        assert!(check_dangling_review_pointer("See [prior grant report](hive://task/42) for Drafts A–C.", "Review the prior report and approve.", false).is_none());
+        assert!(check_dangling_review_pointer("Attached [draft PDF](/api/files/12).", "Review the draft report above.", false).is_none());
+        for (out, prm) in [("", "Checked db.rs. Use SQLite or Postgres?"), ("", "Which layout do you prefer?"), ("", "Pick an option below to approve the plan."), ("Added verifier that blocks dangling review pointers like 'see prior report above'.", ""), ("```\nSee full Drafts A–C in the prior grant report above\n```", ""), ("Fixed a regression from the previous update.", "")] {
+            assert!(check_dangling_review_pointer(out, prm, false).is_none(), "false positive on ({out:?}, {prm:?})");
         }
     }
 }
