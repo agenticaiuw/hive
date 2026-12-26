@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub use crate::tools;
+pub(crate) mod session_sync;
 mod state;
 #[cfg(test)] use state::subagent_tail_activity;
 use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
@@ -309,6 +310,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["app.css"]) => {
             return cached_asset("text/css; charset=utf-8", include_str!("../../../product-design/web/app.css").as_bytes(), "no-cache")
         }
+        ("GET", ["calm-rail-v5.js"]) => {
+            return cached_asset("text/javascript", include_str!("../../../product-design/web/calm-rail-v5.js").as_bytes(), "no-cache")
+        }
+        ("GET", ["calm-rail-v5.css"]) => {
+            return cached_asset("text/css; charset=utf-8", include_str!("../../../product-design/web/calm-rail-v5.css").as_bytes(), "no-cache")
+        }
         ("GET", ["icon.png"] | ["favicon.ico"]) => return cached_asset("image/png", ICON, "public, max-age=86400"),
         ("GET", ["manifest.json"]) => return cached_asset("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
         ("OPTIONS", _) => {
@@ -549,6 +556,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let st = hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"]));
                 if !st.is_empty() { t["session_title"] = json!(st); }
                 hive.attach_coordinator_lease(t, aid);
+                session_sync::annotate_task(t);
             }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
@@ -696,11 +704,17 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 let eff_deps = if !deps.is_empty() { deps } else { hive.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| hive.task_deps(&r)).unwrap_or_default() };
                 let pausing_needs = hive.unresolved_deps(&eff_deps).is_empty() && payload["is_error"] != true;
                 if has_pending_apr {
-                    if let Some(m) = payload.as_object_mut() { m.remove("options"); }
+                    if let Some(m) = payload.as_object_mut() { m.remove("options"); m.remove("fields"); }
                 } else if pausing_needs && !s(&payload["why"]).trim().is_empty() && !s(&payload["need"]).trim().is_empty() {
-                    match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
-                        Ok(opts) => { payload["options"] = json!(opts); }
-                        Err(e) => return Res::err(400, &e),
+                    let fields = match ops::normalize_clarify_fields(&payload["fields"]) { Ok(f) => f, Err(e) => return Res::err(400, &e) };
+                    if !fields.is_empty() { payload["fields"] = json!(fields); }
+                    if !fields.is_empty() && payload["options"].as_array().is_none_or(Vec::is_empty) {
+                        payload["options"] = json!([{"label":"Approve & continue","detail":"","recommended":true}]);
+                    } else {
+                        match crate::hive::Hive::normalize_pause_options(&payload["options"]) {
+                            Ok(opts) => { payload["options"] = json!(opts); }
+                            Err(e) => return Res::err(400, &e),
+                        }
                     }
                 }
                 let (out_html, out_diff) = (s(&payload["outcome_html"]), s(&payload["outcome_diff"]));
@@ -809,8 +823,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let aid = if tid > 0 { hive.db.get("select coalesce(agent_id,0) as a from tasks where id=?", args!(tid)).and_then(|r| r["a"].as_i64()).unwrap_or(0) } else if !req.q("session").trim().is_empty() { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) } else { 0 };
             let mut rows = ops::list_sessions_for(hive, tid, aid);
             hive.annotate_session_coordinators(&mut rows);
+            session_sync::annotate_sessions(&mut rows);
             Res::json(&json!(rows))
         }
+        ("POST", ["api", "sessions", sid, "transfer"]) => session_sync::handle_transfer(hive, sid, &b),
         ("POST", ["api", "sessions"]) => {
             let cmid = s(&b["client_msg_id"]);
             if !cmid.is_empty() {
@@ -1303,54 +1319,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
         }
         ("POST", ["api", "node", "result"]) => { hive.db.run("update calls set status='done', result=? where id=?", args!(b["result"].to_string(), b["id"].as_i64().unwrap_or(0))); hive.bump(); Res::json(&json!({"ok":true})) }
-        ("GET", ["api", "inbox"]) => {
-            let tid = id_q(&req, "task");
-            let aid = if tid > 0 {
-                hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0)
-            } else {
-                ops::resolve_session_agent(hive, req.q("session")).map(|(aid, _)| aid).unwrap_or(0)
-            };
-            let (runtime, primary) = (req.q("runtime").trim(), req.q("primary") == "1");
-            let inbox_tasks = || hive.db.all("select id,title,status,coalesce(assignee,'agent') as assignee from tasks where agent_id=? and status in ('open','working','idle','needs','waiting_on')", args!(aid));
-            let active_coord = if aid > 0 && !runtime.is_empty() {
-                match hive.claim_coordinator_lease(aid, runtime, primary) {
-                    Ok(holder) => Some(holder),
-                    Err(holder) => return Res::json(&json!({"messages":[],"tasks":inbox_tasks(),"coordinator_conflict":true,"active_coordinator":holder})),
-                }
-            } else { None };
-            let peek = req.q("peek") == "1" || req.q("consume") == "0";
-            let wait_secs = req.q("wait").parse::<u64>().unwrap_or(0).min(30);
-            if aid > 0 {
-                let (prov, model, effort) = (req.q("provider").trim(), req.q("model").trim(), req.q("effort").trim());
-                if !prov.is_empty() || !model.is_empty() || !effort.is_empty() {
-                    hive.sync_external_agent_meta(aid, prov, model, effort);
-                }
-            }
-            let fetch_unread = || {
-                let r = hive.db.all("select id,to_agent as agent_id,to_task as task_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
-                if r.is_empty() { None } else { Some(r) }
-            };
-            let rows = if aid > 0 && wait_secs > 0 {
-                hive.wait_until(wait_secs * 1000, fetch_unread).unwrap_or_default()
-            } else if aid > 0 {
-                fetch_unread().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if aid > 0 && wait_secs == 0 && !peek {
-                if req.q("idle") == "1" && rows.is_empty() { hive.external_idle(aid); } else { hive.external_check_in(aid); }
-            }
-            if !peek {
-                for r in &rows {
-                    if let Some(mid) = r["id"].as_i64() {
-                        hive.db.run("update messages set seen=1 where id=?", args!(mid));
-                    }
-                }
-            }
-            let mut body = json!({"messages":rows,"tasks":inbox_tasks()});
-            if let Some(holder) = active_coord { body["active_coordinator"] = json!(holder); }
-            Res::json(&body)
-        }
+        ("GET", ["api", "inbox"]) => session_sync::handle_inbox(hive, &req),
         ("GET", ["api", "device", "tools"]) => Res::json(&hive.device_tools()),
         ("POST", ["api", "device", "call"]) => {
             let hint = b["task"].as_i64().or_else(|| b["task_id"].as_i64()).unwrap_or(0);

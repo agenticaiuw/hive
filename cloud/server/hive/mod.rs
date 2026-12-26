@@ -62,6 +62,9 @@ pub(crate) type RuleRefsPair = (HashMap<i64, Vec<Value>>, Vec<Value>);
 type RuleRefsKey = (String, String, u128, u64);
 type UiElementsCache = HashMap<String, (String, String, HashMap<i64, (String, String)>)>;
 
+#[derive(Default, Clone, Debug)]
+pub(crate) struct CoordinatorMeta { pub(crate) kind: String, pub(crate) watcher_only: bool, pub(crate) aliases: HashSet<String> }
+
 pub struct Hive {
     pub db: Db,
     pub state: PathBuf,
@@ -92,10 +95,11 @@ pub struct Hive {
     pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
     pub(crate) sent_ids: Mutex<HashMap<String, (Instant, Value)>>,
-    pub(super) external_active: Mutex<HashMap<i64, i64>>,
-    pub(super) coordinator_leases: Mutex<HashMap<i64, (String, bool, i64)>>,
-    pub(super) external_wake_inflight: Mutex<HashSet<i64>>,
-    pub(super) last_cli_wake_msgs: Mutex<HashMap<i64, (i64, Vec<i64>)>>,
+    pub(crate) external_active: Mutex<HashMap<i64, i64>>,
+    pub(crate) coordinator_leases: Mutex<HashMap<i64, (String, bool, i64)>>,
+    pub(crate) coordinator_meta: Mutex<HashMap<i64, CoordinatorMeta>>,
+    pub(crate) external_wake_inflight: Mutex<HashSet<i64>>,
+    pub(crate) last_cli_wake_msgs: Mutex<HashMap<i64, (i64, Vec<i64>)>>,
     pub(super) tool_task_affinity: Mutex<HashMap<String, (i64, i64)>>,
 }
 
@@ -263,7 +267,7 @@ fn agy_effort(model: &str, fallback: &str) -> String {
 }
 
 // The picker and persisted agent metadata use a family and effort separately.
-fn model_family<'a>(eng: &Engine, model: &'a str) -> &'a str {
+pub(crate) fn model_family<'a>(eng: &Engine, model: &'a str) -> &'a str {
     if matches!(eng, Engine::Antigravity { .. }) { strip_effort_suffix(model) } else { model }
 }
 
@@ -402,6 +406,7 @@ impl Hive {
             sent_ids: Mutex::new(HashMap::new()),
             external_active: Mutex::new(HashMap::new()),
             coordinator_leases: Mutex::new(HashMap::new()),
+            coordinator_meta: Mutex::new(HashMap::new()),
             external_wake_inflight: Mutex::new(HashSet::new()),
             last_cli_wake_msgs: Mutex::new(HashMap::new()),
             tool_task_affinity: Mutex::new(HashMap::new()),
@@ -575,14 +580,14 @@ impl Hive {
     pub fn engine_name(&self) -> &'static str {
         Self::engine_id(&self.engine)
     }
-    pub(super) fn engine_id(e: &Engine) -> &'static str {
+    pub(crate) fn engine_id(e: &Engine) -> &'static str {
         match e {
             Engine::Claude { .. } => "claude",
             Engine::Antigravity { .. } => "antigravity",
             Engine::Codex { .. } => "codex",
         }
     }
-    pub(super) fn worker_kind_for(e: &Engine) -> &'static str {
+    pub(crate) fn worker_kind_for(e: &Engine) -> &'static str {
         match e {
             Engine::Claude { .. } => CLAUDE_AGENT,
             Engine::Antigravity { .. } => AGY_AGENT,
@@ -879,7 +884,7 @@ impl Hive {
         self.state.join("work").join(task_id)
     }
 
-    pub(super) fn kill_running(&self, agent: i64) {
+    pub(crate) fn kill_running(&self, agent: i64) {
         if let Some(slot) = self.running.lock().unwrap().remove(&agent) {
             if let Some(mut child) = slot.lock().unwrap().take() {
                 hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
@@ -1004,81 +1009,13 @@ impl Hive {
     }
 
     pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
-    pub(crate) fn clear_external_active(&self, aid: i64) {
-        if aid > 0 {
-            let ts = now();
-            self.external_active.lock().unwrap().remove(&aid);
-            let mut g = self.coordinator_leases.lock().unwrap();
-            match g.get_mut(&aid) {
-                Some((_, true, seen)) => { *seen = (*seen).min(ts.saturating_sub(165_000)); }
-                Some((_, false, _)) => { g.remove(&aid); }
-                None => {}
-            }
-        }
-    }
+    pub(crate) fn trigger_worker_turn(self: &Arc<Self>, agent: i64, text: String) { self.spawn_turn(agent, text); }
+    pub(crate) fn clear_external_active(&self, aid: i64) { crate::api::session_sync::clear_external_active(self, aid); }
     pub(crate) fn is_external_recently_active(&self, aid: i64, window_ms: i64) -> bool { aid > 0 && self.external_active.lock().unwrap().get(&aid).is_some_and(|&ts| now().saturating_sub(ts) <= window_ms) }
-    pub(crate) fn claim_coordinator_lease(&self, aid: i64, runtime: &str, primary: bool) -> Result<String, String> {
-        let rt = runtime.trim();
-        if aid <= 0 || rt.is_empty() { return Ok(String::new()); }
-        let ts = now();
-        let mut g = self.coordinator_leases.lock().unwrap();
-        if g.len() > 256 { g.retain(|_, (_, _, seen)| ts.saturating_sub(*seen) <= 180_000); }
-        if let Some((holder, holder_primary, seen)) = g.get(&aid) {
-            if ts.saturating_sub(*seen) <= 180_000 && holder != rt && (*holder_primary || !primary) {
-                let holder = holder.clone();
-                drop(g);
-                if !primary {
-                    let requeue = {
-                        let mut wm = self.last_cli_wake_msgs.lock().unwrap();
-                        match wm.get(&aid) {
-                            Some((at, _)) if ts.saturating_sub(*at) <= 60_000 => wm.remove(&aid).map(|(_, ids)| ids),
-                            _ => None,
-                        }
-                    };
-                    if let Some(ids) = requeue {
-                        for mid in ids { self.db.run("update messages set seen=0 where id=? and seen=1", args!(mid)); }
-                        self.bump();
-                        self.queue_mac_inbox_dirty_for_agent(aid);
-                    }
-                }
-                return Err(holder);
-            }
-        }
-        g.insert(aid, (rt.to_string(), primary, ts));
-        Ok(rt.to_string())
-    }
-    pub(crate) fn active_coordinator(&self, aid: i64) -> Option<(String, bool)> {
-        if aid <= 0 { return None; }
-        let ts = now();
-        let mut g = self.coordinator_leases.lock().unwrap();
-        match g.get(&aid) {
-            Some((rt, primary, seen)) if ts.saturating_sub(*seen) <= 180_000 => Some((rt.clone(), *primary)),
-            Some(_) => { g.remove(&aid); None }
-            None => None,
-        }
-    }
-    pub(crate) fn attach_coordinator_lease(&self, row: &mut Value, aid: i64) {
-        if let Some((coord, primary)) = self.active_coordinator(aid) {
-            row["active_coordinator"] = json!(coord);
-            row["coordinator_primary"] = json!(primary);
-        }
-    }
-    pub(crate) fn annotate_session_coordinators(&self, rows: &mut [Value]) {
-        if self.coordinator_leases.lock().unwrap().is_empty() { return; }
-        for r in rows {
-            let aid = r["agent_id"].as_i64().filter(|&a| a > 0)
-                .or_else(|| crate::ops::resolve_session_agent(self, &s(&r["agent_name"])).map(|(a, _)| a))
-                .unwrap_or(0);
-            self.attach_coordinator_lease(r, aid);
-        }
-    }
-    pub(crate) fn annotate_inspect_coordinator(&self, mut v: Value) -> Value {
-        if self.coordinator_leases.lock().unwrap().is_empty() { return v; }
-        if let Some(aid) = v["task"]["agent_id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(&mut v["task"], aid); }
-        if let Some(aid) = v["worker"]["id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(&mut v["worker"], aid); }
-        if let Some(ws) = v["workers"].as_array_mut() { for w in ws { if let Some(aid) = w["id"].as_i64().filter(|&a| a > 0) { self.attach_coordinator_lease(w, aid); } } }
-        v
-    }
+    pub(crate) fn active_coordinator(&self, aid: i64) -> Option<(String, bool)> { crate::api::session_sync::active_coordinator(self, aid) }
+    pub(crate) fn attach_coordinator_lease(&self, row: &mut Value, aid: i64) { crate::api::session_sync::attach_coordinator_lease(self, row, aid); }
+    pub(crate) fn annotate_session_coordinators(&self, rows: &mut [Value]) { crate::api::session_sync::annotate_session_coordinators(self, rows); }
+    pub(crate) fn annotate_inspect_coordinator(&self, v: Value) -> Value { crate::api::session_sync::annotate_inspect_coordinator(self, v) }
 
     pub fn sync_external_agent_meta(&self, aid: i64, provider: &str, model: &str, effort: &str) -> bool {
         let (prov, mdl, eff) = (short(provider.trim(), 48), short(model.trim(), 96), short(effort.trim(), 32));
@@ -1119,20 +1056,7 @@ impl Hive {
         })
     }
 
-    pub(crate) fn build_agy_continuity_prompt(&self, agent_id: i64, sid: &str, folder: &str, msgs: &[String]) -> String {
-        let f_in = if folder.is_empty() { String::new() } else { format!(" in folder \"{folder}\"") };
-        let f_arg = if folder.is_empty() { String::new() } else { format!(", folder=\"{folder}\"") };
-        let mut out = format!("[Hive Seamless Continuation] Continuing Hive session \"{sid}\"{f_in}. Always pass session=\"{sid}\"{f_arg} to every hive_hive MCP tool (add_tasks, end_tasks, ui, ask_owner, task_status) so all updates stay in this exact session.\n");
-        let recent = if agent_id > 0 { self.db.all("select id, status, title, substr(coalesce(nullif(outcome,''),nullif(need,''),progress,''),1,160) as note from tasks where agent_id=? and status!='dropped' and coalesce(quote,'')!='Imported session' order by id desc limit 8", args!(agent_id)) } else { Vec::new() };
-        if !recent.is_empty() {
-            out += "\nRecent Hive tasks in this session:\n";
-            for r in recent.iter().rev() {
-                let n = s(&r["note"]).replace('\n', " ");
-                out += &format!("- #{} [{}] {}{}\n", r["id"], s(&r["status"]), s(&r["title"]), if n.trim().is_empty() { String::new() } else { format!(" — {}", short(n.trim(), 140)) });
-            }
-        }
-        format!("{out}\nNew owner message(s) from Hive to address right now:\n{}\n", msgs.join("\n"))
-    }
+    pub(crate) fn build_agy_continuity_prompt(&self, agent_id: i64, sid: &str, folder: &str, msgs: &[String]) -> String { crate::api::session_sync::continuity_prompt(self, agent_id, sid, folder, msgs) }
 
     pub(crate) fn parse_agy_wake_result(exit_ok: bool, out: &str) -> Result<Option<String>, &'static str> {
         if out.contains("HIVE_WAKE_BUSY") || out.contains("HIVE_BUSY") { Err("busy") }

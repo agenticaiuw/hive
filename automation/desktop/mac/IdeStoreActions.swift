@@ -461,8 +461,8 @@ extension IdeStore {
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
     private func tryDeliverToAntigravityDesktop(taskId: Int, text: String, files: [URL] = []) async -> Bool {
-        guard let t = tasks.first(where: { $0.id == taskId }), !t.agentName.isEmpty else { return false }
-        let agent = t.agentName
+        guard let t = tasks.first(where: { $0.id == taskId }), !t.agentName.isEmpty, t.isExternalSession else { return false }
+        let agent = t.agentName, role = t.agentRole
         guard agent.hasPrefix("antigravity:") else {
             AntigravityBridge.markInboxDirty(agentName: agent)
             return false
@@ -470,7 +470,7 @@ extension IdeStore {
         let ext = tasks.first(where: { $0.agentName == agent && $0.mode == "external" })
         let fallbacks = [t.sessionTitle, ext?.sessionTitle ?? "", ext?.title ?? "", t.title]
         let payload = AntigravityBridge.appendLocalAttachmentHints(text: text, localFiles: files)
-        let ok = await Task.detached(priority: .userInitiated) { AntigravityBridge.deliverPrompt(agentName: agent, text: payload, fallbackTitles: fallbacks) }.value
+        let ok = await Task.detached(priority: .userInitiated) { AntigravityBridge.deliverPrompt(agentName: agent, text: payload, fallbackTitles: fallbacks, agentRole: role) }.value
         if ok { flash("Sent directly to Antigravity Desktop") }
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok

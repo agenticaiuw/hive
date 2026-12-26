@@ -393,6 +393,7 @@ mod tests {
             serde_json::from_slice(&data).unwrap()
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap(); let mut rd = BufReader::new(stream.try_clone().unwrap());
             let (mut req_line, mut ws_key, mut auth) = (String::new(), String::new(), String::new());
@@ -412,11 +413,12 @@ mod tests {
             let mut got = Vec::new();
             loop { let f = srv_recv(&mut rd); match f["type"].as_str().unwrap_or("") { "http_res_chunk" => got.extend_from_slice(&crate::b64::decode(f["data_b64"].as_str().unwrap()).unwrap()), "http_res_end" => break, other => panic!("unexpected frame {other}") } }
             assert_eq!(got.len(), 500_000); assert!(got.starts_with(b"big-upload"));
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
         });
         let handler = std::sync::Arc::new(|req: EdgeHttpReq| if req.path == "/api/ping" { EdgeHttpRes { status: 200, headers: HashMap::from([("content-type".into(), "text/plain".into())]), body: format!("pong:{}", req.headers.get("x-test").cloned().unwrap_or_default()).into_bytes(), ws_upgrade: None } } else { let mut body = req.body; body.resize(500_000, b'Z'); EdgeHttpRes { status: 201, headers: HashMap::from([("content-type".into(), "application/octet-stream".into())]), body, ws_upgrade: None } });
         let handle = spawn_edge_host(format!("http://127.0.0.1:{port}"), "test-edge-secret".into(), "vm-test".into(), handler);
-        let t0 = std::time::Instant::now(); while !handle.is_online() && t0.elapsed() < std::time::Duration::from_secs(5) { std::thread::sleep(std::time::Duration::from_millis(20)); }
-        assert!(handle.is_online()); srv.join().unwrap(); drop(handle);
+        let t0 = std::time::Instant::now(); while !handle.is_online() && t0.elapsed() < std::time::Duration::from_secs(5) { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert!(handle.is_online()); let _ = done_tx.send(()); srv.join().unwrap(); drop(handle);
     }
 
     #[cfg(feature = "p2p")]

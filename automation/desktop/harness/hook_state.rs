@@ -321,27 +321,80 @@ pub fn resolved_hive_bin() -> String {
 pub fn is_hive_wait_inbox_cmd(cmd: Option<&str>) -> bool {
     cmd.is_some_and(|c| c.contains("wait-inbox"))
 }
+pub fn strip_session_id(raw: &str) -> String {
+    let s = raw.trim(); s.split_once(':').map(|(_, r)| r).unwrap_or(s).trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(96).collect()
+}
+pub fn set_session_alias(p: &Path, runtime_id: &str, target_session: &str) {
+    let (rt, tgt) = (strip_session_id(runtime_id), strip_session_id(target_session));
+    if rt.is_empty() || tgt.is_empty() || rt == tgt { return; }
+    mutate(p, &rt, |s, _| { s.insert("session_alias".into(), json!(tgt)); });
+    mutate(p, &tgt, |s, _| { let mut cur = str_list(s.get("runtime_aliases").unwrap_or(&Value::Null)); cur.retain(|x| x != &rt); cur.push(rt.clone()); if cur.len() > 8 { cur.drain(0..cur.len() - 8); } s.insert("runtime_aliases".into(), json!(cur)); });
+}
+pub fn session_alias(p: &Path, runtime_id: &str) -> Option<String> {
+    let rt = strip_session_id(runtime_id);
+    (!rt.is_empty()).then(|| read_doc(p)["sessions"][&rt]["session_alias"].as_str().map(strip_session_id)).flatten().filter(|t| !t.is_empty() && t != &rt)
+}
+pub fn session_runtime_aliases(p: &Path, session: &str) -> Vec<String> {
+    let sid = strip_session_id(session); if sid.is_empty() { return Vec::new(); }
+    let (doc, mut out) = (read_doc(p), vec![sid.clone()]);
+    let e = &doc["sessions"][&sid];
+    for a in str_list(&e["runtime_aliases"]).into_iter().chain(e["session_alias"].as_str().map(String::from)) { let c = strip_session_id(&a); if !c.is_empty() && !out.contains(&c) { out.push(c); } }
+    for (k, v) in doc["sessions"].as_object().into_iter().flatten() { if v["session_alias"].as_str().map(strip_session_id).as_deref() == Some(sid.as_str()) && !out.contains(k) { out.push(k.clone()); } }
+    out
+}
+pub fn extract_continuation_session(prompt: &str) -> Option<String> {
+    prompt.contains("[Hive Seamless Continuation]").then(|| ["Continuing Hive session \"", "session=\""].into_iter().find_map(|pat| prompt.split(pat).nth(1).map(|r| strip_session_id(r.split('"').next().unwrap_or(""))).filter(|s| s.len() >= 4))).flatten()
+}
+pub fn detect_continuation_alias(e: &Value, base_tool: &str, cmd: Option<&str>) -> Option<String> {
+    if let Some(p) = e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).and_then(extract_continuation_session) { return Some(p); }
+    if matches!(base_tool, "add_tasks" | "end_tasks" | "start_tasks" | "task_status" | "ask_owner" | "ui" | "handoff" | "get_rules" | "add_rule" | "tasks_panel_action") {
+        for r in [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"]] { for o in [r, &r["Arguments"], &r["arguments"]] { if let Some(sid) = o["session"].as_str().map(strip_session_id).filter(|s| s.len() >= 4) { return Some(sid); } } }
+    }
+    let mut after = cmd.filter(|c| c.contains("wait-inbox"))?.split("wait-inbox").nth(1)?.split_whitespace();
+    while let Some(tok) = after.next() {
+        if tok == "--timeout" { let _ = after.next(); continue; }
+        if !tok.starts_with('-') && !tok.chars().all(|c| c.is_ascii_digit()) { let sid = strip_session_id(tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'))); if sid.len() >= 4 { return Some(sid); } }
+    }
+    None
+}
+pub fn detect_runtime_kind(agy: bool, raw_sid: &str, has_env_override: bool, home: Option<&Path>) -> &'static str {
+    if !agy { return if has_env_override { "cli" } else { "harness" }; }
+    let sid = strip_session_id(raw_sid);
+    if let Some(h) = home.filter(|_| !sid.is_empty()) {
+        if h.join(".gemini/antigravity/brain").join(&sid).is_dir() { return "desktop"; }
+        if has_env_override || h.join(".gemini/antigravity-cli/brain").join(&sid).is_dir() { return "cli"; }
+    }
+    if has_env_override { "cli" } else { "desktop" }
+}
+pub fn format_wait_inbox_cmd(bin: &str, raw_sid: &str, session: &str) -> String {
+    let (rt, sid) = (raw_sid.trim(), session.trim());
+    if !rt.is_empty() && rt != sid { format!("{bin} wait-inbox {rt} {sid} --timeout 1200") } else { format!("{bin} wait-inbox {sid} --timeout 1200") }
+}
 pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
-    let safe: String = session.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
-    let Some(pid) = (!safe.is_empty()).then(|| p.parent().and_then(|d| std::fs::read_to_string(d.join(format!("wait-inbox-{safe}.pid"))).ok())).flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else { return false; };
-    #[cfg(unix)] { std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success()) }
-    #[cfg(not(unix))] { true }
+    let Some(dir) = p.parent() else { return false; };
+    session_runtime_aliases(p, session).into_iter().any(|id| {
+        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+        let Some(pid) = (!safe.is_empty()).then(|| std::fs::read_to_string(dir.join(format!("wait-inbox-{safe}.pid"))).ok()).flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else { return false; };
+        #[cfg(unix)] { std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success()) }
+        #[cfg(not(unix))] { true }
+    })
 }
-pub fn desktop_wait_inbox_stop_nudge_at(p: &Path, brain_dir: &Path, session: &str, tasks: &[Value]) -> Option<String> {
-    let sid = session.trim();
-    if sid.is_empty() || !brain_dir.join(sid).is_dir() || wait_inbox_watcher_alive(p, sid) { return None; }
-    if !tasks.iter().any(|t| matches!(t["status"].as_str().unwrap_or(""), "open" | "working" | "needs" | "waiting_on")) { return None; }
-    if now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(sid)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) <= 120 { return None; }
+#[cfg(test)]
+pub fn desktop_wait_inbox_stop_nudge_at(p: &Path, brain_dir: &Path, session: &str, tasks: &[Value]) -> Option<String> { desktop_wait_inbox_stop_nudge_for_at(p, brain_dir, session, session, tasks) }
+pub fn desktop_wait_inbox_stop_nudge_for_at(p: &Path, brain_dir: &Path, raw_sid: &str, session: &str, tasks: &[Value]) -> Option<String> {
+    let (rt, sid) = (raw_sid.trim(), session.trim());
+    if sid.is_empty() || !(brain_dir.join(sid).is_dir() || (!rt.is_empty() && brain_dir.join(rt).is_dir())) || wait_inbox_watcher_alive(p, sid) || (!rt.is_empty() && wait_inbox_watcher_alive(p, rt)) { return None; }
+    if !tasks.iter().any(|t| matches!(t["status"].as_str().unwrap_or(""), "open" | "working" | "needs" | "waiting_on")) || now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(sid)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) <= 120 { return None; }
     mutate(p, sid, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
-    let bin = resolved_hive_bin();
-    Some(format!("Before pausing with open/waiting Hive tasks, start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{bin} wait-inbox {sid} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so Hive messages and approvals wake Antigravity Desktop in <250ms across Spaces."))
+    Some(format!("Before pausing with open/waiting Hive tasks, start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{}\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so Hive messages and approvals wake Antigravity Desktop in <250ms across Spaces.", format_wait_inbox_cmd(&resolved_hive_bin(), rt, sid)))
 }
-pub fn desktop_wait_inbox_stop_nudge(p: &Path, session: &str, tasks: &[Value]) -> Option<String> {
-    let brain = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".gemini/antigravity/brain"))?;
-    desktop_wait_inbox_stop_nudge_at(p, &brain, session, tasks)
+pub fn desktop_wait_inbox_stop_nudge_for(p: &Path, raw_sid: &str, session: &str, tasks: &[Value]) -> Option<String> {
+    desktop_wait_inbox_stop_nudge_for_at(p, &std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".gemini/antigravity/brain"))?, raw_sid, session, tasks)
 }
 pub enum StopDecision { Allow { mark_idle: bool, skip_checks: bool }, Block(String) }
-pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision {
+#[cfg(test)]
+pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision { evaluate_stop_gate_for(p, session, session, open_ok, tasks, pending_untracked, done_invariant) }
+pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision {
     if has_flag(p, session, "paused_needs") { set_flag_val(p, session, "paused_needs", false); return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
     let agent_open = if open_ok { actionable_open_tasks(tasks) } else { Vec::new() };
     let (indep, list) = (independent_open_tasks(&agent_open), if open_ok { open_task_lines(&agent_open) } else { offline_open(p, session) });
@@ -356,10 +409,10 @@ pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value
                     return StopDecision::Block(format!("Parallel execution check: only {active_bg} active subagent(s) running while {} independent actionable tasks remain:\n{list}\nLaunch parallel subagents right now via `invoke_subagent` for any remaining independent tasks (disjoint files/scopes) instead of serializing them; stop again only if the running subagent(s) already cover every remaining task.", indep.len()));
                 }
             }
-            if active_bg > 0 && !session.trim().is_empty() && indep.len() <= active_bg && !wait_inbox_watcher_alive(p, session) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
+            if active_bg > 0 && !session.trim().is_empty() && indep.len() <= active_bg && !wait_inbox_watcher_alive(p, session) && !wait_inbox_watcher_alive(p, raw_sid) && now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(session)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) > 120 {
                 mutate(p, session, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
-                let bin = resolved_hive_bin();
-                return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{bin} wait-inbox {} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately.", session.trim()));
+                let cmd = format_wait_inbox_cmd(&resolved_hive_bin(), raw_sid, session);
+                return StopDecision::Block(format!("Before parking to wait on {active_bg} background subagent(s), start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{cmd}\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so any new owner message wakes you in <1s to delegate immediately."));
             }
             return StopDecision::Allow { mark_idle: false, skip_checks: true };
         }
@@ -720,6 +773,15 @@ mod tests {
         let _ = std::fs::remove_file(&wpid_dn);
         assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some());
         assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "cli-not-desk", &needs_t).is_none());
+        set_session_alias(&clr, "rt-4c7a", "antigravity:sess-c307");
+        assert_eq!((session_alias(&clr, "rt-4c7a").as_deref(), session_runtime_aliases(&clr, "sess-c307")), (Some("sess-c307"), vec!["sess-c307".into(), "rt-4c7a".into()]));
+        assert_eq!(extract_continuation_session("[Hive Seamless Continuation] Continuing Hive session \"c307d1d0\" in folder \"/x\"").as_deref(), Some("c307d1d0"));
+        assert_eq!(detect_continuation_alias(&json!({"toolCall":{"args":{"Arguments":{"session":"antigravity:c307d1d0"}}}}), "add_tasks", None).as_deref(), Some("c307d1d0"));
+        assert_eq!(detect_continuation_alias(&json!({}), "run_command", Some("hive wait-inbox c307d1d0 --timeout 1200")).as_deref(), Some("c307d1d0"));
+        assert_eq!((format_wait_inbox_cmd("hive", "rt-4c7a", "sess-c307"), format_wait_inbox_cmd("hive", "sess-c307", "sess-c307")), ("hive wait-inbox rt-4c7a sess-c307 --timeout 1200".into(), "hive wait-inbox sess-c307 --timeout 1200".into()));
+        let wpid_al = clr.parent().unwrap().join("wait-inbox-rt-4c7a.pid"); std::fs::write(&wpid_al, std::process::id().to_string()).unwrap();
+        assert!(wait_inbox_watcher_alive(&clr, "sess-c307")); let _ = std::fs::remove_file(&wpid_al);
+        assert_eq!((detect_runtime_kind(true, "desk-nudge", true, Some(desk_brain.parent().unwrap().parent().unwrap())), detect_runtime_kind(true, "cli-only", true, Some(&desk_brain)), detect_runtime_kind(true, "desk-only", false, Some(&desk_brain))), ("cli", "cli", "desktop"));
         let _ = std::fs::remove_dir_all(&desk_brain);
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }

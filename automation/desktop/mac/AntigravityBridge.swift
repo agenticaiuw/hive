@@ -4,8 +4,9 @@ import SQLite3
 
 enum AntigravityBridge {
     private static let genericTitles: Set<String> = ["antigravity", "google antigravity", "untitled", "new conversation", "conversation", "hive", "chat", "agent"]
-    private static let defaultTitlesPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive/agy-desktop-titles.json")
-    private static let defaultInboxDirtyPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive/inbox-dirty.json")
+    private static let defaultConfigDir = (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive")
+    private static let defaultTitlesPath = (defaultConfigDir as NSString).appendingPathComponent("agy-desktop-titles.json")
+    private static let defaultInboxDirtyPath = (defaultConfigDir as NSString).appendingPathComponent("inbox-dirty.json")
 
     struct ActivitySnapshot: Equatable {
         let transcriptSize: UInt64; let stepCount: Int64; let lastUserInputTime: String; let status: String
@@ -103,10 +104,22 @@ enum AntigravityBridge {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? hint : "\(text)\n\n\(hint)"
     }
 
+    static func sessionAliases(for sid: String, configDir: String = defaultConfigDir) -> [String] {
+        let clean: (String) -> String = { String($0.trimmingCharacters(in: .whitespacesAndNewlines).filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(96)) }
+        let base = clean(sid); guard !base.isEmpty else { return [] }
+        var out = [base]
+        guard let data = FileManager.default.contents(atPath: (configDir as NSString).appendingPathComponent("hook-state.json")),
+              let sessions = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["sessions"] as? [String: [String: Any]] else { return out }
+        for raw in ((sessions[base]?["runtime_aliases"] as? [String]) ?? []) + [sessions[base]?["session_alias"] as? String].compactMap({ $0 }) { let c = clean(raw); if !c.isEmpty && !out.contains(c) { out.append(c) } }
+        for (k, v) in sessions where (v["session_alias"] as? String).map(clean) == base { let c = clean(k); if !c.isEmpty && !out.contains(c) { out.append(c) } }
+        return out
+    }
+
     static func markInboxDirty(agentName: String, path: String = defaultInboxDirtyPath, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         guard let sid = externalSessionId(from: agentName) else { return }
+        let cfgDir = (path as NSString).deletingLastPathComponent
         var map = (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap { try? JSONDecoder().decode([String: Int64].self, from: $0) } ?? [:]
-        map[sid] = max(nowMs, (map[sid] ?? 0) + 1)
+        for key in sessionAliases(for: sid, configDir: cfgDir) { map[key] = max(nowMs, (map[key] ?? 0) + 1) }
         if map.count > 64 { let keep = Set(map.sorted { $0.value > $1.value }.prefix(64).map(\.key)); map = map.filter { keep.contains($0.key) } }
         guard let data = try? JSONEncoder().encode(map) else { return }
         let url = URL(fileURLWithPath: path)
@@ -126,30 +139,48 @@ enum AntigravityBridge {
         }
     }
     static func titlesMatchAny(windowTitle: String, candidates: [String]) -> Bool { candidates.contains { titlesMatch(windowTitle: windowTitle, expected: $0) } }
-    static func hasLiveWaitInbox(session sid: String, configDir: String = (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive")) -> Bool {
-        let safe = String(sid.trimmingCharacters(in: .whitespacesAndNewlines).filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(64))
-        guard !safe.isEmpty else { return false }
-        let pidPath = (configDir as NSString).appendingPathComponent("wait-inbox-\(safe).pid")
-        guard let raw = try? String(contentsOfFile: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-              let pid = pid_t(raw), pid > 1 else { return false }
-        return kill(pid, 0) == 0 || errno == EPERM
+    static func hasLiveWaitInbox(session sid: String, configDir: String = defaultConfigDir) -> Bool {
+        sessionAliases(for: sid, configDir: configDir).contains { id in
+            guard let raw = try? String(contentsOfFile: (configDir as NSString).appendingPathComponent("wait-inbox-\(String(id.prefix(64))).pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                  let pid = pid_t(raw), pid > 1 else { return false }
+            return kill(pid, 0) == 0 || errno == EPERM
+        }
+    }
+    static func isLiveHookActive(session sid: String, home: String = NSHomeDirectory(), configDir: String = defaultConfigDir, nowSec: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        let sessions = (FileManager.default.contents(atPath: (configDir as NSString).appendingPathComponent("hook-state.json")).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?["sessions"] as? [String: [String: Any]]
+        return sessionAliases(for: sid, configDir: configDir).contains { id in
+            if summaryDbRow(for: id, home: home)?.status == "CASCADE_RUN_STATUS_RUNNING" { return true }
+            if let at = (sessions?[id]?["at"] as? NSNumber)?.doubleValue, at > 0, nowSec - at <= 45 { return true }
+            return [".gemini/antigravity/brain/\(id)/.system_generated/logs/transcript.jsonl", ".gemini/antigravity-cli/brain/\(id)/.system_generated/logs/transcript.jsonl"].contains { rel in
+                (try? FileManager.default.attributesOfItem(atPath: (home as NSString).appendingPathComponent(rel))[.modificationDate] as? Date).map { nowSec - $0.timeIntervalSince1970 <= 60 } == true
+            }
+        }
+    }
+    static func shouldSkipWindowSwitch(session sid: String, agentRole: String = "external", home: String = NSHomeDirectory(), configDir: String = defaultConfigDir, nowSec: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        (!agentRole.isEmpty && agentRole != "external") || hasLiveWaitInbox(session: sid, configDir: configDir) || isLiveHookActive(session: sid, home: home, configDir: configDir, nowSec: nowSec)
     }
     private static func hasOnScreenWindow(pid: pid_t) -> Bool {
         let check: (CGWindowListOption) -> Bool = { opts in
-            guard let list = CGWindowListCopyWindowInfo([opts, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-            return list.contains { w in
-                guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0, let b = w[kCGWindowBounds as String] as? [String: Any] else { return false }
-                return ((b["Width"] as? NSNumber)?.doubleValue ?? 0) >= 200 && ((b["Height"] as? NSNumber)?.doubleValue ?? 0) >= 150
+            ((CGWindowListCopyWindowInfo([opts, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []).contains { w in
+                (w[kCGWindowOwnerPID as String] as? Int32) == pid && ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0 && ((w[kCGWindowBounds as String] as? [String: Any]).map { ((($0["Width"] as? NSNumber)?.doubleValue ?? 0) >= 200) && ((($0["Height"] as? NSNumber)?.doubleValue ?? 0) >= 150) } ?? false)
             }
         }
         return check(.optionOnScreenOnly) || check(.optionAll)
     }
-    static func deliverPrompt(agentName: String, text: String, fallbackTitles: [String] = []) -> Bool {
+    private static func tryBackgroundAXDeliver(in win: AXUIElement, sid: String, text: String) -> Bool {
+        guard let input = findPromptInput(in: win), axStr(input, kAXValueAttribute).isEmpty else { return false }
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(input, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue else { return false }
+        let before = activitySnapshot(for: sid)
+        guard AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, text as CFTypeRef) == .success else { return false }
+        if findSendButton(in: win).map({ AXUIElementPerformAction($0, kAXPressAction as CFString) == .success }) != true { _ = AXUIElementPerformAction(input, kAXConfirmAction as CFString) }
+        for _ in 0..<5 { Thread.sleep(forTimeInterval: 0.08); if didAdvance(from: before, to: activitySnapshot(for: sid), sid: sid, sentText: text) { return true } }
+        if axStr(input, kAXValueAttribute) == text.trimmingCharacters(in: .whitespacesAndNewlines) { _ = AXUIElementSetAttributeValue(input, kAXValueAttribute as CFString, "" as CFTypeRef) }
+        return false
+    }
+    static func deliverPrompt(agentName: String, text: String, fallbackTitles: [String] = [], agentRole: String = "external") -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let sid = desktopSessionId(from: agentName) else { return false }
-        if hasLiveWaitInbox(session: sid) {
-            markInboxDirty(agentName: agentName)
-            return false
-        }
+        if shouldSkipWindowSwitch(session: sid, agentRole: agentRole) { if agentRole.isEmpty || agentRole == "external" { markInboxDirty(agentName: agentName) }; return false }
         let cands = candidateTitles(for: sid, fallbackTitles: fallbackTitles)
         guard !cands.isEmpty, AXIsProcessTrusted(), let agy = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first(where: { !$0.isTerminated && !$0.isHidden }), hasOnScreenWindow(pid: agy.processIdentifier) else { return false }
         let appEl = AXUIElementCreateApplication(agy.processIdentifier)
@@ -157,6 +188,7 @@ enum AntigravityBridge {
         let matchWin = { allWindows(appEl).first(where: { windowMatches($0, candidates: cands) }) }
         var directWin = matchWin(), sidebarWin = directWin == nil ? frontWindow(appEl) : nil
         if directWin == nil && sidebarWin.flatMap({ findSidebarItem(in: $0, candidates: cands) }) == nil { Thread.sleep(forTimeInterval: 0.1); directWin = matchWin(); sidebarWin = directWin == nil ? frontWindow(appEl) : nil }
+        if let dw = directWin, tryBackgroundAXDeliver(in: dw, sid: sid, text: text) { return true }
         guard directWin != nil || sidebarWin.flatMap({ findSidebarItem(in: $0, candidates: cands) }) != nil else { return false }
         let prevApp = NSWorkspace.shared.frontmostApplication
         let abort: () -> Bool = { if let p = prevApp, !p.isTerminated, p.processIdentifier != agy.processIdentifier { p.activate(options: [.activateAllWindows]) }; return false }
@@ -177,7 +209,7 @@ enum AntigravityBridge {
         postKey(9, flags: .maskCommand); Thread.sleep(forTimeInterval: 0.06); postKey(36)
         var accepted = false; for _ in 0..<10 { Thread.sleep(forTimeInterval: 0.08); if didAdvance(from: before, to: activitySnapshot(for: sid), sid: sid, sentText: text) { accepted = true; break } }
         DispatchQueue.main.sync { let pb = NSPasteboard.general; if pb.changeCount == writtenCount { pb.clearContents(); if let savedClip { pb.setString(savedClip, forType: .string) } } }
-        if let p = prevApp, !p.isTerminated, p.bundleIdentifier == Bundle.main.bundleIdentifier { p.activate(options: [.activateAllWindows]) }
+        if let p = prevApp, !p.isTerminated, p.processIdentifier != agy.processIdentifier { p.activate(options: [.activateAllWindows]) }
         return accepted
     }
     private static func norm(_ s: String) -> String { s.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").lowercased() }
@@ -228,6 +260,16 @@ enum AntigravityBridge {
             return false
         }
         return (ask.max(by: { $0.1 < $1.1 }) ?? areas.max(by: { $0.1 < $1.1 }))?.0
+    }
+    private static func findSendButton(in win: AXUIElement) -> AXUIElement? {
+        var hits: [(AXUIElement, CGFloat)] = []
+        walkAX(win, maxDepth: 28, maxNodes: 2500, reverseKids: true) { el in
+            guard axStr(el, kAXRoleAttribute) == "AXButton", (axAttr(el, kAXEnabledAttribute) as? Bool) != false else { return false }
+            let lbl = "\(axStr(el, kAXTitleAttribute)) \(axStr(el, kAXDescriptionAttribute))".lowercased()
+            if ["send", "submit"].contains(where: { lbl.contains($0) }) && !lbl.contains("cancel") && !lbl.contains("stop") { hits.append((el, axPt(el).y)) }
+            return false
+        }
+        return hits.max(by: { $0.1 < $1.1 })?.0
     }
     private static func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
         guard let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true), let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else { return }
