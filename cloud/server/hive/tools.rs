@@ -995,7 +995,7 @@ impl Hive {
                     let est_mins = if raw_est > 0 { crate::db::timing_analytics::calibrate_estimate_mins(self, &parent_proj, raw_est) } else { crate::db::timing_analytics::default_estimate_mins(self, &parent_proj) };
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
-                        else if !auto_deps.is_empty() || ((!writes.is_empty() || !reads.is_empty()) && unmet_dep) { "waiting_on" }
+                        else if !auto_deps.is_empty() || (unmet_dep && (!spec["depends_on"].is_null() || !writes.is_empty() || !reads.is_empty())) { "waiting_on" }
                         else if !writes.is_empty() || unmet_dep { "open" }
                         else { "working" };
                     let init_started = if init_status == "working" { ts } else { 0 };
@@ -1093,6 +1093,7 @@ impl Hive {
                             if !has_open_owner { return Err(format!("Task #{tid} outcome rejected: {err}")); }
                         }
                         if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+                        if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
                         // Prevent reusing the exact same screenshot image across different checklist tasks in one session.
                         let mut img_urls = Vec::new();
                         let mut scan = out.as_str();

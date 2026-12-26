@@ -549,6 +549,7 @@ impl Hive {
             if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
         }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
+        if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {
@@ -658,6 +659,49 @@ impl Hive {
             pos = cp + 1;
         }
         Ok(())
+    }
+
+    /// Reject `done=true` outcomes that dump deferred / "noted for later" / future-roadmap prose
+    /// without registering matching tracked Hive tasks (typically via `add_tasks(..., depends_on=[...])`).
+    pub(crate) fn check_deferred_work_tracked(&self, agent: i64, tid: i64, outcome: &str) -> Result<(), String> {
+        let items = hive_protocol::rules::verifiers::extract_untracked_deferred_items(outcome);
+        if items.is_empty() { return Ok(()); }
+        let sig_tokens = |text: &str| -> std::collections::HashSet<String> {
+            const STOP: &[&str] = &[
+                "about", "after", "again", "also", "been", "before", "could", "deferred", "each", "follow", "from",
+                "future", "have", "into", "item", "items", "just", "later", "left", "more", "most", "need", "needs",
+                "next", "noted", "once", "only", "other", "over", "parked", "pass", "phase", "roadmap", "saved",
+                "should", "some", "still", "task", "tasks", "that", "their", "them", "then", "there", "these", "they",
+                "this", "todo", "under", "until", "using", "very", "when", "will", "with", "work", "would", "your",
+            ];
+            let low = text.to_ascii_lowercase();
+            let mut toks: std::collections::HashSet<String> = low.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| w.len() >= 4 && !STOP.contains(w))
+                .map(|w| if w.len() >= 5 && w.ends_with('s') && !w.ends_with("ss") && !w.ends_with("us") && !w.ends_with("is") { w[..w.len() - 1].to_string() } else { w.to_string() })
+                .collect();
+            if toks.is_empty() {
+                const SSTOP: &[&str] = &["to", "of", "in", "on", "at", "by", "as", "or", "an", "is", "be", "it", "we", "do", "so", "if", "no", "for", "and", "the"];
+                toks = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2 && !SSTOP.contains(w)).map(String::from).collect();
+            }
+            toks
+        };
+        let mut tracked = if agent > 0 {
+            self.db.all("select id, title, quote, status, mode, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and id!=? and status in ('waiting_on','open','working','queued','needs')", args!(agent, tid))
+        } else { vec![] };
+        tracked.sort_by_key(|r| match s(&r["status"]).as_str() { "waiting_on" => 0, "open" | "queued" => 1, _ => 2 });
+        let cands: Vec<std::collections::HashSet<String>> = tracked.into_iter()
+            .filter(|r| !(s(&r["mode"]) == "direct" && s(&r["status"]) == "working"))
+            .map(|r| sig_tokens(&if matches!(s(&r["status"]).as_str(), "waiting_on" | "open" | "queued") { format!("{} {}", s(&r["title"]), s(&r["quote"])) } else { s(&r["title"]) }))
+            .collect();
+        let missing: Vec<&str> = items.iter().filter(|it| {
+            let itoks = sig_tokens(it);
+            let req = if itoks.len() <= 1 { 1 } else { 2 };
+            itoks.is_empty() || !cands.iter().any(|ct| itoks.intersection(ct).count() >= req)
+        }).map(String::as_str).collect();
+        if missing.is_empty() { return Ok(()); }
+        let preview = missing.iter().take(3).map(|x| format!("\"{}\"", short(x, 80))).collect::<Vec<_>>().join("; ");
+        let more = if missing.len() > 3 { format!(" (+{} more)", missing.len() - 3) } else { String::new() };
+        Err(format!("Outcome lists deferred/future work not tracked as Hive tasks ({preview}{more}). Register each deferred item via add_tasks(..., depends_on=[<prereq_task_id>]) so it stays tracked in waiting_on until prerequisites finish (creating an open prerequisite/milestone task if needed), then cite the new #<id> task IDs in your outcome before closing Done."))
     }
 
     /// Block punting web-dashboard/browser tasks to the owner when a Hive browser extension is online
@@ -981,6 +1025,42 @@ mod hygiene_and_dependency_tests {
         assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
         hive.db.run("insert into calls(node,tool,args,status,agent_id,at) values('browser-safari','browser_open','{}','done',?,?)", args!(aid, now()));
         assert!(hive.check_browser_autonomy_before_punt(aid, punt_tid, stripe_punt).is_ok());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn deferred_work_gate_blocks_untracked_roadmap_and_allows_tracked_waiting_on_tasks() {
+        let state = std::env::temp_dir().join(format!("hive-deferred-gate-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Ingestion pipeline','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let root_tid = hive.add_task(req, &json!({"title": "Ingestion pipeline", "quote": "Ship ingestion pipeline", "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Ingestion pipeline','working',?,?)", args!(root_tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
+        let add = |a: Value| -> Value { serde_json::from_str(&s(&hive.tool_inner("add_tasks", &a, aid, root_tid).unwrap())).unwrap() };
+        let work_tid = add(json!({"title": "Ship ingestion worker", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+        let def_out = "Shipped ingestion worker and verified 48 tests.\n\n### Future Roadmap (Deferred)\n1. Build Parquet export pipeline for nightly snapshots\n2. Publish benchmark report and dataset paper\n";
+        assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
+        hive.db.run("update tasks set status='done' where id=?", args!(work_tid));
+        let (tag_root, err_root) = hive.check_completion_gates(aid, root_tid, &json!({"done": true, "outcome": def_out})).unwrap_err();
+        assert_eq!(tag_root, "untracked deferred work");
+        assert!(err_root.contains("deferred/future work not tracked as Hive tasks"));
+        hive.db.run("update tasks set status='working' where id=?", args!(work_tid));
+        // Even with an UNRELATED waiting_on task, untracked deferred items are still rejected.
+        let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "assignee": "owner", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+        let _unrelated = add(json!({"title": "Rotate staging TLS certificate", "estimated_mins": 5, "depends_on": [prereq_tid]}));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
+        // Adding matching waiting_on tasks via depends_on=[prereq_tid] lets done=true pass both with and without #<id> citations.
+        let added = add(json!({"tasks": [
+            {"title": "Build Parquet export pipeline for nightly snapshots", "estimated_mins": 15, "depends_on": [prereq_tid]},
+            {"title": "Publish benchmark report and dataset paper", "estimated_mins": 20, "depends_on": [prereq_tid]}
+        ]}));
+        let (d1, d2) = (added["tasks"][0]["id"].as_i64().unwrap(), added["tasks"][1]["id"].as_i64().unwrap());
+        assert_eq!((&added["tasks"][0]["status"], &added["tasks"][1]["status"]), (&json!("waiting_on"), &json!("waiting_on")));
+        assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).is_ok());
+        assert!(hive.check_completion_gates(aid, root_tid, &json!({"done": true, "outcome": def_out})).is_ok());
+        let cited = format!("Shipped ingestion worker.\n\n### Future Roadmap (Deferred)\n1. Build Parquet export pipeline (#{d1})\n2. Publish benchmark report (#{d2})\n");
+        assert!(hive.check_completion_gates(aid, root_tid, &json!({"done": true, "outcome": cited})).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }
