@@ -9,6 +9,88 @@ use std::collections::HashMap;
 
 use super::Hive;
 
+pub fn is_external_session_name(name: &str) -> bool {
+    let Some((prefix, sid)) = name.trim().split_once(':') else { return false; };
+    matches!(prefix.to_ascii_lowercase().as_str(), "antigravity" | "claude" | "codex" | "cursor" | "gemini")
+        && sid.len() >= 8
+        && !sid.chars().any(char::is_whitespace)
+}
+
+pub fn is_healthy_external_project_task(task: &Value) -> bool {
+    s(&task["mode"]) == "external"
+        && task["needs_is_error"].as_i64().unwrap_or(0) == 0
+        && task["needs_is_error"].as_bool() != Some(true)
+}
+
+/// Consolidates duplicate `agents` rows sharing the exact same external harness session
+/// identifier (e.g. an external Antigravity/Claude/Codex session split after transfer-to-Hive)
+/// into one canonical agent row so all tasks, logs, messages, and lead routing stay unified.
+pub fn merge_duplicate_session_agents(hive: &Hive) -> usize {
+    let rows = hive.db.all(
+        "select a.id, coalesce(a.task_id,0) as task_id, coalesce(a.kind,'') as kind, coalesce(a.role,'') as role, coalesce(a.status,'') as status, coalesce(a.name,'') as name, coalesce(a.session_title,'') as session_title, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort, coalesce(a.updated, a.at, 0) as updated, (select count(*) from tasks t where t.agent_id=a.id and t.status!='dropped') as tcnt, exists (select 1 from projects p where p.lead_agent_id=a.id) as is_lead from agents a where coalesce(a.role,'')!='subagent'",
+        &[],
+    );
+    let mut groups: HashMap<String, Vec<Value>> = HashMap::new();
+    for r in rows {
+        let nm = s(&r["name"]);
+        if is_external_session_name(&nm) {
+            groups.entry(nm.trim().to_ascii_lowercase()).or_default().push(r);
+        }
+    }
+    let mut merged = 0usize;
+    for (_, mut list) in groups {
+        if list.len() < 2 { continue; }
+        list.sort_by(|a, b| {
+            b["is_lead"].as_i64().unwrap_or(0).cmp(&a["is_lead"].as_i64().unwrap_or(0))
+                .then_with(|| b["tcnt"].as_i64().unwrap_or(0).cmp(&a["tcnt"].as_i64().unwrap_or(0)))
+                .then_with(|| a["id"].as_i64().unwrap_or(0).cmp(&b["id"].as_i64().unwrap_or(0)))
+        });
+        let canon = &list[0];
+        let cid = canon["id"].as_i64().unwrap_or(0);
+        if cid <= 0 { continue; }
+        let mut best_upd = canon["updated"].as_i64().unwrap_or(0);
+        let canon_working = s(&canon["status"]) == "working";
+        for dup in &list[1..] {
+            let did = dup["id"].as_i64().unwrap_or(0);
+            if did <= 0 || did == cid { continue; }
+            for sql in [
+                "update tasks set agent_id=?1 where agent_id=?2",
+                "update log set agent_id=?1 where agent_id=?2",
+                "update messages set from_agent=?1 where from_agent=?2",
+                "update messages set to_agent=?1 where to_agent=?2",
+                "update calls set agent_id=?1 where agent_id=?2",
+                "update approvals set agent_id=?1 where agent_id=?2",
+                "update projects set lead_agent_id=?1 where lead_agent_id=?2",
+            ] {
+                hive.db.run(sql, args!(cid, did));
+            }
+            let dup_upd = dup["updated"].as_i64().unwrap_or(0);
+            let dup_tid = dup["task_id"].as_i64().unwrap_or(0);
+            if dup_upd > best_upd {
+                best_upd = dup_upd;
+                if !canon_working && s(&dup["role"]) == "external" {
+                    hive.db.run(
+                        "update agents set task_id=case when ?1>0 then ?1 else task_id end, role='external', kind='claude', status=case when ?!='' then ? else status end, updated=? where id=?",
+                        args!(dup_tid, s(&dup["status"]), s(&dup["status"]), dup_upd, cid),
+                    );
+                } else {
+                    hive.db.run(
+                        "update agents set task_id=case when ?1>0 and status!='working' then ?1 else task_id end, updated=?2 where id=?3",
+                        args!(dup_tid, dup_upd, cid),
+                    );
+                }
+            }
+            hive.db.run(
+                "update agents set session_title=case when trim(coalesce(session_title,''))='' then ?1 else session_title end, model=case when trim(coalesce(model,''))='' then ?2 else model end, effort=case when trim(coalesce(effort,''))='' then ?3 else effort end where id=?4",
+                args!(s(&dup["session_title"]), s(&dup["model"]), s(&dup["effort"]), cid),
+            );
+            hive.db.run("delete from agents where id=?", args!(did));
+            merged += 1;
+        }
+    }
+    merged
+}
+
 pub fn is_named_project(slug: &str) -> bool {
     let trimmed = slug.trim();
     !trimmed.is_empty()
@@ -312,7 +394,7 @@ pub fn annotate_tasks_with_project_leads(
             continue;
         }
         let canon = canonical_project_slug_from_list(&s(&task["project"]), projects);
-        if is_named_project(&canon) {
+        if is_named_project(&canon) && !is_healthy_external_project_task(task) {
             if let Some(&(lead_aid, lead_tid)) = leads.get(&canon.to_ascii_lowercase()) {
                 let aid = task["agent_id"].as_i64().unwrap_or(0);
                 let tid = task["id"].as_i64().unwrap_or(0);
@@ -332,7 +414,7 @@ pub fn annotate_tasks_with_project_leads(
 /// Returns true when a non-owner task belongs to a named project whose canonical Lead Agent
 /// is a different agent (used by Catch-Up / review queues to exclude secondary sessions).
 pub fn is_secondary_project_task(hive: &Hive, task: &Value) -> bool {
-    if s(&task["assignee"]) == "owner" {
+    if s(&task["assignee"]) == "owner" || is_healthy_external_project_task(task) {
         return false;
     }
     let proj = s(&task["project"]);
@@ -399,6 +481,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
              and t.status!='dropped'
              and coalesce(t.assignee,'agent')!='owner'
              and coalesce(t.quote,'')!='Imported session'
+             and (coalesce(a.role,'')='subagent' or coalesce(t.mode,'worker')!='external' or (t.status='needs' and coalesce(t.needs_is_error,0)!=0))
            group by t.agent_id
            order by latest desc
            limit 50"#,
@@ -879,6 +962,45 @@ mod tests {
         // Owner tasks must NEVER appear in `project_secondary_subagents`.
         let lead_row = hive.db.get("select * from tasks where id=?", args!(t_agent)).unwrap();
         assert!(project_secondary_subagents(&hive, &lead_row, &[]).is_empty());
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn duplicate_session_agents_merge_and_healthy_external_project_tasks_stay_visible() {
+        let (hive, state) = mk_hive("dedup-ext");
+        let ts = now();
+        hive.db.run("insert into projects(slug,title,path,node,updated) values('glyph','Glyph','/tmp/glyph','mac',?)", args!(ts));
+        let sess = "antigravity:6cc30e38-fd29-4164-bb87-1ae6f2d4161c";
+        let a_worker = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker',?,'done',?,?)", args!(sess, ts - 10_000, ts - 5000));
+        let a_dup = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external',?,'done',?,?)", args!(sess, ts - 3000, ts));
+        let t_old1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph','Older work 1','q','[]','normal','done',?,'checklist',?,?)", args!(a_worker, ts - 9000, ts - 9000));
+        let t_old2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph','Older work 2','q','[]','normal','open',?,'checklist',?,?)", args!(a_worker, ts - 8000, ts - 8000));
+        let t_brk = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(0,'glyph','Full K1 breakdown','q','[]','normal','done',?,'external','Full breakdown saved',?,?)", args!(a_dup, ts - 1000, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_old2, a_worker));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_brk, a_dup));
+        hive.log(a_dup, t_brk, 0, "done", "Full breakdown saved");
+
+        assert_eq!(merge_duplicate_session_agents(&hive), 1);
+        assert!(hive.db.get("select id from agents where id=?", args!(a_dup)).is_none());
+        assert_eq!(hive.db.get("select agent_id from tasks where id=?", args!(t_brk)).unwrap()["agent_id"].as_i64(), Some(a_worker));
+        assert_eq!(s(&hive.db.get("select role from agents where id=?", args!(a_worker)).unwrap()["role"]), "external");
+        let t_next = hive.try_add_task(0, &json!({"title":"Follow-up profit ranking","quote":"rank","project":"glyph","mode":"external","agent":sess})).unwrap();
+        assert_eq!(hive.db.get("select agent_id from tasks where id=?", args!(t_next)).unwrap()["agent_id"].as_i64(), Some(a_worker));
+        assert!(t_old1 > 0);
+
+        let a_ext2 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:99999999-aaaa-bbbb-cccc-111111111111','done',?,?)", args!(ts, ts));
+        let t_ext2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(0,'glyph','Second chat breakdown','q','[]','normal','done',?,'external','Saved here',?,?)", args!(a_ext2, ts, ts));
+        let a_err = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Failed launch','idle',?,?)", args!(ts, ts));
+        let t_err = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,needs_is_error,why,agent_id,mode,at,updated) values(0,'glyph','Failed launch','q','[]','normal','needs',1,'Auth error',?,'direct',?,?)", args!(a_err, ts, ts));
+        let st = get_state_json(&hive);
+        let tasks = st["tasks"].as_array().unwrap();
+        assert_eq!(tasks.iter().find(|t| t["id"].as_i64() == Some(t_ext2)).unwrap()["is_subagent"].as_bool(), Some(false));
+        assert_eq!(tasks.iter().find(|t| t["id"].as_i64() == Some(t_err)).unwrap()["is_subagent"].as_bool(), Some(true));
+        let lead_row = hive.db.get("select * from tasks where id=?", args!(t_next)).unwrap();
+        let secs = project_secondary_subagents(&hive, &lead_row, &[]);
+        assert!(secs.iter().any(|x| x["task_id"].as_i64() == Some(t_err)));
+        assert!(!secs.iter().any(|x| x["task_id"].as_i64() == Some(t_ext2)));
 
         std::fs::remove_dir_all(state).ok();
     }

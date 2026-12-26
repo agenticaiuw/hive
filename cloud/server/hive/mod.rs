@@ -422,6 +422,7 @@ impl Hive {
             tool_task_affinity: Mutex::new(HashMap::new()),
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
+        project_lead::merge_duplicate_session_agents(&hive);
         hive
     }
 
@@ -1146,7 +1147,7 @@ impl Hive {
         let mut folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
         if folder.trim().is_empty() { folder = self.db.get("select p.path from tasks t join projects p on lower(p.slug)=lower(t.project) where t.id=?", args!(task_id)).map(|r| s(&r["path"])).unwrap_or_default(); }
         let agent_row = self.db.get("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
-            .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
+            .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where coalesce(a.role,'')!='subagent' and {} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
         let _inflight = if aid > 0 {
             if !self.external_wake_inflight.lock().unwrap().insert(aid) { return Err("busy"); }

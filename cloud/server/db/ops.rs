@@ -318,7 +318,7 @@ pub fn session_args(session: &str) -> (&str, &str) { let raw = session.trim(); (
 pub fn resolve_session_agent(hive: &Hive, session: &str) -> Option<(i64, i64)> {
     let (raw, bare) = session_args(session);
     if raw.is_empty() { return None; }
-    let sql = format!("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status in ('working','open','needs') order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1), 0) as task_id from agents a where a.kind='claude' and {SESSION_NAME_SQL} order by a.id desc limit 1");
+    let sql = format!("select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status in ('working','open','needs') order by case t.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, t.id desc limit 1), 0) as task_id from agents a where coalesce(a.role,'')!='subagent' and {SESSION_NAME_SQL} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, (select count(*) from tasks tc where tc.agent_id=a.id and tc.status!='dropped') desc, a.id desc limit 1");
     hive.db.get(&sql, args!(raw, bare)).and_then(|r| Some((r["id"].as_i64()?, r["task_id"].as_i64().unwrap_or(0))))
 }
 pub fn resolve_active_session_task(hive: &Hive, session: &str) -> Option<(i64, i64)> {

@@ -64,8 +64,9 @@ export function bindStructuredReviewHandlers({ api, getClarify, onSubmitted, not
 }
 
 export const isNamedProject = slug => { const s = String(slug || '').trim().toLowerCase(); return Boolean(s) && s !== 'general' && s !== '_general' && s !== 'scratch'; };
+const isHealthyExternalProjectTask = t => Boolean(t && t.mode === 'external' && !(t.status === 'needs' && isNeedsError(t)));
 export function isSecondaryProjectSubagent(t, projects = []) {
-  if (!t || t.assignee === 'owner') return false;
+  if (!t || t.assignee === 'owner' || isHealthyExternalProjectTask(t)) return false;
   const canon = canonicalProjectSlug(t.project, projects);
   if (!isNamedProject(canon)) return false;
   const proj = (projects || []).find(p => String(p?.slug || '').toLowerCase() === canon.toLowerCase());
@@ -225,8 +226,25 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
     || ranked[0] || null;
   if (!chosen) return { slug: canon, label, leadAgent: null, secondarySubagents: sortSessionSubagents(liveSubagents), ownerTasks };
   const chosenAid = Number(chosen.rep?.agent_id || leadAid || 0), chosenTid = Number(chosen.rep?.id || leadTid || 0);
-  const leadAgent = { ...chosen, projectSlug: canon, tasks: chosen.tasks.filter(t => t.assignee !== 'owner') };
-  const secondary = candidates.filter(a => a.key !== chosen.key).map(a => {
+  const leadIds = new Set(chosen.tasks.filter(t => t.assignee !== 'owner').map(t => +t.id));
+  const mergedLeadTasks = [...chosen.tasks.filter(t => t.assignee !== 'owner')];
+  for (const a of candidates) {
+    if (a.key === chosen.key) continue;
+    for (const t of a.tasks) if (t.assignee !== 'owner' && isHealthyExternalProjectTask(t) && !leadIds.has(+t.id)) { leadIds.add(+t.id); mergedLeadTasks.push(t); }
+  }
+  const sortedLead = sortSessionTasks(mergedLeadTasks);
+  const leadAgent = {
+    ...chosen, projectSlug: canon, tasks: sortedLead, total: sortedLead.length,
+    waiting: sortedLead.filter(t => t.status === 'needs').length,
+    working: sortedLead.filter(t => t.status === 'working').length,
+    active: sortedLead.filter(t => ['needs', 'working', 'open', 'queued', 'waiting_on', 'idle'].includes(t.status)).length,
+    done: sortedLead.filter(t => t.status === 'done').length,
+    unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
+    hasError: sortedLead.some(t => t.status === 'needs' && isNeedsError(t)),
+    liveTask: sortedLead.find(x => Boolean(x.has_custom_view ?? x.has_view)) || chosen.liveTask || null,
+    latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
+  };
+  const secondary = candidates.filter(a => a.key !== chosen.key && a.tasks.some(t => !isHealthyExternalProjectTask(t))).map(a => {
     const rep = a.rep, sid = Number(rep?.agent_id) > 0 ? `agent-${rep.agent_id}` : `task-${rep.id}`;
     const st = a.hasError ? 'error' : (a.working > 0 ? 'working' : (a.waiting > 0 ? 'needs' : (rep?.status || 'done')));
     const sum = rep?.outcome || rep?.why || rep?.progress || '';
@@ -390,9 +408,9 @@ export function renderCalmRailShellHtml({
       : '';
     main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${v5Tabs([['active', `Active (${actA.length})`], ['waiting', `Waiting (${waitA.length})`], ['done', `Completed (${doneA.length})`], ['all', `All (${agents.length})`]], flt, 'data-v5-pfilt', esc)}</div></div><div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}${ownerSec}</div>`;
   } else if (ui.route === 'agent') {
-    const agent = resolvedAgent;
-    const namedSlug = isNamedProject(agent?.projectSlug || reqProjSlug) ? (agent?.projectSlug || reqProjSlug) : '';
+    const namedSlug = isNamedProject(resolvedAgent?.projectSlug || reqProjSlug) ? (resolvedAgent?.projectSlug || reqProjSlug) : '';
     if (namedSlug && !leadInfo) leadInfo = deriveProjectLead(namedSlug, state, agentSubagents);
+    const agent = (namedSlug && leadInfo?.leadAgent) ? leadInfo.leadAgent : resolvedAgent;
     const projSlug = agent?.projectSlug || namedSlug || '', projLabel = projects.find(p => p.slug === projSlug)?.label || leadInfo?.label || prettySlug(projSlug);
     const openOwners = (leadInfo?.ownerTasks || []).filter(ot => ot.status !== 'done');
     const renderOwnersBlock = () => {

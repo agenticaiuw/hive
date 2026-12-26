@@ -14,8 +14,12 @@ extension CalmRailModel {
         return !s.isEmpty && s != "general" && s != "_general" && s != "scratch"
     }
 
+    static func isHealthyExternalProjectTask(_ task: TaskItem) -> Bool {
+        task.mode == "external" && !(task.status == "needs" && task.effectiveNeedsIsError)
+    }
+
     static func isSecondaryProjectSubagent(_ task: TaskItem, projects: [ProjectItem]) -> Bool {
-        guard !task.isOwnerTask else { return false }
+        guard !task.isOwnerTask, !isHealthyExternalProjectTask(task) else { return false }
         let canon = canonicalProjectSlug(task.project, projects: projects)
         guard isNamedProject(canon),
               let proj = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame }) else {
@@ -65,23 +69,33 @@ extension CalmRailModel {
             }
             return chosen.title
         }()
+        var seenLeadIds = Set(chosen.tasks.filter { !$0.isOwnerTask }.map(\.id))
+        var mergedLeadTasks = chosen.tasks.filter { !$0.isOwnerTask }
+        for ag in agents where ag.id != chosen.id {
+            for t in ag.tasks where !t.isOwnerTask && isHealthyExternalProjectTask(t) && seenLeadIds.insert(t.id).inserted {
+                mergedLeadTasks.append(t)
+            }
+        }
+        let sortedLeadTasks = IdeStore.sortPanelTasks(mergedLeadTasks)
         let normalizedLead = CalmRailAgentSession(
             id: chosen.id,
             title: leadTitle,
             harness: chosen.harness,
             projectSlug: canon,
             representative: chosen.representative,
-            tasks: chosen.tasks.filter { !$0.isOwnerTask },
-            waitingCount: chosen.waitingCount,
-            workingCount: chosen.workingCount,
-            activeCount: chosen.activeCount,
-            doneCount: chosen.doneCount,
-            unreadDoneCount: chosen.unreadDoneCount,
-            hasError: chosen.hasError,
-            hasView: chosen.hasView,
-            latestUpdated: chosen.latestUpdated
+            tasks: sortedLeadTasks,
+            waitingCount: sortedLeadTasks.filter { $0.status == "needs" }.count,
+            workingCount: sortedLeadTasks.filter { $0.status == "working" }.count,
+            activeCount: sortedLeadTasks.filter { ["needs", "working", "open", "queued", "idle", "waiting_on"].contains($0.status) }.count,
+            doneCount: sortedLeadTasks.filter { $0.status == "done" }.count,
+            unreadDoneCount: sortedLeadTasks.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count,
+            hasError: sortedLeadTasks.contains { $0.status == "needs" && $0.effectiveNeedsIsError },
+            hasView: sortedLeadTasks.contains { $0.hasView },
+            latestUpdated: sortedLeadTasks.reduce(chosen.latestUpdated) { max($0, $1.updated) }
         )
-        let secondary: [SubagentItem] = agents.filter { $0.id != chosen.id }.map { ag in
+        let secondary: [SubagentItem] = agents.filter { ag in
+            ag.id != chosen.id && ag.tasks.contains { !isHealthyExternalProjectTask($0) }
+        }.map { ag in
             let rep = ag.representative
             let sid = rep.agentId > 0 ? "agent-\(rep.agentId)" : "task-\(rep.id)"
             let st = ag.hasError ? "error" : (ag.workingCount > 0 ? "working" : (ag.waitingCount > 0 ? "needs" : rep.status))

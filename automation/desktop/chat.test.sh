@@ -1004,9 +1004,11 @@ struct ChatTests {
         var explicitSub = TaskItem(id: 903, title: "Subagent", status: "working", project: "demo-app", need: "", updated: 7000); explicitSub.agentId = 52; explicitSub.parentTaskId = 901
         var ownerItem = TaskItem(id: 904, title: "Owner checklist", status: "open", project: "demo-app", need: "", updated: 8000); ownerItem.assignee = "owner"
         let demoProj = [ProjectItem(slug: "demo-app", title: "Demo App", path: "/Users/you/demo-app", leadAgentId: 50, leadTaskId: 901)]
-        let leadRes = CalmRailModel.buildProjectLead(slug: "demo-app", allTasks: [leadTask, secErr, explicitSub, ownerItem], projects: demoProj)
-        precondition(leadRes.leadAgent?.representative.id == 901 && leadRes.leadAgent?.tasks.map(\.id) == [901], "Project lead must own only lead agent tasks")
-        precondition(leadRes.secondarySubagents.contains(where: { $0.taskId == 902 }), "Secondary errored agent must fold into project Subagents")
+        var extBreak = TaskItem(id: 905, title: "External breakdown", status: "done", project: "demo-app", need: "", updated: 9000); extBreak.agentId = 53; extBreak.mode = "external"
+        let leadRes = CalmRailModel.buildProjectLead(slug: "demo-app", allTasks: [leadTask, secErr, explicitSub, ownerItem, extBreak], projects: demoProj)
+        precondition(leadRes.leadAgent?.representative.id == 901 && leadRes.leadAgent?.tasks.map(\.id) == [905, 901], "Project lead must include healthy external project tasks alongside lead tasks")
+        precondition(leadRes.secondarySubagents.contains(where: { $0.taskId == 902 }) && !leadRes.secondarySubagents.contains(where: { $0.taskId == 905 }), "Secondary errored agent folds into Subagents while healthy external task stays in Tasks")
+        precondition(!CalmRailModel.isSecondaryProjectSubagent(extBreak, projects: demoProj), "Healthy external project task must not be hidden as secondary subagent")
         precondition(leadRes.ownerTasks.map(\.id) == [904], "Owner tasks must be separated into ownerTasks")
         precondition(CalmRailModel.isSecondaryProjectSubagent(secErr, projects: demoProj) && !CalmRailModel.isSecondaryProjectSubagent(leadTask, projects: demoProj), "Secondary project subagent detector must hide non-lead project agents from Home/Agents")
         let genBuilt = CalmRailModel.buildProjectAgents([leadTask, explicitSub, ownerItem], projects: demoProj)

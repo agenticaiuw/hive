@@ -99,9 +99,9 @@ impl Hive {
 
     pub fn external_check_in(&self, agent: i64) {
         self.note_external_active(agent);
-        let (ts, was_idle) = (now(), self.db.get("select status from agents where id=? and kind='claude'", args!(agent)).is_some_and(|r| s(&r["status"]) != "working"));
-        self.db.run("update agents set task_id=coalesce((select id from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('working','open','idle') and coalesce(progress,'')!='Paused by owner.' order by case status when 'working' then 0 when 'open' then 1 else 2 end, id desc limit 1), task_id) where id=? and kind='claude' and not exists (select 1 from tasks where id=agents.task_id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(agent));
-        self.db.run("update agents set status='working', updated=? where id=? and kind='claude' and exists (select 1 from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(ts, agent));
+        let (ts, was_idle) = (now(), self.db.get("select status from agents where id=? and (kind='claude' or role='external')", args!(agent)).is_some_and(|r| s(&r["status"]) != "working"));
+        self.db.run("update agents set task_id=coalesce((select id from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('working','open','idle') and coalesce(progress,'')!='Paused by owner.' order by case status when 'working' then 0 when 'open' then 1 else 2 end, id desc limit 1), task_id) where id=? and (kind='claude' or role='external') and not exists (select 1 from tasks where id=agents.task_id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(agent));
+        self.db.run("update agents set status='working', updated=? where id=? and (kind='claude' or role='external') and exists (select 1 from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(ts, agent));
         self.db.run("update tasks set status='working', updated=? where agent_id=? and id=(select task_id from agents where id=?) and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.'", args!(ts, agent, agent));
         if was_idle { self.bump(); }
     }
@@ -109,7 +109,7 @@ impl Hive {
     pub fn external_idle(self: &Arc<Self>, agent: i64) {
         self.clear_external_active(agent);
         self.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(now(), agent));
-        self.db.run("update agents set status='idle', updated=? where id=? and kind='claude' and status='working'", args!(now(), agent));
+        self.db.run("update agents set status='idle', updated=? where id=? and (kind='claude' or role='external') and status='working'", args!(now(), agent));
         self.release_all(agent);
         if let Some(m) = self.db.get("select m.id, m.to_task, m.text, a.name from messages m join agents a on a.id=m.to_agent where m.to_agent=? and m.kind='inbox' and m.seen=0 order by m.id desc limit 1", args!(agent)) {
             #[cfg(not(test))] self.schedule_external_resume(&s(&m["name"]), m["to_task"].as_i64().unwrap_or(0), m["id"].as_i64().unwrap_or(0), &s(&m["text"]), true);
@@ -851,10 +851,17 @@ impl Hive {
 
     fn agent_for_session(&self, name: &str, task: i64) -> i64 {
         let (raw, bare) = crate::db::ops::session_args(name);
-        let sql = format!("select a.id from agents a where a.kind='claude' and {} order by a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL);
+        let sql = format!(
+            "select a.id from agents a where coalesce(a.role,'')!='subagent' and {} order by case when exists (select 1 from projects p where p.lead_agent_id=a.id) then 0 else 1 end, (select count(*) from tasks t where t.agent_id=a.id and t.status!='dropped') desc, a.id desc limit 1",
+            crate::db::ops::SESSION_NAME_SQL
+        );
         if let Some(a) = self.db.get(&sql, args!(raw, bare)) {
             let id = a["id"].as_i64().unwrap_or(0);
-            self.db.run("update agents set task_id=case when ?1>0 then ?1 else task_id end, role='external', status='working', updated=?2 where id=?3", args!(task, now(), id));
+            if self.running.lock().unwrap().contains_key(&id) {
+                self.db.run("update agents set updated=?1 where id=?2", args!(now(), id));
+            } else {
+                self.db.run("update agents set task_id=case when ?1>0 then ?1 else task_id end, role='external', kind='claude', status='working', updated=?2 where id=?3", args!(task, now(), id));
+            }
             return id;
         }
         self.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'working',?,?)", args!(task, name, now(), now()))

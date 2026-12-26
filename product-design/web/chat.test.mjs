@@ -358,21 +358,23 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
     { id: 902, agent_id: 51, project: 'demo-app', title: 'Failed launch_agent worker', status: 'needs', needs_is_error: true, mode: 'direct', updated: 6000 },
     { id: 903, agent_id: 52, project: 'demo-app', parent_task_id: 901, is_subagent: true, title: 'Explicit subagent', status: 'working', mode: 'direct', updated: 7000 },
     { id: 904, agent_id: 50, project: 'demo-app', assignee: 'owner', title: 'Approve App Store metadata', status: 'open', mode: 'checklist', updated: 8000 },
+    { id: 905, agent_id: 53, project: 'demo-app', title: 'External breakdown', status: 'done', mode: 'external', updated: 9000 },
   ];
   const state = { now: 10000, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
 
   assert.equal(isSecondaryProjectSubagent(tasks[1], projects), true);
   assert.equal(isSecondaryProjectSubagent(tasks[0], projects), false);
+  assert.equal(isSecondaryProjectSubagent(tasks[4], projects), false);
 
-  const agents = deriveProjectAgents(tasks, projects);
+  const agents = deriveProjectAgents(tasks.slice(0, 4), projects);
   assert.equal(agents.length, 1);
   assert.equal(agents[0].rep.id, 901);
   assert.deepEqual(agents[0].tasks.map(t => t.id), [901]);
 
   const lead = deriveProjectLead('demo-app', state, []);
   assert.equal(lead.leadAgent.rep.id, 901);
-  assert.deepEqual(lead.leadAgent.tasks.map(t => t.id), [901]);
-  assert.ok(lead.secondarySubagents.some(s => s.task_id === 902 || s.taskId === 902));
+  assert.deepEqual(lead.leadAgent.tasks.map(t => t.id), [901, 905]);
+  assert.ok(lead.secondarySubagents.some(s => s.task_id === 902 || s.taskId === 902) && !lead.secondarySubagents.some(s => s.task_id === 905));
   assert.deepEqual(lead.ownerTasks.map(t => t.id), [904]);
 
   const derivedProjs = deriveProjects(state);
