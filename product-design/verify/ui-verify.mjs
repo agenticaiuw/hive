@@ -111,6 +111,7 @@ const server = http.createServer((req, res) => {
     '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: FIXTURE_APPS, rules: [], objects: FIXTURE_OBJECTS, projects: FIXTURE_PROJECTS, agents: [], always_on_agents: [{ id: 'coach', name: 'Life Coach', status_label: 'Watching', summary: 'Syncing calendar blocks' }], developer_mode: false, life_planner: { mode: 'propose', running: false, plan: { items: [{ kind: 'calendar', title: 'Design review', start: '2026-12-26T10:00:00Z' }, { kind: 'calendar', title: 'Ship v5 release', start: '2026-12-26T14:30:00Z' }] } } },
     '/api/addons/marketplace': { addons: [...FIXTURE_APPS, { slug: 'code-atlas', title: 'Code Atlas', kind: 'addon', description: 'Visual dependency map for repositories.' }] },
     '/api/tasks/106/outcome': { ...FIXTURE_TASKS[6], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
+    '/api/tasks/101/outcome': { ...FIXTURE_TASKS[1], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
       recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
       steps: [{ id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) }] },
@@ -134,7 +135,20 @@ const server = http.createServer((req, res) => {
   };
   if (p in API) return j(API[p]);
   if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100' || /^\/api\/tasks\/\d+$/.test(p)) return j({ log: [], subagents: [] });
-  if (/^\/api\/(?:tasks\/\d+\/(?:review|clarify)|sessions\/\d+\/transfer)$/.test(p)) return j({ ok: true, command: 'claude --resume demo' });
+  const revMatch = p.match(/^\/api\/tasks\/(\d+)\/review$/);
+  if (revMatch) {
+    let raw = '';
+    req.on('data', c => { raw += c; });
+    req.on('end', () => {
+      let body = {}; try { body = JSON.parse(raw || '{}'); } catch {}
+      const t = FIXTURE_TASKS.find(x => x.id === +revMatch[1]);
+      const rv = body.reviewed === false ? 0 : Math.max(t?.updated || 1, Date.now());
+      if (t) t.reviewed_at = rv;
+      j({ ok: true, reviewed_at: rv });
+    });
+    return;
+  }
+  if (/^\/api\/(?:tasks\/\d+\/(?:clarify|message)|sessions\/\d+\/transfer)$/.test(p)) return j({ ok: true, command: 'claude --resume demo' });
   res.writeHead(404); res.end('not found');
 });
 
@@ -230,12 +244,24 @@ try {
   }
   const unexpandableEllipsis = els.filter(el => { const s = getComputedStyle(el); return s.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && !el.closest('button,a,details,summary,[title],[onclick]'); }).length;
   const OVERLAY = 'dialog,[role=dialog],[role=menu],[role=tooltip],.popover,.tooltip,.modal,.lightbox,.overlay,.sheet,details > :not(summary)';
-  const boxes = [...document.querySelectorAll('button,a[href],summary,input:not([type=hidden]),textarea,[role=button],[role=tab],.card,.ctrl-card,.rail-task,.agent')].filter(el => vis(el) && !el.closest(OVERLAY));
+  const visRect = el => {
+    const r = el.getBoundingClientRect();
+    let left = r.left, top = r.top, right = r.right, bottom = r.bottom;
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (/(?:auto|scroll|hidden|clip)/.test(s.overflowX + ' ' + s.overflowY)) {
+        const pr = p.getBoundingClientRect();
+        left = Math.max(left, pr.left); top = Math.max(top, pr.top); right = Math.min(right, pr.right); bottom = Math.min(bottom, pr.bottom);
+      }
+    }
+    return { left, top, right, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  };
+  const boxes = [...document.querySelectorAll('button,a[href],summary,input:not([type=hidden]),textarea,[role=button],[role=tab],.card,.ctrl-card,.rail-task,.agent')].filter(el => vis(el) && !el.closest(OVERLAY)).map(el => ({ el, r: visRect(el) })).filter(x => x.r.width > 1 && x.r.height > 1);
   let severeOverlaps = 0;
   for (let i = 0; i < boxes.length; i++) {
-    const a = boxes[i], ra = a.getBoundingClientRect();
+    const { el: a, r: ra } = boxes[i];
     for (let j = i + 1; j < boxes.length; j++) {
-      const b = boxes[j], rb = b.getBoundingClientRect();
+      const { el: b, r: rb } = boxes[j];
       if (a.contains(b) || b.contains(a)) continue;
       const ix = Math.max(0, Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left)), iy = Math.max(0, Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top));
       if (ix > 4 && iy > 4 && (ix * iy) / Math.min(ra.width * ra.height, rb.width * rb.height) > 0.15) severeOverlaps++;
@@ -277,7 +303,7 @@ try {
     { id: 'project', url: `${base}/#project/demo-app`, ready: '#v5-proj-q' },
     { id: 'agent', url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}`, ready: '#v5-session-composer' },
     { id: 'task', url: `${base}/#task=106`, ready: '#structured-review', shot: 'web-structured-review-live.png' },
-    { id: 'task-outcome', url: `${base}/#task=102`, ready: '.task-ws' },
+    { id: 'task-outcome', url: `${base}/#task=102`, ready: '.task-ws', shot: 'web-task-composer-live.png' },
     { id: 'catchup', url: `${base}/catchup.html`, ready: '.cu-wait' },
   ];
   const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
@@ -324,12 +350,59 @@ try {
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
   }
-  // Interactive verification: image lightbox zoom/pan/backdrop-close, task composer removal, and agent subagent/logs flow.
+  // Interactive verification: unread green dot clears on task read, persistent task composer + quoting/follow-up, image lightbox, and agent subagent/logs flow.
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+  await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('a:1')}` });
+  await waitReady('[data-v5-task="101"]');
+  const readFlow = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
+    const beforeRow = document.querySelector('[data-v5-task="101"]');
+    const beforeGreen = Boolean(beforeRow?.querySelector('.v5-dot.good'));
+    const beforeRead = Boolean(beforeRow?.classList.contains('is-read'));
+    beforeRow?.click();
+    await new Promise(r => setTimeout(r, 250));
+    const inp = document.querySelector('#v5-session-inp');
+    const hasTaskComposer = Boolean(inp);
+    if (inp) { inp.value = 'Draft while viewing task 101'; inp.dispatchEvent(new Event('input', { bubbles: true })); }
+    window.followUpPanelTask?.(101);
+    await new Promise(r => setTimeout(r, 100));
+    const stayedOnTask = location.hash === '#task=101';
+    const hasFuChip = Boolean(document.querySelector('.v5-fu-chip'));
+    const mdNode = document.querySelector('#v5-root .md-rich p, #v5-root .md-rich');
+    let selQuoteShown = false, hasQuoteChip = false;
+    if (mdNode) {
+      const range = document.createRange(); range.selectNodeContents(mdNode);
+      const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+      document.dispatchEvent(new Event('selectionchange'));
+      await new Promise(r => setTimeout(r, 80));
+      const qb = document.querySelector('#sel-reply');
+      selQuoteShown = Boolean(qb && getComputedStyle(qb).display !== 'none');
+      qb?.click();
+      await new Promise(r => setTimeout(r, 100));
+      hasQuoteChip = Boolean(document.querySelector('.v5-q-chip'));
+    }
+    document.querySelector('[data-v5-agent="a:1"]')?.click();
+    await new Promise(r => setTimeout(r, 250));
+    const afterRow = document.querySelector('[data-v5-task="101"]');
+    const afterGreen = Boolean(afterRow?.querySelector('.v5-dot.good'));
+    const afterRead = Boolean(afterRow?.classList.contains('is-read'));
+    const keptDraft = document.querySelector('#v5-session-inp')?.value || '';
+    const keptQuoteChip = Boolean(document.querySelector('.v5-q-chip'));
+    return { beforeGreen, beforeRead, hasTaskComposer, stayedOnTask, hasFuChip, selQuoteShown, hasQuoteChip, afterGreen, afterRead, keptDraft, keptQuoteChip };
+  })()` })).result?.value;
+  if (!readFlow?.beforeGreen || readFlow?.beforeRead) failures.push(`interactive: unread done task 101 must start with green dot (${JSON.stringify(readFlow)})`);
+  if (!readFlow?.hasTaskComposer || !readFlow?.stayedOnTask || !readFlow?.hasFuChip) failures.push(`interactive: task detail must keep #v5-session-composer and follow-up in place (${JSON.stringify(readFlow)})`);
+  if (!readFlow?.selQuoteShown || !readFlow?.hasQuoteChip || !readFlow?.keptQuoteChip) failures.push(`interactive: selecting task text must show Quote button and keep quote chip in composer (${JSON.stringify(readFlow)})`);
+  if (readFlow?.afterGreen || !readFlow?.afterRead) failures.push(`interactive: reading task 101 must clear its green dot and mark it read (${JSON.stringify(readFlow)})`);
+  if (readFlow?.keptDraft !== 'Draft while viewing task 101') failures.push(`interactive: composer draft must persist from Task back to Agent Session (${JSON.stringify(readFlow)})`);
+
+  if (shotDir) {
+    const shotAfter = await cdp('Page.captureScreenshot', { format: 'png' });
+    fs.writeFileSync(path.join(shotDir, 'web-agent-read-dot-live.png'), Buffer.from(shotAfter.data, 'base64'));
+  }
   await cdp('Page.navigate', { url: `${base}/#task=102` });
   await waitReady('.ev-shot');
   const lbRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
-    const noReply = !document.querySelector('#v5-task-reply'), noSessBtn = !document.querySelector('[data-v5-sesstasks]');
+    const noReply = !document.querySelector('#v5-task-reply'), noSessBtn = !document.querySelector('[data-v5-sesstasks]'), hasComposer = Boolean(document.querySelector('#v5-session-composer'));
     document.querySelector('.ev-shot')?.click();
     await new Promise(r => setTimeout(r, 150));
     const opened = window.__hiveLightboxState?.();
@@ -346,9 +419,9 @@ try {
     document.querySelector('#lb-stage')?.click();
     await new Promise(r => setTimeout(r, 80));
     const closed = window.__hiveLightboxState?.();
-    return { noReply, noSessBtn, opened, zoomed, pctText, nativeSt, resetSt, closed };
+    return { noReply, noSessBtn, hasComposer, opened, zoomed, pctText, nativeSt, resetSt, closed };
   })()` })).result?.value;
-  if (!lbRes?.noReply) failures.push('interactive: #task=102 must not render #v5-task-reply');
+  if (!lbRes?.noReply || !lbRes?.hasComposer) failures.push(`interactive: #task=102 must show #v5-session-composer without legacy #v5-task-reply (${JSON.stringify(lbRes)})`);
   if (!lbRes?.noSessBtn) failures.push('interactive: #task=102 must not render data-v5-sesstasks');
   if (!lbRes?.opened?.open) failures.push('interactive: clicking .ev-shot did not open #img-lightbox');
   if (!(lbRes?.zoomed?.zoom > 1.2) || !lbRes?.pctText?.includes('%')) failures.push(`interactive: lightbox zoom-in failed (${JSON.stringify(lbRes?.zoomed)}, ${lbRes?.pctText})`);

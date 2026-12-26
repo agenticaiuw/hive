@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
 import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -141,7 +141,8 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
     { id: 403, project: '/tmp/alpha', session_title: '', title: 'Fix API retry backoff', status: 'working', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, has_view: true, at: now - 5000, updated: now - 1500 },
     { id: 404, project: 'alpha-proj', title: 'Approve budget', assignee: 'owner', status: 'open', at: now - 4000, updated: now - 1200 },
     { id: 402, project: 'beta-proj', title: 'Run nightly checks', status: 'working', agent_role: 'worker', agent_id: 8, at: now - 8000, updated: now - 2000 },
-    { id: 405, project: 'beta-proj', title: 'Completed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 7000, updated: now - 3000 },
+    { id: 405, project: 'beta-proj', title: 'Completed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 7000, updated: now - 3000, reviewed_at: 0 },
+    { id: 406, project: 'beta-proj', title: 'Reviewed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 6000, updated: now - 4000, reviewed_at: now - 3500 },
   ], life_planner: { mode: 'propose', plan: { items: [{ kind: 'calendar', title: 'Design critique', start: '2026-12-26T15:00:00Z' }] } } };
   assert.equal(canonicalProjectSlug('/tmp/alpha', state.projects), 'alpha-proj');
   assert.equal(canonicalProjectSlug('Alpha Project', state.projects), 'alpha-proj');
@@ -163,15 +164,19 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   const aExt = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[0]), agentTab: 'tasks' }, projects, views, market: [], agentSubagents: subs, sessFollowUps: [{ id: 401, title: 'Review external PR' }], sessAttachments: [{ name: 'shot.png', preview: 'blob:1' }], esc });
   const aSub = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[0]), agentTab: 'subagents', openSubId: 's-run' }, projects, views, market: [], agentSubagents: subs, openSubTranscript: { loading: false, name: 'Live helper', html: '<div class="msg">Running checks</div>' }, esc });
   const aNat = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[3]), agentTab: 'tasks' }, projects, views, market: [], esc });
-  const taskNeedsHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 401 }, projects, views, market: [], taskOutcomeHtml: '<section id="inline-decision"><strong>Pick one</strong></section>', esc });
+  const taskNeedsHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 401 }, projects, views, market: [], taskOutcomeHtml: '<section id="inline-decision"><strong>Pick one</strong></section>', sessDraft: 'Draft kept in task', sessQuotes: ['Cited snippet from outcome'], esc });
   const taskDoneHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 405 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">All done</div>', esc });
+  const taskOwnerHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 404 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">Owner todo</div>', esc });
   const addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
   assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('Active tasks') && !homeHtml.includes('Classic layout'));
   assert.ok(pExt.includes('1 agent, 3 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && pExt.includes('Owner tasks') && pExt.includes('Approve budget') && !pExt.includes('·'));
   assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('Subagents (2)') && aExt.includes('Live App') && aExt.includes('Logs') && aExt.includes('Transfer to Hive') && aExt.includes('Rename session') && aExt.includes('Running subagents') && aExt.includes('Live helper') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('‹ Subagents') && aSub.includes('Running checks') && aNat.includes('Resume in External Harness'));
-  assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"'));
-  assert.ok(!taskDoneHtml.includes('id="v5-task-reply"') && !taskDoneHtml.includes('id="v5-decision-reply"') && !taskDoneHtml.includes('data-v5-sesstasks'));
+  assert.deepEqual([taskRowDotClass(state.tasks[4]), taskRowDotClass(state.tasks[5]), taskRowDotClass(state.tasks[0]), taskRowDotClass({ status: 'needs', needs_is_error: true })], ['v5-dot good', 'v5-dot', 'v5-dot cobalt', 'v5-dot alert']);
+  assert.ok(aNat.includes('class="v5-srow" data-v5-task="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-dot good">') && aNat.includes('class="v5-srow is-read" data-v5-task="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-dot">'));
+  assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
+  assert.ok(taskDoneHtml.includes('id="v5-session-composer"') && !taskDoneHtml.includes('id="v5-task-reply"') && !taskDoneHtml.includes('id="v5-decision-reply"') && !taskDoneHtml.includes('data-v5-sesstasks'));
+  assert.ok(!taskOwnerHtml.includes('id="v5-session-composer"'));
   assert.ok(addonsMain.includes('Media Studio') && !addonsMain.includes('Alpha Project'));
   checkNoSubs(homeHtml); checkNoSubs(pExt); checkNoSubs(aExt); checkNoSubs(addonsHtml);
   const devHtml = devicesPageHtml({ state: { ...state, nodes: [], rules: [] }, settingsTab: 'general', accountList: [], sources: [], ago: () => 'now', esc });

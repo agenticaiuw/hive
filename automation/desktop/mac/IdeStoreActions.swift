@@ -304,6 +304,7 @@ extension IdeStore {
         }
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
+        let prevDraftKey = activeDraftKey
         page = .chat; selectedChat = id; viewingOrchestrator = false
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
@@ -311,7 +312,7 @@ extension IdeStore {
         resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let openTasks = id.flatMap { tid in sessions.first { $0.focus.id == tid || $0.tasks.contains { $0.id == tid } }?.tasks }.map(BoardSession.visiblePanelTasks) ?? []
         sessionTab = (fresh || inFolder || preferActivity) ? .activity : (!openTasks.isEmpty ? .tasks : .workspace)
-        suppressingDraftSave = true; input = draft(for: activeDraftKey); suppressingDraftSave = false
+        if activeDraftKey != prevDraftKey { let d = draft(for: activeDraftKey); suppressingDraftSave = true; input = d.isEmpty && id != nil ? draft(for: "chat:\(id!)") : d; suppressingDraftSave = false }
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
         refreshChat()
@@ -481,7 +482,7 @@ extension IdeStore {
             return await sendToCoach(draft, files: files)
         }
         let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = selectedChat == nil && (direct || !folder.isEmpty)
-        let draftKey = tid.map { "chat:\($0)" } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)")
+        let draftKey = tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)")
         let clientMsgId = UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var previewParts = trimmed.isEmpty ? [] : [trimmed]

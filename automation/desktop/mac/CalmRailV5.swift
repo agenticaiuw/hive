@@ -29,6 +29,7 @@ struct CalmRailAgentSession: Identifiable, Equatable {
     let workingCount: Int
     let activeCount: Int
     let doneCount: Int
+    let unreadDoneCount: Int
     let hasError: Bool
     let hasView: Bool
     let latestUpdated: Int64
@@ -173,6 +174,7 @@ struct CalmRailRowMeta: Equatable {
             let wk = list.filter { $0.status == "working" }.count
             let act = list.filter { ["needs", "working", "open", "queued", "idle", "waiting_on"].contains($0.status) }.count
             let dn = list.filter { $0.status == "done" }.count
+            let unrd = list.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
             let err = list.contains { $0.status == "needs" && $0.effectiveNeedsIsError }
             let view = list.contains { $0.hasView }
             let slug = canonicalProjectSlug(rep.project, projects: projects)
@@ -188,6 +190,7 @@ struct CalmRailRowMeta: Equatable {
                 workingCount: wk,
                 activeCount: act,
                 doneCount: dn,
+                unreadDoneCount: unrd,
                 hasError: err,
                 hasView: view,
                 latestUpdated: latest
@@ -218,6 +221,24 @@ struct CalmRailRowMeta: Equatable {
         }
         let ago = agent.latestUpdated > 0 ? IdeStore.ago(now, agent.latestUpdated) : ""
         return (ago.isEmpty ? countLbl : "\(countLbl), \(ago)", false, false)
+    }
+
+    static func taskRowDotColor(for t: TaskItem) -> Color {
+        if t.status == "needs" { return t.effectiveNeedsIsError ? Ink.alert : Ink.honey }
+        if t.status == "working" { return Ink.muted }
+        if t.status == "done" { return IdeStore.isPanelTaskUnread(t) ? Ink.good : Ink.strong }
+        return Ink.strong
+    }
+
+    static func taskRowIsReadDone(_ t: TaskItem) -> Bool {
+        t.status == "done" && !IdeStore.isPanelTaskUnread(t)
+    }
+
+    static func agentRowDotColor(for ag: CalmRailAgentSession) -> Color {
+        if ag.waitingCount > 0 { return ag.hasError ? Ink.alert : Ink.honey }
+        if ag.workingCount > 0 { return Ink.muted }
+        if ag.unreadDoneCount > 0 { return Ink.good }
+        return Ink.strong
     }
 
     static func buildViews(objects: [ObjectItem], facts: [Fact], now: Int64) -> [CalmRailViewCollection] {
@@ -305,6 +326,7 @@ struct CalmRailV5RootView: View {
     @State private var showSettingsModal = false
     @State private var transferringId: Int? = nil
     @State private var keepUnreadIds: Set<Int> = []
+    @State private var markedReadVisitTaskId: Int? = nil
     @State private var pendingQuote: (id: Int, text: String)?
     @State private var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @State private var pendingAttachments: [PendingAttachmentItem] = []
@@ -326,6 +348,27 @@ struct CalmRailV5RootView: View {
         }
     }
 
+    private var sessionComposerTask: TaskItem? {
+        switch route {
+        case .agent(let key, let fid):
+            let raw = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && $0.groupKey == key }
+            let list = IdeStore.sortPanelTasks(raw)
+            let fb = s.allTasks.first(where: { $0.id == fid }) ?? (s.loadedTask?.id == fid ? s.loadedTask : nil) ?? s.task
+            return list.first(where: { $0.id == fid }) ?? list.first(where: { $0.status == "needs" }) ?? list.first(where: { $0.status == "working" }) ?? list.first ?? fb
+        case .task(let tid):
+            guard let item = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.task, !item.isOwnerTask else { return nil }
+            return item
+        default: return nil
+        }
+    }
+
+    private func markOpenedTaskReadIfNeeded(_ tid: Int) {
+        guard markedReadVisitTaskId != tid, !keepUnreadIds.contains(tid) else { return }
+        guard s.allTasks.contains(where: { $0.id == tid }) else { return }
+        markedReadVisitTaskId = tid
+        s.markPanelTaskReadImmediately(tid)
+    }
+
     private func openAgent(sessionKey: String, focusTaskId: Int, tab: CalmRailAgentTab = .tasks, inspectSub: SubagentItem? = nil) {
         route = .agent(sessionKey, focusTaskId)
         agentTab = tab
@@ -339,6 +382,8 @@ struct CalmRailV5RootView: View {
     }
 
     private func openTask(_ id: Int) {
+        keepUnreadIds.remove(id)
+        if markedReadVisitTaskId == id { markedReadVisitTaskId = nil }
         route = .task(id)
         taskShowLiveApp = false
         s.inspectedSubagent = nil
@@ -346,7 +391,7 @@ struct CalmRailV5RootView: View {
         s.activeOutcomeTaskId = id
         s.sessionTab = .tasks
         s.fetchTaskOutcome(id)
-        s.markPanelTaskReadImmediately(id)
+        markOpenedTaskReadIfNeeded(id)
     }
 
     private func openHome() { route = .home; s.inspectedSubagent = nil; s.openHive() }
@@ -354,19 +399,10 @@ struct CalmRailV5RootView: View {
     private func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; pendingQuote = (focusToken, t) }
     private func addElement(_ r: WorkspaceElementRef) { focusToken += 1; pendingElement = (focusToken, r) }
     private func addAttach(_ u: URL) { focusToken += 1; pendingAttachments.append(.init(id: focusToken, url: u)) }
-    private func followUpInAgentSession(_ item: TaskItem) {
+    private func toggleFollowUpInPlace(_ item: TaskItem) {
         let wasQueued = s.isFollowUpQueued(item.id)
         s.toggleFollowUp(task: item)
-        if !wasQueued {
-            openAgent(sessionKey: item.groupKey, focusTaskId: item.id, tab: .tasks)
-            focusToken += 1
-        }
-    }
-    private func quoteInAgentSession(_ q: String, from item: TaskItem) {
-        let clean = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        addQuote(clean)
-        openAgent(sessionKey: item.groupKey, focusTaskId: item.id, tab: .tasks)
+        if !wasQueued { focusToken += 1 }
     }
     private func runTransfer(_ t: TaskItem) { guard transferringId == nil else { return }; transferringId = t.id; Task { _ = await s.transferSession(t); transferringId = nil } }
 
@@ -377,6 +413,10 @@ struct CalmRailV5RootView: View {
             VStack(spacing: 0) {
                 if !s.serverOnline || s.tccNotice || s.savedVmBackup != nil { ConnectionBanner(s: s).padding(.top, 10) }
                 mainCanvas.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if sessionComposerTask != nil {
+                    Composer(s: s, files: s.filesBinding(for: s.activeDraftKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true)
+                        .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Ink.bg)
@@ -421,6 +461,28 @@ struct CalmRailV5RootView: View {
         }
         .onAppear { syncFromStore() }
         .onChange(of: s.page) { _, _ in syncFromStore() }
+        .onChange(of: route) { oldRoute, newRoute in
+            if case .task(let oldId) = oldRoute {
+                let same: Bool = { if case .task(let nid) = newRoute { return nid == oldId }; return false }()
+                if !same {
+                    if markedReadVisitTaskId == oldId { markedReadVisitTaskId = nil }
+                    if let prev = s.allTasks.first(where: { $0.id == oldId }), IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
+                        s.markPanelTaskReadImmediately(oldId)
+                    }
+                }
+            }
+            if case .task(let newId) = newRoute {
+                let same: Bool = { if case .task(let oid) = oldRoute { return oid == newId }; return false }()
+                if !same {
+                    keepUnreadIds.remove(newId)
+                    s.fetchTaskOutcome(newId)
+                    markOpenedTaskReadIfNeeded(newId)
+                }
+            }
+        }
+        .onChange(of: s.tasks.count) { _, _ in
+            if case .task(let tid) = route { markOpenedTaskReadIfNeeded(tid) }
+        }
         .onChange(of: s.selectedChat) { _, next in
             guard s.page == .chat, let tid = next else { return }
             let target = s.allTasks.first(where: { $0.id == tid }) ?? s.loadedTask
@@ -607,11 +669,11 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor().help(title)
     }
 
-    private func zeroSubtitleRow(dot: Color? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, tap: @escaping () -> Void) -> some View {
+    private func zeroSubtitleRow(dot: Color? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 10) {
                 if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
-                Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(selected ? Ink.honey : Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(selected ? Ink.honey : (dimmed ? Ink.muted : Ink.text)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 if !right.isEmpty {
                     if exception {
                         Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
@@ -835,7 +897,7 @@ struct CalmRailV5RootView: View {
                                     if idx > 0 { Hair() }
                                     let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
                                     zeroSubtitleRow(
-                                        dot: ag.waitingCount > 0 ? Ink.honey : (ag.workingCount > 0 ? Ink.muted : Ink.strong),
+                                        dot: CalmRailModel.agentRowDotColor(for: ag),
                                         title: ag.title,
                                         right: rm.text,
                                         exception: rm.isException,
@@ -856,7 +918,7 @@ struct CalmRailV5RootView: View {
                                 ForEach(Array(filteredOwner.enumerated()), id: \.element.id) { idx, ot in
                                     if idx > 0 { Hair() }
                                     let m = CalmRailModel.rowMeta(for: ot, now: s.now)
-                                    zeroSubtitleRow(dot: ot.status == "needs" ? Ink.honey : Ink.strong, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTask(ot.id) }
+                                    zeroSubtitleRow(dot: CalmRailModel.taskRowDotColor(for: ot), title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert, dimmed: CalmRailModel.taskRowIsReadDone(ot)) { openTask(ot.id) }
                                 }
                             }
                         }
@@ -1037,11 +1099,12 @@ struct CalmRailV5RootView: View {
                                     if idx > 0 { Hair() }
                                     let m = CalmRailModel.rowMeta(for: st, now: s.now)
                                     zeroSubtitleRow(
-                                        dot: st.status == "needs" ? Ink.honey : (st.status == "working" ? Ink.muted : (st.status == "done" ? Ink.good : Ink.strong)),
+                                        dot: CalmRailModel.taskRowDotColor(for: st),
                                         title: m.title,
                                         right: m.rightText,
                                         exception: m.isException,
-                                        alert: m.isAlert
+                                        alert: m.isAlert,
+                                        dimmed: CalmRailModel.taskRowIsReadDone(st)
                                     ) { openTask(st.id) }
                                 }
                             }
@@ -1067,8 +1130,6 @@ struct CalmRailV5RootView: View {
                         }
                     }
                 }
-                Composer(s: s, files: s.filesBinding(for: s.activeDraftKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true)
-                    .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
             } else {
                 VStack(spacing: 10) { Spinner(); Text("Loading agent session…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1130,7 +1191,7 @@ struct CalmRailV5RootView: View {
             Hair()
             if let item {
                 if item.hasView && taskShowLiveApp {
-                    ObjectiveDashboardView(t: item, onQuote: { quoteInAgentSession($0, from: item) }, onPickElement: { addElement($0); openAgent(sessionKey: item.groupKey, focusTaskId: item.id) }, onDropFile: { addAttach($0); openAgent(sessionKey: item.groupKey, focusTaskId: item.id) }, s: s).id(item.id)
+                    ObjectiveDashboardView(t: item, onQuote: addQuote, onPickElement: addElement, onDropFile: addAttach, s: s).id(item.id)
                 } else {
                     TaskOutcomeWorkspaceView(
                         item: item,
@@ -1139,8 +1200,8 @@ struct CalmRailV5RootView: View {
                         centeredMaxWidth: CalmRailModel.readableColumnMaxWidth,
                         showInlineDecisionSubmit: true,
                         s: s,
-                        onQuote: { quoteInAgentSession($0, from: item) },
-                        onFollowUp: { followUpInAgentSession($0) },
+                        onQuote: addQuote,
+                        onFollowUp: { toggleFollowUpInPlace($0) },
                         onSelectTask: { openTask($0) },
                         onToggleKeepUnread: {
                             if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }

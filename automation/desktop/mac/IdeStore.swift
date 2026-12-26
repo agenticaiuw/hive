@@ -138,9 +138,16 @@ final class IdeStore: ObservableObject {
             saveDraft(activeDraftKey, input)
         }
     }
+    func draftKey(for taskId: Int) -> String {
+        if let t = allTasks.first(where: { $0.id == taskId }) ?? (loadedTask?.id == taskId ? loadedTask : nil) {
+            if t.agentRole == "external" && !t.agentName.isEmpty { return String("session:x:\(t.agentName)".prefix(96)) }
+            if t.agentId > 0 { return "session:a:\(t.agentId)" }
+        }
+        return "chat:\(taskId)"
+    }
     var activeDraftKey: String {
         if page == .coach { return "coach:main" }
-        if let id = selectedChat { return "chat:\(id)" }
+        if let id = selectedChat { return draftKey(for: id) }
         if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
         return "chat:new"
     }
@@ -1049,6 +1056,7 @@ final class IdeStore: ObservableObject {
         guard taskId > 0, let idx = tasks.firstIndex(where: { $0.id == taskId }), Self.isPanelTaskUnread(tasks[idx]) else { return }
         let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), srvBase = max(tasks[idx].updated, now), ts = srvBase > 0 ? srvBase : max(wall, 1)
         tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0
+        if loadedTask?.id == taskId { loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0 }
         optimisticUnreadAt.removeValue(forKey: taskId); optimisticReadAt[taskId] = (ts, wall)
         guard persist, syncSelection else { return }
         Task {
