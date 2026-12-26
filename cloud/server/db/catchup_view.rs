@@ -191,7 +191,8 @@ pub fn custom_task_view(hive: &Hive, r: &Value) -> String {
 pub fn needs_decision(custom: &str, view_state: &str, clarify: &Value) -> bool {
     let vst = serde_json::from_str::<Value>(view_state).unwrap_or(Value::Null);
     let handled = vst["has_clarify"] == true || custom.contains("\"clarify\"") || custom.contains("'clarify'");
-    !handled && (!custom.contains("hive.action(") || clarify["options"].as_array().is_some_and(|a| !a.is_empty()))
+    let has_controls = clarify["options"].as_array().is_some_and(|a| !a.is_empty()) || clarify["fields"].as_array().is_some_and(|a| !a.is_empty());
+    !handled && (!custom.contains("hive.action(") || has_controls)
 }
 
 pub fn task_view_with_summary(hive: &Hive, r: &Value) -> String {
@@ -613,6 +614,7 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
     let waiting = if st == "needs" {
         let clarify = if is_err { Value::Null } else { ops::open_clarify_for(hive, task_id) };
         let opts = clarify["options"].as_array().cloned().unwrap_or_default();
+        let fields = clarify["fields"].as_array().cloned().unwrap_or_default();
         let prompt = {
             let cq = s(&clarify["question"]);
             let nd = s(&task["need"]);
@@ -621,7 +623,9 @@ pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
         };
         let why_raw = s(&task["why"]);
         let why = if text_overlaps_heavily(&prompt, &why_raw) { String::new() } else { why_raw };
-        Some(json!({"is_error": is_err, "why": why, "need": prompt, "options": opts}))
+        let mut w = json!({"is_error": is_err, "why": why, "need": prompt, "options": opts});
+        if !fields.is_empty() { w["fields"] = json!(fields); }
+        Some(w)
     } else { None };
     let queue = board_queue(hive);
     let q_idx = if is_subagent { None } else { queue.iter().position(|q| q["id"].as_i64() == Some(task_id) || (aid > 0 && q["agent_id"].as_i64() == Some(aid))) };

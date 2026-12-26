@@ -20,10 +20,11 @@ impl Hive {
                 p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (`![caption](/abs/path/to/shot.png)` auto-uploaded to `/api/files/<id>`, or verified `/api/files/<id>`) and preview links directly visible above any <details>—NEVER hide images inside <details> or invent un-uploaded `/api/files/...` paths. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
                 p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
+                p.insert("fields".into(), json!({"type":"array","description":"Optional structured multi-field review inputs (preferred for 2+ decisions/parameters): [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?, default?, placeholder?, hint?, required?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
             }
             es["additionalProperties"] = json!(true);
-            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with concise 1-sentence why/need and structured options[] after wiring interactive visual option diagrams/buttons via ui(action='task_view') calling hive.action({kind:'clarify',option_index,choice,detail})).","inputSchema":es}));
+            t.push(json!({"name":"end_turn","description":"Say how your turn ended; call as your last action ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (or done=false with concise 1-sentence why/need and structured options[]/fields[] after wiring interactive visual option diagrams/buttons via ui(action='task_view') calling hive.action({kind:'clarify',option_index,choice,detail})).","inputSchema":es}));
             t
         };
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
@@ -34,7 +35,7 @@ impl Hive {
             }
             let st = s(&a["session_title"]);
             if !st.trim().is_empty() && tid > 0 { ops::refine_initial_session_title(self, tid, &st); }
-            self.last.lock().unwrap().insert(agent, json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"human_required":a["human_required"]}).to_string());
+            self.last.lock().unwrap().insert(agent, json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":s(&a["outcome"]),"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"fields":a["fields"],"human_required":a["human_required"]}).to_string());
             (true, "Recorded. End your turn now.".into(), vec![])
         }))
     }
@@ -805,11 +806,15 @@ impl Hive {
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
                 self.check_browser_autonomy_before_punt(agent, task, &format!("{grounded} {q}"))?;
                 self.prepare_pause_outcome(task, "", &grounded, &q, false)?;
-                let opts = Self::normalize_ask_options(&a["options"])?;
+                let fields = ops::normalize_clarify_fields(&a["fields"])?;
+                let opts = if !fields.is_empty() && a["options"].as_array().is_none_or(Vec::is_empty) {
+                    vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
+                } else { Self::normalize_ask_options(&a["options"])? };
                 if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.needs_add_task = None; }
-                let payload = json!({"done": false, "reply": q, "why": grounded, "need": q, "options": opts, "human_required": true});
+                let payload = json!({"done": false, "reply": q, "why": grounded, "need": q, "options": opts, "fields": fields, "human_required": true});
                 self.last.lock().unwrap().insert(agent, payload.to_string());
                 self.finish(agent, task, &payload);
+                if !fields.is_empty() && !ops::has_pending_approval(self, agent, task) { ops::save_clarification_with_fields(self, task, &grounded, &q, &payload["options"], &payload["fields"]); self.bump(); }
                 return Ok(json!("Paused and presented options to the owner. Stop now and wait for their choice."));
             }
             "inspect" => {
@@ -1149,14 +1154,17 @@ impl Hive {
                         let (why, need) = (s(&item["why"]), s(&item["need"]));
                         if why.trim().is_empty() || need.trim().is_empty() { return Err(format!("Give both `why` and `need` when pausing task #{tid}.")); }
                         self.check_browser_autonomy_before_punt(agent, tid, &format!("{why} {need}"))?;
-                        let opts = Self::normalize_pause_options(&item["options"])?;
+                        let fields = ops::normalize_clarify_fields(&item["fields"])?;
+                        let opts = if !fields.is_empty() && item["options"].as_array().is_none_or(Vec::is_empty) {
+                            vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
+                        } else { Self::normalize_pause_options(&item["options"])? };
                         let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
                         let changed = i64::from(s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
                         self.db.run("update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
-                        ops::save_clarification(self, tid, why.trim(), need.trim(), &json!(opts));
+                        ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
                         closed.push(json!({"id": tid, "status": "needs"}));
                     }
                 }

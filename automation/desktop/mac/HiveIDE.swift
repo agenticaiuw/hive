@@ -119,7 +119,10 @@ func runAppleEventKit(_ raw: String) {
 
 struct ContentView: View {
     @ObservedObject var s: IdeStore
+    @AppStorage(CalmRailFlag.storageKey) private var useCalmRailV5 = true
     var body: some View {
+        Group {
+            if useCalmRailV5 { CalmRailV5RootView(s: s) } else {
         VStack(spacing: 0) {
             TopBar(s: s)
             Hair()
@@ -133,6 +136,8 @@ struct ContentView: View {
             case .knowledge: KnowledgePage(s: s).id(s.searchResult)
             case .apps: AppsPage(s: s)
             case .devices, .accounts: DevicesPage(s: s)
+            }
+        }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
         .disabled(s.searching || s.pendingRetire != nil || s.pendingRename != nil || s.pendingTtsDownload != nil)
@@ -887,6 +892,9 @@ struct HiveIDEApp: App {
         }
             .defaultSize(width: 1240, height: 800).windowStyle(.hiddenTitleBar)
             .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { IdeStore.shared.show(.devices) }.keyboardShortcut(",", modifiers: .command)
+                }
                 CommandGroup(replacing: .appTermination) {
                     Button("Close to Menu Bar") { delegate.hideToMenuBar() }.keyboardShortcut("q")
                 }

@@ -767,3 +767,19 @@ test('Life Coach Must complete toggle, UTC Z/offset timezone conversion, and Ent
   win.__plannerTest.openTaskWorkspace('cal-draft');
   assert.ok(!els['lp-body'].innerHTML.includes('ws-confirm') && activeEl === els['lp-body']);
 });
+
+test('Calm Rail v5 (#2878) & Structured Multi-Field Review (#2874) wiring, CSS invariants, and clarify payload', async () => {
+  const webDir = path.join(__dirname, '../../product-design/web'), { pathToFileURL } = require('node:url'), indexSrc = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8'), panelsSrc = fs.readFileSync(path.join(webDir, 'panels.js'), 'utf8'), v5Css = fs.readFileSync(path.join(webDir, 'calm-rail-v5.css'), 'utf8');
+  assert.ok(indexSrc.includes('href="calm-rail-v5.css"') && indexSrc.includes("import('./calm-rail-v5.js')") && indexSrc.includes('createCalmRailV5Controller(') && indexSrc.includes('bindStructuredReviewHandlers(') && indexSrc.includes('toggleCalmRailV5:'));
+  assert.ok(panelsSrc.includes('structuredReviewHtml(') && panelsSrc.includes('Interface Layout') && panelsSrc.includes('inlineDecisionCardHtml('));
+  assert.ok(v5Css.includes('max-width:740px') && v5Css.includes('.v5-rbtn.on { background:var(--v5-act); color:var(--fg); font-weight:500; }') && v5Css.includes('.v5-tbtn.on { background:var(--v5-act); color:var(--fg); font-weight:500; }') && v5Css.includes('.sr-opt[aria-pressed="true"] { background:var(--honey-surface); border-color:rgba(91,155,248,.4); color:var(--fg); font-weight:500; }'));
+  assert.ok(!/text-transform\s*:\s*uppercase|gradient\(|@keyframes\s+pulse/i.test(v5Css));
+  const v5 = await import(pathToFileURL(path.join(webDir, 'calm-rail-v5.js')).href), esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const state = { now: Date.now(), approvals: [], projects: [{ slug: 'hive', name: 'Hive', path: '/tmp/hive' }], apps: [{ slug: 'life-coach', title: 'Life Coach', kind: 'app', description: 'Daily planner' }], objects: [{ id: 1, kind: 'note', title: 'Release plan', summary: 'Ship calmly', updated: Date.now() }], tasks: [{ id: 77, project: 'hive', title: 'External review task', status: 'needs', agent_role: 'external', agent_id: 9, updated: Date.now() }] };
+  const html = v5.renderCalmRailShellHtml({ state, ui: { route: 'home', doneSched: new Set() }, projects: v5.deriveProjects(state), views: v5.deriveViews(state), market: [], esc });
+  assert.ok((html.match(/<aside\b/g) || []).length === 1 && html.includes('Switch to Classic layout') && !html.includes('·'));
+  const clarify = { id: 'cl-77', task_id: 77, question: 'Confirm deploy', fields: [{ id: 'env', label: 'Target', kind: 'choice', default: 'staging', options: ['staging', 'prod'] }, { id: 'ok', label: 'Ready', kind: 'confirm', default: true, required: true }] }, posted = [];
+  v5.bindStructuredReviewHandlers({ api: async (u, b, m) => { posted.push({ u, b, m }); return { ok: true }; }, getClarify: id => +id === 77 ? clarify : null, onSubmitted() {}, note() {}, rerender() {} });
+  await globalThis.__hiveSrSubmit(77, 'cl-77');
+  assert.deepEqual([posted.length, posted[0].u, posted[0].b.answers], [1, '/api/tasks/77/clarify', { env: 'staging', ok: true }]);
+});

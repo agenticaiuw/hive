@@ -68,6 +68,38 @@ private func hiveTriggerLabel(_ raw: String) -> String {
     }
 }
 struct ClarifyOption: Identifiable, Equatable { var id: Int { index }; let index: Int; let label, detail: String; let recommended: Bool }
+struct ClarifyField: Identifiable, Equatable {
+    let id, label, kind: String; let options: [String]; let defaultValue, placeholder, hint: String; let required: Bool
+    static func normalizedKind(_ raw: String, hasOptions: Bool) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "choice", "select", "radio", "pills": "choice"; case "multi", "multiselect", "multi_choice": "multi"
+        case "toggle", "bool", "boolean", "switch": "toggle"; case "confirm", "checkbox", "check": "confirm"
+        case "textarea", "multiline", "long_text": "textarea"; case "text", "string", "input": "text"
+        default: hasOptions ? "choice" : "text"
+        }
+    }
+    static func parseList(_ raw: Any?) -> [ClarifyField] {
+        guard let arr = raw as? [[String: Any]] else { return [] }
+        func s(_ d: [String: Any], _ ks: [String]) -> String { for k in ks { if let t = (d[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }; if let b = d[k] as? Bool { return b ? "true" : "false" }; if let n = d[k] as? NSNumber { return CFGetTypeID(n) == CFBooleanGetTypeID() ? (n.boolValue ? "true" : "false") : n.stringValue }; if let a = d[k] as? [String], !a.isEmpty { return a.joined(separator: ", ") } }; return "" }
+        var seen: Set<String> = []
+        return arr.enumerated().compactMap { i, item in
+            let lbl = s(item, ["label", "title", "name"]), rid = s(item, ["id", "key", "name"]), id = rid.isEmpty ? "field_\(i)" : rid
+            guard (!lbl.isEmpty || !rid.isEmpty), seen.insert(id).inserted else { return nil }
+            let opts: [String] = (item["options"] as? [Any] ?? []).compactMap { if let t = ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }; return ($0 as? [String: Any]).flatMap { let t = s($0, ["label", "value", "title"]); return t.isEmpty ? nil : t } }
+            return ClarifyField(id: id, label: lbl.isEmpty ? id : lbl, kind: normalizedKind(s(item, ["kind", "type"]), hasOptions: !opts.isEmpty), options: opts, defaultValue: s(item, ["default_value", "defaultValue", "default", "value"]), placeholder: s(item, ["placeholder"]), hint: s(item, ["hint", "help", "description"]), required: (item["required"] as? Bool) ?? (((item["required"] as? NSNumber)?.intValue ?? 0) != 0))
+        }
+    }
+}
+struct ClarifyPrompt: Equatable {
+    let id, taskId: Int; let question, why: String; let options: [ClarifyOption]; let fields: [ClarifyField]; let submitLabel: String
+    static func parse(_ raw: Any?, fallbackTaskId: Int = 0) -> ClarifyPrompt? {
+        guard let d = raw as? [String: Any] else { return nil }
+        let opts: [ClarifyOption] = (d["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in let l = (o["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return l.isEmpty ? nil : ClarifyOption(index: i, label: l, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false) }
+        let fields = ClarifyField.parseList(d["fields"]), q = (d["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), w = (d["why"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !opts.isEmpty || !fields.isEmpty || !q.isEmpty else { return nil }
+        return ClarifyPrompt(id: (d["id"] as? NSNumber)?.intValue ?? 0, taskId: (d["task_id"] as? NSNumber)?.intValue ?? fallbackTaskId, question: q, why: w, options: opts, fields: fields, submitLabel: ((d["submit_label"] as? String) ?? (d["submitLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
 struct SessionTag: Equatable {
     let name: String
     let isFolder: Bool
@@ -137,6 +169,11 @@ struct TaskItem: Identifiable, Equatable {
     var threadRootId = 0
     var estimatedMins = 0; var startedAt: Int64 = 0; var completedAt: Int64 = 0
     var assignee = "agent"; var dueAt: Int64 = 0; var activeMins: Double = 0; var humanWaitMins: Double = 0; var timingPaused = false
+    var clarifyId = 0; var clarifyFields: [ClarifyField] = []; var clarifySubmitLabel = ""
+    var clarifyPrompt: ClarifyPrompt? {
+        guard !clarifyFields.isEmpty || !clarifyOptions.isEmpty || !question.isEmpty else { return nil }
+        return ClarifyPrompt(id: clarifyId, taskId: clarifyTaskId > 0 ? clarifyTaskId : id, question: question, why: why, options: clarifyOptions, fields: clarifyFields, submitLabel: clarifySubmitLabel)
+    }
     var isOwnerTask: Bool { assignee == "owner" }
     static func formatDuration(_ secs: Int64) -> String {
         let s = max(0, secs)

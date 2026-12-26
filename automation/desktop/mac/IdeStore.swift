@@ -806,6 +806,7 @@ final class IdeStore: ObservableObject {
                             for el in arr { if let n = (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) } }
                         }
                         if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !depIds.contains(d0) { depIds.insert(d0, at: 0) }
+                        let cl = ClarifyPrompt.parse(r["clarify"])
                         return TaskItem(
                             id: tid, title: r["title"] as? String ?? "",
                             status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
@@ -817,7 +818,7 @@ final class IdeStore: ObservableObject {
                             sourceNode: r["source_node"] as? String ?? "", origin: r["origin"] as? String ?? "",
                             hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
                             workspaceDecision: r["workspace_decision"] as? Bool ?? false,
-                            question: (r["clarify"] as? [String: Any])?["question"] as? String ?? "",
+                            question: cl?.question ?? "",
                             viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
                             parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
                             handoffFrom: r["handoff_from"] as? String ?? "",
@@ -831,9 +832,7 @@ final class IdeStore: ObservableObject {
                             diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                             contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "",
                             contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
-                            clarifyOptions: ((r["clarify"] as? [String: Any])?["options"] as? [[String: Any]] ?? []).enumerated().compactMap { i, o in
-                                let lbl = o["label"] as? String ?? ""; return lbl.isEmpty ? nil : ClarifyOption(index: i, label: lbl, detail: o["detail"] as? String ?? "", recommended: (o["recommended"] as? Bool) ?? false)
-                            }, clarifyTaskId: ((r["clarify"] as? [String: Any])?["task_id"] as? NSNumber)?.intValue ?? 0,
+                            clarifyOptions: cl?.options ?? [], clarifyTaskId: cl?.taskId ?? 0,
                             needsIsError: r["needs_is_error"] as? Bool,
                             hasPendingApproval: (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1),
                             isSystemService: (r["is_system_service"] as? Bool) ?? false,
@@ -856,7 +855,8 @@ final class IdeStore: ObservableObject {
                             dueAt: (r["due_at"] as? NSNumber)?.int64Value ?? 0,
                             activeMins: (r["active_mins"] as? NSNumber)?.doubleValue ?? 0,
                             humanWaitMins: (r["human_wait_mins"] as? NSNumber)?.doubleValue ?? 0,
-                            timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1)
+                            timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1),
+                            clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? ""
                         )
                     }
                     if next.contains(where: { $0.codexThreadID != nil }) {

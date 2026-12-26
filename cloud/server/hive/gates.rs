@@ -942,7 +942,7 @@ impl Hive {
             }
             (Some(e), None) if e["done"] != true && (is_goal || active_tokens <= 600_000) && (self.rechecked.lock().unwrap().insert(agent) || is_goal) => {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
-                let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty());
+                let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty()) || e["fields"].as_array().is_some_and(|a| !a.is_empty());
                 let cap = self.goal_nudge_cap(task) as u32;
                 if human_only || (is_goal && goal_n > cap) { let _ = self.finish(agent, task, &e); }
                 else {
@@ -1237,6 +1237,65 @@ mod hygiene_and_dependency_tests {
         hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":5,\"i\":6}','{\"text\":\"Clicked google signin on https://portal.example.org/acc/l\"}','done',?,?)", args!(aid, t0));
         assert!(hive.check_browser_autonomy_before_punt(aid, tid, punt_need).is_ok());
         assert!(hive.end_task(tid, &json!({"done": false, "why": "Post-SSO reCAPTCHA challenge", "need": punt_need, "options": [{"label": "Solved challenge", "recommended": true}]})).is_ok());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn native_ask_owner_and_end_tasks_support_structured_fields_and_backwards_compat() {
+        let state = std::env::temp_dir().join(format!("hive-fields-gate-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Structured review','mac','{}','done',?)", args!(now()));
+        let root_tid = hive.add_task(req, &json!({"title": "OpenAI Grant", "quote": "Submit grant", "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','OpenAI Grant','working',?,?)", args!(root_tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
+
+        // 1. Native ask_owner with structured fields (no explicit options needed) persists fields and exposes clarify.fields
+        assert!(ops::normalize_clarify_fields(&json!("bad")).is_err() && ops::normalize_clarify_fields(&json!([{"label":"","kind":"text"}])).is_err() && ops::normalize_clarify_fields(&json!([{"label":"Stage","kind":"choice","options":[]}])).is_err() && ops::normalize_clarify_fields(&json!([{"label":"Stage","kind":"bogus"}])).is_err());
+        let fields = json!([
+            {"id": "org_id", "label": "Organization ID", "kind": "text", "placeholder": "org-...", "hint": "Find in Org Settings", "required": true},
+            {"id": "timeline", "label": "Timeline", "kind": "choice", "options": [{"label": "6 months"}, {"label": "12 months", "recommended": true}], "required": true},
+            {"id": "solo", "label": "Solo project", "kind": "toggle", "default": "true"},
+            {"id": "confirm_submit", "label": "Submit live form", "kind": "confirm", "default": "true", "required": true}
+        ]);
+        let ask_res = hive.tool_inner("ask_owner", &json!({"question": "Confirm application details", "grounded_in": "Mapped 20 SMApply fields", "fields": fields}), aid, root_tid).unwrap();
+        assert!(s(&ask_res).contains("Paused and presented options"));
+        let root_cl = ops::open_clarify_for(&hive, root_tid);
+        let root_out = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+        let root_snap = crate::db::catchup_view::catchup_snapshot(&hive, root_tid).unwrap();
+        assert_eq!((root_cl["fields"].as_array().map(Vec::len), s(&root_cl["fields"][1]["default"]), root_cl["options"].as_array().map(Vec::len), root_out["clarify"]["fields"].as_array().map(Vec::len), root_snap["waiting"]["fields"].as_array().map(Vec::len)), (Some(4), "12 months".into(), Some(1), Some(4), Some(4)));
+
+        // 2. Native end_tasks(done=false, fields=...) on a checklist sibling isolates per-task clarify payloads
+        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Confirm WASM scope", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let classic_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Classic options task", "estimated_mins": 3}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let sub_fields = json!([{"id": "wasm", "label": "Compile to WASM", "kind": "toggle", "default": "true", "hint": "4ms p95 vs 19ms JS"}]);
+        assert!(hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Checked benchmarks", "need": "Confirm WASM scope", "fields": sub_fields}), aid, root_tid).is_ok());
+        assert!(hive.tool_inner("end_tasks", &json!({"task": classic_tid, "done": false, "why": "Need route", "need": "Pick storage?", "options": [{"label": "SQLite", "recommended": true}, {"label": "Postgres"}]}), aid, root_tid).is_ok());
+        assert_eq!((ops::open_clarify_for(&hive, sub_tid)["fields"].as_array().map(Vec::len), ops::open_clarify_for(&hive, classic_tid).get("fields").is_none()), (Some(1), true));
+
+        // Required field validation rejects missing or blank required fields without mutating task status
+        assert!(ops::answer_clarification(&hive, root_tid, &json!({"answers": {"timeline": "6 months"}})).unwrap_err().contains("Organization ID"));
+        assert!(ops::answer_clarification(&hive, root_tid, &json!({"answers": {"org_id": "   "}})).is_err());
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"]), "needs");
+
+        // Answering sub_tid unlocks ONLY sub_tid; root_tid and classic_tid remain untouched in needs
+        let sub_ans = ops::answer_clarification(&hive, sub_tid, &json!({"answers": {"wasm": true}})).unwrap();
+        assert_eq!(s(&sub_ans["answer"]), "Compile to WASM: Yes");
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(sub_tid)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(classic_tid)).unwrap()["status"]), ops::open_clarify_for(&hive, root_tid)["fields"].as_array().map(Vec::len)), ("working".into(), "needs".into(), "needs".into(), Some(4)));
+
+        // Answering root_tid merges defaults, formats clean lines, persists resolved answers, delivers message, and unlocks ONLY root_tid
+        let root_ans = ops::answer_clarification(&hive, root_tid, &json!({"answers": {"org_id": "org-abc123", "solo": false}, "note": "Keep Q11 brief"})).unwrap();
+        let ans_s = s(&root_ans["answer"]);
+        assert!(ans_s.contains("Organization ID: org-abc123") && ans_s.contains("Timeline: 12 months") && ans_s.contains("Solo project: No") && ans_s.contains("Submit live form: Yes"), "got: {ans_s}");
+        let delivered = hive.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(root_tid)).map(|r| s(&r["text"])).unwrap_or_default();
+        assert!(delivered.contains("Organization ID: org-abc123") && delivered.contains("Solo project: No") && delivered.contains("Keep Q11 brief"));
+        let traj: Value = serde_json::from_str(&s(&hive.db.get("select data_json from objects where kind='clarification_trajectory' and scope=? order by id desc limit 1", args!(format!("task:{root_tid}"))).unwrap()["data_json"])).unwrap();
+        assert_eq!((&traj["answers"]["org_id"], &traj["answers"]["solo"], &traj["answers"]["timeline"], traj["fields"].as_array().map(Vec::len)), (&json!("org-abc123"), &json!(false), &json!("12 months"), Some(4)));
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(root_tid)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(classic_tid)).unwrap()["status"])), ("working".into(), "needs".into()));
+
+        // Backwards compatibility: classic options-only ask/clarify still works identically
+        let classic_ans = ops::answer_clarification(&hive, classic_tid, &json!({"option_index": 0})).unwrap();
+        assert_eq!((&classic_ans["ok"], s(&classic_ans["choice"]), classic_ans.get("answers").is_none(), s(&hive.db.get("select status from tasks where id=?", args!(classic_tid)).unwrap()["status"])), (&json!(true), "SQLite".into(), true, "working".into()));
         let _ = std::fs::remove_dir_all(&state);
     }
 }

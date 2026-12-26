@@ -673,7 +673,7 @@ struct TaskSettingControl: Identifiable, Equatable {
 }
 
 struct TaskOutcomeWorkspaceView: View {
-    let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool
+    let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool; var centeredMaxWidth: CGFloat? = nil
     @ObservedObject var s: IdeStore
     let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
     let onToggleKeepUnread: () -> Void
@@ -743,7 +743,7 @@ struct TaskOutcomeWorkspaceView: View {
         guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
         if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
         let hasOwnClarify = item.clarifyTaskId == 0 || item.clarifyTaskId == item.id
-        let prompt = item.decisionPrompt, hasClarify = hasOwnClarify && item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)
+        let prompt = item.decisionPrompt, hasClarify = hasOwnClarify && !item.effectiveNeedsIsError && (!item.clarifyFields.isEmpty || (item.workspaceDecision && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)))
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
         let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
@@ -774,8 +774,11 @@ struct TaskOutcomeWorkspaceView: View {
 
     static func inlineDecision(for item: TaskItem, dashboard: Bool, allTasks: [TaskItem], answeredKey: String?, pendingApprovals: [ApprovalItem] = []) -> TaskItem? {
         guard item.clarifyTaskId == 0 || item.clarifyTaskId == item.id else { return nil }
-        guard let dec = Composer.activeDecision(dashboard: dashboard, sessionTask: nil, selectedOutcomeTask: item, allTasks: allTasks, answeredKey: answeredKey, pendingApprovals: pendingApprovals), dec.id == item.id else { return nil }
-        return dec
+        if let dec = Composer.activeDecision(dashboard: dashboard, sessionTask: nil, selectedOutcomeTask: item, allTasks: allTasks, answeredKey: answeredKey, pendingApprovals: pendingApprovals), dec.id == item.id {
+            return dec
+        }
+        guard dashboard, item.status == "needs", !item.clarifyFields.isEmpty, !item.effectiveNeedsIsError, !Composer.hasMatchingApproval(item, in: pendingApprovals) else { return nil }
+        return answeredKey == Composer.clarifyKey(for: item) ? nil : item
     }
 
     var body: some View {
@@ -817,7 +820,7 @@ struct TaskOutcomeWorkspaceView: View {
                     Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
                         HStack(spacing: 4) {
                             Image(systemName: picked != nil ? "checkmark.circle.fill" : "arrow.down").font(.system(size: 10, weight: .semibold))
-                            Text(picked != nil ? "Choice selected" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")).font(Ink.metaFont(.semibold))
+                            Text(picked != nil ? "Choice selected" : (!dec.clarifyFields.isEmpty ? "Review" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision"))).font(Ink.metaFont(.semibold))
                         }.foregroundStyle(Ink.honey).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.honeyBg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
                     }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Jump to pending decision below")
                 }
@@ -1027,9 +1030,8 @@ struct TaskOutcomeWorkspaceView: View {
                     }
                     }
                     if let dec = inlineDecision {
-                        ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
-                            .id("inline-decision")
-                            .padding(.top, 4)
+                        if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
+                        else { ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision").padding(.top, 4) }
                     }
                     let followUps = detail?.followUps ?? []
                     if !followUps.isEmpty {
@@ -1171,8 +1173,9 @@ struct TaskOutcomeWorkspaceView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: centeredMaxWidth ?? .infinity, alignment: .leading)
                 .padding(.horizontal, 24).padding(.vertical, 20)
+                .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.never)
             .background(Ink.bg)

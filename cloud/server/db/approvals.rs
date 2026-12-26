@@ -665,6 +665,62 @@ fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
     }).take(5).collect()
 }
 
+fn format_field_answer(kind: &str, v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "Yes".into() } else { "No".into() },
+        Value::Number(n) => n.to_string(),
+        Value::Array(a) => a.iter().map(|x| format_field_answer("", x)).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", "),
+        Value::String(txt) => match (matches!(kind, "toggle" | "confirm"), txt.trim().to_ascii_lowercase().as_str()) {
+            (true, "true" | "yes" | "on" | "1") => "Yes".into(),
+            (true, "false" | "no" | "off" | "0") => "No".into(),
+            _ => txt.trim().into(),
+        },
+        Value::Object(_) => v.to_string(),
+    }
+}
+
+pub fn normalize_clarify_fields(raw: &Value) -> Result<Vec<Value>, String> {
+    if raw.is_null() { return Ok(vec![]); }
+    let arr = raw.as_array().ok_or("`fields` must be an array of structured field objects.")?;
+    if arr.len() > 24 { return Err("At most 24 structured `fields` are allowed per clarification.".into()); }
+    let (mut out, mut seen) = (Vec::with_capacity(arr.len()), std::collections::HashSet::new());
+    for (idx, f) in arr.iter().enumerate() {
+        let label = s(&f["label"]).trim().to_string();
+        if !f.is_object() || label.is_empty() { return Err("Each entry in `fields` must be an object with a non-empty `label`.".into()); }
+        let opts: Vec<Value> = f["options"].as_array().into_iter().flatten().take(20).filter_map(|o| {
+            let lbl = o.as_str().map(str::trim).unwrap_or_else(|| o["label"].as_str().unwrap_or("").trim());
+            if lbl.is_empty() { return None; }
+            let (det, tr) = (s(&o["detail"]).trim().to_string(), s(&o["tradeoff"]).trim().to_string());
+            let detail = if det.is_empty() { tr } else if tr.is_empty() { det } else { format!("{det} — {tr}") };
+            Some(json!({"label": short(lbl, 180), "detail": short(&detail, 600), "recommended": o["recommended"] == true}))
+        }).collect();
+        let rk = { let k = s(&f["kind"]); if !k.trim().is_empty() { k } else { s(&f["type"]) } }.trim().to_ascii_lowercase();
+        let kind = match rk.as_str() {
+            "choice" | "select" | "radio" => "choice", "multi" | "multiselect" | "multi_choice" => "multi",
+            "text" | "input" | "string" | "url" | "email" => "text", "textarea" | "long_text" | "draft" => "textarea",
+            "toggle" | "bool" | "boolean" | "switch" => "toggle", "confirm" | "checkbox" => "confirm",
+            "" => if !opts.is_empty() { "choice" } else if f["default"].is_boolean() { "toggle" } else { "text" },
+            other => return Err(format!("Unsupported field kind '{other}' for field '{label}' (use choice, text, toggle, confirm, multi, or textarea).")),
+        };
+        if matches!(kind, "choice" | "multi") && opts.is_empty() { return Err(format!("Field '{label}' (kind='{kind}') requires at least one option in `options`.")); }
+        let src_id = { let r = s(&f["id"]); if r.trim().is_empty() { label.clone() } else { r } };
+        let (mut slug, mut sep) = (String::new(), false);
+        for ch in src_id.trim().chars() { if ch.is_ascii_alphanumeric() { slug.push(ch.to_ascii_lowercase()); sep = false; } else if !slug.is_empty() && !sep { slug.push(if ch == '-' { '-' } else { '_' }); sep = true; } }
+        let base_id = { let c = slug.trim_matches(|c| c == '_' || c == '-'); if c.is_empty() { format!("field_{}", idx + 1) } else { short(c, 64) } };
+        let (mut fid, mut suf) = (base_id.clone(), 2usize);
+        while !seen.insert(fid.clone()) { fid = format!("{base_id}_{suf}"); suf += 1; }
+        let mut def_val = match f.get("default").or_else(|| f.get("value")) {
+            Some(Value::String(t)) => short(t.trim(), 8_000), Some(Value::Bool(b)) => b.to_string(), Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::trim).filter(|t| !t.is_empty())).collect::<Vec<_>>().join(", "), _ => String::new(),
+        };
+        if def_val.is_empty() && kind == "choice" { if let Some(rec) = opts.iter().find(|o| o["recommended"] == true) { def_val = s(&rec["label"]); } }
+        else if def_val.is_empty() && kind == "multi" { def_val = opts.iter().filter(|o| o["recommended"] == true).map(|o| s(&o["label"])).collect::<Vec<_>>().join(", "); }
+        out.push(json!({"id": fid, "label": short(&label, 240), "kind": kind, "options": opts, "default": def_val, "placeholder": short(s(&f["placeholder"]).trim(), 240), "hint": short(s(&f["hint"]).trim(), 400), "required": f["required"].as_bool().unwrap_or(false)}));
+    }
+    Ok(out)
+}
+
 fn open_clarify_row(hive: &Hive, task_id: i64) -> Option<Value> {
     if task_id <= 0 { return None; }
     hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(format!("task:{task_id}")))
@@ -694,20 +750,33 @@ pub fn open_clarify_for(hive: &Hive, task_id: i64) -> Value {
     if has_pending_approval(hive, aid, task_id) { return Value::Null; }
     if let Some(row) = open_clarify_row(hive, task_id) {
         let d: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
-        if d["options"].as_array().is_some_and(|a| !a.is_empty()) {
+        let (has_opts, has_fields) = (d["options"].as_array().is_some_and(|a| !a.is_empty()), d["fields"].as_array().is_some_and(|a| !a.is_empty()));
+        if has_opts || has_fields {
             let full_q = { let q = s(&d["question"]); if !q.trim().is_empty() { q } else { s(&row["title"]) } };
-            return json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": full_q, "why": s(&d["why"]), "options": d["options"]});
+            let mut out = json!({"id": row["id"], "task_id": d["task_id"].as_i64().unwrap_or(task_id), "question": full_q, "why": s(&d["why"]), "options": if has_opts { d["options"].clone() } else { json!([]) }});
+            if has_fields { out["fields"] = d["fields"].clone(); }
+            return out;
         }
     }
     Value::Null
 }
 
 pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, options: &Value) {
-    let opts = parse_clarify_options(options, need);
-    if task_id <= 0 || opts.is_empty() { return; }
+    save_clarification_with_fields(hive, task_id, why, need, options, &Value::Null);
+}
+
+pub fn save_clarification_with_fields(hive: &Hive, task_id: i64, why: &str, need: &str, options: &Value, fields: &Value) {
+    let (opts, flds) = (parse_clarify_options(options, need), normalize_clarify_fields(fields).unwrap_or_default());
+    if task_id <= 0 || (opts.is_empty() && flds.is_empty()) { return; }
     let (ts, scope) = (now(), format!("task:{task_id}"));
+    let mut data = json!({"task_id": task_id, "why": short(why.trim(), 400), "question": short(need.trim(), 600), "options": opts});
+    if !flds.is_empty() { data["fields"] = json!(flds); }
+    if let Some(ex) = open_clarify_row(hive, task_id) {
+        if let Ok(prev) = serde_json::from_str::<Value>(&s(&ex["data_json"])) {
+            if prev["task_id"] == data["task_id"] && prev["why"] == data["why"] && prev["question"] == data["question"] && prev["options"] == data["options"] && prev.get("fields") == data.get("fields") { return; }
+        }
+    }
     hive.db.run("update objects set status='superseded', updated=? where kind='clarification_trajectory' and scope=? and status='open'", args!(ts, &scope));
-    let data = json!({"task_id": task_id, "why": short(why.trim(), 400), "question": short(need.trim(), 600), "options": opts});
     let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "open", "title": short(need.trim(), 160), "data": data}));
 }
 
@@ -719,8 +788,40 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     let open_data = open.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or(json!({}));
     let idx = b["option_index"].as_u64().map(|n| n as usize);
     let opt = idx.and_then(|i| open_data["options"].as_array().and_then(|a| a.get(i))).cloned().unwrap_or(Value::Null);
-    let choice = { let c = s(&b["choice"]); if !c.trim().is_empty() { c } else { s(&opt["label"]) } };
+    let (mut resolved_answers, mut structured_summary) = (None::<serde_json::Map<String, Value>>, String::new());
+    if let Some(raw_ans) = b.get("answers").filter(|v| !v.is_null()) {
+        let ans_map = raw_ans.as_object().ok_or("Expected `answers` to be a JSON object mapping field_id to value.")?;
+        let (mut out_ans, mut lines, mut missing, mut seen) = (serde_json::Map::new(), Vec::new(), Vec::new(), std::collections::HashSet::new());
+        for f in open_data["fields"].as_array().into_iter().flatten() {
+            let fid = s(&f["id"]);
+            if fid.is_empty() { continue; }
+            seen.insert(fid.clone());
+            let (label, kind, req, def_str) = ({ let l = s(&f["label"]); if l.is_empty() { fid.clone() } else { l } }, s(&f["kind"]), f["required"] == true, s(&f["default"]));
+            match ans_map.get(&fid) {
+                Some(v) => {
+                    let disp = format_field_answer(&kind, v);
+                    if disp.is_empty() { if req { missing.push(label); } else { out_ans.insert(fid, json!("")); if !def_str.trim().is_empty() { lines.push(format!("{label}: (blank)")); } } }
+                    else { out_ans.insert(fid, v.clone()); lines.push(format!("{label}: {disp}")); }
+                }
+                None => {
+                    let disp = format_field_answer(&kind, &Value::String(def_str.clone()));
+                    if !disp.is_empty() { out_ans.insert(fid, json!(def_str)); lines.push(format!("{label}: {disp}")); }
+                    else if req { missing.push(label); }
+                }
+            }
+        }
+        if !missing.is_empty() { return Err(format!("Missing required field{}: {}.", if missing.len() == 1 { "" } else { "s" }, missing.join(", "))); }
+        let mut extra: Vec<&String> = ans_map.keys().filter(|k| !seen.contains(*k)).collect();
+        extra.sort();
+        for k in extra { let disp = format_field_answer("", &ans_map[k.as_str()]); if !disp.is_empty() { out_ans.insert(k.clone(), ans_map[k.as_str()].clone()); lines.push(format!("{k}: {disp}")); } }
+        structured_summary = lines.join("\n");
+        resolved_answers = Some(out_ans);
+    }
+    let raw_answer = s(&b["answer"]).trim().to_string();
+    let explicit_choice: String = { let c = s(&b["choice"]); if !c.trim().is_empty() { c.trim().into() } else if !raw_answer.is_empty() { raw_answer.clone() } else { s(&opt["label"]).trim().into() } };
+    let choice = if !explicit_choice.is_empty() { explicit_choice.clone() } else { structured_summary.clone() };
     if choice.trim().is_empty() { return Err("Give a clarification choice or reply.".into()); }
+    let answer_text = if !raw_answer.is_empty() { raw_answer } else if !structured_summary.is_empty() { structured_summary.clone() } else { choice.clone() };
     let detail = { let d = s(&b["detail"]); if !d.trim().is_empty() { d } else { s(&opt["detail"]) } };
     let question = { let q = s(&open_data["question"]); if !q.is_empty() { q } else { s(&task["need"]) } };
     let pk = { let k = s(&b["preference_key"]); if !k.trim().is_empty() { k } else { s(&opt["preference_key"]) } };
@@ -731,11 +832,18 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
         let val = if pv.trim().is_empty() { choice.trim().to_string() } else { pv.trim().to_string() };
         saved_pref = crate::memory::save_profile_with_origin(&hive.db, &key, &val, &json!({"category": "operating_style", "task_id": task_id, "source": "Clarification decision", "context": short(&question, 220)})).is_ok();
     }
-    let resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
+    let mut resolved = json!({"task_id": task_id, "question": question, "options": open_data["options"], "chosen": choice.trim(), "answer": answer_text.trim(), "detail": detail.trim(), "option_index": idx, "recommended": opt["recommended"] == true, "saved_preference": saved_pref, "answered_at": now()});
+    if open_data["fields"].as_array().is_some_and(|a| !a.is_empty()) { resolved["fields"] = open_data["fields"].clone(); }
+    if let Some(ref ans_obj) = resolved_answers { resolved["answers"] = Value::Object(ans_obj.clone()); }
     if let Some(oid) = open.and_then(|r| r["id"].as_i64()) { let _ = update_object(hive, oid, &json!({"status": "resolved", "data": resolved})); }
     else { let _ = put_object(hive, &json!({"kind": "clarification_trajectory", "scope": scope, "status": "resolved", "title": short(&question, 160), "data": resolved})); }
     let note = s(&b["note"]);
-    let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
+    let mut reply = if !structured_summary.is_empty() {
+        if explicit_choice.is_empty() { format!("Clarification selected:\n{structured_summary}") }
+        else if detail.trim().is_empty() { format!("Clarification selected: {explicit_choice}\n{structured_summary}") }
+        else { format!("Clarification selected: {explicit_choice} — {}\n{structured_summary}", detail.trim()) }
+    } else if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) }
+    else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
     if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
     hive.message_task(task_id, 0, &reply, "owner")?;
     hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs'", args!(now(), task_id));
@@ -746,5 +854,7 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
         hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task_id));
     }
     hive.bump();
-    Ok(json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "saved_preference": saved_pref}))
+    let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "saved_preference": saved_pref});
+    if let Some(ans_obj) = resolved_answers { resp["answers"] = Value::Object(ans_obj); }
+    Ok(resp)
 }

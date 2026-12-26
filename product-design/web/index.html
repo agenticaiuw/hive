@@ -7,7 +7,7 @@
 <meta name="color-scheme" content="dark">
 <title>Hive</title>
 <link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png"><link rel="manifest" href="manifest.json">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css"><link rel="stylesheet" href="calm-rail-v5.css">
 </head>
 <body>
 <dialog id="spot" aria-label="Search Hive" onclick="if(event.target===this)this.close()">
@@ -70,7 +70,7 @@
 </main>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js'), import('./calm-rail-v5.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }, { createCalmRailV5Controller, bindStructuredReviewHandlers, hasStructuredReviewFields }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -610,7 +610,7 @@ let vaultExpanded = false, settingsTab = 'general';
 function setSettingsTab(t) { settingsTab = t || 'general'; viewSig = null; renderDevices(); }
 async function setAutonomyMode(mode) { try { const r = await api('/api/autonomy', { mode }); state.autonomy_mode = r.autonomy_mode || mode; if (r.approval_policies) state.approval_policies = r.approval_policies; viewSig = null; renderDevices(); } catch (e) { alert(e.message); } }
 async function toggleApprovalPolicy(tool, action, allow) { try { const r = await api('/api/approvals/policy', { tool, action, allow }); if (r.approval_policies) state.approval_policies = r.approval_policies; viewSig = null; renderDevices(); } catch (e) { alert(e.message); } }
-function renderDevices() {
+function renderDevices() { if (v5?.isActive()) return v5.render(true);
   const vaultHtml = vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc);
   const html = devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml, ago, esc });
   if (html !== viewSig) $('#view').innerHTML = viewSig = html;
@@ -780,11 +780,11 @@ function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : 0;
   api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
     clearTimeout(timer); taskOutcomeLoading.delete(num); taskOutcomes.set(num, r);
-    if (openPanelTaskId === num) { syncViewedOutcomeRev(viewedOutcomeRev, num, r, byId.get(num)?.updated); renderObjectiveDash(); }
+    if (openPanelTaskId === num) { syncViewedOutcomeRev(viewedOutcomeRev, num, r, byId.get(num)?.updated); renderObjectiveDash(); } if (v5?.isActive()) v5.render(true);
   }).catch(() => {
     clearTimeout(timer); taskOutcomeLoading.delete(num);
     if (retryCount < 1) return void setTimeout(() => fetchPanelTaskOutcome(num, true, retryCount + 1), 1200);
-    taskOutcomeErrors.add(num); if (openPanelTaskId === num) renderObjectiveDash();
+    taskOutcomeErrors.add(num); if (openPanelTaskId === num) renderObjectiveDash(); if (v5?.isActive()) v5.render(true);
   });
 }
 let taskRailFilter = 'all', replyTargets = [];
@@ -834,7 +834,7 @@ function openPanelTask(id) {
   }
   renderTop(); renderSubRail(); renderObjectiveDash();
 }
-function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) return; viewedOutcomeRev.set(num, rev === 'all' ? { rev: 0, showAll: true } : { rev: Number(rev) || 0, showAll: false }); renderObjectiveDash(); }
+function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) return; viewedOutcomeRev.set(num, rev === 'all' ? { rev: 0, showAll: true } : { rev: Number(rev) || 0, showAll: false }); if (v5?.isActive()) v5.render(true); else renderObjectiveDash(); }
 function followUpPanelTask(id) {
   const item = byId.get(Number(id)); if (!item) return;
   const num = Number(item.id), title = item.title || `Task #${num}`, tag = `> Follow up on “${title}”`, box = $('#prompt');
@@ -851,7 +851,7 @@ function toggleKeepUnreadTask(id) { const num = Number(id), item = byId.get(num)
 const openHiveTarget = target => resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab: t => { settingsTab = t; }, setVaultExpanded: v => { vaultExpanded = v; }, setKbTab: tab => { kbSubTab = tab; dataTab = 'kb_view'; viewSig = null; } });
 async function setPanelTaskReviewed(id, reviewed) {
   const num = Number(id), item = byId.get(num), wall = Date.now(), tok = item ? (reviewed ? readGuard.markRead(item, wall, state.now || 0) : readGuard.markUnread(item, wall)) : 0;
-  renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash();
+  renderSubRail(); if (v5?.isActive()) v5.render(true); else if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash();
   try {
     const res = await api(`/api/tasks/${num}/review`, { reviewed: !!reviewed }, 'POST', { idempotent: true });
     if (reviewed && res?.reviewed_at) { readGuard.confirmRead(num, res.reviewed_at, tok); const cur = byId.get(num); if (cur && cur.reviewed_at > 0) cur.reviewed_at = Math.max(cur.reviewed_at, Number(res.reviewed_at)); }
@@ -1062,7 +1062,7 @@ addEventListener('message', e => {
   api(ep, body || {}).then(() => { if (isCatchupEmbed) { dashAt = ''; tick(); } }).catch(err => note(err.message));
 });
 function setPane(p) { gen++; if (view === 'coach') { panes.coach = p; } else if (p === 'tasks') { panes[chat] = 'dashboard'; const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), last = Number(readLastPanelTasks()[String(chat)] || 0), pick = list.find(x => Number(x.id) === last) || list[0]; if (pick) { openPanelTask(pick.id); return; } } else { if (p === 'dashboard') { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; if (fx.isFocus() && hasCanvas(task()) && !fx.inWorkspace()) fx.openDetail('workspace'); else fx.resetSession(); } panes[chat] = p; } viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); renderSubRail(); refresh(true); }
-async function refresh(stick) {
+async function refresh(stick) { if (v5?.isActive()) return v5.render(false);
   const g = gen;
   if (view === 'chat') {
     if (pane() === 'dashboard') {
@@ -1378,8 +1378,10 @@ function importHiveSetup() { const inp = document.createElement('input'); inp.ty
 const openAutopilotDialog = () => showAutopilotDialog({ api, esc, note });
 const openGenerateMacAppDialog = () => showGenerateMacAppDialog({ api, esc, note });
 const fx = createFocusController({ api, getState: () => state, getView: () => view, getPane: () => pane(), setPane: p => setPane(p), byId: () => byId, openPanelTask: id => openPanelTask(id), closePanelTask: () => closePanelTask(), go: (v, id, m) => go(v, id, m), tick: () => tick(), note: m => note(m), rerender: f => { if (f) viewSig = null; renderTop(); renderBar(); renderSubRail(); if (view === 'agents') renderHome(); else if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }, esc });
-Object.assign(window, fx.handlers, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask, closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
-  openChat, retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, toggleApprovalEdit, onApprovalEditInput, setApprovalPolicy, retry });
+const syncV5Toggle = () => { const b = $('#layout-toggle'); if (b && !v5.isActive()) { b.textContent = 'Calm Rail v5'; b.title = 'Switch to Calm Rail v5'; } }, v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), fetchOutcome: id => fetchPanelTaskOutcome(id), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), renderTaskOutcome: t => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated); if ((!det || (Number(t.updated) > 0 && Number(det.updated || 0) < Number(t.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView }), t, pTasks, esc); }, onClassic: () => { viewSig = null; renderTop(); syncV5Toggle(); renderBar(); renderSubRail(); refresh(true); } });
+bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); tick(); }, note, rerender: () => { viewSig = null; if (v5.isActive()) v5.render(true); else { renderTop(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); } } });
+Object.assign(window, fx.handlers, { toggleCalmRailV5: f => v5.toggle(f), toggleUiLayout: () => v5.toggle(true), openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+  openChat: id => v5.isActive() ? v5.openTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, toggleApprovalEdit, onApprovalEditInput, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
   if (!e.target.closest('#more summary')) $('#more').open = false;
   document.querySelectorAll('.ov-menu[open]').forEach(el => { if (!el.contains(e.target)) el.open = false; });
@@ -1417,8 +1419,8 @@ $('#search').onclick = async () => {
   }
   add('View','Logs',() => go('chat',0,'chat'));
   if (screenAvailable) add('View','Screen',() => go('screen'));
-  for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
-  const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { dataTab = tab; return jump('knowledge',id); },detail);
+  for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => v5.isActive() ? v5.openTask(t.id) : go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
+  const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { if (v5.isActive()) return v5.openView(tab.startsWith('obj:') ? `kind:${tab.slice(4)}` : 'notes'); dataTab = tab; return jump('knowledge',id); },detail);
   for (const o of state.objects || []) data('obj:'+o.kind,'obj-'+o.id,o.title || o.kind,`${o.kind} ${JSON.stringify(o.data)}`);
   find.oninput = search; search();
   const [rules,memory] = await Promise.all([api('/api/rules').catch(() => []),api('/api/memory').catch(() => ({}))]);
@@ -1462,7 +1464,7 @@ async function tick() {
     }
     if (view === 'coach' && before && after && !after.running && (before.running || before.last_run_at !== after.last_run_at)) refreshPlanner();
   } catch (e) { offline = e.message || String(e); }
-  renderBar(); refresh();
+  renderBar(); syncV5Toggle(); refresh();
 }
 addEventListener('online', () => tick());
 function linkedTask() {
@@ -1480,14 +1482,14 @@ async function start() {
   if (pendingAuthKey) { pendingAuthKey = ''; history.replaceState(null, '', location.pathname + (tid ? `#task=${tid}` : '')); }
   $('main').inert = false;
   chat = tid; if (chat) { view = 'chat'; if (fx.isFocus() && innerWidth <= 960) subRailOpen = false; }
-  renderTop(); await tick(); setInterval(tick, 4000);
+  renderTop(); syncV5Toggle(); if (v5.isActive()) v5.onHash(); await tick(); setInterval(tick, 4000);
   if (view === 'chat' && !matchMedia('(pointer:coarse)').matches) $('#prompt').focus();
   api('/api/voice/status').catch(() => null).then(st => { if (st) { voiceStatus = st; renderVoiceDl(); } });
   api('/api/tts/status').catch(() => null).then(st => { if (st) ttsStatus = st; });
   if (window.webkit?.messageHandlers?.hiveVoice) window.webkit.messageHandlers.hiveVoice.postMessage({ action: 'status' });
   fetch('/api/vm/screen').then(r => { screenAvailable = r.ok; }).catch(() => {});
 }
-addEventListener('hashchange', () => { const id = linkedTask(); if (Number.isFinite(id)) openChat(id); });
+addEventListener('hashchange', () => { if (v5.isActive()) return v5.onHash(); const id = linkedTask(); if (Number.isFinite(id)) openChat(id); });
 start();
 });
 </script>

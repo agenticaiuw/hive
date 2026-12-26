@@ -1079,6 +1079,8 @@ struct DevicesPage: View {
                             }
                         }
                         Hair()
+                        CalmRailLayoutSettingRow()
+                        Hair()
                         devRow("rectangle.grid.1x2", "Home & Session layout", s.focusLayout ? "Focus mode — 3 calm Home chunks, honest active timing & separated personal follow-ups" : "Classic mode — full activity stream on Home and flat session sidebar") {
                             HStack(spacing: 4) { filterPill("Focus", active: s.focusLayout) { s.focusLayout = true }; filterPill("Classic", active: !s.focusLayout) { s.focusLayout = false } }
                         }

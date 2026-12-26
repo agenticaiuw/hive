@@ -74,7 +74,9 @@ const FIXTURE_TASKS = [
   { id: 103, request_id: 10, title: 'Active follow-on work', status: 'working', agent_id: 1, updated: now - 5000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 103, outcome: '' },
   { id: 104, request_id: 11, title: 'Review release checklist', assignee: 'owner', status: 'working', estimated_mins: 30, started_at: now - 600000, updated: now - 3000 },
   { id: 105, request_id: 12, title: 'Staging rollout', session_title: 'Staging rollout', project: 'demo-app', status: 'needs', agent_id: 2, need: 'Choose rollout strategy', clarify: { question: 'Choose rollout strategy', options: [{ label: 'Canary 10%', recommended: true }, { label: 'Full rollout' }] }, updated: now - 4000 },
+  { id: 106, request_id: 13, title: 'Ship Calm Rail v5 release notes', session_title: 'Ship Calm Rail v5 release notes', project: 'demo-app', status: 'needs', agent_id: 3, agent_role: 'external', agent_name: 'claude:demo', outcome_complete: true, outcome: 'Drafted the release checklist and verified dark-mode contrast across desktop, tablet, and mobile.', need: 'Confirm release settings before publishing', clarify: { id: 'clar-106', task_id: 106, question: 'Confirm release settings before publishing', why: 'Defaults are pre-selected based on your previous launch.', fields: [{ id: 'channel', label: 'Rollout ring', kind: 'choice', default: 'canary', options: [{ value: 'canary', label: 'Canary (10%)', recommended: true }, { value: 'beta', label: 'Beta testers' }, { value: 'prod', label: 'All users' }] }, { id: 'note', label: 'Release summary', kind: 'text', default: 'Calm Rail v5 layout and structured multi-field review.', required: true }, { id: 'notify', label: 'Notify team channel after deploy', kind: 'toggle', default: true }, { id: 'confirm', label: 'I verified staging checks passed', kind: 'confirm', default: true, required: true }] }, updated: now - 2000 },
 ];
+const FIXTURE_PROJECTS = [{ slug: 'demo-app', name: 'Demo App', path: '/tmp/demo-app' }, { slug: 'hive', name: 'Hive', path: '/tmp/hive' }], FIXTURE_APPS = [{ slug: 'life-coach', title: 'Life Coach', kind: 'app', description: 'Daily schedule and priority planner.' }, { slug: 'media-studio', title: 'Media Studio', kind: 'addon', description: 'Local video trim and screenshot workspace.' }], FIXTURE_OBJECTS = [{ id: 1, kind: 'note', title: 'Launch checklist', summary: 'Verify desktop and mobile layouts.', updated: now - 9000 }, { id: 2, kind: 'life_goal', title: 'Ship Calm Rail v5', summary: 'Keep interface focused and readable.', updated: now - 12000 }];
 const FIXTURE_CATCHUP = {
   task_id: 102, title: 'Follow-up task', status: 'needs', harness: 'Hive', updated: now - 20000,
   baseline_kind: 'checked', checked_at: now - 120000,
@@ -104,14 +106,16 @@ const server = http.createServer((req, res) => {
   const API = {
     '/manifest.json': { name: 'Hive' }, '/api/me': { ok: true }, '/api/drafts': { drafts: {} }, '/api/models': {},
     '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true }, '/api/tts/status': { vm_installed: true },
-    '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: [], rules: [], objects: [], projects: [], agents: [], developer_mode: false, life_planner: { mode: 'propose', running: false } },
+    '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: FIXTURE_APPS, rules: [], objects: FIXTURE_OBJECTS, projects: FIXTURE_PROJECTS, agents: [], always_on_agents: [{ id: 'coach', name: 'Life Coach', status_label: 'Watching', summary: 'Syncing calendar blocks' }], developer_mode: false, life_planner: { mode: 'propose', running: false, plan: { items: [{ kind: 'calendar', title: 'Design review', start: '2026-12-26T10:00:00Z' }, { kind: 'calendar', title: 'Ship v5 release', start: '2026-12-26T14:30:00Z' }] } } },
+    '/api/addons/marketplace': { addons: [...FIXTURE_APPS, { slug: 'code-atlas', title: 'Code Atlas', kind: 'addon', description: 'Visual dependency map for repositories.' }] },
+    '/api/tasks/106/outcome': { ...FIXTURE_TASKS[6], thread_chain: [], follow_ups: [], controls: [], recalled: [], steps: [] },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
       recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
       steps: [{ id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) }] },
   };
   if (p in API) return j(API[p]);
   if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100') return j({ log: [] });
-  if (/^\/api\/tasks\/\d+\/review$/.test(p)) return j({ ok: true });
+  if (/^\/api\/(?:tasks\/\d+\/(?:review|clarify)|sessions\/\d+\/transfer)$/.test(p)) return j({ ok: true, command: 'claude --resume demo' });
   res.writeHead(404); res.end('not found');
 });
 
@@ -195,7 +199,7 @@ try {
   }
   const fontSizes = [...fontSizeSet].sort((a, b) => a - b);
   const weightShifts = [];
-  for (const nav of document.querySelectorAll('#nav,#panes,.tabs,.rail-tabs,.settings-nav,.cu-nav,.kb-seg,.lo-seg,.lp-nav,.pop-menu')) {
+  for (const nav of document.querySelectorAll('#nav,#panes,.tabs,.rail-tabs,.settings-nav,.cu-nav,.kb-seg,.lo-seg,.lp-nav,.pop-menu,.v5-tabs,.sr-choices,.v5-rail nav,.v5-rail-groups')) {
     if (!vis(nav)) continue;
     const kids = [...nav.querySelectorAll('button,a,summary')].filter(vis);
     const on = kids.filter(k => k.classList.contains('on') || k.getAttribute('aria-pressed') === 'true');
@@ -237,7 +241,8 @@ try {
     const why = [...(ls > 3 ? [ls + ' lines'] : []), ...(red && grn ? ['red+green'] : [])];
     return why.length ? { el: (row.className || row.tagName).slice(0, 32), why } : null;
   }).filter(Boolean);
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
+  const visibleSidebars = [...document.querySelectorAll('aside,#v5-rail,#sub-rail')].filter(vis).length, listRowSubtitles = [...document.querySelectorAll('.v5-row,.v5-srow')].filter(vis).reduce((n, r) => n + r.querySelectorAll('small,p,.sub,.subtitle,.preview').length, 0);
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 4000) => {
@@ -249,8 +254,10 @@ try {
     }
   };
   const ROUTES = [
-    { id: 'home', url: `${base}/`, ready: '.fx-home' },
-    { id: 'task', url: `${base}/#task=100`, ready: '#sub-rail', after: async () => { await cdp('Runtime.evaluate', { expression: 'window.openPanelTask?.(102);', awaitPromise: true }); await waitReady('.task-drawer'); } },
+    { id: 'home', url: `${base}/`, ready: '#v5-home-composer', shot: 'web-calm-rail-v5-live.png' },
+    { id: 'project', url: `${base}/#project/demo-app`, ready: '#v5-proj-q' },
+    { id: 'task', url: `${base}/#task=106`, ready: '#structured-review', shot: 'web-structured-review-live.png' },
+    { id: 'classic-task', url: `${base}/?ui=classic#task=100`, ready: '#sub-rail', after: async () => { await cdp('Runtime.evaluate', { expression: 'window.openPanelTask?.(102);', awaitPromise: true }); await waitReady('.task-drawer'); } },
     { id: 'catchup', url: `${base}/catchup.html`, ready: '.cu-wait' },
   ];
   const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
@@ -266,9 +273,9 @@ try {
       await cdp('Runtime.evaluate', { expression: 'document.fonts?.ready', awaitPromise: true });
       const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
       console.log(`[ui-verify] ${label}:`, JSON.stringify(r));
-      if (shotDir && vp.name === 'desktop-1440' && (rt.id === 'home' || rt.id === 'task' || rt.id === 'catchup')) {
+      if (shotDir && vp.name === 'desktop-1440' && (rt.shot || rt.id === 'catchup')) {
         const shot = await cdp('Page.captureScreenshot', { format: 'png' });
-        fs.writeFileSync(path.join(shotDir, `web-deslop-${rt.id}.png`), Buffer.from(shot.data, 'base64'));
+        fs.writeFileSync(path.join(shotDir, rt.shot || `web-deslop-${rt.id}.png`), Buffer.from(shot.data, 'base64'));
       }
       const checks = [
         [r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`],
@@ -287,6 +294,8 @@ try {
         [r.weightShifts.length, `font-weight shift on active tab/nav: ${r.weightShifts.join(', ')}`],
         [r.unexpandableEllipsis > 0, `${r.unexpandableEllipsis} clipped ellipsis`],
         [r.severeOverlaps > 0, `${r.severeOverlaps} severe overlap(s)`],
+        [r.visibleSidebars > 1, `visibleSidebars ${r.visibleSidebars} > 1`],
+        [r.listRowSubtitles > 0, `listRowSubtitles ${r.listRowSubtitles} > 0`],
         [r.fittsSmall.length, `Fitts <${vp.mobile ? 36 : 28}px: ${r.fittsSmall.join(', ')}`],
         [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'],
         [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`],

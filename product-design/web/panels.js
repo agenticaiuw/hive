@@ -1,6 +1,7 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
 import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml } from './chat.js';
 import { formatTimingPillHtml, personalRailHtml } from './focus.js';
+import { hasStructuredReviewFields, structuredReviewHtml, isCalmRailV5 } from './calm-rail-v5.js';
 
 export function stepRowHtml(s, single, esc) {
   const ico = { edit: '✎', read: '▤', cmd: '›_', agent: '↪', subagent: '◎', task: '✓', browser: '◈', tool: '⚙' }[s.kind || 'tool'] || '⚙';
@@ -235,8 +236,10 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     ['rules', 'Rules & Vault'],
     ['advanced', 'Advanced'],
   ];
+  const v5On = isCalmRailV5();
+  const layoutCard = `<div class="label">Interface Layout</div><div class="card"><div class="row"><span>${v5On ? 'Calm Rail v5' : 'Classic layout'}<small>${v5On ? 'Single left rail, centered reading column, zero row subtitles.' : 'Switch back to Calm Rail v5 anytime with zero data loss.'}</small></span><button type="button" class="btn" onclick="toggleCalmRailV5(${v5On ? 'false' : 'true'})">${v5On ? 'Switch to Classic layout' : 'Switch to Calm Rail v5'}</button></div></div>`;
   const panes = {
-    general: iosApp + autonomyCard + srv + log,
+    general: layoutCard + iosApp + autonomyCard + srv + log,
     devices: pair + devs + ext,
     ai: accts + harnesses,
     voice,
@@ -351,8 +354,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (r.length >= 40 && c.startsWith(r)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
   const hasPendingApr = Boolean(inspected.has_pending_approval);
   const ownClarify = !(Number(inspected.clarify?.task_id) > 0) || Number(inspected.clarify.task_id) === Number(inspected.id);
-  const cPrompt = String((ownClarify ? inspected.clarify?.question : '') || det?.clarify?.question || fullNeed || fullWhy || '').trim();
-  const hasClarify = !archivedRev && isNeeds && !hasPendingApr && ownClarify && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
+  const srClarify = (!archivedRev && isNeeds && !hasPendingApr && !isNeedsError(inspected)) ? [ownClarify ? inspected.clarify : null, det?.clarify].find(c => hasStructuredReviewFields(c) && (!(Number(c?.task_id) > 0) || Number(c.task_id) === Number(inspected.id))) : null;
+  const cPrompt = String(srClarify?.question || (ownClarify ? inspected.clarify?.question : '') || det?.clarify?.question || fullNeed || fullWhy || '').trim();
+  const hasClarify = Boolean(srClarify) || (!archivedRev && isNeeds && !hasPendingApr && ownClarify && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt));
   const cWhy = (isNeeds || archivedRev) ? stripB(fullWhy) : fullWhy, cNeed = (isNeeds || archivedRev) ? stripB(fullNeed) : fullNeed;
   const showWhy = archivedRev ? (cWhy && !isDupW(cWhy, [fullOutcome]) ? cWhy : '') : (isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '');
   const showNeed = archivedRev ? (cNeed && !isDupW(cNeed, [showWhy, fullOutcome]) ? cNeed : '') : (isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '');
@@ -430,13 +434,13 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const revSwitcherHtml = revState.history.length > 1 ? `<div class="rev-bar" role="group" aria-label="Outcome revisions">${revState.history.map(r => { const isL = r.is_current || r.rev === revState.latest?.rev, on = !revState.showAll && revState.selectedRev === r.rev; return `<button type="button" class="rev-pill${on ? ' on' : ''}" aria-pressed="${on}" onclick="selectOutcomeRev(${inspected.id},${r.rev})">${esc(isL ? 'Latest' : `v${r.rev}`)}</button>`; }).join('')}<button type="button" class="rev-pill${revState.showAll ? ' on' : ''}" aria-pressed="${revState.showAll}" onclick="selectOutcomeRev(${inspected.id},'all')">All (${revState.history.length})</button></div>` : '';
   const newUpdateBarHtml = revState.hasNewer && revState.latest ? `<div class="rev-update-bar"><span class="rev-update-lead"><i class="rev-update-dot" aria-hidden="true"></i><span>New update available</span></span><button type="button" class="rev-latest-btn" onclick="selectOutcomeRev(${inspected.id},${revState.latest.rev})">View latest</button></div>` : '';
-  const ownInlineDec = inlineDecision && Number(inlineDecision.id) === Number(inspected.id) && (!(Number(inlineDecision.clarify?.task_id) > 0) || Number(inlineDecision.clarify.task_id) === Number(inspected.id)) ? inlineDecision : null;
-  const inlineDecHtml = ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc) : '';
+  const ownInlineDec = !srClarify && inlineDecision && Number(inlineDecision.id) === Number(inspected.id) && (!(Number(inlineDecision.clarify?.task_id) > 0) || Number(inlineDecision.clarify.task_id) === Number(inspected.id)) ? inlineDecision : null;
+  const inlineDecHtml = srClarify ? structuredReviewHtml({ task: inspected, clarify: srClarify, esc }) : (ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc) : '');
   const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
-  const jumpDecisionHtml = ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '';
+  const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
   const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for v${archivedRev.rev}.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`)) : '');
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for v${archivedRev.rev}.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`)) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
   const bodyHtml = revState.showAll
