@@ -41,6 +41,7 @@ final class IdeStore: ObservableObject {
         })
     }
     @Published var inspectedSubagent: SubagentItem? = nil
+    var inspectedSubagentParentTaskId: Int = 0
     @Published var subagentLog: [ChatEntry] = []
     @Published var loadingSubagent = false
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
@@ -1115,7 +1116,7 @@ final class IdeStore: ObservableObject {
 
     func resetRemoteChat(keepCached tid: Int? = nil) {
         if let prev = rawTarget, !rawRows.isEmpty { cacheLog(prev, rawRows, hasOlder: hasOlder) }
-        rawLocalActive = false; rawLocalOffset = 0; rawLocalRows = []; serverOverlayRows = []; serverOverlayAfter = 0; remoteSubagents = []; queuedMessages = []; inspectedSubagent = nil; subagentLog = []; loadingSubagent = false
+        rawLocalActive = false; rawLocalOffset = 0; rawLocalRows = []; serverOverlayRows = []; serverOverlayAfter = 0; remoteSubagents = []; queuedMessages = []; inspectedSubagent = nil; inspectedSubagentParentTaskId = 0; subagentLog = []; loadingSubagent = false
         hasOlder = false; loadingOlder = false; loadingChat = false; chatError = ""; latestRowId = 0; direct = false; loadedTask = nil; activeOutcomeTaskId = nil
         if let tid, focusLogId == 0, let cached = logCache[tid], !cached.isEmpty {
             rawRows = cached; rawTarget = tid; rawActive = true

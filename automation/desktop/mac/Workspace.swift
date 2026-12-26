@@ -649,7 +649,7 @@ struct SubagentsBar: View {
                                 if !sub.liveLine.isEmpty { Text(sub.liveLine).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
                             }
                             Spacer(minLength: 6)
-                            Button(sub.kind == "child_task" ? "Open ›" : "History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
+                            Button("History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
                         }.padding(.horizontal, 14).padding(.vertical, 10)
                     }
                 }

@@ -1,5 +1,46 @@
 import SwiftUI
 
+struct CalmRailProjectSummary: Identifiable, Equatable {
+    var id: String { slug.isEmpty ? "_general" : slug }
+    let slug, label: String
+    let totalCount, waitingCount, activeCount: Int
+    let latestUpdated: Int64
+    let focusTaskId: Int?
+}
+
+struct CalmRailAgentSession: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let harness: String
+    let projectSlug: String
+    let representative: TaskItem
+    let tasks: [TaskItem]
+    let waitingCount: Int
+    let workingCount: Int
+    let activeCount: Int
+    let doneCount: Int
+    let unreadDoneCount: Int
+    let hasError: Bool
+    let hasView: Bool
+    let latestUpdated: Int64
+}
+
+struct CalmRailViewEntry: Identifiable, Equatable {
+    let id, title, meta, body: String
+    let updated: Int64
+}
+
+struct CalmRailViewCollection: Identifiable, Equatable {
+    let id, label, kbTab: String
+    let items: [CalmRailViewEntry]
+    var count: Int { items.count }
+}
+
+struct CalmRailRowMeta: Equatable {
+    let title, rightText: String
+    let isException, isAlert: Bool
+}
+
 struct CalmRailProjectLead: Equatable {
     let slug: String
     let label: String
@@ -144,6 +185,23 @@ extension CalmRailModel {
 }
 
 extension IdeStore {
+    var openOwnerTasks: [TaskItem] {
+        let rank: (TaskItem) -> Int = { $0.status == "working" ? 0 : ($0.status == "open" ? 1 : ($0.status == "waiting_on" ? 2 : 3)) }
+        return tasks.filter { $0.isOwnerTask && !["done", "dropped"].contains($0.status) }.sorted { a, b in
+            let (ra, rb) = (rank(a), rank(b)); if ra != rb { return ra < rb }
+            let (da, db) = (a.dueAt > 0 ? a.dueAt : Int64.max, b.dueAt > 0 ? b.dueAt : Int64.max); return da != db ? da < db : a.id > b.id
+        }
+    }
+    func completeOwnerTask(_ item: TaskItem) {
+        let ts = max(now, Int64(Date().timeIntervalSince1970 * 1000))
+        if let i = tasks.firstIndex(where: { $0.id == item.id }) { tasks[i].status = "done"; tasks[i].reviewedAt = ts; tasks[i].updated = ts }
+        Task { if await api("POST", "/api/tasks/\(item.id)/complete", body: ["outcome": "Completed by owner"]) != nil { flash("Completed “\(item.title)”") }; refreshState() }
+    }
+    func addOwnerTask(_ rawTitle: String, estimatedMins: Int = 0) {
+        let clean = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty else { return }
+        var body: [String: Any] = ["title": clean, "assignee": "owner"]; if estimatedMins > 0 { body["estimated_mins"] = estimatedMins }
+        Task { if await api("POST", "/api/tasks", body: body) != nil { flash("Added “\(clean)”") }; refreshState() }
+    }
     @discardableResult
     nonisolated static func reconcileLogDelivery(_ rows: inout [[String: Any]], deliveryState: [String: Any]) -> Bool {
         let queuedFromAt = (deliveryState["queued_from_at"] as? NSNumber)?.int64Value ?? 0

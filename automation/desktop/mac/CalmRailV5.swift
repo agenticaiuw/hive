@@ -10,47 +10,6 @@ enum CalmRailAgentTab: Equatable {
     case tasks, subagents, liveApp, logs
 }
 
-struct CalmRailProjectSummary: Identifiable, Equatable {
-    var id: String { slug.isEmpty ? "_general" : slug }
-    let slug, label: String
-    let totalCount, waitingCount, activeCount: Int
-    let latestUpdated: Int64
-    let focusTaskId: Int?
-}
-
-struct CalmRailAgentSession: Identifiable, Equatable {
-    let id: String
-    let title: String
-    let harness: String
-    let projectSlug: String
-    let representative: TaskItem
-    let tasks: [TaskItem]
-    let waitingCount: Int
-    let workingCount: Int
-    let activeCount: Int
-    let doneCount: Int
-    let unreadDoneCount: Int
-    let hasError: Bool
-    let hasView: Bool
-    let latestUpdated: Int64
-}
-
-struct CalmRailViewEntry: Identifiable, Equatable {
-    let id, title, meta, body: String
-    let updated: Int64
-}
-
-struct CalmRailViewCollection: Identifiable, Equatable {
-    let id, label, kbTab: String
-    let items: [CalmRailViewEntry]
-    var count: Int { items.count }
-}
-
-struct CalmRailRowMeta: Equatable {
-    let title, rightText: String
-    let isException, isAlert: Bool
-}
-
 @MainActor enum CalmRailModel {
     static let readableColumnMaxWidth: CGFloat = 740
 
@@ -211,23 +170,6 @@ struct CalmRailRowMeta: Equatable {
 }
 
 extension IdeStore {
-    var openOwnerTasks: [TaskItem] {
-        let rank: (TaskItem) -> Int = { $0.status == "working" ? 0 : ($0.status == "open" ? 1 : ($0.status == "waiting_on" ? 2 : 3)) }
-        return tasks.filter { $0.isOwnerTask && !["done", "dropped"].contains($0.status) }.sorted { a, b in
-            let (ra, rb) = (rank(a), rank(b)); if ra != rb { return ra < rb }
-            let (da, db) = (a.dueAt > 0 ? a.dueAt : Int64.max, b.dueAt > 0 ? b.dueAt : Int64.max); return da != db ? da < db : a.id > b.id
-        }
-    }
-    func completeOwnerTask(_ item: TaskItem) {
-        let ts = max(now, Int64(Date().timeIntervalSince1970 * 1000))
-        if let i = tasks.firstIndex(where: { $0.id == item.id }) { tasks[i].status = "done"; tasks[i].reviewedAt = ts; tasks[i].updated = ts }
-        Task { if await api("POST", "/api/tasks/\(item.id)/complete", body: ["outcome": "Completed by owner"]) != nil { flash("Completed “\(item.title)”") }; refreshState() }
-    }
-    func addOwnerTask(_ rawTitle: String, estimatedMins: Int = 0) {
-        let clean = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty else { return }
-        var body: [String: Any] = ["title": clean, "assignee": "owner"]; if estimatedMins > 0 { body["estimated_mins"] = estimatedMins }
-        Task { if await api("POST", "/api/tasks", body: body) != nil { flash("Added “\(clean)”") }; refreshState() }
-    }
     @discardableResult func transferSession(_ task: TaskItem) async -> Bool {
         guard task.id > 0 else { return false }
         let dir = CalmRailModel.transferDirection(for: task)
@@ -317,7 +259,7 @@ struct CalmRailV5RootView: View {
     }
 
     private func openProject(_ slug: String) {
-        closeTaskOverlay()
+        closeTaskOverlay(restoreSession: false)
         projQuery = ""
         s.inspectedSubagent = nil
         let canon = CalmRailModel.canonicalProjectSlug(slug, projects: s.projects)
@@ -339,7 +281,7 @@ struct CalmRailV5RootView: View {
     }
 
     private func openAgent(sessionKey: String, focusTaskId: Int, tab: CalmRailAgentTab = .tasks, inspectSub: SubagentItem? = nil) {
-        closeTaskOverlay()
+        closeTaskOverlay(restoreSession: false)
         route = .agent(sessionKey, focusTaskId)
         agentTab = tab
         agentTaskFilter = "all"
@@ -348,7 +290,7 @@ struct CalmRailV5RootView: View {
         s.activeOutcomeTaskId = nil
         s.sessionTab = (tab == .logs ? .activity : (tab == .liveApp ? .workspace : .tasks))
         s.refreshChat()
-        if let inspectSub { s.openSubagentHistory(inspectSub) }
+        if let inspectSub { s.openSubagentHistory(inspectSub, parentTaskId: focusTaskId) }
     }
 
     private func openTask(_ id: Int) {
@@ -370,7 +312,30 @@ struct CalmRailV5RootView: View {
         markOpenedTaskReadIfNeeded(id)
     }
 
-    private func closeTaskOverlay() {
+    private func restoreUnderlyingSessionIfNeeded() {
+        switch route {
+        case .project(let sl) where CalmRailModel.isNamedProject(sl):
+            guard let rep = CalmRailModel.buildProjectLead(slug: sl, allTasks: s.allTasks, projects: s.projects).leadAgent?.representative else { return }
+            let cur = s.task
+            let sameAgent = cur != nil && !cur!.isOwnerTask && (cur!.id == rep.id || (rep.agentId > 0 && cur!.agentId == rep.agentId))
+            if !sameAgent {
+                s.open(task: rep.id)
+                s.activeOutcomeTaskId = nil
+                s.sessionTab = (agentTab == .logs ? .activity : (agentTab == .liveApp ? .workspace : .tasks))
+            }
+        case .agent(let key, let fid):
+            let cur = s.task
+            if cur == nil || cur!.isOwnerTask || cur!.groupKey != key {
+                s.open(task: fid)
+                s.activeOutcomeTaskId = nil
+                s.sessionTab = (agentTab == .logs ? .activity : (agentTab == .liveApp ? .workspace : .tasks))
+            }
+        default:
+            break
+        }
+    }
+
+    private func closeTaskOverlay(restoreSession: Bool = true) {
         guard let prevId = overlayTaskId else { return }
         if markedReadVisitTaskId == prevId { markedReadVisitTaskId = nil }
         if let prev = s.allTasks.first(where: { $0.id == prevId }), IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
@@ -379,9 +344,12 @@ struct CalmRailV5RootView: View {
         overlayTaskId = nil
         overlayShowLiveApp = false
         s.activeOutcomeTaskId = nil
+        if restoreSession && s.inspectedSubagent == nil {
+            restoreUnderlyingSessionIfNeeded()
+        }
     }
 
-    private func openHome() { closeTaskOverlay(); route = .home; s.inspectedSubagent = nil; s.openHive() }
+    private func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
     private func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules].contains(s.page) { s.page = .agents } }
     private func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; pendingQuote = (focusToken, t) }
     private func addElement(_ r: WorkspaceElementRef) { focusToken += 1; pendingElement = (focusToken, r) }
@@ -448,7 +416,7 @@ struct CalmRailV5RootView: View {
                     pendingAttachments: $pendingAttachments,
                     focusToken: focusToken,
                     keptUnread: keepUnreadIds.contains(tid),
-                    onClose: closeTaskOverlay,
+                    onClose: { closeTaskOverlay() },
                     onQuote: addQuote,
                     onPickElement: addElement,
                     onDropFile: addAttach,
@@ -494,7 +462,7 @@ struct CalmRailV5RootView: View {
         }
         .onChange(of: s.inspectedSubagent?.id) { _, nextId in
             if nextId != nil && overlayTaskId != nil {
-                closeTaskOverlay()
+                closeTaskOverlay(restoreSession: false)
                 agentTab = .subagents
             }
         }
@@ -1024,9 +992,10 @@ struct CalmRailV5RootView: View {
                 if let item {
                     HStack(spacing: 2) {
                         tabButton("Tasks", on: agentTab == .tasks) { agentTab = .tasks; s.sessionTab = .tasks; s.inspectedSubagent = nil }
-                        if !sortedSubs.isEmpty {
+                        if !sortedSubs.isEmpty || agentTab == .subagents {
                             tabButton(activeSubs.isEmpty ? "Subagents (\(sortedSubs.count))" : "Subagents (\(activeSubs.count) active)", on: agentTab == .subagents) {
                                 agentTab = .subagents
+                                s.inspectedSubagent = nil
                             }
                         }
                         if liveTask != nil {
@@ -1073,6 +1042,8 @@ struct CalmRailV5RootView: View {
                     if let rawSub = s.inspectedSubagent {
                         let sub = sortedSubs.first(where: { $0.id == rawSub.id }) ?? rawSub
                         let isErr = sub.status == "error" || sub.status == "failed"
+                        let isWait = !isErr && sub.status == "needs"
+                        let modelMeta = [sub.model, sub.effort].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: ", ")
                         VStack(spacing: 0) {
                             HStack(spacing: 10) {
                                 Button { s.inspectedSubagent = nil } label: {
@@ -1085,6 +1056,8 @@ struct CalmRailV5RootView: View {
                                 if sub.isWorking { Spinner() }
                                 Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                                 if isErr { Tag(text: "Error", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
+                                else if isWait { Tag(text: "Waiting", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
+                                if !modelMeta.isEmpty { Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize() }
                                 Spacer(minLength: 8)
                                 Button { s.refreshInspectedSubagent() } label: {
                                     HStack(spacing: 5) {
@@ -1113,7 +1086,7 @@ struct CalmRailV5RootView: View {
                                 }
                                 ForEach(Array(sortedSubs.enumerated()), id: \.element.id) { idx, sub in
                                     if idx > 0 { Hair() }
-                                    subagentRow(sub) { s.openSubagentHistory(sub) }
+                                    subagentRow(sub) { s.openSubagentHistory(sub, parentTaskId: item.id) }
                                 }
                             }
                         }
@@ -1141,7 +1114,7 @@ struct CalmRailV5RootView: View {
                                 Card {
                                     ForEach(Array(activeSubs.enumerated()), id: \.element.id) { idx, sub in
                                         if idx > 0 { Hair() }
-                                        subagentRow(sub) { agentTab = .subagents; s.openSubagentHistory(sub) }
+                                        subagentRow(sub) { agentTab = .subagents; s.openSubagentHistory(sub, parentTaskId: item.id) }
                                     }
                                 }
                             }
@@ -1217,7 +1190,7 @@ struct CalmRailV5RootView: View {
                                 Card {
                                     ForEach(Array(sortedSubs.prefix(5).enumerated()), id: \.element.id) { idx, sub in
                                         if idx > 0 { Hair() }
-                                        subagentRow(sub) { agentTab = .subagents; s.openSubagentHistory(sub) }
+                                        subagentRow(sub) { agentTab = .subagents; s.openSubagentHistory(sub, parentTaskId: item.id) }
                                     }
                                 }
                                 if sortedSubs.count > 5 {
@@ -1262,20 +1235,21 @@ struct CalmRailV5RootView: View {
 
     private func subagentRow(_ sub: SubagentItem, tap: @escaping () -> Void) -> some View {
         let isErr = sub.status == "error" || sub.status == "failed"
-        let rightText = isErr ? "Error" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done"))
+        let isWait = !isErr && sub.status == "needs"
+        let rightText = isErr ? "Error" : (isWait ? "Waiting" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))
         let modelMeta = [sub.model, sub.effort].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: ", ")
         return Button(action: tap) {
             HStack(spacing: 10) {
                 if sub.isWorking { Spinner() }
-                else { Circle().fill(isErr ? Ink.alert : Ink.strong).frame(width: 6, height: 6) }
+                else { Circle().fill(isErr ? Ink.alert : (isWait ? Ink.honey : Ink.strong)).frame(width: 6, height: 6) }
                 Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 if !modelMeta.isEmpty {
                     Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
                 }
-                if isErr {
-                    Text(rightText).font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
+                if isErr || isWait {
+                    Text(rightText).font(Ink.metaFont(.medium)).foregroundStyle(isErr ? Ink.alert : Ink.honey)
                         .padding(.horizontal, 8).frame(height: 22)
-                        .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
+                        .background(isErr ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
                 } else {
                     Text(rightText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(sub.isWorking ? Ink.honey : Ink.faint).lineLimit(1).fixedSize()
                 }

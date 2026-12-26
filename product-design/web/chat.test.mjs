@@ -393,4 +393,17 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   assert.ok(html.includes('Your tasks') && html.includes('Approve App Store metadata'));
   assert.ok(html.includes('v5-task-modal') && html.includes('Verified outcome') && html.includes('Live App'));
   assert.ok(html.includes('Ship core API'));
+
+  // #3288 Inspecting child_task subagent (even via deep link before live subagents finish loading) stays in Subagents inspector
+  const subDeepHtml = renderCalmRailShellHtml({
+    state,
+    ui: { route: 'agent', projectSlug: 'demo-app', agentTab: 'subagents', openSubId: 'task-903' },
+    projects: derivedProjs,
+    views: derivedViews,
+    market: [],
+    agentSubagents: [],
+    openSubTranscript: { loading: false, name: 'Explicit subagent', html: '<div class="msg">Scanning files</div>' },
+    esc,
+  });
+  assert.ok(subDeepHtml.includes('data-v5-sub-back="1"') && subDeepHtml.includes('Explicit subagent') && subDeepHtml.includes('Scanning files'), 'deep-linked child_task subagent must stay inside Subagents inspector');
 });

@@ -427,7 +427,7 @@ export function renderCalmRailShellHtml({
       const agentTasks = agent.tasks.filter(t => t.assignee !== 'owner');
       const tx = sessionTransferMeta(agent.rep), sortedSubs = namedSlug && leadInfo ? leadInfo.secondarySubagents : sortSessionSubagents(agentSubagents), runningSubs = sortedSubs.filter(isSubWorking);
       const tabItems = [['tasks', 'Tasks']];
-      if (sortedSubs.length > 0) tabItems.push(['subagents', `Subagents (${sortedSubs.length})`]);
+      if (sortedSubs.length > 0 || (ui.agentTab === 'subagents' && Boolean(ui.openSubId))) tabItems.push(['subagents', sortedSubs.length ? `Subagents (${sortedSubs.length})` : 'Subagents']);
       if (agent.liveTask) tabItems.push(['live', 'Live App']);
       tabItems.push(['logs', 'Logs']);
       const aTab = tabItems.some(([id]) => id === ui.agentTab) ? ui.agentTab : 'tasks';
@@ -438,12 +438,13 @@ export function renderCalmRailShellHtml({
       const subRow = s => {
         const meta = [s.model, s.effort].map(x => String(x || '').trim()).filter(Boolean).join(', ');
         const metaHtml = meta ? `<span class="v5-meta">${esc(meta)}</span>` : '';
-        const stHtml = isSubWorking(s) ? '<span class="v5-meta">Running</span>' : (isSubError(s) ? '<span class="v5-exc alert">Error</span>' : `<span class="v5-meta">${esc(agoS(now, s.updated) || 'Done')}</span>`);
+        const isWait = !isSubError(s) && s?.status === 'needs';
+        const stHtml = isSubWorking(s) ? '<span class="v5-meta">Running</span>' : (isSubError(s) ? '<span class="v5-exc alert">Error</span>' : (isWait ? '<span class="v5-exc">Waiting</span>' : `<span class="v5-meta">${esc(agoS(now, s.updated) || 'Done')}</span>`));
         return v5Row(
           s.name || 'Subagent',
           `${metaHtml}${stHtml}`,
           `data-v5-sub-id="${esc(s.id)}"`, esc, 'v5-srow',
-          isSubWorking(s) ? '<i class="spin" aria-hidden="true"></i>' : `<span class="v5-dot${isSubError(s) ? ' alert' : ''}"></span>`,
+          isSubWorking(s) ? '<i class="spin" aria-hidden="true"></i>' : `<span class="v5-dot${isSubError(s) ? ' alert' : (isWait ? ' cobalt' : '')}"></span>`,
           subTip(s)
         );
       };
@@ -784,7 +785,6 @@ export function createCalmRailV5Controller(deps) {
     if (!k) return;
     const subs = getMergedSubs(a);
     const s = typeof idOrIdx === 'number' ? subs[idOrIdx] : subs.find(x => String(x.id) === String(idOrIdx) || String(x.name || '').toLowerCase() === String(idOrIdx || '').toLowerCase());
-    if (s?.kind === 'child_task' && Number(s.task_id) > 0) return openTaskOverlay(s.task_id);
     const sid = s?.id || (typeof idOrIdx === 'string' ? idOrIdx : '');
     if (!sid) return openAgent(k, rid, 'subagents');
     openAgent(k, rid, 'subagents', sid);

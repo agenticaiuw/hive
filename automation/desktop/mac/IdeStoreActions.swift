@@ -881,7 +881,12 @@ extension IdeStore {
         if !rows.contains(where: { ["agent", "worker"].contains(($0["who"] as? String) ?? "") }) && !sub.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { rows.append(["id": (rows.last?["id"] as? Int ?? rows.count) + 1, "who": "agent", "text": sub.summary]) }
         return rows
     }
+    nonisolated static func shouldFetchLocalSubagent(_ sub: SubagentItem) -> Bool {
+        sub.kind != "child_task" && sub.kind != "project_subagent"
+            && !sub.id.hasPrefix("task-") && !sub.id.hasPrefix("task:") && !sub.id.hasPrefix("agent-")
+    }
     private func fetchLocalSubagent(_ sub: SubagentItem, tid: Int) async -> (String, [[String: Any]]) {
+        guard Self.shouldFetchLocalSubagent(sub) else { return (sub.prompt, []) }
         let sib = task.flatMap { cur in cur.agentName.contains(":") ? cur : (cur.agentId > 0 ? tasks.first(where: { $0.agentId == cur.agentId && $0.agentName.contains(":") }) : nil) }
         let pAgent = (sib?.agentName.contains(":") == true ? sib?.agentName : nil) ?? "\((task?.agentKind.isEmpty == false ? task?.agentKind : task?.provider) ?? ""):"
         let bin = Self.hiveBin
@@ -892,11 +897,11 @@ extension IdeStore {
             return (r.prompt, (obj?["found"] as? Bool == true ? obj?["rows"] as? [[String: Any]] : nil) ?? [])
         }.value
     }
-    func openSubagentHistory(_ sub: SubagentItem) {
-        if sub.kind == "child_task" && sub.taskId > 0 { open(task: sub.taskId); return }
-        guard let tid = selectedChat, tid > 0 else { return }
+    func openSubagentHistory(_ sub: SubagentItem, parentTaskId: Int? = nil) {
+        let tid = (parentTaskId ?? 0) > 0 ? parentTaskId! : (selectedChat ?? sub.taskId)
+        guard tid > 0 else { return }
         let live = subagents.first(where: { $0.id == sub.id }) ?? sub
-        inspectedSubagent = live; subagentLog = []; loadingSubagent = true
+        inspectedSubagent = live; inspectedSubagentParentTaskId = tid; subagentLog = []; loadingSubagent = true
         Task {
             defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }
             let local = await fetchLocalSubagent(live, tid: tid)
@@ -912,7 +917,8 @@ extension IdeStore {
         }
     }
     func refreshInspectedSubagent() {
-        guard let sub = inspectedSubagent, sub.kind != "child_task", let tid = selectedChat, tid > 0 else { return }
+        let tid = inspectedSubagentParentTaskId > 0 ? inspectedSubagentParentTaskId : (selectedChat ?? 0)
+        guard let sub = inspectedSubagent, tid > 0 else { return }
         let live = subagents.first(where: { $0.id == sub.id }) ?? sub
         if live != sub { inspectedSubagent = live }
         Task {

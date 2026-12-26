@@ -375,20 +375,33 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
     if sub_id.is_empty() || sub_id.contains(['/', '\\']) || sub_id.contains("..") { return Res::err(400, "Invalid subagent ID."); }
     let Some(task) = hive.db.get("select t.*, coalesce(a.kind,'') as agent_kind, coalesce(a.name,'') as agent_name, coalesce(a.thread,'') as agent_thread from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     if let Some(said) = sub_id.strip_prefix("agent-").and_then(|n| n.parse::<i64>().ok()) {
-        return Res::json(&json!({"id":sub_id,"agent_id":said,"log":crate::hive::project_lead::agent_subagent_logs(hive, said)}));
+        let name = hive.db.get("select coalesce(nullif(trim(session_title),''), coalesce((select title from tasks where agent_id=?1 and status!='dropped' order by id asc limit 1),'')) as name from agents where id=?1", args!(said)).map(|r| s(&r["name"])).unwrap_or_default();
+        return Res::json(&json!({"id":sub_id,"agent_id":said,"subagent":{"id":sub_id,"kind":"project_subagent","agent_id":said,"name":name},"log":crate::hive::project_lead::agent_subagent_logs(hive, said)}));
     }
     if let Some(cid) = sub_id.strip_prefix("task-").or_else(|| sub_id.strip_prefix("task:")).and_then(|n| n.parse::<i64>().ok()) {
-        let mut rows = hive.db.all("select * from log where task_id=? and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid));
+        let parent_aid = task["agent_id"].as_i64().unwrap_or(0);
+        let ct = hive.db.get("select t.id, t.agent_id, t.title, t.quote, t.at, t.updated, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(t.outcome,'') as outcome, coalesce(a.status,'') as agent_status, coalesce(r.text,'') as req_text from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(cid));
+        let caid = ct.as_ref().and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
+        let mut rows = if caid > 0 && caid != parent_aid {
+            hive.db.all("select * from log where (task_id=?1 or agent_id=?2 or task_id in (select id from tasks where agent_id=?2 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid, caid))
+        } else {
+            hive.db.all("select * from log where task_id=? and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid))
+        };
         for r in &mut rows { hive_protocol::compact_log_row(r); }
-        if let Some(ct) = hive.db.get("select t.quote, t.at, t.updated, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(t.outcome,'') as outcome, coalesce(r.text,'') as req_text from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(cid)) {
-            if !rows.iter().any(|r| s(&r["who"]) == "owner") { let p = if s(&ct["req_text"]).len() > s(&ct["quote"]).len() { s(&ct["req_text"]) } else { s(&ct["quote"]) }; if !p.trim().is_empty() { rows.insert(0, json!({"id": 0, "at": ct["at"], "task_id": cid, "who": "owner", "text": p})); } }
+        let mut sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid});
+        if let Some(ct) = ct {
+            let p = if s(&ct["req_text"]).len() > s(&ct["quote"]).len() { s(&ct["req_text"]) } else { s(&ct["quote"]) };
+            if !rows.iter().any(|r| s(&r["who"]) == "owner") && !p.trim().is_empty() { rows.insert(0, json!({"id": 0, "at": ct["at"], "task_id": cid, "who": "owner", "text": p})); }
             if !rows.iter().any(|r| matches!(s(&r["who"]).as_str(), "agent" | "done" | "needs you" | "hive")) {
                 let (w, n, o) = (s(&ct["why"]), s(&ct["need"]), s(&ct["outcome"]));
                 let msg = if !w.trim().is_empty() && !n.trim().is_empty() { format!("{} Needs: {}", w.trim(), n.trim()) } else if !o.trim().is_empty() { o } else if !w.trim().is_empty() { w } else { n };
                 if !msg.trim().is_empty() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "at": ct["updated"].as_i64().or_else(|| ct["at"].as_i64()).unwrap_or_else(now), "task_id": cid, "who": if !s(&ct["why"]).trim().is_empty() { "needs you" } else { "agent" }, "text": msg.trim()})); }
             }
+            let is_err = ops::is_needs_error_row(&ct);
+            let raw_st = if s(&ct["status"]) == "working" && s(&ct["agent_status"]) == "idle" { "idle".to_string() } else { s(&ct["status"]) };
+            sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ct["title"]),"status":if is_err { "error".into() } else { raw_st },"prompt":p,"summary":ops::summary_text(&s(&ct["outcome"]))});
         }
-        return Res::json(&json!({"id":sub_id,"task_id":cid,"log":rows}));
+        return Res::json(&json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows}));
     }
     let ((kind, thread), working, aid) = (task_session_kind_thread(&task), s(&task["status"]) == "working", task["agent_id"].as_i64().unwrap_or(0));
     let sub_logs = hive.db.all("select * from log where who='subagent' and (task_id=?1 or (?2>0 and task_id in (select id from tasks where agent_id=?2))) order by id limit 500", args!(tid, aid));
@@ -755,6 +768,27 @@ mod tests {
         assert_eq!(handle_task_progress(&hive, t_m1, &json!({"who":"agent","text":"Multi wrap-up","progress":"Clobber A"})).status, 200);
         assert_eq!(handle_task_progress(&hive, t_m2, &json!({"who":"agent","text":"Multi wrap-up","progress":"Clobber B"})).status, 200);
         assert_eq!((s(&hive.db.get("select progress from tasks where id=?", args!(t_m1)).unwrap()["progress"]).as_str(), s(&hive.db.get("select progress from tasks where id=?", args!(t_m2)).unwrap()["progress"]).as_str()), ("Keep A", "Keep B"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn child_task_subagent_history_includes_dedicated_agent_checklist_logs() {
+        let dir = std::env::temp_dir().join(format!("hive-sub-hist-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let hive = crate::hive::Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into());
+        let parent = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated,mode) values(0,'demo','Lead','Lead','working',10,1,1,'direct')", &[]);
+        let sub_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('agy','CSS worker','subagent','working',0,1,1)", &[]);
+        let child = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated,mode) values(0,'demo','Check CSS','Check CSS','working',?,2,2,'direct')", args!(sub_aid));
+        let sub_ck = hive.db.run("insert into tasks(request_id,project,title,status,agent_id,mode,at,updated) values(0,'demo','Inspect CSS step','done',?,'checklist',3,3)", args!(sub_aid));
+        hive.log(sub_aid, child, 0, "agent", "Scanning stylesheet rules.");
+        hive.log(sub_aid, sub_ck, 0, "done", "Finished CSS audit step.");
+        hive.log(10, parent, 0, "agent", "Parent-only log must not leak.");
+        let res = subagent_history(&hive, parent, &format!("task-{child}"));
+        assert_eq!(res.status, 200);
+        let body: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!((body["subagent"]["kind"].as_str(), body["subagent"]["task_id"].as_i64(), body["subagent"]["name"].as_str()), (Some("child_task"), Some(child), Some("Check CSS")));
+        let rows = body["log"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["text"] == "Scanning stylesheet rules.") && rows.iter().any(|r| r["text"] == "Finished CSS audit step.") && !rows.iter().any(|r| r["text"] == "Parent-only log must not leak."));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
