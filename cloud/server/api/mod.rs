@@ -304,9 +304,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["panels.js"]) => {
             return cached_asset("text/javascript", include_str!("../../../product-design/web/panels.js").as_bytes(), "no-cache")
         }
-        ("GET", ["focus.js"]) => {
-            return cached_asset("text/javascript", include_str!("../../../product-design/web/focus.js").as_bytes(), "no-cache")
-        }
         ("GET", ["app.css"]) => {
             return cached_asset("text/css; charset=utf-8", include_str!("../../../product-design/web/app.css").as_bytes(), "no-cache")
         }

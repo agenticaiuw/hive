@@ -68,6 +68,7 @@ fn tools() -> Vec<Value> {
         tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project"),"memory_review":s("Only to reconcile a local note. Give its existing rule ID or fact if it contains no standing instruction."),"session":s("Conversation id")}), &[]),
         tool("memory", "Use add_rule for preferences and confirm the ID before local memory. Proactively synthesize, upsert, search & actively acknowledge durable, high-signal facts about the owner (`save_profile` with clean topical snake_case keys and optional free-form topic `category` — NEVER spam micro-rows, secrets, or one-off trivia), people (`save_contact`), and verified site workflows (`save_playbook`). Call `ack` with `ids` ONLY when a memory genuinely shaped your decision (helpful=true|false). Always pass `source` and brief `context` when saving.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|restore|delete"),"kind":s("profile|contact|playbook"),"category":s("Optional free-form topic tag"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"ids":{"type":"array","items":{"type":"integer"},"description":"Memory IDs actively used/acknowledged"},"helpful":{"type":"boolean","description":"Whether the acknowledged memory helped (true) or misled/was stale (false)"},"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"source":s("Where this info came from"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"]),
         tool("objects", "Generalized structured JSON collections in Hive Knowledge Base (reuse canonical kinds like person_profile/life_timeline/relationships/behavioral_model/code_audit — NEVER invent ad-hoc per-subagent kinds like atlas_* or task ledgers) and privacy-scrubbed core feedback (action='feedback').", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("Id"),"kind":s("Kind slug"),"scope":s("Scope"),"status":s("Status"),"title":s("Title"),"query":s("Query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object"},"when":{"type":"object"},"check_cmd":s("Command"),"view_html":s("HTML view"),"category":s("bug|ux|gap|perf|harness"),"component":s("Component"),"detail":s("Details")}), &["action"]),
+        tool("set_project_workspace", "Create or attach a real project workspace folder for this session (e.g. when building a new standalone project from an ephemeral scratch/unassigned conversation) so all tasks in this session get their own real Project instead of General.", json!({"path":s("Absolute folder path for the project workspace (e.g. ~/my-app)"),"title":s("Optional human-friendly project title"),"slug":s("Optional project slug (auto-derived from path if omitted)"),"node":s("Optional host node kind (e.g. mac, vm, windows)"),"summary":s("Optional brief project summary"),"task":n("Optional task id (defaults to this session's active task)"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["path"]),
         tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
     ]
 }
@@ -246,6 +247,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                 msg.push('\n');
                 msg.push_str(hint);
             }
+            if project.is_empty() && !folder.is_empty() && hive_protocol::is_ephemeral_workspace_dir(&folder) { msg.push_str("\n[Project note: this session is in a temporary scratch folder, so it stays in General (never a 'scratch' project). If you are building a standalone project, create a dedicated folder (e.g. ~/<project-slug>) and call set_project_workspace(path, title, slug) so it gets its own Project.]"); }
             ok(msg)
         }
         "start_tasks" => {
@@ -625,6 +627,14 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             "feedback" => ok(format!("Logged feedback #{}.", hive("POST", "/api/feedback", Some(&json!({"category":text("category"),"summary":text("title"),"detail":text("detail"),"component":text("component")})))?["id"])),
             other => Err(format!("Unknown objects action '{other}' (use list|search|put|update|delete|feedback).")),
         },
+        "set_project_workspace" => {
+            let ((folder, project, sess_id, _), path) = (resolve_ctx(), text("path"));
+            if path.trim().is_empty() { return Err("Give a non-empty workspace folder `path`.".into()); }
+            let tid = a["task"].as_i64().filter(|&n| n > 0).or_else(|| load_panel(&folder, &project, &sess_id).ok().and_then(|p| p["tasks"][0]["id"].as_i64())).ok_or("No active Hive task found for this session; call add_tasks first or pass `task`.")?;
+            let node = { let n = text("node"); if n.trim().is_empty() { crate::os::KIND.to_string() } else { n } };
+            let r = hive("POST", &format!("/api/tasks/{tid}/workspace"), Some(&json!({"path": path, "title": text("title"), "slug": text("slug"), "node": node, "summary": text("summary")})))?;
+            ok(serde_json::to_string(&r).unwrap_or_else(|_| "Attached project workspace.".into()))
+        }
         "reinstall" => {
             let r = hive("POST", "/api/reinstall", Some(&json!({"pull": a["pull"].as_bool().unwrap_or(true)})))?;
             ok(r["text"].as_str().or(r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
@@ -1080,6 +1090,7 @@ mod tests {
                 "/api/feedback" => json!({"id":21}),
                 "/api/device/tools" => json!({"devices":[{"id":"b1","kind":"browser","name":"Safari on Mac","online":true}],"tools":[{"name":"browser_screenshot"}]}),
                 "/api/device/call" => json!({"ok":true,"text":"Captured Safari tab.","images":["data:image/png;base64,iVBORw0KGgo="]}),
+                "/api/tasks/12/workspace" => json!({"ok":true,"task_id":12,"project":"my-game","title":"My Game","path":"/Users/you/my-game"}),
                 "/api/reinstall" => json!({"ok":true,"text":"Verified workspace tests and built at abc123."}),
                 _ => return Err("Hive refused".into()),
             })
@@ -1089,7 +1100,7 @@ mod tests {
         let init = send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}}));
         assert!(init.to_string().contains("add_tasks") && init["result"]["capabilities"]["resources"].is_object());
         let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tlist.len(), 15);
+        assert_eq!(tlist.len(), 16);
         let schema = &tlist.iter().find(|t| t["name"] == "add_tasks").unwrap()["inputSchema"];
         assert_eq!((&schema["required"], &schema["properties"]["tasks"]["items"]["required"]), (&json!(["rules"]), &json!(["title", "estimated_mins"])));
         assert!(schema["properties"]["estimated_mins"]["description"].as_str().unwrap_or("").contains("Required"));
@@ -1131,6 +1142,8 @@ mod tests {
             (r["result"]["isError"] == true, r["result"]["content"][0]["text"].as_str().unwrap().to_string())
         };
         for dead in ["add_task", "end_task", "hand_off"] { assert!(tool(dead, json!({})).0, "legacy alias {dead} must be deleted"); }
+        assert!(tool("set_project_workspace", json!({"path":"/Users/you/my-game","title":"My Game","slug":"my-game"})).1.contains("my-game"));
+        assert!(tool("add_tasks", json!({"title":"Prototype board","quote":"prototype","folder":"/Users/you/.gemini/antigravity/brain/conv-1/scratch"})).1.contains("set_project_workspace"));
         assert!(tool("ui", json!({"action":"kit_guide"})).1.contains("hive.viz.graph"));
         assert!(!tool("ui", json!({"action":"task_view","task":12,"html":"<svg></svg><button>Go</button>"})).0);
         let batch_res = tool("add_tasks", json!({"tasks":[{"title":"A","quote":"do a"},{"title":"B","quote":"do b"}],

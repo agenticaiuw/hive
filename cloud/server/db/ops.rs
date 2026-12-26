@@ -82,8 +82,8 @@ pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &
 
 pub fn resolve_project(hive: &Hive, folder: &str, project: &str) -> String {
     let p = project.trim();
-    if !p.is_empty() { return p.to_string(); }
-    if folder.trim().is_empty() { return String::new(); }
+    if !(p.is_empty() || (p.eq_ignore_ascii_case("scratch") && hive_protocol::is_ephemeral_workspace_dir(folder))) { return p.to_string(); }
+    if folder.trim().is_empty() || hive_protocol::is_ephemeral_workspace_dir(folder) { return String::new(); }
     for row in hive.db.all("select slug, path from projects where path!=''", &[]) {
         if crate::db::folder_matches(folder, &s(&row["path"])) { return s(&row["slug"]); }
     }
@@ -519,7 +519,7 @@ pub fn sync_external_folder(hive: &Hive, task_id: i64, req_id: i64) {
     let (aid, proj) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["project"]).trim().to_string());
     if s(&row["mode"]) != "external" || proj.is_empty() { return; }
     let folder = hive.db.get("select context from requests where id=?", args!(req_id)).and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).map(|c| s(&c["folder"]).trim().trim_end_matches('/').to_string()).unwrap_or_default();
-    if folder.is_empty() { return; }
+    if folder.is_empty() || hive_protocol::is_ephemeral_workspace_dir(&folder) || proj.eq_ignore_ascii_case("scratch") { return; }
     let cur_p = hive.db.get("select path from projects where lower(slug)=lower(?)", args!(proj.clone())).map(|r| s(&r["path"])).unwrap_or_default();
     if cur_p.is_empty() || (folder.starts_with("/Users/") && cur_p.starts_with("/opt/")) { let _ = upsert_project_full(hive, Actor::orchestrator(), &proj, "", "", None, (Some(&folder), None)); }
     if aid > 0 { hive.db.run("update tasks set project=? where agent_id=? and project!=?", args!(proj, aid, proj)); }

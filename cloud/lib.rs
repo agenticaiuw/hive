@@ -157,8 +157,21 @@ pub fn canonical_folder(raw: &str) -> String {
     std::fs::canonicalize(t).map(|p| p.to_string_lossy().trim_end_matches(&['/', '\\'][..]).into()).unwrap_or_else(|_| t.into())
 }
 
+pub fn is_ephemeral_workspace_dir(folder: &str) -> bool {
+    let low = canonical_folder(folder).replace('\\', "/").trim().trim_end_matches('/').to_ascii_lowercase();
+    let segs: Vec<&str> = low.split('/').filter(|s| !s.is_empty()).collect();
+    let last = *segs.last().unwrap_or(&"");
+    low.is_empty() || low == "/" || matches!(low.as_str(), "/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+        || (segs.len() == 2 && matches!(segs[0], "users" | "home"))
+        || (segs.len() == 3 && matches!(segs[0], "users" | "home") && matches!(last, "desktop" | "downloads"))
+        || low.contains("/.gemini/antigravity/brain/") || low.contains("/.gemini/antigravity-cli/brain/")
+        || (last == "scratch" && (segs.iter().any(|s| matches!(*s, ".gemini" | ".claude" | ".codex" | ".cursor" | "brain" | "tmp" | "temp")) || low.starts_with("/tmp/") || low.starts_with("/private/tmp/") || low.starts_with("/var/tmp/")))
+}
+
 pub fn infer_project(folder: &str) -> String {
-    Path::new(&canonical_folder(folder)).file_name().and_then(|n| n.to_str())
+    let canon = canonical_folder(folder);
+    if is_ephemeral_workspace_dir(&canon) { return String::new(); }
+    Path::new(&canon).file_name().and_then(|n| n.to_str())
         .map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "/" && s != ".").unwrap_or_default()
 }
 
@@ -1456,4 +1469,16 @@ pub fn task_origin_label(source_node: &str) -> &'static str {
         return "Browser";
     }
     ""
+}
+
+#[cfg(test)]
+mod ephemeral_project_tests {
+    use super::{infer_project, is_ephemeral_workspace_dir};
+    #[test]
+    fn ephemeral_scratch_dirs_never_infer_project() {
+        for p in ["/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
+            assert!(is_ephemeral_workspace_dir(p) && infer_project(p).is_empty(), "expected ephemeral: {p}");
+        }
+        assert_eq!((infer_project("/Users/you/my-app"), infer_project("/tmp/demo-app")), ("my-app".into(), "demo-app".into()));
+    }
 }

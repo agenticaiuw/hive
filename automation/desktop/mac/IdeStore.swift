@@ -376,7 +376,6 @@ final class IdeStore: ObservableObject {
     @Published var tccScreen = true
     @Published var tccFda = false
     @Published var developerMode = false
-    @Published var focusLayout = true { didSet { defaults.set(focusLayout, forKey: "hive.focusLayout") } }
     @Published var autonomyMode = "standard"
     @Published var startingLocal = false
     @Published var localAgySignedIn = true; @Published var signingInLocalAgy = false; @Published var retryingExternalWakes = false
@@ -452,7 +451,6 @@ final class IdeStore: ObservableObject {
     init(defaults: UserDefaults = .standard, startPolling: Bool = true) {
         self.defaults = defaults
         self.syncSelection = startPolling
-        self.focusLayout = defaults.object(forKey: "hive.focusLayout") as? Bool ?? true
         self.coachSeenReplyAt = (defaults.object(forKey: "coach.seenReplyAt") as? NSNumber)?.int64Value ?? 0
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])

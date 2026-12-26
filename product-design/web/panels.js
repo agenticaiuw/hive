@@ -1,7 +1,36 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
 import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml } from './chat.js';
-import { formatTimingPillHtml, personalRailHtml } from './focus.js';
-import { hasStructuredReviewFields, structuredReviewHtml, isCalmRailV5 } from './calm-rail-v5.js';
+import { hasStructuredReviewFields, structuredReviewHtml } from './calm-rail-v5.js';
+
+const fmtMins = m => { const n = Math.max(0, Number(m) || 0); if (n > 0 && n < 1) return `${Math.max(1, Math.round(n * 60))}s`; const r = Math.round(n); return r < 60 ? `${r}m` : (r % 60 ? `${Math.floor(r / 60)}h ${r % 60}m` : `${Math.floor(r / 60)}h`); };
+const fmtDurMs = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60), r = s % 60; return m < 1 ? `${s}s` : m < 60 ? (r ? `${m}m ${r}s` : `${m}m`) : (m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`); };
+export function formatHonestTiming(task, det, now = Date.now()) {
+  const src = (det && (det.active_mins != null || det.active_ms != null)) ? det : (task || {});
+  const est = Number(det?.estimated_mins || task?.estimated_mins || 0), st = String(task?.status || src.status || '');
+  const rawActMs = src.active_ms > 0 ? Number(src.active_ms) : (src.active_mins != null ? Number(src.active_mins) * 60000 : null);
+  const wait = src.human_wait_mins != null ? Number(src.human_wait_mins) : (src.human_wait_ms > 0 ? src.human_wait_ms / 60000 : 0);
+  const paused = Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
+  const sAt = Number(det?.started_at || task?.started_at || 0), cAt = Number(det?.completed_at || task?.completed_at || 0);
+  const actMs = rawActMs != null && rawActMs > 0 ? rawActMs : (st === 'done' && sAt > 0 && cAt >= sAt ? cAt - sAt : (st === 'working' && sAt > 0 && !paused ? Math.max(0, now - sAt) : 0));
+  let activeText = '';
+  if (!paused && wait < 1 && (est > 0 || actMs > 0)) {
+    const parts = [];
+    if (est > 0) parts.push(`Est ${fmtMins(est)}`);
+    if (actMs > 0) parts.push(`${st === 'done' ? 'Took' : 'Elapsed'} ${fmtDurMs(actMs)}`);
+    return { activeText: parts.join(' / '), waitText: '', paused: false };
+  }
+  if (actMs > 0) activeText = `${fmtMins(actMs / 60000)} active`;
+  else if (est > 0) activeText = `Est ${fmtMins(est)}`;
+  const waitText = paused && st === 'needs' ? (wait >= 1 ? `waiting on you (${fmtMins(wait)})` : 'waiting on you')
+    : paused && st === 'waiting_on' ? 'waiting'
+    : (st === 'working' ? 'running now' : (wait >= 1 && st === 'done' ? `${fmtMins(wait)} wait excluded` : ''));
+  return { activeText, waitText, paused };
+}
+export function formatTimingPillHtml(task, det, now, esc) {
+  const { activeText, waitText, paused } = formatHonestTiming(task, det, now);
+  if (!activeText && !waitText) return '';
+  return `<span class="fx-timing">${activeText ? `<b>${esc(activeText)}</b>` : ''}${activeText && waitText ? '<span style="color:var(--faint)" aria-hidden="true">—</span>' : ''}${waitText ? `<span class="${paused ? 'fx-twait' : ''}">${esc(waitText)}</span>` : ''}</span>`;
+}
 
 export function stepRowHtml(s, single, esc) {
   const ico = { edit: '✎', read: '▤', cmd: '›_', agent: '↪', subagent: '◎', task: '✓', browser: '◈', tool: '⚙' }[s.kind || 'tool'] || '⚙';
@@ -236,10 +265,8 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     ['rules', 'Rules & Vault'],
     ['advanced', 'Advanced'],
   ];
-  const v5On = isCalmRailV5();
-  const layoutCard = `<div class="label">Interface Layout</div><div class="card"><div class="row"><span>${v5On ? 'Calm Rail v5' : 'Classic layout'}<small>${v5On ? 'Single left rail, centered reading column, zero row subtitles.' : 'Switch back to Calm Rail v5 anytime with zero data loss.'}</small></span><button type="button" class="btn" onclick="toggleCalmRailV5(${v5On ? 'false' : 'true'})">${v5On ? 'Switch to Classic layout' : 'Switch to Calm Rail v5'}</button></div></div>`;
   const panes = {
-    general: layoutCard + iosApp + autonomyCard + srv + log,
+    general: iosApp + autonomyCard + srv + log,
     devices: pair + devs + ext,
     ai: accts + harnesses,
     voice,
@@ -721,7 +748,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
         const live = [s.activity, s.summary, s.prompt].find(x => !isGen(x)) || (s.status === 'done' ? 'Finished' : 'Working…');
         return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status && s.status !== 'done' ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${dm || de || dd ? `<div class="sub-card-top">${dm ? `<i class="badge">${esc(dm)}</i>` : ''}${de ? `<i class="badge">${esc(de)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
       }).join('');
-  return `<div id="sub-rail-head">${headLeft}${hideBtn}</div>${filterRow}<div id="sub-rail-body">${bodyHtml}${activeTab === 'tasks' ? personalRailHtml(personalTasks, openPanelTaskId, esc) : ''}</div>`;
+  return `<div id="sub-rail-head">${headLeft}${hideBtn}</div>${filterRow}<div id="sub-rail-body">${bodyHtml}</div>`;
 }
 
 export const taskRunAt = t => {

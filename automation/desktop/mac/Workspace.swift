@@ -42,173 +42,6 @@ struct WorkspaceElementRef: Codable, Equatable {
     }
 }
 
-struct Workspace: View {
-    @ObservedObject var s: IdeStore
-    @State private var pendingQuote: (id: Int, text: String)?
-    @State private var pendingElement: (id: Int, ref: WorkspaceElementRef)?
-    @State private var pendingAttachments: [PendingAttachmentItem] = []
-    @State private var focusComposerToken = 0
-    @State private var subRailOpen = true
-    @State private var inspectedTaskId: Int? = nil
-    @State private var keepUnreadIds: Set<Int> = []
-    private func addQuote(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        focusComposerToken += 1; pendingQuote = (id: focusComposerToken, text: trimmed)
-    }
-    private func addElement(_ ref: WorkspaceElementRef) {
-        focusComposerToken += 1; pendingElement = (id: focusComposerToken, ref: ref)
-    }
-    private func addInlineAttachment(_ url: URL) {
-        focusComposerToken += 1; pendingAttachments.append(PendingAttachmentItem(id: focusComposerToken, url: url))
-    }
-    private static let dropTypes: [UTType] = [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item]
-    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
-        ChatAttachments.attachFromItemProviders(providers, attach: { addInlineAttachment($0) }, failed: { s.statusNote = "Couldn't read dropped file" })
-    }
-    private func finishInspecting(_ oldId: Int?, in panelTasks: [TaskItem]) {
-        guard let oldId, let prev = panelTasks.first(where: { $0.id == oldId }) ?? s.tasks.first(where: { $0.id == oldId }) else { return }
-        if IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
-            s.setTaskReviewed(prev, reviewed: true, silent: true)
-        }
-    }
-    private func selectPanelTask(_ nextId: Int?, in panelTasks: [TaskItem], sessionKey: String) {
-        if inspectedTaskId != nextId { finishInspecting(inspectedTaskId, in: panelTasks) }
-        inspectedTaskId = nextId
-        if let nextId {
-            keepUnreadIds.remove(nextId)
-            s.rememberOpenedTask(nextId, forSession: sessionKey)
-            s.fetchTaskOutcome(nextId)
-            s.sessionTab = .tasks
-        } else {
-            s.activeOutcomeTaskId = nil
-        }
-    }
-
-    var body: some View {
-        let sessionKey = s.task?.groupKey ?? (s.selectedChat.map { "\($0)" } ?? "")
-        let sessionTasks = s.task.flatMap { t in s.sessions.first { $0.id == t.groupKey }?.tasks } ?? []
-        let hasChecklist = sessionTasks.contains { $0.mode == "checklist" }
-        let visibleSessionTasks = BoardSession.visiblePanelTasks(in: sessionTasks)
-        let hasCustomApp = s.task?.hasView ?? false
-        let panelTasks = hasChecklist ? visibleSessionTasks : ((sessionTasks.count > 1 || (sessionTasks.count == 1 && !hasCustomApp)) ? sessionTasks : [])
-        let sortedPanelTasks = IdeStore.sortPanelTasks(panelTasks)
-        let focusSplitPanel = s.focusLayout ? IdeStore.splitFocusTasks(sortedPanelTasks) : (agent: sortedPanelTasks, personal: [])
-        let defaultPanelList = focusSplitPanel.agent.isEmpty ? sortedPanelTasks : focusSplitPanel.agent
-        let taskFirstDefault = !panelTasks.isEmpty && (s.sessionTab == .tasks || !hasCustomApp)
-        let validInspectedId = inspectedTaskId.flatMap { id in panelTasks.contains(where: { $0.id == id }) ? id : nil }
-        let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
-        let activeTaskId = taskFirstDefault ? (validInspectedId ?? rememberedId ?? defaultPanelList.first?.id) : nil
-        let inspectedTask = activeTaskId.flatMap { id in panelTasks.first(where: { $0.id == id }) }
-        let hasRail = s.selectedChat != nil && (!s.subagents.isEmpty || !panelTasks.isEmpty) && !s.onHome && !(s.inFolder && s.auditPlan != nil)
-        let draftKey = s.activeDraftKey
-        let filesBinding = s.filesBinding(for: draftKey)
-        GeometryReader { geo in
-            let sideRail = hasRail && geo.size.width >= 820
-            HStack(spacing: 0) {
-                if sideRail && subRailOpen {
-                    SubagentsRail(
-                        s: s,
-                        tasks: panelTasks,
-                        open: $subRailOpen,
-                        selectedTaskId: activeTaskId,
-                        onSelectTask: { selectPanelTask($0, in: panelTasks, sessionKey: sessionKey) },
-                        onQuote: addQuote,
-                        onLeaveTasks: { if hasCustomApp { s.sessionTab = .workspace; selectPanelTask(nil, in: panelTasks, sessionKey: sessionKey) } }
-                    )
-                    .frame(width: s.inspectedSubagent != nil ? min(430, geo.size.width * 0.40) : 300)
-                    Rectangle().fill(Ink.line).frame(width: 1)
-                }
-                VStack(spacing: 0) {
-                    if !s.subagents.isEmpty && !sideRail && !s.onHome && !(s.inFolder && s.auditPlan != nil) { SubagentsBar(s: s).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 4).frame(maxWidth: .infinity) }
-                    if s.inFolder, let plan = s.auditPlan { CodebaseAuditView(plan: plan, s: s) }
-                    else if s.dashboard && !s.inFolder {
-                        if s.focusLayout, let hdrTask = inspectedTask ?? s.task { FocusSessionHeader(item: hdrTask, s: s, leadingInset: (sideRail && !subRailOpen) ? 132 : 0) }
-                        if let item = inspectedTask, taskFirstDefault {
-                            TaskOutcomeWorkspaceView(
-                                item: item,
-                                sessionTasks: panelTasks,
-                                keptUnread: keepUnreadIds.contains(item.id),
-                                s: s,
-                                onQuote: addQuote,
-                                onSelectTask: { selectPanelTask($0, in: panelTasks, sessionKey: sessionKey) },
-                                onToggleKeepUnread: {
-                                    if IdeStore.isPanelTaskUnread(item) {
-                                        if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
-                                        else { keepUnreadIds.insert(item.id) }
-                                    } else {
-                                        keepUnreadIds.insert(item.id)
-                                        s.setTaskReviewed(item, reviewed: false)
-                                    }
-                                }
-                            ).id(item.id)
-                        }
-                        else if let t = s.task { ObjectiveDashboardView(t: t, onQuote: addQuote, onPickElement: addElement, onDropFile: { addInlineAttachment($0) }, s: s).id(t.id) }
-                        else if s.selectedChat != nil { VStack(spacing: 8) { Spinner(); Text("Starting agent…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity) }
-                        else { AgentsPage(s: s) }
-                    } else { ChatHistoryDropHost(s: s, onQuote: addQuote, attach: { addInlineAttachment($0) }, failed: { s.statusNote = "Couldn't read dropped picture" }) }
-                    if !s.onHome && !s.viewingOrchestrator { Composer(s: s, files: filesBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusComposerToken, fullWidth: sideRail && s.dashboard) }
-                    if s.inFolder && s.showTerm { TerminalPane(s: s) }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topLeading) {
-                    if sideRail && !subRailOpen {
-                        let railTasks = s.focusLayout ? IdeStore.splitFocusTasks(panelTasks).agent : panelTasks
-                        let unreadTasks = railTasks.filter(IdeStore.isPanelTaskUnread).count
-                        let activeTasks = railTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
-                        let pillLabel = !panelTasks.isEmpty && !s.subagents.isEmpty ? "Tasks & Subagents" : (!panelTasks.isEmpty ? "Tasks" : "Subagents")
-                        let badgeNum = (unreadTasks + activeTasks) > 0 ? (unreadTasks + activeTasks) : (s.subagents.count + railTasks.count)
-                        Button { subRailOpen = true } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "sidebar.left").font(.system(size: 11.5, weight: .medium)); Text(pillLabel).font(inter(12, .medium))
-                                Text("\(badgeNum)").font(inter(11, .semibold)).foregroundStyle(Ink.onHoney).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.honey, in: Capsule())
-                            }.foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 28).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.strong))
-                        }.buttonStyle(HandPlain()).handCursor().padding(.top, 10).padding(.leading, 16).help("Show Tasks & Subagents")
-                    }
-                }
-            }
-            .onAppear {
-                // Lock the initially displayed task immediately so newly added tasks never replace what you are reading.
-                if taskFirstDefault, let lockId = activeTaskId {
-                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
-                    s.rememberOpenedTask(lockId, forSession: sessionKey)
-                } else { s.activeOutcomeTaskId = nil }
-            }
-            .onChange(of: activeTaskId) { _, nextActiveId in
-                if taskFirstDefault, let lockId = nextActiveId {
-                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
-                    s.rememberOpenedTask(lockId, forSession: sessionKey)
-                } else { s.activeOutcomeTaskId = nil }
-            }
-            .onChange(of: s.sessionTab) { _, _ in
-                if s.dashboard && !s.inFolder, taskFirstDefault, let lockId = activeTaskId {
-                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
-                    s.activeOutcomeTaskId = lockId
-                } else { s.activeOutcomeTaskId = nil }
-            }
-            .onChange(of: s.selectedChat) { oldChat, _ in
-                finishInspecting(inspectedTaskId ?? oldChat, in: panelTasks)
-                inspectedTaskId = nil
-                keepUnreadIds.removeAll()
-                if taskFirstDefault, let lockId = rememberedId ?? defaultPanelList.first?.id {
-                    inspectedTaskId = lockId
-                    s.rememberOpenedTask(lockId, forSession: sessionKey)
-                }
-            }
-            .onDisappear { finishInspecting(inspectedTaskId ?? s.selectedChat, in: panelTasks) }
-            .onChange(of: subRailOpen) { _, isOpen in
-                if !isOpen { finishInspecting(inspectedTaskId, in: panelTasks) }
-            }
-            .onDrop(of: Self.dropTypes, isTargeted: nil, perform: acceptDrop)
-            .task(id: s.direct) { if s.direct { focusComposerToken += 1 } }
-            .overlay {
-                if !sideRail, let sub = s.inspectedSubagent {
-                    ModalBackdrop(onDismiss: { s.inspectedSubagent = nil }) { SubagentHistorySheet(sub: sub, s: s) }
-                }
-            }
-        }
-    }
-}
-
 // A task's live view: the agent's own HTML (Hive's Design Kit and SDK already lead it), shown locked down. Hive's token
 // never enters the page: stored media and Hive's font load through `hive-view:`, which this app answers itself, and the
 // page's controls talk back through the "hive" message handler. No other network, no navigation, nothing stored.
@@ -864,9 +697,7 @@ struct SubagentsRail: View {
 
     var body: some View {
         let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
-        let sortedTasks = IdeStore.sortPanelTasks(tasks)
-        let split = s.focusLayout ? IdeStore.splitFocusTasks(sortedTasks) : (agent: sortedTasks, personal: [])
-        let agentTasks = split.agent, personalTasks = split.personal
+        let agentTasks = IdeStore.sortPanelTasks(tasks)
         let unreadCount = agentTasks.filter(IdeStore.isPanelTaskUnread).count
         let activeCount = agentTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
         let both = !tasks.isEmpty && !s.subagents.isEmpty
@@ -946,7 +777,7 @@ struct SubagentsRail: View {
                     LazyVStack(alignment: .leading, spacing: 8) {
                         if activeTab == 0 {
                             let shownTasks = unreadOnly ? agentTasks.filter(IdeStore.isPanelTaskUnread) : agentTasks
-                            if shownTasks.isEmpty && personalTasks.isEmpty {
+                            if shownTasks.isEmpty {
                                 Text(unreadOnly ? "All caught up — no unread tasks." : "No tasks yet.")
                                     .font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
                             }
@@ -967,9 +798,6 @@ struct SubagentsRail: View {
                                         }.padding(.leading, 14)
                                     }
                                 }
-                            }
-                            if !personalTasks.isEmpty {
-                                FocusPersonalDisclosure(items: personalTasks, selectedTaskId: selectedTaskId, s: s, onSelectTask: onSelectTask)
                             }
                         } else {
                             ForEach(s.subagents) { sub in
