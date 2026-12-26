@@ -216,11 +216,52 @@ pub(crate) fn collect_must_complete_keys(plan: &Value) -> Vec<String> {
 }
 
 pub(crate) fn matches_must_complete(item: &Value, keys: &[String]) -> bool {
-    if item["must_complete"].as_bool() == Some(true) { return true; }
+    if keys.is_empty() { return false; }
     let ext = s(&item["external_id"]).trim().to_ascii_lowercase();
     if !ext.is_empty() && keys.iter().any(|k| k == &ext) { return true; }
     let (ttl, q) = (norm_mc_key(&s(&item["title"])), norm_mc_key(&s(&item["source_quote"])));
     keys.iter().any(|k| (!ttl.is_empty() && (ttl == *k || title_overlap(&ttl, k) >= 0.72)) || (!q.is_empty() && (q == *k || title_overlap(&q, k) >= 0.72)))
+}
+
+const MAX_DISMISSED_TITLES: usize = 200;
+
+pub(crate) fn collect_dismissed_titles(plan: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let t = hive_protocol::strip_hive_apple_prefix(raw).trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) { out.push(t.to_string()); }
+    };
+    for v in plan["dismissed_titles"].as_array().into_iter().flatten() { if let Some(t) = v.as_str() { push(t); } }
+    for it in plan["items"].as_array().into_iter().flatten() {
+        if s(&it["status"]) == "dismissed" { push(&s(&it["title"])); }
+    }
+    if out.len() > MAX_DISMISSED_TITLES { out.drain(0..out.len() - MAX_DISMISSED_TITLES); }
+    out
+}
+
+fn steer_mentions_title(steer: &str, title: &str) -> bool {
+    let (st, tt) = (steer.trim(), hive_protocol::strip_hive_apple_prefix(title).trim());
+    if st.is_empty() || tt.is_empty() { return false; }
+    let (st_low, tt_low) = (st.to_ascii_lowercase(), tt.to_ascii_lowercase());
+    if tt_low.chars().count() >= 3 && st_low.contains(&tt_low) { return true; }
+    let words = |raw: &str| -> std::collections::HashSet<String> {
+        raw.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(|w| w.to_ascii_lowercase()).collect()
+    };
+    let (ws, wt) = (words(&st_low), words(&tt_low));
+    !wt.is_empty() && (ws.intersection(&wt).count() as f64 / wt.len() as f64) >= 0.72
+}
+
+pub(crate) fn is_dismissed_title(title: &str, dismissed: &[String], steer_instruction: &str) -> bool {
+    let clean = hive_protocol::strip_hive_apple_prefix(title).trim();
+    if clean.is_empty() || dismissed.is_empty() { return false; }
+    let hit = dismissed.iter().find(|d| {
+        let cd = hive_protocol::strip_hive_apple_prefix(d).trim();
+        !cd.is_empty() && (clean.eq_ignore_ascii_case(cd) || title_overlap(clean, cd) >= 0.72)
+    });
+    match hit {
+        None => false,
+        Some(d) => !steer_mentions_title(steer_instruction, clean) && !steer_mentions_title(steer_instruction, d),
+    }
 }
 
 pub(crate) fn apply_must_complete_to_reminders(rems: &mut [Value], keys: &[String]) {
@@ -278,7 +319,8 @@ pub fn update_plan_items(hive: &Hive, body: &Value) -> Result<Value, String> {
     let row = hive.db.get("select status, data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]).ok_or("No active Life Plan.")?;
     let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
     verify_plan(&data, &body["generated_at"])?;
-    let prev_synced: Vec<Value> = data["items"].as_array().into_iter().flatten().filter(|i| i["status"] == "applied" || !s(&i["external_id"]).is_empty() || !s(&i["apple_id"]).is_empty()).cloned().collect();
+    let prev_items: Vec<Value> = data["items"].as_array().cloned().unwrap_or_default();
+    let prev_synced: Vec<Value> = prev_items.iter().filter(|i| i["status"] == "applied" || !s(&i["external_id"]).is_empty() || !s(&i["apple_id"]).is_empty()).cloned().collect();
     if let Some(hdays) = body["horizon_days"].as_array() { data["horizon_days"] = Value::Array(hdays.clone()); }
     if let Some(items) = body["items"].as_array() { data["items"] = Value::Array(items.clone()); }
     else if let Some(it) = body["item"].as_object() {
@@ -302,6 +344,23 @@ pub fn update_plan_items(hive: &Hive, body: &Value) -> Result<Value, String> {
         }
         if items.iter().enumerate().any(|(n, it)| items[..n].iter().any(|other| other["id"] == it["id"])) { return Err("Duplicate plan item.".into()); }
     }
+    let cur_items = data["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut dis = collect_dismissed_titles(&data);
+    for prev in &prev_items {
+        let pid = s(&prev["id"]);
+        if !pid.is_empty() && !cur_items.iter().any(|c| s(&c["id"]) == pid) {
+            let t = hive_protocol::strip_hive_apple_prefix(s(&prev["title"]).trim()).trim().to_string();
+            if !t.is_empty() && !dis.iter().any(|x| x.eq_ignore_ascii_case(&t)) { dis.push(t); }
+        }
+    }
+    for cur in cur_items {
+        if matches!(s(&cur["status"]).as_str(), "dismissed" | "undone" | "skipped") { continue; }
+        let raw = s(&cur["title"]);
+        let t = hive_protocol::strip_hive_apple_prefix(raw.trim()).trim();
+        if !t.is_empty() { dis.retain(|d| !d.eq_ignore_ascii_case(t)); }
+    }
+    if dis.len() > MAX_DISMISSED_TITLES { dis.drain(0..dis.len() - MAX_DISMISSED_TITLES); }
+    data["dismissed_titles"] = json!(dis);
     if let Some(in_rems) = body["existing_reminders"].as_array() {
         if let Some(ex_rems) = data["existing_reminders"].as_array_mut() {
             for r in ex_rems.iter_mut() {
@@ -401,10 +460,11 @@ pub fn undo_life_plan(hive: &Arc<Hive>, item_ids: Option<&[String]>) -> Result<V
 pub fn dismiss_life_plan(hive: &Hive, item_id: &str) -> Result<(), String> {
     let Some(row) = hive.db.get("select data_json from objects where kind='life_plan' and status!='deleted' order by id desc limit 1", &[]) else { return Ok(()); };
     let mut data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or_else(|_| json!({}));
-    let mut dis: Vec<String> = data["dismissed_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    let mut dis = collect_dismissed_titles(&data);
     let w = item_id.trim();
-    for it in data["items"].as_array_mut().into_iter().flatten() { if matches!(s(&it["status"]).as_str(), "pending" | "proposed") && (w.is_empty() || s(&it["id"]) == w) { it["status"] = json!("dismissed"); if !s(&it["title"]).is_empty() && !dis.contains(&s(&it["title"])) { dis.push(s(&it["title"])); } } }
-    dis.truncate(40); data["dismissed_titles"] = json!(dis);
+    for it in data["items"].as_array_mut().into_iter().flatten() { if matches!(s(&it["status"]).as_str(), "pending" | "proposed") && (w.is_empty() || s(&it["id"]) == w) { it["status"] = json!("dismissed"); let t = hive_protocol::strip_hive_apple_prefix(s(&it["title"]).trim()).trim().to_string(); if !t.is_empty() && !dis.iter().any(|x| x.eq_ignore_ascii_case(&t)) { dis.push(t); } } }
+    if dis.len() > MAX_DISMISSED_TITLES { dis.drain(0..dis.len() - MAX_DISMISSED_TITLES); }
+    data["dismissed_titles"] = json!(dis);
     let pending = data["items"].as_array().is_some_and(|a| a.iter().any(|x| matches!(s(&x["status"]).as_str(), "pending" | "proposed")));
     let _ = save_plan_object(hive, if pending { "proposed" } else { "dismissed" }, &data)?; hive.bump(); Ok(())
 }
@@ -524,5 +584,44 @@ mod tests {
         assert_eq!(sync_selection(&hive, &mut after_id, Some(&["cal-new".into()]), |_| Ok(json!({"external_id":"ek-new"}))).unwrap()["applied_calendar"], json!(1));
         let fin = life_os::planner_state(&hive)["plan"]["items"].as_array().cloned().unwrap();
         assert_eq!((fin.len(), s(&fin[0]["id"]).as_str(), s(&fin[0]["status"]).as_str(), s(&fin[0]["external_id"]).as_str()), (1, "cal-new", "applied", "ek-new"));
+        // Both deleted items were recorded in dismissed_titles, while the applied item is NOT polluted into dismissed_titles.
+        let dis = collect_dismissed_titles(&life_os::planner_state(&hive)["plan"]);
+        assert!(dis.iter().any(|t| t == "Synced Block 1") && dis.iter().any(|t| t == "Synced Block 2") && !dis.iter().any(|t| t == "Draft Block"));
+    }
+
+    #[test]
+    fn deleted_items_record_and_restore_dismissed_titles_and_must_complete_ignores_ai_flag() {
+        let hive = test_hive();
+        save_plan_object(&hive, "proposed", &json!({"generated_at": 903, "items": [
+            {"id":"c1","kind":"calendar","title":"Clean Garage","start":"2026-12-26T14:00:00-06:00","end":"2026-12-26T15:00:00-06:00","status":"pending","external_id":""},
+            {"id":"c2","kind":"calendar","title":"Team Sync","start":"2026-12-26T16:00:00-06:00","end":"2026-12-26T17:00:00-06:00","status":"applied","external_id":"ek-sync"}
+        ], "dismissed_titles": []})).unwrap();
+        // Deleting via items array records title in dismissed_titles without adding applied item titles.
+        update_plan_items(&hive, &json!({"generated_at": 903, "items": [
+            {"id":"c2","kind":"calendar","title":"Team Sync","start":"2026-12-26T16:00:00-06:00","end":"2026-12-26T17:00:00-06:00","status":"applied","external_id":"ek-sync"}
+        ]})).unwrap();
+        let dis = collect_dismissed_titles(&life_os::planner_state(&hive)["plan"]);
+        assert_eq!(dis, vec!["Clean Garage".to_string()]);
+        assert!(is_dismissed_title("clean garage", &dis, ""));
+        assert!(is_dismissed_title("Clean Garage Today", &dis, "Refresh schedule"));
+        assert!(!is_dismissed_title("Clean Garage", &dis, "Please add Clean Garage back tomorrow"));
+        assert!(is_dismissed_title("Refresh Resume", &["Refresh Resume".to_string()], "Refresh"));
+
+        // Restoring via undo/re-add removes title from dismissed_titles.
+        update_plan_items(&hive, &json!({"generated_at": 903, "items": [
+            {"id":"c1","kind":"calendar","title":"Clean Garage","start":"2026-12-26T14:00:00-06:00","end":"2026-12-26T15:00:00-06:00","status":"pending","external_id":""},
+            {"id":"c2","kind":"calendar","title":"Team Sync","start":"2026-12-26T16:00:00-06:00","end":"2026-12-26T17:00:00-06:00","status":"applied","external_id":"ek-sync"}
+        ]})).unwrap();
+        assert!(collect_dismissed_titles(&life_os::planner_state(&hive)["plan"]).is_empty());
+
+        // Cap at 200 retains most recent entries.
+        let many: Vec<String> = (1..=210).map(|i| format!("Old Task {i}")).collect();
+        let capped = collect_dismissed_titles(&json!({"dismissed_titles": many, "items": []}));
+        assert_eq!((capped.len(), capped[0].as_str(), capped[199].as_str()), (200, "Old Task 11", "Old Task 210"));
+
+        // matches_must_complete ignores AI-supplied must_complete: true unless matched in owner keys.
+        assert!(!matches_must_complete(&json!({"title":"Random AI Task","must_complete":true}), &[]));
+        assert!(!matches_must_complete(&json!({"title":"Random AI Task","must_complete":true}), &["submit grant application".into()]));
+        assert!(matches_must_complete(&json!({"title":"Submit grant application","must_complete":false}), &["submit grant application".into()]));
     }
 }

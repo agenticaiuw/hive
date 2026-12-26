@@ -10,9 +10,10 @@ pub use crate::db::life_os_sync::{
     undo_life_plan, update_plan_items,
 };
 pub(crate) use crate::db::life_os_sync::{
-    apply_life_plan, apply_must_complete_to_reminders, collect_must_complete_keys,
-    collect_must_complete_tasks, fetch_mac_reminders, filter_due_soon_reminders, fmt_iso_with_offset,
-    matches_must_complete, next_local_day, online_mac_node, save_plan_object,
+    apply_life_plan, apply_must_complete_to_reminders, collect_dismissed_titles,
+    collect_must_complete_keys, collect_must_complete_tasks, fetch_mac_reminders,
+    filter_due_soon_reminders, fmt_iso_with_offset, is_dismissed_title, matches_must_complete,
+    next_local_day, online_mac_node, save_plan_object,
 };
 #[cfg(test)]
 use crate::db::life_os_sync::sync_selection;
@@ -690,11 +691,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
     let mut all_rem_for_cats = reminders_v.as_array().cloned().unwrap_or_default(); all_rem_for_cats.extend(cs_rems);
     let (avail_cals, avail_lists) = available_apple_categories(&all_ev_for_cats, &all_rem_for_cats, done_rems_v.as_array().map(Vec::as_slice).unwrap_or(&[]));
     let prev = planner_state(hive)["plan"].clone();
-    let mut skip_titles: Vec<String> = prev["dismissed_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
-    for it in prev["items"].as_array().into_iter().flatten() {
-        if matches!(s(&it["status"]).as_str(), "applied" | "dismissed") && !s(&it["title"]).is_empty() && !skip_titles.contains(&s(&it["title"])) { skip_titles.push(s(&it["title"])); }
-    }
-    skip_titles.truncate(40);
+    let skip_titles = collect_dismissed_titles(&prev);
     if tz == "UTC" && !s(&prev["tz"]).is_empty() { tz = s(&prev["tz"]); }
     if tz_off == "Z" && !s(&prev["tz_offset"]).is_empty() { tz_off = s(&prev["tz_offset"]); }
     if local_now.is_empty() { local_now = fmt_iso_with_offset(now(), &tz_off); }
@@ -741,7 +738,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
     let missing_local_imgs = crate::db::life_coach_ext::unuploaded_local_paths(steer_instruction);
     let att_hint = if !attached_files.is_empty() { format!("ATTACHED OWNER IMAGES/FILES ({} attached — READ EVERY FILE PATH BELOW, EXTRACT EVERY SINGLE CONCRETE TASK INTO `extracted_image_tasks`, AND GIVE EVERY ONE A SCHEDULED BLOCK + REMINDER WITH `source_kind: \"attached_image\"`):\n{}\n\n", attached_files.len(), attached_files.join("\n")) } else if !missing_local_imgs.is_empty() { format!("NOTE: The owner pasted {} local Mac file path(s) ({}) that were not uploaded to the server yet — tell them clearly in `coach_reply` to re-attach those images using the paperclip or drag-and-drop in the composer so you can read every task inside them.\n\n", missing_local_imgs.len(), short(&missing_local_imgs.join(", "), 200)) } else { String::new() };
     let steer_head = if steer_instruction.trim().is_empty() { String::new() } else { format!("{att_hint}LATEST OWNER MESSAGE TO LIFE COACH (HIGHEST PRIORITY — ANSWER DIRECTLY IN `coach_reply` AND OBEY EVERY CONSTRAINT LITERALLY):\n\"\"\"\n{}\n\"\"\"\n\n", steer_instruction.trim()) };
-    let prompt = format!("{steer_head}You are Hive's owner-grounded Life Coach — a full Hive agent with live Hive MCP tools (`launch_agent`, `schedule_task`, `ui`, `memory`, `objects`, `history`, `rule`, `manage_worker`, `life_coach`). Turn ONLY the owner's actual explicit commitments, attached image tasks, and stated intentions into realistic flexible dashed time blocks distributed across TODAY and the upcoming week(s), plus bundled reminders — NEVER invent activities from the Knowledge Base.\n0. **STRICT OWNER-ORIGINATED RULE (NON-NEGOTIABLE):** Every item in `blocks`, `reminders`, and `horizon_days[].focus` MUST originate strictly from `EXPLICIT_OWNER_COMMITMENTS` (`existing_reminders`, `must_complete_tasks`, `owner_jotted_thoughts`, `coach_messages`, `steer_instruction`, or `attached_files`). `TIMING_CONSTRAINTS_ONLY` (`active_constraints`, `circadian`, `active_window`, `existing_events`, `goals_for_tagging_only`) may ONLY constrain timing/windows/durations and `goal_ids` tagging — NEVER originate unrequested tasks.\n1. **STRICT HUMAN-ONLY LONG-TERM GOALS:** NEVER create, invent, infer, auto-generate, edit, or delete Long-Term Goals (`life_goal`) via any tool or action. Long-Term Goals are strictly human-authored by the owner directly in the UI (only read `goals_for_tagging_only` to tag `goal_ids`).\n2. **LAUNCH REAL HIVE AGENTS IMMEDIATELY (NEVER FAKE \"KICK OFF AGENT\" BLOCKS):** Whenever the owner asks to have agents start, do, run, scout, research, or work on tasks now, IMMEDIATELY call the core `launch_agent(title, prompt, ...)` MCP tool (once per independent task — or populate `launch_agents` if MCP is unavailable) to spawn real standalone top-level Hive agents visible immediately on Hive Home, and report each launched agent `#id` in `coach_reply`. NEVER create human calendar blocks titled `\"Kick off agent: ...\"`, `\"Start agent ...\"`, or `\"Run agent ...\"`! Leave `launch_agents` empty `[]` when no agents need launching.\n3. **MUST COMPLETE FIRST + CIRCADIAN WINDOW + MULTI-DAY SPREAD:** ALWAYS prioritize every task in `must_complete_tasks` (or marked `must_complete: true` in `existing_reminders`/`previous_plan_items`) FIRST into the earliest available slots inside `active_window`, and preserve `\"must_complete\": true` on those blocks and reminders. Strictly respect `active_window` (`{}`) — NEVER place routine or overflow blocks before `active_window` start. Check `today` and `today_remaining_window` first to schedule 1-3 realistic ready blocks TODAY starting after `local_now + 15m` (and never before `active_window` start) with zero overlap against `existing_events`, then spread remaining tasks across `week_days` targeting **3-5 focused blocks (~2-4 hours) per day** with **at least 15-minute gaps**.\n4. **COMPLETE COVERAGE OF EVERY ATTACHED IMAGE & TEXT TASK:** Read EVERY file in `attached_files`, list EVERY distinct actionable task in `extracted_image_tasks`, and create a scheduled block (spread across today/this week/next week) plus a staged reminder (if not already in `existing_reminders`) for EVERY ONE — never silently drop tasks.\n5. **REQUIRED VERBATIM PROVENANCE:** Every block, reminder, and focus item MUST include `source_kind` (`existing_reminder` | `jotted_thought` | `owner_note` | `coach_message` | `attached_image` | `owner_task`) and `source_quote` (exact short verbatim phrase from that source or image). Use `attached_image` ONLY for tasks read from `attached_files` or carried forward from `previous_plan_items`.\n6. **UNIFIED CHECK-IN & RESCHEDULING:** If the owner says they finished something, ran over, or want a task moved to another day/week/month, update it cleanly and include finished reminders in `completed_existing_reminders` (with `external_id`, `title`, and `evidence`).\n7. **CALENDAR INTEGRITY & NO PADDING:** NEVER duplicate any existing Apple Reminder in `reminders`. Leave unscheduled time open rather than padding. Pick best-matching names from `available_calendars` (fallback `\"Hive\"`) and `available_reminder_lists`. Use brief, self-contained titles (ISO-8601 with seconds + exact `tz_offset`).\n8. **`coach_reply` & SELF-EDIT WORKSPACE:** `coach_reply` is your direct, untruncated voice to the owner (shown immediately in both Workspace and Logs). Give a complete, practical, well-structured Markdown answer (never cut yourself short; when the owner asks a question, talks through priorities/mental models, or doesn't need calendar edits, answer thoroughly in `coach_reply` and set `should_update_plan: false` so you reply cleanly without churning the schedule). Keep `playbook_card.title` empty `\"\"` unless explicitly asked for a step-by-step playbook. Emit `memory_ops` only for real owner constraints/rules, and `research_gaps` only for concrete factual gaps blocking an explicit commitment. Whenever the owner asks to change, add, fix, or customize Life Coach's own UI/workspace, populate `workspace_edit_request` with the concrete UI request (empty `\"\"` otherwise).", active_window.label());
+    let prompt = format!("{steer_head}You are Hive's owner-grounded Life Coach — a full Hive agent with live Hive MCP tools (`launch_agent`, `schedule_task`, `ui`, `memory`, `objects`, `history`, `rule`, `manage_worker`, `life_coach`). Turn ONLY the owner's actual explicit commitments, attached image tasks, and stated intentions into realistic flexible dashed time blocks distributed across TODAY and the upcoming week(s), plus bundled reminders — NEVER invent activities from the Knowledge Base.\n0. **STRICT OWNER-ORIGINATED RULE (NON-NEGOTIABLE):** Every item in `blocks`, `reminders`, and `horizon_days[].focus` MUST originate strictly from `EXPLICIT_OWNER_COMMITMENTS` (`existing_reminders`, `must_complete_tasks`, `owner_jotted_thoughts`, `coach_messages`, `steer_instruction`, or `attached_files`). `TIMING_CONSTRAINTS_ONLY` (`active_constraints`, `circadian`, `active_window`, `existing_events`, `goals_for_tagging_only`) may ONLY constrain timing/windows/durations and `goal_ids` tagging — NEVER originate unrequested tasks.\n1. **STRICT HUMAN-ONLY LONG-TERM GOALS:** NEVER create, invent, infer, auto-generate, edit, or delete Long-Term Goals (`life_goal`) via any tool or action. Long-Term Goals are strictly human-authored by the owner directly in the UI (only read `goals_for_tagging_only` to tag `goal_ids`).\n2. **LAUNCH REAL HIVE AGENTS IMMEDIATELY (NEVER FAKE \"KICK OFF AGENT\" BLOCKS):** Whenever the owner asks to have agents start, do, run, scout, research, or work on tasks now, IMMEDIATELY call the core `launch_agent(title, prompt, ...)` MCP tool (once per independent task — or populate `launch_agents` if MCP is unavailable) to spawn real standalone top-level Hive agents visible immediately on Hive Home, and report each launched agent `#id` in `coach_reply`. NEVER create human calendar blocks titled `\"Kick off agent: ...\"`, `\"Start agent ...\"`, or `\"Run agent ...\"`! Leave `launch_agents` empty `[]` when no agents need launching.\n3. **MUST COMPLETE FIRST (STRICTLY OWNER-CONTROLLED) + CIRCADIAN WINDOW + MULTI-DAY SPREAD:** ALWAYS prioritize every task in `must_complete_tasks` (explicitly marked `must_complete: true` by the owner in `existing_reminders`/`previous_plan_items`) FIRST into the earliest available slots inside `active_window`. `must_complete` is strictly owner-controlled — NEVER auto-mark any task as `must_complete: true` yourself (leave `must_complete: false` unless it is already in `must_complete_tasks`). Strictly respect `active_window` (`{}`) — NEVER place routine or overflow blocks before `active_window` start. Check `today` and `today_remaining_window` first to schedule 1-3 realistic ready blocks TODAY starting after `local_now + 15m` (and never before `active_window` start) with zero overlap against `existing_events`, then spread remaining tasks across `week_days` targeting **3-5 focused blocks (~2-4 hours) per day** with **at least 15-minute gaps**.\n4. **COMPLETE COVERAGE OF EVERY ATTACHED IMAGE & TEXT TASK:** Read EVERY file in `attached_files`, list EVERY distinct actionable task in `extracted_image_tasks`, and create a scheduled block (spread across today/this week/next week) plus a staged reminder (if not already in `existing_reminders`) for EVERY ONE — never silently drop tasks.\n5. **REQUIRED VERBATIM PROVENANCE:** Every block, reminder, and focus item MUST include `source_kind` (`existing_reminder` | `jotted_thought` | `owner_note` | `coach_message` | `attached_image` | `owner_task`) and `source_quote` (exact short verbatim phrase from that source or image). Use `attached_image` ONLY for tasks read from `attached_files` or carried forward from `previous_plan_items`.\n6. **UNIFIED CHECK-IN & RESCHEDULING:** If the owner says they finished something, ran over, or want a task moved to another day/week/month, update it cleanly and include finished reminders in `completed_existing_reminders` (with `external_id`, `title`, and `evidence`).\n7. **CALENDAR INTEGRITY & NO PADDING:** NEVER duplicate any existing Apple Reminder in `reminders`, and NEVER regenerate any task listed in `skip_titles` (owner-deleted/dismissed items) unless the owner explicitly asks for it in `steer_instruction`. Leave unscheduled time open rather than padding. Pick best-matching names from `available_calendars` (fallback `\"Hive\"`) and `available_reminder_lists`. Use brief, self-contained titles (ISO-8601 with seconds + exact `tz_offset`).\n8. **`coach_reply` & SELF-EDIT WORKSPACE:** `coach_reply` is your direct, untruncated voice to the owner (shown immediately in both Workspace and Logs). Give a complete, practical, well-structured Markdown answer (never cut yourself short; when the owner asks a question, talks through priorities/mental models, or doesn't need calendar edits, answer thoroughly in `coach_reply` and set `should_update_plan: false` so you reply cleanly without churning the schedule). Keep `playbook_card.title` empty `\"\"` unless explicitly asked for a step-by-step playbook. Emit `memory_ops` only for real owner constraints/rules, and `research_gaps` only for concrete factual gaps blocking an explicit commitment. Whenever the owner asks to change, add, fix, or customize Life Coach's own UI/workspace, populate `workspace_edit_request` with the concrete UI request (empty `\"\"` otherwise).", active_window.label());
     let input = json!({"now_ms": now(), "local_now": local_now, "today": today_day, "tomorrow": tomorrow_day, "today_remaining_window": today_remaining, "active_window": {"start_min": active_window.start_min, "end_min": active_window.end_min, "label": active_window.label()}, "week_days": week_days, "target_day": target_day, "tz": tz, "tz_offset": tz_off, "horizon": horizon, "EXPLICIT_OWNER_COMMITMENTS": {"steer_instruction": steer_instruction, "attached_files": attached_files, "must_complete_tasks": must_complete_tasks, "existing_reminders": reminders_v, "existing_reminders_due_soon": due_soon_rems, "owner_jotted_thoughts": jotted, "coach_messages": recent_thread, "explicit_owner_rules": prefs}, "ALREADY_COMPLETED_EVIDENCE": {"completed_reminders": done_rems_v, "completed_work": completed_work}, "TIMING_CONSTRAINTS_ONLY": {"active_constraints": active_constraints, "circadian": timing_ctx["circadian"], "active_window": {"start_min": active_window.start_min, "end_min": active_window.end_min, "label": active_window.label()}, "coach_sources": cmodel["sources"], "existing_events": events_v, "available_calendars": avail_cals, "available_reminder_lists": avail_lists, "goals_for_tagging_only": goals_ref, "slippage_hints": hints, "checkin_history": history.iter().take(8).collect::<Vec<_>>(), "previous_plan_items": prev["items"].clone(), "skip_titles": skip_titles}}).to_string();
     let cwd = hive.repo.as_deref().unwrap_or(&hive.state);
     struct McpGuard<'a>(&'a Arc<Hive>, String);
@@ -796,40 +793,21 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
             let should_upd = plan["should_update_plan"].as_bool().unwrap_or(true) || !has_prev;
             let mut count = 0usize;
             if should_upd {
-                let mut items = Vec::new();
-                for (i, b) in plan["blocks"].as_array().into_iter().flatten().take(80).enumerate() {
-                    let (title, start, end) = (s(&b["title"]).trim().to_string(), normalize_iso(&s(&b["start"]), &tz_off), normalize_iso(&s(&b["end"]), &tz_off));
-                    let Some((src_kind, src_quote)) = grounded_provenance_ext(b, &source_corpus, has_images) else { continue; };
-                    if matches_completed_evidence(&title, done_rems_all, &completed_work) || auto_completed_titles.iter().any(|t| title_overlap(t, &title) >= 0.72) { continue; }
-                    if !title.is_empty() && !start.is_empty() && !end.is_empty() {
-                        let raw_cal = s(&b["calendar"]).trim().to_string();
-                        let cal = avail_cals.iter().find(|c| c.eq_ignore_ascii_case(&raw_cal)).cloned().unwrap_or_else(|| if raw_cal.is_empty() { "Hive".into() } else { raw_cal });
-                        let rts: Vec<String> = b["reminder_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(|x| x.trim().to_string())).filter(|x| !x.is_empty()).collect();
-                        let mc = b["must_complete"].as_bool().unwrap_or(false) || matches_must_complete(b, &prev_mc_keys);
-                        items.push(json!({"id": format!("cal-{ts}-{}", i + 1), "kind": "calendar", "title": short(&title, 72), "start": start, "end": end, "calendar": cal, "pillar": s(&b["pillar"]), "category": s(&b["pillar"]), "priority": if mc { 1 } else { 5 }, "must_complete": mc, "goal_ids": linked_goals(b, &snap["goals"]), "reminder_titles": rts, "reminder_ids": [], "source_kind": src_kind, "source_quote": src_quote, "included": true, "status": "pending", "external_id": ""}));
-                    }
-                }
-                let ex_evs = events_v.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                crate::db::life_coach_ext::spread_crammed_blocks(&mut items, ex_evs, &local_now, &tz_off, owner_wants_today || !today_remaining.is_empty(), active_window);
-                resolve_overlaps(&mut items, ex_evs, &tz_off);
-                let ex_rems = reminders_v.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                for (i, r) in plan["reminders"].as_array().into_iter().flatten().take(60).enumerate() {
-                    let title = s(&r["title"]).trim().to_string();
-                    let Some((src_kind, src_quote)) = grounded_provenance_ext(r, &source_corpus, has_images) else { continue; };
-                    let clean_title = hive_protocol::strip_hive_apple_prefix(&title);
-                    if clean_title.is_empty() || matches_completed_evidence(clean_title, done_rems_all, &completed_work) || auto_completed_titles.iter().any(|t| title_overlap(t, clean_title) >= 0.72) || ex_rems.iter().any(|er| { let raw_et = s(&er["title"]); let et = hive_protocol::strip_hive_apple_prefix(&raw_et); et.eq_ignore_ascii_case(clean_title) || title_overlap(et, clean_title) >= 0.72 }) { continue; }
-                    let due = { let d = s(&r["due"]); if d.trim().is_empty() { String::new() } else { normalize_iso(&d, &tz_off) } };
-                    let raw_lst = s(&r["list"]).trim().to_string();
-                    let lst = avail_lists.iter().find(|l| l.eq_ignore_ascii_case(&raw_lst)).cloned().unwrap_or(raw_lst);
-                    let mc = r["must_complete"].as_bool().unwrap_or(false) || matches_must_complete(r, &prev_mc_keys);
-                    let pri = if mc { 1 } else { r["priority"].as_i64().unwrap_or(5).clamp(0, 9) };
-                    items.push(json!({"id": format!("rem-{ts}-{}", i + 1), "kind": "reminder", "title": short(&title, 64), "due": due, "list": lst, "priority": pri, "must_complete": mc, "pillar": s(&r["pillar"]), "rationale": short(&s(&r["rationale"]), 160), "notes": short(&s(&r["notes"]), 320), "source_kind": src_kind, "source_quote": src_quote, "block_id": "", "included": true, "status": "pending", "external_id": ""}));
-                }
-                link_blocks_and_reminders(&mut items);
+                let mut items = materialize_plan_items(&plan, &PlanGenCtx {
+                    ts, tz_off: &tz_off, local_now: &local_now, include_today: owner_wants_today || !today_remaining.is_empty(),
+                    active_window, source_corpus: &source_corpus, has_images, done_rems: done_rems_all,
+                    completed_work: &completed_work, auto_completed_titles: &auto_completed_titles,
+                    avail_cals: &avail_cals, avail_lists: &avail_lists, prev_mc_keys: &prev_mc_keys,
+                    goals: &snap["goals"], ex_evs: events_v.as_array().map(Vec::as_slice).unwrap_or(&[]),
+                    ex_rems: reminders_v.as_array().map(Vec::as_slice).unwrap_or(&[]),
+                    dismissed_titles: &skip_titles, steer_instruction,
+                });
                 let hdays: Vec<Value> = plan["horizon_days"].as_array().into_iter().flatten().take(31).enumerate().filter_map(|(di, d)| {
                     let focus: Vec<Value> = d["focus"].as_array().into_iter().flatten().take(5).enumerate().filter_map(|(fi, f)| {
                         let (src_kind, src_quote) = grounded_provenance_ext(f, &source_corpus, has_images)?;
-                        Some(json!({"id": format!("f-{di}-{fi}"), "title": short(&s(&f["title"]), 72), "pillar": s(&f["pillar"]), "goal_ids": linked_goals(f, &snap["goals"]), "source_kind": src_kind, "source_quote": src_quote}))
+                        let fttl = s(&f["title"]);
+                        if is_dismissed_title(&fttl, &skip_titles, steer_instruction) { return None; }
+                        Some(json!({"id": format!("f-{di}-{fi}"), "title": short(&fttl, 72), "pillar": s(&f["pillar"]), "goal_ids": linked_goals(f, &snap["goals"]), "source_kind": src_kind, "source_quote": src_quote}))
                     }).collect();
                     (!focus.is_empty()).then(|| json!({"date": s(&d["date"]), "theme": short(&s(&d["theme"]), 36), "focus": focus}))
                 }).collect();
@@ -871,6 +849,46 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
             json!({"ok": false, "error": e})
         }
     }
+}
+
+struct PlanGenCtx<'a> {
+    ts: i64, tz_off: &'a str, local_now: &'a str, include_today: bool,
+    active_window: crate::db::life_coach_ext::ActiveWindow, source_corpus: &'a [String], has_images: bool,
+    done_rems: &'a [Value], completed_work: &'a [Value], auto_completed_titles: &'a [String],
+    avail_cals: &'a [String], avail_lists: &'a [String], prev_mc_keys: &'a [String], goals: &'a Value,
+    ex_evs: &'a [Value], ex_rems: &'a [Value], dismissed_titles: &'a [String], steer_instruction: &'a str,
+}
+
+fn materialize_plan_items(plan: &Value, ctx: &PlanGenCtx<'_>) -> Vec<Value> {
+    let mut items = Vec::new();
+    for (i, b) in plan["blocks"].as_array().into_iter().flatten().take(80).enumerate() {
+        let (title, start, end) = (s(&b["title"]).trim().to_string(), normalize_iso(&s(&b["start"]), ctx.tz_off), normalize_iso(&s(&b["end"]), ctx.tz_off));
+        let Some((src_kind, src_quote)) = grounded_provenance_ext(b, ctx.source_corpus, ctx.has_images) else { continue; };
+        if is_dismissed_title(&title, ctx.dismissed_titles, ctx.steer_instruction) || matches_completed_evidence(&title, ctx.done_rems, ctx.completed_work) || ctx.auto_completed_titles.iter().any(|t| title_overlap(t, &title) >= 0.72) { continue; }
+        if !title.is_empty() && !start.is_empty() && !end.is_empty() {
+            let raw_cal = s(&b["calendar"]).trim().to_string();
+            let cal = ctx.avail_cals.iter().find(|c| c.eq_ignore_ascii_case(&raw_cal)).cloned().unwrap_or_else(|| if raw_cal.is_empty() { "Hive".into() } else { raw_cal });
+            let rts: Vec<String> = b["reminder_titles"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(|x| x.trim().to_string())).filter(|x| !x.is_empty()).collect();
+            let mc = matches_must_complete(b, ctx.prev_mc_keys);
+            items.push(json!({"id": format!("cal-{}-{}", ctx.ts, i + 1), "kind": "calendar", "title": short(&title, 72), "start": start, "end": end, "calendar": cal, "pillar": s(&b["pillar"]), "category": s(&b["pillar"]), "priority": if mc { 1 } else { 5 }, "must_complete": mc, "goal_ids": linked_goals(b, ctx.goals), "reminder_titles": rts, "reminder_ids": [], "source_kind": src_kind, "source_quote": src_quote, "included": true, "status": "pending", "external_id": ""}));
+        }
+    }
+    crate::db::life_coach_ext::spread_crammed_blocks(&mut items, ctx.ex_evs, ctx.local_now, ctx.tz_off, ctx.include_today, ctx.active_window);
+    resolve_overlaps(&mut items, ctx.ex_evs, ctx.tz_off);
+    for (i, r) in plan["reminders"].as_array().into_iter().flatten().take(60).enumerate() {
+        let title = s(&r["title"]).trim().to_string();
+        let Some((src_kind, src_quote)) = grounded_provenance_ext(r, ctx.source_corpus, ctx.has_images) else { continue; };
+        let clean_title = hive_protocol::strip_hive_apple_prefix(&title);
+        if clean_title.is_empty() || is_dismissed_title(clean_title, ctx.dismissed_titles, ctx.steer_instruction) || matches_completed_evidence(clean_title, ctx.done_rems, ctx.completed_work) || ctx.auto_completed_titles.iter().any(|t| title_overlap(t, clean_title) >= 0.72) || ctx.ex_rems.iter().any(|er| { let raw_et = s(&er["title"]); let et = hive_protocol::strip_hive_apple_prefix(&raw_et); et.eq_ignore_ascii_case(clean_title) || title_overlap(et, clean_title) >= 0.72 }) { continue; }
+        let due = { let d = s(&r["due"]); if d.trim().is_empty() { String::new() } else { normalize_iso(&d, ctx.tz_off) } };
+        let raw_lst = s(&r["list"]).trim().to_string();
+        let lst = ctx.avail_lists.iter().find(|l| l.eq_ignore_ascii_case(&raw_lst)).cloned().unwrap_or(raw_lst);
+        let mc = matches_must_complete(r, ctx.prev_mc_keys);
+        let pri = if mc { 1 } else { r["priority"].as_i64().unwrap_or(5).clamp(0, 9) };
+        items.push(json!({"id": format!("rem-{}-{}", ctx.ts, i + 1), "kind": "reminder", "title": short(&title, 64), "due": due, "list": lst, "priority": pri, "must_complete": mc, "pillar": s(&r["pillar"]), "rationale": short(&s(&r["rationale"]), 160), "notes": short(&s(&r["notes"]), 320), "source_kind": src_kind, "source_quote": src_quote, "block_id": "", "included": true, "status": "pending", "external_id": ""}));
+    }
+    link_blocks_and_reminders(&mut items);
+    items
 }
 
 fn linked_goals(item: &Value, goals: &Value) -> Vec<i64> {
@@ -1046,5 +1064,64 @@ mod tests {
         let la = handle_action(&hive, &json!({"kind": "launch_agent", "title": "Research funding options", "prompt": "List upcoming open student project grants."})).unwrap();
         let ltid = la["task_id"].as_i64().unwrap();
         assert!(ltid > 0 && la["parent_task_id"] == 0 && hive.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as p from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(ltid)).unwrap()["p"].as_i64() == Some(0));
+    }
+
+    #[test]
+    fn materialize_plan_items_filters_deleted_titles_and_blocks_ai_must_complete() {
+        let hive = test_hive();
+        save_plan_object(&hive, "proposed", &json!({
+            "generated_at": 500,
+            "items": [
+                {"id":"cal-del","kind":"calendar","title":"Organize storage closet","start":"2026-12-26T14:00:00-06:00","end":"2026-12-26T15:00:00-06:00","status":"pending","external_id":""},
+                {"id":"cal-mc","kind":"calendar","title":"Submit grant application","start":"2026-12-26T15:30:00-06:00","end":"2026-12-26T16:30:00-06:00","status":"applied","external_id":"ek-mc","must_complete":true,"priority":1},
+                {"id":"cal-ai","kind":"calendar","title":"Read blog post","start":"2026-12-26T17:00:00-06:00","end":"2026-12-26T17:45:00-06:00","status":"pending","external_id":"","must_complete":false}
+            ],
+            "dismissed_titles": []
+        })).unwrap();
+        // Owner deletes "Organize storage closet" via update_plan_items.
+        update_plan_items(&hive, &json!({"generated_at": 500, "delete_id": "cal-del"})).unwrap();
+        let prev = planner_state(&hive)["plan"].clone();
+        let dismissed = collect_dismissed_titles(&prev);
+        let prev_mc_keys = collect_must_complete_keys(&prev);
+        assert_eq!(dismissed, vec!["Organize storage closet".to_string()]);
+        assert!(!dismissed.iter().any(|t| t == "Submit grant application"), "applied item must not pollute dismissed_titles");
+
+        let llm_plan = json!({
+            "blocks": [
+                {"title":"Organize storage closet","start":"2026-12-26T14:00:00-06:00","end":"2026-12-26T15:00:00-06:00","calendar":"Hive","pillar":"admin","goal_ids":[],"reminder_titles":[],"must_complete":true,"source_kind":"existing_reminder","source_quote":"Organize storage closet"},
+                {"title":"Read blog post","start":"2026-12-26T16:00:00-06:00","end":"2026-12-26T16:45:00-06:00","calendar":"Hive","pillar":"learning","goal_ids":[],"reminder_titles":[],"must_complete":true,"source_kind":"existing_reminder","source_quote":"Read blog post"},
+                {"title":"Submit grant application","start":"2026-12-26T18:00:00-06:00","end":"2026-12-26T19:00:00-06:00","calendar":"Hive","pillar":"club","goal_ids":[],"reminder_titles":[],"must_complete":false,"source_kind":"existing_reminder","source_quote":"Submit grant application"}
+            ],
+            "reminders": [
+                {"title":"Organize storage closet","due":"2026-12-26T14:00:00-06:00","list":"Hive","priority":5,"must_complete":true,"pillar":"admin","rationale":"","notes":"","source_kind":"existing_reminder","source_quote":"Organize storage closet"},
+                {"title":"Read blog post","due":"2026-12-26T16:00:00-06:00","list":"Hive","priority":5,"must_complete":true,"pillar":"learning","rationale":"","notes":"","source_kind":"existing_reminder","source_quote":"Read blog post"},
+                {"title":"Submit grant application","due":"2026-12-26T18:00:00-06:00","list":"Hive","priority":5,"must_complete":false,"pillar":"club","rationale":"","notes":"","source_kind":"existing_reminder","source_quote":"Submit grant application"}
+            ]
+        });
+        let corpus = vec!["organize storage closet".into(), "read blog post".into(), "submit grant application".into()];
+        let win = crate::db::life_coach_ext::ActiveWindow { start_min: 760, end_min: 1530 };
+        let items = materialize_plan_items(&llm_plan, &PlanGenCtx {
+            ts: 600, tz_off: "-06:00", local_now: "2026-12-26T12:00:00-06:00", include_today: true, active_window: win,
+            source_corpus: &corpus, has_images: false, done_rems: &[], completed_work: &[], auto_completed_titles: &[],
+            avail_cals: &["Hive".into()], avail_lists: &["Hive".into()], prev_mc_keys: &prev_mc_keys,
+            goals: &json!([]), ex_evs: &[], ex_rems: &[], dismissed_titles: &dismissed, steer_instruction: "",
+        });
+        assert!(items.iter().all(|i| !s(&i["title"]).eq_ignore_ascii_case("Organize storage closet")), "deleted item must not be regenerated");
+        let ai_blk = items.iter().find(|i| i["kind"] == "calendar" && i["title"] == "Read blog post").unwrap();
+        let ai_rem = items.iter().find(|i| i["kind"] == "reminder" && i["title"] == "Read blog post").unwrap();
+        assert_eq!((ai_blk["must_complete"].as_bool(), ai_rem["must_complete"].as_bool()), (Some(false), Some(false)), "AI-proposed must_complete must be ignored");
+        let mc_blk = items.iter().find(|i| i["kind"] == "calendar" && i["title"] == "Submit grant application").unwrap();
+        let mc_rem = items.iter().find(|i| i["kind"] == "reminder" && i["title"] == "Submit grant application").unwrap();
+        assert_eq!((mc_blk["must_complete"].as_bool(), mc_blk["priority"].as_i64(), mc_rem["must_complete"].as_bool(), mc_rem["priority"].as_i64()), (Some(true), Some(1), Some(true), Some(1)), "owner-toggled must_complete must be preserved");
+
+        // Explicitly asking for the deleted item in steer_instruction allows it to be scheduled again.
+        let steered = materialize_plan_items(&llm_plan, &PlanGenCtx {
+            ts: 601, tz_off: "-06:00", local_now: "2026-12-26T12:00:00-06:00", include_today: true, active_window: win,
+            source_corpus: &corpus, has_images: false, done_rems: &[], completed_work: &[], auto_completed_titles: &[],
+            avail_cals: &["Hive".into()], avail_lists: &["Hive".into()], prev_mc_keys: &prev_mc_keys,
+            goals: &json!([]), ex_evs: &[], ex_rems: &[], dismissed_titles: &dismissed,
+            steer_instruction: "Actually please schedule Organize storage closet this afternoon",
+        });
+        assert!(steered.iter().any(|i| i["kind"] == "calendar" && i["title"] == "Organize storage closet"));
     }
 }
