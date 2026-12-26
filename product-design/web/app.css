@@ -278,6 +278,9 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 .md-rich .ev-shot span { font-size:var(--t-meta); color:var(--muted); padding:0 4px; }
 .md-rich a.hive-jump { display:inline-flex; align-items:center; gap:4px; padding:1px 8px; border-radius:999px; background:var(--surface-2); border:1px solid var(--line-strong); color:var(--link); text-decoration:none; font-size:var(--t-meta); font-weight:550; }
 .md-rich a.hive-jump:hover { background:var(--surface-3); color:var(--fg); }
+.md-rich math { font-family:"STIX Two Math","Cambria Math","Apple Symbols",math; font-size:1.05em; color:inherit; }
+.md-rich .md-math-block { margin:12px 0; padding:10px 14px; border-radius:10px; background:var(--surface); border:1px solid var(--line); overflow-x:auto; text-align:center; }
+.md-rich .md-math-block math { font-size:1.12em; }
 .workspace .reply-preview { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
 .workspace details[open] .reply-preview { display:none; }
 .input-record { margin:0 0 16px; white-space:pre-wrap; overflow-wrap:anywhere; }

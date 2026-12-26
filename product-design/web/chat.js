@@ -726,6 +726,203 @@ function isWebOutcomeImage(href, plainLabel, isBang = false) {
   return /^(?:https?:\/\/[^/]+)?\/api\/files\//i.test(clean) ? (OUTCOME_IMG_EXT.test(noQ) || OUTCOME_IMG_EXT.test(plainLabel)) : (/^https?:\/\//i.test(clean) && OUTCOME_IMG_EXT.test(noQ));
 }
 
+const TEX_LOWER = { alpha:'α',beta:'β',gamma:'γ',delta:'δ',epsilon:'ϵ',varepsilon:'ε',zeta:'ζ',eta:'η',theta:'θ',vartheta:'ϑ',iota:'ι',kappa:'κ',varkappa:'ϰ',lambda:'λ',mu:'μ',nu:'ν',xi:'ξ',pi:'π',varpi:'ϖ',rho:'ρ',varrho:'ϱ',sigma:'σ',varsigma:'ς',tau:'τ',upsilon:'υ',phi:'ϕ',varphi:'φ',chi:'χ',psi:'ψ',omega:'ω' };
+const TEX_UPPER = { Gamma:'Γ',Delta:'Δ',Theta:'Θ',Lambda:'Λ',Xi:'Ξ',Pi:'Π',Sigma:'Σ',Upsilon:'Υ',Phi:'Φ',Psi:'Ψ',Omega:'Ω' };
+const TEX_SYM = {
+  Box:'□',square:'□',blacksquare:'■',nabla:'∇',partial:'∂',hbar:'ℏ',ell:'ℓ',infty:'∞',aleph:'ℵ',Re:'ℜ',Im:'ℑ',wp:'℘',emptyset:'∅',varnothing:'∅',
+  sim:'∼',simeq:'≃',approx:'≈',equiv:'≡',cong:'≅',propto:'∝',doteq:'≐',triangleq:'≜',neq:'≠',ne:'≠',le:'≤',leq:'≤',ge:'≥',geq:'≥',ll:'≪',gg:'≫',lesssim:'≲',gtrsim:'≳',
+  pm:'±',mp:'∓',times:'×',div:'÷',cdot:'·',ast:'∗',star:'⋆',circ:'∘',bullet:'•',oplus:'⊕',otimes:'⊗',odot:'⊙',dagger:'†',ddagger:'‡',perp:'⊥',parallel:'∥',angle:'∠',
+  to:'→',rightarrow:'→',leftarrow:'←',leftrightarrow:'↔',mapsto:'↦',Rightarrow:'⇒',implies:'⇒',Leftarrow:'⇐',Leftrightarrow:'⇔',iff:'⇔',uparrow:'↑',downarrow:'↓',updownarrow:'↕',
+  in:'∈',notin:'∉',ni:'∋',subset:'⊂',subseteq:'⊆',supset:'⊃',supseteq:'⊇',cup:'∪',cap:'∩',setminus:'∖',forall:'∀',exists:'∃',neg:'¬',lnot:'¬',land:'∧',wedge:'∧',lor:'∨',vee:'∨',mid:'∣',nmid:'∤',
+  sum:'∑',prod:'∏',coprod:'∐',int:'∫',iint:'∬',iiint:'∭',oint:'∮',dots:'…',ldots:'…',cdots:'⋯',vdots:'⋮',ddots:'⋱',
+  langle:'⟨',rangle:'⟩',lceil:'⌈',rceil:'⌉',lfloor:'⌊',rfloor:'⌋',triangle:'△',therefore:'∴',because:'∵',prime:'′',degree:'°',backslash:'\\',
+  '{':'{','}':'}','%':'%','_':'_','$':'$','&':'&','#':'#','|':'‖',
+};
+const TEX_FUNCS = new Set(['sin','cos','tan','cot','sec','csc','arcsin','arccos','arctan','sinh','cosh','tanh','exp','log','ln','lg','lim','limsup','liminf','sup','inf','max','min','arg','det','dim','gcd','hom','ker','Pr','deg','Tr','tr','rank','diag','sgn']);
+const TEX_BIGOP = new Set(['∑','∏','∐','∫','∬','∭','∮']);
+const TEX_ACCENTS = { dot:'˙',ddot:'¨',hat:'^',widehat:'^',bar:'¯',overline:'¯',tilde:'~',widetilde:'~',vec:'→' };
+const TEX_SPACE = { ',':'0.17em',':':'0.22em','>':'0.22em',';':'0.28em',' ':'0.25em',quad:'1em',qquad:'2em','!':'-0.17em' };
+const TEX_BB = { R:'ℝ',C:'ℂ',Z:'ℤ',N:'ℕ',Q:'ℚ',P:'ℙ',E:'𝔼',H:'ℍ',F:'𝔽',T:'𝕋',S:'𝕊',K:'𝕂',1:'𝟙' };
+const TEX_CAL = { A:'𝒜',B:'ℬ',C:'𝒞',D:'𝒟',E:'ℰ',F:'ℱ',G:'𝒢',H:'ℋ',I:'ℐ',J:'𝒥',K:'𝒦',L:'ℒ',M:'ℳ',N:'𝒩',O:'𝒪',P:'𝒫',Q:'𝒬',R:'ℛ',S:'𝒮',T:'𝒯',U:'𝒰',V:'𝒱',W:'𝒲',X:'𝒳',Y:'𝒴',Z:'𝒵' };
+const TEX_SKIP = new Set(['displaystyle','textstyle','scriptstyle','scriptscriptstyle','limits','nolimits','nonumber','notag','big','Big','bigg','Bigg','bigl','bigr','Bigl','Bigr','biggl','biggr','Biggl','Biggr']);
+const TEX_ENV_DELIM = { cases:['{',''], pmatrix:['(',')'], bmatrix:['[',']'], Bmatrix:['{','}'], vmatrix:['|','|'], Vmatrix:['‖','‖'] };
+
+export function renderLatexMathMl(tex, display = false, esc = s => String(s || '')) {
+  const src = String(tex || '').trim();
+  if (!src) return '';
+  const parse = (s, depth = 0) => {
+    if (depth > 10) return `<mtext>${esc(s)}</mtext>`;
+    let i = 0;
+    const n = s.length, skipWs = () => { while (i < n && /\s/.test(s[i])) i++; };
+    const readCmd = () => {
+      i++;
+      if (i >= n) return '';
+      if (!/[a-zA-Z]/.test(s[i])) return s[i++];
+      let k = '';
+      while (i < n && /[a-zA-Z]/.test(s[i])) k += s[i++];
+      return k;
+    };
+    const readRawArg = () => {
+      skipWs();
+      if (i >= n) return '';
+      if (s[i] !== '{') return s[i] === '\\' ? '\\' + readCmd() : s[i++];
+      i++;
+      let d = 1, out = '';
+      while (i < n && d > 0) {
+        const c = s[i++];
+        if (c === '\\' && i < n) { out += c + s[i++]; continue; }
+        if (c === '{') { d++; out += c; } else if (c === '}') { d--; if (d > 0) out += c; } else out += c;
+      }
+      return out;
+    };
+    const readAtom = () => {
+      skipWs();
+      if (i >= n) return '';
+      const c = s[i];
+      if (c === '{') return `<mrow>${parse(readRawArg(), depth + 1)}</mrow>`;
+      if (c === '\\') {
+        const cmd = readCmd();
+        if (TEX_SKIP.has(cmd)) return '';
+        if (cmd === 'left' || cmd === 'right') {
+          skipWs();
+          if (i < n && s[i] === '.') { i++; return ''; }
+          if (i < n && s[i] === '\\') { const dc = readCmd(); return `<mo stretchy="true">${esc(TEX_SYM[dc] || dc)}</mo>`; }
+          return i < n ? `<mo stretchy="true">${esc(s[i++])}</mo>` : '';
+        }
+        if (cmd in TEX_SPACE) return `<mspace width="${TEX_SPACE[cmd]}"/>`;
+        if (cmd === 'text' || cmd === 'textrm' || cmd === 'mbox' || cmd === 'hbox') return `<mtext>${esc(readRawArg())}</mtext>`;
+        if (cmd === 'operatorname') return `<mi mathvariant="normal">${esc(readRawArg())}</mi>`;
+        if (cmd === 'mathrm' || cmd === 'mathsf' || cmd === 'mathtt' || cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'bm' || cmd === 'mathit') {
+          const mv = (cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'bm') ? 'bold' : (cmd === 'mathsf' ? 'sans-serif' : (cmd === 'mathtt' ? 'monospace' : (cmd === 'mathit' ? 'italic' : 'normal')));
+          const raw = readRawArg();
+          return /^[a-zA-Z0-9\s._-]+$/.test(raw) ? `<mi mathvariant="${mv}">${esc(raw)}</mi>` : `<mrow mathvariant="${mv}">${parse(raw, depth + 1)}</mrow>`;
+        }
+        if (cmd === 'mathbb' || cmd === 'mathcal' || cmd === 'mathscr') {
+          const mp = cmd === 'mathbb' ? TEX_BB : TEX_CAL, raw = readRawArg();
+          return `<mi mathvariant="normal">${esc([...raw].map(ch => mp[ch] || ch).join(''))}</mi>`;
+        }
+        if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
+          const a = readRawArg(), b = readRawArg();
+          return `<mfrac><mrow>${parse(a, depth + 1)}</mrow><mrow>${parse(b, depth + 1)}</mrow></mfrac>`;
+        }
+        if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
+          const a = readRawArg(), b = readRawArg();
+          return `<mrow><mo stretchy="true">(</mo><mfrac linethickness="0"><mrow>${parse(a, depth + 1)}</mrow><mrow>${parse(b, depth + 1)}</mrow></mfrac><mo stretchy="true">)</mo></mrow>`;
+        }
+        if (cmd === 'sqrt') {
+          skipWs();
+          let idx = '';
+          if (i < n && s[i] === '[') { i++; while (i < n && s[i] !== ']') idx += s[i++]; if (i < n) i++; }
+          const body = parse(readRawArg(), depth + 1);
+          return idx ? `<mroot><mrow>${body}</mrow><mrow>${parse(idx, depth + 1)}</mrow></mroot>` : `<msqrt><mrow>${body}</mrow></msqrt>`;
+        }
+        if (cmd === 'overset' || cmd === 'underset') {
+          const a = parse(readRawArg(), depth + 1), b = parse(readRawArg(), depth + 1);
+          return cmd === 'overset' ? `<mover><mrow>${b}</mrow><mrow>${a}</mrow></mover>` : `<munder><mrow>${b}</mrow><mrow>${a}</mrow></munder>`;
+        }
+        if (cmd === 'underline') return `<munder accentunder="true"><mrow>${parse(readRawArg(), depth + 1)}</mrow><mo stretchy="true">_</mo></munder>`;
+        if (cmd in TEX_ACCENTS) {
+          const body = parse(readRawArg(), depth + 1), str = (cmd === 'widehat' || cmd === 'overline' || cmd === 'widetilde') ? ' stretchy="true"' : '';
+          return `<mover accent="true"><mrow>${body}</mrow><mo${str}>${esc(TEX_ACCENTS[cmd])}</mo></mover>`;
+        }
+        if (cmd === 'begin') {
+          const env = readRawArg(), endTok = `\\end{${env}}`, idx = s.indexOf(endTok, i);
+          const inner = idx >= 0 ? s.slice(i, idx) : s.slice(i);
+          i = idx >= 0 ? idx + endTok.length : n;
+          const rows = inner.split(/\\\\/).map(r => r.trim()).filter(Boolean)
+            .map(r => `<mtr>${r.split('&').map(c => `<mtd>${parse(c, depth + 1)}</mtd>`).join('')}</mtr>`).join('');
+          const tbl = `<mtable>${rows}</mtable>`, d = TEX_ENV_DELIM[env];
+          return d ? `<mrow>${d[0] ? `<mo stretchy="true">${esc(d[0])}</mo>` : ''}${tbl}${d[1] ? `<mo stretchy="true">${esc(d[1])}</mo>` : ''}</mrow>` : tbl;
+        }
+        if (cmd in TEX_LOWER) return `<mi>${TEX_LOWER[cmd]}</mi>`;
+        if (cmd in TEX_UPPER) return `<mi mathvariant="normal">${TEX_UPPER[cmd]}</mi>`;
+        if (TEX_FUNCS.has(cmd)) return `<mi mathvariant="normal">${cmd}</mi>`;
+        if (cmd in TEX_SYM) {
+          const sym = TEX_SYM[cmd];
+          return (cmd === 'Box' || cmd === 'square' || cmd === 'hbar' || cmd === 'ell' || cmd === 'infty' || cmd === 'aleph') ? `<mi mathvariant="normal">${esc(sym)}</mi>` : `<mo>${esc(sym)}</mo>`;
+        }
+        return `<mi mathvariant="normal">${esc(cmd)}</mi>`;
+      }
+      i++;
+      if (c === '-') return '<mo>−</mo>';
+      if (c === '\'') return '<mo>′</mo>';
+      if (/[0-9]/.test(c)) { let num = c; while (i < n && (/[0-9]/.test(s[i]) || (s[i] === '.' && /[0-9]/.test(s[i + 1] || '')))) num += s[i++]; return `<mn>${num}</mn>`; }
+      if (/[a-zA-Z]/.test(c)) return `<mi>${c}</mi>`;
+      return `<mo>${esc(c)}</mo>`;
+    };
+    const items = [];
+    while (i < n) {
+      skipWs();
+      if (i >= n) break;
+      if (s[i] === '}') { i++; break; }
+      let base = (s[i] === '^' || s[i] === '_') ? '<mrow></mrow>' : readAtom();
+      let sub = '', sup = '';
+      for (;;) {
+        const sv = i; skipWs();
+        if (i < n && s[i] === '\'') {
+          let pr = ''; while (i < n && s[i] === '\'') { pr += '′'; i++; }
+          sup = sup ? `<mrow>${sup}<mo>${pr}</mo></mrow>` : `<mo>${pr}</mo>`;
+          continue;
+        }
+        if (i < n && (s[i] === '^' || s[i] === '_')) {
+          const isSup = s[i++] === '^', val = readAtom() || '<mrow></mrow>';
+          if (isSup) sup = val; else sub = val;
+          continue;
+        }
+        i = sv; break;
+      }
+      if (sub || sup) {
+        const isBig = display && [...TEX_BIGOP].some(op => base.includes(`>${op}<`));
+        if (sub && sup) base = isBig ? `<munderover>${base}${sub}${sup}</munderover>` : `<msubsup>${base}${sub}${sup}</msubsup>`;
+        else if (sup) base = isBig ? `<mover>${base}${sup}</mover>` : `<msup>${base}${sup}</msup>`;
+        else base = isBig ? `<munder>${base}${sub}</munder>` : `<msub>${base}${sub}</msub>`;
+      }
+      if (base) items.push(base);
+    }
+    return items.length === 1 ? items[0] : items.join('');
+  };
+  return `<math xmlns="http://www.w3.org/1998/Math/MathML" display="${display ? 'block' : 'inline'}"><mrow>${parse(src, 0)}</mrow></math>`;
+}
+
+function maskInlineMath(text, tokens, esc) {
+  let out = '', i = 0;
+  const n = text.length;
+  const push = (tex, disp) => { const idx = tokens.length; tokens.push(renderLatexMathMl(tex, disp, esc)); return `\uE002MATH${idx}\uE003`; };
+  while (i < n) {
+    const c = text[i];
+    if (c === '\\') {
+      if (text[i + 1] === '(' || text[i + 1] === '[') {
+        const isDisp = text[i + 1] === '[', close = isDisp ? '\\]' : '\\)';
+        const end = text.indexOf(close, i + 2);
+        if (end > i + 2 && text.slice(i + 2, end).trim()) { out += push(text.slice(i + 2, end), isDisp); i = end + 2; continue; }
+      }
+      out += c + (text[i + 1] || ''); i += 2; continue;
+    }
+    if (c === '$') {
+      if (text[i + 1] === '$') {
+        const end = text.indexOf('$$', i + 2);
+        if (end > i + 2 && text.slice(i + 2, end).trim()) { out += push(text.slice(i + 2, end), true); i = end + 2; continue; }
+        out += '$$'; i += 2; continue;
+      }
+      if (i + 1 < n && !/\s/.test(text[i + 1])) {
+        let j = i + 1, found = -1;
+        while (j < n) {
+          if (text[j] === '\\') { j += 2; continue; }
+          if (text[j] === '\n') break;
+          if (text[j] === '$') {
+            if (!/\s/.test(text[j - 1]) && !/[0-9$]/.test(text[j + 1] || '')) found = j;
+            break;
+          }
+          j++;
+        }
+        if (found > i + 1) { out += push(text.slice(i + 1, found), false); i = found + 1; continue; }
+      }
+    }
+    out += c; i++;
+  }
+  return out;
+}
+
 export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
   const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
   const shotBtn = (srcEsc, capEsc, compact = false) => {
@@ -736,16 +933,22 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
   };
   let gallery = [], gallerySeen = new Set();
   const inline = s => {
-    const htmlImgs = [];
-    const masked = String(s || '').replace(/<img\b([^>]*?)\/?>/gi, (m, attrs) => {
+    const htmlImgs = [], codeSpans = [], mathSpans = [];
+    let masked = String(s || '').replace(/`([^`]+)`/g, (_, c) => {
+      const idx = codeSpans.length; codeSpans.push(c); return `\uE002CODE${idx}\uE003`;
+    });
+    masked = masked.replace(/<img\b([^>]*?)\/?>/gi, (m, attrs) => {
       const parsed = parseSafeHtmlImg(attrs);
       if (!parsed) return m;
       const idx = htmlImgs.length;
       htmlImgs.push(parsed);
       return `\uE002HIMG${idx}\uE003`;
     });
+    if (masked.includes('$') || masked.includes('\\(') || masked.includes('\\[')) {
+      masked = maskInlineMath(masked, mathSpans, esc);
+    }
     let out = esc(masked);
-    out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
+    if (codeSpans.length) out = out.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => `<code>${esc(codeSpans[Number(idx)])}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
       const f = decodeHiveFileHref(href);
@@ -783,6 +986,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
         return im ? shotBtn(esc(im.src), esc(im.alt), true) : '';
       });
     }
+    if (mathSpans.length) out = out.replace(/\uE002MATH(\d+)\uE003/g, (_, idx) => mathSpans[Number(idx)] || '');
     return out;
   };
   const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
@@ -816,6 +1020,27 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
       continue;
     }
     if (inCode) { codeBuf.push(line); continue; }
+    if (t.startsWith('$$') || t.startsWith('\\[')) {
+      const closeTok = t.startsWith('\\[') ? '\\]' : '$$';
+      let rest = t.slice(2), closed = false, j = i + 1;
+      const endPos = rest.indexOf(closeTok);
+      const mBuf = [];
+      if (endPos >= 0) { mBuf.push(rest.slice(0, endPos)); closed = true; }
+      else {
+        mBuf.push(rest);
+        while (j < lines.length) {
+          const lt = lines[j].trim(), ep = lt.indexOf(closeTok);
+          if (ep >= 0) { mBuf.push(lt.slice(0, ep)); closed = true; j++; break; }
+          mBuf.push(lines[j]); j++;
+        }
+      }
+      const expr = mBuf.join('\n').trim();
+      if (closed && expr) {
+        flushList(); flushTable(); flushGallery();
+        out.push(`<div class="md-math-block">${renderLatexMathMl(expr, true, esc)}</div>`);
+        i = j - 1; continue;
+      }
+    }
     if (/^<details\b[^>]*>/i.test(t)) { flushList(); flushTable(); flushGallery();
       const inner = [t.replace(/^<details\b[^>]*>/i, '')];
       let depth = 1;

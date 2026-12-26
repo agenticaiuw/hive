@@ -407,3 +407,24 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   });
   assert.ok(subDeepHtml.includes('data-v5-sub-back="1"') && subDeepHtml.includes('Explicit subagent') && subDeepHtml.includes('Scanning files'), 'deep-linked child_task subagent must stay inside Subagents inspector');
 });
+
+test('renderRichOutcomeHtml renders inline & display LaTeX math to native MathML without corrupting code or currency', () => {
+  const md = [
+    '- Overshoots by **$10^{122}\\times$**, with ($T^{\\text{vac}}_{\\mu\\nu}k^\\mu k^\\nu = 0$) and $M_P^2/L_H^2 \\sim H_0^2 M_P^2$.',
+    '- Non-local ($R\\Box^{-2}R$), zero bare $\\Lambda$, evolving $w(z)\\neq -1$, $w=0$, and $\\dot{G}/G$ bounds.',
+    '- Budget is $15 to $30 (or $5-$10) while inline code `$x^2$` stays literal, and $x^2$ after $5 still renders.',
+    '',
+    '$$',
+    '\\frac{1}{2} R_{\\mu\\nu} + \\Lambda g_{\\mu\\nu} = \\sqrt{x}',
+    '$$',
+  ].join('\n');
+  const html = renderRichOutcomeHtml(md, esc);
+  assert.ok(html.includes('<math ') && html.includes('<msup><mn>10</mn><mrow><mn>122</mn></mrow></msup><mo>×</mo>'), '10^{122}\\times must render MathML superscript + times');
+  assert.ok(html.includes('<msubsup><mi>T</mi><mrow><mi>μ</mi><mi>ν</mi></mrow><mrow><mtext>vac</mtext></mrow></msubsup>'), 'tensor with both super- and subscript must emit <msubsup> with sub first');
+  assert.ok(html.includes('<msubsup><mi>M</mi><mi>P</mi><mn>2</mn></msubsup>') && html.includes('<mo>∼</mo>'), 'M_P^2 and \\sim must render cleanly');
+  assert.ok(html.includes('<msup><mi mathvariant="normal">□</mi><mrow><mo>−</mo><mn>2</mn></mrow></msup>'), '\\Box^{-2} must render box with negative exponent');
+  assert.ok(html.includes('<mi mathvariant="normal">Λ</mi>') && html.includes('<mo>≠</mo>') && html.includes('<mover accent="true"><mrow><mi>G</mi></mrow><mo>˙</mo></mover>'), '\\Lambda, \\neq, and \\dot{G} must render cleanly');
+  assert.ok(html.includes('class="md-math-block"') && html.includes('<mfrac>') && html.includes('<msqrt>'), 'display $$...$$ block must render fraction and square root');
+  assert.ok(html.includes('$15 to $30 (or $5-$10)') && html.includes('<code>$x^2$</code>'), 'currency amounts and inline code must never be parsed as math');
+  assert.ok(html.includes('<msup><mi>x</mi><mn>2</mn></msup>'), 'math after currency on same line must still render');
+});

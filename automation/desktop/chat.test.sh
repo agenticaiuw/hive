@@ -1021,6 +1021,18 @@ struct ChatTests {
         precondition(!IdeStore.shouldFetchLocalSubagent(childSub) && !IdeStore.shouldFetchLocalSubagent(SubagentItem(id: "agent-51", kind: "project_subagent", name: "Sec", status: "error", prompt: "", summary: "", activity: "", device: "", model: "", effort: "", taskId: 902, updated: 6000, hasHistory: true)) && IdeStore.shouldFetchLocalSubagent(SubagentItem(id: "uuid-abc", kind: "inner", name: "Inner", status: "working", prompt: "", summary: "", activity: "", device: "", model: "", effort: "", taskId: 0, updated: 5000, hasHistory: true)), "shouldFetchLocalSubagent must skip server-backed child_task/project_subagent IDs")
         subStore.openSubagentHistory(childSub, parentTaskId: 901)
         precondition(subStore.selectedChat == 901 && subStore.inspectedSubagent?.id == "task-903" && subStore.inspectedSubagentParentTaskId == 901 && !subStore.subagents.isEmpty, "openSubagentHistory for child_task must keep selectedChat on parent and preserve parent subagents list")
+        // #3323 Mac UnifiedMarkdownBuilder renders inline & display LaTeX math with baselineOffset scripts & symbols without false-matching currency or code
+        let mathMd = "Overshoots by **$10^{122}\\times$**, ($T^{\\text{vac}}_{\\mu\\nu}k^\\mu k^\\nu = 0$), $R\\Box^{-2}R$, $\\Lambda$, $w(z)\\neq -1$, $\\dot{G}/G$. Budget $15 to $30 and `$x^2$`."
+        let mathAttr = UnifiedMarkdownBuilder.build(mathMd)
+        let mathStr = mathAttr.string
+        precondition(!mathStr.contains("\\times") && !mathStr.contains("\\Lambda") && !mathStr.contains("\\Box") && !mathStr.contains("\\dot") && !mathStr.contains("\\neq"), "Raw LaTeX commands must be rendered cleanly: \(mathStr)")
+        precondition(mathStr.contains("10122×") && mathStr.contains("μν") && mathStr.contains("□") && mathStr.contains("Λ") && mathStr.contains("≠") && mathStr.contains("G\u{0307}/G"), "Math symbols & accents must appear: \(mathStr)")
+        precondition(mathStr.contains("$15 to $30") && mathStr.contains("$x^2$"), "Currency and inline code must stay literal: \(mathStr)")
+        var sawSup = false, sawSub = false
+        mathAttr.enumerateAttribute(.baselineOffset, in: NSRange(location: 0, length: mathAttr.length)) { val, _, _ in
+            if let n = val as? CGFloat { if n > 1 { sawSup = true }; if n < -1 { sawSub = true } }
+        }
+        precondition(sawSup && sawSub, "Superscripts and subscripts must carry non-zero baselineOffset")
         precondition(crMeta1.title == "Ship release" && crMeta1.rightText == "Waiting" && crMeta1.isException && !crMeta1.rightText.contains("·") && crMeta2.rightText == "Hive" && !crMeta2.isException && crProjs.count == 2 && crProjs.first(where: { $0.slug == "hive-app" })?.waitingCount == 1 && crProjs.first(where: { $0.slug == "demo-app" })?.totalCount == 2 && crViews.first(where: { $0.id == "goals" })?.count == 1)
         print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2676 untruncated Life Coach messages & proactive coach reply path, #2874 Structured Multi-Field Review, #2878 Calm Rail v5, #2880 fast-typing burst coalescing, #2883 per-task inline decision isolation, #2884 append-only outcome revision switcher + never-override-while-viewing, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
     }

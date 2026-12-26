@@ -60,21 +60,47 @@ enum UnifiedMarkdownBuilder {
         return href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
     }
 
+    private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any]) {
+        guard raw.contains("$") || raw.contains("\\(") || raw.contains("\\[") else {
+            out.append(NSAttributedString(string: raw, attributes: baseAttrs)); return
+        }
+        let ns = raw as NSString
+        var cur = 0
+        while cur < ns.length, let hit = LatexMathRenderer.nextMathSpan(in: ns, from: cur) {
+            if hit.range.location > cur {
+                out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cur, length: hit.range.location - cur)), attributes: baseAttrs))
+            }
+            out.append(LatexMathRenderer.render(hit.tex, baseFont: baseFont, color: color, paraStyle: paraStyle, display: hit.display))
+            cur = hit.range.location + hit.range.length
+        }
+        if cur < ns.length { out.append(NSAttributedString(string: ns.substring(from: cur), attributes: baseAttrs)) }
+    }
+
     private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, baseDir: String? = nil, depth: Int = 0) -> NSMutableAttributedString {
         let out = NSMutableAttributedString()
         var baseAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: color]
         if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
         guard depth < 4 else { return NSMutableAttributedString(string: raw, attributes: baseAttrs) }
-        // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*
+        // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*, with math spans protected against *italic*
         let pattern = #"!?\[([^\]]+)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
         guard let re = try? NSRegularExpression(pattern: pattern) else {
-            return NSMutableAttributedString(string: raw, attributes: baseAttrs)
+            appendTextWithMath(raw, to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+            return out
         }
         let ns = raw as NSString
         var cursor = 0
         for m in re.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+            if m.range.location < cursor { continue }
+            if m.range(at: 6).location != NSNotFound, let mh = LatexMathRenderer.nextMathSpan(in: ns, from: cursor), mh.range.location < m.range.location + m.range.length && mh.range.location + mh.range.length > m.range.location {
+                if mh.range.location > cursor {
+                    appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: mh.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+                }
+                out.append(LatexMathRenderer.render(mh.tex, baseFont: baseFont, color: color, paraStyle: paraStyle, display: mh.display))
+                cursor = mh.range.location + mh.range.length
+                continue
+            }
             if m.range.location > cursor {
-                out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), attributes: baseAttrs))
+                appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
             }
             let hr = m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3)
             if m.range(at: 1).location != NSNotFound, hr.location != NSNotFound {
@@ -105,7 +131,7 @@ enum UnifiedMarkdownBuilder {
             cursor = m.range.location + m.range.length
         }
         if cursor < ns.length {
-            out.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
+            appendTextWithMath(ns.substring(from: cursor), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
         }
         return out
     }
@@ -170,6 +196,31 @@ enum UnifiedMarkdownBuilder {
                 continue
             }
             if inCode { codeBuf.append(line); i += 1; continue }
+            if trim.hasPrefix("$$") || trim.hasPrefix("\\[") {
+                let isBr = trim.hasPrefix("\\["), closeTok = isBr ? "\\]" : "$$"
+                var body = String(trim.dropFirst(2)), closed = false
+                if let r = body.range(of: closeTok) { body = String(body[..<r.lowerBound]); closed = true }
+                var j = i + 1
+                var mLines = [body]
+                while !closed && j < lines.count {
+                    let lt = lines[j].trimmingCharacters(in: .whitespaces)
+                    if let r = lt.range(of: closeTok) { mLines.append(String(lt[..<r.lowerBound])); closed = true; j += 1; break }
+                    mLines.append(lines[j]); j += 1
+                }
+                if closed {
+                    let expr = mLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !expr.isEmpty {
+                        appendBreakIfNeeded()
+                        let ps = NSMutableParagraphStyle(); ps.alignment = .center; ps.lineSpacing = 4; ps.paragraphSpacing = 10
+                        let block = NSTextBlock(); block.backgroundColor = codeBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
+                        ps.textBlocks = [block]
+                        let attr = NSMutableAttributedString(attributedString: LatexMathRenderer.render(expr, baseFont: bodyFont, color: fgColor, paraStyle: ps, display: true))
+                        attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
+                        doc.append(attr)
+                        i = j; continue
+                    }
+                }
+            }
             if i + 1 < lines.count && isTableRow(line) && isTableSep(lines[i + 1]) {
                 appendBreakIfNeeded()
                 let headers = splitCells(line)
