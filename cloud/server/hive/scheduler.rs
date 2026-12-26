@@ -1399,9 +1399,9 @@ impl Hive {
             let unresolved = self.unresolved_deps(&self.task_deps(&info));
             if !unresolved.is_empty() {
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                let w = s(&e["why"]);
+                let (w, no, nh, nd) = (s(&e["why"]), s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
                 let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
-                self.db.run("update tasks set status='waiting_on', needs_is_error=0, resume_at=0, why=null, need=null, progress=?, updated=? where id=?", args!(prog.clone(), now(), task));
+                self.db.run("update tasks set status='waiting_on', needs_is_error=0, resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=?", args!(no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog.clone(), now(), task));
                 ops::resolve_open_clarifications(self, task, agent, "waiting_on");
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
@@ -1412,9 +1412,9 @@ impl Hive {
                 let has_apr = ops::has_pending_approval(self, agent, task);
                 let (why, need) = (s(&e["why"]), s(&e["need"]));
                 let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
-                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]));
-                let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.trim().is_empty() && s(&info["outcome"]).trim() != no.trim()) || (!nh.trim().is_empty() && s(&info["outcome_html"]).trim() != nh.trim()) || (!nd.trim().is_empty() && s(&info["outcome_diff"]).trim() != nd.trim()));
-                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(i64::from(e["is_error"] == true), nw, nn, prog, chg, chg, now(), task));
+                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
+                let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
+                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(i64::from(e["is_error"] == true), nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
                 if !has_apr { ops::save_clarification(self, task, &why, &need, &e["options"]); }
                 ops::expire_takeover_approvals(self, agent);
                 self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));

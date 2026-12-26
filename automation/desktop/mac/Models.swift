@@ -1187,6 +1187,21 @@ struct TaskThreadItem: Identifiable, Equatable {
     let outcome: String
 }
 
+struct TaskOutcomeRevision: Identifiable, Equatable {
+    let id, rev: Int; let at: Int64; let status, why, need, outcome, outcomeHtml, outcomeDiff: String; let isCurrent: Bool
+    static func parseList(_ raw: Any?) -> [TaskOutcomeRevision] {
+        (raw as? [[String: Any]] ?? []).enumerated().map { idx, m in
+            let rid = (m["id"] as? NSNumber)?.intValue ?? 0
+            return TaskOutcomeRevision(
+                id: rid, rev: (m["rev"] as? NSNumber)?.intValue ?? (idx + 1), at: (m["at"] as? NSNumber)?.int64Value ?? 0,
+                status: m["status"] as? String ?? "", why: m["why"] as? String ?? "", need: m["need"] as? String ?? "",
+                outcome: m["outcome"] as? String ?? "", outcomeHtml: m["outcome_html"] as? String ?? "", outcomeDiff: m["outcome_diff"] as? String ?? "",
+                isCurrent: (m["is_current"] as? Bool) ?? (rid == 0)
+            )
+        }
+    }
+}
+
 struct TaskOutcomeDetail: Equatable {
     let id: Int
     let title: String
@@ -1207,6 +1222,7 @@ struct TaskOutcomeDetail: Equatable {
     var controls: [TaskSettingControl] = []
     var recalled: [TaskRecalledItem] = []
     var steps: [TaskLogStep] = []
+    var outcomeHistory: [TaskOutcomeRevision] = []
 }
 
 enum SettingsOverlay: String, Identifiable, Equatable {

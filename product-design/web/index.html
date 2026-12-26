@@ -70,7 +70,7 @@
 </main>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, syncViewedOutcomeRev, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -218,7 +218,7 @@ async function go(v, id = 0, mode = 'dashboard') {
   cancelDictation();
   if (v === 'rules') { kbSubTab = 'rules'; dataTab = 'kb_view'; v = 'knowledge'; }
   if (v !== 'chat' || id > 0) viewingOrchestrator = false;
-  staged = null; opened.clear(); fullInputs.clear(); webReplyOpen = false; pinnedVisibleReplies.clear(); openPanelTaskId = 0; keepUnreadTasks.clear(); fx.resetSession(); if (fx.isFocus() && v === 'chat' && innerWidth <= 960) subRailOpen = false;
+  staged = null; opened.clear(); fullInputs.clear(); webReplyOpen = false; pinnedVisibleReplies.clear(); openPanelTaskId = 0; viewedOutcomeRev.clear(); keepUnreadTasks.clear(); fx.resetSession(); if (fx.isFocus() && v === 'chat' && innerWidth <= 960) subRailOpen = false;
   $('#scroll')?.classList.remove('ws-reply-open');
   view = v; chat = id; rows = []; subagents = []; queuedMessages = []; openSub = null; older = false; extra = null; viewSig = null; dashAt = ''; gen++; renderQueuedBanner();
   panes[id] = mode;
@@ -765,22 +765,22 @@ async function endTasks(btn, tasks, outcome) {
 let subRailOpen = true, subRailTab = 'tasks', webReplyOpen = false;
 let openPanelTaskId = 0;
 const pinnedVisibleReplies = new Set();
-const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeErrors = new Set();
+const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeErrors = new Set(), viewedOutcomeRev = new Map();
 const keepUnreadTasks = new Set();
 function toggleSubRail(open) { subRailOpen = open; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
-function setSubRailTab(tab) { if (tab !== 'tasks') openPanelTaskId = 0; subRailTab = tab; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
+function setSubRailTab(tab) { if (tab !== 'tasks') { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; } subRailTab = tab; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
 function toggleWebReply(open) { webReplyOpen = typeof open === 'boolean' ? open : !webReplyOpen; $('#scroll')?.classList.toggle('ws-reply-open', webReplyOpen); renderTop(); renderObjectiveDash(); }
 function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
   const num = Number(id) || 0; if (!num) return;
-  const item = byId.get(num);
-  if (!force && item?.outcome_complete && item.outcome) { taskOutcomes.set(num, item); taskOutcomeErrors.delete(num); return; }
+  const item = byId.get(num), cur = taskOutcomes.get(num);
+  if (!force && cur && Number(cur.updated || 0) >= Number(item?.updated || 0) && (Number(cur.updated || 0) > 0 || Number(item?.updated || 0) === 0)) return;
   if (taskOutcomeLoading.has(num)) return;
   taskOutcomeLoading.add(num); taskOutcomeErrors.delete(num);
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : 0;
   api(`/api/tasks/${num}/outcome`, undefined, 'GET', { idempotent: true, signal: ctrl?.signal }).then(r => {
     clearTimeout(timer); taskOutcomeLoading.delete(num); taskOutcomes.set(num, r);
-    if (openPanelTaskId === num) renderObjectiveDash();
+    if (openPanelTaskId === num) { syncViewedOutcomeRev(viewedOutcomeRev, num, r, byId.get(num)?.updated); renderObjectiveDash(); }
   }).catch(() => {
     clearTimeout(timer); taskOutcomeLoading.delete(num);
     if (retryCount < 1) return void setTimeout(() => fetchPanelTaskOutcome(num, true, retryCount + 1), 1200);
@@ -825,7 +825,7 @@ const readLastPanelTasks = () => { try { return JSON.parse(localStorage.getItem(
 const saveLastPanelTask = (s, t) => { if (!s || !t) return; const m = readLastPanelTasks(); m[String(s)] = Number(t); try { localStorage.setItem('hive.last_panel_task', JSON.stringify(m)); } catch {} };
 function openPanelTask(id) {
   const num = Number(id) || 0, prevId = openPanelTaskId;
-  if (prevId && prevId !== num) { const prev = byId.get(prevId); if (shouldAutoMarkReadOnLeave(prev, keepUnreadTasks)) setPanelTaskReviewed(prevId, true); }
+  if (prevId && prevId !== num) { viewedOutcomeRev.delete(prevId); const prev = byId.get(prevId); if (shouldAutoMarkReadOnLeave(prev, keepUnreadTasks)) setPanelTaskReviewed(prevId, true); }
   openPanelTaskId = num; openSub = null; if (num) fx.openDetail('task');
   if (num) {
     keepUnreadTasks.delete(num); saveLastPanelTask(chat, num); if (pane() === 'chat') panes[chat] = 'dashboard'; if (window.innerWidth <= 960) subRailOpen = false;
@@ -834,6 +834,7 @@ function openPanelTask(id) {
   }
   renderTop(); renderSubRail(); renderObjectiveDash();
 }
+function selectOutcomeRev(id, rev) { const num = Number(id) || 0; if (!num) return; viewedOutcomeRev.set(num, rev === 'all' ? { rev: 0, showAll: true } : { rev: Number(rev) || 0, showAll: false }); renderObjectiveDash(); }
 function followUpPanelTask(id) {
   const item = byId.get(Number(id)); if (!item) return;
   const num = Number(item.id), title = item.title || `Task #${num}`, tag = `> Follow up on “${title}”`, box = $('#prompt');
@@ -845,7 +846,7 @@ function followUpPanelTask(id) {
 Object.assign(window, { followUpPanelTask, readUnreadAloud: () => readAloud.readUnread(), speakTaskOutcome: id => readAloud.speakTask(id), stopReadAloud: () => readAloud.stop(), testReadAloud: () => readAloud.speakText('Hive Read Aloud is ready. Press Stop or Escape anytime.', 'Voice test'), installTtsModel, cancelQueuedMsg, sendQueuedMsgNow });
 window.applyTaskSetting = async (k, v, extra, tid) => { try { const r = await api('/api/settings/apply', { key: k, value: v, ...(extra ? { extra } : {}) }); if (r?.summary) note(r.summary); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
 window.removeTaskRecalled = async (kind, id, tid) => { if (!id) return; try { if (kind === 'memory') await api('/api/memory', { action: 'archive', id, reason: 'Removed inline from Task Workspace' }); else await api(`/api/rules/${id}`, undefined, 'DELETE'); note(kind === 'memory' ? 'Removed context item' : 'Removed rule'); await tick(); if (tid) fetchPanelTaskOutcome(tid, true); } catch (e) { note(e.message); } };
-const closePanelTask = () => { openPanelTaskId = 0; renderTop(); renderSubRail(); renderObjectiveDash(); };
+const closePanelTask = () => { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; renderTop(); renderSubRail(); renderObjectiveDash(); };
 function toggleKeepUnreadTask(id) { const num = Number(id), item = byId.get(num); if (!item) return; if (isPanelTaskUnread(item)) { keepUnreadTasks.delete(num); setPanelTaskReviewed(num, true); } else { keepUnreadTasks.add(num); setPanelTaskReviewed(num, false); } }
 const openHiveTarget = target => resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab: t => { settingsTab = t; }, setVaultExpanded: v => { vaultExpanded = v; }, setKbTab: tab => { kbSubTab = tab; dataTab = 'kb_view'; viewSig = null; } });
 async function setPanelTaskReviewed(id, reviewed) {
@@ -934,9 +935,9 @@ function renderObjectiveDash() {
   const inspected = openPanelTaskId ? pTasks.find(x => Number(x.id) === openPanelTaskId) : null;
   if (inspected) {
     $('#scroll')?.classList.add('ws-reply-open');
-    const iid = Number(inspected.id), det = taskOutcomes.get(iid);
+    const iid = Number(inspected.id), det = taskOutcomes.get(iid), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, inspected.updated);
     if ((!det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid);
-    return paint((fx.isFocus() ? fx.detailBackBarHtml(t) : '') + decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision: decT && Number(decT.id) === iid ? decT : null, selectedOptionIndex: decIdx }), inspected, pTasks, esc));
+    return paint((fx.isFocus() ? fx.detailBackBarHtml(t) : '') + decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected, det, pTasks, replyTargets, ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision: decT && Number(decT.id) === iid ? decT : null, selectedOptionIndex: decIdx, revView }), inspected, pTasks, esc));
   }
   if (!webReplyOpen) $('#scroll')?.classList.remove('ws-reply-open');
   const { replies } = sessionContent(t, rows);
@@ -1060,7 +1061,7 @@ addEventListener('message', e => {
   const ep = isCatchupEmbed ? `/api/tasks/${chat}/catchup/action` : `/api/tasks/${chat}/action`;
   api(ep, body || {}).then(() => { if (isCatchupEmbed) { dashAt = ''; tick(); } }).catch(err => note(err.message));
 });
-function setPane(p) { gen++; if (view === 'coach') { panes.coach = p; } else if (p === 'tasks') { panes[chat] = 'dashboard'; const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), last = Number(readLastPanelTasks()[String(chat)] || 0), pick = list.find(x => Number(x.id) === last) || list[0]; if (pick) { openPanelTask(pick.id); return; } } else { if (p === 'dashboard') { openPanelTaskId = 0; if (fx.isFocus() && hasCanvas(task()) && !fx.inWorkspace()) fx.openDetail('workspace'); else fx.resetSession(); } panes[chat] = p; } viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); renderSubRail(); refresh(true); }
+function setPane(p) { gen++; if (view === 'coach') { panes.coach = p; } else if (p === 'tasks') { panes[chat] = 'dashboard'; const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), last = Number(readLastPanelTasks()[String(chat)] || 0), pick = list.find(x => Number(x.id) === last) || list[0]; if (pick) { openPanelTask(pick.id); return; } } else { if (p === 'dashboard') { if (openPanelTaskId) viewedOutcomeRev.delete(openPanelTaskId); openPanelTaskId = 0; if (fx.isFocus() && hasCanvas(task()) && !fx.inWorkspace()) fx.openDetail('workspace'); else fx.resetSession(); } panes[chat] = p; } viewSig = null; $('#scroll').scrollTop = 0; renderTop(); renderBar(); renderSubRail(); refresh(true); }
 async function refresh(stick) {
   const g = gen;
   if (view === 'chat') {
@@ -1377,7 +1378,7 @@ function importHiveSetup() { const inp = document.createElement('input'); inp.ty
 const openAutopilotDialog = () => showAutopilotDialog({ api, esc, note });
 const openGenerateMacAppDialog = () => showGenerateMacAppDialog({ api, esc, note });
 const fx = createFocusController({ api, getState: () => state, getView: () => view, getPane: () => pane(), setPane: p => setPane(p), byId: () => byId, openPanelTask: id => openPanelTask(id), closePanelTask: () => closePanelTask(), go: (v, id, m) => go(v, id, m), tick: () => tick(), note: m => note(m), rerender: f => { if (f) viewSig = null; renderTop(); renderBar(); renderSubRail(); if (view === 'agents') renderHome(); else if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }, esc });
-Object.assign(window, fx.handlers, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask, closePanelTask, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+Object.assign(window, fx.handlers, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask, closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
   openChat, retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, toggleApprovalEdit, onApprovalEditInput, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
   if (!e.target.closest('#more summary')) $('#more').open = false;

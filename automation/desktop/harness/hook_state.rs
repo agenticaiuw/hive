@@ -136,6 +136,12 @@ pub fn best_matching_task_id(tasks: &[Value], primary: &str, secondary: &str) ->
     let n = docs.len(); if (p_toks.is_empty() && s_toks.is_empty()) || n < 2 { return None; }
     docs.iter().filter_map(|(id, tt, qt)| { let mut sc = 0usize; for (toks, qw) in [(&p_toks, 2usize), (&s_toks, 1usize)] { for w in toks { let tw = if tt.contains(w) { 2 } else if qt.contains(w) { 1 } else { 0 }; let d = df.get(w).copied().unwrap_or(n); if tw > 0 && d < n { sc += qw * tw * ((n * 100) / d + w.len().min(12) * 5); } } } (sc > 0).then_some((sc, *id)) }).max_by_key(|(sc, _)| *sc).map(|(_, id)| id)
 }
+pub fn select_reply_sync_target(open: &[Value], reply: &str) -> Option<(i64, bool)> {
+    let tid = if open.len() == 1 { open[0]["id"].as_i64().filter(|&n| n > 0)? } else if open.len() > 1 { best_matching_task_id(open, "", reply)? } else { return None };
+    let target = open.iter().find(|t| t["id"].as_i64() == Some(tid));
+    let has = |k: &str| target.and_then(|t| t[k].as_str()).is_some_and(|s| !s.trim().is_empty());
+    Some((tid, open.len() != 1 || has("outcome") || has("progress")))
+}
 pub fn remember_subagent_task(p: &Path, session: &str, ids: &[&str], tid: i64, name: &str) {
     let (ks, nm): (Vec<String>, String) = (ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(String::from).collect(), name.trim().into());
     if !session.trim().is_empty() && tid > 0 && !ks.is_empty() { mutate(p, session, |s, now| { let Some(m) = s.entry("subagent_tasks").or_insert_with(|| json!({})).as_object_mut() else { return }; m.retain(|_, v| v["at"].as_u64().is_some_and(|t| t > 0 && now.saturating_sub(t) <= 86_400)); for k in ks { let (pn, ph) = (m.get(&k).and_then(|v| v["name"].as_str()).unwrap_or("").to_string(), m.get(&k).and_then(|v| v["hb_at"].as_u64()).unwrap_or(0)); m.insert(k, json!({"tid": tid, "name": if !nm.is_empty() { nm.as_str() } else { pn.as_str() }, "at": now, "hb_at": ph})); } if m.len() > 64 { let mut all: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v["at"].as_u64().unwrap_or(0))).collect(); all.sort_by_key(|(_, ts)| *ts); for (k, _) in all.into_iter().take(m.len() - 64) { m.remove(&k); } } }); }
@@ -665,6 +671,12 @@ mod tests {
         assert_eq!(subagent_heartbeat_payload(&clr, "", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).map(|(t, v)| (t, v["name"].as_str().unwrap().to_string(), v["summary"].as_str().unwrap().to_string())), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into(), "Editing src/App.svelte".into())));
         assert!(subagent_heartbeat_payload(&clr, "match-s", "sub-uuid-304", "edit_file", "/repo/src/App.svelte", "", 20).is_none());
         assert_eq!(resolve_subagent_task(&clr, "match-s", &json!({"id":"sub-uuid-304","status":"done","summary":"Stopped"}), &par_tasks), Some((304, "SvelteKit Stage 2 Direct-D1 & Full Parity Engineer".into())));
+        assert_eq!(select_reply_sync_target(&[], "Any reply"), None);
+        assert_eq!(select_reply_sync_target(&[json!({"id":77,"title":"Solo task"})], "First answer"), Some((77, false)));
+        assert_eq!(select_reply_sync_target(&[json!({"id":77,"title":"Solo task","outcome":"Saved draft"})], "Follow-up"), Some((77, true)));
+        assert_eq!(select_reply_sync_target(&[json!({"id":77,"title":"Solo task","progress":"Running tests"})], "Follow-up"), Some((77, true)));
+        assert_eq!(select_reply_sync_target(&par_tasks, "Completed the SvelteKit Stage 2 SSR cutover on demo-svelte.pages.dev"), Some((304, true)));
+        assert_eq!(select_reply_sync_target(&par_tasks, "All set — check the results above and let me know."), None);
         // Remote /var/lib/hive/files/* attachments download once to local cache (URL-encoding spaces) and rewrite to local paths.
         let fl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (faddr, fhits) = (fl.local_addr().unwrap().to_string(), Arc::new(AtomicUsize::new(0)));

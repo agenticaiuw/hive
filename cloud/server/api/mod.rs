@@ -617,7 +617,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             None => Res::err(404, "Task not found."),
         },
         ("GET", ["api", "tasks", _, "outcome", "view"]) => {
-            match hive.db.get("select id, title, coalesce(outcome_html,'') as outcome_html, coalesce(view_state,'{}') as view_state from tasks where id=?", args!(id(2))) {
+            match crate::db::catchup_view::task_outcome_view_row(hive, id(2), req.q("rev").parse::<i64>().unwrap_or(0)) {
                 Some(r) if !s(&r["outcome_html"]).trim().is_empty() => {
                     let (tid, host) = (id(2), req.headers.get("host").map(String::as_str).unwrap_or(""));
                     let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
@@ -714,19 +714,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
             }
             ok_or(hive.end_task(tid, &payload).map(|()| {
-                let ts = now();
                 if payload["done"] == true {
-                    hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(ts, tid));
+                    hive.db.run("update tasks set started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(now(), tid));
                     hive.bump();
-                } else {
-                    let (out, out_html, out_diff) = (s(&payload["outcome"]).trim().to_string(), s(&payload["outcome_html"]).trim().to_string(), s(&payload["outcome_diff"]).trim().to_string());
-                    if !out.is_empty() || !out_html.is_empty() || !out_diff.is_empty() {
-                        hive.db.run(
-                            "update tasks set outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end where id=?",
-                            args!(out.clone(), out, out_html.clone(), out_html, out_diff.clone(), out_diff, tid),
-                        );
-                        hive.bump();
-                    }
                 }
                 json!({"ok":true})
             }), 400)

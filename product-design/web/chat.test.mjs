@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
-import { coachLogsHtml, homePageHtml, taskOutcomeWorkspaceHtml } from './panels.js';
+import { coachLogsHtml, homePageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } from './panels.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -96,4 +96,25 @@ test('ask_owner / needs decision cards render inline inside scrollable Task Outc
     inlineDecision: inspected, selectedOptionIndex: 0,
   });
   assert.ok(otherHtml.includes('All checks passed.') && !otherHtml.includes('id="inline-decision"') && !otherHtml.includes('Review Draft A'));
+});
+
+test('#2884 never-override-while-viewing and append-only outcome revision switcher', () => {
+  const v1 = { id: 501, rev: 1, at: 100_000, status: 'done', why: '', need: '', outcome: 'First revision findings', outcome_html: '<div>Chart v1</div>', outcome_diff: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-old\n+v1', is_current: false };
+  const v2 = { id: 0, rev: 2, at: 400_000, status: 'done', why: '', need: '', outcome: 'Second revision findings', outcome_html: '<div>Chart v2</div>', outcome_diff: 'diff --git a/a.js b/a.js\n@@ -1 +1 @@\n-v1\n+v2', is_current: true };
+  const detV1 = { id: 2884, updated: 100_000, outcome: v1.outcome, outcome_html: v1.outcome_html, outcome_diff: v1.outcome_diff, outcome_history: [{ ...v1, id: 0, is_current: true }] };
+  const detV2 = { id: 2884, updated: 400_000, outcome: v2.outcome, outcome_html: v2.outcome_html, outcome_diff: v2.outcome_diff, outcome_history: [v1, v2] };
+  const viewed = new Map(), inspected = { id: 2884, title: 'Audit metrics', status: 'done', outcome: v2.outcome, updated: 400_000 }, agoFn = (n, t) => (n - t) < 60_000 ? 'now' : `${Math.floor((n - t) / 60_000)}m`;
+  assert.deepEqual(syncViewedOutcomeRev(viewed, 2884, detV1, 100_000), { rev: 1, showAll: false });
+  assert.deepEqual(syncViewedOutcomeRev(viewed, 2884, detV2, 400_000), { rev: 1, showAll: false });
+  const pinned = resolveOutcomeRevisionView(detV2, viewed.get(2884)), latest = resolveOutcomeRevisionView(detV2, { rev: 2, showAll: false }), allV = resolveOutcomeRevisionView(detV2, { rev: 0, showAll: true });
+  assert.ok(pinned.displayed?.rev === 1 && pinned.displayed?.outcome === 'First revision findings' && pinned.hasNewer && !pinned.showAll);
+  assert.ok(latest.displayed?.rev === 2 && !latest.hasNewer && allV.showAll && !allV.hasNewer && allV.history.map(r => r.rev).join(',') === '1,2');
+  const pinnedHtml = taskOutcomeWorkspaceHtml({ inspected, det: detV2, now: 400_000, ago: agoFn, stepInfo: s => ({ label: s.text }), esc, revView: viewed.get(2884) });
+  const latestHtml = taskOutcomeWorkspaceHtml({ inspected, det: detV2, now: 400_000, ago: agoFn, stepInfo: s => ({ label: s.text }), esc, revView: { rev: 2, showAll: false } });
+  const allHtml = taskOutcomeWorkspaceHtml({ inspected, det: detV2, now: 400_000, ago: agoFn, stepInfo: s => ({ label: s.text }), esc, revView: { rev: 0, showAll: true } });
+  const singleHtml = taskOutcomeWorkspaceHtml({ inspected: { ...inspected, updated: 100_000 }, det: detV1, now: 100_000, ago: agoFn, stepInfo: s => ({ label: s.text }), esc, revView: { rev: 1, showAll: false } });
+  assert.ok(pinnedHtml.includes('First revision findings') && !pinnedHtml.includes('Second revision findings') && pinnedHtml.includes('New update available') && pinnedHtml.includes('View latest') && pinnedHtml.includes('selectOutcomeRev(2884,2)') && pinnedHtml.includes('class="rev-bar"') && pinnedHtml.includes('All (2)</button>') && pinnedHtml.includes('/api/tasks/2884/outcome/view?rev=501'));
+  assert.ok(latestHtml.includes('Second revision findings') && !latestHtml.includes('New update available') && latestHtml.includes('src="/api/tasks/2884/outcome/view"'));
+  assert.ok(allHtml.includes('v1 — 5m ago') && allHtml.includes('Latest — now') && !allHtml.includes('·') && allHtml.indexOf('First revision findings') < allHtml.indexOf('Second revision findings') && allHtml.includes('/api/tasks/2884/outcome/view?rev=501'));
+  assert.ok(!singleHtml.includes('class="rev-bar"') && !singleHtml.includes('New update available'));
 });

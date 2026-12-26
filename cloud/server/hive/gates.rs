@@ -693,29 +693,24 @@ impl Hive {
         Err(format!("Outcome lists deferred/future work not tracked as Hive tasks ({preview}{more}). Register each deferred item via add_tasks(..., depends_on=[<prereq_task_id>]) so it stays tracked in waiting_on until prerequisites finish (creating an open prerequisite/milestone task if needed), then cite the new #<id> task IDs in your outcome before closing Done."))
     }
 
-    /// Validates a `done=false` pause/clarification outcome against dangling prior-turn pointers and
-    /// preserves rich existing outcomes (`>= 400` chars) when a shorter progress update would overwrite them.
+    /// Validates a `done=false` pause/clarification outcome against dangling prior-turn pointers.
+    /// Prior non-empty outcomes are archived atomically in `task_outcome_revisions` before update (append-only, R450).
     pub(crate) fn prepare_pause_outcome(&self, tid: i64, new_out: &str, why: &str, need: &str, has_rich_attachment: bool) -> Result<String, String> {
-        const MARKER: &str = "\n\n---\n\n### Previous Details (Preserved)\n\n";
         let (existing, ex_rich) = self.db
             .get("select coalesce(outcome,'') as o, (length(trim(coalesce(outcome_html,'')))>0 or length(trim(coalesce(outcome_diff,'')))>0) as r from tasks where id=?", args!(tid))
             .map(|r| (s(&r["o"]), r["r"].as_i64().unwrap_or(0) > 0))
             .unwrap_or_default();
-        let (new_trim, ex_trim, prompt_txt, rich) = (new_out.trim(), existing.trim(), format!("{why}\n{need}"), has_rich_attachment || ex_rich);
-        let prepared = if new_trim.is_empty() { String::new() } else {
+        let archived_rich = self.db
+            .get("select 1 from task_outcome_revisions where task_id=? and (length(trim(coalesce(outcome,'')))>=400 or length(trim(coalesce(outcome_html,'')))>0 or length(trim(coalesce(outcome_diff,'')))>0) limit 1", args!(tid))
+            .is_some();
+        let (new_trim, ex_trim, prompt_txt) = (new_out.trim(), existing.trim(), format!("{why}\n{need}"));
+        if !new_trim.is_empty() {
             if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(new_trim, "", false) { return Err(err); }
-            if ex_trim.len() >= 400 && new_trim.len() * 2 < ex_trim.len() {
-                let compact = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-                let (ex_c, new_c) = (compact(ex_trim), compact(new_trim));
-                let ex_head: String = ex_c.chars().take(80).collect();
-                if !ex_head.is_empty() && new_c.contains(&ex_head) { new_trim.to_string() }
-                else if !new_c.is_empty() && ex_c.contains(&new_c) { String::new() }
-                else { format!("{new_trim}{MARKER}{}", ex_trim.replace(MARKER, "\n\n---\n\n")) }
-            } else { new_trim.to_string() }
-        };
-        let eff = if prepared.is_empty() { ex_trim } else { prepared.as_str() };
-        if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, rich) { return Err(err); }
-        Ok(prepared)
+        }
+        let eff = if new_trim.is_empty() { ex_trim } else { new_trim };
+        let has_saved_rich = has_rich_attachment || ex_rich || archived_rich || ex_trim.len() >= 400;
+        if let Some(err) = hive_protocol::rules::verifiers::check_dangling_review_pointer(eff, &prompt_txt, has_saved_rich) { return Err(err); }
+        Ok(new_trim.to_string())
     }
 
     /// Appends a concise SSO-first hint when `browser_read` sees sign-in inputs + social SSO buttons,
@@ -1177,14 +1172,31 @@ mod hygiene_and_dependency_tests {
         let after_bad = hive.db.get("select status, outcome from tasks where id=?", args!(root_tid)).unwrap();
         assert_eq!((s(&after_bad["status"]), s(&after_bad["outcome"])), ("working".into(), rich.clone()));
         let delta = "1. First form submitted.\n2. Remaining application drafts are ready for approval.";
-        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "options": [{"label": "Approve", "recommended": true}]})).status, 200);
-        let saved = s(&hive.db.get("select outcome from tasks where id=?", args!(root_tid)).unwrap()["outcome"]);
-        assert!(saved.starts_with(delta) && saved.contains("### Previous Details (Preserved)") && saved.contains("### Draft A") && saved.contains("### Draft B"));
+        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
+        let p1 = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+        let h1 = p1["outcome_history"].as_array().unwrap();
+        assert_eq!((s(&p1["outcome"]).as_str(), h1.len(), p1["outcome_rev_count"].as_i64()), (delta, 2, Some(2)));
+        assert_eq!((s(&h1[0]["outcome"]).as_str(), h1[0]["rev"].as_i64(), h1[0]["is_current"].as_bool()), (rich.as_str(), Some(1), Some(false)));
+        assert_eq!((s(&h1[1]["outcome"]).as_str(), h1[1]["rev"].as_i64(), h1[1]["is_current"].as_bool()), (delta, Some(2), Some(true)));
+        // Idempotent repeat of identical outcome must NOT create a duplicate archived revision.
+        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
+        assert_eq!(crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
+        // Completing the task archives v2 (with its outcome_html) and serves archived HTML via ?rev=<id>.
+        assert_eq!(post_end(root_tid, json!({"done": true, "outcome": "All applications submitted.", "outcome_html": "<div>v3 final</div>"})).status, 200);
+        let p2 = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+        let h2 = p2["outcome_history"].as_array().unwrap();
+        assert_eq!((h2.len(), s(&h2[0]["outcome"]).as_str(), s(&h2[1]["outcome"]).as_str(), s(&h2[2]["outcome"]).as_str()), (3, rich.as_str(), delta, "All applications submitted."));
+        let v2_id = h2[1]["id"].as_i64().unwrap();
+        assert!(v2_id > 0);
+        let rev_view = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{root_tid}/outcome/view"), query: [("rev".into(), v2_id.to_string())].into_iter().collect(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: vec![], peer: "127.0.0.1".into() });
+        assert_eq!(rev_view.status, 200);
+        assert!(String::from_utf8_lossy(&rev_view.body).contains("<div>v2 chart</div>"));
         let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
-        hive.db.run("update tasks set outcome=? where id=?", args!(saved, sub_tid));
+        hive.db.run("update tasks set outcome=? where id=?", args!(rich.clone(), sub_tid));
         hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Updated status", "need": "Approve Draft B", "outcome": "Second status note: budget line verified.", "options": [{"label": "Approve Draft B", "recommended": true}]}), aid, root_tid).unwrap();
-        let sub_out = s(&hive.db.get("select outcome from tasks where id=?", args!(sub_tid)).unwrap()["outcome"]);
-        assert!(sub_out.starts_with("Second status note") && sub_out.matches("### Previous Details (Preserved)").count() == 1 && sub_out.contains("### Draft A"));
+        let sub_p = crate::db::catchup_view::task_outcome_payload(&hive, sub_tid).unwrap();
+        let sub_h = sub_p["outcome_history"].as_array().unwrap();
+        assert_eq!((sub_h.len(), s(&sub_h[0]["outcome"]).as_str(), s(&sub_h[1]["outcome"]).as_str()), (2, rich.as_str(), "Second status note: budget line verified."));
         let empty_tid = hive.add_task(req_id, &json!({"title": "Email outreach", "quote": "Draft outreach", "nodes": ["vm"], "mode": "direct"}));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, empty_tid));
         assert!(hive.tool_inner("ask_owner", &json!({"question": "Review the draft emails above and pick one", "grounded_in": "Checked inbox", "options": [{"label": "Send A", "recommended": true}]}), aid, empty_tid).is_err());

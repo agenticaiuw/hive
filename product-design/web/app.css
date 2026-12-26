@@ -425,4 +425,13 @@ dialog::backdrop { background:rgba(14,15,18,.72); backdrop-filter:blur(4px); -we
 .queued-act:hover { border-color:var(--honey); color:var(--honey); }
 .queued-x { flex:none; border:0; background:none; color:var(--faint); font-size:var(--t-body); line-height:1; padding:0 3px; cursor:pointer; }
 .queued-x:hover { color:var(--alert); }
+.rev-bar { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.rev-pill { display:inline-flex; align-items:center; min-height:28px; padding:0 10px; border-radius:999px; border:1px solid var(--line); background:var(--surface); color:var(--muted); font:500 var(--t-meta)/1 var(--sans); white-space:nowrap; }
+.rev-pill:hover { background:var(--surface-2); color:var(--fg); } .rev-pill.on { background:var(--surface-3); border-color:var(--line-strong); color:var(--fg); font-weight:500; }
+.rev-update-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:6px 12px; border-radius:10px; background:var(--honey-surface); border:1px solid color-mix(in srgb,var(--honey) 35%,transparent); font:500 var(--t-meta)/1.4 var(--sans); color:var(--fg); }
+.rev-update-lead { display:inline-flex; align-items:center; gap:8px; } .rev-update-dot { width:6px; height:6px; border-radius:50%; background:var(--honey); flex:none; }
+.rev-latest-btn { display:inline-flex; align-items:center; min-height:28px; padding:0 10px; border-radius:999px; border:1px solid color-mix(in srgb,var(--honey) 45%,transparent); background:var(--surface); color:var(--honey); font:500 var(--t-meta)/1 var(--sans); white-space:nowrap; }
+.rev-latest-btn:hover { background:var(--surface-2); color:var(--fg); }
+.rev-stack { display:flex; flex-direction:column; gap:18px; } .rev-entry { display:flex; flex-direction:column; gap:10px; padding-top:14px; border-top:1px solid var(--line); }
+.rev-entry:first-child { padding-top:0; border-top:0; } .rev-entry-head { font:500 var(--t-meta)/1.3 var(--sans); color:var(--muted); font-variant-numeric:tabular-nums; } .rev-entry-head.latest { color:var(--fg); }
 @media (max-width:780px) { .settings-shell { flex-direction:column; } .settings-nav { width:100%; position:static; flex-direction:row; overflow-x:auto; } .snav-item { width:auto; white-space:nowrap; } }

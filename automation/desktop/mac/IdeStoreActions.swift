@@ -135,9 +135,8 @@ extension IdeStore {
                 threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
                 threadChain: parseThread(r["thread_chain"] as? [[String: Any]] ?? []),
                 followUps: parseThread(r["follow_ups"] as? [[String: Any]] ?? []),
-                controls: controlRows,
-                recalled: recalledRows,
-                steps: stepRows
+                controls: controlRows, recalled: recalledRows,
+                steps: stepRows, outcomeHistory: TaskOutcomeRevision.parseList(r["outcome_history"])
             )
         }
     }

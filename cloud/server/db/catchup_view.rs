@@ -386,6 +386,20 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     Ok(json!({"ok": true, "started": started}))
 }
 
+pub fn task_outcome_view_row(hive: &Hive, tid: i64, rev: i64) -> Option<Value> {
+    if rev > 0 {
+        hive.db.get(
+            "select t.id, t.title, coalesce(r.outcome_html,'') as outcome_html, coalesce(t.view_state,'{}') as view_state from task_outcome_revisions r join tasks t on t.id=r.task_id where r.id=? and r.task_id=?",
+            args!(rev, tid),
+        )
+    } else {
+        hive.db.get(
+            "select id, title, coalesce(outcome_html,'') as outcome_html, coalesce(view_state,'{}') as view_state from tasks where id=?",
+            args!(tid),
+        )
+    }
+}
+
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
     let aid = row["agent_id"].as_i64().unwrap_or(0);
@@ -456,12 +470,25 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         }
     }
     if st == "needs" { row["clarify"] = ops::open_clarify_for(hive, tid); }
+    let mut outcome_history: Vec<Value> = hive.db
+        .all("select id, at, status, why, need, outcome, outcome_html, outcome_diff from task_outcome_revisions where task_id=? order by id asc", args!(tid))
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| json!({"id": r["id"], "rev": (i + 1) as i64, "at": r["at"], "status": s(&r["status"]), "why": s(&r["why"]), "need": s(&r["need"]), "outcome": s(&r["outcome"]), "outcome_html": s(&r["outcome_html"]), "outcome_diff": s(&r["outcome_diff"]), "is_current": false}))
+        .collect();
+    let (cur_out, cur_html, cur_diff) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]));
+    if !cur_out.trim().is_empty() || !cur_html.trim().is_empty() || !cur_diff.trim().is_empty() {
+        let rev = (outcome_history.len() + 1) as i64;
+        outcome_history.push(json!({"id": 0, "rev": rev, "at": if updated_at > 0 { updated_at } else { created_at }, "status": st, "why": s(&row["why"]), "need": s(&row["need"]), "outcome": cur_out, "outcome_html": cur_html, "outcome_diff": cur_diff, "is_current": true}));
+    }
     ops::enrich_task_deps(hive, &mut row);
     crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, now());
     let controls = crate::db::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
     row["recalled"] = json!(recalled);
     row["steps"] = json!(steps);
+    row["outcome_rev_count"] = json!(outcome_history.len() as i64);
+    row["outcome_history"] = json!(outcome_history);
     row["thread_chain"] = json!(if thread_chain.len() > 1 { thread_chain } else { Vec::new() });
     row["follow_ups"] = json!(follow_ups);
     if let Some(fu) = follows_up { row["follows_up"] = fu; }

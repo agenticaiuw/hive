@@ -302,7 +302,32 @@ export function parseDependsOn(t) {
   return out;
 }
 
-export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null }) {
+export function resolveOutcomeRevisionView(detail, viewState = null) {
+  const history = (Array.isArray(detail?.outcome_history) ? detail.outcome_history : []).map((r, i) => {
+    const id = Number(r?.id || 0);
+    return { id, rev: Number(r?.rev || 0) || (i + 1), at: Number(r?.at || 0), status: String(r?.status || ''), why: String(r?.why || ''), need: String(r?.need || ''), outcome: String(r?.outcome || ''), outcome_html: String(r?.outcome_html || ''), outcome_diff: String(r?.outcome_diff || ''), is_current: r?.is_current != null ? Boolean(r.is_current) : id === 0 };
+  });
+  if (!history.length) return { history: [], displayed: null, latest: null, selectedRev: null, showAll: false, hasNewer: false };
+  const latest = history[history.length - 1];
+  if (viewState?.showAll) return { history, displayed: latest, latest, selectedRev: null, showAll: true, hasNewer: false };
+  const pin = Number(viewState?.rev || 0), match = pin > 0 ? history.find(r => r.rev === pin) : null;
+  return match ? { history, displayed: match, latest, selectedRev: match.rev, showAll: false, hasNewer: latest.rev > match.rev } : { history, displayed: latest, latest, selectedRev: latest.rev, showAll: false, hasNewer: false };
+}
+
+export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0) {
+  const num = Number(taskId) || 0;
+  if (!num || !viewedMap) return null;
+  if (viewedMap.has(num)) return viewedMap.get(num);
+  const hist = Array.isArray(detail?.outcome_history) ? detail.outcome_history : [], du = Number(detail?.updated || 0), iu = Number(itemUpdated || 0);
+  if (!hist.length || (iu > 0 && du > 0 && du < iu)) return null;
+  const latest = hist[hist.length - 1];
+  if (hist.length <= 1 && ![latest?.outcome, latest?.outcome_html, latest?.outcome_diff, latest?.why, latest?.need].some(v => String(v || '').trim())) return null;
+  const st = { rev: Number(latest?.rev || hist.length), showAll: false };
+  viewedMap.set(num, st);
+  return st;
+}
+
+export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null }) {
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
@@ -315,20 +340,24 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
       ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
       : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)
     + `</div>`;
+  const revState = resolveOutcomeRevisionView(det, revView), archivedRev = (!revState.showAll && revState.displayed && !revState.displayed.is_current) ? revState.displayed : null;
   const detailOut = String(det?.outcome || '').trim(), itemOut = String(inspected.outcome || '').trim();
   const detailMissing = !det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated));
-  const stale = (!inspected.outcome_complete || (isNeeds && !detailOut && !itemOut)) && detailMissing;
-  const fullOutcome = detailOut || (isNeeds && loading && !inspected.outcome_complete ? '' : itemOut), fullHtml = String(det?.outcome_html || '').trim(), fullDiff = String(det?.outcome_diff || '').trim(), fullQuote = det?.quote || inspected.quote || '';
-  const fullWhy = det?.why || inspected.why || '', fullNeed = det?.need || inspected.need || '', stripB = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').trim();
+  const fullOutcome = archivedRev ? archivedRev.outcome.trim() : (detailOut || (isNeeds && loading && !inspected.outcome_complete ? '' : itemOut));
+  const fullHtml = archivedRev ? archivedRev.outcome_html.trim() : String(det?.outcome_html || '').trim(), fullDiff = archivedRev ? archivedRev.outcome_diff.trim() : String(det?.outcome_diff || '').trim(), fullQuote = det?.quote || inspected.quote || '';
+  const stale = !(revView?.rev && revState.displayed && (fullOutcome || fullHtml || fullDiff)) && !archivedRev && (!inspected.outcome_complete || (isNeeds && !detailOut && !itemOut)) && detailMissing;
+  const fullWhy = archivedRev ? archivedRev.why : (det?.why || inspected.why || ''), fullNeed = archivedRev ? archivedRev.need : (det?.need || inspected.need || ''), stripB = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').trim();
   const normW = s => stripB(s).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[….]+$/g, '').trim();
   const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (r.length >= 40 && c.startsWith(r)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
   const hasPendingApr = Boolean(inspected.has_pending_approval);
   const ownClarify = !(Number(inspected.clarify?.task_id) > 0) || Number(inspected.clarify.task_id) === Number(inspected.id);
   const cPrompt = String((ownClarify ? inspected.clarify?.question : '') || det?.clarify?.question || fullNeed || fullWhy || '').trim();
-  const hasClarify = isNeeds && !hasPendingApr && ownClarify && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
-  const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
+  const hasClarify = !archivedRev && isNeeds && !hasPendingApr && ownClarify && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
+  const cWhy = (isNeeds || archivedRev) ? stripB(fullWhy) : fullWhy, cNeed = (isNeeds || archivedRev) ? stripB(fullNeed) : fullNeed;
+  const showWhy = archivedRev ? (cWhy && !isDupW(cWhy, [fullOutcome]) ? cWhy : '') : (isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '');
+  const showNeed = archivedRev ? (cNeed && !isDupW(cNeed, [showWhy, fullOutcome]) ? cNeed : '') : (isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '');
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
-  const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome);
+  const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome));
   const liveProgress = (!isDone && !isNeeds && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || ''])) ? cleanProg : '';
   const depIds = parseDependsOn(det || inspected);
   const depHtml = depIds.length
@@ -394,34 +423,34 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none"><span>${esc(info.label)}</span>${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
       }).join('')}</div></details>`
     : '';
-  const embedHtml = fullHtml ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="/api/tasks/${inspected.id}/outcome/view" title="${esc(inspected.title)}"></iframe>` : '';
-  const diffHtml = fullDiff ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(fullDiff, esc)}</div>` : '';
-  const renderedBody = bodyText ? renderRichOutcomeHtml(bodyText, esc) : '';
+  const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
+  const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc)}</div>` : '';
+  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
+  const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
+  const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
+  const revSwitcherHtml = revState.history.length > 1 ? `<div class="rev-bar" role="group" aria-label="Outcome revisions">${revState.history.map(r => { const isL = r.is_current || r.rev === revState.latest?.rev, on = !revState.showAll && revState.selectedRev === r.rev; return `<button type="button" class="rev-pill${on ? ' on' : ''}" aria-pressed="${on}" onclick="selectOutcomeRev(${inspected.id},${r.rev})">${esc(isL ? 'Latest' : `v${r.rev}`)}</button>`; }).join('')}<button type="button" class="rev-pill${revState.showAll ? ' on' : ''}" aria-pressed="${revState.showAll}" onclick="selectOutcomeRev(${inspected.id},'all')">All (${revState.history.length})</button></div>` : '';
+  const newUpdateBarHtml = revState.hasNewer && revState.latest ? `<div class="rev-update-bar"><span class="rev-update-lead"><i class="rev-update-dot" aria-hidden="true"></i><span>New update available</span></span><button type="button" class="rev-latest-btn" onclick="selectOutcomeRev(${inspected.id},${revState.latest.rev})">View latest</button></div>` : '';
   const ownInlineDec = inlineDecision && Number(inlineDecision.id) === Number(inspected.id) && (!(Number(inlineDecision.clarify?.task_id) > 0) || Number(inlineDecision.clarify.task_id) === Number(inspected.id)) ? inlineDecision : null;
   const inlineDecHtml = ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc) : '';
   const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
-  const jumpDecisionHtml = ownInlineDec
-    ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>`
-    : '';
-  const loadNote = (loading && stale)
-    ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
-    : (failed && !det && stale)
-      ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
+  const jumpDecisionHtml = ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '';
+  const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
+    : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for v${archivedRev.rev}.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`)) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
-  const mainBody = liveProgHtml + activeSubsHtml + renderedBody + loadNote;
+  const bodyHtml = revState.showAll
+    ? `<div class="rev-stack">${liveProgHtml}${activeSubsHtml}${revState.history.map(r => { const isL = r.is_current || r.rev === revState.latest?.rev, rOut = r.outcome.trim(), rW = stripB(r.why), rN = stripB(r.need); return `<section class="rev-entry"><div class="rev-entry-head${isL ? ' latest' : ''}">${esc(revHdr(r, isL))}</div>${lblSec('Context', rW && !isDupW(rW, [rOut]) ? rW : '')}${lblSec('Waiting on', rN && !isDupW(rN, [rW, rOut]) ? rN : '')}${frameSec(r.outcome_html.trim(), r, `${inspected.title} (${isL ? 'Latest' : `v${r.rev}`})`)}${rOut ? renderRichOutcomeHtml(rOut, esc) : ''}${diffSec(r.outcome_diff.trim())}</section>`; }).join('')}</div>`
+    : `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc) : ''}${loadNote}${diffSec(fullDiff)}`;
   return `<div class="task-ws">
     <div class="task-ws-head">${statusEl}${timingHtml}${inspected.updated ? `<small style="font-size:var(--t-meta);color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
     ${priorHtml}
     <h2 class="task-ws-title">${esc(inspected.title)}</h2>
     ${depHtml}
     ${controlsHtml}
-    ${showWhy ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">Context</div>${renderRichOutcomeHtml(showWhy, esc)}</div>` : ''}
-    ${showNeed ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">Waiting on</div>${renderRichOutcomeHtml(showNeed, esc)}</div>` : ''}
-    ${embedHtml}
-    ${mainBody}
-    ${diffHtml}
+    ${revSwitcherHtml}
+    ${newUpdateBarHtml}
+    ${bodyHtml}
     ${inlineDecHtml}
     ${followUpsHtml}
     ${recalledHtml}

@@ -514,12 +514,9 @@ pub mod hook {
         if open_empty && reply.chars().count() > 280 { return; }
         let (prefix, val) = (format!("agy_reply:{session}="), format!("{step}:{:016x}", fnv1a(&reply)));
         if seen.has(&format!("{prefix}{val}")) { return; }
-        let first_id = |v: &[Value]| v.first().and_then(|t| t["id"].as_i64()).filter(|&n| n > 0);
-        let tid = hook_state::best_matching_task_id(open, "", &reply).or_else(|| first_id(open))
-            .or_else(|| hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| v.as_array().and_then(|a| first_id(a))));
-        let Some(tid) = tid else { return };
+        let target = if open_empty { hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| v.as_array()?.first()?.get("id")?.as_i64().filter(|&n| n > 0)).map(|id| (id, true)) } else { hook_state::select_reply_sync_target(open, &reply) };
+        let Some((tid, log_only)) = target else { return };
         let capped = if open_empty { hive_protocol::short(&reply, 280) } else { hive_protocol::short(&reply, 6000) };
-        let log_only = open.len() != 1 || !open[0]["outcome"].as_str().unwrap_or("").trim().is_empty();
         let body = if log_only { json!({"who": "agent", "text": capped, "log_only": true}) } else { json!({"who": "agent", "text": capped}) };
         if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&body)).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
     }
