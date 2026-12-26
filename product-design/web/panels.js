@@ -38,8 +38,41 @@ if (typeof globalThis !== 'undefined') {
   };
 }
 
+function decodeComposeUrl(raw) {
+  const s = String(raw || '').trim().replace(/^Page:\s*/i, '').split(/\s+/)[0] || '';
+  if (!s) return null;
+  const dec = (v, plus) => { try { return decodeURIComponent(plus ? v.replace(/\+/g, ' ') : v).replace(/\r\n?/g, '\n').trim(); } catch { return (plus ? v.replace(/\+/g, ' ') : v).trim(); } };
+  if (/^mailto:/i.test(s)) {
+    const [addr, qs = ''] = s.slice(7).split('?');
+    const p = new URLSearchParams(qs.replace(/\+/g, '%2B'));
+    const rec = dec(addr, false) || (p.get('to') || '').trim(), subj = (p.get('subject') || p.get('su') || '').trim(), body = (p.get('body') || '').trim();
+    return (rec || subj || body) ? { rec, cc: (p.get('cc') || '').trim(), bcc: (p.get('bcc') || '').trim(), subj, body, html: '', plainBody: body, rawDetail: s } : null;
+  }
+  if (!/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s), host = u.hostname.replace(/^www\./i, '').toLowerCase(), hq = u.hash.includes('?') ? u.hash.slice(u.hash.indexOf('?') + 1) : '';
+    const sp = new URLSearchParams(u.search.slice(1) + (hq ? '&' + hq : ''));
+    const isMail = /^(?:mail|inbox|outlook|webmail)\.|fastmail\.|proton(?:mail)?\.me/.test(host) || u.pathname.toLowerCase().includes('/compose') || sp.get('view') === 'cm' || sp.get('fs') === '1';
+    if (isMail) {
+      const rec = (sp.get('to') || sp.get('recipients') || '').trim(), cc = (sp.get('cc') || '').trim(), bcc = (sp.get('bcc') || '').trim(), subj = (sp.get('su') || sp.get('subject') || '').trim(), body = (sp.get('body') || '').trim();
+      if (rec || cc || bcc || subj || body) return { rec, cc, bcc, subj, body, html: '', plainBody: body, rawDetail: s };
+    }
+  } catch {}
+  return null;
+}
+
+function enhanceOutboundPreview(a, rawDetail) {
+  let rawObj = null;
+  if (String(rawDetail || '').trim().startsWith('{')) { try { const o = JSON.parse(rawDetail); if (o?.format === 'outbound_preview') rawObj = o; } catch {} }
+  let p = parseOutboundPreview(a, rawDetail);
+  if (rawObj && p) return { ...p, cc: String(rawObj.cc || '').trim(), bcc: String(rawObj.bcc || '').trim(), rawDetail: String(rawObj.raw_detail || '').trim() };
+  const dec = !p?.html ? (decodeComposeUrl(rawDetail) || (!rawDetail ? decodeComposeUrl(a?.target_url) : null)) : null;
+  if (dec) return dec;
+  return p ? { ...p, cc: '', bcc: '', rawDetail: '' } : null;
+}
+
 export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, approvalDraftEdits, esc }) {
-  const p = parseOutboundPreview(a, rawDetail);
+  const p = enhanceOutboundPreview(a, rawDetail);
   if (!p) return '';
   const editing = openApprovalEdits.has(a.id), expanded = expandedApprovalPreviews.has(a.id);
   const draft = approvalDraftEdits.get(a.id);
@@ -47,18 +80,20 @@ export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, app
   const shownBody = draft ? draft.body : p.plainBody;
   const edited = !!draft && (draft.subject.trim() !== p.subj.trim() || draft.body.trim() !== p.plainBody.trim());
   const meta = [
-    p.rec ? `<div><strong style="color:var(--faint);font-size:11.5px;margin-right:6px">To</strong><span>${esc(p.rec)}</span></div>` : '',
-    editing ? `<div style="display:flex;align-items:center;gap:6px"><strong style="color:var(--faint);font-size:11.5px">Subject</strong><input class="ap-edit-subject" value="${esc(shownSubj)}" oninput="onApprovalEditInput(this)" style="flex:1;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);font-size:12.5px"></div>`
-      : (shownSubj ? `<div><strong style="color:var(--faint);font-size:11.5px;margin-right:6px">Subject</strong><strong>${esc(shownSubj)}</strong></div>` : ''),
+    p.rec ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">To</strong><span>${esc(p.rec)}</span></div>` : '',
+    p.cc ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Cc</strong><span style="color:var(--muted)">${esc(p.cc)}</span></div>` : '',
+    p.bcc ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Bcc</strong><span style="color:var(--muted)">${esc(p.bcc)}</span></div>` : '',
+    editing ? `<div style="display:flex;align-items:center;gap:6px"><strong style="color:var(--faint);font-size:var(--t-meta)">Subject</strong><input class="ap-edit-subject" value="${esc(shownSubj)}" oninput="onApprovalEditInput(this)" style="flex:1;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);font-size:var(--t-meta)"></div>`
+      : (shownSubj ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Subject</strong><strong>${esc(shownSubj)}</strong></div>` : ''),
   ].filter(Boolean).join('');
   const safeHtml = p.html ? p.html.replace(/<a\b([^>]*)>/gi, (_, attrs) => `<a${attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')} target="_blank" rel="noopener">`) : '';
-  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>${safeHtml}` : '';
+  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>${safeHtml}` : '';
   const content = editing
-    ? `<div style="padding:8px 10px"><textarea class="ap-edit-body" rows="6" oninput="onApprovalEditInput(this)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--honey);background:var(--surface);color:var(--fg);font:13px/1.5 Inter,-apple-system,sans-serif;resize:vertical">${esc(shownBody)}</textarea><div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11.5px;color:var(--faint)"><span>${edited ? '<strong style="color:var(--honey)">Edited — Approve sends your text</strong>' : 'Editing inline'}</span><button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Done editing</button></div></div>`
+    ? `<div style="padding:8px 10px"><textarea class="ap-edit-body" rows="6" oninput="onApprovalEditInput(this)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--honey);background:var(--surface);color:var(--fg);font:var(--t-body)/1.5 var(--sans);resize:vertical">${esc(shownBody)}</textarea><div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:var(--t-meta);color:var(--faint)"><span>${edited ? '<strong style="color:var(--honey)">Edited — sends your text</strong>' : 'Editing inline'}</span><button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Done editing</button></div></div>`
     : (p.html
-      ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:${expanded ? 520 : 175}px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="window.__hiveToggleApprovalPreview?.(this)">${expanded ? 'Compact preview' : 'Expand preview'}</button><button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
-      : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.5;max-height:220px;overflow:auto;padding:10px 12px 14px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:6px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:11.5px;color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
-  return `<div class="ap-preview-wrap" style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:12.5px;padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
+      ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:${expanded ? 520 : 175}px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:var(--t-meta);color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="window.__hiveToggleApprovalPreview?.(this)">${expanded ? 'Compact preview' : 'Expand preview'}</button><button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
+      : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:220px;overflow:auto;padding:10px 12px 14px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:6px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:var(--t-meta);color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
+  return `<div class="ap-preview-wrap" style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
 }
 
 const AP_REF_RE = /https?:\/\/[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])\/api\/files\/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file:\/\/)?(?:~\/|\/(?!\/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b/gi;
@@ -98,25 +133,26 @@ export function approvalsHtml(list, { openApprovalComments, openApprovalEdits, a
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
     const ctx = [a.target_app, url ? url.replace(/^https?:\/\/(?:www\.)?/, '').split('/')[0] : ''].filter(Boolean).join(' — ');
     const commentOpen = openApprovalComments.has(a.id), taskId = Number(a.task_id) > 0 ? Number(a.task_id) : 0;
-    const parsedPrev = parseOutboundPreview(a, rawDetail), draft = approvalDraftEdits.get(a.id);
+    const parsedPrev = enhanceOutboundPreview(a, rawDetail), draft = approvalDraftEdits.get(a.id);
     const hasEdits = !!parsedPrev && !!draft && (draft.subject.trim() !== parsedPrev.subj.trim() || draft.body.trim() !== parsedPrev.plainBody.trim());
     const primary = approvalPrimaryAction(a, hasEdits), refs = extractApprovalRefs(a, rawDetail, parsedPrev);
-    const chipCss = 'display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:11.5px;text-decoration:none;cursor:pointer';
+    const techDetail = parsedPrev?.rawDetail || '';
+    const chipCss = 'display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:var(--t-meta);text-decoration:none;cursor:pointer';
     const refsHtml = refs.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${refs.map(r => r.webLink ? `<a href="${esc(r.target)}" target="_blank" rel="noopener" title="${esc(r.target)}" style="${chipCss}"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></a>` : `<button type="button" title="Copy path: ${esc(r.target)}" style="${chipCss}" onclick="copyText(this,'${esc(r.target)}')"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></button>`).join('')}</div>` : '';
     return `<div class="banner approval" data-id="${esc(a.id)}">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${taskId ? `<button type="button" class="link" style="font-size:12px;color:var(--honey);background:none;border:0;padding:0;cursor:pointer" onclick="openChat(${taskId})">Open task ↗</button>` : ''}<small style="color:var(--honey)">${rescue ? 'Ready for you' : 'Approval'}</small></span></div>
-      ${ctx ? `<div style="font-size:12px;color:var(--faint);margin-top:2px">${esc(ctx)}</div>` : ''}
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer" onclick="openChat(${taskId})">Open task ↗</button>` : ''}<small style="color:var(--honey)">${rescue ? 'Ready for you' : 'Approval'}</small></span></div>
+      ${ctx ? `<div style="font-size:var(--t-meta);color:var(--faint);margin-top:2px">${esc(ctx)}</div>` : ''}
       ${previewHtml}
-      ${detail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Show details</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail)}</pre></details>` : ''}
+      ${detail || techDetail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">${techDetail ? 'Technical details' : 'Show details'}</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail || techDetail)}</pre></details>` : ''}
       ${refsHtml}
-      <div style="font-size:11.5px;color:var(--muted);margin-top:6px">${esc(primary.note)}</div>
+      <div style="font-size:var(--t-meta);color:var(--muted);margin-top:6px">${esc(primary.note)}</div>
       <div class="acts" style="margin-top:6px">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
         <button class="btn primary ap-approve-btn" title="${esc(primary.note)}" onclick="decide(this,'approve')">${esc(primary.label)}</button>
         <button class="btn" title="Send feedback to the agent and dismiss this popup" onclick="toggleApprovalComment(this)">Comment</button>
-        <button class="btn" title="Decline this action and dismiss this popup" onclick="decide(this,'ignore')">Ignore</button>
+        <button class="btn" title="Decline this action and dismiss this popup" onclick="decide(this,'ignore')">Decline</button>
       </div>
-      ${!rescue && canAlwaysAllow(a) ? `<div style="margin-top:4px;font-size:11.5px;color:var(--faint)"><button type="button" class="link" style="font-size:11.5px;color:var(--muted);background:none;border:0;padding:0;cursor:pointer" onclick="decide(this,'approve',true)">Always allow this action</button></div>` : ''}
+      ${!rescue && canAlwaysAllow(a) ? `<div style="margin-top:4px;font-size:var(--t-meta);color:var(--faint)"><button type="button" class="link" style="font-size:var(--t-meta);color:var(--muted);background:none;border:0;padding:0;cursor:pointer" onclick="decide(this,'approve',true)">Always allow this action</button></div>` : ''}
       <div class="acts approval-comment" style="margin-top:6px"${commentOpen ? '' : ' hidden'}>
         <input id="note-${esc(a.id)}" aria-label="Comment" placeholder="Add a comment or steer…" onkeydown="if(event.key==='Enter' && !event.isComposing) decide(this,'comment')">
         <button class="btn" onclick="decide(this,'comment')">Send</button>
@@ -137,7 +173,7 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
   const modeDesc = mode === 'autopilot' ? 'Auto-allows Mac auth, Calendar/Reminders delete, rename, non-force git push & Hive.app relaunch. Outbound sends, payments & destructive deletes always ask.' : mode === 'high' ? 'Auto-allows Mac auth, Calendar/Reminders delete, session rename & non-force git push. Outbound sends, payments, destructive deletes & Hive.app restart ask first.' : 'Safe default — asks before Mac auth, deletes, renames, git push, Hive.app restarts, and all outbound/destructive actions.';
   const autonomyCard = `<div class="label">Agent Autonomy</div><div class="card">`
     + `<div class="row"><span>Autonomy level<small>${esc(modeDesc)}</small></span><div class="voice-ctl"><button type="button" class="tab${mode === 'standard' ? ' on' : ''}" onclick="setAutonomyMode('standard')">Standard</button><button type="button" class="tab${mode === 'high' ? ' on' : ''}" onclick="setAutonomyMode('high')">High</button><button type="button" class="tab${mode === 'autopilot' ? ' on' : ''}" onclick="setAutonomyMode('autopilot')">Autopilot</button></div></div>`
-    + pols.map(p => `<div class="row"><span>${esc(p.label)}<small>${esc(p.detail)}</small></span>${p.configurable ? `<button type="button" class="btn${p.allowed ? ' primary' : ''}" style="min-height:28px;padding:0 11px;font-size:12px" onclick="toggleApprovalPolicy('${esc(p.tool)}','${esc(p.action)}',${p.allowed ? 'false' : 'true'})">${p.allowed ? 'Auto-allow' : 'Ask first'}</button>` : '<i class="pill">Always asks</i>'}</div>`).join('')
+    + pols.map(p => `<div class="row"><span>${esc(p.label)}<small>${esc(p.detail)}</small></span>${p.configurable ? `<button type="button" class="btn${p.allowed ? ' primary' : ''}" style="min-height:28px;padding:0 11px;font-size:var(--t-meta)" onclick="toggleApprovalPolicy('${esc(p.tool)}','${esc(p.action)}',${p.allowed ? 'false' : 'true'})">${p.allowed ? 'Auto-allow' : 'Ask first'}</button>` : '<i class="pill">Always asks</i>'}</div>`).join('')
     + `</div>`;
   const vst = voiceStatus?.settings || {}, vRun = vst.run_on || 'auto', vPaste = vst.auto_paste !== false, vReady = Boolean(voiceStatus?.vm_installed);
   const vBadge = !voiceStatus ? 'Checking…' : vReady ? 'Ready' : 'Not installed';
@@ -171,7 +207,7 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
   const srv = `<div class="label">Hive Server &amp; Setup</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Automatic server updates</span><i class="pill done">Auto</i></div><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 6.5 9 3l3.5 3.5M3 13.5v1a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1"/></svg><span>Share &amp; Migrate Hive Setup<small>Export PII-scrubbed Apps &amp; rules for friends, or import with automatic version migration</small></span><a class="btn" href="/api/setup/export" download="my-hive.hive-setup.json">Export Setup</a><button type="button" class="btn" onclick="importHiveSetup()">Import Setup</button></div></div>`;
   const ext = `<div class="label">Browser Extensions</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND.browser}</svg><span>Chrome, Edge &amp; Brave<small>Safari extension is bundled in the Mac &amp; iPhone apps.</small></span><a class="btn" href="https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip">Hive-Browser.zip</a></div></div>`;
   const devs = `<div class="label">Connected Devices</div><div class="card">` + (state.nodes.length ? state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') : '<div class="row"><span style="color:var(--faint)">No connected devices yet.</span></div>') + `</div>`;
-  const log = build?.changes.length ? `<div class="label">Version &amp; Changelog</div><div class="card"><details style="padding:10px 16px"><summary style="cursor:pointer;font-size:13px;color:var(--muted)">${esc(build.head)} (${build.changes.length})</summary><ul class="changes" style="padding:8px 0 4px 20px">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></div>` : '';
+  const log = build?.changes.length ? `<div class="label">Version &amp; Changelog</div><div class="card"><details style="padding:10px 16px"><summary style="cursor:pointer;font-size:var(--t-body);color:var(--muted)">${esc(build.head)} (${build.changes.length})</summary><ul class="changes" style="padding:8px 0 4px 20px">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></div>` : '';
   const harnesses = `<div class="label">Coding Harnesses (MCP &amp; Hooks)</div><div class="card"><div class="row"><span>${sources.map(([, name]) => name).join(', ')}<small><code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
   const lp = state.life_planner || {}, lpMode = lp.mode || 'propose', lpApplied = (lp.plan?.items || []).filter(i => i.status === 'applied' && i.external_id);
   const lpSub = lp.last_error ? `<small style="color:var(--alert)">${esc(lp.last_error)}</small>` : lp.last_run_at > 0 ? `<small>Last plan ${ago(now, lp.last_run_at)}</small>` : '';
@@ -182,7 +218,7 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     return `<div style="margin-top:8px;display:flex;flex-direction:column;gap:5px">${bs.map(b => {
       const pct = Math.max(0, Math.min(100, Number(b.remaining_pct || 0)));
       const col = pct <= 10 ? 'var(--alert)' : pct <= 30 ? 'var(--honey)' : 'var(--good)';
-      return `<div><div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:2px"><span>${esc(b.label)}</span><strong style="color:${col}">${pct}% left</strong></div><div style="height:5px;border-radius:999px;background:var(--surface-2);overflow:hidden"><div style="height:100%;width:${Math.max(2, pct)}%;background:${col};border-radius:999px"></div></div></div>`;
+      return `<div><div style="display:flex;justify-content:space-between;font-size:var(--t-meta);color:var(--muted);margin-bottom:2px"><span>${esc(b.label)}</span><strong style="color:${col}">${pct}% left</strong></div><div style="height:5px;border-radius:999px;background:var(--surface-2);overflow:hidden"><div style="height:100%;width:${Math.max(2, pct)}%;background:${col};border-radius:999px"></div></div></div>`;
     }).join('')}</div>`;
   };
   const accts = accountList.length ? `<div class="label" style="display:flex;justify-content:space-between;align-items:center"><span>AI Accounts &amp; Live CLI Quota</span><button type="button" class="btn" onclick="loadQuota(true)">Refresh quota</button></div><div class="rules-grid">` + accountList.map(a => { const l = a.login, pending = l?.state === 'pending', btn = (act, lbl) => `<button class="btn" onclick="accounts('${act}','${a.id}')">${lbl}</button>`; const signIn = pending ? (l.url?.startsWith('https://') ? `<a class="btn" target="_blank" rel="noopener" href="${esc(l.url)}">Open sign-in</a>` : 'Signing in…') + esc(l.code) + (l.needs_code ? btn('code', 'Enter code') : '') : btn('login', 'Sign in'); return `<div class="rule-card"><b>${esc(a.label)}</b><p>${esc(l?.error || a.detail)}</p>${a.signed_in ? quotaHtml(a.id) : ''}<div class="acts">${a.default ? '<i class="pill working">Default</i>' : ''}${!a.installed ? 'Not installed' : !a.signed_in ? signIn : !a.default ? btn('default', 'Set default') : ''}</div></div>`; }).join('') + '</div>' : '';
@@ -273,11 +309,11 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const queued = (replyTargets || []).some(x => Number(x.id) === Number(inspected.id));
   const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L', replyKey = mac ? '⌘R' : 'Ctrl+R';
   const topActions = `<div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">`
-    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 55%,transparent)' : 'var(--line-strong)'};background:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 14%,transparent)' : 'transparent'};color:${ttsSpeaking ? 'var(--alert)' : 'var(--fg)'}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}<span class="kbd">${listenKey}</span></button>`
-    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:${queued ? 'var(--honey)' : 'var(--line-strong)'};background:${queued ? 'var(--honey-surface)' : 'transparent'};color:${queued ? 'var(--honey)' : 'var(--fg)'}" onclick="followUpPanelTask(${inspected.id})" title="Add or remove this task in your next prompt (${replyKey})">${queued ? '✓ In prompt' : '↩ Follow up'}<span class="kbd">${replyKey}</span></button>`
+    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 55%,transparent)' : 'var(--line-strong)'};background:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 14%,transparent)' : 'transparent'};color:${ttsSpeaking ? 'var(--alert)' : 'var(--fg)'}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}<span class="kbd">${listenKey}</span></button>`
+    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${queued ? 'var(--honey)' : 'var(--line-strong)'};background:${queued ? 'var(--honey-surface)' : 'transparent'};color:${queued ? 'var(--honey)' : 'var(--fg)'}" onclick="followUpPanelTask(${inspected.id})" title="Add or remove this task in your next prompt (${replyKey})">${queued ? '✓ In prompt' : '↩ Follow up'}<span class="kbd">${replyKey}</span></button>`
     + ((isDone || isNeeds)
-      ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
-      : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px;border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)
+      ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
+      : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)
     + `</div>`;
   const detailOut = String(det?.outcome || '').trim(), itemOut = String(inspected.outcome || '').trim();
   const detailMissing = !det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated));
@@ -287,8 +323,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const normW = s => stripB(s).replace(/\s+/g, ' ').trim().toLowerCase().replace(/[….]+$/g, '').trim();
   const isDupW = (v, refs) => { const c = normW(v); return !c || refs.some(x => { const r = normW(x); return !!r && (c === r || r.startsWith(c) || (c.length >= 20 && r.includes(c)) || (r.length >= 40 && c.startsWith(r)) || (c.length <= r.length + 24 && (c.startsWith(r) || (r.length >= 20 && c.includes(r))))); }); };
   const hasPendingApr = Boolean(inspected.has_pending_approval);
-  const cPrompt = String(inspected.clarify?.question || det?.clarify?.question || fullNeed || fullWhy || '').trim();
-  const hasClarify = isNeeds && !hasPendingApr && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
+  const ownClarify = !(Number(inspected.clarify?.task_id) > 0) || Number(inspected.clarify.task_id) === Number(inspected.id);
+  const cPrompt = String((ownClarify ? inspected.clarify?.question : '') || det?.clarify?.question || fullNeed || fullWhy || '').trim();
+  const hasClarify = isNeeds && !hasPendingApr && ownClarify && Boolean(inspected.workspace_decision) && !isNeedsError(inspected) && Boolean(inspected.clarify?.options?.length || inspected.clarify?.question || det?.clarify?.options?.length || det?.clarify?.question || cPrompt);
   const cWhy = isNeeds ? stripB(fullWhy) : fullWhy, cNeed = isNeeds ? stripB(fullNeed) : fullNeed, showWhy = isNeeds && !hasPendingApr && cWhy && !(hasClarify && isDupW(cWhy, [inspected.why || '', cPrompt])) ? cWhy : '', showNeed = isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '';
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
   const bodyText = isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome);
@@ -323,15 +360,15 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         const actVal = JSON.stringify(c.active ? c.undo_value : c.target_value).replace(/"/g, '&quot;');
         const extVal = JSON.stringify(c.extra || null).replace(/"/g, '&quot;');
         const btn = c.active
-          ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px" onclick="applyTaskSetting('${esc(c.key)}',${actVal},${extVal},${inspected.id})">Undo</button>`
-          : `<button type="button" class="btn primary" style="min-height:26px;padding:0 11px;font-size:12px" onclick="applyTaskSetting('${esc(c.key)}',${actVal},${extVal},${inspected.id})">${esc(c.button_label || 'Apply')}</button>`;
-        return `<div class="ctrl-card${c.active ? ' active' : ''}"><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:13px">${esc(c.title || c.key)}</strong>${curLbl}</div>${c.detail ? `<small style="display:block;color:var(--muted);margin-top:2px">${esc(c.detail)}</small>` : ''}</div><div style="display:flex;align-items:center;gap:6px;flex:none">${btn}<button type="button" class="btn" style="min-height:26px;padding:0 9px;font-size:11.5px" onclick="openHiveTarget('hive://settings?tab=${esc(c.section || 'general')}')">Settings</button></div></div>`;
+          ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:var(--t-meta)" onclick="applyTaskSetting('${esc(c.key)}',${actVal},${extVal},${inspected.id})">Undo</button>`
+          : `<button type="button" class="btn primary" style="min-height:26px;padding:0 11px;font-size:var(--t-meta)" onclick="applyTaskSetting('${esc(c.key)}',${actVal},${extVal},${inspected.id})">${esc(c.button_label || 'Apply')}</button>`;
+        return `<div class="ctrl-card${c.active ? ' active' : ''}"><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:var(--t-body)">${esc(c.title || c.key)}</strong>${curLbl}</div>${c.detail ? `<small style="display:block;color:var(--muted);margin-top:2px">${esc(c.detail)}</small>` : ''}</div><div style="display:flex;align-items:center;gap:6px;flex:none">${btn}<button type="button" class="btn" style="min-height:26px;padding:0 9px;font-size:var(--t-meta)" onclick="openHiveTarget('hive://settings?tab=${esc(c.section || 'general')}')">Settings</button></div></div>`;
       }).join('')}</div>`
     : '';
   // Quiet collapsed footer for genuine behavioral deltas only — zero inline row buttons (R332), zero unexpandable ellipses (R323).
   const recalled = (Array.isArray(det?.recalled) ? det.recalled : []).filter(r => r.source === 'influence');
   const recalledHtml = recalled.length
-    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span><small style="margin-left:auto;color:var(--faint)">Review</small></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
+    ? `<details class="task-drawer"><summary><span>Adapted to ${recalled.length} preference${recalled.length === 1 ? '' : 's'}</span><small style="margin-left:auto;color:var(--faint)">Review</small></summary><div class="task-drawer-body">${recalled.map(r => `<div class="rec-row"><details class="rec-row-main"><summary>${esc(r.changed_to || r.title || '')}</summary><div style="margin-top:5px;display:flex;flex-direction:column;gap:4px;font-size:var(--t-meta);color:var(--muted)">${r.title && r.changed_to ? `<div>${esc(r.title)}</div>` : ''}${r.default_action ? `<div>Default would have been: ${esc(r.default_action)}</div>` : ''}${r.quote ? `<div style="color:var(--faint)">Saved from: “${esc(r.quote)}”</div>` : ''}</div></details><details class="ov-menu"><summary aria-label="Preference actions">•••</summary><div class="ov-pop"><button type="button" onclick="openHiveTarget('${r.kind === 'memory' ? 'hive://knowledge?tab=facts' : 'hive://settings?tab=rules'}');this.closest('details').open=false">Edit in Settings</button><button type="button" class="danger" onclick="removeTaskRecalled('${esc(r.kind || 'rule')}',${Number(r.id || 0)},${inspected.id})">${r.kind === 'memory' ? 'Forget context' : 'Turn off preference'}</button></div></details></div>`).join('')}</div></details>`
     : '';
   const rawSteps = Array.isArray(det?.steps) ? det.steps : [], isSubWork = s => /^(working|running|active|in_progress|inprogress)$/i.test(String(s || '')), isGenSub = s => /^(|completed|inprogress|in_progress|running|working|done|pending|closed|stopped)$/i.test(String(s || '').trim()), normSP = s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 64), isTmpId = id => /^(toolu_|call_|sub-)/.test(String(id || ''));
   const steps = [], subIdx = new Map(), foldedSubs = [];
@@ -345,12 +382,12 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   }
   for (const e of foldedSubs) { const lv = (subagents || []).find(x => x.id === e.id || (e.cid && x.id === e.cid) || (e.np.length >= 16 && normSP(x.prompt) === e.np)); if (lv) { if (lv.status && (lv.status !== 'working' || !/^(done|error)$/i.test(e.status) || Number(lv.updated || 0) >= e.at)) e.status = lv.status; if (!isGenSub(lv.activity || lv.summary)) e.summary = String(lv.activity || lv.summary).trim(); if (lv.name && lv.name !== 'Subagent') e.name = lv.name; e.at = Math.max(e.at, Number(lv.updated || 0)); } }
   const activeSubs = !isDone ? foldedSubs.filter(e => isSubWork(e.status)) : [];
-  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent'))) ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:12.5px;color:var(--muted)">${inspected.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(liveProgress)}</span></div>` : '';
-  const activeSubsHtml = activeSubs.map(e => `<div class="sub-live-card" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px"><strong style="font-size:12.5px">${esc(e.name)}</strong><i class="pill working">Working</i>${e.at ? `<small style="color:var(--faint)">${esc(ago(now, e.at))}</small>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`).join('');
+  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent'))) ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:var(--t-meta);color:var(--muted)">${inspected.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(liveProgress)}</span></div>` : '';
+  const activeSubsHtml = activeSubs.map(e => `<div class="sub-live-card" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px"><strong style="font-size:var(--t-meta)">${esc(e.name)}</strong><i class="pill working">Working</i>${e.at ? `<small style="color:var(--faint)">${esc(ago(now, e.at))}</small>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`).join('');
   const stepsHtml = steps.length
     ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
-        const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : sub.status, added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
-        const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub ? `<i class="pill ${isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'needs' : 'done')}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : (sub.status === 'error' ? 'Error' : 'Done'))}</i>` : '';
+        const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'error' : ''), added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
+        const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub && (isSubWork(sub.status) || sub.status === 'error') ? `<i class="pill ${isSubWork(sub.status) ? 'working' : 'needs'}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : 'Error')}</i>` : '';
         const stat = (info.added > 0 ? `<span class="step-add">+${info.added}</span>` : '') + (info.removed > 0 ? `<span class="step-del">-${info.removed}</span>` : '');
         const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
         if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}"><span>${esc(info.label)}</span>${bdg}${stat}${when}</div></div>`;
@@ -358,28 +395,30 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
       }).join('')}</div></details>`
     : '';
   const embedHtml = fullHtml ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="/api/tasks/${inspected.id}/outcome/view" title="${esc(inspected.title)}"></iframe>` : '';
-  const diffHtml = fullDiff ? `<div><div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(fullDiff, esc)}</div>` : '';
+  const diffHtml = fullDiff ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(fullDiff, esc)}</div>` : '';
   const renderedBody = bodyText ? renderRichOutcomeHtml(bodyText, esc) : '';
-  const inlineDecHtml = inlineDecision ? inlineDecisionCardHtml(inlineDecision, selectedOptionIndex, esc) : '';
-  const hasChoiceSel = Boolean(inlineDecision && Number.isInteger(selectedOptionIndex) && inlineDecision.clarify?.options?.[selectedOptionIndex]);
-  const jumpDecisionHtml = inlineDecision
-    ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (inlineDecision.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>`
+  const ownInlineDec = inlineDecision && Number(inlineDecision.id) === Number(inspected.id) && (!(Number(inlineDecision.clarify?.task_id) > 0) || Number(inlineDecision.clarify.task_id) === Number(inspected.id)) ? inlineDecision : null;
+  const inlineDecHtml = ownInlineDec ? inlineDecisionCardHtml(ownInlineDec, selectedOptionIndex, esc) : '';
+  const hasChoiceSel = Boolean(ownInlineDec && Number.isInteger(selectedOptionIndex) && ownInlineDec.clarify?.options?.[selectedOptionIndex]);
+  const jumpDecisionHtml = ownInlineDec
+    ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>`
     : '';
   const loadNote = (loading && stale)
     ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale)
-      ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:12px" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !inlineDecision ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
+      ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec ? (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
+  const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
   const mainBody = liveProgHtml + activeSubsHtml + renderedBody + loadNote;
   return `<div class="task-ws">
-    <div class="task-ws-head"><i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>${timingHtml}${inspected.updated ? `<small style="font-size:12px;color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
+    <div class="task-ws-head">${statusEl}${timingHtml}${inspected.updated ? `<small style="font-size:var(--t-meta);color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
     ${priorHtml}
     <h2 class="task-ws-title">${esc(inspected.title)}</h2>
     ${depHtml}
     ${controlsHtml}
-    ${showWhy ? `<div><div style="font-size:12px;font-weight:600;color:var(--honey);margin-bottom:4px">Context</div>${renderRichOutcomeHtml(showWhy, esc)}</div>` : ''}
-    ${showNeed ? `<div><div style="font-size:12px;font-weight:600;color:var(--honey);margin-bottom:4px">Waiting on</div>${renderRichOutcomeHtml(showNeed, esc)}</div>` : ''}
+    ${showWhy ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">Context</div>${renderRichOutcomeHtml(showWhy, esc)}</div>` : ''}
+    ${showNeed ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">Waiting on</div>${renderRichOutcomeHtml(showNeed, esc)}</div>` : ''}
     ${embedHtml}
     ${mainBody}
     ${diffHtml}
@@ -387,7 +426,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     ${followUpsHtml}
     ${recalledHtml}
     ${stepsHtml}
-    ${fullQuote && fullQuote.trim() !== (inspected.title || '').trim() ? `<details style="margin-top:4px;border-top:1px solid var(--line);padding-top:10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted)">Original instruction</summary><div class="msg" style="margin-top:8px;font-size:13px;color:var(--muted)">${esc(fullQuote)}</div></details>` : ''}
+    ${fullQuote && fullQuote.trim() !== (inspected.title || '').trim() ? `<details style="margin-top:4px;border-top:1px solid var(--line);padding-top:10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">Original instruction</summary><div class="msg" style="margin-top:8px;font-size:var(--t-body);color:var(--muted)">${esc(fullQuote)}</div></details>` : ''}
   </div>`;
 }
 
@@ -486,10 +525,11 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
   agents.sort((a, b) => b.latest - a.latest || (Number(b.t.id) || 0) - (Number(a.t.id) || 0));
   const clean = s => String(s || '').replace(/^\s*\[blocked\]\s*/i, '').replace(/\s+/g, ' ').trim();
   const when = at => at ? `<time>${ago(now, at)}</time>` : '';
+  const folderSvg = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.8h4.5A1.5 1.5 0 0 1 14 6.3v5.2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
   const projLead = t => {
     const p = String(t?.project || '').trim();
     if (!p) return '';
-    return `<span style="display:inline-flex;align-items:center;gap:4px;font-weight:650;color:var(--link);flex:none;white-space:nowrap">📁 ${esc(p)}<span style="color:var(--faint);font-weight:400">/</span></span>`;
+    return `<span style="display:inline-flex;align-items:center;gap:4px;font-weight:650;color:var(--link);flex:none;white-space:nowrap">${folderSvg}${esc(p)}<span style="color:var(--faint);font-weight:400">/</span></span>`;
   };
   const pinSvg = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" style="color:var(--honey);flex:none" aria-label="Pinned"><path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1 0 .707c-.48.48-1.072.588-1.503.588-.177 0-.335-.018-.46-.039l-3.134 3.134a6 6 0 0 1 .16 1.013c.046.702-.032 1.687-.72 2.375a.5.5 0 0 1-.707 0l-2.829-2.828-3.182 3.182c-.195.195-1.219.902-1.414.707s.512-1.22.707-1.414l3.182-3.182-2.828-2.829a.5.5 0 0 1 0-.707c.688-.688 1.673-.767 2.375-.72a6 6 0 0 1 1.013.16l3.134-3.133a3 3 0 0 1-.04-.461c0-.43.108-1.022.589-1.503a.5.5 0 0 1 .353-.146"/></svg>';
   const agent = ({ t, unread, pinned, latest }) => {
@@ -498,7 +538,7 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     const context = isN
       ? (nSub.toLowerCase() === title.trim().toLowerCase() ? '' : nSub)
       : (isW ? [t.progress, t.title] : [t.outcome, t.progress, t.last_log, t.title]).map(clean).find(x => x && x !== title && !x.startsWith(title)) || '';
-    const lead = (pinned ? pinSvg : '') + (isW ? '<i class="spin"></i>' : isN ? '<i class="priority"></i>' : isUp ? '<span style="color:var(--muted);font-size:11px;flex:none" aria-hidden="true">◷</span>' : '');
+    const lead = (pinned ? pinSvg : '') + (isW ? '<i class="spin"></i>' : isN ? '<i class="priority"></i>' : isUp ? '<span style="color:var(--muted);font-size:var(--t-meta);flex:none" aria-hidden="true">◷</span>' : '');
     const upNext = isUp ? '<i class="badge">Up next</i>' : '';
     const unreadBadge = unread > 0 ? `<i class="badge warn">${unread} unread</i>` : '';
     const clickAttr = t._optimistic ? ' aria-busy="true"' : ` onclick="openChat(${t.id})"`;
@@ -512,7 +552,8 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     const meta = [a.last_run_at > 0 ? `Last ${ago(now, a.last_run_at)}` : 'Active', a.pending_events > 0 ? `${a.pending_events} queued` : '', a.open_gaps > 0 ? plural(a.open_gaps, 'open gap') : '', a.summary || ''].filter(Boolean).join(' — ');
     const sug = a.open_decisions > 0 ? `<i class="badge warn">${plural(a.open_decisions, 'suggestion')}</i>` : '';
     const click = a.id === 'orchestrator' ? 'openOrchestrator()' : (a.active_task_id > 0 ? `openChat(${a.active_task_id})` : `openAlwaysOn('a:${esc(a.id)}','${esc(a.name)}')`);
-    return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="${click}"><span class="session-head"><strong>${esc(a.name)}</strong><i class="pill ${a.status !== 'paused' ? 'done' : ''}">${esc(a.status_label || a.status)}</i>${sug}</span><small>${esc(meta)}</small></button><small style="color:var(--faint)">›</small></div>`;
+    const stEl = a.status === 'paused' ? `<i class="pill">${esc(a.status_label || a.status)}</i>` : `<small style="color:var(--good);flex:none">${esc(a.status_label || a.status)}</small>`;
+    return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="${click}"><span class="session-head"><strong>${esc(a.name)}</strong>${stEl}${sug}</span><small>${esc(meta)}</small></button><small style="color:var(--faint)">›</small></div>`;
   }).join('');
   const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
   const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
@@ -559,12 +600,12 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
 }
 
 export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, title, taskBadge, badgeCnt, unreadTasks, activeTasks, openPanelTaskId, taskFilter = 'all', focusMode = false, pt, stepInfo, now = Date.now(), ago, esc }) {
-  const hideBtn = `<button type="button" class="btn end" style="min-height:26px;padding:0 8px;font-size:12px" onclick="toggleSubRail(false)" title="Collapse panel">‹ Hide</button>`;
+  const hideBtn = `<button type="button" class="btn end" style="min-height:26px;padding:0 8px;font-size:var(--t-meta)" onclick="toggleSubRail(false)" title="Collapse panel">‹ Hide</button>`;
   if (openSub) {
     const body = openSub.loading ? '<small style="color:var(--faint)">Loading subagent history…</small>' : openSub.rows.length
       ? openSub.rows.map(r => r.who === 'owner' ? `<div class="msg me"><div>${esc(r.text)}</div></div>` : r.who === 'tool' ? `<div class="step">${esc(stepInfo(r).label)}</div>` : `<div class="msg"><div class="who">${esc(openSub.name || 'Subagent')}</div>${renderRichOutcomeHtml(r.text, esc)}</div>`).join('')
       : '<small style="color:var(--faint)">No recorded messages for this subagent yet.</small>';
-    return `<div id="sub-rail-head"><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:12px" onclick="closeSubHistory()">‹ Subagents</button><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(openSub.name || 'Subagent')}</span>${hideBtn}</div><div id="sub-rail-body">${body}</div>`;
+    return `<div id="sub-rail-head"><button type="button" class="btn" style="min-height:26px;padding:0 8px;font-size:var(--t-meta)" onclick="closeSubHistory()">‹ Subagents</button><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(openSub.name || 'Subagent')}</span>${hideBtn}</div><div id="sub-rail-body">${body}</div>`;
   }
   const pM = pt?.agent_model || '', pE = pt?.agent_effort || '', pD = pt?.device || '';
   const isGen = x => /^(|completed|inprogress|in_progress|running|working|done|pending|closed)$/i.test(String(x || '').trim());
@@ -574,7 +615,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
   const agentTasks = focusMode ? pTasks.filter(x => x.assignee !== 'owner') : pTasks;
   const personalTasks = focusMode ? pTasks.filter(x => x.assignee === 'owner' && x.status !== 'dropped') : [];
   const shown = taskFilter === 'unread' ? agentTasks.filter(isPanelTaskUnread) : agentTasks;
-  const filterRow = activeTab === 'tasks' ? `<div class="sub-filter-bar"><button type="button" class="tab${taskFilter === 'all' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('all')">All</button><button type="button" class="tab${taskFilter === 'unread' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:11.5px" onclick="setTaskRailFilter('unread')">Unread${unreadTasks.length ? ` <b style="color:var(--honey);margin-left:3px">${unreadTasks.length}</b>` : ''}</button>${activeTasks.length ? `<span style="margin-left:auto;color:var(--faint)">${activeTasks.length} active</span>` : ''}</div>` : '';
+  const filterRow = activeTab === 'tasks' ? `<div class="sub-filter-bar"><button type="button" class="tab${taskFilter === 'all' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:var(--t-meta)" onclick="setTaskRailFilter('all')">All</button><button type="button" class="tab${taskFilter === 'unread' ? ' on' : ''}" style="min-height:22px;padding:0 8px;font-size:var(--t-meta)" onclick="setTaskRailFilter('unread')">Unread${unreadTasks.length ? ` <b style="color:var(--honey);margin-left:3px">${unreadTasks.length}</b>` : ''}</button>${activeTasks.length ? `<span style="margin-left:auto;color:var(--faint)">${activeTasks.length} active</span>` : ''}</div>` : '';
   // Email-style thread grouping with concise live hints for active/blocked/prerequisite rows only.
   const fmtMins = m => m < 60 ? `${m}m` : (m % 60 > 0 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`);
   const workingHint = x => {
@@ -606,12 +647,12 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
     const lead = isWorking
       ? '<i class="spin" style="width:11px;height:11px;flex:none;margin-top:3px"></i>'
       : isNeeds
-        ? `<span style="color:${needsErr ? 'var(--alert)' : 'var(--honey)'};font-size:12px;font-weight:700;flex:none">!</span>`
+        ? `<span style="color:${needsErr ? 'var(--alert)' : 'var(--honey)'};font-size:var(--t-meta);font-weight:700;flex:none">!</span>`
         : unread
           ? '<i style="width:7px;height:7px;border-radius:50%;background:var(--honey);flex:none;margin-top:5px"></i>'
           : (isWaitingOn || (unmet.length && !isDone))
-            ? '<span style="color:var(--muted);font-size:11px;flex:none">◷</span>'
-            : (isDone ? '<span style="color:var(--good);font-size:12px;flex:none">✓</span>' : '<span style="color:var(--faint);font-size:12px;flex:none">○</span>');
+            ? '<span style="color:var(--muted);font-size:var(--t-meta);flex:none">◷</span>'
+            : (isDone ? '<span style="color:var(--good);font-size:var(--t-meta);flex:none">✓</span>' : '<span style="color:var(--faint);font-size:var(--t-meta);flex:none">○</span>');
     const workTxt = isWorking ? workingHint(x) : '', needTxt = (!isWorking && !unmet.length && isNeeds) ? needsHint(x) : '';
     const subNote = workTxt
       ? `<small style="${hintCss}color:color-mix(in srgb,var(--honey) 85%,var(--muted))">${esc(workTxt)}</small>`
@@ -620,7 +661,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
         : needTxt
           ? `<small style="${hintCss}color:${needsErr ? 'var(--alert)' : 'color-mix(in srgb,var(--honey) 85%,var(--muted))'}">${esc(needTxt)}</small>`
           : '';
-    const whenHtml = (x.updated && ago) ? `<small style="color:${on ? 'var(--honey)' : 'var(--faint)'};flex:none;white-space:nowrap;font-size:11px">${esc(ago(now, x.updated))}</small>` : '';
+    const whenHtml = (x.updated && ago) ? `<small style="color:${on ? 'var(--honey)' : 'var(--faint)'};flex:none;white-space:nowrap;font-size:var(--t-meta)">${esc(ago(now, x.updated))}</small>` : '';
     const cntBtn = threadCount > 1 ? `<span role="button" tabindex="0" class="badge" style="cursor:pointer" onclick="event.stopPropagation();toggleTaskThread(${threadKey})" title="Expand thread">${threadCount} ${expanded ? '⌄' : '›'}</span>` : '';
     const rowStyle = isWorking && !on && !unread ? ' style="border-color:color-mix(in srgb,var(--honey) 35%,var(--line))"' : '';
     return `<button type="button" class="rail-task${isDone && !unread ? ' done' : ''}${unread ? ' unread' : ''}${on ? ' on' : ''}"${rowStyle} onclick="openPanelTask(${x.id})">${lead}<span class="rt-body"><div style="display:flex;align-items:baseline;gap:6px"><strong style="flex:1">${esc(x.title)}</strong>${cntBtn}${whenHtml}</div>${subNote}</span></button>`;
@@ -645,7 +686,7 @@ export function subRailInnerHtml({ openSub, pTasks, subagents, activeTab, both, 
     : subagents.map((s, i) => {
         const dm = s.model && s.model !== pM ? s.model : '', de = s.effort && s.effort !== pE ? (s.effort === 'xhigh' ? 'Extra high' : s.effort) : '', dd = s.device && s.device !== pD ? s.device : '';
         const live = [s.activity, s.summary, s.prompt].find(x => !isGen(x)) || (s.status === 'done' ? 'Finished' : 'Working…');
-        return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${dm || de || dd ? `<div class="sub-card-top">${dm ? `<i class="badge">${esc(dm)}</i>` : ''}${de ? `<i class="badge">${esc(de)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
+        return `<div class="sub-card" style="cursor:pointer" onclick="openSubagentHistory(${i})"><div class="sub-card-top"><strong>${esc(s.name || 'Subagent')}</strong>${s.status && s.status !== 'done' ? `<i class="pill ${esc(s.status)}">${esc(s.status)}</i>` : ''}<small class="end" style="color:var(--faint)">›</small></div><small>${esc(live.slice(0, 180))}</small>${dm || de || dd ? `<div class="sub-card-top">${dm ? `<i class="badge">${esc(dm)}</i>` : ''}${de ? `<i class="badge">${esc(de)}</i>` : ''}${dd ? `<i class="badge">${esc(dd)}</i>` : ''}</div>` : ''}</div>`;
       }).join('');
   return `<div id="sub-rail-head">${headLeft}${hideBtn}</div>${filterRow}<div id="sub-rail-body">${bodyHtml}${activeTab === 'tasks' ? personalRailHtml(personalTasks, openPanelTaskId, esc) : ''}</div>`;
 }
@@ -675,14 +716,14 @@ export const fmtSchedule = (t, now) => {
 
 export function coachLogsHtml(thread, now, ago, esc) {
   if (!thread?.length) return '<div class="empty">No Life Coach messages yet.</div>';
-  return thread.map(x => `<div class="card" style="padding:14px;margin-bottom:10px">${x.user ? `<div style="font-size:11.5px;font-weight:600;color:var(--honey);margin-bottom:4px">You${x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px">${esc(x.user)}</div>` : ''}${x.coach ? `<div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px">Life Coach${!x.user && x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div class="rich-outcome" style="color:var(--fg)">${renderRichOutcomeHtml(x.coach, esc)}</div>` : ''}</div>`).join('');
+  return thread.map(x => `<div class="card" style="padding:14px;margin-bottom:10px">${x.user ? `<div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">You${x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px">${esc(x.user)}</div>` : ''}${x.coach ? `<div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:4px">Life Coach${!x.user && x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div class="rich-outcome" style="color:var(--fg)">${renderRichOutcomeHtml(x.coach, esc)}</div>` : ''}</div>`).join('');
 }
 
 export function showQuoteDialog(text, esc) {
   const clean = String(text || '').trim(); if (!clean) return;
   const d = document.createElement('dialog');
   d.style.cssText = 'max-width:560px;width:92vw;max-height:70vh;border:1px solid var(--line-strong);border-radius:14px;background:var(--surface);color:var(--fg);padding:18px';
-  d.innerHTML = `<div style="font-size:12px;font-weight:600;color:var(--honey);margin-bottom:8px">Quoted text</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.5;max-height:56vh;overflow:auto">${esc(clean)}</div>`;
+  d.innerHTML = `<div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:8px">Quoted text</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:56vh;overflow:auto">${esc(clean)}</div>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 
@@ -690,7 +731,7 @@ export function showSingleKbDialog(tab, title, esc, focus = '') {
   const d = document.createElement('dialog');
   d.style.cssText = 'max-width:920px;width:94vw;height:82vh;border:1px solid var(--line-strong);border-radius:16px;background:var(--bg);color:var(--fg);padding:0;overflow:hidden';
   const f = focus ? `&focus=${encodeURIComponent(focus)}` : '';
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 16px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">${esc(title || 'Details')}</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><iframe src="/api/knowledge/view?tab=${encodeURIComponent(tab)}&chrome=single${f}" style="width:100%;height:calc(100% - 51px);border:0;background:var(--bg)"></iframe>`;
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 16px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:var(--t-sub);flex:1">${esc(title || 'Details')}</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><iframe src="/api/knowledge/view?tab=${encodeURIComponent(tab)}&chrome=single${f}" style="width:100%;height:calc(100% - 51px);border:0;background:var(--bg)"></iframe>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 
@@ -698,14 +739,14 @@ export function showAddonDetailDialog(slug, market, apps, esc) {
   const a = (market || []).find(x => x.slug === slug) || (apps || []).find(x => x.slug === slug); if (!a) return;
   const have = (apps || []).some(x => x.slug === slug);
   const d = document.createElement('dialog'); d.style.cssText = 'max-width:600px;width:92vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:20px';
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">${appIconSvg(a.slug)}<strong style="font-size:17px;flex:1">${esc(a.title || a.slug)}</strong>${have ? `<a class="btn primary" style="min-height:32px" href="/app/${esc(a.slug)}" target="_blank">Open</a>` : `<button class="btn primary" style="min-height:32px" data-slug="${esc(a.slug)}" onclick="installAddon(this);this.closest('dialog').close()">Install</button>`}<button class="btn" style="border-color:var(--line-strong)" onclick="this.closest('dialog').close()">Done</button></div>${a.description ? `<p style="color:var(--muted);line-height:1.5;margin:0 0 12px">${esc(a.description)}</p>` : ''}${enginesHtml(a, esc)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<div style="margin-top:12px"><strong style="font-size:13px">How to use</strong><ol style="margin:6px 0 0;padding-left:18px;color:var(--muted);line-height:1.55">${a.how_to_use.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>` : ''}`;
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:12px">${appIconSvg(a.slug)}<strong style="font-size:var(--t-title);flex:1">${esc(a.title || a.slug)}</strong>${have ? `<a class="btn primary" style="min-height:32px" href="/app/${esc(a.slug)}" target="_blank">Open</a>` : `<button class="btn primary" style="min-height:32px" data-slug="${esc(a.slug)}" onclick="installAddon(this);this.closest('dialog').close()">Install</button>`}<button class="btn" style="border-color:var(--line-strong)" onclick="this.closest('dialog').close()">Done</button></div>${a.description ? `<p style="color:var(--muted);line-height:1.5;margin:0 0 12px">${esc(a.description)}</p>` : ''}${enginesHtml(a, esc)}${Array.isArray(a.how_to_use) && a.how_to_use.length ? `<div style="margin-top:12px"><strong style="font-size:var(--t-body)">How to use</strong><ol style="margin:6px 0 0;padding-left:18px;color:var(--muted);line-height:1.55">${a.how_to_use.map(s => `<li>${esc(s)}</li>`).join('')}</ol></div>` : ''}`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
 }
 
 export async function showAutopilotDialog({ api, esc, note }) {
   const d = document.createElement('dialog');
   d.style.cssText = 'max-width:780px;width:94vw;max-height:92vh;border:1px solid var(--line-strong);border-radius:16px;background:var(--bg);color:var(--fg);padding:0;overflow:hidden';
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 18px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">Autopilot &amp; Device Management</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><div id="ap-body" style="padding:14px 18px;overflow:auto;max-height:calc(92vh - 50px);display:grid;gap:10px"><small style="color:var(--muted)">Loading Autopilot status…</small></div>`;
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:11px 18px;background:var(--surface);border-bottom:1px solid var(--line)"><strong style="font-size:var(--t-sub);flex:1">Autopilot &amp; Device Management</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><div id="ap-body" style="padding:14px 18px;overflow:auto;max-height:calc(92vh - 50px);display:grid;gap:10px"><small style="color:var(--muted)">Loading Autopilot status…</small></div>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
   const [st, lan] = await Promise.all([
     api('/api/autopilot/status').catch(() => null),
@@ -715,21 +756,21 @@ export async function showAutopilotDialog({ api, esc, note }) {
   if (!st) { body.innerHTML = '<small style="color:var(--alert)">Couldn’t load Autopilot status.</small>'; return; }
   const cfg = st.config || {}, crx = st.crx, devs = st.devices || [], guide = st.supervision_guide || {};
   const lanUrl = lan?.direct_urls?.[0] || '';
-  const tierRow = (title, tag, tagCls, bullets, limit, last) => `<div style="padding:9px 14px${last ? '' : ';border-bottom:1px solid var(--line)'}"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px"><strong style="font-size:13px">${esc(title)}</strong><i class="pill ${tagCls}">${esc(tag)}</i></div><ul style="margin:0;padding-left:18px;color:var(--muted);font-size:12px;line-height:1.45">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>${limit ? `<div style="margin-top:4px;font-size:11px;color:var(--faint)">${esc(limit)}</div>` : ''}</div>`;
+  const tierRow = (title, tag, tagCls, bullets, limit, last) => `<div style="padding:9px 14px${last ? '' : ';border-bottom:1px solid var(--line)'}"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px"><strong style="font-size:var(--t-body)">${esc(title)}</strong><i class="pill ${tagCls}">${esc(tag)}</i></div><ul style="margin:0;padding-left:18px;color:var(--muted);font-size:var(--t-meta);line-height:1.45">${bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>${limit ? `<div style="margin-top:4px;font-size:var(--t-meta);color:var(--faint)">${esc(limit)}</div>` : ''}</div>`;
   body.innerHTML = `
-    <div style="font-size:11px;font-weight:600;color:var(--faint);text-transform:uppercase;letter-spacing:.05em">Supervision &amp; Autopilot Benefits</div>
+    <div style="font-size:var(--t-meta);font-weight:600;color:var(--faint)">Supervision &amp; Autopilot Benefits</div>
     <div style="background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden">
       ${tierRow(guide.tier1_default?.title || 'Standard Hive (Default)', 'Zero Wipe', 'done', [guide.tier1_default?.summary || 'Drag Hive.app to Applications and open. No MDM required.'], '', false)}
       ${tierRow(guide.mac_autopilot?.title || 'Mac Autopilot (1 Double-Click)', 'Zero Wipe', 'done', guide.mac_autopilot?.benefits || [], guide.mac_autopilot?.limits?.[0] || '', false)}
       ${tierRow(guide.ios_supervised?.title || 'Supervised iPhone / iPad (Optional)', '1-Time Backup & Restore', 'working', guide.ios_supervised?.benefits || [], guide.ios_supervised?.limits?.[0] || '', true)}
     </div>
-    <div style="font-size:11px;font-weight:600;color:var(--faint);text-transform:uppercase;letter-spacing:.05em">Self-Hosted Configuration (Zero Cloudflare)</div>
+    <div style="font-size:var(--t-meta);font-weight:600;color:var(--faint)">Self-Hosted Configuration (Zero Cloudflare)</div>
     <div style="background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:grid;gap:9px">
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-        <label style="display:grid;gap:4px;font-size:11.5px;color:var(--muted)">Server Hostname<input id="ap-host" autofocus value="${esc(cfg.server_host || '')}" placeholder="hive.yourdomain.com" style="height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:12.5px var(--mono)"></label>
-        <label style="display:grid;gap:4px;font-size:11.5px;color:var(--muted)">Apple Developer Team ID<input id="ap-team" value="${esc(cfg.team_id || '')}" placeholder="Optional 10-char Team ID" style="height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:12.5px var(--mono)"></label>
+        <label style="display:grid;gap:4px;font-size:var(--t-meta);color:var(--muted)">Server Hostname<input id="ap-host" autofocus value="${esc(cfg.server_host || '')}" placeholder="hive.yourdomain.com" style="height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:var(--t-meta) var(--mono)"></label>
+        <label style="display:grid;gap:4px;font-size:var(--t-meta);color:var(--muted)">Apple Developer Team ID<input id="ap-team" value="${esc(cfg.team_id || '')}" placeholder="Optional 10-char Team ID" style="height:32px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:var(--t-meta) var(--mono)"></label>
       </div>
-      <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:var(--muted)">
+      <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:var(--t-meta);color:var(--muted)">
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ap-santa" ${cfg.santa_enabled ? 'checked' : ''}>Santa Guardrails (FAA + CEL)</label>
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ap-gen" ${cfg.santa_auto_allow_generated !== false ? 'checked' : ''}>Auto-allow generated Mac apps</label>
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="ap-ext" ${cfg.browser_forcelist !== false ? 'checked' : ''}>Force CRX3 in Chrome/Brave/Edge</label>
@@ -741,11 +782,11 @@ export async function showAutopilotDialog({ api, esc, note }) {
         <a class="btn" href="/api/autopilot/profile/windows.ps1" download="Hive-Browser-Extension-Policy.ps1">Windows Policy</a>
       </div>
     </div>
-    <div style="background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 14px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12px;color:var(--muted)">
+    <div style="background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 14px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:var(--t-meta);color:var(--muted)">
       <span><strong style="color:var(--fg)">Devices:</strong> ${devs.length}</span>
-      <span><strong style="color:var(--fg)">CRX3 ID:</strong> <code style="font-family:var(--mono);font-size:11.5px">${esc(crx?.ext_id || 'ready')}</code></span>
+      <span><strong style="color:var(--fg)">CRX3 ID:</strong> <code style="font-family:var(--mono);font-size:var(--t-meta)">${esc(crx?.ext_id || 'ready')}</code></span>
       <span><strong style="color:var(--fg)">Root Helper:</strong> ${st.rootd_installed ? 'Active' : 'Optional'}</span>
-      ${lanUrl ? `<span style="margin-left:auto"><strong style="color:var(--fg)">LAN Direct:</strong> <code style="font-family:var(--mono);font-size:11.5px;color:var(--good)">${esc(lanUrl)}</code></span>` : ''}
+      ${lanUrl ? `<span style="margin-left:auto"><strong style="color:var(--fg)">LAN Direct:</strong> <code style="font-family:var(--mono);font-size:var(--t-meta);color:var(--good)">${esc(lanUrl)}</code></span>` : ''}
     </div>`;
   body.querySelector('#ap-host')?.focus();
   body.querySelector('#ap-save').onclick = async e => {
@@ -771,12 +812,12 @@ export function showGenerateMacAppDialog({ api, esc, note }) {
   d.style.cssText = 'max-width:520px;width:92vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:20px';
   const renderTpls = () => [['utility', 'Utility'], ['timer', 'Timer'], ['scratchpad', 'Scratchpad']]
     .map(([k, l]) => `<button type="button" class="tab${tpl === k ? ' on' : ''}" data-tpl="${k}" style="min-height:28px;padding:0 12px">${l}</button>`).join('');
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><strong style="font-size:16px;flex:1">Generate Native Mac App</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div>
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><strong style="font-size:var(--t-sub);flex:1">Generate Native Mac App</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div>
     <div style="display:grid;gap:12px">
-      <label style="display:grid;gap:4px;font-size:12px;color:var(--muted)">App Name<input id="gm-name" autofocus placeholder="Focus Timer, Reading Tracker, Classroom Quiz…" style="height:36px;padding:0 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13.5px var(--font)"></label>
-      <div><div style="font-size:12px;color:var(--muted);margin-bottom:6px">Template</div><div id="gm-tpls" class="tabs" style="display:inline-flex;background:var(--bg);padding:2px;border-radius:9px;border:1px solid var(--line);gap:2px">${renderTpls()}</div></div>
-      <label style="display:grid;gap:4px;font-size:12px;color:var(--muted)">What should it do?<textarea id="gm-sum" rows="3" placeholder="Optional description — compiled into a native dark-mode SwiftUI .app in ~/Applications/" style="padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:13px var(--font);resize:vertical"></textarea></label>
-      <div id="gm-out" style="font-size:12.5px;color:var(--muted)"></div>
+      <label style="display:grid;gap:4px;font-size:var(--t-meta);color:var(--muted)">App Name<input id="gm-name" autofocus placeholder="Focus Timer, Reading Tracker, Classroom Quiz…" style="height:36px;padding:0 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:var(--t-body) var(--sans)"></label>
+      <div><div style="font-size:var(--t-meta);color:var(--muted);margin-bottom:6px">Template</div><div id="gm-tpls" class="tabs" style="display:inline-flex;background:var(--bg);padding:2px;border-radius:9px;border:1px solid var(--line);gap:2px">${renderTpls()}</div></div>
+      <label style="display:grid;gap:4px;font-size:var(--t-meta);color:var(--muted)">What should it do?<textarea id="gm-sum" rows="3" placeholder="Optional description — compiled into a native dark-mode SwiftUI .app in ~/Applications/" style="padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:var(--t-body) var(--sans);resize:vertical"></textarea></label>
+      <div id="gm-out" style="font-size:var(--t-meta);color:var(--muted)"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px"><button type="button" class="btn primary" id="gm-go">Generate &amp; Launch .app</button></div>
     </div>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d); d.showModal();
@@ -1095,7 +1136,7 @@ export function showPairQrDialog(ticket = latestPairTicket) {
   document.getElementById('hive-pair-qr-dlg')?.remove();
   const d = document.createElement('dialog'); d.id = 'hive-pair-qr-dlg';
   d.style.cssText = 'max-width:340px;width:90vw;border:1px solid var(--line-strong);border-radius:16px;background:var(--surface);color:var(--fg);padding:0;overflow:hidden';
-  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)"><strong style="font-size:15px;flex:1">Pair iPhone</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><div style="padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px"><div id="hive-pair-qr-box" style="background:#ffffff;padding:10px;border-radius:12px;line-height:0">${renderQrSvg(val, 228)}</div><div style="font-size:13px;color:var(--muted)">Scan with Hive on iPhone</div><div style="display:flex;gap:8px;justify-content:center;width:100%"><button type="button" class="btn primary" id="hive-qr-copy">Copy link</button><button type="button" class="btn" id="hive-qr-new">New code</button></div></div>`;
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)"><strong style="font-size:var(--t-sub);flex:1">Pair iPhone</strong><button type="button" class="btn" style="min-height:28px" onclick="this.closest('dialog').close()">Done</button></div><div style="padding:22px 20px;display:flex;flex-direction:column;align-items:center;gap:14px"><div id="hive-pair-qr-box" style="background:#ffffff;padding:10px;border-radius:12px;line-height:0">${renderQrSvg(val, 228)}</div><div style="font-size:var(--t-body);color:var(--muted)">Scan with Hive on iPhone</div><div style="display:flex;gap:8px;justify-content:center;width:100%"><button type="button" class="btn primary" id="hive-qr-copy">Copy link</button><button type="button" class="btn" id="hive-qr-new">New code</button></div></div>`;
   d.onclick = e => { if (e.target === d) { e.preventDefault(); e.stopPropagation(); d.close(); } }; d.onclose = () => d.remove(); document.body.append(d);
   d.querySelector('#hive-qr-copy').onclick = e => { const b = e.currentTarget; if (typeof window.copyPairTicket === 'function') window.copyPairTicket(); else navigator.clipboard?.writeText(latestPairTicket || val); b.textContent = 'Copied'; setTimeout(() => { if (b.isConnected) b.textContent = 'Copy link'; }, 1800); };
   d.querySelector('#hive-qr-new').onclick = () => window.loadPairTicket?.(true);

@@ -172,7 +172,7 @@ export function personalAuditCardHtml(open, excluded, focus, esc, ai = {}) {
       + `${effOpts}</div>`
     : '';
   const syncOn = ai.continuous !== false;
-  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:11.5px;color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">Start indexing</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px;margin-bottom:12px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Index My Life</b><button type="button" class="rules-pill${syncOn ? ' on' : ''}" onclick="toggleIndexContinuous(${!syncOn})" style="margin-left:auto">${syncOn ? 'Continuous sync: On' : 'Continuous sync: Off'}</button><button type="button" class="x" onclick="toggleLearn()" aria-label="Close">✕</button></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 10px"><small style="color:var(--faint)">Exclude:</small>${exBtns}</div><input id="learn-focus" value="${esc(focus)}" placeholder="Focus or extra exclusions…" oninput="setLearnFocus(this.value)" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg)">${aiPick}<p style="margin:8px 0 0;font-size:var(--t-meta);color:var(--muted)">Read-only. Account numbers, card numbers, and secrets are never stored.</p><div class="acts" style="margin-top:10px"><button type="button" class="btn primary" onclick="startLearn(this)">Start indexing</button><button type="button" class="btn" onclick="toggleLearn()">Close</button></div></div>`;
 }
 
 export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
@@ -197,14 +197,14 @@ export function vaultSectionHtml(creds, showAdd, expanded, query, esc) {
 
 function originFoot(o, esc) {
   const lbl = [o?.session_title, o?.source].filter((v, i, a) => v && a.indexOf(v) === i).join(' — ');
-  return lbl ? `<div style="margin-top:4px;font-size:11.5px;color:var(--faint)">From: ${esc(lbl)}</div>` : '';
+  return lbl ? `<div style="margin-top:4px;font-size:var(--t-meta);color:var(--faint)">From: ${esc(lbl)}</div>` : '';
 }
 
 function originDrawerHtml(o, esc) {
-  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;color:var(--faint)">Origin recorded locally in Hive Knowledge Base.</div>';
+  if (!o || (!o.task_id && !o.session_title && !o.source && !o.context)) return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">Origin recorded locally in Hive Knowledge Base.</div>';
   const bits = [o.source && `Source: ${esc(o.source)}`, o.session_title && `Session: ${esc(o.session_title)}`, o.context && `Context: ${esc(o.context)}`].filter(Boolean).map(b => `<div>${b}</div>`).join('');
   const jump = o.task_id > 0 ? `<div style="margin-top:6px"><button type="button" class="btn" onclick="event.stopPropagation();openChat(${o.task_id})">Open source session ›</button></div>` : '';
-  return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:12px;display:flex;flex-direction:column;gap:4px">${bits}${jump}</div>`;
+  return `<div style="margin-top:8px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);display:flex;flex-direction:column;gap:4px">${bits}${jump}</div>`;
 }
 
 export const PENDING_STATUSES = ['open', 'queued', 'idle', 'waiting_on'];
@@ -228,25 +228,41 @@ export function activeDecisionTask(sessionTask, selectedTask, byId, answeredKeys
   const t = selectedTask || sessionTask;
   if (!t || t.status !== 'needs' || !t.workspace_decision || isNeedsError(t) || hasPendingApprovalFor(t, approvals)) return null;
   const ctid = Number(t.clarify?.task_id || 0);
-  if (ctid > 0 && ctid !== Number(t.id) && byId?.get(ctid)?.status !== 'needs') return null;
+  if (ctid > 0 && ctid !== Number(t.id)) return null;
   return answeredKeys?.get(Number(t.id)) === clarifyKey(t) ? null : t;
 }
 export function createOptimisticReadGuard() {
   const reads = new Map(), unreads = new Map();
+  let seq = 0;
   return {
-    markRead(item, now = Date.now()) {
-      if (!item?.id) return;
-      const id = Number(item.id), wall = Number(now) || Date.now(), ts = Math.max(Number(item.updated) || 0, wall, 1);
+    markRead(item, now = Date.now(), serverNow = 0) {
+      if (!item?.id) return 0;
+      const id = Number(item.id), wall = Number(now) || Date.now(), srvBase = Math.max(Number(item.updated) || 0, Number(serverNow) || 0);
+      const ts = srvBase > 0 ? srvBase : Math.max(wall, 1), tok = ++seq;
       item.reviewed_at = ts; item.checked_at = Math.max(Number(item.checked_at) || 0, ts); item.unread_updates = 0;
-      unreads.delete(id); reads.set(id, { ts, at: wall });
+      unreads.delete(id); reads.set(id, { ts, at: wall, tok });
+      return tok;
     },
-    markUnread(item, now = Date.now()) { if (!item?.id) return; item.reviewed_at = 0; reads.delete(Number(item.id)); unreads.set(Number(item.id), Number(now) || Date.now()); },
-    clear(id) { reads.delete(Number(id)); unreads.delete(Number(id)); },
+    confirmRead(id, reviewedAt, tok) {
+      const rec = reads.get(Number(id)), rv = Number(reviewedAt) || 0;
+      if (rec && rv > 0 && (tok == null || rec.tok === tok)) rec.ts = Math.max(rec.ts, rv);
+    },
+    markUnread(item, now = Date.now()) {
+      if (!item?.id) return 0;
+      const id = Number(item.id), tok = ++seq;
+      item.reviewed_at = 0; reads.delete(id); unreads.set(id, { at: Number(now) || Date.now(), tok });
+      return tok;
+    },
+    clear(id, tok) {
+      const num = Number(id), r = reads.get(num), u = unreads.get(num);
+      if (r && (tok == null || r.tok === tok)) reads.delete(num);
+      if (u && (tok == null || u.tok === tok)) unreads.delete(num);
+    },
     reconcile(tasks, now = Date.now()) {
       if (!reads.size && !unreads.size) return;
       const wall = Number(now) || Date.now(), ids = new Set((tasks || []).map(t => Number(t.id)));
       for (const [id, rec] of reads) if (!ids.has(id) || wall - rec.at > 30000) reads.delete(id);
-      for (const [id, at] of unreads) if (!ids.has(id) || wall - at > 30000) unreads.delete(id);
+      for (const [id, rec] of unreads) if (!ids.has(id) || wall - rec.at > 30000) unreads.delete(id);
       for (const t of tasks || []) {
         const id = Number(t.id), rec = reads.get(id);
         if (rec) {
@@ -265,8 +281,8 @@ export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
   const d0 = Number(inspected.depends_on || 0); if (d0 > 0 && !depIds.includes(d0)) depIds.unshift(d0);
   const unmet = depIds.map(id => (pTasks || []).find(x => Number(x.id) === id && x.status !== 'done')).filter(Boolean);
   if (inspected.status === 'waiting_on' || unmet.length) {
-    const label = unmet.length ? `Up next · after ${unmet.map(x => x.title).join(', ')}` : 'Up next';
-    out = out.replace(/(<h2 class="task-ws-title">[\s\S]*?<\/h2>)/, `$1<div class="up-next-note" style="font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:6px"><span>◷</span><span>${esc(label)}</span></div>`);
+    const label = unmet.length ? `Up next — after ${unmet.map(x => x.title).join(', ')}` : 'Up next';
+    out = out.replace(/(<h2 class="task-ws-title">[\s\S]*?<\/h2>)/, `$1<div class="up-next-note" style="font-size:var(--t-meta);color:var(--muted);display:flex;align-items:center;gap:6px"><span>◷</span><span>${esc(label)}</span></div>`);
     if (inspected.status === 'waiting_on') out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
   }
   return out;
@@ -311,7 +327,7 @@ export function clarifyNeedsHtml(task, summary, esc, providers = [], inActivity 
     if (task?.agent_role !== 'external' && Array.isArray(providers) && providers.length) {
       const current = inferredTaskProvider(task);
       if (!isProviderError(task)) {
-        return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap"><button type="button" class="btn primary" onclick="switchTaskProvider(${task.id},${JSON.stringify(current || providers[0].id).replace(/"/g, '&quot;')})">Continue</button></div>`;
+        return `${body}<div class="acts" style="margin-top:8px;flex-wrap:wrap"><button type="button" class="btn primary" onclick="switchTaskProvider(${task.id},${JSON.stringify(current || providers[0].id).replace(/"/g, '&quot;')})">Resume task</button></div>`;
       }
       const choices = [...providers].sort((a, b) => Number(b.id === current) - Number(a.id === current));
       const btns = choices.map(p => {
@@ -350,16 +366,16 @@ export function sortRules(list, mode = 'default') {
 }
 
 export function usageHistoryHtml(events, loading, now, ago, esc) {
-  if (loading && (!events || !events.length)) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">Loading usage history…</div>';
-  if (!events || !events.length) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:11.5px;color:var(--faint)">No detailed usage context recorded yet.</div>';
+  if (loading && (!events || !events.length)) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">Loading usage history…</div>';
+  if (!events || !events.length) return '<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font-size:var(--t-meta);color:var(--faint)">No detailed usage context recorded yet.</div>';
   const rows = events.slice(0, 20).map(ev => {
     const kind = (ev.kind === 'influenced' || ev.kind === 'influence') ? 'ack' : (ev.kind || 'shown');
     const cls = kind === 'ack' || kind === 'check' ? ' good' : kind === 'fail' ? ' fail' : '';
     const title = ev.session_title || (ev.task_id > 0 ? `Session #${ev.task_id}` : ev.trigger || 'Context');
     const meta = [ev.trigger, ev.at > 0 ? ago(now, ev.at) : ''].filter(Boolean).join('  ');
-    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:11.5px;color:var(--honey);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
+    const diff = ev.default_action || ev.changed_to ? `<div style="font-size:var(--t-meta);color:var(--honey);margin-top:2px">Would have: ${esc(ev.default_action)} → Changed to: ${esc(ev.changed_to)}</div>` : (ev.note ? `<div style="font-size:var(--t-meta);color:var(--muted);margin-top:2px">${esc(ev.note)}</div>` : '');
     const jump = ev.task_id > 0 ? `<button type="button" class="btn end" onclick="event.stopPropagation();openChat(${ev.task_id})">Open session ›</button>` : '';
-    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(kind)}</i><div style="flex:1;min-width:0"><div style="font-size:12px"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">· ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
+    return `<div style="display:flex;gap:8px;align-items:flex-start"><i class="badge${cls}">${esc(kind)}</i><div style="flex:1;min-width:0"><div style="font-size:var(--t-meta)"><b>${esc(title)}</b>${meta ? ` <small style="color:var(--faint)">— ${esc(meta)}</small>` : ''}</div>${diff}</div>${jump}</div>`;
   }).join('');
   return `<div style="margin-top:6px;padding:9px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px">${rows}</div>`;
 }
@@ -368,7 +384,7 @@ export function usageDrawerHtml(rule, events, loading, now, ago, scopeName, esc)
   if (!rule) return '';
   const exp = Math.max(Number(rule.exposures || 0), Number(rule.hits || 0)), acks = Number(rule.acks || 0);
   const body = usageHistoryHtml(events, loading, now, ago, esc);
-  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} / ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:13.5px;line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
+  return `<div style="position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45)" onclick="toggleUsage('rule',${rule.id})"></div><aside style="position:fixed;top:0;right:0;bottom:0;z-index:41;width:min(460px,92vw);background:var(--surface);border-left:1px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:10px;overflow:auto"><div style="display:flex;align-items:center;gap:8px"><i class="badge">${esc(scopeName(rule.scope || ''))}</i><i class="badge${acks > 0 ? ' good' : ''}">${acks} ack${acks === 1 ? '' : 's'} / ${exp} shown</i><button type="button" class="btn end" onclick="overrideRule(this,${rule.id})">Not useful</button><button type="button" class="x" onclick="toggleUsage('rule',${rule.id})" aria-label="Close">✕</button></div><p style="margin:0;font-size:var(--t-body);line-height:1.5">${esc(rule.text || '')}</p>${body}</aside>`;
 }
 
 export function influenceMsgHtml(r, esc) {
@@ -385,8 +401,8 @@ export function influenceMsgHtml(r, esc) {
       def ? `<span style="color:var(--muted)">Would have:</span> ${esc(def)}` : '',
       chg ? `<span style="color:var(--honey)">${def ? '→ ' : ''}Changed to:</span> ${esc(chg)}` : '',
     ].filter(Boolean).join(' ');
-    const openLink = `<a href="${target}" onclick="event.preventDefault();openHiveTarget('${target}')" style="flex:none;margin-left:auto;font:500 11.5px/1.3 var(--sans);color:var(--link);text-decoration:none;white-space:nowrap">Open ›</a>`;
-    return `<div style="padding:7px 9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:12px/1.45 var(--sans);white-space:normal;overflow:visible;display:flex;flex-direction:column;gap:3px"><div style="display:flex;align-items:baseline;gap:6px;font:12.5px/1.4 var(--sans);white-space:normal;overflow:visible"><i class="badge warn">${isMem ? 'Memory' : 'Rule'}</i><b style="color:var(--fg);font-weight:600;min-width:0;overflow-wrap:anywhere">${esc(title)}</b>${openLink}</div>${diff ? `<div style="font:12px/1.45 var(--sans);color:var(--fg);white-space:normal;overflow:visible">${diff}</div>` : ''}</div>`;
+    const openLink = `<a href="${target}" onclick="event.preventDefault();openHiveTarget('${target}')" style="flex:none;margin-left:auto;font:500 var(--t-meta)/1.3 var(--sans);color:var(--link);text-decoration:none;white-space:nowrap">Open ›</a>`;
+    return `<div style="padding:7px 9px;border-radius:8px;background:var(--bg);border:1px solid var(--line);font:var(--t-meta)/1.45 var(--sans);white-space:normal;overflow:visible;display:flex;flex-direction:column;gap:3px"><div style="display:flex;align-items:baseline;gap:6px;font:var(--t-meta)/1.4 var(--sans);white-space:normal;overflow:visible"><i class="badge warn">${isMem ? 'Memory' : 'Rule'}</i><b style="color:var(--fg);font-weight:600;min-width:0;overflow-wrap:anywhere">${esc(title)}</b>${openLink}</div>${diff ? `<div style="font:var(--t-meta)/1.45 var(--sans);color:var(--fg);white-space:normal;overflow:visible">${diff}</div>` : ''}</div>`;
   }).join('');
   return `<details class="steps" style="margin:4px 0 8px"><summary style="color:var(--honey)">Adjusted by ${items.length} ${items.length === 1 ? 'rule/memory' : 'rules & memories'}</summary><div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;white-space:normal;overflow:visible">${rows}</div></details>`;
 }
@@ -395,7 +411,7 @@ export function auditPlanHtml(p, esc) {
   if (!p) return '';
   const loc = p.total_loc >= 1000 ? `${(p.total_loc / 1000).toFixed(1)}k` : String(p.total_loc || 0);
   const steps = (p.steps || []).map((st, i) => `<label class="row session" style="cursor:pointer;padding:8px 10px"><input type="checkbox"${st.enabled ? ' checked' : ''} onchange="toggleAuditStep(${i})"><span><strong>${esc(st.title)}</strong><small>${esc(st.detail)}</small></span></label>`).join('');
-  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan — ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="display:flex;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--muted);margin-bottom:10px"><span>${p.code_files} files</span><span>${loc} LOC</span><span>${p.git_commits} commits</span><span>${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'})</span><span>${(p.hotspots || []).length} hotspots</span><span>${p.findings_total || 0} flags</span></div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
+  return `<div class="card" style="padding:16px"><div style="display:flex;align-items:center;gap:8px;margin-bottom:10px"><b>Codebase Audit Plan — ${esc(p.name)}</b><button type="button" class="x end" onclick="dismissAudit()" aria-label="Close">✕</button></div><div style="display:flex;flex-wrap:wrap;gap:12px;font-size:var(--t-meta);color:var(--muted);margin-bottom:10px"><span>${p.code_files} files</span><span>${loc} LOC</span><span>${p.git_commits} commits</span><span>${p.test_files} tests (${p.has_property_tests ? 'property tests present' : '0 property tests'})</span><span>${(p.hotspots || []).length} hotspots</span><span>${p.findings_total || 0} flags</span></div>${steps}<div class="acts" style="margin-top:12px"><button type="button" class="btn primary" onclick="startAudit(this)">Start audit</button><button type="button" class="btn" onclick="dismissAudit()">Close</button></div></div>`;
 }
 
 export function managerBtnHtml(health) {
@@ -421,10 +437,10 @@ export function knowledgeManagerHtml(health, open, sec, busy, scopeName, esc) {
       : [{ choice: 'keep_newer', label: 'Keep newer (Recommended)', recommended: true }, { choice: 'keep_older', label: 'Keep older' }, { choice: 'keep_both', label: 'Keep both' }, { choice: 'dismiss', label: 'Dismiss' }];
     const btns = opts.map(o => `<button type="button" class="btn${o.recommended ? ' primary' : ''}" onclick="resolveDecision(${d.id},'${esc(o.choice)}')">${esc(o.label || o.choice)}</button>`).join('')
       + (opts.some(o => o.choice === 'dismiss' || o.choice === 'ignore') ? '' : `<button type="button" class="btn" onclick="resolveDecision(${d.id},'dismiss')">Dismiss</button>`);
-    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:12.5px;color:var(--muted)">${esc(dt.summary)}</div>` : ''}<div class="acts">${btns}</div></div>`;
+    return `<div style="padding:10px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px"><div style="display:flex;gap:6px;align-items:center"><b>${esc(d.title || '')}</b>${d.scope ? `<i class="badge">${esc(scopeName(d.scope))}</i>` : ''}${dt.urgent ? '<i class="badge warn">urgent</i>' : ''}</div>${dt.summary ? `<div style="font-size:var(--t-meta);color:var(--muted)">${esc(dt.summary)}</div>` : ''}<div class="acts">${btns}</div></div>`;
   }).join('');
-  const archHtml = sec === 'archived' && archList.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
-  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:12.5px">${esc(r.area || '')}</b><div style="font-size:12px;color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:11px;color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(', '))}</div>` : ''}</div>`).join('')}</div>` : '';
+  const archHtml = sec === 'archived' && archList.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:5px">${archList.slice(0, 15).map(a => `<div style="display:flex;gap:8px;align-items:center"><i class="badge">${esc(a.kind)}</i><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--t-meta);color:var(--muted)">${esc(a.title)}</span><button type="button" class="btn" onclick="restoreArchived('${a.kind}',${a.id})">Restore</button></div>`).join('')}</div>` : '';
+  const resHtml = sec === 'research' && res.length ? `<div style="padding-top:8px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px">${res.map(r => `<div><b style="font-size:var(--t-meta)">${esc(r.area || '')}</b><div style="font-size:var(--t-meta);color:var(--muted);margin-top:2px">${esc(r.summary || '')}</div>${r.sources?.length ? `<div style="font-size:var(--t-meta);color:var(--faint);margin-top:2px;font-family:var(--mono)">${esc(r.sources.join(', '))}</div>` : ''}</div>`).join('')}</div>` : '';
   const toggles = `<div class="acts">${archList.length ? `<button type="button" class="btn" onclick="toggleManagerSec('archived')">${sec === 'archived' ? 'Hide' : 'Archived & Undo'} (${archList.length})</button>` : ''}${res.length ? `<button type="button" class="btn" onclick="toggleManagerSec('research')">${sec === 'research' ? 'Hide' : 'Research backing'} (${res.length})</button>` : ''}</div>`;
   return `<div class="card" style="padding:14px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>Ambient Manager</b><small style="color:var(--faint)">${esc(stats)}</small><button type="button" class="btn end" ${busy ? 'disabled' : ''} onclick="runConsolidation()">${busy ? 'Running…' : 'Run consolidation'}</button></div>${decHtml}${toggles}${archHtml}${resHtml}</div>`;
 }
@@ -478,7 +494,7 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
     const domCards = cats.map(id => `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify(id).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(labelFor(id))}</b><span class="count end">${id === 'vault' ? creds.length : facts.filter(f => f.domain === id).length}</span></div></button>`).join('');
     const kindCards = (kinds || []).map(k => {
       const first = objects.find(o => o.kind === k.kind), prev = first ? String(first.kind === 'transcript' ? (first.data?.text || '') : (first.title || first.summary || '')).trim().slice(0, 90) : '';
-      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind === 'action_default' ? 'Action Defaults' : k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:12.5px">${esc(prev)}</p>` : ''}</button>`;
+      return `<button type="button" class="rule-card" style="text-align:left;cursor:pointer" onclick="setDataTab(${JSON.stringify('obj:' + k.kind).replace(/"/g, '&quot;')})"><div class="rule-card-top"><b>${esc(k.kind === 'action_default' ? 'Action Defaults' : k.kind.replace(/[_-]/g, ' '))}</b><span class="count end">${k.count}</span></div>${prev ? `<p style="margin:6px 0 0;color:var(--muted);font-size:var(--t-meta)">${esc(prev)}</p>` : ''}</button>`;
     }).join('');
     return topBar + `<div class="label">Personal Knowledge Base</div><div class="rules-grid">${domCards}</div>` + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
@@ -497,10 +513,10 @@ export function autoAllowsHtml(list, esc, policies) {
   if (Array.isArray(policies) && policies.length) {
     const allowedN = policies.filter(p => p.allowed).length;
     const sum = allowedN ? `Approval permissions (${allowedN} auto-allowed)` : 'Approval permissions';
-    return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">${esc(sum)}</summary><div class="card" style="margin-top:6px">${policies.map(p => `<div class="row" style="padding:8px 12px;align-items:center;gap:10px"><span style="flex:1;min-width:0"><b>${esc(p.label || lbl(p.action))}</b>${p.detail ? `<small style="display:block;color:var(--faint);font-size:11.5px">${esc(p.detail)}</small>` : ''}</span>${p.configurable ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px;${p.allowed ? 'border-color:var(--honey);color:var(--honey)' : ''}" onclick="setApprovalPolicy(this,${JSON.stringify(p.tool).replace(/"/g, '&quot;')},${JSON.stringify(p.action).replace(/"/g, '&quot;')},${!p.allowed})">${p.allowed ? 'Always allow' : 'Ask each time'}</button>` : `<small style="color:var(--faint);font-size:11.5px;white-space:nowrap">Always asks</small>`}</div>`).join('')}</div></details>`;
+    return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);padding:4px 2px">${esc(sum)}</summary><div class="card" style="margin-top:6px">${policies.map(p => `<div class="row" style="padding:8px 12px;align-items:center;gap:10px"><span style="flex:1;min-width:0"><b>${esc(p.label || lbl(p.action))}</b>${p.detail ? `<small style="display:block;color:var(--faint);font-size:var(--t-meta)">${esc(p.detail)}</small>` : ''}</span>${p.configurable ? `<button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:var(--t-meta);${p.allowed ? 'border-color:var(--honey);color:var(--honey)' : ''}" onclick="setApprovalPolicy(this,${JSON.stringify(p.tool).replace(/"/g, '&quot;')},${JSON.stringify(p.action).replace(/"/g, '&quot;')},${!p.allowed})">${p.allowed ? 'Always allow' : 'Ask each time'}</button>` : `<small style="color:var(--faint);font-size:var(--t-meta);white-space:nowrap">Always asks</small>`}</div>`).join('')}</div></details>`;
   }
   if (!Array.isArray(list) || !list.length) return '';
-  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);padding:4px 2px">Auto-approved permissions (${list.length})</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">(${esc(o.scope)})</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:12px" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
+  return `<details style="margin:4px 0 10px"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);padding:4px 2px">Auto-approved permissions (${list.length})</summary><div class="card" style="margin-top:6px">${list.map(o => `<div class="row" style="padding:8px 12px;align-items:center"><span style="flex:1"><b>${esc(lbl(o.title))}</b>${o.scope ? ` <small style="color:var(--faint)">(${esc(o.scope)})</small>` : ''}</span><button type="button" class="btn" style="min-height:26px;padding:0 10px;font-size:var(--t-meta)" onclick="delObj(this,${o.id})">Ask again</button></div>`).join('')}</div></details>`;
 }
 
 export function stripPreviewHtml(html) {
@@ -543,7 +559,7 @@ export function approvalPrimaryAction(a, hasEdits) {
     if (map[act]) return { label: map[act][0], note: map[act][1] };
     return { label: 'Run now', note: a.direct_exec_silent ? 'Runs this exact script immediately (no extra agent turn).' : 'Runs this exact script immediately, then reports the output to the agent.' };
   }
-  return { label: hasEdits ? 'Approve edited' : 'Approve', note: 'Tells the agent to proceed with this action.' };
+  return { label: hasEdits ? 'Allow edited' : 'Allow action', note: 'Tells the agent to proceed with this action.' };
 }
 export const shouldAutoMarkReadOnLeave = (task, keptUnreadSet) => !!(task && isPanelTaskUnread(task)) && !(keptUnreadSet && keptUnreadSet.has(Number(task.id)));
 
@@ -672,7 +688,7 @@ export function renderRichOutcomeHtml(raw, esc) {
       let body = inner.join('\n').trim(), sum = 'Details';
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
       if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
-      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc)}</div></details>`);
+      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc)}</div></details>`);
       flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }

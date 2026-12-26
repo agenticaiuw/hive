@@ -154,7 +154,7 @@ pub fn report_progress(hive: &Hive, actor: Actor, phase: &str, summary: &str, bl
     let (phase, summary, blocker) = (phase.trim(), summary_text(summary), summary_text(blocker));
     if summary.is_empty() && blocker.is_empty() { return Err("Give a progress summary or blocker.".into()); }
     let line = format!("{}{}{}", if phase.is_empty() { String::new() } else { format!("[{phase}] ") }, short(summary, 300), if blocker.is_empty() { String::new() } else { format!(" | blocker: {}", short(blocker, 200)) });
-    if actor.task_id > 0 { hive.db.run("update tasks set progress=?, updated=? where id=?", args!(line.clone(), now(), actor.task_id)); hive.log(actor.agent_id, actor.task_id, 0, "progress", &line); }
+    if actor.task_id > 0 { hive.db.run("update tasks set progress=?, updated=? where id=? and status not in ('done','needs','dropped')", args!(line.clone(), now(), actor.task_id)); hive.log(actor.agent_id, actor.task_id, 0, "progress", &line); }
     Ok(format!("Progress recorded: {line}"))
 }
 
@@ -223,7 +223,7 @@ pub fn grant_nodes(hive: &Hive, actor: Actor, task_id: i64, extra: &[String]) ->
     let task = hive.db.get("select nodes from tasks where id=?", args!(task_id)).ok_or(format!("no task #{task_id}"))?;
     let (mut nodes, allowed) = (list(&task["nodes"]), hive.kinds());
     for n in extra.iter().map(|x| x.trim()) { if !n.is_empty() && allowed.iter().any(|k| k == n) && !nodes.iter().any(|k| k == n) { nodes.push(n.into()); } }
-    hive.db.run("update tasks set nodes=?, updated=? where id=?", args!(json!(nodes).to_string(), now(), task_id));
+    hive.db.run("update tasks set nodes=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(json!(nodes).to_string(), now(), task_id));
     hive.bump(); Ok(nodes)
 }
 
@@ -541,10 +541,10 @@ pub fn set_task_view_checked(hive: &Hive, task_id: i64, html: &str, state: &Valu
         hive.db.run("update tasks set view_state=? where id=?", args!(merged.to_string(), task_id));
     }
     let ts = now();
-    hive.db.run("update tasks set view_html=?, view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(html, ts, task_id));
+    hive.db.run("update tasks set view_html=?, view_rev=coalesce(view_rev,0)+1, updated=case when status in ('done','needs','dropped') and (trim(?)= '' or coalesce(view_html,'')=?) then updated else ? end where id=?", args!(html, html, html, ts, task_id));
     if let Some(row) = hive.db.get("select agent_id, view_state, coalesce(owner_view_state,'{}') as owner_view_state, coalesce(view_rev,1) as view_rev from tasks where id=?", args!(task_id)) {
         let aid = row["agent_id"].as_i64().unwrap_or(0);
-        if aid > 0 { hive.db.run("update tasks set view_html=?, view_state=?, owner_view_state=?, view_rev=?, updated=? where agent_id=? and id!=? and status in ('open','working','queued','waiting_on','needs','idle')", args!(html, s(&row["view_state"]), s(&row["owner_view_state"]), row["view_rev"].as_i64().unwrap_or(1), ts, aid, task_id)); }
+        if aid > 0 { hive.db.run("update tasks set view_html=?, view_state=?, owner_view_state=?, view_rev=? where agent_id=? and id!=? and status in ('open','working','queued','waiting_on','needs','idle')", args!(html, s(&row["view_state"]), s(&row["owner_view_state"]), row["view_rev"].as_i64().unwrap_or(1), aid, task_id)); }
     }
     hive.bump();
     Ok(if html.trim().is_empty() { format!("Cleared HTML Workspace for task #{task_id}.") } else { format!("Updated live HTML dashboard for task #{task_id} (/api/tasks/{task_id}/view).") })

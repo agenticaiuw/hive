@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 // Deterministic zero-LLM-cost UI & Workspace Ergonomics verifier for Hive (zero npm dependencies).
-// Modes: default (headless-Chromium DOM/HIG/ergonomic audit + KLM-GOMS), --klm (KLM-GOMS only), --json (pure JSON for --klm), --r=<sec>.
+// Modes: default (headless-Chromium DOM/HIG/deslop/ergonomic audit across Home, Task Detail, Catchup + KLM-GOMS),
+// --klm (KLM-GOMS only), --json (pure JSON for --klm), --r=<sec>, --shot-dir=<dir> (save desktop screenshots).
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findChrome, launchHeadlessBrowser } from './headless-browser.mjs';
 
-const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2), args = new Set(argv);
 const klmOnly = args.has('--klm'), jsonOnly = args.has('--json');
-const rFlag = process.argv.slice(2).find(a => a.startsWith('--r='))?.slice(4);
+const rFlag = argv.find(a => a.startsWith('--r='))?.slice(4);
+const shotDir = argv.find(a => a.startsWith('--shot-dir='))?.slice(11) || '';
 const KLM_R = Number(rFlag || process.env.KLM_LLM_R_SEC) > 0 ? Number(rFlag || process.env.KLM_LLM_R_SEC) : 8.0;
 const KLM_OPS = { K: 0.22, P: 1.1, B: 0.1, H: 0.4, M: 1.35, R: KLM_R }; // Card-Moran-Newell KLM-GOMS (sec)
 const KLM_WORKFLOWS = [
@@ -68,28 +70,48 @@ const now = Date.now();
 const FIXTURE_TASKS = [
   { id: 100, request_id: 10, title: 'Verification Session', session_title: 'Verification Session', status: 'working', mode: 'direct', agent_id: 1, updated: now - 1000, has_view: false },
   { id: 101, request_id: 10, title: 'Initial task', status: 'done', agent_id: 1, updated: now - 60000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 101, outcome_complete: true, outcome: 'First completed outcome.' },
-  { id: 102, request_id: 10, title: 'Follow-up task', status: 'done', agent_id: 1, updated: now - 20000, reviewed_at: 0, follows_up_id: 101, thread_root_id: 101, outcome_complete: true, outcome: 'Follow-up outcome verified.' },
+  { id: 102, request_id: 10, title: 'Follow-up task', status: 'done', agent_id: 1, updated: now - 20000, reviewed_at: 0, follows_up_id: 101, thread_root_id: 101, outcome_complete: false, outcome: 'Follow-up outcome verified.' },
   { id: 103, request_id: 10, title: 'Active follow-on work', status: 'working', agent_id: 1, updated: now - 5000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 103, outcome: '' },
+  { id: 104, request_id: 11, title: 'Review release checklist', assignee: 'owner', status: 'working', estimated_mins: 30, started_at: now - 600000, updated: now - 3000 },
+  { id: 105, request_id: 12, title: 'Staging rollout', session_title: 'Staging rollout', project: 'demo-app', status: 'needs', agent_id: 2, need: 'Choose rollout strategy', clarify: { question: 'Choose rollout strategy', options: [{ label: 'Canary 10%', recommended: true }, { label: 'Full rollout' }] }, updated: now - 4000 },
 ];
+const FIXTURE_CATCHUP = {
+  task_id: 102, title: 'Follow-up task', status: 'needs', harness: 'Hive', updated: now - 20000,
+  baseline_kind: 'checked', checked_at: now - 120000,
+  queue: { pos: 1, total: 2, prev_id: 0, next_id: 103 },
+  waiting: { need: 'Approve staging deploy?', why: 'Staging tests passed.', is_error: false, options: [
+    { label: 'Deploy to staging', detail: 'Push build to staging environment', recommended: true },
+    { label: 'Hold for review', detail: 'Keep changes local for now' },
+  ] },
+  done_since: [{ title: 'Applied obsidian blue tokens', outcome: 'Updated web tokens and verified contrast.' }],
+  proof: { files_since: ['tokens.json', 'app.css'], diff: '+24 -18', checks_passed: 3, checks_failed: 0, stale_after_edit: false },
+  influences_since: [{ kind: 'rule', title: 'Obsidian dark palette', default_action: 'Used warm amber accent', changed_to: 'Used obsidian blue surface tokens' }],
+};
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'application/javascript', '.woff2': 'font/woff2', '.png': 'image/png', '.json': 'application/json' };
 const server = http.createServer((req, res) => {
   const p = new URL(req.url, 'http://127.0.0.1').pathname;
   const sendFile = fp => { res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream' }); res.end(fs.readFileSync(fp)); };
   if (p === '/' || p === '/index.html') return sendFile(path.join(WEB, 'index.html'));
+  if (p === '/catchup.html') {
+    const raw = fs.readFileSync(path.join(WEB, 'catchup.html'), 'utf8').replace('/*catchup*/{}', JSON.stringify(FIXTURE_CATCHUP));
+    res.writeHead(200, { 'Content-Type': MIME['.html'] });
+    return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>${raw}</body></html>`);
+  }
   if (p === '/inter.woff2' || p === '/icon.png') return sendFile(path.join(PD, p.slice(1)));
   const f = path.join(WEB, p.replace(/^\//, ''));
   if (!p.startsWith('/api/') && fs.existsSync(f) && fs.statSync(f).isFile()) return sendFile(f);
   const j = o => { res.writeHead(200, { 'Content-Type': MIME['.json'] }); res.end(JSON.stringify(o)); };
   const API = {
     '/manifest.json': { name: 'Hive' }, '/api/me': { ok: true }, '/api/drafts': { drafts: {} }, '/api/models': {},
-    '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true },
+    '/api/accounts': { accounts: [], health: {} }, '/api/voice/status': { vm_installed: true }, '/api/tts/status': { vm_installed: true },
     '/api/state': { now, tasks: FIXTURE_TASKS, approvals: [], nodes: [], apps: [], rules: [], objects: [], projects: [], agents: [], developer_mode: false, life_planner: { mode: 'propose', running: false } },
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
       recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
       steps: [{ id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) }] },
   };
   if (p in API) return j(API[p]);
-  if (p.startsWith('/api/tasks/100/log')) return j({ log: [] });
+  if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100') return j({ log: [] });
+  if (/^\/api\/tasks\/\d+\/review$/.test(p)) return j({ ok: true });
   res.writeHead(404); res.end('not found');
 });
 
@@ -113,6 +135,7 @@ try {
 
   const auditExpr = mobile => `(() => {
   const parseRgb = c => { const m = String(c || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : null; };
+  const isChromatic = c => !!c && c[3] >= 0.05 && (Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2])) >= 25;
   const relLum = ([r, g, b]) => { const f = v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b); };
   const isYellow = ([r, g, b, a]) => {
     if (a < 0.05) return false;
@@ -127,15 +150,61 @@ try {
     const s = getComputedStyle(el); if (s.display === 'none' || s.visibility === 'hidden' || +s.opacity === 0) return false;
     const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   };
+  const tagCls = el => el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '');
   const bs = getComputedStyle(document.body), bgLum = +relLum(parseRgb(bs.backgroundColor) || [0, 0, 0, 1]).toFixed(4);
   const font = bs.fontFamily, interLoaded = document.fonts ? document.fonts.check('14px Inter') : true;
   const overflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
   const els = [...document.querySelectorAll('*')].filter(vis);
-  const yellowCount = els.filter(el => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopColor].some(c => { const p = parseRgb(c); return p && isYellow(p); }); }).length;
+  const yellowCount = els.filter(el => { const s = getComputedStyle(el); return [s.color, s.backgroundColor, s.borderTopColor, s.borderLeftColor].some(c => { const p = parseRgb(c); return p && isYellow(p); }); }).length;
   const rawSelects = els.filter(el => el.tagName === 'SELECT').length;
-  const middleDots = [];
+  const middleDots = [], emojiIcons = [];
+  const EMOJI_RE = /[\\u{1F300}-\\u{1FAFF}\\u2728\\u2B50\\u26A1\\u2705\\u274C\\u274E\\u26A0\\u2764\\uFE0F]/u;
   const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  for (let n; (n = tw.nextNode()); ) { const p = n.parentElement; if (p && vis(p) && !p.closest('pre,code,.md-rich,.quote') && n.textContent.includes('·')) middleDots.push(n.textContent.trim().slice(0, 60)); }
+  for (let n; (n = tw.nextNode()); ) {
+    const p = n.parentElement;
+    if (!p || !vis(p) || p.closest('pre,code,.md-rich,.quote')) continue;
+    if (/[·¶§]/.test(n.textContent)) middleDots.push(n.textContent.trim().slice(0, 60));
+    if (EMOJI_RE.test(n.textContent)) emojiIcons.push(n.textContent.trim().slice(0, 60));
+  }
+  const uppercaseLabels = [], coloredLeftBorders = [], decorativeGradients = [], chromaticGlows = [], pulsingDots = [], fontSizeSet = new Set();
+  for (const el of els) {
+    const s = getComputedStyle(el);
+    if (s.textTransform === 'uppercase' && !el.matches('kbd,.kbd,.cu-kbd,.kb-kbd,.lp-kbd')) {
+      const hasDirect = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      const txt = (el.innerText || '').trim();
+      if (hasDirect && txt.length > 4) uppercaseLabels.push(tagCls(el) + ':' + txt.slice(0, 28));
+    }
+    const blw = parseFloat(s.borderLeftWidth) || 0, btw = parseFloat(s.borderTopWidth) || 0;
+    if (blw >= 2 && blw > btw && s.borderLeftStyle !== 'none' && isChromatic(parseRgb(s.borderLeftColor))) coloredLeftBorders.push(tagCls(el));
+    if ((el.tagName !== 'INPUT' || el.type !== 'range') && /(?:^|[^-])(?:linear|radial|conic)-gradient\\(/i.test(s.backgroundImage || '')) decorativeGradients.push(tagCls(el));
+    if (s.boxShadow && s.boxShadow !== 'none' && !el.matches(':focus,:focus-visible,:focus-within')) {
+      for (const m of s.boxShadow.matchAll(/rgba?\\(\\s*(\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\s*\\)/g)) {
+        if (isChromatic([+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]])) { chromaticGlows.push(tagCls(el)); break; }
+      }
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    const isDot = el.classList.contains('fx-pulse') || /\\b(?:dot|fx-dot|cu-dot|status|indicator|priority)\\b/i.test(cls);
+    if (isDot) {
+      const anims = [s.animationName, getComputedStyle(el, '::before').animationName, getComputedStyle(el, '::after').animationName];
+      if (el.classList.contains('fx-pulse') || anims.some(a => a && a !== 'none' && /pulse/i.test(a))) pulsingDots.push(tagCls(el));
+    }
+    if (!el.closest('pre,code,kbd,.kbd,.cu-kbd,.kb-kbd,.lp-kbd,svg')) {
+      const hasTxt = [...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || el.matches('input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea');
+      if (hasTxt) fontSizeSet.add(Math.round(parseFloat(s.fontSize) * 2) / 2);
+    }
+  }
+  const fontSizes = [...fontSizeSet].sort((a, b) => a - b);
+  const weightShifts = [];
+  for (const nav of document.querySelectorAll('#nav,#panes,.tabs,.rail-tabs,.settings-nav,.cu-nav,.kb-seg,.lo-seg,.lp-nav,.pop-menu')) {
+    if (!vis(nav)) continue;
+    const kids = [...nav.querySelectorAll('button,a,summary')].filter(vis);
+    const on = kids.filter(k => k.classList.contains('on') || k.getAttribute('aria-pressed') === 'true');
+    const off = kids.filter(k => !on.includes(k));
+    if (on.length && off.length) {
+      const aw = Math.round(parseFloat(getComputedStyle(on[0]).fontWeight)), iw = Math.round(parseFloat(getComputedStyle(off[0]).fontWeight));
+      if (Math.abs(aw - iw) > 1) weightShifts.push(tagCls(nav) + ':' + iw + '->' + aw);
+    }
+  }
   const unexpandableEllipsis = els.filter(el => { const s = getComputedStyle(el); return s.textOverflow === 'ellipsis' && el.scrollWidth > el.clientWidth + 1 && !el.closest('button,a,details,summary,[title],[onclick]'); }).length;
   const OVERLAY = 'dialog,[role=dialog],[role=menu],[role=tooltip],.popover,.tooltip,.modal,.lightbox,.overlay,.sheet,details > :not(summary)';
   const boxes = [...document.querySelectorAll('button,a[href],summary,input:not([type=hidden]),textarea,[role=button],[role=tab],.card,.ctrl-card,.rail-task,.agent')].filter(el => vis(el) && !el.closest(OVERLAY));
@@ -149,7 +218,7 @@ try {
       if (ix > 4 && iy > 4 && (ix * iy) / Math.min(ra.width * ra.height, rb.width * rb.height) > 0.15) severeOverlaps++;
     }
   }
-  const PRIMARY = 'button[type=submit],input[type=submit],.primary,.btn-primary,.cta,[data-primary],#send,#mic,#attach,textarea,input:not([type=hidden]):not([type=checkbox]):not([type=radio]),.rail-task,.agent';
+  const PRIMARY = 'button[type=submit],input[type=submit],.primary,.btn-primary,.cta,[data-primary],#send,#mic,#attach,textarea,input:not([type=hidden]):not([type=checkbox]):not([type=radio]),.rail-task,.agent,.cu-opt.rec';
   const minPx = ${mobile ? 36 : 28}, fittsSel = ${mobile} ? PRIMARY : PRIMARY + ',nav#nav .tab,.task-ws-head .btn,#queue-btn,summary.tab,.back-arrow';
   const fittsEls = [...document.querySelectorAll(fittsSel)].filter(vis);
   const fittsSmall = fittsEls.filter(el => { const r = el.getBoundingClientRect(); return Math.min(r.width, r.height) < minPx; }).map(el => el.tagName + (el.id ? '#' + el.id : '') + ':' + Math.round(el.getBoundingClientRect().width) + 'x' + Math.round(el.getBoundingClientRect().height));
@@ -168,19 +237,63 @@ try {
     const why = [...(ls > 3 ? [ls + ' lines'] : []), ...(red && grn ? ['red+green'] : [])];
     return why.length ? { el: (row.className || row.tagName).slice(0, 32), why } : null;
   }).filter(Boolean);
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, unexpandableEllipsis, severeOverlaps, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
 })()`;
 
-  for (const vp of [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }]) {
-    await cdp('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
-    await cdp('Page.navigate', { url: `${base}/#task=100` });
-    await new Promise(r => setTimeout(r, 1200));
-    await cdp('Runtime.evaluate', { expression: `window.openPanelTask?.(102);`, awaitPromise: true });
-    await new Promise(r => setTimeout(r, 500));
-    const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
-    console.log(`[ui-verify] ${vp.name}:`, JSON.stringify(r));
-    const checks = [[r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`], [!r.font.includes('Inter') || !r.interLoaded, `Inter not loaded (${r.font})`], [r.overflow > 1, `overflow ${r.overflow}px`], [r.yellowCount > 0, `${r.yellowCount} yellow accent(s)`], [r.rawSelects > 0, `${r.rawSelects} raw <select>`], [r.middleDots.length, `middle-dot: ${r.middleDots.join(', ')}`], [r.unexpandableEllipsis > 0, `${r.unexpandableEllipsis} clipped ellipsis`], [r.severeOverlaps > 0, `${r.severeOverlaps} severe overlap(s)`], [r.fittsSmall.length, `Fitts <${vp.mobile ? 36 : 28}px: ${r.fittsSmall.join(', ')}`], [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'], [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`], [r.rowClutter?.length, `row clutter: ${r.rowClutter.map(c => `${c.el}[${c.why.join('+')}]`).join(', ')}`]];
-    for (const [bad, msg] of checks) if (bad) failures.push(`${vp.name}: ${msg}`);
+  const waitReady = async (selector, timeoutMs = 4000) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const ok = (await cdp('Runtime.evaluate', { returnByValue: true, expression: `Boolean(document.querySelector(${JSON.stringify(selector)}))` })).result?.value;
+      if (ok) { await new Promise(r => setTimeout(r, 200)); return; }
+      await new Promise(r => setTimeout(r, 100));
+    }
+  };
+  const ROUTES = [
+    { id: 'home', url: `${base}/`, ready: '.fx-home' },
+    { id: 'task', url: `${base}/#task=100`, ready: '#sub-rail', after: async () => { await cdp('Runtime.evaluate', { expression: 'window.openPanelTask?.(102);', awaitPromise: true }); await waitReady('.task-drawer'); } },
+    { id: 'catchup', url: `${base}/catchup.html`, ready: '.cu-wait' },
+  ];
+  const VIEWPORTS = [{ name: 'desktop-1440', w: 1440, h: 900, mobile: false }, { name: 'tablet-768', w: 768, h: 1024, mobile: false }, { name: 'mobile-390', w: 390, h: 844, mobile: true }];
+  if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
+
+  for (const rt of ROUTES) {
+    for (const vp of VIEWPORTS) {
+      const label = `${rt.id}@${vp.name}`;
+      await cdp('Emulation.setDeviceMetricsOverride', { width: vp.w, height: vp.h, deviceScaleFactor: 2, mobile: vp.mobile });
+      await cdp('Page.navigate', { url: rt.url });
+      await waitReady(rt.ready);
+      if (rt.after) await rt.after();
+      await cdp('Runtime.evaluate', { expression: 'document.fonts?.ready', awaitPromise: true });
+      const r = (await cdp('Runtime.evaluate', { returnByValue: true, expression: auditExpr(vp.mobile) })).result?.value;
+      console.log(`[ui-verify] ${label}:`, JSON.stringify(r));
+      if (shotDir && vp.name === 'desktop-1440' && (rt.id === 'home' || rt.id === 'task' || rt.id === 'catchup')) {
+        const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+        fs.writeFileSync(path.join(shotDir, `web-deslop-${rt.id}.png`), Buffer.from(shot.data, 'base64'));
+      }
+      const checks = [
+        [r.bgLum > 0.035, `bg lum ${r.bgLum} > 0.035`],
+        [!r.font.includes('Inter') || !r.interLoaded, `Inter not loaded (${r.font})`],
+        [r.overflow > 1, `overflow ${r.overflow}px`],
+        [r.yellowCount > 0, `${r.yellowCount} yellow accent(s)`],
+        [r.rawSelects > 0, `${r.rawSelects} raw <select>`],
+        [r.middleDots.length, `separator leak (·/¶/§): ${r.middleDots.join(', ')}`],
+        [r.emojiIcons.length, `emoji/sparkle UI icon: ${r.emojiIcons.join(', ')}`],
+        [r.uppercaseLabels.length, `uppercase label(s): ${r.uppercaseLabels.join(', ')}`],
+        [r.coloredLeftBorders.length, `colored left border(s): ${r.coloredLeftBorders.join(', ')}`],
+        [r.decorativeGradients.length, `decorative gradient(s): ${r.decorativeGradients.join(', ')}`],
+        [r.chromaticGlows.length, `chromatic shadow glow(s): ${r.chromaticGlows.join(', ')}`],
+        [r.pulsingDots.length, `pulsing dot(s): ${r.pulsingDots.join(', ')}`],
+        [r.fontSizes.length > 6, `font-size budget >6 (${r.fontSizes.length}: ${r.fontSizes.join(', ')}px)`],
+        [r.weightShifts.length, `font-weight shift on active tab/nav: ${r.weightShifts.join(', ')}`],
+        [r.unexpandableEllipsis > 0, `${r.unexpandableEllipsis} clipped ellipsis`],
+        [r.severeOverlaps > 0, `${r.severeOverlaps} severe overlap(s)`],
+        [r.fittsSmall.length, `Fitts <${vp.mobile ? 36 : 28}px: ${r.fittsSmall.join(', ')}`],
+        [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'],
+        [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`],
+        [r.rowClutter?.length, `row clutter: ${r.rowClutter.map(c => `${c.el}[${c.why.join('+')}]`).join(', ')}`],
+      ];
+      for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
+    }
   }
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);
@@ -190,4 +303,4 @@ try {
   server.close();
 }
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
-console.log(`ui-verify PASSED (desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
+console.log(`ui-verify PASSED (Home, Task Detail, Catchup × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);

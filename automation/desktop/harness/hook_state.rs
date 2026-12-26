@@ -46,7 +46,7 @@ pub(super) fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Ma
 }
 pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
     let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" "); if clean.is_empty() { return; }
-    mutate(p, session, |s, now| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); if let Some(m) = s.get_mut("active_subagents").and_then(Value::as_object_mut) { prune_subs(m, now); if m.is_empty() { s.remove("active_subagents"); } } s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
+    mutate(p, session, |s, now| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); s.remove("wait_inbox_nudged_at"); if let Some(m) = s.get_mut("active_subagents").and_then(Value::as_object_mut) { prune_subs(m, now); if m.is_empty() { s.remove("active_subagents"); } } s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
 }
 pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); }); } }
 pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
@@ -312,11 +312,27 @@ pub fn resolved_hive_bin() -> String {
     let exe = std::env::current_exe().ok();
     wait_inbox_bin_for(mac, exe.as_deref())
 }
+pub fn is_hive_wait_inbox_cmd(cmd: Option<&str>) -> bool {
+    cmd.is_some_and(|c| c.contains("wait-inbox"))
+}
 pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
     let safe: String = session.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     let Some(pid) = (!safe.is_empty()).then(|| p.parent().and_then(|d| std::fs::read_to_string(d.join(format!("wait-inbox-{safe}.pid"))).ok())).flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else { return false; };
     #[cfg(unix)] { std::process::Command::new("kill").args(["-0", &pid]).status().is_ok_and(|s| s.success()) }
     #[cfg(not(unix))] { true }
+}
+pub fn desktop_wait_inbox_stop_nudge_at(p: &Path, brain_dir: &Path, session: &str, tasks: &[Value]) -> Option<String> {
+    let sid = session.trim();
+    if sid.is_empty() || !brain_dir.join(sid).is_dir() || wait_inbox_watcher_alive(p, sid) { return None; }
+    if !tasks.iter().any(|t| matches!(t["status"].as_str().unwrap_or(""), "open" | "working" | "needs" | "waiting_on")) { return None; }
+    if now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(sid)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) <= 120 { return None; }
+    mutate(p, sid, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
+    let bin = resolved_hive_bin();
+    Some(format!("Before pausing with open/waiting Hive tasks, start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{bin} wait-inbox {sid} --timeout 1200\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so Hive messages and approvals wake Antigravity Desktop in <250ms across Spaces."))
+}
+pub fn desktop_wait_inbox_stop_nudge(p: &Path, session: &str, tasks: &[Value]) -> Option<String> {
+    let brain = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| PathBuf::from(h).join(".gemini/antigravity/brain"))?;
+    desktop_wait_inbox_stop_nudge_at(p, &brain, session, tasks)
 }
 pub enum StopDecision { Allow { mark_idle: bool, skip_checks: bool }, Block(String) }
 pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision {
@@ -447,9 +463,10 @@ pub fn browser_autonomy_hint(prompt: &str) -> Option<&'static str> {
         "stripe", "dashboard", "cloudflare", "safari", "browser extension", "hive extension",
         "payment method", "app store", "play console", "vercel", "webhook", "dns",
         "console.", "billing", "activate", "account setup", "toggle",
+        "sign in", "sign-in", "signin", "log in", "login", "register", "sso", "oauth", "portal", "grant", "apply for", "apply to",
     ];
     hits.iter().any(|k| low.contains(k)).then_some(
-        "Hive Browser Automation: you CAN control the owner's live signed-in Safari/Chrome directly via `hive_hive:device(action=\"list\")` -> `device(action=\"call\", tool=\"browser_open\"|\"browser_read\"|\"browser_click\"|\"browser_type\"|\"type_password\")`. Execute web dashboard/account steps yourself instead of handing manual dashboard instructions to the owner.\n"
+        "Hive Browser Automation: you CAN control the owner's live signed-in Safari/Chrome directly via `hive_hive:device(action=\"list\")` -> `device(action=\"call\", tool=\"browser_open\"|\"browser_read\"|\"browser_click\"|\"browser_type\"|\"type_password\")`. On login/register pages, ALWAYS try any visible Google/GitHub/Apple SSO button first via `browser_click` using Safari's signed-in session before giving up on a missing vault password or email/password CAPTCHA.\n"
     )
 }
 
@@ -471,7 +488,7 @@ pub fn mark_approval_consumed(p: &Path, session: &str, hash: &str, id: &str) {
 }
 pub fn is_approval_consumed(p: &Path, session: &str, id: &str) -> bool { !id.trim().is_empty() && str_list(&read_doc(p)["sessions"][sid_key(session)]["consumed_approvals"]).iter().any(|x| x == id.trim()) }
 
-pub fn inbox_poll_due(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, session: &str) -> bool {
+pub fn inbox_poll_due_ttl(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, session: &str, ttl_secs: u64) -> bool {
     let sid = session.trim();
     if sid.is_empty() { return false; }
     if !has_seen_file { return true; }
@@ -484,7 +501,11 @@ pub fn inbox_poll_due(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_se
     };
     let dirty_ts = read_doc(dirty_path)[sid].as_u64().unwrap_or(0);
     if dirty_ts > 0 && bump(&format!("ibd:{sid}="), dirty_ts) { return true; }
-    bump(&format!("ib:{sid}="), now_secs() / 5)
+    bump(&format!("ib:{sid}="), now_secs() / ttl_secs.max(1))
+}
+#[cfg(test)]
+fn inbox_poll_due(seen_list: &mut Vec<String>, dirty_flag: &mut bool, has_seen_file: bool, dirty_path: &Path, session: &str) -> bool {
+    inbox_poll_due_ttl(seen_list, dirty_flag, has_seen_file, dirty_path, session, 5)
 }
 pub(crate) fn parse_pbtxt_title(raw: &str) -> Option<String> {
     let mut chars = raw.split("title:").nth(1)?.trim_start().chars();
@@ -670,8 +691,24 @@ mod tests {
         assert!(rw2 == rw1 && s2 == s1 && fhits.load(Ordering::SeqCst) == 1);
         assert!(intercept_remote_file_read_at("read_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_some_and(|m| m.contains(&exp_local.to_string_lossy().into_owned())));
         assert!(intercept_remote_file_read_at("edit_file", "/var/lib/hive/files/10185-Screenshot 05.51.png", &cdir, &format!("http://{faddr}"), "tok-file").is_none());
-        assert!(browser_autonomy_hint("Enable Kakao Pay in Stripe Dashboard").is_some_and(|h| h.contains("hive_hive:device")));
-        assert!(browser_autonomy_hint("Refactor the sort helper in utils.rs").is_none());
+        assert!(browser_autonomy_hint("Enable Kakao Pay in Stripe Dashboard").is_some_and(|h| h.contains("hive_hive:device") && h.contains("SSO")));
+        assert!(browser_autonomy_hint("Sign in to the grant portal and apply for credits").is_some_and(|h| h.contains("Google/GitHub/Apple SSO")));
+        assert!(browser_autonomy_hint("Refactor the sort helper in utils.rs").is_none() && browser_autonomy_hint("Apply this diff to parser.rs").is_none());
+        assert!(is_hive_wait_inbox_cmd(Some("exec /Applications/Hive.app/Contents/MacOS/hive wait-inbox sess-1 --timeout 1200")) && !is_hive_wait_inbox_cmd(Some("cargo test")) && !is_hive_wait_inbox_cmd(None));
+        let (mut seen2, mut flag2) = (Vec::new(), false);
+        assert!(inbox_poll_due_ttl(&mut seen2, &mut flag2, true, &dirty, "sess-ttl", 2) && !inbox_poll_due_ttl(&mut seen2, &mut flag2, true, &dirty, "sess-ttl", 2));
+        let desk_brain = std::env::temp_dir().join(format!("hive-desk-brain-{}", std::process::id()));
+        std::fs::create_dir_all(desk_brain.join("desk-nudge")).unwrap();
+        let needs_t = vec![json!({"id":55,"status":"needs","title":"Await approval"})];
+        assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some_and(|m| m.contains("wait-inbox desk-nudge --timeout 1200")));
+        assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_none());
+        record_prompt(&clr, "desk-nudge", "Next owner turn");
+        let wpid_dn = clr.parent().unwrap().join("wait-inbox-desk-nudge.pid"); std::fs::write(&wpid_dn, std::process::id().to_string()).unwrap();
+        assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_none());
+        let _ = std::fs::remove_file(&wpid_dn);
+        assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some());
+        assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "cli-not-desk", &needs_t).is_none());
+        let _ = std::fs::remove_dir_all(&desk_brain);
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
     }

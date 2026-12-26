@@ -134,17 +134,30 @@ final class ChatTextView: NSTextView {
         return (id, ttl.isEmpty ? "Task" : ttl)
     }
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
-    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
+    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil; var onBeforeSubmit: (() -> Void)? = nil; var onDidClearLiveText: (() -> Void)? = nil
     private var lastReportedVisualContent = false
     private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
+    private var cachedAttrFontSize: CGFloat = -1; private var cachedBaseAttrs: [NSAttributedString.Key: Any] = [:]
     var baseFontSize: CGFloat = 15; var lockReadOnlyWrap = false
     var hasVisualText: Bool { hasMarkedText() || (textStorage?.length ?? 0) > 0 }
     func reportMarkedState(deferCallback: Bool = false) {
         let active = hasVisualText; guard active != lastReportedVisualContent else { return }
-        lastReportedVisualContent = active; guard let cb = onMarkedChange else { return }
-        if deferCallback { DispatchQueue.main.async { cb(active) } } else { cb(active) }
+        lastReportedVisualContent = active; guard onMarkedChange != nil else { return }
+        if deferCallback {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let live = self.hasVisualText
+                self.lastReportedVisualContent = live
+                self.onMarkedChange?(live)
+            }
+        } else {
+            onMarkedChange?(active)
+        }
     }
     static let lightTextColor = NSColor(Ink.text)
+    private static func containsAttachmentChar(_ s: String) -> Bool {
+        (s as NSString).range(of: "\u{FFFC}").location != NSNotFound
+    }
     private func syncReadOnlyWrapWidth(_ width: CGFloat) {
         guard lockReadOnlyWrap, let tc = textContainer, width > 1 else { return }
         if abs(tc.containerSize.width - width) > 0.5 {
@@ -164,14 +177,32 @@ final class ChatTextView: NSTextView {
         syncReadOnlyWrapWidth(bounds.width)
         super.draw(dirtyRect)
     }
-    var baseAttributes: [NSAttributedString.Key: Any] { [.font: NSFont.systemFont(ofSize: baseFontSize), .foregroundColor: Self.lightTextColor] }
-    private func enforceDarkModeTextStyle() {
+    var baseAttributes: [NSAttributedString.Key: Any] {
+        if cachedAttrFontSize != baseFontSize || cachedBaseAttrs.isEmpty {
+            cachedAttrFontSize = baseFontSize
+            cachedBaseAttrs = [.font: NSFont.systemFont(ofSize: baseFontSize), .foregroundColor: Self.lightTextColor]
+        }
+        return cachedBaseAttrs
+    }
+    private func enforceDarkModeTextStyle(fullDocument: Bool = false) {
+        // Never mutate textStorage or typingAttributes mid-IME composition (corrupts marked text / inline prediction).
+        guard !hasMarkedText() else { return }
         typingAttributes = baseAttributes
         guard let ts = textStorage, ts.length > 0 else { return }
+        if !fullDocument {
+            let sel = selectedRange()
+            let probeIdx = min(ts.length - 1, max(0, sel.location > 0 ? sel.location - 1 : 0))
+            if ts.attribute(.attachment, at: probeIdx, effectiveRange: nil) == nil,
+               let fg = ts.attribute(.foregroundColor, at: probeIdx, effectiveRange: nil) as? NSColor,
+               fg === Self.lightTextColor {
+                return
+            }
+        }
         let full = NSRange(location: 0, length: ts.length)
         var fixes: [NSRange] = []
         ts.enumerateAttributes(in: full, options: []) { attrs, range, _ in
             if attrs[.attachment] != nil { return }
+            if let fg = attrs[.foregroundColor] as? NSColor, fg === Self.lightTextColor { return }
             let col = (attrs[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
             let tooDark = col == nil || (col!.redComponent * 0.299 + col!.greenComponent * 0.587 + col!.blueComponent * 0.114) < 0.65
             if tooDark { fixes.append(range) }
@@ -185,6 +216,9 @@ final class ChatTextView: NSTextView {
     static let hiveChipPasteboardType = NSPasteboard.PasteboardType("app.hive.composer.encoded")
     private func encodedSubtext(in range: NSRange) -> String {
         guard let ts = textStorage, range.length > 0, range.location >= 0, range.location + range.length <= ts.length else { return "" }
+        if !Self.containsAttachmentChar(ts.string) {
+            return (range.location == 0 && range.length == ts.length) ? ts.string : (ts.string as NSString).substring(with: range)
+        }
         var out = ""
         ts.enumerateAttributes(in: range, options: []) { attrs, sub, _ in
             if let att = attrs[.attachment] as? QuoteAttachment { out += "\(Self.quoteStart)\(att.quotedText)\(Self.quoteEnd)" }
@@ -304,7 +338,7 @@ final class ChatTextView: NSTextView {
         }
     }
     func renumberInlineImages() {
-        guard let ts = textStorage, ts.length > 0 else { return }
+        guard let ts = textStorage, ts.length > 0, Self.containsAttachmentChar(ts.string) else { return }
         var n = 0, changed = false
         var tipUpdates: [(NSRange, String)] = []
         ts.enumerateAttribute(.attachment, in: NSRange(location: 0, length: ts.length), options: []) { val, range, _ in
@@ -342,10 +376,13 @@ final class ChatTextView: NSTextView {
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange); reportMarkedState() }
     override func unmarkText() { super.unmarkText(); reportMarkedState() }
     override func insertText(_ string: Any, replacementRange: NSRange) { super.insertText(string, replacementRange: replacementRange); reportMarkedState() }
-    override func didChangeText() { renumberInlineImages(); enforceDarkModeTextStyle(); super.didChangeText(); reportMarkedState() }
+    override func didChangeText() {
+        renumberInlineImages(); enforceDarkModeTextStyle(); super.didChangeText(); reportMarkedState()
+        if isEditable, let sv = enclosingScrollView, sv.documentVisibleRect.height > 0 { scrollRangeToVisible(selectedRange()) }
+    }
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting stillSelectingFlag: Bool) {
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelectingFlag)
-        typingAttributes = baseAttributes
+        if !hasMarkedText() { typingAttributes = baseAttributes }
     }
     private static func chipAttributed(_ att: NSTextAttachment, tip: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString {
         let s = NSMutableAttributedString(attachment: att)
@@ -513,7 +550,10 @@ final class ChatTextView: NSTextView {
     }
     override func paste(_ sender: Any?) {
         if pasteEncodedFromPasteboard(.general) { return }
-        if !attachFromPasteboard(.general, forPaste: true) { pasteAsPlainText(sender) }
+        if !attachFromPasteboard(.general, forPaste: true) {
+            pasteAsPlainText(sender)
+            enforceDarkModeTextStyle(fullDocument: true)
+        }
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingEntered(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender.draggingPasteboard) ? .copy : super.draggingUpdated(sender) }
@@ -521,6 +561,7 @@ final class ChatTextView: NSTextView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { attachFromPasteboard(sender.draggingPasteboard, forPaste: false) || super.performDragOperation(sender) }
     override func becomeFirstResponder() -> Bool { ReplyTextView.active?.clearSelection(); return super.becomeFirstResponder() }
     @discardableResult func triggerSubmit(queue: Bool = false) -> Bool {
+        onBeforeSubmit?()
         let live = encodedText, now = ProcessInfo.processInfo.systemUptime
         if !live.isEmpty && live == lastSubmitEncoded && (now - lastSubmitAt) < 0.4 { return false }
         let ok = queue ? (queueSubmit?(live) ?? submit(live)) : submit(live)
@@ -530,7 +571,7 @@ final class ChatTextView: NSTextView {
     }
     func clearLiveText() {
         inputContext?.discardMarkedText(); textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
-        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState()
+        setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); onDidClearLiveText?()
     }
     override func cancelOperation(_ sender: Any?) {
         if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return }
@@ -569,19 +610,27 @@ struct ChatEditor: NSViewRepresentable {
         view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = ChatTextView.lightTextColor; view.insertionPointColor = ChatTextView.lightTextColor; view.typingAttributes = view.baseAttributes
         view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
+        view.minSize = NSSize(width: 0, height: 0); view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.layoutManager?.allowsNonContiguousLayout = true
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         view.setAccessibilityLabel("Message"); view.delegate = context.coordinator; view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
-        view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
+        view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange
+        view.onBeforeSubmit = { [weak coord = context.coordinator] in coord?.flushPendingSync() }
+        view.onDidClearLiveText = { [weak coord = context.coordinator] in coord?.markCleared() }
+        context.coordinator.bind(view)
+        if !text.isEmpty {
+            view.setEncodedText(text)
+            view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
+            context.coordinator.lastSyncedText = text
+        }
+        onBind?(view)
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.documentView = view
         return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self; guard let view = scroll.documentView as? ChatTextView else { return }
         view.baseFontSize = fontSize; view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
-        if !context.coordinator.syncingFromTextView && !view.hasMarkedText() && view.encodedText != text {
-            view.setEncodedText(text)
-            view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
-        }
+        context.coordinator.reconcileExternalText(text, into: view)
         if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id { context.coordinator.lastQuoteId = pq.id; view.insertQuote(pq.text); DispatchQueue.main.async { pendingQuote = nil } }
         if let pe = pendingElement, context.coordinator.lastElementId != pe.id { context.coordinator.lastElementId = pe.id; view.insertElement(pe.ref); DispatchQueue.main.async { pendingElement = nil } }
         let freshAttachments = pendingAttachments.filter { $0.id > context.coordinator.lastAttachId }
@@ -597,22 +646,125 @@ struct ChatEditor: NSViewRepresentable {
         view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
+        static let burstWindowSeconds: TimeInterval = 0.14
+        static let coalesceDelaySeconds: TimeInterval = 0.08
+        static let maxCoalesceDelaySeconds: TimeInterval = 0.25
         var parent: ChatEditor; var lastFocusToken = 0, lastQuoteId = 0, lastElementId = 0, lastAttachId = 0; var syncingFromTextView = false
-        init(_ parent: ChatEditor) { self.parent = parent }
+        var lastSyncedText = ""
+        private var pendingSyncWork: DispatchWorkItem?
+        private var pendingLocalText: String?
+        private var lastEditAt: TimeInterval = 0
+        private var firstDeferredEditAt: TimeInterval = 0
+        private weak var boundView: ChatTextView?
+        private var flushMouseMon: Any?
+        private var lifecycleObservers: [NSObjectProtocol] = []
+        init(_ parent: ChatEditor) {
+            self.parent = parent
+            super.init()
+            let nc = NotificationCenter.default
+            for name in [NSApplication.willResignActiveNotification, NSApplication.willTerminateNotification] {
+                lifecycleObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    self?.flushPendingSync()
+                })
+            }
+        }
+        deinit {
+            pendingSyncWork?.cancel()
+            if let m = flushMouseMon { NSEvent.removeMonitor(m) }
+            for o in lifecycleObservers { NotificationCenter.default.removeObserver(o) }
+        }
+        func bind(_ view: ChatTextView) { boundView = view }
+        private static func attachmentTokenCount(_ s: String) -> Int {
+            var n = 0
+            for ch in s where ChatTextView.tokenPairs[ch] != nil { n += 1 }
+            return n
+        }
+        static func shouldSyncImmediately(previousSynced: String, next: String, elapsedSinceLastEdit: TimeInterval, deferredDuration: TimeInterval) -> Bool {
+            if previousSynced.isEmpty != next.isEmpty { return true }
+            if previousSynced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            if attachmentTokenCount(previousSynced) != attachmentTokenCount(next) { return true }
+            if elapsedSinceLastEdit >= burstWindowSeconds { return true }
+            if deferredDuration >= maxCoalesceDelaySeconds { return true }
+            return false
+        }
+        private func cancelPendingSync() {
+            pendingSyncWork?.cancel(); pendingSyncWork = nil
+            pendingLocalText = nil; firstDeferredEditAt = 0
+            if let m = flushMouseMon { NSEvent.removeMonitor(m); flushMouseMon = nil }
+        }
+        func markCleared() { cancelPendingSync(); lastSyncedText = "" }
+        private func pushToBinding(_ next: String) {
+            cancelPendingSync()
+            syncingFromTextView = true; defer { syncingFromTextView = false }
+            lastSyncedText = next
+            if parent.text != next { parent.text = next }
+        }
+        func flushPendingSync() {
+            guard pendingLocalText != nil || pendingSyncWork != nil else { return }
+            let live = boundView?.encodedText ?? pendingLocalText ?? lastSyncedText
+            pushToBinding(live)
+        }
+        func reconcileExternalText(_ incoming: String, into view: ChatTextView) {
+            boundView = view
+            guard !syncingFromTextView, incoming != lastSyncedText else { return }
+            if view.hasMarkedText() {
+                guard incoming.isEmpty else { return }
+                cancelPendingSync(); lastSyncedText = ""; view.clearLiveText(); return
+            }
+            if pendingLocalText != nil, !incoming.isEmpty, !lastSyncedText.isEmpty, incoming.hasPrefix(lastSyncedText) {
+                let delta = String(incoming.dropFirst(lastSyncedText.count))
+                let merged = view.encodedText + delta
+                cancelPendingSync(); lastSyncedText = incoming
+                view.setEncodedText(merged)
+                let end = NSRange(location: view.textStorage?.length ?? 0, length: 0)
+                view.setSelectedRange(end); view.scrollRangeToVisible(end)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.pushToBinding(self.boundView?.encodedText ?? merged)
+                }
+                return
+            }
+            cancelPendingSync(); lastSyncedText = incoming
+            if view.encodedText != incoming {
+                view.setEncodedText(incoming)
+                let end = NSRange(location: view.textStorage?.length ?? 0, length: 0)
+                view.setSelectedRange(end); view.scrollRangeToVisible(end)
+            }
+        }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? ChatTextView else { return }
-            syncingFromTextView = true; defer { syncingFromTextView = false }
+            boundView = view
+            let now = ProcessInfo.processInfo.systemUptime
+            let elapsed = lastEditAt > 0 ? (now - lastEditAt) : Self.burstWindowSeconds
+            lastEditAt = now
             let next = view.encodedText
-            if next != parent.text { view.onUserEdit?() }
-            parent.text = next
+            if next != (pendingLocalText ?? lastSyncedText) { view.onUserEdit?() }
+            let deferred = firstDeferredEditAt > 0 ? (now - firstDeferredEditAt) : 0
+            if Self.shouldSyncImmediately(previousSynced: lastSyncedText, next: next, elapsedSinceLastEdit: elapsed, deferredDuration: deferred) {
+                pushToBinding(next)
+            } else {
+                if firstDeferredEditAt == 0 { firstDeferredEditAt = now }
+                pendingLocalText = next
+                if flushMouseMon == nil {
+                    flushMouseMon = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] ev in
+                        self?.flushPendingSync()
+                        return ev
+                    }
+                }
+                pendingSyncWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.flushPendingSync() }
+                pendingSyncWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.coalesceDelaySeconds, execute: work)
+            }
         }
+        func textDidEndEditing(_ notification: Notification) { flushPendingSync() }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
                 if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return true }
                 if let cv = textView as? ChatTextView, let onEscape = cv.onEscape { onEscape(); return true }
             }
             if commandSelector == #selector(NSResponder.insertNewline(_:)), let cv = textView as? ChatTextView, !cv.hasMarkedText(), !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) {
-                syncingFromTextView = true; parent.text = cv.encodedText; syncingFromTextView = false
+                pushToBinding(cv.encodedText)
                 _ = cv.triggerSubmit(); return true
             }
             return false
@@ -709,7 +861,7 @@ struct Composer: View {
     static func activeDecision(dashboard: Bool, sessionTask: TaskItem?, selectedOutcomeTask: TaskItem?, allTasks: [TaskItem], answeredKey: String?, pendingApprovals: [ApprovalItem] = []) -> TaskItem? {
         guard dashboard, let t = selectedOutcomeTask ?? sessionTask, t.status == "needs", t.workspaceDecision, !t.effectiveNeedsIsError else { return nil }
         if hasMatchingApproval(t, in: pendingApprovals) { return nil }
-        if t.clarifyTaskId > 0 && t.clarifyTaskId != t.id, allTasks.first(where: { $0.id == t.clarifyTaskId })?.status != "needs" { return nil }
+        if t.clarifyTaskId > 0 && t.clarifyTaskId != t.id { return nil }
         return answeredKey == clarifyKey(for: t) ? nil : t
     }
     static func shouldCollapseDecisionOverCanvas(dashboard: Bool, sessionHasView: Bool, activeOutcomeTaskId: Int?) -> Bool {
@@ -721,8 +873,9 @@ struct Composer: View {
     }
     private var collapseDecisionOverCanvas: Bool { Self.shouldCollapseDecisionOverCanvas(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId) }
     private var decisionInline: Bool { Self.rendersDecisionInline(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId, inFolder: s.inFolder) }
-    private var focusedTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } ?? s.task }
-    private var decision: TaskItem? { isCoach ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) }, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
+    private var selectedOutcomeTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } }
+    private var focusedTask: TaskItem? { s.sessionTab == .tasks ? selectedOutcomeTask : (selectedOutcomeTask ?? s.task) }
+    private var decision: TaskItem? { isCoach ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
         guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
         return opt
@@ -812,7 +965,7 @@ struct Composer: View {
         return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
     }
     @discardableResult private func send(_ overrideText: String? = nil, queue: Bool = false) -> Bool {
-        let raw = overrideText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), fuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
+        let raw = overrideText ?? editorRef.view?.encodedText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), fuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
         let uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
         var composed = parsed.text
         if let dir = parsed.folder, !dir.isEmpty {
@@ -1040,7 +1193,7 @@ struct Composer: View {
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
         .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.top, 8).padding(.bottom, 16).frame(maxWidth: .infinity)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = false }
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = editorRef.view?.hasVisualText ?? !s.input.isEmpty }
         .onChange(of: focusedTask?.id) { _, _ in s.selectedClarifyOption = nil; expandDecisionOverCanvas = false }
         .onChange(of: focusedTask?.status) { _, st in if st != "needs" { s.answeredClarifyKey = nil } }
         .onChange(of: focusedTask?.decisionPrompt) { _, _ in s.selectedClarifyOption = nil }

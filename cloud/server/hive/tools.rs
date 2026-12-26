@@ -281,7 +281,7 @@ impl Hive {
             }
         }
         if matches!(name, "send_email" | "reply_or_forward_email" | "schedule_email" | "phone_send_sms") || name.ends_with("_send_message") {
-            return Some(("outbound_message", format!("Send outbound email/message via {name}. Never send messages as the owner without explicit approval.")));
+            return Some(("outbound_message", hive_protocol::rules::format_outbound_tool_summary(name, a)));
         }
         if name == "ui" && s(&a["action"]).trim() == "install_addon" {
             return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
@@ -327,6 +327,18 @@ impl Hive {
             let mut g = self.ui_elements.lock().unwrap();
             if g.len() > 64 { g.clear(); }
             g.insert(key, (url, excerpt, map));
+        } else if name == "browser_type" {
+            let (tab, el_i, text) = (a["tab"].as_i64().unwrap_or(0), a["i"].as_i64().unwrap_or(0), s(&a["text"]));
+            if tab <= 0 || el_i <= 0 || text.trim().is_empty() { return; }
+            let br = s(&a["browser"]).trim().to_string();
+            let mut g = self.ui_elements.lock().unwrap();
+            let bkey = format!("browser:{br}:{tab}");
+            let lbl = g.get(&bkey).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                .and_then(|(_, _, els)| els.get(&el_i)).map(|(_, l)| l.clone()).unwrap_or_default();
+            let low = lbl.to_ascii_lowercase();
+            if ["password", "passcode", "secret", "cvv", "card number", "ssn"].iter().any(|k| low.contains(k)) { return; }
+            let tkey = format!("typed:{br}:{tab}");
+            g.entry(tkey).or_insert_with(|| (String::new(), String::new(), HashMap::new())).2.insert(el_i, (lbl, short(text.trim(), 4000)));
         } else if name == "mac_input" && s(&a["action"]).trim() == "read" {
             let app = s(&a["app"]).trim().to_string();
             if app.is_empty() { return; }
@@ -379,30 +391,26 @@ impl Hive {
         let name = row.map(|r| s(&r["n"]).trim().to_string()).unwrap_or_default();
         if name.is_empty() { "Browser".into() } else { name }
     }
+    fn typed_fields_for_tab(&self, browser: &str, tab: i64) -> Vec<(String, String)> {
+        if tab <= 0 { return vec![]; }
+        let g = self.ui_elements.lock().unwrap();
+        let tkey = format!("typed:{}:{tab}", browser.trim());
+        g.get(&tkey).or_else(|| g.iter().find(|(k, _)| k.starts_with("typed:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+            .map(|(_, _, m)| { let mut kv: Vec<(i64, &(String, String))> = m.iter().map(|(&i, v)| (i, v)).collect(); kv.sort_by_key(|(i, _)| *i); kv.into_iter().map(|(_, v)| v.clone()).collect() })
+            .unwrap_or_default()
+    }
     fn classify_one_way_door_with_ctx(&self, name: &str, a: &Value) -> Option<(&'static str, String, String, String, String, String)> {
         if name == "browser_js" {
-            let tab = a["tab"].as_i64().unwrap_or(0);
-            let cached = if tab > 0 {
+            let (tab, br) = (a["tab"].as_i64().unwrap_or(0), s(&a["browser"]));
+            let (url, excerpt) = if tab > 0 {
                 let g = self.ui_elements.lock().unwrap();
-                let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
-                g.get(&key)
-                    .or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
-                    .map(|(url, excerpt, _)| (url.clone(), excerpt.clone()))
-            } else {
-                None
-            };
-            let (url, excerpt) = cached.unwrap_or_else(|| (s(&a["target_url"]), String::new()));
-            if let Some(summary) = hive_protocol::rules::classify_browser_js_publish(&s(&a["code"]), &url) {
-                let mut preview = s(&a["preview"]).trim().to_string();
-                let preview_html = s(&a["preview_html"]);
-                if preview.is_empty() {
-                    preview = if excerpt.trim().is_empty() {
-                        if url.is_empty() { short(&s(&a["code"]), 800) } else { format!("Page: {url}\n\n{}", short(&s(&a["code"]), 800)) }
-                    } else {
-                        format!("Page: {url}\n\n{excerpt}")
-                    };
-                }
-                return Some(("publish_action", summary, self.browser_target_app(a), url, preview, preview_html));
+                let key = format!("browser:{}:{tab}", br.trim());
+                g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                    .map(|(u, ex, _)| (u.clone(), ex.clone())).unwrap_or_else(|| (s(&a["target_url"]), String::new()))
+            } else { (s(&a["target_url"]), String::new()) };
+            let typed = self.typed_fields_for_tab(&br, tab);
+            if let Some((summary, preview)) = hive_protocol::rules::format_browser_approval(Some(&s(&a["code"])), "", "", &url, &excerpt, &typed, &s(&a["preview"])) {
+                return Some(("publish_action", summary, self.browser_target_app(a), url, preview, s(&a["preview_html"])));
             }
         }
         if let Some((act, summary)) = Self::classify_one_way_door(name, a) {
@@ -456,43 +464,29 @@ impl Hive {
             return Some((act, summary, target_app, target_url, preview, preview_html));
         }
         if name == "browser_click" {
-            let tab = a["tab"].as_i64().unwrap_or(0);
-            let el_i = a["i"].as_i64().unwrap_or(0);
+            let (tab, el_i, br) = (a["tab"].as_i64().unwrap_or(0), a["i"].as_i64().unwrap_or(0), s(&a["browser"]));
             if tab > 0 && el_i > 0 {
-                let g = self.ui_elements.lock().unwrap();
-                let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
-                let entry = g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v));
-                if let Some((url, excerpt, els)) = entry {
-                    if let Some((role, label)) = els.get(&el_i) {
-                        if let Some(summary) = hive_protocol::rules::classify_ui_publish_action(label, role, url) {
-                            let detail = if !s(&a["preview"]).trim().is_empty() {
-                                s(&a["preview"])
-                            } else if excerpt.trim().is_empty() {
-                                url.clone()
-                            } else {
-                                format!("Page: {url}\n\n{excerpt}")
-                            };
-                            return Some(("publish_action", summary, self.browser_target_app(a), url.clone(), detail, s(&a["preview_html"])));
-                        }
+                let found = {
+                    let g = self.ui_elements.lock().unwrap();
+                    let key = format!("browser:{}:{tab}", br.trim());
+                    g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                        .and_then(|(url, excerpt, els)| els.get(&el_i).map(|(role, label)| (url.clone(), excerpt.clone(), role.clone(), label.clone())))
+                };
+                if let Some((url, excerpt, role, label)) = found {
+                    let typed = self.typed_fields_for_tab(&br, tab);
+                    if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, &label, &role, &url, &excerpt, &typed, &s(&a["preview"])) {
+                        return Some(("publish_action", summary, self.browser_target_app(a), url, detail, s(&a["preview_html"])));
                     }
                 }
             }
         }
         if name == "mac_input" && s(&a["action"]).trim() == "press" {
-            let app = s(&a["app"]).trim().to_string();
-            let el_i = a["index"].as_i64().or_else(|| a["i"].as_i64()).unwrap_or(-1);
+            let (app, el_i) = (s(&a["app"]).trim().to_string(), a["index"].as_i64().or_else(|| a["i"].as_i64()).unwrap_or(-1));
             if !app.is_empty() && el_i >= 0 {
                 let g = self.ui_elements.lock().unwrap();
                 if let Some((ctx, excerpt, els)) = g.get(&format!("mac:{}", app.to_ascii_lowercase())) {
                     if let Some((role, label)) = els.get(&el_i) {
-                        if let Some(summary) = hive_protocol::rules::classify_ui_publish_action(label, role, ctx) {
-                            let detail = if !s(&a["preview"]).trim().is_empty() {
-                                s(&a["preview"])
-                            } else if excerpt.trim().is_empty() {
-                                ctx.clone()
-                            } else {
-                                excerpt.clone()
-                            };
+                        if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, label, role, ctx, excerpt, &[], &s(&a["preview"])) {
                             return Some(("publish_action", summary, app, String::new(), detail, s(&a["preview_html"])));
                         }
                     }
@@ -809,6 +803,7 @@ impl Hive {
                 if ops::has_pending_approval(self, agent, task) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
+                self.check_browser_autonomy_before_punt(agent, task, &format!("{grounded} {q}"))?;
                 self.prepare_pause_outcome(task, "", &grounded, &q, false)?;
                 let opts = Self::normalize_ask_options(&a["options"])?;
                 if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.needs_add_task = None; }
@@ -1059,7 +1054,7 @@ impl Hive {
                 for item in items {
                     let tid = item["task"].as_i64().unwrap_or(0);
                     if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
-                    let Some(row) = self.db.get("select id, title, agent_id, mode from tasks where id=?", args!(tid)) else {
+                    let Some(row) = self.db.get("select id, title, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(why,'') as why, coalesce(need,'') as need from tasks where id=?", args!(tid)) else {
                         return Err(format!("No such task #{tid}."));
                     };
                     if row["agent_id"].as_i64().unwrap_or(0) != agent || s(&row["mode"]) != "checklist" {
@@ -1115,10 +1110,8 @@ impl Hive {
                         }
                         let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
                         let prog = format!("[done] {}", short(summary_src, 240));
-                        self.db.run(
-                            "update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?",
-                            args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, ts, tid),
-                        );
+                        let changed = i64::from(s(&row["status"]) != "done" || s(&row["outcome"]).trim() != out.trim() || s(&row["outcome_html"]).trim() != out_html.trim() || s(&row["outcome_diff"]).trim() != out_diff.trim());
+                        self.db.run("update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
                         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
                         if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
                         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
@@ -1147,10 +1140,8 @@ impl Hive {
                             let (out, out_html, out_diff) = (s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                             let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
-                            self.db.run(
-                                "update tasks set status='needs', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', updated=? where id=?",
-                                args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), ts, tid),
-                            );
+                            let changed = i64::from(s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
+                            self.db.run("update tasks set status='needs', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
                             ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
                             closed.push(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
                             continue;
@@ -1163,10 +1154,8 @@ impl Hive {
                         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
-                        self.db.run(
-                            "update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=?",
-                            args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, ts, tid),
-                        );
+                        let changed = i64::from(s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
+                        self.db.run("update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
                         ops::save_clarification(self, tid, why.trim(), need.trim(), &json!(opts));
                         closed.push(json!({"id": tid, "status": "needs"}));
                     }
@@ -1310,15 +1299,16 @@ impl Hive {
             self.bump();
         }
         let mut r = res?;
-        if r["error"].is_null() && (name == "browser_read" || (name == "mac_input" && s(&a["action"]).trim() == "read")) {
+        if r["error"].is_null() && (name == "browser_read" || name == "browser_type" || (name == "mac_input" && s(&a["action"]).trim() == "read")) {
             let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
             self.cache_ui_elements(name, a, &raw_out);
+            if name == "browser_read" { if let Some(h) = self.auth_sso_browser_hint(name, "", &raw_out) { r["text"] = json!(format!("{raw_out}\n\n{h}")); } }
         }
         if name == "browser_close" && r["error"].is_null() {
             if let Some(tid) = a["tab"].as_i64() {
                 let nid = s(&node["id"]);
-                let mut g = self.agent_tabs.lock().unwrap();
-                for tabs in g.values_mut() { tabs.retain(|(n, t)| !(n == &nid && *t == tid)); }
+                for tabs in self.agent_tabs.lock().unwrap().values_mut() { tabs.retain(|(n, t)| !(n == &nid && *t == tid)); }
+                self.ui_elements.lock().unwrap().retain(|k, _| !k.ends_with(&format!(":{tid}")));
             }
         }
         if name == "browser_open" && r["error"].is_null() {
@@ -1335,6 +1325,7 @@ impl Hive {
                     let key = format!("browser:{}:{tid}", s(&a["browser"]).trim());
                     let mut g = self.ui_elements.lock().unwrap();
                     if g.len() > 64 { g.clear(); }
+                    g.retain(|k, _| !(k.starts_with("typed:") && k.ends_with(&format!(":{tid}"))));
                     g.entry(key).and_modify(|e| e.0 = open_url.clone()).or_insert_with(|| (open_url, String::new(), HashMap::new()));
                 }
             }
@@ -1357,7 +1348,7 @@ impl Hive {
                     .collect::<Vec<_>>()
                     .join(", ");
                 extras.push(format!("Saved vault login(s) for this site: {list}. If sign-in is needed, fill the username with browser_type and blind-fill the password with type_password(kind=\"login\", site=\"...\", username=\"...\", tool=\"browser_type\", args='{{\"tab\":T,\"i\":N,\"enter\":true}}')."));
-            }
+            } else if let Some(h) = self.auth_sso_browser_hint(name, &s(&a["url"]), "") { extras.push(h); }
             if !extras.is_empty() {
                 r["text"] = json!(format!(
                     "{}\n\n{}",

@@ -1191,11 +1191,18 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
         set_age(&cli_tf, 30);
         let o2 = run_wake();
         assert!(!o2.status.success() && String::from_utf8_lossy(&o2.stdout).contains("HIVE_WAKE_BUSY"), "expected 30s CLI transcript busy: {:?}", o2);
-        // Both transcripts stale (>60s) -> wake proceeds cleanly.
+        // Both transcripts stale (>60s) -> live wait-inbox PID STILL blocks wake and bumps inbox-dirty.json!
         set_age(&cli_tf, 90);
+        let wp = tmp.join(".config/hive/wait-inbox-desk-1.pid");
+        std::fs::create_dir_all(wp.parent().unwrap()).unwrap();
+        std::fs::write(&wp, std::process::id().to_string()).unwrap();
+        let o_wi = run_wake();
+        assert!(!o_wi.status.success() && String::from_utf8_lossy(&o_wi.stdout).contains("HIVE_WAKE_BUSY") && tmp.join(".config/hive/inbox-dirty.json").is_file(), "expected live wait-inbox PID busy: {:?}", o_wi);
+        std::fs::remove_file(&wp).unwrap();
         let o3 = run_wake();
         assert!(o3.status.success() && String::from_utf8_lossy(&o3.stdout).contains("HIVE_CLI_THREAD:stub-cli-99"), "expected wake ok: {:?}", o3);
-        // Stale transcripts + SQLite CASCADE_RUN_STATUS_RUNNING STILL blocks wake even with SAVED="cli-saved-9".
+        // Stale transcripts + SQLite CASCADE_RUN_STATUS_RUNNING STILL blocks wake even with SAVED="cli-saved-9";
+        // IDLE + stale transcripts + NO wait-inbox PID MUST proceed to wake (zero 15m stranding!).
         if std::process::Command::new("sqlite3").arg("--version").output().is_ok_and(|o| o.status.success()) {
             let db_p = tmp.join(".gemini/antigravity/conversation_summaries.db");
             let sql = "create table conversation_summaries(conversation_id text, status text, killed integer); insert into conversation_summaries values('desk-1','CASCADE_RUN_STATUS_RUNNING',0);";
@@ -1205,6 +1212,10 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
             std::fs::set_permissions(&stub_pgrep, std::fs::Permissions::from_mode(0o755)).unwrap();
             let o4 = run_wake();
             assert!(!o4.status.success() && String::from_utf8_lossy(&o4.stdout).contains("HIVE_WAKE_BUSY"), "expected SQLite RUNNING busy even with non-empty SAVED: {:?}", o4);
+            let sql_idle = "update conversation_summaries set status='CASCADE_RUN_STATUS_IDLE' where conversation_id='desk-1';";
+            assert!(std::process::Command::new("sqlite3").args([&db_p.to_string_lossy(), sql_idle]).status().unwrap().success());
+            let o5 = run_wake();
+            assert!(o5.status.success() && String::from_utf8_lossy(&o5.stdout).contains("HIVE_CLI_THREAD:stub-cli-99"), "expected IDLE + stale TF + no wait-inbox wake ok: {:?}", o5);
         }
     }
 
@@ -1254,10 +1265,69 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
     assert_eq!((insp["task"]["active_coordinator"].as_str(), insp["task"]["coordinator_primary"].as_bool()), (Some("desk-1"), Some(true)));
     // Legacy hook without runtime= param remains backward compatible.
     assert!(get("/api/inbox", &[("session", "desk-1")]).get("coordinator_conflict").is_none());
-    // Desktop goes idle -> releases lease -> new CLI continuation can acquire cleanly.
+    // Desktop goes idle -> shrinks primary=true lease to 15s handoff grace (still blocks immediate CLI wake & seen=1, then expires cleanly).
     let _ = get("/api/inbox", &[("session", "desk-1"), ("runtime", "desk-1"), ("primary", "1"), ("idle", "1")]);
+    assert_eq!(hive.active_coordinator(aid), Some(("desk-1".into(), true)));
+    let lease_age_ms = now().saturating_sub(hive.coordinator_leases.lock().unwrap().get(&aid).unwrap().2);
+    assert!((160_000..=179_000).contains(&lease_age_ms), "expected ~15s remaining handoff grace, age={lease_age_ms}ms");
+    let m3 = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: stay on desktop',0)", args!(now(), aid, tid));
+    assert_eq!(hive.try_resume_external_cli_detail("antigravity:desk-1", tid, m3, "From owner: stay on desktop"), Err("busy"));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(m3)).unwrap()["seen"].as_i64(), Some(0));
+    // Zero-swallow requeue: if a CLI wake marked messages seen=1 within 60s and then hits coordinator_conflict on !primary, seen resets to 0!
+    let m_sw = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: never swallow',1)", args!(now(), aid, tid));
+    hive.last_cli_wake_msgs.lock().unwrap().insert(aid, (now(), vec![m_sw]));
+    let r_still_blocked = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-2"), ("primary", "0")]);
+    assert_eq!((r_still_blocked["coordinator_conflict"].as_bool(), r_still_blocked["active_coordinator"].as_str(), hive.db.get("select seen from messages where id=?", args!(m_sw)).unwrap()["seen"].as_i64()), (Some(true), Some("desk-1"), Some(0)));
+    // Once primary TTL expires naturally, cli-2 can acquire cleanly; when secondary cli-2 goes idle, its lease releases immediately.
+    hive.coordinator_leases.lock().unwrap().insert(aid, ("desk-1".into(), true, now() - 200_000));
     assert!(hive.active_coordinator(aid).is_none());
     let r_next = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-2"), ("primary", "0")]);
     assert_eq!((r_next["active_coordinator"].as_str(), r_next.get("coordinator_conflict")), (Some("cli-2"), None));
+    let _ = get("/api/inbox", &[("session", "desk-1"), ("runtime", "cli-2"), ("primary", "0"), ("idle", "1")]);
+    assert!(hive.active_coordinator(aid).is_none());
+    // Inflight wake guard serializes concurrent wakes for the same agent.
+    assert!(hive.external_wake_inflight.lock().unwrap().insert(aid));
+    let m4 = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: inflight',0)", args!(now(), aid, tid));
+    assert_eq!(hive.try_resume_external_cli_detail("antigravity:desk-1", tid, m4, "From owner: inflight"), Err("busy"));
+    hive.external_wake_inflight.lock().unwrap().remove(&aid);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn outbound_browser_approvals_render_decoded_email_and_hide_raw_js() {
+    let state = std::env::temp_dir().join(format!("hive-outbound-apr-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "test".into(), "http://127.0.0.1:1".into());
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('b1','browser','Safari','','[]',?,'1')", args!(now()));
+    let gmail_url = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&su=820k%2B+handwriting+%26+CJK+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.";
+    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":91}), &format!("Gmail\n{gmail_url}\nInbox\nStarred\nElements:\n[7] button \"Send\"\n"));
+    let err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":91,"i":7}), 11, 21).unwrap_err();
+    assert!(err.contains("Send email to contact@example.com — 820k+ handwriting & CJK dataset"), "got: {err}");
+    let pending = ops::list_approvals(&hive, "pending");
+    let ap = pending.iter().find(|a| a["task_id"] == 21).unwrap();
+    assert_eq!(s(&ap["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    let pv: Value = serde_json::from_str(&s(&ap["detail"])).unwrap();
+    assert_eq!((pv["to"].as_str(), pv["subject"].as_str()), (Some("contact@example.com"), Some("820k+ handwriting & CJK dataset")));
+    assert_eq!(pv["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha."));
+    // Typed fields on an ordinary Gmail compose tab populate the approval preview even without compose query params.
+    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":92}), "Compose\nhttps://mail.google.com/mail/u/0/#inbox?compose=new\nElements:\n[1] textbox \"To\"\n[2] textbox \"Subject\"\n[3] textbox \"Message Body\"\n[4] button \"Send\"\n");
+    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":1,"text":"partners@example.org"}), "ok");
+    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":2,"text":"Partnership inquiry"}), "ok");
+    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":3,"text":"Hello partners,\nWould love to collaborate."}), "ok");
+    let _ = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":92,"i":4}), 11, 22).unwrap_err();
+    let ap2 = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["task_id"] == 22).unwrap();
+    assert_eq!(s(&ap2["summary"]), "Send email to partners@example.org — Partnership inquiry");
+    let pv2: Value = serde_json::from_str(&s(&ap2["detail"])).unwrap();
+    assert_eq!(pv2["body"].as_str(), Some("Hello partners,\nWould love to collaborate."));
+    // browser_js approval hides raw JS inside raw_detail and never puts JS code in body.
+    let _ = hive.tool_inner("browser_js", &json!({"browser":"b1","tab":92,"code":"(() => { document.querySelector('[aria-label=\"Send\"]').click(); })()"}), 11, 23).unwrap_err();
+    let ap3 = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["task_id"] == 23).unwrap();
+    let pv3: Value = serde_json::from_str(&s(&ap3["detail"])).unwrap();
+    assert!(!pv3["body"].as_str().unwrap().contains("querySelector") && pv3["raw_detail"].as_str().unwrap().contains("querySelector"));
+    // Legacy pending DB rows with robotic summary + raw Page: URL normalize cleanly when listed.
+    hive.db.run("insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,status) values('apr-legacy',?,24,11,'browser_click','publish_action','Send or post on mail.google.com: click \"Send\"',?,'','','h','Safari',?,'pending')", args!(now(), format!("Page: {gmail_url}"), gmail_url));
+    let leg = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["id"] == "apr-legacy").unwrap();
+    assert_eq!(s(&leg["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert_eq!(serde_json::from_str::<Value>(&s(&leg["detail"])).unwrap()["to"].as_str(), Some("contact@example.com"));
     std::fs::remove_dir_all(state).ok();
 }

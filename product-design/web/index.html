@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#14110f">
+<meta name="theme-color" content="#0e0f12">
 <meta name="color-scheme" content="dark">
 <title>Hive</title>
 <link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png"><link rel="manifest" href="manifest.json">
@@ -27,7 +27,7 @@
       <details id="more" hidden><summary class="tab">Session ▾</summary><div>
       <button id="pause-btn" class="tab" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="tab" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
-      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:11.5px;color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
+      <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:var(--t-meta);color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
         <button id="pin-btn" class="tab" hidden>Pin to Home</button>
         <button id="rename-btn" class="tab" hidden>Rename session…</button>
         <button id="stage-coach-btn" class="tab" hidden>Stage in Life Coach</button>
@@ -70,7 +70,7 @@
 </main>
 <script>
 'use strict';
-Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
+Promise.all([import('./chat.js'), import('./panels.js'), import('./focus.js')]).then(([{ attachments, sendsOnEnter, voiceWav, stripTrailingEndTurn, sessionContent, splitWorkspaceReplies, isPanelTaskUnread, shouldAutoMarkReadOnLeave, sortPanelTasks, renderRichOutcomeHtml, stripPreviewHtml, parseOutboundPreview, approvalPrimaryAction, stepInfo, quoteMiddleEllipsis, extractOwnerQuote, taskProof, decisionHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, isReviewed, normalizeMemoryFacts, knowledgePageHtml, vaultSectionHtml, usageHistoryHtml, managerBtnHtml, knowledgeManagerHtml, clarifyNeedsHtml, isNeedsError, PENDING_STATUSES, STATUS_LABELS, inferredTaskProvider, taskDisplayEffort, clarifyKey, hasPendingApprovalFor, activeDecisionTask, createOptimisticReadGuard, decorateTaskWorkspaceHtml, RULE_SORTS, sortRules, usageDrawerHtml, influenceMsgHtml, auditPlanHtml, autoAllowsHtml }, { stepRowHtml, formatMsgTime, approvalsHtml, devicesPageHtml, appsPageHtml, marketCardsHtml, taskOutcomeWorkspaceHtml, homePageHtml, createOptimisticHomeStore, subRailInnerHtml, isScheduled: isScheduledBase, fmtSchedule: fmtScheduleBase, coachLogsHtml, showQuoteDialog, showSingleKbDialog, showAddonDetailDialog, showAutopilotDialog, showGenerateMacAppDialog, captureMicWav, queuePendingViewState, flushPendingViewState, createReadAloudController, showConfirmOverlay, queuedStripHtml, showTtsDownloadPrompt, replyBannerHtml, resolveHiveTarget }, { createFocusController }]) => {
 const $ = s => document.querySelector(s);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIDDEN = new Set(['orchestrator input', 'session configuration', 'model input', 'tool result', 'monitor', 'context']);
@@ -170,8 +170,8 @@ async function retireTask(id) {
 const hasCanvas = t => !!(t?.has_custom_view ?? t?.has_view);
 let staged = null;
 const answeredClarify = new Map(), readGuard = createOptimisticReadGuard(), optHome = createOptimisticHomeStore();
-const focusedNeedTask = () => (openPanelTaskId ? byId.get(openPanelTaskId) : null) || (chat ? task() : null);
-const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(chat ? task() : null, openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify, state.approvals) : null;
+const focusedNeedTask = () => openPanelTaskId ? (byId.get(openPanelTaskId) || null) : (chat ? task() : null);
+const activeDecision = () => pane() === 'dashboard' ? activeDecisionTask(openPanelTaskId ? null : (chat ? task() : null), openPanelTaskId ? byId.get(openPanelTaskId) : null, byId, answeredClarify, state.approvals) : null;
 const currentChoice = (t = activeDecision()) => staged && pane() === 'dashboard' && t?.workspace_decision && t.id === staged.task && staged.key === JSON.stringify([t.need, t.clarify]) ? staged : null;
 const inlineDecisionActive = () => rendersDecisionInline({ pane: pane(), hasCanvas: hasCanvas(chat ? task() : null), openPanelTaskId, inFocusSummary: fx.isFocus() && !fx.inDetail(), webReplyOpen });
 if ($('#workspace-reply')) $('#workspace-reply').onclick = () => { setPane('dashboard'); $('#prompt').focus(); };
@@ -195,7 +195,7 @@ const clean = text => /\{\s*"/.test(text) ? '' : (text || '').trim().replace(/^\
 function indexTasks() {
   state.tasks = optHome.merge(state.tasks);
   for (const t of state.tasks) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
-  readGuard.reconcile(state.tasks, state.now || Date.now());
+  readGuard.reconcile(state.tasks, Date.now());
   byId = new Map(state.tasks.map(t => [t.id, t])); sessions = groupSessions(state.tasks);
   for (const [tid, key] of answeredClarify) { const cur = byId.get(tid); if (!cur || cur.status !== 'needs' || clarifyKey(cur) !== key) answeredClarify.delete(tid); }
 }
@@ -211,7 +211,6 @@ const originLabel = t => {
   return '';
 };
 const originPill = t => { const o = originLabel(t); return o ? `<i class="badge">${esc(o)}</i>` : ''; };
-const badge = t => { const ttl = sessionTitle(t).toLowerCase(); return `<i class="pill">${esc(harness(t))}</i>${originPill(t)}${t.device ? `<i class="badge">${esc(t.device)}</i>` : ''}${t.project && t.project.toLowerCase() !== ttl ? `<i class="badge">${esc(t.project)}</i>` : ''}`; };
 const metaLine = t => { const ttl = sessionTitle(t).toLowerCase(); return [harness(t), originLabel(t), t.device || '', t.project && t.project.toLowerCase() !== ttl ? t.project : ''].filter(Boolean).join('  '); };
 let viewingOrchestrator = false;
 function openOrchestrator() { viewingOrchestrator = true; go('chat', 0, 'chat'); }
@@ -295,7 +294,7 @@ function renderTop() {
   $('#open-folder').onclick = () => { $('#s-folder').value = folder; go('agents').then(() => { syncComposer(true); $('#prompt').focus(); }); };
   const focusT = focusedNeedTask(), decTask = activeDecision(), nt = needsText(focusT), isErr = isNeedsError(focusT), tErr = isNeedsError(t), providers = accountList.filter(a => a.signed_in);
   const coachRunning = Boolean(state.life_planner?.running);
-  $('#status').textContent = isCoach ? (coachRunning ? 'Updating' : 'Active') : (viewingOrchestrator ? 'Router & Monitor' : (t ? (t.status === 'needs' ? (tErr ? 'Needs attention' : (t.has_pending_approval ? 'Approval' : (t.clarify?.options?.length ? 'Choose' : 'Waiting'))) : STATUS[t.status] || '') : '')); $('#status').className = `pill ${isCoach ? (coachRunning ? 'working' : 'done') : (viewingOrchestrator ? 'done' : (t?.status || ''))}${tErr ? ' err' : ''}`;
+  $('#status').textContent = isCoach ? (coachRunning ? 'Updating' : 'Active') : (viewingOrchestrator ? 'Router & Monitor' : (t ? (t.status === 'needs' ? (tErr ? 'Needs attention' : (t.has_pending_approval ? 'Approval' : (t.clarify?.options?.length ? 'Choose' : 'Waiting'))) : (t.status === 'done' ? '' : (STATUS[t.status] || ''))) : '')); $('#status').className = `pill ${isCoach ? (coachRunning ? 'working' : 'done') : (viewingOrchestrator ? 'done' : (t?.status || ''))}${tErr ? ' err' : ''}`;
   $('#drop').hidden = !t || t.status === 'dropped';
   $('#more').hidden = !chat;
   $('#search').hidden = !!(chat || viewingOrchestrator);
@@ -308,7 +307,7 @@ function renderTop() {
   need.classList.toggle('err', !inlineDec && isErr); need.classList.toggle('compact-choice', inlineDec && Boolean(chipHtml));
   if (!need.hidden) {
     const rawHtml = inlineDec ? chipHtml : (decision ? decisionHtml(decTask, choice?.index, esc) : p === 'dashboard' && !isErr && focusT?.need ? `<strong>${esc(focusT.clarify?.question || focusT.need)}</strong>` : clarifyNeedsHtml(focusT, nt, esc, providers, p !== 'dashboard'));
-    const html = (!inlineDec && decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:12.5px;font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
+    const html = (!inlineDec && decision && p === 'dashboard' && hasCanvas(t) && !openPanelTaskId) ? `<details class="ws-need-pill"><summary style="cursor:pointer;font-size:var(--t-meta);font-weight:500">${esc(decTask.clarify?.question || decTask.need || 'Options')} — click to choose</summary><div style="margin-top:8px">${rawHtml}</div></details>` : rawHtml;
     if (need.innerHTML !== html) need.innerHTML = html;
   }
   const replyInWorkspace = view === 'chat' && p !== 'dashboard' && focusT?.status === 'needs' && !isErr && !pendingApr && !answeredPlain;
@@ -370,7 +369,7 @@ function onApprovalEditInput(el) {
     body: box.querySelector('.ap-edit-body')?.value ?? '',
   });
   const approveBtn = box.querySelector('.ap-approve-btn');
-  if (approveBtn) approveBtn.textContent = 'Approve edited';
+  if (approveBtn) approveBtn.textContent = 'Allow edited';
 }
 const approvals = list => approvalsHtml(list, { openApprovalComments, openApprovalEdits, approvalDraftEdits, cleanApprovalSummary, canAlwaysAllow, esc });
 function renderBar() {
@@ -467,12 +466,12 @@ function message(r, sources) {
       const quoted = extractOwnerQuote(p);
       if (quoted !== null) {
         const prev = quoteMiddleEllipsis(quoted);
-        return `<button type="button" data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)" title="Click to view full quote" style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(235,184,82,.42);background:rgba(235,184,82,.16);color:var(--fg);font:12px/1.4 Inter,sans-serif;cursor:pointer;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.92">${esc(prev || 'Quote')}</span></button>`;
+        return `<button type="button" data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)" title="Click to view full quote" style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(91,155,248,.42);background:var(--honey-surface);color:var(--fg);font:var(--t-meta)/1.4 var(--sans);cursor:pointer;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.92">${esc(prev || 'Quote')}</span></button>`;
       }
       return `<div>${esc(p)}</div>`;
     }).join('');
     const ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Delivering…</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
-    return `<div class="msg me" style="flex-direction:column;align-items:flex-end;gap:3px"><div>${parts}</div>${(ts || dlv) ? `<div style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--faint);padding-right:6px">${dlv}${ts ? `<time>${esc(ts)}</time>` : ''}</div>` : ''}</div>`;
+    return `<div class="msg me" style="flex-direction:column;align-items:flex-end;gap:3px"><div>${parts}</div>${(ts || dlv) ? `<div style="display:flex;align-items:center;gap:6px;font-size:var(--t-meta);color:var(--faint);padding-right:6px">${dlv}${ts ? `<time>${esc(ts)}</time>` : ''}</div>` : ''}</div>`;
   }
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Waiting</span>' : '';
   if (!chat && r.task_id) {
@@ -522,7 +521,7 @@ function renderChat(stick) {
   if (waiting) html += '<div class="typing"><i></i><i></i><i></i></div>';
   if (!list.length && !waiting && !older) {
     const st = chat ? STATUS[status] : '';
-    html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:13.5px">${esc(st)}</div>` : ''}</div></div>`;
+    html = `<div class="empty"><div><img src="icon.png" alt="">${st ? `<div style="margin-top:10px;font-size:var(--t-body)">${esc(st)}</div>` : ''}</div></div>`;
   }
   lastActivity = { key, sources };
   if (html === viewSig) return;
@@ -768,7 +767,7 @@ let openPanelTaskId = 0;
 const pinnedVisibleReplies = new Set();
 const taskOutcomes = new Map(), taskOutcomeLoading = new Set(), taskOutcomeErrors = new Set();
 const keepUnreadTasks = new Set();
-function toggleSubRail(open) { if (!open) openPanelTaskId = 0; subRailOpen = open; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
+function toggleSubRail(open) { subRailOpen = open; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
 function setSubRailTab(tab) { if (tab !== 'tasks') openPanelTaskId = 0; subRailTab = tab; renderTop(); renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash(); }
 function toggleWebReply(open) { webReplyOpen = typeof open === 'boolean' ? open : !webReplyOpen; $('#scroll')?.classList.toggle('ws-reply-open', webReplyOpen); renderTop(); renderObjectiveDash(); }
 function fetchPanelTaskOutcome(id, force = false, retryCount = 0) {
@@ -825,7 +824,8 @@ const setTaskRailFilter = f => { taskRailFilter = f === 'unread' ? 'unread' : 'a
 const readLastPanelTasks = () => { try { return JSON.parse(localStorage.getItem('hive.last_panel_task') || '{}') || {}; } catch { return {}; } };
 const saveLastPanelTask = (s, t) => { if (!s || !t) return; const m = readLastPanelTasks(); m[String(s)] = Number(t); try { localStorage.setItem('hive.last_panel_task', JSON.stringify(m)); } catch {} };
 function openPanelTask(id) {
-  const num = Number(id) || 0;
+  const num = Number(id) || 0, prevId = openPanelTaskId;
+  if (prevId && prevId !== num) { const prev = byId.get(prevId); if (shouldAutoMarkReadOnLeave(prev, keepUnreadTasks)) setPanelTaskReviewed(prevId, true); }
   openPanelTaskId = num; openSub = null; if (num) fx.openDetail('task');
   if (num) {
     keepUnreadTasks.delete(num); saveLastPanelTask(chat, num); if (pane() === 'chat') panes[chat] = 'dashboard'; if (window.innerWidth <= 960) subRailOpen = false;
@@ -849,11 +849,12 @@ const closePanelTask = () => { openPanelTaskId = 0; renderTop(); renderSubRail()
 function toggleKeepUnreadTask(id) { const num = Number(id), item = byId.get(num); if (!item) return; if (isPanelTaskUnread(item)) { keepUnreadTasks.delete(num); setPanelTaskReviewed(num, true); } else { keepUnreadTasks.add(num); setPanelTaskReviewed(num, false); } }
 const openHiveTarget = target => resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab: t => { settingsTab = t; }, setVaultExpanded: v => { vaultExpanded = v; }, setKbTab: tab => { kbSubTab = tab; dataTab = 'kb_view'; viewSig = null; } });
 async function setPanelTaskReviewed(id, reviewed) {
-  const num = Number(id), item = byId.get(num);
-  if (item) { if (reviewed) readGuard.markRead(item, state.now || Date.now()); else readGuard.markUnread(item); }
+  const num = Number(id), item = byId.get(num), wall = Date.now(), tok = item ? (reviewed ? readGuard.markRead(item, wall, state.now || 0) : readGuard.markUnread(item, wall)) : 0;
   renderSubRail(); if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash();
-  try { await api(`/api/tasks/${num}/review`, { reviewed: !!reviewed }, 'POST', { idempotent: true }); }
-  catch (e) { readGuard.clear(num); note(e.message); await tick(); }
+  try {
+    const res = await api(`/api/tasks/${num}/review`, { reviewed: !!reviewed }, 'POST', { idempotent: true });
+    if (reviewed && res?.reviewed_at) { readGuard.confirmRead(num, res.reviewed_at, tok); const cur = byId.get(num); if (cur && cur.reviewed_at > 0) cur.reviewed_at = Math.max(cur.reviewed_at, Number(res.reviewed_at)); }
+  } catch (e) { readGuard.clear(num, tok); note(e.message); await tick(); }
 }
 function renderSubRail() {
   const rail = $('#sub-rail'), reopen = $('#sub-rail-reopen'), t = task(), rawTasks = t ? panelTasksFor(t) : [];
@@ -918,13 +919,14 @@ function toggleWebPoint(force) {
 }
 function renderObjectiveDash() {
   const t = task();
-  if (!t) { renderSubRail(); return paint('<div class="empty">Loading workspace…</div>'); }
+  if (!t) { renderSubRail(); return paint('<div class="ws-skel" aria-busy="true" aria-label="Loading workspace"><div class="ws-skel-head"></div><div class="ws-skel-card"></div></div>'); }
   const pTasks = sortPanelTasks(panelTasksFor(t));
   if (!fx.isFocus() && !openPanelTaskId && pTasks.length && !hasCanvas(t)) {
     const saved = Number(readLastPanelTasks()[String(chat)] || 0);
     openPanelTaskId = pTasks.some(x => Number(x.id) === saved) ? saved : Number(pTasks[0].id);
     saveLastPanelTask(chat, openPanelTaskId);
     const autoItem = byId.get(openPanelTaskId); if (autoItem && isPanelTaskUnread(autoItem)) setPanelTaskReviewed(openPanelTaskId, true);
+    renderTop();
   }
   renderSubRail();
   const decT = activeDecision(), decChoice = currentChoice(decT), decIdx = decChoice?.index ?? null;
@@ -1342,6 +1344,7 @@ $('#ask').onsubmit = e => {
       if (isCoachSubmit) { await api('/api/life/action', { kind: 'coach_turn', instruction: text }, 'POST', { idempotent: true }); flashSent('Sent ✓'); refreshPlanner(); await tick(); return; }
       if (!target && (folder || view === 'agents')) { const s = await api('/api/sessions', { prompt: text, project: '', folder, node: webNode, client_msg_id: clientMsgId, ...context }, 'POST', { idempotent: true }); const linked = optTask ? optHome.link(optTask.id, s) : s; $('#s-folder').value = ''; state.tasks = state.tasks.filter(t => t.id !== optTask?.id && t.id !== s.id); state.tasks.unshift(linked || s); indexTasks(); return go('chat', s.id); }
       if (option) await api(`/api/tasks/${answeredId || target}/clarify`, {option_index:picked.index,choice:option.label,detail:option.detail || '',note:text,client_msg_id:clientMsgId}, 'POST', { idempotent: true });
+      else if (answeredId && !wantQueue && !replyTargets.length) await api(`/api/tasks/${answeredId}/clarify`, {choice:text,note:'',client_msg_id:clientMsgId}, 'POST', { idempotent: true });
       else if (target) {
         const fus = [...replyTargets], fuId = fus[0]?.id || 0, prefix = fus.map(x => `> Follow up on “${x.title}”`).join('\n');
         const msgText = fus.length && !text.includes('Follow up on ') ? `${prefix}\n\n${text}` : text;

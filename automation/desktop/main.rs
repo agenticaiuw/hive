@@ -224,14 +224,30 @@ fn main() {
         Some("doctor") => println!("{}", status::doctor_json()),
         Some("wait-inbox") => {
             let mut sids: Vec<String> = args.iter().skip(1).filter(|s| !s.starts_with('-') && !s.chars().all(|c| c.is_ascii_digit())).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            if let Ok(ov) = std::env::var("HIVE_SESSION_OVERRIDE") { if !ov.trim().is_empty() && !sids.iter().any(|x| x == ov.trim()) { sids.push(ov.trim().into()); } }
+            let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok()
+                .map(|v| { let t = v.trim(); t.split_once(':').map(|(_, r)| r).unwrap_or(t).trim().to_string() })
+                .filter(|s| !s.is_empty());
+            if let Some(ref parent) = ov { if !sids.iter().any(|x| x == parent) { sids.push(parent.clone()); } }
             if sids.is_empty() { fail("usage: hive wait-inbox <session-id> [alias-id...] [--timeout <secs>]".into()); }
             let timeout = args.windows(2).find(|w| w[0] == "--timeout").and_then(|w| w[1].parse::<u64>().ok()).unwrap_or(1200).clamp(1, 3600);
+            let (primary, lease_sid, lease_rt) = match &ov {
+                Some(parent) => (false, parent.clone(), sids[0].clone()),
+                None => (true, sids[0].clone(), sids[0].clone()),
+            };
+            let hb_url = format!("/api/inbox?session={}&runtime={}&primary={}&peek=1", harness::urlencode(&lease_sid), harness::urlencode(&lease_rt), u8::from(primary));
             let dirty = hive_protocol::conf_path("inbox-dirty");
             let _guards = write_wait_inbox_pids(&sids);
-            match wait_for_inbox_dirty_any(&dirty, &sids, timeout) {
-                Some((sid, ts)) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
-                None => println!("HIVE_INBOX_TIMEOUT:{}", sids[0]),
+            match wait_for_inbox_dirty_with_heartbeat(&dirty, &sids, timeout, 45, || {
+                match mcp::call("GET", &hb_url, None, 5) {
+                    Ok(v) if !primary && v["coordinator_conflict"] == true => WaitHeartbeat::Conflict,
+                    Ok(v) if v["messages"].as_array().is_some_and(|m| !m.is_empty()) => WaitHeartbeat::Messages,
+                    _ => WaitHeartbeat::Continue,
+                }
+            }) {
+                WaitOutcome::Dirty(sid, ts) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
+                WaitOutcome::Messages => println!("HIVE_INBOX_NEW:{lease_sid} 0"),
+                WaitOutcome::Conflict => println!("HIVE_INBOX_CONFLICT:{lease_sid}"),
+                WaitOutcome::Timeout => println!("HIVE_INBOX_TIMEOUT:{}", sids[0]),
             }
         }
         Some("local-start") => match local::start_headless() { Ok(c) => println!("{}", serde_json::json!({"ok":true,"server":c.server})), Err(e) => fail(e) },
@@ -1337,10 +1353,19 @@ mod instance_tests {
         });
         assert_eq!(super::wait_for_inbox_dirty_any(&path, &["sess-a".into(), "sess-b".into()], 3), Some(("sess-b".into(), 1005)));
         t.join().unwrap();
+        let mut hb_calls = 0usize;
+        let conflict = super::wait_for_inbox_dirty_with_heartbeat(&path, &["sess-a".into()], 3, 1, || { hb_calls += 1; super::WaitHeartbeat::Conflict });
+        assert_eq!((conflict, hb_calls), (super::WaitOutcome::Conflict, 1));
+        let msgs = super::wait_for_inbox_dirty_with_heartbeat(&path, &["sess-a".into()], 3, 1, || super::WaitHeartbeat::Messages);
+        assert_eq!(msgs, super::WaitOutcome::Messages);
         let _ = std::fs::remove_file(&path);
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WaitHeartbeat { Continue, Messages, Conflict }
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome { Dirty(String, i64), Messages, Conflict, Timeout }
 struct PidFileGuard(Vec<std::path::PathBuf>);
 impl Drop for PidFileGuard { fn drop(&mut self) { for p in &self.0 { let _ = std::fs::remove_file(p); } } }
 fn write_wait_inbox_pids(sids: &[String]) -> PidFileGuard {
@@ -1355,12 +1380,29 @@ fn write_wait_inbox_pids(sids: &[String]) -> PidFileGuard {
 fn read_inbox_dirty_ts(path: &std::path::Path, sid: &str) -> i64 {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v.get(sid).and_then(|x| x.as_i64())).unwrap_or(0)
 }
+#[cfg(test)]
 fn wait_for_inbox_dirty_any(path: &std::path::Path, sids: &[String], timeout_secs: u64) -> Option<(String, i64)> {
+    match wait_for_inbox_dirty_with_heartbeat(path, sids, timeout_secs, 45, || WaitHeartbeat::Continue) {
+        WaitOutcome::Dirty(sid, ts) => Some((sid, ts)),
+        _ => None,
+    }
+}
+fn wait_for_inbox_dirty_with_heartbeat(path: &std::path::Path, sids: &[String], timeout_secs: u64, hb_secs: u64, mut on_hb: impl FnMut() -> WaitHeartbeat) -> WaitOutcome {
     let bases: Vec<(String, i64)> = sids.iter().map(|s| (s.clone(), read_inbox_dirty_ts(path, s))).collect();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let hb_every = std::time::Duration::from_secs(hb_secs.max(1));
+    let mut next_hb = std::time::Instant::now();
     while std::time::Instant::now() < deadline {
-        for (sid, base) in &bases { let cur = read_inbox_dirty_ts(path, sid); if cur > *base { return Some((sid.clone(), cur)); } }
+        for (sid, base) in &bases { let cur = read_inbox_dirty_ts(path, sid); if cur > *base { return WaitOutcome::Dirty(sid.clone(), cur); } }
+        if std::time::Instant::now() >= next_hb {
+            match on_hb() {
+                WaitHeartbeat::Conflict => return WaitOutcome::Conflict,
+                WaitHeartbeat::Messages => return WaitOutcome::Messages,
+                WaitHeartbeat::Continue => {}
+            }
+            next_hb = std::time::Instant::now() + hb_every;
+        }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    None
+    WaitOutcome::Timeout
 }

@@ -126,17 +126,32 @@ enum AntigravityBridge {
         }
     }
     static func titlesMatchAny(windowTitle: String, candidates: [String]) -> Bool { candidates.contains { titlesMatch(windowTitle: windowTitle, expected: $0) } }
+    static func hasLiveWaitInbox(session sid: String, configDir: String = (NSHomeDirectory() as NSString).appendingPathComponent(".config/hive")) -> Bool {
+        let safe = String(sid.trimmingCharacters(in: .whitespacesAndNewlines).filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(64))
+        guard !safe.isEmpty else { return false }
+        let pidPath = (configDir as NSString).appendingPathComponent("wait-inbox-\(safe).pid")
+        guard let raw = try? String(contentsOfFile: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let pid = pid_t(raw), pid > 1 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
     private static func hasOnScreenWindow(pid: pid_t) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-        return list.contains { w in
-            guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0, let b = w[kCGWindowBounds as String] as? [String: Any] else { return false }
-            return ((b["Width"] as? NSNumber)?.doubleValue ?? 0) >= 200 && ((b["Height"] as? NSNumber)?.doubleValue ?? 0) >= 150
+        let check: (CGWindowListOption) -> Bool = { opts in
+            guard let list = CGWindowListCopyWindowInfo([opts, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+            return list.contains { w in
+                guard (w[kCGWindowOwnerPID as String] as? Int32) == pid, ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0, let b = w[kCGWindowBounds as String] as? [String: Any] else { return false }
+                return ((b["Width"] as? NSNumber)?.doubleValue ?? 0) >= 200 && ((b["Height"] as? NSNumber)?.doubleValue ?? 0) >= 150
+            }
         }
+        return check(.optionOnScreenOnly) || check(.optionAll)
     }
     static func deliverPrompt(agentName: String, text: String, fallbackTitles: [String] = []) -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let sid = desktopSessionId(from: agentName) else { return false }
+        if hasLiveWaitInbox(session: sid) {
+            markInboxDirty(agentName: agentName)
+            return false
+        }
         let cands = candidateTitles(for: sid, fallbackTitles: fallbackTitles)
-        guard !cands.isEmpty, AXIsProcessTrusted(), let agy = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first(where: { !$0.isTerminated }), hasOnScreenWindow(pid: agy.processIdentifier) else { return false }
+        guard !cands.isEmpty, AXIsProcessTrusted(), let agy = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.antigravity").first(where: { !$0.isTerminated && !$0.isHidden }), hasOnScreenWindow(pid: agy.processIdentifier) else { return false }
         let appEl = AXUIElementCreateApplication(agy.processIdentifier)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         let matchWin = { allWindows(appEl).first(where: { windowMatches($0, candidates: cands) }) }

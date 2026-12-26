@@ -925,23 +925,22 @@ extension IdeStore {
     func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
     func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {
         if reviewed && t.status == "working" { return }
-        let prevVal = t.reviewedAt
-        let wall = Int64(Date().timeIntervalSince1970 * 1000)
+        let prevVal = t.reviewedAt, wall = Int64(Date().timeIntervalSince1970 * 1000)
         if reviewed {
-            let nextVal: Int64 = max(t.updated, max(now, max(wall, 1)))
-            optimisticUnreadAt.removeValue(forKey: t.id)
-            optimisticReadAt[t.id] = (nextVal, wall)
-            if let idx = tasks.firstIndex(where: { $0.id == t.id }) {
-                tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0
-            }
-        } else {
-            recordOptimisticUnread(t.id, nowMs: wall)
-        }
+            let srvBase = max(t.updated, now), nextVal: Int64 = srvBase > 0 ? srvBase : max(wall, 1)
+            optimisticUnreadAt.removeValue(forKey: t.id); optimisticReadAt[t.id] = (nextVal, wall)
+            if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0 }
+        } else { recordOptimisticUnread(t.id, nowMs: wall) }
         Task {
             let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true, silent: silent) as? [String: Any]
-            if r?["ok"] as? Bool != true {
-                if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
-                if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
+            if r?["ok"] as? Bool == true {
+                if reviewed, let rv = (r?["reviewed_at"] as? NSNumber)?.int64Value, rv > 0, optimisticReadAt[t.id]?.at == wall { optimisticReadAt[t.id] = (max(optimisticReadAt[t.id]?.ts ?? 0, rv), wall) }
+            } else {
+                let stale = reviewed ? (optimisticReadAt[t.id]?.at != wall) : (optimisticUnreadAt[t.id] != wall)
+                if !stale {
+                    if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
+                    if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
+                }
                 if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
             }
             refreshState()

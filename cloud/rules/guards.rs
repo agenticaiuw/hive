@@ -355,20 +355,7 @@ pub fn classify_ui_publish_action(label: &str, role: &str, context: &str) -> Opt
         None
     };
     let verb = matched_action?;
-    let where_str = extract_ui_context_site(context);
-    if where_str.is_empty() {
-        Some(format!("{verb}: click \"{clean}\""))
-    } else {
-        Some(format!("{verb} on {where_str}: click \"{clean}\""))
-    }
-}
-
-fn extract_ui_context_site(context: &str) -> String {
-    let c = context.trim();
-    if let Some(after) = c.strip_prefix("https://").or_else(|| c.strip_prefix("http://")) {
-        return after.split('/').next().unwrap_or("").trim_start_matches("www.").to_string();
-    }
-    crate::short(c, 48)
+    Some(super::outbound::title_for_ui_action(verb, &clean, context))
 }
 
 pub fn classify_browser_js_publish(code: &str, context: &str) -> Option<String> {
@@ -401,12 +388,7 @@ pub fn classify_browser_js_publish(code: &str, context: &str) -> Option<String> 
             .iter()
             .any(|k| low.contains(k));
     if has_mutation_fetch || has_publish_click {
-        let site = extract_ui_context_site(context);
-        return Some(if site.is_empty() {
-            "Publish or send via page script".into()
-        } else {
-            format!("Publish or send on {site} via page script")
-        });
+        return Some(super::outbound::title_for_js_action(code, context));
     }
     None
 }

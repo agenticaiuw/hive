@@ -9,6 +9,12 @@ enum Ink {
     static let text = Color(hex: 0xF3F4F6), muted = Color(hex: 0x9CA3AF), faint = Color(hex: 0x6B7280), line = Color(hex: 0x23262F), strong = Color(hex: 0x353A47)
     static let honey = Color(hex: 0x5B9BF8), onHoney = Color(hex: 0x07101E), honeyBg = Color(hex: 0x132036), link = Color(hex: 0x8AB8FF)
     static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B)
+    // Shared 4-step Inter type scale (matches product-design/tokens.json): 12 / 13.5 / 15 / 19.
+    static let metaFont = inter(12), bodyFont = inter(13.5), subheadFont = inter(15, .semibold), titleFont = inter(19, .semibold)
+    static func metaFont(_ weight: Font.Weight = .regular) -> Font { inter(12, weight) }
+    static func bodyFont(_ weight: Font.Weight = .regular) -> Font { inter(13.5, weight) }
+    static func subheadFont(_ weight: Font.Weight = .semibold) -> Font { inter(15, weight) }
+    static func titleFont(_ weight: Font.Weight = .semibold) -> Font { inter(19, weight) }
 }
 func inter(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
     let name: String = switch weight {
@@ -44,7 +50,7 @@ private struct NativeSpinner: NSViewRepresentable {
 struct Tag: View {
     let text: String
     var color = Ink.muted, fill = Ink.hover
-    var body: some View { Text(text).font(inter(11.5, .semibold)).foregroundStyle(color).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: Capsule()) }
+    var body: some View { Text(text).font(Ink.metaFont(.semibold)).foregroundStyle(color).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 3).background(fill, in: Capsule()) }
 }
 
 struct SessionBadge: View {
@@ -71,8 +77,8 @@ struct FilterField: View {
     @Binding var text: String
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").font(.system(size: 11.5)).foregroundStyle(Ink.faint)
-            TextField(prompt, text: $text).textFieldStyle(.plain).font(inter(13))
+            Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(Ink.faint)
+            TextField(prompt, text: $text).textFieldStyle(.plain).font(Ink.bodyFont)
             if !text.isEmpty {
                 Button { text = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain())
             }
@@ -106,7 +112,7 @@ struct HandPlain: ButtonStyle {
 struct Pill: ButtonStyle {
     var primary = false
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(inter(13, .semibold)).foregroundStyle(primary ? Ink.onHoney : Ink.text).padding(.horizontal, 14).frame(height: 30)
+        configuration.label.font(Ink.bodyFont(.semibold)).foregroundStyle(primary ? Ink.onHoney : Ink.text).padding(.horizontal, 14).frame(height: 30)
             .background(Capsule().fill(primary ? Ink.honey : Ink.card).padding(primary ? 0 : 1)).background(Ink.strong, in: Capsule())
             .opacity(configuration.isPressed ? 0.75 : 1).contentShape(Capsule()).handCursor()
     }
@@ -127,7 +133,7 @@ struct IconButton: View {
 
 struct Badge: View {
     let count: Int
-    var body: some View { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
+    var body: some View { Text("\(count)").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule()) }
 }
 
 struct SectionLabel: View {
@@ -135,7 +141,7 @@ struct SectionLabel: View {
     var count = 0
     var body: some View {
         HStack(spacing: 6) {
-            Text(text).font(inter(12, .semibold)).foregroundStyle(Ink.faint)
+            Text(text).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint)
             if count > 0 { Badge(count: count) }
         }.padding(.horizontal, 10).padding(.top, 16).padding(.bottom, 5)
     }
@@ -144,9 +150,9 @@ struct SectionLabel: View {
 func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping () -> Void) -> some View {
     Button(action: action) {
         HStack(spacing: 6) {
-            Text(title).font(inter(12.5, active ? .semibold : .medium)).lineLimit(1)
+            Text(title).font(Ink.metaFont(.medium)).lineLimit(1)
             if count > 0 {
-                Text("\(count)").font(inter(11)).foregroundStyle(active ? Ink.text : Ink.faint)
+                Text("\(count)").font(Ink.metaFont).foregroundStyle(active ? Ink.text : Ink.faint)
                     .padding(.horizontal, 6).padding(.vertical, 1).background(Ink.hover, in: Capsule())
             }
         }
@@ -162,8 +168,8 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
 func tabButton(_ title: String, on: Bool, count: Int = 0, urgent: Bool = false, tap: @escaping () -> Void) -> some View {
     Button(action: tap) {
         HStack(spacing: 5) {
-            Text(title).font(inter(13, on ? .semibold : .regular)).foregroundStyle(on ? Ink.text : Ink.muted)
-            if count > 0 { Text("\(count)").font(inter(11, .semibold)).foregroundStyle(urgent ? Ink.honey : Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(urgent ? Ink.honeyBg : Ink.hover, in: Capsule()) }
+            Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted)
+            if count > 0 { Text("\(count)").font(Ink.metaFont(.semibold)).foregroundStyle(urgent ? Ink.honey : Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(urgent ? Ink.honeyBg : Ink.hover, in: Capsule()) }
         }.padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
     }.buttonStyle(HandPlain())
 }
@@ -182,17 +188,19 @@ struct Field: View {
     var submit: () -> Void = {}
     @FocusState private var focus: Bool
     var body: some View {
-        TextField(prompt, text: $text).textFieldStyle(.plain).font(inter(14)).focused($focus).onSubmit(submit).padding(.horizontal, 13).frame(height: 38)
+        TextField(prompt, text: $text).textFieldStyle(.plain).font(Ink.bodyFont).focused($focus).onSubmit(submit).padding(.horizontal, 13).frame(height: 38)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(focus ? Ink.honey : Ink.strong))
     }
 }
 struct TaskStatus: View {
     let t: TaskItem
     var body: some View {
-        let isErr = t.status == "needs" && t.effectiveNeedsIsError
-        Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.hasPendingApproval ? "Approval" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose"))) : t.status.capitalized,
-            color: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honey : isErr ? Ink.alert : Ink.muted,
-            fill: (t.status == "working" || (t.status == "needs" && !isErr)) ? Ink.honeyBg : isErr ? Ink.alertBg : Ink.hover).fixedSize()
+        if t.status == "needs" || t.status == "working" {
+            let isErr = t.status == "needs" && t.effectiveNeedsIsError
+            Tag(text: t.status == "needs" ? (isErr ? "Needs attention" : (t.hasPendingApproval ? "Approval" : (t.clarifyOptions.isEmpty ? "Waiting" : "Choose"))) : "Working",
+                color: isErr ? Ink.alert : Ink.honey,
+                fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize()
+        }
     }
 }
 /// Marker protocol for the active dictation pill so Escape overlay-priority checks never treat the pill itself as an overlay above dictation.
@@ -300,7 +308,7 @@ struct PageColumn<Content: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: maxWidth, alignment: .leading).padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 30).frame(maxWidth: .infinity)
-        }
+        }.scrollIndicators(.never)
     }
 }
 struct DarkPopoverRow: View {
@@ -311,13 +319,13 @@ struct DarkPopoverRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 if !icon.isEmpty {
-                    Image(systemName: icon).font(.system(size: 11.5, weight: .medium))
+                    Image(systemName: icon).font(.system(size: 12, weight: .medium))
                         .foregroundStyle(destructive ? Ink.alert : (selected ? Ink.honey : Ink.muted)).frame(width: 14)
                 } else {
                     Image(systemName: selected ? "checkmark" : "")
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey).frame(width: 14)
                 }
-                Text(title).font(inter(12.5, selected ? .semibold : .regular))
+                Text(title).font(Ink.metaFont(.medium))
                     .foregroundStyle(disabled ? Ink.faint : (destructive ? Ink.alert : (selected ? Ink.text : Ink.muted))).lineLimit(1)
                 Spacer(minLength: 6)
             }
@@ -375,7 +383,7 @@ struct SpecialistsFooter: View {
             VStack(alignment: .leading, spacing: 0) {
                 Hair()
                 Button { open.toggle() } label: {
-                    HStack(spacing: 12) { Text(summary.isEmpty ? "\(s.specialists.count) available" : summary).font(inter(12.5)).foregroundStyle(Ink.faint); Spacer(); HStack(spacing: 5) { Text("Specialists").font(inter(12.5, .medium)).foregroundStyle(Ink.muted); Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted) } }.padding(.vertical, 12).contentShape(Rectangle())
+                    HStack(spacing: 12) { Text(summary.isEmpty ? "\(s.specialists.count) available" : summary).font(Ink.metaFont).foregroundStyle(Ink.faint); Spacer(); HStack(spacing: 5) { Text("Specialists").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted) } }.padding(.vertical, 12).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
                 if open {
                     Card {
@@ -386,11 +394,11 @@ struct SpecialistsFooter: View {
                                 HStack(spacing: 8) {
                                     Button { s.summonSpecialist(sp) } label: {
                                         HStack(spacing: 10) {
-                                            VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sp.title).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1); Tag(text: active ? "Active" : "Dormant", color: active ? Ink.honey : Ink.muted, fill: active ? Ink.honeyBg : Ink.hover).fixedSize() }; if !sub.isEmpty { Text(sub).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1) } }; Spacer(minLength: 6)
-                                            if sp.lastUsedAt > 0 { Text(IdeStore.ago(s.now, sp.lastUsedAt)).font(inter(11.5)).foregroundStyle(Ink.faint).fixedSize() }
+                                            VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sp.title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1); if !active { Tag(text: "Dormant", color: Ink.muted, fill: Ink.hover).fixedSize() } }; if !sub.isEmpty { Text(sub).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) } }; Spacer(minLength: 6)
+                                            if sp.lastUsedAt > 0 { Text(IdeStore.ago(s.now, sp.lastUsedAt)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(HandPlain()).handCursor().help("Summon specialist")
-                                    OverflowMenuButton(help: "Specialist actions") { close in DarkPopoverRow(title: sp.taskId > 0 ? "Open session" : "Summon", icon: "sparkles") { close(); s.summonSpecialist(sp) }; if sp.id > 0 && active { DarkPopoverRow(title: "Mark dormant", icon: "moon") { close(); s.setSpecialistState(sp, status: "dormant") } }; if sp.id > 0 { Hair().padding(.vertical, 2); DarkPopoverRow(title: "Archive", icon: "archivebox", destructive: true) { close(); s.setSpecialistState(sp, status: "archived") } } }
+                                    OverflowMenuButton(help: "Specialist actions") { close in DarkPopoverRow(title: sp.taskId > 0 ? "Open session" : "Summon", icon: sp.taskId > 0 ? "arrow.up.right" : "play") { close(); s.summonSpecialist(sp) }; if sp.id > 0 && active { DarkPopoverRow(title: "Mark dormant", icon: "moon") { close(); s.setSpecialistState(sp, status: "dormant") } }; if sp.id > 0 { Hair().padding(.vertical, 2); DarkPopoverRow(title: "Archive", icon: "archivebox", destructive: true) { close(); s.setSpecialistState(sp, status: "archived") } } }
                                 }.padding(.horizontal, 12).padding(.vertical, 9).contextMenu { Button(sp.taskId > 0 ? "Open session" : "Summon") { s.summonSpecialist(sp) }; if sp.id > 0 && active { Button("Mark dormant") { s.setSpecialistState(sp, status: "dormant") } }; if sp.id > 0 { Divider(); Button("Archive", role: .destructive) { s.setSpecialistState(sp, status: "archived") } } }
                             }
                         }

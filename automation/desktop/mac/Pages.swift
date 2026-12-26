@@ -122,9 +122,9 @@ struct HomeComposer: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     IconButton(icon: "plus", help: "Attach images, files, or a folder inline", tap: pickAttachments)
                     VoiceMic(target: .composer)
-                    ChatEditor(text: $s.input, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fontSize: 14.5, onMarkedChange: { imeMarked = $0 }, submit: { submit($0) }, attach: { _ in focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
+                    ChatEditor(text: $s.input, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fontSize: 13.5, onMarkedChange: { imeMarked = $0 }, submit: { submit($0) }, attach: { _ in focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
                         .frame(height: expanded ? 48 : 26)
-                        .overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text("Ask or delegate anything…").font(inter(14.5)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
+                        .overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text("Ask or delegate anything…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
                     Button { _ = submit() } label: { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle()) }.buttonStyle(HandPlain()).disabled(blank).help("Send")
                 }
                 if expanded && (!inlineFolder.isEmpty || s.developerMode) {
@@ -132,19 +132,19 @@ struct HomeComposer: View {
                         if !inlineFolder.isEmpty { Button("Audit codebase") { s.selectedChat = nil; s.attachedPath = inlineFolder; s.selectedProject = folderSlug; s.runTarget = "local"; s.direct = true; s.page = .chat; s.loadAuditPlan() }.buttonStyle(Pill()) }
                         if s.developerMode {
                             Button { showModelPopover.toggle() } label: {
-                                HStack(spacing: 4) { Image(systemName: "slider.horizontal.3").font(.system(size: 11)); Text([s.currentProvider?.label ?? (s.provider.isEmpty ? "Provider" : s.provider.capitalized), s.activeModel].filter { !$0.isEmpty }.joined(separator: " ")).font(inter(12)) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule())
+                                HStack(spacing: 4) { Image(systemName: "slider.horizontal.3").font(.system(size: 11)); Text([s.currentProvider?.label ?? (s.provider.isEmpty ? "Provider" : s.provider.capitalized), s.activeModel].filter { !$0.isEmpty }.joined(separator: " ")).font(Ink.metaFont) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule())
                             }.buttonStyle(HandPlain()).fixedSize().handCursor()
                             .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("AI").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
+                                    Text("AI").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
                                     ForEach(choices) { p in DarkPopoverRow(title: p.label, selected: p.id == s.provider) { s.provider = p.id; showModelPopover = false } }
                                     Hair().padding(.vertical, 4)
-                                    Text("Model").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
+                                    Text("Model").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
                                     ForEach(s.modelChoices, id: \.self) { m in DarkPopoverRow(title: Composer.modelOptionLabel(m, defaultModel: s.defaultModel), selected: m == s.activeModel) { s.model = (m == s.defaultModel ? "" : m); showModelPopover = false } }
                                 }.padding(8).frame(minWidth: 220).background(Ink.card).preferredColorScheme(.dark)
                             }
                             Button { showEffortPopover.toggle() } label: {
-                                HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11)); Text(Composer.effortLabel(s.activeEffort)).font(inter(12)) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule())
+                                HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11)); Text(Composer.effortLabel(s.activeEffort)).font(Ink.metaFont) }.foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 24).background(Ink.hover, in: Capsule())
                             }.buttonStyle(HandPlain()).fixedSize().handCursor()
                             .popover(isPresented: $showEffortPopover, arrowEdge: .bottom) {
                                 VStack(alignment: .leading, spacing: 3) {
@@ -217,8 +217,8 @@ struct AgentsPage: View {
                 if !wake.enabled && !wakePromptDismissed {
                     HStack(spacing: 10) {
                         Image(systemName: "waveform").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.honey)
-                        Text("Say “Hive” hands-free to open Quick Bar from anywhere.")
-                            .font(inter(12.5)).foregroundStyle(Ink.text).lineLimit(2)
+                            Text("Say “Hive” hands-free to open Quick Bar from anywhere.")
+                                .font(Ink.metaFont).foregroundStyle(Ink.text).lineLimit(2)
                         Spacer(minLength: 6)
                         Button("Enable “Hive”") {
                             wakePromptDismissed = true
@@ -242,7 +242,7 @@ struct AgentsPage: View {
                     systemServices
                 }
                 if s.approvals.isEmpty && agents.isEmpty && s.alwaysOnAgents.isEmpty && s.specialists.isEmpty {
-                    Text("No active tasks").font(inter(14)).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
+                    Text("No active tasks").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.horizontal, 4).padding(.top, 14)
                 }
                 SpecialistsFooter(s: s)
                 digestFooter(scheduled: scheduled)
@@ -254,7 +254,7 @@ struct AgentsPage: View {
                 ModalBackdrop(onDismiss: { s.showAlwaysOnInspector = false }) {
                     VStack(spacing: 0) {
                         HStack(spacing: 10) {
-                            Text("Always-On Agents").font(inter(14.5, .semibold))
+                            Text("Always-On Agents").font(Ink.subheadFont)
                             Spacer()
                             Button("Done") { s.showAlwaysOnInspector = false }.buttonStyle(Pill())
                         }.padding(.horizontal, 16).padding(.vertical, 10).background(Ink.card)
@@ -292,13 +292,13 @@ struct AgentsPage: View {
                                 Circle().fill(live ? Ink.good : Ink.faint).frame(width: 7, height: 7).padding(.leading, 4)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
-                                        Text(a.name).font(inter(13, .medium)).foregroundStyle(Ink.text)
-                                        Tag(text: a.statusLabel, color: live ? Ink.good : Ink.muted, fill: live ? Ink.goodBg : Ink.hover).fixedSize()
+                                        Text(a.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                                        if !live { Tag(text: a.statusLabel, color: Ink.muted, fill: Ink.hover).fixedSize() }
                                         if a.openDecisions > 0 {
                                             Tag(text: "\(a.openDecisions) suggestion\(a.openDecisions == 1 ? "" : "s")", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
                                         }
                                     }
-                                    Text(meta).font(inter(11.5)).foregroundStyle(Ink.faint).lineLimit(1)
+                                    Text(meta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
                                 }
                                 Spacer(minLength: 6)
                                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
@@ -322,18 +322,18 @@ struct AgentsPage: View {
                     Image(systemName: "calendar").font(.system(size: 13.5)).foregroundStyle(Ink.muted)
                     if lp.running {
                         Spinner()
-                        Text("Life Coach is replying…").font(inter(13)).foregroundStyle(Ink.muted)
+                        Text("Life Coach is replying…").font(Ink.bodyFont).foregroundStyle(Ink.muted)
                         Spacer()
                         Button("Open") { s.openCoach() }.buttonStyle(Pill())
                     } else if !lp.lastError.isEmpty {
-                        Text("Plan update failed. Open Life Coach to retry.").font(inter(13, .medium))
+                        Text("Plan update failed. Open Life Coach to retry.").font(Ink.bodyFont(.medium))
                         Spacer()
                         Button("Open") { s.openCoach() }.buttonStyle(Pill())
                     } else if !pending.isEmpty {
                         let calN = pending.filter { $0.kind == "calendar" }.count, remN = pending.filter { $0.kind != "calendar" }.count
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
-                                Text("Schedule ready (\(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s"))").font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                Text("Schedule ready (\(calN) block\(calN == 1 ? "" : "s"), \(remN) reminder\(remN == 1 ? "" : "s"))").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                                 if showReply { Tag(text: "New reply", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                                 Spacer()
                             }.contentShape(Rectangle())
@@ -346,7 +346,7 @@ struct AgentsPage: View {
                         let calN = applied.filter { $0.kind == "calendar" }.count, remN = applied.filter { $0.kind != "calendar" }.count
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
-                                Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(inter(13, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                                Text("Synced \(calN) block\(calN == 1 ? "" : "s") & \(remN) reminder\(remN == 1 ? "" : "s")").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1)
                                 if showReply { Tag(text: "New reply", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                                 Spacer()
                             }.contentShape(Rectangle())
@@ -359,7 +359,7 @@ struct AgentsPage: View {
                     } else {
                         Button { s.openCoach("schedule") } label: {
                             HStack(spacing: 8) {
-                                Text(showReply ? "New message from Life Coach" : "Schedule & reminders").font(inter(13, showReply ? .medium : .regular)).foregroundStyle(showReply ? Ink.text : Ink.muted).lineLimit(1)
+                                Text(showReply ? "New message from Life Coach" : "Schedule & reminders").font(Ink.bodyFont(.medium)).foregroundStyle(showReply ? Ink.text : Ink.muted).lineLimit(1)
                                 Spacer()
                                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                             }.contentShape(Rectangle())
@@ -368,7 +368,7 @@ struct AgentsPage: View {
                 }.padding(.horizontal, 14).padding(.vertical, 10)
                 if showReply && !lp.running && lp.lastError.isEmpty {
                     Button { s.openCoach("schedule") } label: {
-                        Text(replyPreview).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 38).padding(.trailing, 14).padding(.bottom, 10).contentShape(Rectangle())
+                        Text(replyPreview).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 38).padding(.trailing, 14).padding(.bottom, 10).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                 }
             } }
@@ -381,10 +381,10 @@ struct AgentsPage: View {
                 Hair()
                 Button { digest.toggle() } label: {
                     HStack(spacing: 12) {
-                        Text("\(scheduled.count) scheduled").font(inter(12.5)).foregroundStyle(Ink.faint)
+                        Text("\(scheduled.count) scheduled").font(Ink.metaFont).foregroundStyle(Ink.faint)
                         Spacer()
                         HStack(spacing: 5) {
-                            Text("Digest").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                            Text("Digest").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                             Image(systemName: digest ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
                         }
                     }.padding(.vertical, 12).contentShape(Rectangle())
@@ -399,12 +399,12 @@ struct AgentsPage: View {
         return HStack(spacing: 8) {
             Button { s.open(task: t.id) } label: {
                 HStack(spacing: 7) {
-                    SessionBadge(tag: s.sessionTag(for: t), size: 13).fixedSize()
-                    Text(t.displayTitle).font(inter(13, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                    SessionBadge(tag: s.sessionTag(for: t), size: 13.5).fixedSize()
+                    Text(t.displayTitle).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                     Tag(text: preview, color: Ink.honey, fill: Ink.honeyBg).fixedSize()
                     Spacer(minLength: 6)
                     OriginBadge(task: t).fixedSize()
-                    Text(IdeStore.ago(s.now, t.updated)).font(inter(11.5)).foregroundStyle(Ink.faint)
+                    Text(IdeStore.ago(s.now, t.updated)).font(Ink.metaFont).foregroundStyle(Ink.faint)
                 }.padding(.vertical, 6).frame(minHeight: 36).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).help(preview.isEmpty ? t.displayTitle : preview)
             OverflowMenuButton(help: "Session actions") { close in
@@ -458,17 +458,17 @@ struct AgentsPage: View {
                         if needs { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
                         if upNext { Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Ink.muted) }
                         SessionBadge(tag: s.sessionTag(for: t), size: 13.5).fixedSize()
-                        Text(heading).font(inter(13.5, .semibold)).foregroundStyle(Ink.text)
+                        Text(heading).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text)
                             .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         if upNext { Tag(text: "Up next", color: Ink.muted, fill: Ink.hover).fixedSize() }
                         Spacer(minLength: 6)
                         if unread > 0 { Tag(text: "\(unread) unread", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                        if count > 0 { Text(count == 1 ? "1 subagent" : "\(count) subagents").font(inter(12)).foregroundStyle(Ink.muted).fixedSize() }
+                        if count > 0 { Text(count == 1 ? "1 subagent" : "\(count) subagents").font(Ink.metaFont).foregroundStyle(Ink.muted).fixedSize() }
                         OriginBadge(task: t).fixedSize()
-                        Text(IdeStore.ago(s.now, latest)).font(inter(12)).foregroundStyle(Ink.muted).fixedSize()
+                        Text(IdeStore.ago(s.now, latest)).font(Ink.metaFont).foregroundStyle(Ink.muted).fixedSize()
                     }
                     if !context.isEmpty && context != heading {
-                        Text(context).font(inter(12.5)).foregroundStyle(Ink.muted)
+                        Text(context).font(Ink.metaFont).foregroundStyle(Ink.muted)
                             .lineLimit(needs ? 2 : 1).fixedSize(horizontal: false, vertical: true)
                             .padding(.leading, needs && !sess.pinned ? 13 : 0)
                     }
@@ -546,23 +546,23 @@ struct CoachPage: View {
                             ForEach(entries) { e in MessageView(e: e, source: "Life Coach", openTask: { s.open(task: $0) }, quoteText: quoteCoach).equatable().id(e.id) }
                             if s.lifePlanner.running {
                                 let q = s.lifePlanner.queuedCount
-                                HStack(spacing: 8) { Spinner(); Text(q > 0 ? "Life Coach is replying (\(q) queued)…" : "Life Coach is replying…").font(inter(12.5)).foregroundStyle(Ink.muted) }.padding(.vertical, 3)
+                                HStack(spacing: 8) { Spinner(); Text(q > 0 ? "Life Coach is replying (\(q) queued)…" : "Life Coach is replying…").font(Ink.metaFont).foregroundStyle(Ink.muted) }.padding(.vertical, 3)
                             } else if !s.lifePlanner.lastError.isEmpty {
                                 HStack(spacing: 8) {
-                                    Text(s.lifePlanner.lastError).font(inter(12.5)).foregroundStyle(Ink.alert).textSelection(.enabled)
+                                    Text(s.lifePlanner.lastError).font(Ink.metaFont).foregroundStyle(Ink.alert).textSelection(.enabled)
                                     Spacer(minLength: 8)
                                     Button("Retry") { Task { _ = await s.api("POST", "/api/life/action", body: ["kind": "planner_run", "horizon": "horizon"]); s.refreshState() } }.buttonStyle(Pill())
                                 }.padding(10).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
                             }
                             Color.clear.frame(height: 1).id("end")
                         }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
-                    }.defaultScrollAnchor(.bottom)
+                    }.scrollIndicators(.never).defaultScrollAnchor(.bottom)
                     .onAppear { s.markCoachReplySeen(); DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
                     .onChange(of: entries.last?.id) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
                     .onChange(of: s.lifePlanner.lastAt) { _, _ in s.markCoachReplySeen() }
                     .onChange(of: s.lifePlanner.running) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-                .overlay { if entries.isEmpty && !s.lifePlanner.running { VStack(spacing: 10) { Logo(size: 52); Text("No Life Coach messages yet.").font(inter(13)).foregroundStyle(Ink.faint) } } }
+                .overlay { if entries.isEmpty && !s.lifePlanner.running { VStack(spacing: 10) { Logo(size: 52); Text("No Life Coach messages yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint) } } }
             } else {
                 ZStack {
                     TaskDashboard(id: 0, version: s.lifeViewRev, loading: $loading, plannerFailed: { failed = true }).id(attempt)
@@ -588,8 +588,8 @@ struct EmbeddedSingleKBView: View {
             TaskDashboard(id: -1, version: version, customPath: "/api/knowledge/view?tab=\(tab)&chrome=single\(q)", loading: $loading, onFailed: { failed = $0 }).id("\(tab)-\(focus)-\(attempt)")
             if !failed.isEmpty {
                 VStack(spacing: 10) {
-                    Text("Couldn’t load view").font(inter(14, .semibold))
-                    Text(failed).font(inter(12)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 380)
+                    Text("Couldn’t load view").font(Ink.bodyFont(.semibold))
+                    Text(failed).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 380)
                     Button("Retry") { failed = ""; loading = true; attempt += 1 }.buttonStyle(Pill(primary: true))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
             } else if loading { Spinner() }
@@ -628,22 +628,22 @@ struct KnowledgePage: View {
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("Index My Life").font(inter(15, .semibold))
+                            Text("Index My Life").font(Ink.subheadFont)
                             Spacer()
                             Button { s.setIndexLifeContinuous(!syncOn) } label: {
                                 HStack(spacing: 5) {
                                     Circle().fill(syncOn ? Ink.good : Ink.faint).frame(width: 6, height: 6)
-                                    Text(syncOn ? "Continuous sync: On" : "Continuous sync: Off").font(inter(11.5, .medium)).foregroundStyle(syncOn ? Ink.text : Ink.muted)
+                                    Text(syncOn ? "Continuous sync: On" : "Continuous sync: Off").font(Ink.metaFont(.medium)).foregroundStyle(syncOn ? Ink.text : Ink.muted)
                                 }.padding(.horizontal, 9).frame(height: 24).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(syncOn ? Ink.good.opacity(0.45) : Ink.line))
                             }.buttonStyle(HandPlain()).handCursor()
                             Button { s.showIndexLife = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
                         }
                         HStack(spacing: 6) {
-                            Text("Exclude:").font(inter(12)).foregroundStyle(Ink.faint)
+                            Text("Exclude:").font(Ink.metaFont).foregroundStyle(Ink.faint)
                             ForEach(Self.learnExclusions, id: \.id) { ex in
                                 let off = learnExclude.contains(ex.id)
                                 Button { if off { learnExclude.remove(ex.id) } else { learnExclude.insert(ex.id) } } label: {
-                                    Text(ex.title).strikethrough(off).font(inter(12, off ? .semibold : .medium))
+                                    Text(ex.title).strikethrough(off).font(Ink.metaFont(.medium))
                                         .foregroundStyle(off ? Ink.alert : Ink.muted)
                                         .padding(.horizontal, 9).frame(height: 24)
                                         .background(off ? Ink.alertBg : Ink.bg, in: Capsule())
@@ -652,10 +652,10 @@ struct KnowledgePage: View {
                             }
                         }
                         TextField("Focus or extra exclusions…", text: $learnFocus)
-                            .textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32)
+                            .textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32)
                             .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         Text("Read-only. Account numbers, card numbers, and secrets are never stored.")
-                            .font(inter(11.5)).foregroundStyle(Ink.muted)
+                            .font(Ink.metaFont).foregroundStyle(Ink.muted)
                         HStack(spacing: 8) {
                             let pInfo = s.providers.first { $0.id == activeLearnProvider }
                             let mList = s.models[activeLearnProvider] ?? (activeLearnModel.isEmpty ? [] : [activeLearnModel])
@@ -667,20 +667,20 @@ struct KnowledgePage: View {
                             }.buttonStyle(Pill(primary: true))
                             if s.developerMode {
                                 Button { showLearnModelPop.toggle() } label: {
-                                    HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 11.5)); Text([pInfo?.label ?? activeLearnProvider.capitalized, activeLearnModel].filter { !$0.isEmpty }.joined(separator: " ")).font(inter(12)) }
+                                    HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 11.5)); Text([pInfo?.label ?? activeLearnProvider.capitalized, activeLearnModel].filter { !$0.isEmpty }.joined(separator: " ")).font(Ink.metaFont) }
                                         .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                                 }.buttonStyle(HandPlain()).fixedSize().handCursor()
                                 .popover(isPresented: $showLearnModelPop, arrowEdge: .bottom) {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text("AI").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
+                                        Text("AI").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
                                         ForEach(learnReadyProviders) { p in DarkPopoverRow(title: p.label, selected: p.id == activeLearnProvider) { learnProvider = p.id; learnModel = ""; showLearnModelPop = false } }
                                         Hair().padding(.vertical, 4)
-                                        Text("Model").font(inter(11, .semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
+                                        Text("Model").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
                                         ForEach(mList, id: \.self) { m in DarkPopoverRow(title: m, selected: m == activeLearnModel) { learnModel = m; showLearnModelPop = false } }
                                     }.padding(8).frame(minWidth: 220).background(Ink.card).preferredColorScheme(.dark)
                                 }
                                 Button { showLearnEffortPop.toggle() } label: {
-                                    HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(curEff)).font(inter(12)) }
+                                    HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(curEff)).font(Ink.metaFont) }
                                         .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                                 }.buttonStyle(HandPlain()).fixedSize().handCursor()
                                 .popover(isPresented: $showLearnEffortPop, arrowEdge: .bottom) {
@@ -698,8 +698,8 @@ struct KnowledgePage: View {
                 TaskDashboard(id: -1, version: s.lifeViewRev, loading: $lifeLoading, onFailed: { kbFailed = $0 }).id(kbAttempt)
                 if !kbFailed.isEmpty {
                     VStack(spacing: 12) {
-                        Text("Couldn’t load Knowledge Base").font(inter(15, .semibold)).foregroundStyle(Ink.text)
-                        Text(kbFailed).font(inter(12.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
+                        Text("Couldn’t load Knowledge Base").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                        Text(kbFailed).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                         Button("Retry") { kbFailed = ""; lifeLoading = true; kbAttempt += 1 }.buttonStyle(Pill(primary: true))
                     }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
                 } else if lifeLoading { Spinner() }
@@ -715,11 +715,11 @@ struct AppsPage: View {
     @State private var showGenMacApp = false; @State private var genName = ""; @State private var genSummary = ""; @State private var genTemplate = "utility"
     @State private var genBusy = false; @State private var genStatus = ""; @State private var genError = false
     private var browserMods: [RuleItem] { s.rules.filter(\.isExtension) }
-    private func note(_ text: String) -> some View { Text(text).font(inter(13.5)).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
+    private func note(_ text: String) -> some View { Text(text).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
     static func appIcon(for slug: String) -> String {
         switch slug.lowercased() {
         case "life-coach": return "calendar"
-        case "index-my-life": return "sparkles"
+        case "index-my-life": return "clock.arrow.circlepath"
         case "hive-call": return "video"
         case "media-studio": return "photo.on.rectangle.angled"
         case "mac-screen-recorder-audio": return "record.circle"
@@ -731,8 +731,8 @@ struct AppsPage: View {
     private func seg(_ title: String, _ count: Int, _ idx: Int) -> some View {
         Button { tab = idx } label: {
             HStack(spacing: 5) {
-                Text(title).font(inter(12.5, tab == idx ? .semibold : .medium)).foregroundStyle(tab == idx ? Ink.text : Ink.muted)
-                if count > 0 { Text("\(count)").font(inter(11)).foregroundStyle(Ink.faint) }
+                Text(title).font(Ink.metaFont(.medium)).foregroundStyle(tab == idx ? Ink.text : Ink.muted)
+                if count > 0 { Text("\(count)").font(Ink.metaFont).foregroundStyle(Ink.faint) }
             }.padding(.horizontal, 10).frame(height: 26).background(tab == idx ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
         }.buttonStyle(HandPlain())
     }
@@ -743,8 +743,8 @@ struct AppsPage: View {
                     Image(systemName: Self.appIcon(for: a.slug)).font(.system(size: 15, weight: .medium)).foregroundStyle(Ink.honey)
                         .frame(width: 32, height: 32).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(a.name).font(inter(14, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                        if !a.description.isEmpty { Text(a.description).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
+                        Text(a.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                        if !a.description.isEmpty { Text(a.description).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).multilineTextAlignment(.leading) }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
@@ -759,10 +759,10 @@ struct AppsPage: View {
                         .frame(width: 32, height: 32).background(Ink.hover, in: RoundedRectangle(cornerRadius: 8))
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(r.scope.isEmpty ? "Site Extension" : IdeStore.scopeName(r.scope)).font(inter(14, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            Text(r.scope.isEmpty ? "Site Extension" : IdeStore.scopeName(r.scope)).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                             Tag(text: "Site Extension", color: Ink.muted, fill: Ink.hover).fixedSize()
                         }
-                        Text(r.text).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1)
+                        Text(r.text).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
@@ -787,15 +787,15 @@ struct AppsPage: View {
                     Button { s.activeAppSlug = nil; appError = "" } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            Text("Apps").font(inter(13, .medium))
+                            Text("Apps").font(Ink.bodyFont(.medium))
                         }
                     }.buttonStyle(Pill())
-                    Text(app?.name ?? slug).font(inter(14, .semibold)).lineLimit(1)
+                    Text(app?.name ?? slug).font(Ink.bodyFont(.semibold)).lineLimit(1)
                     Spacer()
                     OverflowMenuButton(help: "App options") { close in
                         DarkPopoverRow(title: "Open in Browser ↗", icon: "arrow.up.right.square") { close(); s.openAppInBrowser(slug) }
                         if app?.tweakable == true {
-                            DarkPopoverRow(title: "Customize with Agent", icon: "wand.and.stars") { close(); s.activeAppSlug = nil; s.tweakApp(slug) }
+                            DarkPopoverRow(title: "Customize with Agent", icon: "slider.horizontal.3") { close(); s.activeAppSlug = nil; s.tweakApp(slug) }
                         }
                         DarkPopoverRow(title: "Share / Export…", icon: "square.and.arrow.up") { close(); s.exportApp(slug) }
                     }
@@ -807,8 +807,8 @@ struct AppsPage: View {
                     .overlay {
                         if !appError.isEmpty {
                             VStack(spacing: 10) {
-                                Text("Couldn’t load \(app?.name ?? slug)").font(inter(14, .semibold)).foregroundStyle(Ink.text)
-                                Text(appError).font(inter(12.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
+                                Text("Couldn’t load \(app?.name ?? slug)").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text)
+                                Text(appError).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                                 HStack(spacing: 8) {
                                     Button("Retry") { appError = ""; appReload += 1 }.buttonStyle(Pill(primary: true))
                                     Button("Open in Browser ↗") { s.openAppInBrowser(slug) }.buttonStyle(Pill())
@@ -841,7 +841,7 @@ struct AppsPage: View {
                                 DarkPopoverRow(title: "Open", icon: "arrow.up.right") { close(); s.openApp(a.slug) }
                                 DarkPopoverRow(title: "Open in Browser ↗", icon: "safari") { close(); s.openAppInBrowser(a.slug) }
                                 if a.tweakable {
-                                    DarkPopoverRow(title: "Customize with Agent", icon: "wand.and.stars") { close(); s.tweakApp(a.slug) }
+                                    DarkPopoverRow(title: "Customize with Agent", icon: "slider.horizontal.3") { close(); s.tweakApp(a.slug) }
                                 }
                                 DarkPopoverRow(title: "Share / Export…", icon: "square.and.arrow.up") { close(); s.exportApp(a.slug) }
                                 DarkPopoverRow(title: "Details", icon: "info.circle") { close(); selected = a }
@@ -871,7 +871,7 @@ struct AppsPage: View {
                         if i > 0 { Hair() }
                         let installed = s.apps.contains(where: { $0.slug == a.slug })
                         appRow(a, onTap: { selected = a }) {
-                            if a.votes > 0 { Text("▲ \(a.votes)").font(inter(12)).foregroundStyle(Ink.faint) }
+                            if a.votes > 0 { Text("▲ \(a.votes)").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             if installed { Tag(text: "Installed", color: Ink.good, fill: Ink.goodBg) }
                             else { Button("Install") { s.installAddon(a.slug) }.buttonStyle(Pill()) }
                         }
@@ -888,7 +888,7 @@ struct AppsPage: View {
                 ModalBackdrop(onDismiss: { showGenMacApp = false }) {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            Text("Generate Native Mac App").font(inter(16, .semibold))
+                            Text("Generate Native Mac App").font(Ink.subheadFont)
                             Spacer()
                             Button("Done") { showGenMacApp = false }.buttonStyle(Pill())
                         }
@@ -896,7 +896,7 @@ struct AppsPage: View {
                         HStack(spacing: 4) {
                             ForEach([("utility", "Utility"), ("timer", "Timer"), ("scratchpad", "Scratchpad")], id: \.0) { k, lbl in
                                 Button { genTemplate = k } label: {
-                                    Text(lbl).font(inter(12.5, genTemplate == k ? .semibold : .medium))
+                                    Text(lbl).font(Ink.metaFont(.medium))
                                         .foregroundStyle(genTemplate == k ? Ink.text : Ink.muted)
                                         .padding(.horizontal, 12).frame(height: 28)
                                         .background(genTemplate == k ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6))
@@ -905,7 +905,7 @@ struct AppsPage: View {
                         }.padding(3).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         Field(prompt: "What should it do? (compiled to SwiftUI .app in ~/Applications/)", text: $genSummary)
                         if !genStatus.isEmpty {
-                            Text(genStatus).font(inter(12.5)).foregroundStyle(genError ? Ink.alert : Ink.good).fixedSize(horizontal: false, vertical: true)
+                            Text(genStatus).font(Ink.metaFont).foregroundStyle(genError ? Ink.alert : Ink.good).fixedSize(horizontal: false, vertical: true)
                         }
                         HStack {
                             Spacer()
@@ -926,12 +926,12 @@ struct AppsPage: View {
                 ModalBackdrop(onDismiss: { selectedMod = nil }) {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            Text(r.scope.isEmpty ? "Site Extension" : IdeStore.scopeName(r.scope)).font(inter(16, .semibold))
+                            Text(r.scope.isEmpty ? "Site Extension" : IdeStore.scopeName(r.scope)).font(Ink.subheadFont)
                             Spacer()
                             Button("Remove") { s.deleteRule(r.id); selectedMod = nil }.buttonStyle(Pill())
                             Button("Done") { selectedMod = nil }.buttonStyle(Pill(primary: true))
                         }
-                        Text(r.text).font(inter(13.5)).foregroundStyle(Ink.muted).textSelection(.enabled)
+                        Text(r.text).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
                     }.padding(20).frame(width: 480).background(Ink.bg)
                 }
             } else if let a = selected {
@@ -941,7 +941,7 @@ struct AppsPage: View {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(a.name).font(inter(18, .semibold)).textSelection(.enabled)
+                                    Text(a.name).font(Ink.titleFont).textSelection(.enabled)
                                     if !a.tags.isEmpty { HStack(spacing: 5) { ForEach(a.tags, id: \.self) { Tag(text: $0) } } }
                                 }
                                 Spacer()
@@ -949,17 +949,17 @@ struct AppsPage: View {
                                 else { Button("Install") { s.installAddon(a.slug); selected = nil }.buttonStyle(Pill(primary: true)) }
                                 Button("Done") { selected = nil }.buttonStyle(Pill())
                             }
-                            if !a.description.isEmpty { Text(a.description).font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3).textSelection(.enabled) }
+                            if !a.description.isEmpty { Text(a.description).font(Ink.bodyFont).foregroundStyle(Ink.muted).lineSpacing(3).textSelection(.enabled) }
                             if !a.howToUse.isEmpty {
-                                Text("How to use").font(inter(13, .semibold)).foregroundStyle(Ink.text).padding(.top, 2)
+                                Text("How to use").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).padding(.top, 2)
                                 VStack(alignment: .leading, spacing: 6) {
                                     ForEach(Array(a.howToUse.enumerated()), id: \.offset) { idx, step in
-                                        Text("\(idx + 1). \(step)").font(inter(13)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                                        Text("\(idx + 1). \(step)").font(Ink.bodyFont).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                             }
                         }.padding(22)
-                    }.frame(width: 580, height: 500).background(Ink.bg)
+                    }.scrollIndicators(.never).frame(width: 580, height: 500).background(Ink.bg)
                 }
             }
         }
@@ -978,8 +978,8 @@ struct DevicesPage: View {
             HStack(spacing: 12) {
                 Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(inter(14, .medium)).foregroundStyle(Ink.text)
-                    Text(detail).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1)
+                    Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                    Text(detail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
                 }
                 Spacer()
                 if !badge.isEmpty { Tag(text: badge) }
@@ -1003,8 +1003,8 @@ struct DevicesPage: View {
         HStack(spacing: 12) {
             Image(systemName: sym).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(inter(14, .medium))
-                Text(detail).font(monoDetail ? .system(size: 11.5, design: .monospaced) : inter(12)).foregroundStyle(Ink.faint).lineLimit(monoDetail ? 1 : 3).truncationMode(.middle)
+                Text(title).font(Ink.bodyFont(.medium))
+                Text(detail).font(monoDetail ? mono(12) : Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(monoDetail ? 1 : 3).truncationMode(.middle)
             }
             Spacer()
             actions()
@@ -1027,7 +1027,7 @@ struct DevicesPage: View {
                     Button { s.settingsTab = id } label: {
                         HStack(spacing: 9) {
                             Image(systemName: sym).font(.system(size: 13.5)).foregroundStyle(on ? Ink.honey : Ink.muted).frame(width: 18)
-                            Text(label).font(inter(13, on ? .semibold : .medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1)
+                            Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1)
                             Spacer(minLength: 0)
                         }.padding(.horizontal, 10).frame(height: 34)
                             .background(on ? Ink.honeyBg : Color.clear, in: RoundedRectangle(cornerRadius: 8))
@@ -1054,8 +1054,8 @@ struct DevicesPage: View {
                             Hair()
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(p.label).font(inter(13.5, .medium))
-                                    Text(p.detail).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(2)
+                                    Text(p.label).font(Ink.bodyFont(.medium))
+                                    Text(p.detail).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(2)
                                 }
                                 Spacer()
                                 if p.configurable {
@@ -1092,7 +1092,7 @@ struct DevicesPage: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Button { showChanges.toggle() } label: {
                                     HStack(spacing: 6) {
-                                        Text("\(s.buildNote) (\(s.buildChanges.count))").font(inter(12, .semibold)).foregroundStyle(Ink.muted)
+                                        Text("\(s.buildNote) (\(s.buildChanges.count))").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
                                         Image(systemName: showChanges ? "chevron.up" : "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint)
                                         Spacer()
                                     }.contentShape(Rectangle())
@@ -1101,7 +1101,7 @@ struct DevicesPage: View {
                                     ForEach(Array(s.buildChanges.enumerated()), id: \.offset) { _, c in
                                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                                             Text("•").foregroundStyle(Ink.honey)
-                                            Text(c).font(inter(13)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
+                                            Text(c).font(Ink.bodyFont).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
                                         }
                                     }
                                 }
@@ -1158,14 +1158,14 @@ struct DevicesPage: View {
                     }
                     SectionLabel(text: "Connected Devices").padding(.leading, -6)
                     Card {
-                        if s.nodes.isEmpty { Text("No connected devices yet.").font(inter(13)).foregroundStyle(Ink.faint).padding(14) }
+                        if s.nodes.isEmpty { Text("No connected devices yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
                         ForEach(Array(s.nodes.enumerated()), id: \.element.id) { i, n in
                             if i > 0 { Hair() }
                             HStack(spacing: 12) {
                                 Image(systemName: icon(n.kind)).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
-                                Text(n.name.isEmpty ? n.kind : n.name).font(inter(14, .medium)).lineLimit(1)
+                                Text(n.name.isEmpty ? n.kind : n.name).font(Ink.bodyFont(.medium)).lineLimit(1)
                                 Spacer()
-                                if s.now - n.seen < 90_000 { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(IdeStore.ago(s.now, n.seen)).font(inter(12.5)).foregroundStyle(Ink.faint) }
+                                if s.now - n.seen < 90_000 { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(IdeStore.ago(s.now, n.seen)).font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             }.padding(.horizontal, 14).frame(height: 48)
                         }
                     }
@@ -1181,7 +1181,7 @@ struct DevicesPage: View {
                             }.buttonStyle(Pill()).disabled(s.connectingHarnesses)
                         }
                         if !s.connectingHarnesses && !s.connectResult.isEmpty {
-                            Text(s.connectResult).font(inter(12.5, .medium)).foregroundStyle(s.connectFailed ? Ink.alert : Ink.good)
+                            Text(s.connectResult).font(Ink.metaFont(.medium)).foregroundStyle(s.connectFailed ? Ink.alert : Ink.good)
                                 .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .trailing).padding(.top, 4).padding(.bottom, 8)
                         }
@@ -1189,9 +1189,9 @@ struct DevicesPage: View {
                             ForEach(Array(s.harnesses.enumerated()), id: \.element.id) { i, h in
                                 if i > 0 { Hair() }
                                 HStack(spacing: 8) {
-                                    Text(h.name).font(inter(14, .medium)).foregroundStyle(h.installed ? Ink.text : Ink.faint).lineLimit(1)
+                                    Text(h.name).font(Ink.bodyFont(.medium)).foregroundStyle(h.installed ? Ink.text : Ink.faint).lineLimit(1)
                                     Spacer()
-                                    if !h.installed { Text("Not installed").font(inter(12.5)).foregroundStyle(Ink.faint) }
+                                    if !h.installed { Text("Not installed").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                                     if h.mcp { Tag(text: "MCP configured", color: Ink.muted, fill: Ink.hover) }
                                     if h.hooks { Tag(text: "Hooks configured", color: Ink.muted, fill: Ink.hover) }
                                     if h.id == "antigravity" && h.installed && !s.localAgySignedIn {
@@ -1217,15 +1217,15 @@ struct DevicesPage: View {
                             Button { saveVoice(autoPaste: !voice.autoPaste) } label: {
                                 HStack(spacing: 5) {
                                     Image(systemName: voice.autoPaste ? "checkmark.square.fill" : "square").font(.system(size: 13)).foregroundStyle(voice.autoPaste ? Ink.honey : Ink.faint)
-                                    Text("Auto-paste").font(inter(12.5, .medium)).foregroundStyle(Ink.text)
+                                    Text("Auto-paste").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
                                 }.padding(.horizontal, 6).frame(height: 28).contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).disabled(savingVoice)
                         }
                         let voiceInfo = HStack(spacing: 12) {
                             Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) { Text("On-device voice dictation").font(inter(14, .medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
-                                Text(statusText).font(inter(12)).foregroundStyle(Ink.faint)
+                                HStack(spacing: 6) { Text("On-device voice dictation").font(Ink.bodyFont(.medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
+                                Text(statusText).font(Ink.metaFont).foregroundStyle(Ink.faint)
                             }
                         }
                         ViewThatFits(in: .horizontal) {
@@ -1257,8 +1257,8 @@ struct DevicesPage: View {
                         let ttsInfo = HStack(spacing: 12) {
                             Image(systemName: "speaker.wave.2").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) { Text("Read aloud voice (Kokoro TTS)").font(inter(14, .medium)); Tag(text: ttsReady ? "Ready" : "Not installed", color: ttsReady ? Ink.good : Ink.faint, fill: ttsReady ? Ink.goodBg : Ink.hover) }
-                                Text(ttsSub).font(inter(12)).foregroundStyle(Ink.faint)
+                                HStack(spacing: 6) { Text("Read aloud voice (Kokoro TTS)").font(Ink.bodyFont(.medium)); Tag(text: ttsReady ? "Ready" : "Not installed", color: ttsReady ? Ink.good : Ink.faint, fill: ttsReady ? Ink.goodBg : Ink.hover) }
+                                Text(ttsSub).font(Ink.metaFont).foregroundStyle(Ink.faint)
                             }
                         }
                         ViewThatFits(in: .horizontal) {
@@ -1279,8 +1279,8 @@ struct DevicesPage: View {
                         let info = HStack(spacing: 12) {
                             Image(systemName: "calendar.badge.clock").font(.system(size: 15)).foregroundStyle(lp.mode == "off" ? Ink.muted : Ink.honey).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Calendar & Reminders sync").font(inter(14, .medium))
-                                Text(sub).font(inter(12)).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).lineLimit(2)
+                                Text("Calendar & Reminders sync").font(Ink.bodyFont(.medium))
+                                Text(sub).font(Ink.metaFont).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).lineLimit(2)
                             }
                         }
                         let ctls = HStack(spacing: 6) {
@@ -1311,8 +1311,8 @@ struct DevicesPage: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "key.fill").font(.system(size: 14)).foregroundStyle(s.macPasswordSaved ? Ink.good : Ink.muted).frame(width: 24)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Mac login password").font(inter(14, .medium))
-                                    Text(s.macPasswordSaved ? "Saved in macOS Keychain for blind authentication." : "Save in macOS Keychain for blind authentication.").font(inter(12)).foregroundStyle(Ink.faint)
+                                    Text("Mac login password").font(Ink.bodyFont(.medium))
+                                    Text(s.macPasswordSaved ? "Saved in macOS Keychain for blind authentication." : "Save in macOS Keychain for blind authentication.").font(Ink.metaFont).foregroundStyle(Ink.faint)
                                 }
                                 Spacer()
                                 Button(showMacPw ? "Cancel" : (s.macPasswordSaved ? "Update" : "Save password")) { showMacPw.toggle(); macPw = "" }.buttonStyle(Pill())
@@ -1325,7 +1325,7 @@ struct DevicesPage: View {
                             if showMacPw {
                                 Hair()
                                 HStack(spacing: 8) {
-                                    SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    SecureField("Mac login password (stored in macOS Keychain only)", text: $macPw).textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                     Button("Save to Keychain") { let pw = macPw; macPw = ""; if s.saveMacPassword(pw) { showMacPw = false } }.buttonStyle(Pill(primary: true)).disabled(macPw.isEmpty)
                                 }.padding(.horizontal, 14).padding(.vertical, 10)
                             }
@@ -1335,8 +1335,8 @@ struct DevicesPage: View {
                                     HStack(spacing: 12) {
                                         Image(systemName: "lock.shield").font(.system(size: 14)).foregroundStyle(Ink.muted).frame(width: 24)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text("Saved website logins").font(inter(14, .medium)).foregroundStyle(Ink.text)
-                                            Text(s.credentials.isEmpty ? "Encrypted vault for blind sign-in" : "\(s.credentials.count) saved logins (encrypted; never shown to agents)").font(inter(12)).foregroundStyle(Ink.faint)
+                                            Text("Saved website logins").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                                            Text(s.credentials.isEmpty ? "Encrypted vault for blind sign-in" : "\(s.credentials.count) saved logins (encrypted; never shown to agents)").font(Ink.metaFont).foregroundStyle(Ink.faint)
                                         }
                                         Spacer()
                                         Image(systemName: s.expandSavedLogins ? "chevron.up" : "chevron.down").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint)
@@ -1348,11 +1348,11 @@ struct DevicesPage: View {
                                 Hair()
                                 VStack(spacing: 8) {
                                     HStack(spacing: 8) {
-                                        TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                        TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        TextField("Website (e.g. github.com)", text: $loginSite).textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        TextField("Username or email", text: $loginUser).textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                     }
                                     HStack(spacing: 8) {
-                                        SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                        SecureField("Password (encrypted; never shown to agents)", text: $loginPass).textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                                         Button(savingLogin ? "Saving…" : "Save login") {
                                             let (st, us, pw) = (loginSite, loginUser, loginPass); savingLogin = true; loginPass = ""
                                             Task { if await s.addCredential(site: st, username: us, password: pw) { loginSite = ""; loginUser = ""; showAddLogin = false }; savingLogin = false }
@@ -1365,16 +1365,16 @@ struct DevicesPage: View {
                                 let matched = cq.isEmpty ? s.credentials : s.credentials.filter { $0.site.lowercased().contains(cq) || $0.username.lowercased().contains(cq) || $0.label.lowercased().contains(cq) }
                                 Hair()
                                 HStack(spacing: 8) {
-                                    TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(inter(13)).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                                    if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(inter(11.5)).foregroundStyle(Ink.faint) }
+                                    TextField("Filter \(s.credentials.count) saved logins…", text: $credQuery).textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                                    if matched.count > 80 { Text("Showing 80 of \(matched.count)").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                                 }.padding(.horizontal, 14).padding(.vertical, 9)
                                 ForEach(matched.prefix(80)) { c in
                                     Hair()
                                     HStack(spacing: 12) {
-                                        if c.kind == "card" { Text(c.label).font(inter(14, .medium)).frame(width: 170, alignment: .leading); Text("\(c.brand) •••• \(c.last4)").font(inter(13.5)).foregroundStyle(Ink.muted); Spacer() }
+                                        if c.kind == "card" { Text(c.label).font(Ink.bodyFont(.medium)).frame(width: 170, alignment: .leading); Text("\(c.brand) •••• \(c.last4)").font(Ink.bodyFont).foregroundStyle(Ink.muted); Spacer() }
                                         else {
-                                            Text(c.site).font(inter(14, .medium)).frame(width: 210, alignment: .leading).lineLimit(1)
-                                            Text(c.username.isEmpty ? "(no username)" : c.username).font(inter(13.5)).foregroundStyle(Ink.muted).lineLimit(1)
+                                            Text(c.site).font(Ink.bodyFont(.medium)).frame(width: 210, alignment: .leading).lineLimit(1)
+                                            Text(c.username.isEmpty ? "(no username)" : c.username).font(Ink.bodyFont).foregroundStyle(Ink.muted).lineLimit(1)
                                             Spacer()
                                             OverflowMenuButton(help: "Login actions") { close in
                                                 DarkPopoverRow(title: "Remove login", icon: "trash", destructive: true) { close(); s.removeCredential(c) }
@@ -1405,7 +1405,7 @@ struct DevicesPage: View {
                 ModalBackdrop(onDismiss: { s.settingsOverlay = nil }) {
                     VStack(spacing: 0) {
                         HStack(spacing: 10) {
-                            Text(ov.title).font(inter(14.5, .semibold)).textSelection(.enabled)
+                            Text(ov.title).font(Ink.subheadFont).textSelection(.enabled)
                             Spacer()
                             Button("Done") { s.settingsOverlay = nil }.buttonStyle(Pill())
                         }.padding(.horizontal, 16).padding(.vertical, 10).background(Ink.card)
@@ -1431,8 +1431,8 @@ struct AccountsCard: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(p.label).font(inter(14, .medium))
-                            Text(p.detail).font(inter(12)).foregroundStyle(Ink.faint)
+                            Text(p.label).font(Ink.bodyFont(.medium))
+                            Text(p.detail).font(Ink.metaFont).foregroundStyle(Ink.faint)
                         }
                         Spacer()
                         if p.signedIn {
@@ -1445,11 +1445,11 @@ struct AccountsCard: View {
                             ForEach(q.buckets) { b in
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 8) {
-                                        Text(b.label).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                                        Text(b.label).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1)
                                         Spacer(minLength: 6)
-                                        Text("\(b.remainingPct)% left").font(inter(12, .semibold).monospacedDigit())
+                                        Text("\(b.remainingPct)% left").font(Ink.metaFont(.semibold).monospacedDigit())
                                             .foregroundStyle(b.remainingPct <= 10 ? Ink.alert : (b.remainingPct <= 30 ? Ink.honey : Ink.good))
-                                        if !b.resetTime.isEmpty { Text(b.resetTime).font(inter(11)).foregroundStyle(Ink.faint) }
+                                        if !b.resetTime.isEmpty { Text(b.resetTime).font(Ink.metaFont).foregroundStyle(Ink.faint) }
                                     }
                                     GeometryReader { geo in
                                         ZStack(alignment: .leading) {
@@ -1465,17 +1465,17 @@ struct AccountsCard: View {
                     if p.pending {
                         HStack(spacing: 10) {
                             if let u = URL(string: p.loginUrl), !p.loginUrl.isEmpty { Button("Open sign-in page") { NSWorkspace.shared.open(u) }.buttonStyle(Pill()) }
-                            if !p.loginCode.isEmpty { Text("Code: \(p.loginCode)").font(mono(13)).foregroundStyle(Ink.honey).textSelection(.enabled) }
+                            if !p.loginCode.isEmpty { Text("Code: \(p.loginCode)").font(mono(12)).foregroundStyle(Ink.honey).textSelection(.enabled) }
                         }
                         if p.needsCode { HStack(spacing: 8) { Field(prompt: "Paste sign-in code or callback URL…", text: Binding(get: { s.authCodes[p.id] ?? "" }, set: { s.authCodes[p.id] = $0 })) { s.submitAccountCode(p.id) }; Button("Submit") { s.submitAccountCode(p.id) }.buttonStyle(Pill(primary: true)) } }
                     }
-                    if !p.loginError.isEmpty { Text(p.loginError).font(inter(12)).foregroundStyle(Ink.alert) }
+                    if !p.loginError.isEmpty { Text(p.loginError).font(Ink.metaFont).foregroundStyle(Ink.alert) }
                 }.padding(.horizontal, 14).padding(.vertical, 12)
             }
             if !s.quotas.isEmpty || s.loadingQuotas {
                 Hair()
                 HStack(spacing: 8) {
-                    Text(s.loadingQuotas ? "Checking live CLI quota…" : "Live CLI quota (Antigravity & Codex)").font(inter(11.5)).foregroundStyle(Ink.faint)
+                    Text(s.loadingQuotas ? "Checking live CLI quota…" : "Live CLI quota (Antigravity & Codex)").font(Ink.metaFont).foregroundStyle(Ink.faint)
                     Spacer()
                     Button(s.loadingQuotas ? "Checking…" : "Refresh quota") { s.refreshQuotas(force: true) }.buttonStyle(Pill()).disabled(s.loadingQuotas)
                 }.padding(.horizontal, 14).padding(.vertical, 8)

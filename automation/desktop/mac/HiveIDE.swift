@@ -143,9 +143,9 @@ struct ContentView: View {
             } else if let req = s.pendingTtsDownload {
                 ModalBackdrop(onDismiss: { s.pendingTtsDownload = nil }) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Download natural Read Aloud voice?").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Text("Download natural Read Aloud voice?").font(Ink.subheadFont).foregroundStyle(Ink.text)
                         Text("Kokoro TTS (~\(req.sizeMb) MB, one-time) sounds much clearer than macOS system speech and runs privately on your Mac.")
-                            .font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                            .font(Ink.bodyFont).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 10) {
                             Spacer()
                             Button("Use System Voice") { s.useSystemVoiceAndSpeak() }.buttonStyle(Pill())
@@ -157,16 +157,16 @@ struct ContentView: View {
             } else if let req = s.pendingRetire {
                 ModalBackdrop(onDismiss: { s.pendingRetire = nil }) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Retire session?").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Text("Retire session?").font(Ink.subheadFont).foregroundStyle(Ink.text)
                         Text("Stops “\(req.title)” and removes all of its open or waiting tasks from Hive Home. Files on disk are not touched.")
-                            .font(inter(13.5)).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                            .font(Ink.bodyFont).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: 10) {
                             Spacer()
                             Button("Cancel") { s.pendingRetire = nil }.buttonStyle(Pill())
                             Button {
                                 s.retireTask(req.id, title: req.title, confirm: false)
                             } label: {
-                                Text("Retire session").font(inter(13, .semibold)).foregroundStyle(Ink.alert)
+                                Text("Retire session").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.alert)
                                     .padding(.horizontal, 14).frame(height: 32)
                                     .background(Ink.alertBg, in: Capsule())
                                     .overlay(Capsule().strokeBorder(Ink.alertLine))
@@ -178,7 +178,7 @@ struct ContentView: View {
             } else if let ren = s.pendingRename {
                 ModalBackdrop(onDismiss: { s.pendingRename = nil }) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Rename session").font(inter(16, .semibold)).foregroundStyle(Ink.text)
+                        Text("Rename session").font(Ink.subheadFont).foregroundStyle(Ink.text)
                         Field(prompt: ren.displayTitle, text: $s.renameDraft) { s.commitRenameTask() }
                         HStack(spacing: 10) {
                             Spacer()
@@ -190,7 +190,7 @@ struct ContentView: View {
                 }
             }
         }
-        .foregroundStyle(Ink.text).font(inter(14)).tint(Ink.honey).preferredColorScheme(.dark).ignoresSafeArea()
+        .foregroundStyle(Ink.text).font(Ink.bodyFont).tint(Ink.honey).preferredColorScheme(.dark).ignoresSafeArea()
     }
 }
 
@@ -239,7 +239,7 @@ struct WorkspaceSearch: View {
                         }
                     }
                 }
-            }
+            }.scrollIndicators(.never)
         }.padding(14).frame(width: 590, height: 420).background(Ink.card, in: RoundedRectangle(cornerRadius: 20))
         .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Ink.strong)).shadow(radius: 30)
         .onAppear { focused = true; s.refreshState() }.onExitCommand { s.searching = false }
@@ -252,7 +252,7 @@ struct OriginBadge: View {
         if !lbl.isEmpty {
             HStack(spacing: 4) {
                 if !task.originIcon.isEmpty { Image(systemName: task.originIcon).font(.system(size: 10.5)).accessibilityHidden(true) }
-                Text(lbl).font(inter(11.5, .medium)).lineLimit(1)
+                Text(lbl).font(Ink.metaFont(.medium)).lineLimit(1)
             }
             .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
             .background(Ink.hover, in: Capsule())
@@ -266,17 +266,17 @@ struct TopBar: View {
     @State private var showSessionMenu = false
     @ViewBuilder private func statusPill(_ t: TaskItem) -> some View {
         if t.status == "waiting_on" {
-            HStack(spacing: 4) { Image(systemName: "clock").font(.system(size: 10, weight: .medium)); Text(t.statusLabel).font(inter(11.5, .semibold)).lineLimit(1) }
+            HStack(spacing: 4) { Image(systemName: "clock").font(.system(size: 10, weight: .medium)); Text(t.statusLabel).font(Ink.metaFont(.semibold)).lineLimit(1) }
                 .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
         } else { TaskStatus(t: t) }
     }
     private func sessionHeader(_ t: TaskItem) -> some View {
-        let title = Text(t.displayTitle).font(inter(14, .semibold)).lineLimit(1).textSelection(.enabled).help(t.displayTitle)
+        let title = Text(t.displayTitle).font(Ink.bodyFont(.semibold)).lineLimit(1).textSelection(.enabled).help(t.displayTitle)
         let tag = s.sessionTag(for: t)
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 7) { SessionBadge(tag: tag, size: 14).fixedSize(); title; OriginBadge(task: t).fixedSize(); statusPill(t) }
+            HStack(spacing: 7) { SessionBadge(tag: tag, size: 13.5).fixedSize(); title; OriginBadge(task: t).fixedSize(); statusPill(t) }
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) { SessionBadge(tag: tag, size: 14).fixedSize(); title.minimumScaleFactor(0.9) }
+                HStack(spacing: 6) { SessionBadge(tag: tag, size: 13.5).fixedSize(); title.minimumScaleFactor(0.9) }
                 HStack(spacing: 6) { OriginBadge(task: t); statusPill(t) }
             }
         }
@@ -293,19 +293,21 @@ struct TopBar: View {
                 if let t { sessionHeader(t) }
                 else if s.viewingOrchestrator {
                     HStack(spacing: 8) {
-                        Text("Orchestrator").font(inter(14, .semibold)).lineLimit(1)
+                        Text("Orchestrator").font(Ink.bodyFont(.semibold)).lineLimit(1)
                         Tag(text: "Router & Monitor", color: Ink.good, fill: Ink.goodBg).fixedSize()
                     }
                 }
-                else { Text(s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)").font(inter(14, .semibold)).lineLimit(1).textSelection(.enabled) }
+                else { Text(s.inFolder ? s.folderTitle : "Objective #\(s.selectedChat ?? 0)").font(Ink.bodyFont(.semibold)).lineLimit(1).textSelection(.enabled) }
             } else if s.page == .coach {
                 Button { s.show(.agents) } label: {
                     Image(systemName: "chevron.left").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.muted)
                         .frame(width: 28, height: 28).background(Ink.card, in: Circle()).overlay(Circle().strokeBorder(Ink.line)).contentShape(Circle())
                 }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Back to Home")
                 HStack(spacing: 8) {
-                    Text("Life Coach").font(inter(14, .semibold)).lineLimit(1)
-                    Tag(text: s.lifePlanner.running ? "Updating" : "Active", color: s.lifePlanner.running ? Ink.honey : Ink.good, fill: s.lifePlanner.running ? Ink.honeyBg : Ink.goodBg).fixedSize()
+                    Text("Life Coach").font(Ink.bodyFont(.semibold)).lineLimit(1)
+                    if s.lifePlanner.running {
+                        Tag(text: "Updating", color: Ink.honey, fill: Ink.honeyBg).fixedSize()
+                    }
                 }
             } else {
                 let needsCnt = s.approvals.count + s.sessions.filter { $0.focus.status == "needs" }.count
@@ -313,9 +315,9 @@ struct TopBar: View {
                 Button { s.show(.agents) } label: {
                     HStack(spacing: 6) {
                         Logo(size: 18)
-                        Text("Hive").font(inter(13, s.page == .agents ? .semibold : .medium)).foregroundStyle(s.page == .agents ? Ink.text : Ink.muted)
+                        Text("Hive").font(Ink.bodyFont(.medium)).foregroundStyle(s.page == .agents ? Ink.text : Ink.muted)
                         if activeCnt > 0 {
-                            Text("\(activeCnt)").font(inter(11, .semibold)).foregroundStyle(needsCnt > 0 ? Ink.honey : Ink.muted)
+                            Text("\(activeCnt)").font(Ink.metaFont(.semibold)).foregroundStyle(needsCnt > 0 ? Ink.honey : Ink.muted)
                                 .padding(.horizontal, 6).padding(.vertical, 1).background(needsCnt > 0 ? Ink.honeyBg : Ink.hover, in: Capsule())
                         }
                     }.padding(.horizontal, 10).frame(height: 28).background(s.page == .agents ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
@@ -370,7 +372,7 @@ struct TopBar: View {
                     tabButton("Workspace", on: s.coachTab == .workspace) { s.coachTab = .workspace }
                     Button { s.coachTab = .activity; s.markCoachReplySeen() } label: {
                         HStack(spacing: 5) {
-                            Text("Logs").font(inter(12.5, s.coachTab == .activity ? .semibold : .medium)).foregroundStyle(s.coachTab == .activity ? Ink.text : Ink.muted)
+                            Text("Logs").font(Ink.bodyFont(.medium)).foregroundStyle(s.coachTab == .activity ? Ink.text : Ink.muted)
                             if s.hasUnreadCoachReply && s.coachTab != .activity { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
                         }.padding(.horizontal, 10).frame(height: 28).background(s.coachTab == .activity ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
                     }.buttonStyle(HandPlain()).handCursor().fixedSize()

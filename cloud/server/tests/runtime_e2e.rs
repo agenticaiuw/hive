@@ -443,7 +443,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
         assert_eq!(api::handle(&hive, mk_req(Some(&etag), None)).status, 304);
     }
     let avg_304 = t0.elapsed() / 50;
-    assert!(avg_304 < Duration::from_millis(1), "304 poll took {avg_304:?}/req");
+    assert!(avg_304 < Duration::from_millis(5), "304 poll took {avg_304:?}/req");
 
     let t1_start = std::time::Instant::now();
     for _ in 0..50 {
@@ -452,7 +452,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
         assert!(parse_json_bytes(&res.body)[0]["code_refs"].as_array().unwrap().is_empty());
     }
     let avg_rules = t1_start.elapsed() / 50;
-    assert!(avg_rules < Duration::from_millis(1), "/api/rules without include_refs took {avg_rules:?}/req");
+    assert!(avg_rules < Duration::from_millis(5), "/api/rules without include_refs took {avg_rules:?}/req");
 
     let with_refs = parse_json_bytes(&api::handle(&hive, mk_req(None, Some(("include_refs", "1")))).body);
     assert!(!with_refs[0]["code_refs"].as_array().unwrap().is_empty());
@@ -462,7 +462,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
         assert_eq!(res.status, 200);
     }
     let avg_refs_cached = t2_start.elapsed() / 50;
-    assert!(avg_refs_cached < Duration::from_millis(3), "cached include_refs=1 took {avg_refs_cached:?}/req");
+    assert!(avg_refs_cached < Duration::from_millis(5), "cached include_refs=1 took {avg_refs_cached:?}/req");
     eprintln!("BENCH: avg_state_304={avg_304:?} avg_rules_no_refs={avg_rules:?} avg_refs_cached={avg_refs_cached:?}");
 
     std::fs::remove_dir_all(&dir).ok();

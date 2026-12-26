@@ -718,22 +718,103 @@ impl Hive {
         Ok(prepared)
     }
 
-    /// Block punting web-dashboard/browser tasks to the owner when a Hive browser extension is online
-    /// and this session has not even tried `hive_hive:device` (`browser_*`) yet.
+    /// Appends a concise SSO-first hint when `browser_read` sees sign-in inputs + social SSO buttons,
+    /// or when `browser_open` navigates to an auth URL with no matching vault login.
+    pub(crate) fn auth_sso_browser_hint(&self, tool: &str, url: &str, raw_out: &str) -> Option<String> {
+        if tool == "browser_read" {
+            let labels = hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(raw_out);
+            let low = raw_out.to_ascii_lowercase();
+            let auth_surface = ["password", "email", "sign in", "signin", "log in", "login", "register", "sign up", "signup", "account", "oauth"].iter().any(|k| low.contains(k));
+            if !labels.is_empty() && auth_surface {
+                return Some(format!("[Hive auth hint: Social SSO button(s) detected ({}). If no direct vault login exists in type_password(kind='list') or the email/password form has a CAPTCHA, click the Google/GitHub/Apple SSO button FIRST via browser_click using Safari's signed-in session; only pause for the owner if SSO itself hits a genuine CAPTCHA/2FA/Passkey gate, and leave the tab open (keep_open: true).]", labels.join(", ")));
+            }
+        } else if tool == "browser_open" && crate::cred::matching_logins(url).is_empty() {
+            let low = url.to_ascii_lowercase();
+            if ["/login", "/signin", "/sign-in", "/acc/l", "/acc/r", "/auth", "/register", "/signup", "/sign-up", "/oauth", "accounts."].iter().any(|k| low.contains(k)) {
+                return Some("[Hive auth hint: No direct vault login found for this auth URL. Run browser_read to check for a Google/GitHub/Apple SSO button and click it first via browser_click using Safari's signed-in session before pausing for the owner.]".into());
+            }
+        }
+        None
+    }
+
+    /// Block punting web-dashboard/browser/sign-in tasks to the owner when a Hive browser extension is online
+    /// and this session has not yet performed genuine interactive browser effort (`browser_click`/`browser_type`/
+    /// `browser_js`/`type_password`) on the target host — or saw a social SSO button and never clicked it.
     pub(crate) fn check_browser_autonomy_before_punt(&self, agent: i64, task: i64, text: &str) -> Result<(), String> {
-        if !hive_protocol::rules::verifiers::check_manual_browser_punt(text) { return Ok(()); }
         let browsers: Vec<String> = self.db
             .all("select id, kind, coalesce(display_name, name) as name, seen from nodes where kind='browser' order by seen desc", &[])
             .into_iter().filter(super::node_online)
             .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).collect();
         if browsers.is_empty() { return Ok(()); }
+        let target_hosts = hive_protocol::rules::verifiers::extract_url_hosts(text);
+        let host_ok = |h: &str| target_hosts.is_empty() || (!h.is_empty() && target_hosts.iter().any(|th| h == th || h.ends_with(&format!(".{th}")) || th.ends_with(&format!(".{h}"))));
+        let hosts_in = |raw: &str| hive_protocol::rules::verifiers::extract_url_hosts(raw);
         let cutoff = now() - 900_000;
-        let tried_call = agent > 0 && self.db.get("select 1 from calls where agent_id=? and tool like 'browser_%' and at>? limit 1", args!(agent, cutoff)).is_some();
-        let tried_log = (agent > 0 || task > 0) && self.db.get(
-            "select 1 from log where ((?>0 and agent_id=?) or (?>0 and task_id=?)) and who='tool-item' and text like '%browser_%' and at>? limit 1",
-            args!(agent, agent, task, task, cutoff),
-        ).is_some();
-        if tried_call || tried_log { return Ok(()); }
+        let (mut sso_labels, mut sso_host, mut last_sso_at, mut last_click_at, mut tried_target) = (Vec::<String>::new(), String::new(), 0i64, 0i64, false);
+        let mut tab_hosts: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        {
+            let g = self.ui_elements.lock().unwrap();
+            for (k, (url, excerpt, els)) in g.iter() {
+                if !k.starts_with("browser:") { continue; }
+                let hs = hosts_in(url);
+                let uh = hs.first().cloned().unwrap_or_default();
+                if let Some(tid) = k.rsplit(':').next().and_then(|n| n.parse::<i64>().ok()) { if !uh.is_empty() { tab_hosts.insert(tid, uh.clone()); } }
+                if !host_ok(&uh) { continue; }
+                let mut blob = format!("{excerpt}\n");
+                for (idx, (role, lbl)) in els { blob.push_str(&format!("[{idx}] {role} \"{lbl}\"\n")); }
+                for lbl in hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(&blob) {
+                    if !sso_labels.iter().any(|x| x.eq_ignore_ascii_case(&lbl)) { sso_labels.push(lbl); }
+                    if sso_host.is_empty() { sso_host = uh.clone(); }
+                }
+            }
+        }
+        let mut active_host = String::new();
+        let mut inspect_evt = |tool: &str, args_v: &Value, out_s: &str, at: i64| {
+            let tab_h = args_v["tab"].as_i64().and_then(|t| tab_hosts.get(&t)).cloned().unwrap_or_default();
+            let ev_host = hosts_in(&s(&args_v["url"])).into_iter().next()
+                .or_else(|| hosts_in(out_s).into_iter().next())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| if !tab_h.is_empty() { tab_h } else { active_host.clone() });
+            if matches!(tool, "browser_open" | "browser_read") && !ev_host.is_empty() {
+                active_host = ev_host.clone();
+                if let Some(t) = args_v["tab"].as_i64().filter(|&n| n > 0) { tab_hosts.insert(t, ev_host.clone()); }
+            }
+            if tool == "browser_read" && host_ok(&ev_host) {
+                let found = hive_protocol::rules::verifiers::extract_sso_buttons_from_elements(out_s);
+                if !found.is_empty() {
+                    last_sso_at = last_sso_at.max(at);
+                    if sso_host.is_empty() && !ev_host.is_empty() { sso_host = ev_host.clone(); }
+                    for lbl in found { if !sso_labels.iter().any(|x| x.eq_ignore_ascii_case(&lbl)) { sso_labels.push(lbl); } }
+                }
+            }
+            let interactive = matches!(tool, "browser_click" | "browser_type" | "browser_js" | "browser_type_password")
+                || (tool == "type_password" && s(&args_v["kind"]).trim() != "list");
+            if interactive && (target_hosts.is_empty() || (!ev_host.is_empty() && host_ok(&ev_host)) || (ev_host.is_empty() && tab_hosts.values().any(|h| host_ok(h)))) {
+                tried_target = true;
+                if matches!(tool, "browser_click" | "browser_js") { last_click_at = last_click_at.max(at); }
+            }
+        };
+        if agent > 0 {
+            for r in self.db.all("select tool, coalesce(args,'{}') as args, coalesce(result,'') as result, at from calls where agent_id=? and (tool like 'browser_%' or tool='type_password') and at>? order by id asc", args!(agent, cutoff)) {
+                let av: Value = serde_json::from_str(&s(&r["args"])).unwrap_or(Value::Null);
+                let res_raw = s(&r["result"]);
+                let out_s = serde_json::from_str::<Value>(&res_raw).ok().and_then(|v| v["text"].as_str().map(String::from)).unwrap_or(res_raw);
+                inspect_evt(&s(&r["tool"]), &av, &out_s, r["at"].as_i64().unwrap_or(0));
+            }
+        }
+        if agent > 0 || task > 0 {
+            for r in self.db.all("select text, at from log where ((?>0 and agent_id=?) or (?>0 and task_id=?)) and who='tool-item' and (text like '%browser_%' or text like '%type_password%') and at>? order by id asc", args!(agent, agent, task, task, cutoff)) {
+                if let Ok(v) = serde_json::from_str::<Value>(&s(&r["text"])) {
+                    inspect_evt(&s(&v["tool"]), &v["arguments"], &s(&v["output"]), r["at"].as_i64().unwrap_or(0));
+                }
+            }
+        }
+        let untried_sso = !sso_labels.is_empty() && (last_click_at == 0 || (last_sso_at > 0 && last_click_at < last_sso_at));
+        if untried_sso && hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(text, true) {
+            let host_lbl = if !sso_host.is_empty() { sso_host } else { target_hosts.first().cloned().unwrap_or_else(|| "the page".into()) };
+            return Err(format!("Do not ask the owner to sign in manually yet — a social SSO button ({}) was visible on {host_lbl} and you have not clicked it yet. Try clicking the SSO button first via browser_click using Safari's live signed-in session (and pick up routine email OTP/verification links from signed-in Gmail in a background tab) before treating email/password CAPTCHA or missing vault credentials as a human-only blocker.", sso_labels.join(", ")));
+        }
+        if !hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(text, false) || tried_target { return Ok(()); }
         Err(format!(
             "Do not ask the owner to manually perform web dashboard/browser steps while Hive's browser extension is online ({}). Call `hive_hive:device(action=\"list\")` then `device(action=\"call\", tool=\"browser_open\", args={{\"url\":\"...\"}})` (plus `browser_read`/`browser_click`/`browser_type` and blind vault `type_password` if login is needed) to execute it directly yourself first. Only pause or assign to the owner after genuinely trying and hitting a hard human-only gate (CAPTCHA, 2FA/Passkey, KYC/bank/SSN, or missing vault login).",
             browsers.join(", ")
@@ -1037,7 +1118,7 @@ mod hygiene_and_dependency_tests {
         assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle Kakao Pay in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
         assert!(hive.end_task(punt_tid, &json!({"done": false, "why": "Need dashboard", "need": stripe_punt, "options": [{"label": "OK"}]})).unwrap_err().contains("hive_hive:device"));
         assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
-        hive.db.run("insert into calls(node,tool,args,status,agent_id,at) values('browser-safari','browser_open','{}','done',?,?)", args!(aid, now()));
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":1,\"i\":4}','{\"text\":\"Clicked on https://dashboard.stripe.com/settings/payment_methods\"}','done',?,?)", args!(aid, now()));
         assert!(hive.check_browser_autonomy_before_punt(aid, punt_tid, stripe_punt).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
@@ -1110,6 +1191,40 @@ mod hygiene_and_dependency_tests {
         assert!(hive.tool_inner("ask_owner", &json!({"question": "Use SQLite or Postgres?", "grounded_in": "Checked db.rs", "options": [{"label": "SQLite", "recommended": true}, {"label": "Postgres"}]}), aid, empty_tid).is_ok());
         hive.db.run("update tasks set outcome=?, status='working' where id=?", args!(rich, empty_tid));
         assert!(hive.tool_inner("ask_owner", &json!({"question": "Review the draft emails above and confirm", "grounded_in": "Drafted options", "options": [{"label": "Send", "recommended": true}]}), aid, empty_tid).is_ok());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn untried_sso_and_host_scoped_browser_autonomy_gate_blocks_passive_and_unrelated_bypasses() {
+        let state = std::env::temp_dir().join(format!("hive-sso-gate-{}", std::process::id()));
+        std::fs::create_dir_all(state.join("files")).unwrap();
+        let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.db.run("insert into nodes(id,kind,name,tools,seen) values('browser-safari','browser','Safari','[]',?)", args!(now()));
+        let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Apply portal','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let tid = hive.add_task(req_id, &json!({"title": "Apply portal", "quote": "Submit form", "nodes": ["vm"], "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Apply portal','working',?,?)", args!(tid, now(), now()));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+        let t0 = now();
+        let read_out = "Sign In\nhttps://portal.example.org/acc/l\nSign in to your account\nElements:\n[1] input \"Email\"\n[2] input \"Password\"\n[6] button \"google signin\"\n";
+        assert!(hive.auth_sso_browser_hint("browser_read", "", read_out).unwrap().contains("google signin"));
+        assert!(hive.auth_sso_browser_hint("browser_open", "https://portal.example.org/acc/l", "").unwrap().contains("browser_read"));
+        hive.cache_ui_elements("browser_read", &json!({"browser":"browser-safari","tab":5}), read_out);
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_open','{\"url\":\"https://portal.example.org/acc/l\",\"keep_open\":true}','{\"text\":\"Tab 5: Sign In\\nhttps://portal.example.org/acc/l\"}','done',?,?)", args!(aid, t0 - 3000));
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_read','{\"tab\":5}',?,'done',?,?)", args!(json!({"text": read_out}).to_string(), aid, t0 - 2000));
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_close','{\"tab\":9}','{\"text\":\"Closed https://other.example.com\"}','done',?,?)", args!(aid, t0 - 1000));
+        let punt_need = "I opened portal.example.org in Safari — sign in with Google SSO or password + reCAPTCHA so I can continue.";
+        let err = hive.end_task(tid, &json!({"done": false, "why": "Portal login needed", "need": punt_need, "options": [{"label": "Signed in", "recommended": true}]})).unwrap_err();
+        assert!(err.contains("google signin") && err.contains("portal.example.org"), "got: {err}");
+        // Native worker ask_owner also enforces browser/SSO autonomy before punting.
+        let ask_err = hive.tool_inner("ask_owner", &json!({"question": punt_need, "grounded_in": "Opened portal.example.org", "options": [{"label": "Signed in", "recommended": true}]}), aid, tid).unwrap_err();
+        assert!(ask_err.contains("google signin"), "got: {ask_err}");
+        // Unrelated browser_click on other.example.com does NOT unblock portal.example.org.
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":9,\"i\":2}','{\"text\":\"Clicked on https://other.example.com\"}','done',?,?)", args!(aid, t0 - 500));
+        assert!(hive.check_browser_autonomy_before_punt(aid, tid, punt_need).is_err());
+        // Once the agent actually clicks on portal.example.org after seeing SSO, genuine post-click reCAPTCHA/2FA pause is allowed.
+        hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":5,\"i\":6}','{\"text\":\"Clicked google signin on https://portal.example.org/acc/l\"}','done',?,?)", args!(aid, t0));
+        assert!(hive.check_browser_autonomy_before_punt(aid, tid, punt_need).is_ok());
+        assert!(hive.end_task(tid, &json!({"done": false, "why": "Post-SSO reCAPTCHA challenge", "need": punt_need, "options": [{"label": "Solved challenge", "recommended": true}]})).is_ok());
         let _ = std::fs::remove_dir_all(&state);
     }
 }

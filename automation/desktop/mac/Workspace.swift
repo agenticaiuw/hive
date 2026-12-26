@@ -76,9 +76,12 @@ struct Workspace: View {
         if inspectedTaskId != nextId { finishInspecting(inspectedTaskId, in: panelTasks) }
         inspectedTaskId = nextId
         if let nextId {
+            keepUnreadIds.remove(nextId)
             s.rememberOpenedTask(nextId, forSession: sessionKey)
             s.fetchTaskOutcome(nextId)
             s.sessionTab = .tasks
+        } else {
+            s.activeOutcomeTaskId = nil
         }
     }
 
@@ -93,8 +96,9 @@ struct Workspace: View {
         let focusSplitPanel = s.focusLayout ? IdeStore.splitFocusTasks(sortedPanelTasks) : (agent: sortedPanelTasks, personal: [])
         let defaultPanelList = focusSplitPanel.agent.isEmpty ? sortedPanelTasks : focusSplitPanel.agent
         let taskFirstDefault = !panelTasks.isEmpty && (s.sessionTab == .tasks || !hasCustomApp)
+        let validInspectedId = inspectedTaskId.flatMap { id in panelTasks.contains(where: { $0.id == id }) ? id : nil }
         let rememberedId = s.lastOpenedTaskBySession[sessionKey].flatMap { rid in panelTasks.contains(where: { $0.id == rid }) ? rid : nil }
-        let activeTaskId = taskFirstDefault ? (inspectedTaskId ?? rememberedId ?? defaultPanelList.first?.id) : nil
+        let activeTaskId = taskFirstDefault ? (validInspectedId ?? rememberedId ?? defaultPanelList.first?.id) : nil
         let inspectedTask = activeTaskId.flatMap { id in panelTasks.first(where: { $0.id == id }) }
         let hasRail = s.selectedChat != nil && (!s.subagents.isEmpty || !panelTasks.isEmpty) && !s.onHome && !(s.inFolder && s.auditPlan != nil)
         let draftKey = s.activeDraftKey
@@ -164,21 +168,31 @@ struct Workspace: View {
             }
             .onAppear {
                 // Lock the initially displayed task immediately so newly added tasks never replace what you are reading.
-                if inspectedTaskId == nil, taskFirstDefault, let lockId = activeTaskId {
-                    inspectedTaskId = lockId
+                if taskFirstDefault, let lockId = activeTaskId {
+                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
                     s.rememberOpenedTask(lockId, forSession: sessionKey)
-                }
+                } else { s.activeOutcomeTaskId = nil }
             }
-            .onChange(of: panelTasks.map(\.id)) { _, _ in
-                if inspectedTaskId == nil, taskFirstDefault, let lockId = activeTaskId {
-                    inspectedTaskId = lockId
+            .onChange(of: activeTaskId) { _, nextActiveId in
+                if taskFirstDefault, let lockId = nextActiveId {
+                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
                     s.rememberOpenedTask(lockId, forSession: sessionKey)
-                }
+                } else { s.activeOutcomeTaskId = nil }
+            }
+            .onChange(of: s.sessionTab) { _, _ in
+                if s.dashboard && !s.inFolder, taskFirstDefault, let lockId = activeTaskId {
+                    if inspectedTaskId != lockId { inspectedTaskId = lockId }
+                    s.activeOutcomeTaskId = lockId
+                } else { s.activeOutcomeTaskId = nil }
             }
             .onChange(of: s.selectedChat) { oldChat, _ in
                 finishInspecting(inspectedTaskId ?? oldChat, in: panelTasks)
                 inspectedTaskId = nil
                 keepUnreadIds.removeAll()
+                if taskFirstDefault, let lockId = rememberedId ?? defaultPanelList.first?.id {
+                    inspectedTaskId = lockId
+                    s.rememberOpenedTask(lockId, forSession: sessionKey)
+                }
             }
             .onDisappear { finishInspecting(inspectedTaskId ?? s.selectedChat, in: panelTasks) }
             .onChange(of: subRailOpen) { _, isOpen in
@@ -862,7 +876,7 @@ struct SubagentsRail: View {
                 let isErr = sub.status == "error" || sub.status == "failed"
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)); Text("Subagents").font(inter(12.5, .medium)) }
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)); Text("Subagents").font(Ink.metaFont(.medium)) }
                             .foregroundStyle(Ink.muted).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
@@ -873,8 +887,8 @@ struct SubagentsRail: View {
                 }.padding(.horizontal, 14).padding(.vertical, 10)
                 HStack(spacing: 6) {
                     if sub.isWorking { WorkingRing(size: 11) }
-                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(14, .semibold)).lineLimit(1)
-                    if !sub.status.isEmpty { Tag(text: sub.status, color: isErr ? Ink.alert : (sub.status == "done" ? Ink.good : Ink.honey), fill: isErr ? Ink.alertBg : (sub.status == "done" ? Ink.goodBg : Ink.honeyBg)).fixedSize() }
+                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
+                    if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
                     Spacer(minLength: 0)
                 }.padding(.horizontal, 14).padding(.bottom, 10)
                 Hair()
@@ -892,7 +906,7 @@ struct SubagentsRail: View {
                         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
                     } else {
                         HStack(spacing: 6) {
-                            Text(activeTab == 0 ? "Tasks" : "Subagents").font(inter(13, .semibold)).foregroundStyle(Ink.muted)
+                            Text(activeTab == 0 ? "Tasks" : "Subagents").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.muted)
                             Badge(count: activeTab == 0 ? taskBadge : s.subagents.count)
                         }
                     }
@@ -904,16 +918,16 @@ struct SubagentsRail: View {
                 if activeTab == 0 {
                     HStack(spacing: 6) {
                         Button { unreadOnly = false } label: {
-                            Text("All").font(inter(11.5, unreadOnly ? .medium : .semibold))
+                            Text("All").font(Ink.metaFont(.medium))
                                 .foregroundStyle(unreadOnly ? Ink.muted : Ink.text)
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(unreadOnly ? Color.clear : Ink.hover, in: Capsule())
                         }.buttonStyle(HandPlain()).handCursor()
                         Button { unreadOnly = true } label: {
                             HStack(spacing: 4) {
-                                Text("Unread").font(inter(11.5, unreadOnly ? .semibold : .medium))
+                                Text("Unread").font(Ink.metaFont(.medium))
                                 if unreadCount > 0 {
-                                    Text("\(unreadCount)").font(inter(10.5, .semibold)).foregroundStyle(Ink.honey)
+                                    Text("\(unreadCount)").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey)
                                 }
                             }
                             .foregroundStyle(unreadOnly ? Ink.text : Ink.muted)
@@ -922,7 +936,7 @@ struct SubagentsRail: View {
                         }.buttonStyle(HandPlain()).handCursor()
                         Spacer()
                         if activeCount > 0 {
-                            Text("\(activeCount) active").font(inter(11, .medium)).foregroundStyle(Ink.faint)
+                            Text("\(activeCount) active").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
                         }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 7)
@@ -934,7 +948,7 @@ struct SubagentsRail: View {
                             let shownTasks = unreadOnly ? agentTasks.filter(IdeStore.isPanelTaskUnread) : agentTasks
                             if shownTasks.isEmpty && personalTasks.isEmpty {
                                 Text(unreadOnly ? "All caught up — no unread tasks." : "No tasks yet.")
-                                    .font(inter(12)).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
+                                    .font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
                             }
                             let grouped = unreadOnly ? shownTasks.map { TaskThreadGroup(rootId: $0.id, head: $0, older: []) } : Self.groupThreads(shownTasks)
                             ForEach(grouped, id: \.head.id) { thread in
@@ -965,13 +979,13 @@ struct SubagentsRail: View {
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack(spacing: 6) {
                                         if sub.isWorking { WorkingRing(size: 10) }
-                                        Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .semibold)).lineLimit(1)
-                                        if !sub.status.isEmpty { Tag(text: sub.status, color: isErr ? Ink.alert : (sub.status == "done" ? Ink.good : Ink.honey), fill: isErr ? Ink.alertBg : (sub.status == "done" ? Ink.goodBg : Ink.honeyBg)).fixedSize() }
+                                        Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
+                                        if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
                                         Spacer(minLength: 0)
                                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                     }
                                     Text(sub.liveLine.isEmpty ? (sub.status == "done" ? "Finished" : "Working…") : sub.liveLine)
-                                        .font(inter(12)).foregroundStyle(sub.liveLine.isEmpty ? Ink.faint : Ink.muted).lineLimit(3)
+                                        .font(Ink.metaFont).foregroundStyle(sub.liveLine.isEmpty ? Ink.faint : Ink.muted).lineLimit(3)
                                     if !diffSpec.isEmpty || !diffDev.isEmpty {
                                         HStack(spacing: 4) {
                                             if !diffSpec.isEmpty { Tag(text: diffSpec).lineLimit(1) }
@@ -985,7 +999,7 @@ struct SubagentsRail: View {
                             }
                         }
                     }.padding(12)
-                }
+                }.scrollIndicators(.never)
             }
         }
         .frame(maxHeight: .infinity).background(Ink.bg)
@@ -1071,13 +1085,13 @@ struct SubagentsRail: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title).font(inter(indented ? 12 : 12.5, (isUnread || isSelected || isWorking) ? .semibold : .medium))
+                    Text(item.title).font(Ink.metaFont(.medium))
                         .foregroundStyle(isDone && !isUnread && !isSelected ? Ink.muted : Ink.text).lineLimit(2)
                     Spacer(minLength: 4)
                     if threadCount > 1, let onToggleThread {
                         Button(action: onToggleThread) {
                             HStack(spacing: 2) {
-                                Text("\(threadCount)").font(inter(10, .semibold))
+                                Text("\(threadCount)").font(Ink.metaFont(.semibold))
                                 Image(systemName: threadOpen ? "chevron.down" : "chevron.right").font(.system(size: 8.5, weight: .semibold))
                             }
                             .foregroundStyle(Ink.muted)
@@ -1087,14 +1101,14 @@ struct SubagentsRail: View {
                     }
                     if item.updated > 0 {
                         Text(IdeStore.ago(s.now, item.updated))
-                            .font(inter(10.5))
+                            .font(Ink.metaFont)
                             .foregroundStyle(isSelected ? Ink.honey : Ink.faint)
                             .fixedSize()
                     }
                 }
                 if let hint = Self.workingHint(for: item, nowMs: s.now) {
                     Text(hint)
-                        .font(inter(11, .medium).monospacedDigit())
+                        .font(Ink.metaFont(.medium).monospacedDigit())
                         .foregroundStyle(Ink.honey.opacity(0.85))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1103,11 +1117,11 @@ struct SubagentsRail: View {
                     HStack(spacing: 4) {
                         Image(systemName: "link").font(.system(size: 9.5))
                         Text(depLabel)
-                            .font(inter(11)).lineLimit(1)
+                            .font(Ink.metaFont).lineLimit(1)
                     }.foregroundStyle(Ink.honey.opacity(0.9))
                 } else if let hint = Self.needsHint(for: item) {
                     Text(hint)
-                        .font(inter(11, .medium))
+                        .font(Ink.metaFont(.medium))
                         .foregroundStyle(isNeedsErr ? Ink.alert.opacity(0.9) : Ink.honey.opacity(0.85))
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1132,8 +1146,8 @@ struct SubagentsRail: View {
     private func railTab(_ title: String, count: Int, highlight: Bool = false, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                Text(title).font(inter(12, active ? .semibold : .medium))
-                Text("\(count)").font(inter(10.5, .semibold))
+                Text(title).font(Ink.metaFont(.medium))
+                Text("\(count)").font(Ink.metaFont(.semibold))
                     .foregroundStyle(highlight ? Ink.onHoney : (active ? Ink.text : Ink.faint))
                     .padding(.horizontal, 5).padding(.vertical, 1)
                     .background(highlight ? Ink.honey : (active ? Ink.bg : Ink.hover), in: Capsule())
@@ -1163,15 +1177,15 @@ struct SubagentHistoryBody: View {
     @State private var visibleCount = 60
     var body: some View {
         if s.loadingSubagent {
-            VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(inter(13)).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(Ink.bodyFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if rows.isEmpty {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(inter(13)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                    if !sub.summary.isEmpty { Text(sub.summary).font(inter(12.5)).foregroundStyle(Ink.text).textSelection(.enabled) }
-                    if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(inter(12)).foregroundStyle(Ink.faint) } }
+                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
+                    if !sub.summary.isEmpty { Text(sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
+                    if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
                 }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let list = rows, shown = list.count > visibleCount ? Array(list.suffix(visibleCount)) : list
             let tailStepsId: Int? = { if case .steps(let id, _)? = shown.last { return id }; return nil }()
@@ -1187,10 +1201,10 @@ struct SubagentHistoryBody: View {
                             case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                             }
                         }
-                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(inter(12)).foregroundStyle(Ink.faint) } }
+                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
                         Color.clear.frame(height: 1).id("sub-bottom")
                     }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                 .onChange(of: sub.id) { visibleCount = 60; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
                 .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
@@ -1253,10 +1267,10 @@ struct WorkspaceReplies: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(Ink.muted)
                                 .rotationEffect(.degrees(showEarlier ? 90 : 0))
-                            Text("Earlier replies").font(inter(13, .medium)).foregroundStyle(Ink.muted)
+                            Text("Earlier replies").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.muted)
                             if !split.earlier.isEmpty { Badge(count: split.earlier.count) }
                             Spacer()
-                            Text(showEarlier ? "Hide" : "Show").font(inter(12)).foregroundStyle(Ink.faint)
+                            Text(showEarlier ? "Hide" : "Show").font(Ink.metaFont).foregroundStyle(Ink.faint)
                         }
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1279,6 +1293,7 @@ struct WorkspaceReplies: View {
             .padding(.horizontal, 28).padding(.vertical, 24)
             .frame(maxWidth: .infinity)
         }
+        .scrollIndicators(.never)
         .background(Ink.bg)
         .onAppear {
             for e in split.visible where e.id > 0 { pinnedIds.insert(e.id) }
@@ -1415,7 +1430,7 @@ struct ObjectiveDashboardView: View {
                     }
                 }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.vertical, 7)
             } else {
-                let inlineDec = Composer.activeDecision(dashboard: s.dashboard, sessionTask: t, selectedOutcomeTask: nil, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
+                let inlineDec = TaskOutcomeWorkspaceView.inlineDecision(for: t, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
                 if !latest.isEmpty || s.hasOlder || inlineDec != nil {
                     WorkspaceReplies(replies: entries, inlineDecision: inlineDec, s: s, onQuote: onQuote)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)

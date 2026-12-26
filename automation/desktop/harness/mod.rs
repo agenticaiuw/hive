@@ -308,7 +308,7 @@ pub mod hook {
             self.list.retain(|k| !k.starts_with(prefix)); self.list.push(entry); if self.list.len() > 128 { self.list.drain(0..self.list.len() - 128); }
             self.dirty = true; false
         }
-        fn inbox_due(&mut self, session: &str) -> bool { hook_state::inbox_poll_due(&mut self.list, &mut self.dirty, self.path.is_some(), &self.path.as_ref().map(|p| p.with_file_name("inbox-dirty.json")).unwrap_or_else(|| hive_protocol::conf_path("inbox-dirty")), session) }
+        fn inbox_due(&mut self, session: &str, ttl_secs: u64) -> bool { hook_state::inbox_poll_due_ttl(&mut self.list, &mut self.dirty, self.path.is_some(), &self.path.as_ref().map(|p| p.with_file_name("inbox-dirty.json")).unwrap_or_else(|| hive_protocol::conf_path("inbox-dirty")), session, ttl_secs) }
     }
     impl Drop for SeenCache { fn drop(&mut self) { if self.dirty { if let (Some(p), Ok(b)) = (&self.path, serde_json::to_vec(&self.list)) { write_atomic(p, &b); } } } }
     fn norm_event(raw: &str) -> &str {
@@ -447,7 +447,7 @@ pub mod hook {
             "memory" => matches!(tool_action(e).as_str(), "search" | "get" | "list"),
             "objects" => matches!(tool_action(e).as_str(), "" | "list" | "get" | "search"),
             "ui" => matches!(tool_action(e).as_str(), "kit_guide" | "list_apps" | "search_addons" | "settings_catalog"),
-            _ => false,
+            _ => hook_state::is_hive_wait_inbox_cmd(shell_cmd(e)),
         }
     }
     fn is_ws_publish(e: &Value, tname: &str) -> bool {
@@ -599,10 +599,8 @@ pub mod hook {
     }
 
     fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
-        #[cfg(test)]
-        let ov: Option<String> = None;
-        #[cfg(not(test))]
-        let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok();
+        #[cfg(test)] let ov: Option<String> = None;
+        #[cfg(not(test))] let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok();
         handle_with_override(e, cli_harness, cli_event, hive, seen_file, ov.as_deref())
     }
     fn handle_with_override(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>, ov: Option<&str>) -> Option<Value> {
@@ -628,7 +626,7 @@ pub mod hook {
 
         if event == "PreToolUse" {
             let mut notes = Vec::new();
-            if !delegated && seen.inbox_due(prompt_sid) {
+            if !delegated && seen.inbox_due(prompt_sid, if primary { 5 } else { 2 }) {
                 if agy {
                     if let Ok(r) = hive("GET", &inbox_url(session, true, raw_sid, primary, "peek=1"), None) {
                         if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
@@ -778,6 +776,7 @@ pub mod hook {
                 return None;
             }
             if e["continuationActive"] == true || e["stop_hook_active"] == true || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() { return None; }
+            if !primary && hive("GET", &inbox_url(session, agy, raw_sid, false, "peek=1"), None).ok().is_some_and(|r| r["coordinator_conflict"] == true) { return None; }
             if let Err(reason) = super::preferences::check(&state_path, session) { return Some(json!({"decision":if agy { "continue" } else { "block" }, "reason":reason})); }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
             let latest_reply = if agy { super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session)) } else {
@@ -796,8 +795,7 @@ pub mod hook {
             let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, prompt_sid) } else { None };
             match hook_state::evaluate_stop_gate(&state_path, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
-                hook_state::StopDecision::Allow { mark_idle, skip_checks: true } => return check_stop_inbox(hive, session, agy, raw_sid, primary, mark_idle).flatten(),
-                hook_state::StopDecision::Allow { .. } => {}
+                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge(&state_path, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if skip_checks { return check_stop_inbox(hive, session, agy, raw_sid, primary, mark_idle).flatten(); } }
             }
             if !folder.is_empty() && Path::new(&folder).is_dir() {
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
@@ -861,7 +859,7 @@ pub mod hook {
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
             for m in &msgs {
                 let raw = m["text"].as_str().unwrap_or("").trim();
-                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); }
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
             }
             if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; } if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
             let tl = if reachable { hook_state::open_task_lines(&tasks) } else { hook_state::offline_open(&state_path, session) };
@@ -882,7 +880,7 @@ pub mod hook {
         let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &format!("{:016x}", fnv1a(prompt))) {
             let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, &folder, &project, session, agy, raw_sid, primary);
-            if let Some(c) = conflict { seen.dirty = false; return emit(agy, out_event, &c); }
+            if let Some(c) = conflict { seen.dirty = false; hook_state::mark_task_recorded(&state_path, prompt_sid, false); return emit(agy, out_event, &c); }
             if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
             inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
@@ -890,7 +888,7 @@ pub mod hook {
             if need_full { let c = super::read_set::format_contracts(&rs_path, &folder, 900); if !c.is_empty() { out += &format!("{c}\n"); } }
             for m in &msgs {
                 let raw = m["text"].as_str().unwrap_or("").trim();
-                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); }
+                if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
             }
             if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; } if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
@@ -915,8 +913,8 @@ pub mod hook {
             }
             return emit(agy, out_event, &out);
         }
-        if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid)) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, raw_sid, primary, ""), None) { if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); } }
+        if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid, if primary { 5 } else { 2 })) {
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, raw_sid, primary, ""), None) { if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
         }
         emit(agy, out_event, &out)
     }
@@ -1486,14 +1484,14 @@ pub mod hook {
             let _ = std::fs::remove_file(&seen_p); let _ = handle_with_override(&desk_ev, "antigravity", "PreInvocation", &empty_hive, Some(&seen_p), None);
             assert!(hook_state::pending_prompt(&seen_p.with_file_name("hook-state.json"), "desk-parent-1").is_none());
             let (c_calls, pre_cli) = (std::cell::RefCell::new(Vec::<String>::new()), json!({"hookEventName":"PreToolUse","conversationId":"cli-child-9","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Target":"x","Replacement":"y"}}}));
-            let c_hive = |_m: &str, p: &str, _b: Option<&Value>| { c_calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"desk-parent-1"}) } else { json!([]) }) };
+            let c_hive = |_m: &str, p: &str, _b: Option<&Value>| { c_calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { if p.contains("primary=0") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"desk-parent-1"}) } else { json!({"messages":[],"tasks":[]}) } } else if p.starts_with("/api/tasks?") { json!([{"id":1,"status":"open","title":"T1"},{"id":2,"status":"open","title":"T2"},{"id":3,"status":"open","title":"T3"}]) } else { json!([]) }) };
             let (d1, d2) = (handle_with_override(&pre_cli, "antigravity", "PreToolUse", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap(), handle_with_override(&pre_cli, "antigravity", "PreToolUse", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap());
             let pi = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cli-child-9","workspacePaths":[&dir_s],"lastUserInput":"Keep editing","invocationNum":2}), "antigravity", "PreInvocation", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1")).unwrap();
-            assert!(d1["decision"] == "deny" && d2["decision"] == "deny" && d1["reason"].as_str().unwrap().contains("desk-parent-1") && d1["reason"].as_str().unwrap().contains("stand down") && !c_calls.borrow().iter().take(2).any(|c| c.starts_with("/api/inbox") && !c.contains("peek=1")) && pi["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Single-coordinator lease"));
+            let stop_cli = handle_with_override(&json!({"hookEventName":"Stop","conversationId":"cli-child-9","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &c_hive, Some(&seen_p), Some("antigravity:desk-parent-1"));
+            let sp = seen_p.with_file_name("hook-state.json"); hook_state::set_pending_prompt(&sp, "desk-parent-1", "Untracked ask"); let wi_ok = handle_with_override(&json!({"hookEventName":"PreToolUse","conversationId":"desk-parent-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"exec /Applications/Hive.app/Contents/MacOS/hive wait-inbox desk-parent-1 --timeout 1200"}}}), "antigravity", "PreToolUse", &c_hive, Some(&seen_p), None);
+            assert!(d1["decision"] == "deny" && d2["decision"] == "deny" && d1["reason"].as_str().unwrap().contains("desk-parent-1") && d1["reason"].as_str().unwrap().contains("stand down") && !c_calls.borrow().iter().take(2).any(|c| c.starts_with("/api/inbox") && !c.contains("peek=1")) && pi["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("Single-coordinator lease") && stop_cli.is_none() && hook_state::pending_prompt(&sp, "cli-child-9").is_none() && wi_ok.is_none());
             std::fs::remove_dir_all(&dir).ok();
         }
     }
 }
-
-mod preferences;
-pub mod mcp;
+mod preferences; pub mod mcp;

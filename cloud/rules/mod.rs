@@ -465,9 +465,11 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
 
 mod guards;
 mod bloat;
+mod outbound;
 pub mod verifiers;
 pub use bloat::*;
 pub use guards::*;
+pub use outbound::*;
 
 #[path = "../audit.rs"]
 mod audit;

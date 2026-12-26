@@ -454,25 +454,28 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
 
 pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
     let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
-    let (aid, cur_st, is_done, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), s(&row["status"]) == "done", !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
+    let (aid, cur_st, is_settled, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), matches!(s(&row["status"]).as_str(), "done" | "needs" | "dropped"), !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
     let (who, txt, prog, mut new_prog, mut reopen_sub) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>, false);
     if who == "subagent" {
         let sv = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({})); let (sid, sst, mut snm, ssum, mut updated) = (s(&sv["id"]), s(&sv["status"]), s(&sv["name"]), s(&sv["summary"]), false);
         reopen_sub = !matches!(sst.as_str(), "done" | "error") && matches!(cur_st.as_str(), "open" | "idle");
         if sv["heartbeat"] == true && !sid.is_empty() { if let Some(prev) = hive.db.all("select id, text from log where task_id=? and who='subagent' order by id desc limit 24", args!(tid)).into_iter().find(|r| serde_json::from_str::<Value>(&s(&r["text"])).ok().is_some_and(|v| s(&v["id"]) == sid || (!s(&v["call_id"]).is_empty() && s(&v["call_id"]) == sid))) { let mut m = serde_json::from_str::<Value>(&s(&prev["text"])).unwrap_or_else(|_| json!({})); if snm.is_empty() { snm = s(&m["name"]); } else { m["name"] = json!(snm.clone()); }; if !ssum.is_empty() { m["summary"] = json!(ssum.clone()); }; m["status"] = json!(if sst.is_empty() { "working" } else { sst.as_str() }); hive.db.run("update log set at=?, text=? where id=?", args!(ts, m.to_string(), prev["id"].as_i64().unwrap_or(0))); updated = true; } }
         if !updated && !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
-        if !is_done {
+        if !is_settled {
             let cs = if is_generic_sub_summary(&ssum) || ssum.eq_ignore_ascii_case("stopped") { String::new() } else { ssum.trim().to_string() };
             new_prog = if matches!(sst.as_str(), "done" | "error") { if !cs.is_empty() { Some(format!("Subagent {}: {}", if sst == "error" { "error" } else { "finished" }, hive_protocol::short(&cs, 180))) } else if cur_prog.starts_with("Subagent") { Some(String::new()) } else { None } } else if !snm.is_empty() && !cs.is_empty() { Some(format!("Subagent ({snm}): {}", hive_protocol::short(&cs, 180))) } else if !snm.is_empty() { Some(format!("Subagent: {snm}")) } else if !cs.is_empty() { Some(format!("Subagent: {}", hive_protocol::short(&cs, 200))) } else { None };
         }
     } else {
         if !txt.trim().is_empty() { hive.log(aid, tid, 0, &who, &txt); }
-        if b["log_only"] != true && !is_done && !matches!(who.as_str(), "command" | "tool-item" | "tool") {
+        if b["log_only"] != true && !is_settled && !matches!(who.as_str(), "command" | "tool-item" | "tool" | "context" | "cite" | "influence" | "diff" | "check" | "thinking") {
             let multi = || aid > 0 && hive.db.get("select count(*) as n from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status in ('open','working','idle','needs')", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= 2;
             if !prog.trim().is_empty() { new_prog = Some(hive_protocol::short(ops::summary_text(&prog), 240)); } else if !has_out && ((who == "owner" && b["resume"] != true) || (who != "owner" && !multi())) { new_prog = Some(hive_protocol::short(ops::summary_text(&txt), 240)); }
         }
     }
-    if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), p, ts, ts, tid)); } else { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), ts, ts, tid)); }
+    // Never bump `updated` (or overwrite progress) on already-settled (`done`/`needs`/`dropped`) tasks from background heartbeats or log-only posts; only explicit `resume: true` transitions `needs` -> `working`.
+    if !is_settled && (b["log_only"] != true || reopen_sub || new_prog.is_some()) {
+        if let Some(p) = new_prog { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, progress=?, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), p, ts, ts, tid)); } else { hive.db.run("update tasks set status=case when ?=1 then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(i64::from(reopen_sub), ts, ts, tid)); }
+    }
     if b["resume"] == true { hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, updated=? where id=? and status='needs'", args!(now(), tid)); }
     if b["resume"] == true || who == "owner" { ops::resolve_open_clarifications(hive, tid, aid, if who == "owner" { "owner_progress" } else { "resumed" }); }
     if aid > 0 { hive.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); }
@@ -599,6 +602,85 @@ mod tests {
         assert_eq!((s(&hive.db.get("select progress from tasks where id=?", args!(t_sib)).unwrap()["progress"]).as_str(), hive.db.all("select id from log where task_id=? and who='subagent'", args!(t_sib)).len()), ("Subagent (SvelteKit Engineer): Editing src/App.svelte", 1));
         assert_eq!(handle_task_progress(&hive, t_sib, &json!({"who":"subagent","text":json!({"id":"sub-hb-1","status":"done","summary":"Stopped"}).to_string()})).status, 200);
         assert_eq!(s(&hive.db.get("select progress from tasks where id=?", args!(t_sib)).unwrap()["progress"]).as_str(), "");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_done_and_needs_tasks_stay_read_across_heartbeats_logs_and_metadata_touches() {
+        let dir = std::env::temp_dir().join(format!("hive-state-read-sticky-{}", std::process::id())); std::fs::remove_dir_all(&dir).ok();
+        let hive = Arc::new(Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into()));
+        let auth = format!("Bearer {}", crate::api::new_token(&hive, "test"));
+        let api = |m: &str, p: &str, body: Value| -> (u16, Value) {
+            let bytes = if body.is_null() { vec![] } else { serde_json::to_vec(&body).unwrap() };
+            let r = crate::api::handle(&hive, crate::api::Req { method: m.into(), path: p.into(), query: Default::default(), headers: [("authorization".into(), auth.clone())].into(), body: bytes, peer: "127.0.0.1".into() });
+            (r.status, serde_json::from_slice(&r.body).unwrap_or(Value::Null))
+        };
+        let aid = hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('antigravity','antigravity:sess-read','external','working','sess-read',0,1,1)", &[]);
+        let old = now() - 120_000;
+        let t_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,outcome,progress,at,updated,mode) values(1,'demo','Build parser','Build parser','done',?,'Verified parser output.','[done] Verified parser output.',?,?,'checklist')", args!(aid, old, old));
+        let t_needs = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,outcome,why,need,progress,at,updated,mode) values(1,'demo','Confirm release scope','Confirm scope','needs',?,'Initial scope proposal.','Need direction','Pick option A or B','[blocked] Pick option A or B',?,?,'checklist')", args!(aid, old, old));
+        let t_work = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,progress,at,updated,mode) values(1,'demo','Active worker','Run suite','working',?,'Running suite',?,?,'checklist')", args!(aid, old, old));
+        hive.log(aid, t_done, 0, "done", "Verified parser output.");
+        hive.log(aid, t_needs, 0, "needs you", "Pick option A or B");
+
+        // 1. Marking done & needs read persists reviewed_at >= updated, advances checked_log_id, and clears unread_updates.
+        for tid in [t_done, t_needs] {
+            let (st, v) = api("POST", &format!("/api/tasks/{tid}/review"), json!({"reviewed": true}));
+            assert_eq!((st, v["ok"].as_bool(), v["reviewed_at"].as_i64()), (200, Some(true), Some(old)));
+        }
+        let (_, st0) = api("GET", "/api/state", Value::Null);
+        let find_t = |st: &Value, id: i64| st["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(id)).unwrap().clone();
+        for tid in [t_done, t_needs] {
+            let t = find_t(&st0, tid);
+            assert!(t["reviewed_at"].as_i64().unwrap() >= t["updated"].as_i64().unwrap() && t["checked_at"].as_i64().unwrap() > 0 && t["checked_log_id"].as_i64().unwrap() > 0 && t["unread_updates"].as_i64() == Some(0), "task {tid} must be read with 0 unread_updates: {t}");
+        }
+
+        // 2. Background subagent heartbeats, log_only posts, tool logs, sibling view sync, start_tasks, metadata edits, and identical end_tasks retries must NOT bump updated or flip read tasks back to unread.
+        for tid in [t_done, t_needs] {
+            assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"subagent","text":json!({"id":"sub-bg-1","name":"Background Worker","status":"working","heartbeat":true,"summary":"Running checks"}).to_string()})).status, 200);
+            assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"subagent","text":json!({"id":"sub-bg-1","name":"Background Worker","status":"done","summary":"Finished"}).to_string()})).status, 200);
+            assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"agent","text":"Trailing log line","log_only":true})).status, 200);
+            assert_eq!(handle_task_progress(&hive, tid, &json!({"who":"tool-item","text":"{\"tool\":\"shell\",\"status\":\"completed\"}"})).status, 200);
+            assert!(ops::report_progress(&hive, crate::db::ops::Actor { agent_id: aid, task_id: tid, role: crate::db::ops::Role::Worker }, "working", "Stray progress", "").is_ok());
+            assert!(ops::grant_nodes(&hive, crate::db::ops::Actor { agent_id: 0, task_id: 0, role: crate::db::ops::Role::Owner }, tid, &["mac".into()]).is_ok());
+            assert!(hive.update_task_depends_on(tid, &json!([])).is_ok());
+            assert!(hive.handoff_task_node(tid, "vm", "test").is_ok());
+        }
+        // Sibling canvas broadcast updates view_rev on sibling `needs` task WITHOUT bumping updated or flipping it unread.
+        assert!(ops::set_task_view(&hive, t_work, "<main><h2>Live Board</h2></main>", &json!({})).is_ok());
+        // No-op clear_view on done task and start_tasks on already-done task must also leave updated untouched.
+        assert!(ops::set_task_view(&hive, t_done, "", &Value::Null).is_ok());
+        assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": t_done, "estimated_mins": 5})).is_ok());
+        // Idempotent duplicate end_tasks with identical outcome/need must preserve read state.
+        let opts2 = json!([{"label":"Option A"},{"label":"Option B"}]);
+        hive.tool_inner("end_tasks", &json!({"tasks":[{"task":t_done,"done":true,"outcome":"Verified parser output."},{"task":t_needs,"done":false,"outcome":"Initial scope proposal.","why":"Need direction","need":"Pick option A or B","options":opts2}]}), aid, t_work).unwrap();
+
+        for tid in [t_done, t_needs] {
+            let row = hive.db.get("select status, updated, reviewed_at, progress, view_rev from tasks where id=?", args!(tid)).unwrap();
+            assert_eq!((row["updated"].as_i64(), row["reviewed_at"].as_i64()), (Some(old), Some(old)), "non-substantive touches must never bump updated or un-read task {tid}: {row}");
+        }
+        assert!(hive.db.get("select view_rev from tasks where id=?", args!(t_needs)).unwrap()["view_rev"].as_i64().unwrap_or(0) >= 1, "sibling needs task still receives view_rev");
+        assert!(s(&hive.db.get("select progress from tasks where id=?", args!(t_needs)).unwrap()["progress"]).contains("Pick option A or B"));
+
+        // Subagent heartbeat on active `working` task STILL updates progress and updated.
+        assert_eq!(handle_task_progress(&hive, t_work, &json!({"who":"subagent","text":json!({"id":"sub-act-1","name":"Active Worker","status":"working","heartbeat":true,"summary":"Compiling"}).to_string()})).status, 200);
+        let w_row = hive.db.get("select updated, progress from tasks where id=?", args!(t_work)).unwrap();
+        assert!(w_row["updated"].as_i64().unwrap() > old && s(&w_row["progress"]).contains("Compiling"));
+
+        // Owner manual "Mark done" marks task done AND already read.
+        let aid_m = hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('codex','codex:manual','worker','working','manual',0,1,1)", &[]);
+        let t_man = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated,mode) values(1,'demo','Manual close','q','working',?,?,?,'direct')", args!(aid_m, old, old));
+        hive.end_task(t_man, &json!({"done":true,"manual":true,"outcome":"Closed from Board"})).unwrap();
+        let m_row = hive.db.get("select status, updated, reviewed_at from tasks where id=?", args!(t_man)).unwrap();
+        assert!(s(&m_row["status"]) == "done" && m_row["reviewed_at"].as_i64().unwrap() >= m_row["updated"].as_i64().unwrap() && m_row["reviewed_at"].as_i64().unwrap() > 0);
+
+        // 3. Genuinely NEW substantive outcome/need updates DO reset reviewed_at=0 and bump updated (marking unread!).
+        let opts3 = json!([{"label":"Option A"},{"label":"Option B"},{"label":"Option C"}]);
+        hive.tool_inner("end_tasks", &json!({"tasks":[{"task":t_done,"done":true,"outcome":"Verified parser output + added edge-case benchmarks."},{"task":t_needs,"done":false,"outcome":"Expanded scope proposal.","why":"Updated options","need":"Pick option A, B, or C","options":opts3}]}), aid, t_work).unwrap();
+        for tid in [t_done, t_needs] {
+            let row = hive.db.get("select updated, reviewed_at from tasks where id=?", args!(tid)).unwrap();
+            assert!(row["updated"].as_i64().unwrap() > old && row["reviewed_at"].as_i64() == Some(0), "new substantive update must mark task {tid} unread: {row}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

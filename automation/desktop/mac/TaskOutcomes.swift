@@ -5,9 +5,9 @@ import SwiftUI
 // MARK: - Unified Continuous-Selection Markdown (Headings, Lists, Code & Native NSTextTable) + Rich Multi-Format Task Outcomes
 
 enum UnifiedMarkdownBuilder {
-    private static let bodyFont = NSFont(name: "Inter", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5)
-    private static let boldFont = NSFont(name: "Inter-SemiBold", size: 14.5) ?? NSFont.systemFont(ofSize: 14.5, weight: .semibold)
-    private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+    private static let bodyFont = NSFont(name: "Inter", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5)
+    private static let boldFont = NSFont(name: "Inter-SemiBold", size: 13.5) ?? NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    private static let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private static let fgColor = NSColor(Ink.text)
     private static let mutedColor = NSColor(Ink.muted)
     private static let linkColor = NSColor(Ink.link)
@@ -159,7 +159,7 @@ enum UnifiedMarkdownBuilder {
                 appendBreakIfNeeded()
                 let lvl = trim.prefix(while: { $0 == "#" }).count
                 let txt = String(trim.dropFirst(lvl)).trimmingCharacters(in: .whitespaces)
-                let size: CGFloat = lvl == 1 ? 18 : (lvl == 2 ? 15.5 : 14)
+                let size: CGFloat = lvl == 1 ? 19 : (lvl == 2 ? 15 : 13.5)
                 let hf = NSFont(name: "Inter-SemiBold", size: size) ?? NSFont.systemFont(ofSize: size, weight: .semibold)
                 let ps = NSMutableParagraphStyle()
                 ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0
@@ -509,8 +509,8 @@ struct DiffOutcomeView: View {
                                 .font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                             Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
                             Spacer()
-                            if sec.added > 0 { Text("+\(sec.added)").font(mono(11.5)).foregroundStyle(Ink.good) }
-                            if sec.removed > 0 { Text("-\(sec.removed)").font(mono(11.5)).foregroundStyle(Ink.alert) }
+                            if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
+                            if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
                         }
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(Ink.hover)
@@ -533,7 +533,7 @@ struct DiffOutcomeView: View {
                                         .background(isAdd ? Ink.goodBg.opacity(0.45) : (isDel ? Ink.alertBg.opacity(0.55) : Color.clear))
                                 }
                             }.padding(.vertical, 6)
-                        }
+                        }.scrollIndicators(.never)
                     }
                 }
                 .background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
@@ -552,7 +552,7 @@ private struct CollapsibleOutcomeSection: View {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(open ? 90 : 0))
-                    Text(summary).font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                    Text(summary).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Spacer()
                 }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
@@ -601,7 +601,7 @@ private struct OutcomeImageCard: View {
                         Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
                             .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
                         if compact || !caption.isEmpty {
-                            HStack(spacing: 6) { Text(title).font(inter(11.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
+                            HStack(spacing: 6) { Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
                         }
                     }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
@@ -610,18 +610,18 @@ private struct OutcomeImageCard: View {
             } else if !loadDone {
                 HStack(spacing: 7) {
                     Spinner()
-                    Text(title).font(inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
+                    Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 4)
                 }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             } else {
                 HStack(spacing: 8) {
                     Image(systemName: "photo.badge.exclamationmark").font(.system(size: 12.5)).foregroundStyle(Ink.faint)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(title).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                        Text("Image unavailable on server").font(inter(11)).foregroundStyle(Ink.faint)
+                        Text(title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                        Text("Image unavailable on server").font(Ink.metaFont).foregroundStyle(Ink.faint)
                     }
                     Spacer(minLength: 6)
-                    Button("Retry") { reloadToken += 1 }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link).handCursor()
+                    Button("Retry") { reloadToken += 1 }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).handCursor()
                 }.padding(.horizontal, 10).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
         }
@@ -688,7 +688,7 @@ struct TaskOutcomeWorkspaceView: View {
     }
     static func upNextSummary(for item: TaskItem, unmetDeps: [TaskItem]) -> String? {
         guard item.status == "waiting_on" || (!unmetDeps.isEmpty && item.status != "done") else { return nil }
-        return unmetDeps.isEmpty ? "Up next" : "Up next · after \(unmetDeps.map(\.title).joined(separator: ", "))"
+        return unmetDeps.isEmpty ? "Up next" : "Up next — after \(unmetDeps.map(\.title).joined(separator: ", "))"
     }
     static func stripBlockedPrefix(_ raw: String) -> String { raw.replacingOccurrences(of: #"^\s*\[blocked\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines) }
     static func isDuplicateWaitingCopy(_ candidate: String, of references: [String]) -> Bool {
@@ -706,7 +706,8 @@ struct TaskOutcomeWorkspaceView: View {
         let detailOutcome = detail?.outcome ?? "", fullOutcome = !detailOutcome.isEmpty ? detailOutcome : (item.status == "needs" && isLoading && !item.outcomeComplete ? "" : item.outcome), cleanProg = stripBlockedPrefix(item.progress)
         guard item.status == "needs" else { return ("", "", fullOutcome, false, (item.status != "done" && !cleanProg.isEmpty && !isDuplicateWaitingCopy(cleanProg, of: [fullOutcome, item.title])) ? cleanProg : "") }
         if item.hasPendingApproval { return ("", "", stripBlockedPrefix(fullOutcome), false, "") }
-        let prompt = item.decisionPrompt, hasClarify = item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)
+        let hasOwnClarify = item.clarifyTaskId == 0 || item.clarifyTaskId == item.id
+        let prompt = item.decisionPrompt, hasClarify = hasOwnClarify && item.workspaceDecision && !item.effectiveNeedsIsError && (!item.clarifyOptions.isEmpty || !item.question.isEmpty || !prompt.isEmpty)
         let cleanWhy = stripBlockedPrefix((detail?.why.isEmpty == false) ? detail!.why : item.why), cleanNeed = stripBlockedPrefix((detail?.need.isEmpty == false) ? detail!.need : item.need)
         let showWhy = (!cleanWhy.isEmpty && !(hasClarify && isDuplicateWaitingCopy(cleanWhy, of: [item.why, prompt]))) ? cleanWhy : ""
         let showNeed = (!cleanNeed.isEmpty && !isDuplicateWaitingCopy(cleanNeed, of: [showWhy]) && !(hasClarify && isDuplicateWaitingCopy(cleanNeed, of: [prompt]))) ? cleanNeed : ""
@@ -735,34 +736,43 @@ struct TaskOutcomeWorkspaceView: View {
         return (active, rows)
     }
 
+    static func inlineDecision(for item: TaskItem, dashboard: Bool, allTasks: [TaskItem], answeredKey: String?, pendingApprovals: [ApprovalItem] = []) -> TaskItem? {
+        guard item.clarifyTaskId == 0 || item.clarifyTaskId == item.id else { return nil }
+        guard let dec = Composer.activeDecision(dashboard: dashboard, sessionTask: nil, selectedOutcomeTask: item, allTasks: allTasks, answeredKey: answeredKey, pendingApprovals: pendingApprovals), dec.id == item.id else { return nil }
+        return dec
+    }
+
     var body: some View {
-        let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isUnread = IdeStore.isPanelTaskUnread(item)
-        let statusText = isWaitingOn ? "Up next" : (isNeeds ? "Waiting" : (isDone ? "Done" : (item.status == "working" ? "Working" : "Open")))
-        let statusColor = isNeeds ? Ink.honey : (isDone ? Ink.good : Ink.muted), statusFill = isNeeds ? Ink.honeyBg : (isDone ? Ink.goodBg : Ink.hover)
+        let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isWorking = item.status == "working", isUnread = IdeStore.isPanelTaskUnread(item)
+        let isErr = isNeeds && item.effectiveNeedsIsError
         let fullHtml = detail?.outcomeHtml ?? "", fullDiff = detail?.outcomeDiff ?? "", fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
         let isFetching = s.loadingTaskOutcomes.contains(item.id)
         let w = Self.waitingDisplay(item: item, detail: detail, isLoading: isFetching), showWhy = w.showWhy, showNeed = w.showNeed, bodyText = w.bodyText, hasClarifyCard = w.hasClarifyCard
         let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), activeSubs = folded.activeSubs, stepRows = folded.rows
-        let inlineDecision = Composer.activeDecision(dashboard: s.dashboard, sessionTask: s.task, selectedOutcomeTask: item, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
+        let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
         ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if isWaitingOn {
-                    HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 10.5, weight: .medium)); Text(statusText).font(inter(11.5, .semibold)).lineLimit(1) }
+                    HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 11, weight: .medium)); Text("Up next").font(Ink.metaFont(.semibold)).lineLimit(1) }
                         .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
-                } else { Tag(text: statusText, color: statusColor, fill: statusFill).fixedSize() }
+                } else if isNeeds || isWorking {
+                    Tag(text: isErr ? "Error" : (isNeeds ? "Waiting" : "Working"), color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize()
+                } else if isDone {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Ink.good).accessibilityLabel("Completed")
+                }
                 let timing = item.timingBadge(nowMs: s.now)
                 if !timing.isEmpty {
-                    Text(timing).font(inter(11.5, .medium).monospacedDigit()).foregroundStyle(Ink.muted)
+                    Text(timing).font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.muted)
                         .padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
                 }
-                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint) }
+                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
                 if let dec = inlineDecision {
                     let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
                     Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: picked != nil ? "checkmark.circle.fill" : "arrow.down").font(.system(size: 9.5, weight: .semibold))
-                            Text(picked != nil ? "Choice selected" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")).font(inter(11.5, .semibold))
+                            Image(systemName: picked != nil ? "checkmark.circle.fill" : "arrow.down").font(.system(size: 10, weight: .semibold))
+                            Text(picked != nil ? "Choice selected" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")).font(Ink.metaFont(.semibold))
                         }.foregroundStyle(Ink.honey).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.honeyBg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
                     }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Jump to pending decision below")
                 }
@@ -770,7 +780,7 @@ struct TaskOutcomeWorkspaceView: View {
                 Button { s.speakTaskOutcome(item) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
-                        Text(s.ttsSpeaking ? "Stop" : "Listen").font(inter(12, .medium))
+                        Text(s.ttsSpeaking ? "Stop" : "Listen").font(Ink.metaFont(.medium))
                         Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.85) : Ink.faint)
                             .padding(.horizontal, 4).padding(.vertical, 1).background(s.ttsSpeaking ? Ink.alert.opacity(0.18) : Ink.hover, in: RoundedRectangle(cornerRadius: 4))
                     }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).padding(.horizontal, 10).frame(height: 28)
@@ -780,7 +790,7 @@ struct TaskOutcomeWorkspaceView: View {
                 Button { s.toggleFollowUp(task: item) } label: {
                     HStack(spacing: 5) {
                         Image(systemName: isQueued ? "checkmark" : "arrowshape.turn.up.left").font(.system(size: 10.5, weight: .semibold))
-                        Text(isQueued ? "In prompt" : "Follow up").font(inter(12, .semibold))
+                        Text(isQueued ? "In prompt" : "Follow up").font(Ink.metaFont(.semibold))
                         Text("⌘R").font(mono(9.5)).foregroundStyle(isQueued ? Ink.honey : Ink.faint)
                             .padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4))
                     }.foregroundStyle(isQueued ? Ink.honey : Ink.text).padding(.horizontal, 10).frame(height: 28)
@@ -791,7 +801,7 @@ struct TaskOutcomeWorkspaceView: View {
                         if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
                         else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
                     } label: {
-                        HStack(spacing: 5) { Image(systemName: isUnread ? "envelope.open" : "envelope.badge").font(.system(size: 11)); Text(isUnread ? "Mark read" : "Mark unread").font(inter(12, .medium)) }
+                        HStack(spacing: 5) { Image(systemName: isUnread ? "envelope.open" : "envelope.badge").font(.system(size: 11)); Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium)) }
                             .foregroundStyle(isUnread ? Ink.honey : Ink.muted).padding(.horizontal, 10).frame(height: 28)
                             .background(isUnread ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isUnread ? Ink.honey.opacity(0.45) : Ink.line))
                     }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
@@ -818,10 +828,10 @@ struct TaskOutcomeWorkspaceView: View {
                                         HStack(spacing: 7) {
                                             Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                             if prevUnread { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
-                                            else { Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint) }
-                                            Text(prev.title).font(inter(12.5, prevUnread ? .semibold : .regular)).foregroundStyle(prevUnread ? Ink.text : Ink.faint).lineLimit(1)
+                                            else { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint) }
+                                            Text(prev.title).font(Ink.metaFont(.medium)).foregroundStyle(prevUnread ? Ink.text : Ink.faint).lineLimit(1)
                                             Spacer(minLength: 4)
-                                            if prev.updated > 0 { Text(IdeStore.ago(s.now, prev.updated)).font(inter(10.5)).foregroundStyle(prevUnread ? Ink.honey : Ink.faint) }
+                                            if prev.updated > 0 { Text(IdeStore.ago(s.now, prev.updated)).font(Ink.metaFont).foregroundStyle(prevUnread ? Ink.honey : Ink.faint) }
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(HandPlain()).handCursor()
                                     if isOpen && !prev.outcome.isEmpty {
@@ -835,18 +845,18 @@ struct TaskOutcomeWorkspaceView: View {
                             }
                         }
                     }
-                    Text(item.title).font(inter(19, .semibold)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Text(item.title).font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
                     let unmetDeps = depIds.compactMap { did in sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }.filter { $0.status != "done" }
                     let upNextText = Self.upNextSummary(for: item, unmetDeps: unmetDeps)
                     if upNextText != nil || !depIds.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             if let upNextText {
-                                HStack(spacing: 6) { Image(systemName: "clock").font(.system(size: 11.5)).foregroundStyle(Ink.muted); Text(upNextText).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(2) }
+                                HStack(spacing: 6) { Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(Ink.muted); Text(upNextText).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(2) }
                             }
                             if !depIds.isEmpty {
                                 HStack(spacing: 6) {
-                                    if upNextText == nil { Image(systemName: "link").font(.system(size: 11)).foregroundStyle(Ink.faint); Text("Depends on:").font(inter(11.5, .medium)).foregroundStyle(Ink.faint) }
+                                    if upNextText == nil { Image(systemName: "link").font(.system(size: 11)).foregroundStyle(Ink.faint); Text("Depends on:").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint) }
                                     ForEach(depIds, id: \.self) { did in
                                         let depTask = sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }), depDone = depTask?.status == "done"
                                         Button {
@@ -854,7 +864,7 @@ struct TaskOutcomeWorkspaceView: View {
                                         } label: {
                                             HStack(spacing: 4) {
                                                 Image(systemName: depDone ? "checkmark.circle.fill" : "link").font(.system(size: 10)).foregroundStyle(depDone ? Ink.good : Ink.muted)
-                                                Text(depTask?.title ?? "Prerequisite task").font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                                Text(depTask?.title ?? "Prerequisite task").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                                             }.padding(.horizontal, 8).padding(.vertical, 3).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                                         }.buttonStyle(HandPlain()).handCursor()
                                     }
@@ -867,21 +877,19 @@ struct TaskOutcomeWorkspaceView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 6) {
                                 Image(systemName: "slider.horizontal.3").font(.system(size: 11)).foregroundStyle(Ink.honey)
-                                Text("Quick Settings for This Task").font(inter(12, .semibold)).foregroundStyle(Ink.muted)
+                                Text("Quick Settings for This Task").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
                             }
                             ForEach(controls) { ctrl in
                                 HStack(alignment: .center, spacing: 12) {
                                     VStack(alignment: .leading, spacing: 3) {
                                         HStack(spacing: 6) {
-                                            Text(ctrl.title).font(inter(13, .semibold)).foregroundStyle(Ink.text).textSelection(.enabled)
-                                            if ctrl.active {
-                                                Tag(text: "Active", color: Ink.good, fill: Ink.goodBg).fixedSize()
-                                            } else if !ctrl.currentText.isEmpty {
-                                                Tag(text: "Now: \(ctrl.currentText)", color: Ink.muted, fill: Ink.hover).fixedSize()
+                                            Text(ctrl.title).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).textSelection(.enabled)
+                                            if !ctrl.active && !ctrl.currentText.isEmpty {
+                                                Text("Now: \(ctrl.currentText)").font(Ink.metaFont).foregroundStyle(Ink.faint)
                                             }
                                         }
                                         if !ctrl.detail.isEmpty {
-                                            Text(ctrl.detail).font(inter(12)).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                            Text(ctrl.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                         }
                                     }.frame(maxWidth: .infinity, alignment: .leading)
                                     HStack(spacing: 6) {
@@ -900,10 +908,10 @@ struct TaskOutcomeWorkspaceView: View {
                         }
                     }
                     if isNeeds && !showWhy.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) { Text("Context").font(inter(12, .semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showWhy, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                        VStack(alignment: .leading, spacing: 5) { Text("Context").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showWhy, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
                     }
                     if isNeeds && !showNeed.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) { Text("Waiting on").font(inter(12, .semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showNeed, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                        VStack(alignment: .leading, spacing: 5) { Text("Waiting on").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: showNeed, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
                     }
                     if !fullHtml.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         TaskDashboard(id: item.id, version: max(item.updated, 1), customPath: "/api/tasks/\(item.id)/outcome/view", loading: $htmlLoading)
@@ -914,32 +922,32 @@ struct TaskOutcomeWorkspaceView: View {
                         let stale = (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
                         let timedOut = loadTimedOut && stale
                         if !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent")) {
-                            HStack(spacing: 8) { if item.status == "working" { Spinner() }; Text(w.liveProgress).font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                            HStack(spacing: 8) { if item.status == "working" { Spinner() }; Text(w.liveProgress).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
                         }
                         ForEach(activeSubs) { sub in
                             Button { s.openSubagentHistory(sub) } label: {
                                 HStack(spacing: 8) {
                                     Spinner()
-                                    VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sub.name).font(inter(12.5, .semibold)).foregroundStyle(Ink.text).lineLimit(1); Tag(text: "Working", color: Ink.honey, fill: Ink.honeyBg).fixedSize(); if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(inter(10.5)).foregroundStyle(Ink.faint) } }; Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2) }.frame(maxWidth: .infinity, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sub.name).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text).lineLimit(1); Tag(text: "Working", color: Ink.honey, fill: Ink.honeyBg).fixedSize(); if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(Ink.metaFont).foregroundStyle(Ink.faint) } }; Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2) }.frame(maxWidth: .infinity, alignment: .leading)
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
                             }.buttonStyle(HandPlain()).handCursor()
                         }
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
                         if isFetching && stale && !timedOut {
-                            HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(inter(12.5)).foregroundStyle(Ink.muted) }
+                            HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
                         } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
                             HStack(spacing: 10) {
-                                Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(inter(12)).foregroundStyle(Ink.faint)
+                                Text(bodyText.isEmpty ? "Couldn’t load the full outcome." : "Showing summary — remaining details couldn’t load.").font(Ink.metaFont).foregroundStyle(Ink.faint)
                                 Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                             }
                         } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty)) {
                             Text(isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Up next — starts automatically once its prerequisite finishes." : "In progress — updates will appear here.")))
-                                .font(inter(13)).foregroundStyle(Ink.faint)
+                                .font(Ink.bodyFont).foregroundStyle(Ink.faint)
                         }
                         if !fullDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Code Diff").font(inter(12.5, .semibold)).foregroundStyle(Ink.muted)
+                                Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted)
                                 DiffOutcomeView(diff: fullDiff)
                             }.padding(.top, 4)
                         }
@@ -952,12 +960,12 @@ struct TaskOutcomeWorkspaceView: View {
                     let followUps = detail?.followUps ?? []
                     if !followUps.isEmpty {
                         HStack(spacing: 6) {
-                            Text("Follow-ups").font(inter(11.5, .medium)).foregroundStyle(Ink.faint)
+                            Text("Follow-ups").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
                             ForEach(followUps) { fu in
                                 Button {
                                     if let onSelectTask { onSelectTask(fu.id) } else { s.open(task: fu.id) }
                                 } label: {
-                                    Text(fu.title).font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                    Text(fu.title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                                         .padding(.horizontal, 9).padding(.vertical, 4)
                                         .background(Ink.card, in: Capsule())
                                         .overlay(Capsule().strokeBorder(Ink.line))
@@ -973,7 +981,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                         .rotationEffect(.degrees(showRecalled ? 90 : 0))
-                                    Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Text("Adapted to \(deltaRecalled.count) preference\(deltaRecalled.count == 1 ? "" : "s")").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
@@ -987,7 +995,7 @@ struct TaskOutcomeWorkspaceView: View {
                                                 Button {
                                                     if isExp { expandedRecalledIds.remove(rec.id) } else { expandedRecalledIds.insert(rec.id) }
                                                 } label: {
-                                                    Text(rec.title).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                                    Text(rec.title).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                                 }.buttonStyle(HandPlain()).handCursor()
                                                 Button {
                                                     openRecalledMenuId = showMenu ? nil : rec.id
@@ -997,9 +1005,9 @@ struct TaskOutcomeWorkspaceView: View {
                                                 }.buttonStyle(HandPlain()).handCursor().help("More options")
                                             }
                                             if isExp {
-                                                if !rec.changedTo.isEmpty { Text(rec.changedTo).font(inter(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled) }
-                                                else if !rec.detail.isEmpty { Text(rec.detail).font(inter(11.5)).foregroundStyle(Ink.muted).textSelection(.enabled) }
-                                                if !rec.quote.isEmpty { Text("“\(rec.quote)”").font(inter(11)).foregroundStyle(Ink.faint).textSelection(.enabled) }
+                                                if !rec.changedTo.isEmpty { Text(rec.changedTo).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                                else if !rec.detail.isEmpty { Text(rec.detail).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                                                if !rec.quote.isEmpty { Text("“\(rec.quote)”").font(Ink.metaFont).foregroundStyle(Ink.faint).textSelection(.enabled) }
                                             }
                                             if showMenu {
                                                 HStack(spacing: 8) {
@@ -1033,7 +1041,7 @@ struct TaskOutcomeWorkspaceView: View {
                             Button { showSteps.toggle() } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
-                                    Text("Activity & logs").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Text("Activity & logs").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                                     Tag(text: "\(stepRows.count)", color: Ink.muted, fill: Ink.hover).fixedSize()
                                     Spacer()
                                 }.contentShape(Rectangle())
@@ -1052,17 +1060,17 @@ struct TaskOutcomeWorkspaceView: View {
                                             } label: {
                                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                                     if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) } else if sub?.isWorking == true { Spinner() }
-                                                    Text(label).font(mono(11.5)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                                                    if let sub { Tag(text: sub.isWorking ? "Working" : (sub.status == "error" ? "Error" : "Done"), color: sub.isWorking ? Ink.honey : (sub.status == "error" ? Ink.alert : Ink.good), fill: sub.isWorking ? Ink.honeyBg : (sub.status == "error" ? Ink.alertBg : Ink.goodBg)).fixedSize() }
-                                                    if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(10.5)).foregroundStyle(Ink.good).fixedSize() }
-                                                    if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(10.5)).foregroundStyle(Ink.alert).fixedSize() }
-                                                    if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(inter(10.5)).foregroundStyle(Ink.faint).fixedSize() }
+                                                    Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
+                                                    if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
+                                                    if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
+                                                    if st.at > 0 { Text(IdeStore.ago(s.now, st.at)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
                                                 }.contentShape(Rectangle())
                                             }.buttonStyle(HandPlain()).handCursor()
                                             if isExp, let p = parsed {
                                                 VStack(alignment: .leading, spacing: 6) {
-                                                    if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(11)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                                                    if !p.stepOutput.isEmpty { Text(p.stepOutput).font(mono(11)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                                    if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                                    if !p.stepOutput.isEmpty { Text(p.stepOutput).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                                                 }.padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
                                             }
                                         }.padding(.vertical, 6)
@@ -1079,7 +1087,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted)
                                         .rotationEffect(.degrees(showOriginalQuote ? 90 : 0))
-                                    Text("Original instruction").font(inter(12.5, .medium)).foregroundStyle(Ink.muted)
+                                    Text("Original instruction").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
@@ -1092,6 +1100,7 @@ struct TaskOutcomeWorkspaceView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 24).padding(.vertical, 20)
             }
+            .scrollIndicators(.never)
             .background(Ink.bg)
         }
         }

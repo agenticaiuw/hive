@@ -385,6 +385,38 @@ fn glob_matches_top_level_comma_separated_patterns() {
     assert!(full_p_ids.contains(&284), "comms category must match social post prompts in full selection: {full_p_ids:?}");
 }
 
+#[test]
+fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
+    let gmail = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&cc=team%2Bops@example.com&su=820k%2B+handwriting+%26+CJK+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.+We%27ve+collected+116k%2B+samples.";
+    let (title, det) = format_browser_approval(None, "Send", "button", gmail, "Inbox\nStarred", &[], "").unwrap();
+    assert_eq!(title, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    let v: Value = serde_json::from_str(&det).unwrap();
+    assert_eq!((v["format"].as_str(), v["to"].as_str(), v["cc"].as_str(), v["subject"].as_str()), (Some("outbound_preview"), Some("contact@example.com"), Some("team+ops@example.com"), Some("820k+ handwriting & CJK dataset")));
+    assert_eq!(v["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha. We've collected 116k+ samples."));
+    assert!(!v["body"].as_str().unwrap().contains("%2B") && !v["body"].as_str().unwrap().contains("Page: https://"));
+    // Outlook & mailto URLs plus plus-addressed recipients decode cleanly.
+    let outlook = extract_compose_url("https://outlook.office.com/mail/deeplink/compose?to=alice+news@example.com,+bob@example.com&subject=Q4%20Budget&body=Line%201%0ALine%202").unwrap();
+    assert_eq!((outlook.to.as_str(), outlook.subject.as_str(), outlook.body.as_str()), ("alice+news@example.com, bob@example.com", "Q4 Budget", "Line 1\nLine 2"));
+    let mt = extract_compose_url("mailto:hello+tag@example.org?subject=Quick%20note&body=Hello%20there").unwrap();
+    assert_eq!((mt.to.as_str(), mt.subject.as_str(), mt.body.as_str()), ("hello+tag@example.org", "Quick note", "Hello there"));
+    // browser_js approvals NEVER dump raw JS into body; raw JS stays strictly inside raw_detail.
+    let js = "(() => { const el = document.querySelector('[aria-label=\"Send\"]'); el.click(); })()";
+    let (js_title, js_det) = format_browser_approval(Some(js), "", "", gmail, "", &[], "").unwrap();
+    let jv: Value = serde_json::from_str(&js_det).unwrap();
+    assert_eq!(js_title, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    assert!(!jv["body"].as_str().unwrap().contains("document.querySelector") && jv["raw_detail"].as_str().unwrap().contains("document.querySelector"));
+    let (js_pub_t, js_pub_d) = format_browser_approval(Some("fetch('/api/publish', {method: 'POST'})"), "", "", "https://creators.spotify.com/pod/1", "", &[], "").unwrap();
+    let jpv: Value = serde_json::from_str(&js_pub_d).unwrap();
+    assert_eq!(js_pub_t, "Publish on creators.spotify.com");
+    assert!(!jpv["body"].as_str().unwrap().contains("fetch(") && jpv["raw_detail"].as_str().unwrap().contains("fetch('/api/publish'"));
+    // Legacy robotic server rows with Page: compose URLs normalize cleanly on read/create.
+    let (nt, nd) = normalize_outbound_approval("browser_click", "publish_action", "Send or post on mail.google.com: click \"Send\"", &format!("Page: {gmail}"), gmail);
+    assert_eq!(nt, "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
+    let nv: Value = serde_json::from_str(&nd).unwrap();
+    assert_eq!(nv["to"].as_str(), Some("contact@example.com"));
+    assert!(nv["body"].as_str().unwrap().starts_with("Hi team,\n\nI'm reaching out from Lab–Alpha."));
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

@@ -368,9 +368,9 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
         let (aid, title) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["title"]));
         let is_owner_or_bound = s(&row["assignee"]) == "owner" || aid > 0;
         let sql = if is_owner_or_bound {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs','queued') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
         } else {
-            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=? where id=?"
+            "update tasks set status=case when status in ('open','idle','waiting_on','needs') then 'working' else status end, started_at=case when coalesce(started_at,0)=0 then ? else started_at end, estimated_mins=case when ?>0 then ? else estimated_mins end, updated=case when status in ('done','dropped') then updated else ? end where id=?"
         };
         hive.db.run(sql, args!(ts, est, est, ts, tid));
         if s(&row["mode"]) == "checklist" && aid > 0 && !title.trim().is_empty() {
@@ -714,7 +714,7 @@ mod tests {
         let _ = crate::memory::save_profile(&hive.db, "food.dinner", "Prefers Panera").unwrap();
         let mid = hive.db.get("select id from memory where key='food.dinner'", &[]).unwrap()["id"].as_i64().unwrap();
         let aid = hive.db.run("insert into agents(name,role,kind,status,updated) values('antigravity:s1','external','antigravity','working',?)", args!(now()));
-        let tid = hive.db.run("insert into tasks(title,quote,status,agent_id,view_html,view_rev,why,need,at,updated) values('Podcast','Podcast','needs',?,?,1,'Need email','Pick email',?,?)", args!(aid, "<button onclick=\"hive.action({kind:'clarify',choice:'team'})\">Team</button>", now(), now()));
+        let tid = hive.db.run("insert into tasks(title,quote,status,agent_id,view_html,view_rev,why,need,at,updated) values('Podcast','Podcast','needs',?,?,1,'Need email','Pick email',?,?)", args!(aid, "<canvas></canvas><button onclick=\"hive.action({kind:'clarify',choice:'team'})\">Team</button>", now(), now()));
         let rec = record_influences(&hive, aid, tid, "end_task", &[
             json!({"kind":"rule","id":rid,"default_action":"Used light card","changed_to":"Kept pure dark #14110F"}),
             json!({"kind":"memory","id":mid,"default_action":"Random dinner","changed_to":"Panera Rapid Pick-Up"}),
@@ -727,16 +727,23 @@ mod tests {
         assert_eq!(s(&ops::telemetry_usage(&hive, "memory", mid)["events"][0]["changed_to"]), "Panera Rapid Pick-Up");
         assert_eq!(s(&memory_influences_map(&hive)[&mid][0]["changed_to"]), "Panera Rapid Pick-Up");
 
-        // 3. Sibling session-scoped clarification options + custom clarify skip + no duplicate owner note
+        // 3. Per-task clarification isolation (never leak or unlock sibling needs tasks) + custom clarify skip + no duplicate owner note
         let sib = hive.db.run("insert into tasks(title,quote,status,agent_id,why,need,at,updated) values('Sibling','Sibling','needs',?,'Need choice','Pick option',?,?)", args!(aid, now(), now()));
         ops::save_clarification(&hive, tid, "Need email", "Pick account", &json!([{"label":"Club","recommended":true},{"label":"Personal"}]));
-        let c_sib = ops::open_clarify_for(&hive, sib);
-        assert_eq!(c_sib["options"].as_array().map(Vec::len), Some(2));
+        assert!(ops::open_clarify_for(&hive, sib).is_null(), "open_clarify_for must never leak sibling clarify options onto another task");
+        assert_eq!(ops::open_clarify_for(&hive, tid)["options"].as_array().map(Vec::len), Some(2));
         let trow = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
         assert!(!task_view_with_summary(&hive, &trow).contains("id=\"hive-decision\""));
-        let _ = ops::answer_clarification(&hive, sib, &json!({"choice":"Club","note":"Club"})).unwrap();
+        ops::save_clarification(&hive, sib, "Need choice", "Pick option", &json!([{"label":"Alpha","recommended":true},{"label":"Beta"}]));
+        let _ = ops::answer_clarification(&hive, sib, &json!({"choice":"Alpha","note":"Alpha"})).unwrap();
         let owner_msg = hive.db.get("select text from log where task_id=? and who='owner' order by id desc limit 1", args!(sib)).map(|r| s(&r["text"])).unwrap_or_default();
-        assert!(owner_msg.contains("Club") && !owner_msg.contains("Additional owner note:"));
+        assert!(owner_msg.contains("Alpha") && !owner_msg.contains("Additional owner note:"));
+        let sib_after = hive.db.get("select status, why, need from tasks where id=?", args!(sib)).unwrap();
+        assert_eq!((s(&sib_after["status"]).as_str(), sib_after["why"].is_null(), sib_after["need"].is_null(), ops::open_clarify_for(&hive, sib).is_null()), ("working", true, true, true));
+        // Sibling `tid` MUST remain untouched (`needs`, original why/need, open clarify options intact).
+        let tid_still = hive.db.get("select status, why, need from tasks where id=?", args!(tid)).unwrap();
+        assert_eq!((s(&tid_still["status"]).as_str(), s(&tid_still["why"]).as_str(), s(&tid_still["need"]).as_str(), ops::open_clarify_for(&hive, tid)["options"].as_array().map(Vec::len)), ("needs", "Need email", "Pick email", Some(2)));
+        let _ = ops::answer_clarification(&hive, tid, &json!({"choice":"Club","note":"Club"})).unwrap();
         let trow2 = hive.db.get("select status, view_rev from tasks where id=?", args!(tid)).unwrap();
         assert_eq!(s(&trow2["status"]), "working");
         assert!(trow2["view_rev"].as_i64().unwrap_or(0) >= 2);
@@ -825,5 +832,56 @@ mod tests {
         assert!(hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid)).is_some_and(|r| s(&r["text"]).contains("Clarification selected: Approve & build")));
         hive.resume_working();
         assert!(hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid)).is_some_and(|r| s(&r["text"]).contains("Clarification selected: Approve & build")));
+    }
+
+    #[test]
+    fn answering_one_clarification_or_followup_or_approval_never_unlocks_sibling_waiting_tasks() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        // 1. External session: answering T1 leaves sibling T2 (with options) and T3 (no options) 100% intact, and open_clarify_for never leaks T2's options onto T3.
+        let ext_aid = hive.db.run("insert into agents(name,role,kind,status,updated) values('antigravity:iso-1','external','antigravity','idle',?)", args!(now()));
+        let t1 = hive.db.run("insert into tasks(title,quote,mode,status,agent_id,why,need,progress,at,updated) values('Task One','Q1','external','needs',?,'Need path 1','Pick route 1?','[blocked] Pick route 1?',?,?)", args!(ext_aid, now(), now()));
+        let t2 = hive.db.run("insert into tasks(title,quote,mode,status,agent_id,why,need,progress,at,updated) values('Task Two','Q2','external','needs',?,'Need path 2','Pick route 2?','[blocked] Pick route 2?',?,?)", args!(ext_aid, now(), now()));
+        let t3 = hive.db.run("insert into tasks(title,quote,mode,status,agent_id,why,need,progress,at,updated) values('Task Three','Q3','external','needs',?,'Need free reply','Paste token?','[blocked] Paste token?',?,?)", args!(ext_aid, now(), now()));
+        ops::save_clarification(&hive, t1, "Need path 1", "Pick route 1?", &json!([{"label":"Route 1A","recommended":true},{"label":"Route 1B"}]));
+        ops::save_clarification(&hive, t2, "Need path 2", "Pick route 2?", &json!([{"label":"Route 2A","recommended":true},{"label":"Route 2B"}]));
+        assert!(ops::open_clarify_for(&hive, t3).is_null(), "open_clarify_for must never leak sibling clarify options onto another task");
+        ops::answer_clarification(&hive, t1, &json!({"option_index": 0})).unwrap();
+        let r1 = hive.db.get("select status, why, need, progress from tasks where id=?", args!(t1)).unwrap();
+        let r2 = hive.db.get("select status, why, need, progress from tasks where id=?", args!(t2)).unwrap();
+        let r3 = hive.db.get("select status, why, need from tasks where id=?", args!(t3)).unwrap();
+        assert_eq!((s(&r1["status"]).as_str(), r1["why"].is_null(), r1["need"].is_null(), s(&r1["progress"]).as_str(), ops::open_clarify_for(&hive, t1).is_null()), ("working", true, true, "", true));
+        assert_eq!((s(&r2["status"]).as_str(), s(&r2["why"]).as_str(), s(&r2["need"]).as_str(), ops::open_clarify_for(&hive, t2)["options"].as_array().map(Vec::len)), ("needs", "Need path 2", "Pick route 2?", Some(2)));
+        assert_eq!((s(&r3["status"]).as_str(), s(&r3["why"]).as_str(), s(&r3["need"]).as_str()), ("needs", "Need free reply", "Paste token?"));
+
+        // 2. Follow-up redirect on external tasks: messaging selectedChat (T2) with follow-up targeting T4 (mode='external') redirects cleanly to T4 and leaves T2 untouched in needs.
+        let t4 = hive.db.run("insert into tasks(title,quote,mode,status,agent_id,why,need,progress,at,updated) values('Deploy Staging Build','Q4','external','needs',?,'Need region','Pick region?','[blocked] Pick region?',?,?)", args!(ext_aid, now(), now()));
+        ops::save_clarification(&hive, t4, "Need region", "Pick region?", &json!([{"label":"US-West","recommended":true},{"label":"EU-Central"}]));
+        hive.message_task_with_followup(t2, 0, "> Follow up on \"Deploy Staging Build\"\n\nUse US-West", "owner", 0).unwrap();
+        let r2_after_fu = hive.db.get("select status, why, need from tasks where id=?", args!(t2)).unwrap();
+        let r4_after_fu = hive.db.get("select status, why, need from tasks where id=?", args!(t4)).unwrap();
+        assert_eq!((s(&r2_after_fu["status"]).as_str(), s(&r2_after_fu["why"]).as_str(), s(&r2_after_fu["need"]).as_str(), ops::open_clarify_for(&hive, t2)["options"].as_array().map(Vec::len)), ("needs", "Need path 2", "Pick route 2?", Some(2)));
+        assert_eq!((s(&r4_after_fu["status"]).as_str(), r4_after_fu["why"].is_null(), r4_after_fu["need"].is_null(), ops::open_clarify_for(&hive, t4).is_null()), ("working", true, true, true));
+        assert!(hive.db.get("select to_task, text from messages where to_agent=? and kind='inbox' order by id desc limit 1", args!(ext_aid)).is_some_and(|m| m["to_task"].as_i64() == Some(t4) && s(&m["text"]).contains(&format!("task #{t4}"))));
+
+        // 3. Internal worker: answering checklist C1 leaves BOTH sibling checklist C2 AND waiting root_tid intact in needs.
+        let rid = hive.db.run("insert into requests(text, node, context, status, at) values('Multi','mac','{}','done',?)", args!(now()));
+        let root = hive.add_task(rid, &json!({"title":"Root task","quote":"Multi","nodes":["vm"],"mode":"direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Root','idle',?,?)", args!(root, now(), now()));
+        hive.db.run("update tasks set agent_id=?, status='needs', why='Root wait', need='Confirm root?' where id=?", args!(aid, root));
+        ops::save_clarification(&hive, root, "Root wait", "Confirm root?", &json!([{"label":"Yes root","recommended":true}]));
+        let c1 = hive.db.run("insert into tasks(request_id,title,quote,mode,status,agent_id,why,need,at,updated) values(?,'Check 1','C1','checklist','needs',?,'Need C1','Approve C1?',?,?)", args!(rid, aid, now(), now()));
+        let c2 = hive.db.run("insert into tasks(request_id,title,quote,mode,status,agent_id,why,need,at,updated) values(?,'Check 2','C2','checklist','needs',?,'Need C2','Approve C2?',?,?)", args!(rid, aid, now(), now()));
+        ops::save_clarification(&hive, c1, "Need C1", "Approve C1?", &json!([{"label":"Approve C1","recommended":true}]));
+        ops::save_clarification(&hive, c2, "Need C2", "Approve C2?", &json!([{"label":"Approve C2","recommended":true}]));
+        ops::answer_clarification(&hive, c1, &json!({"option_index": 0})).unwrap();
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(c1)).unwrap()["status"]), "working");
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"]).as_str(), ops::open_clarify_for(&hive, c2)["options"].as_array().map(Vec::len)), ("needs", Some(1)));
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(root)).unwrap()["status"]).as_str(), ops::open_clarify_for(&hive, root)["options"].as_array().map(Vec::len)), ("needs", Some(1)));
+
+        // 4. Resolving a floating approval clears the approval-waiting task without unlocking unrelated sibling clarification C2.
+        let apr_t = hive.db.run("insert into tasks(request_id,title,quote,mode,status,agent_id,why,need,progress,at,updated) values(?,'Approval Step','Apr','checklist','needs',?,'','','Waiting for approval in floating window',?,?)", args!(rid, aid, now(), now()));
+        ops::clear_session_waiting_on_approval(&hive, aid, apr_t, true, "approval_approved");
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(apr_t)).unwrap()["status"]), "working");
+        assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"]).as_str(), ops::open_clarify_for(&hive, c2)["options"].as_array().map(Vec::len)), ("needs", Some(1)));
     }
 }

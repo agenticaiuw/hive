@@ -19,6 +19,9 @@ private enum HiveTheme {
     static let bgHex: UInt32 = 0x0D0F13, surfaceHex: UInt32 = 0x15171C, lineHex: UInt32 = 0x23262F, strongHex: UInt32 = 0x353A47
     static let fgHex: UInt32 = 0xF3F4F6, mutedHex: UInt32 = 0x9CA3AF, faintHex: UInt32 = 0x6B7280, accentHex: UInt32 = 0x5B9BF8, onAccentHex: UInt32 = 0x07101E, alertHex: UInt32 = 0xF08A6C
     static let bg = color(bgHex), card = color(surfaceHex), line = color(lineHex), fg = color(fgHex), muted = color(mutedHex), accent = color(accentHex), onAccent = color(onAccentHex), alert = color(alertHex)
+    // Shared 4-step type scale (matches DesignSystem.swift & tokens.json): 12 / 13.5 / 15 / 19.
+    static func metaFont(_ w: Font.Weight = .regular) -> Font { .system(size: 12, weight: w) }; static func bodyFont(_ w: Font.Weight = .regular) -> Font { .system(size: 13.5, weight: w) }
+    static func subheadFont(_ w: Font.Weight = .semibold) -> Font { .system(size: 15, weight: w) }; static func titleFont(_ w: Font.Weight = .semibold) -> Font { .system(size: 19, weight: w) }
 }
 
 #if HIVE_APPSTORE
@@ -153,7 +156,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     public override func viewDidLoad() {
         super.viewDidLoad()
         overrideUserInterfaceStyle = .dark; view.backgroundColor = Dashboard.bg
-        status.numberOfLines = 1; status.lineBreakMode = .byTruncatingTail; status.font = Dashboard.font(13)
+        status.numberOfLines = 1; status.lineBreakMode = .byTruncatingTail; status.font = Dashboard.font(13.5)
         Dashboard.pill(retryBtn, "Retry", primary: false)
         retryBtn.addAction(UIAction { [weak self] _ in guard let self else { return }; self.loadFailed = false; self.shown = nil; Link.shared.retryNow(); self.refresh() }, for: .touchUpInside)
         var r = UIButton.Configuration.plain()
@@ -172,7 +175,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
         let qrGlyph = UIImageView(image: UIImage(systemName: "qrcode.viewfinder", withConfiguration: UIImage.SymbolConfiguration(pointSize: 28, weight: .medium)))
         qrGlyph.tintColor = Dashboard.accent; qrGlyph.contentMode = .scaleAspectFit
-        Dashboard.label(pairTitle, 21, .semibold, Dashboard.text, center: true, lines: 1); Dashboard.label(pairSub, 14, .regular, Dashboard.muted, center: true); Dashboard.label(pairStatus, 13, .regular, Dashboard.alert, center: true); pairStatus.isHidden = true
+        Dashboard.label(pairTitle, 19, .semibold, Dashboard.text, center: true, lines: 1); Dashboard.label(pairSub, 13.5, .regular, Dashboard.muted, center: true); Dashboard.label(pairStatus, 12, .regular, Dashboard.alert, center: true); pairStatus.isHidden = true
         Dashboard.pill(scanBtn, "Scan QR Code", primary: true, symbol: "qrcode.viewfinder", heightInset: 13); scanBtn.addAction(UIAction { [weak self] _ in self?.presentQRScanner() }, for: .touchUpInside)
         Dashboard.pill(pasteBtn, "Paste Link", primary: false, symbol: "doc.on.clipboard", heightInset: 12); pasteBtn.addAction(UIAction { [weak self] _ in self?.pasteOrPromptLink() }, for: .touchUpInside)
         let pairBtns = UIStackView(arrangedSubviews: [scanBtn, pasteBtn]); pairBtns.axis = .vertical; pairBtns.spacing = 10
@@ -190,7 +193,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         for b in [install, retryBtn, safari, voice, phoneBtn] { b.setContentHuggingPriority(.required, for: .horizontal); b.setContentCompressionResistancePriority(.required, for: .horizontal) }
         let top = UIStackView(arrangedSubviews: [status, phoneBtn, voice, safari]); top.alignment = .center; top.spacing = 8
         for v in [retryBtn, install, UIView()] { actions.addArrangedSubview(v) }; actions.spacing = 8
-        control.numberOfLines = 0; control.font = Dashboard.font(14); control.textColor = Dashboard.text
+        control.numberOfLines = 0; control.font = Dashboard.font(13.5); control.textColor = Dashboard.text
         Dashboard.pill(enableControlBtn, "Enable", primary: true, heightInset: 7); enableControlBtn.addAction(UIAction { _ in Link.shared.requestPhoneControl() }, for: .touchUpInside)
         Dashboard.pill(dismissControlBtn, "Not Now", primary: false, heightInset: 7); dismissControlBtn.addAction(UIAction { _ in Link.shared.dismissPhoneControlPrompt() }, for: .touchUpInside)
         for v in [enableControlBtn, dismissControlBtn, UIView()] { controlRow.addArrangedSubview(v) }; controlRow.spacing = 8; controlRow.isHidden = true
@@ -535,14 +538,14 @@ private final class QrScannerViewController: UIViewController, AVCaptureMetadata
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
     override func viewDidLoad() {
         super.viewDidLoad(); overrideUserInterfaceStyle = .dark; view.backgroundColor = HiveTheme.ui(HiveTheme.bgHex)
-        let title = UILabel(); title.text = "Scan QR Code"; Dashboard.label(title, 17, .semibold, HiveTheme.ui(HiveTheme.fgHex), lines: 1)
+        let title = UILabel(); title.text = "Scan QR Code"; Dashboard.label(title, 19, .semibold, HiveTheme.ui(HiveTheme.fgHex), lines: 1)
         let close = UIButton(type: .system); Dashboard.pill(close, "Cancel", primary: false, heightInset: 7); close.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.dismiss(animated: true) }, for: .touchUpInside)
         let header = UIStackView(arrangedSubviews: [title, UIView(), close]); header.alignment = .center
         let box = UIView(); box.layer.cornerRadius = 20; box.layer.borderWidth = 2.5; box.layer.borderColor = HiveTheme.ui(HiveTheme.accentHex).cgColor; box.isUserInteractionEnabled = false
-        hint.text = "Point at the QR code in Settings → Devices."; Dashboard.label(hint, 14, .medium, HiveTheme.ui(HiveTheme.fgHex), center: true)
+        hint.text = "Point at the QR code in Settings → Devices."; Dashboard.label(hint, 13.5, .medium, HiveTheme.ui(HiveTheme.fgHex), center: true)
         let pasteFooter = UIButton(type: .system); Dashboard.pill(pasteFooter, "Paste Link", primary: false, heightInset: 10); pasteFooter.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
         let footer = UIStackView(arrangedSubviews: [hint, pasteFooter]); footer.axis = .vertical; footer.alignment = .center; footer.spacing = 14
-        Dashboard.label(fbMsg, 14.5, .regular, HiveTheme.ui(HiveTheme.mutedHex), center: true, lines: 3)
+        Dashboard.label(fbMsg, 13.5, .regular, HiveTheme.ui(HiveTheme.mutedHex), center: true, lines: 3)
         let fbPaste = UIButton(type: .system); Dashboard.pill(fbPaste, "Paste Link", primary: true, heightInset: 11); fbPaste.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
         var sc = UIButton.Configuration.plain(); sc.title = "Open Settings"; sc.baseForegroundColor = HiveTheme.ui(HiveTheme.accentHex); settingsBtn.configuration = sc
         settingsBtn.addAction(UIAction { _ in if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }, for: .touchUpInside)
@@ -1037,7 +1040,7 @@ public struct HiveShortcuts: AppShortcutsProvider {
             intent: AskHiveIntent(),
             phrases: ["Ask \(.applicationName)", "Tell \(.applicationName)", "Hey \(.applicationName)"],
             shortTitle: "Ask Hive",
-            systemImageName: "sparkles"
+            systemImageName: "text.bubble"
         )
         AppShortcut(
             intent: StartHiveVoiceIntent(),
@@ -1068,29 +1071,29 @@ private struct PhoneControlSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Phone Control").font(.system(size: 18, weight: .semibold)).foregroundStyle(HiveTheme.fg)
+                    Text("Phone Control").font(HiveTheme.titleFont()).foregroundStyle(HiveTheme.fg)
                     Spacer()
-                    Button("Done", action: onDismiss).font(.system(size: 14, weight: .medium)).foregroundStyle(HiveTheme.muted)
+                    Button("Done", action: onDismiss).font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(.system(size: 13, weight: .semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted)
-                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control.").font(.system(size: 13.5)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(HiveTheme.bodyFont(.semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted)
+                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     if !active {
                         Button(action: onStart) {
                             HStack {
                                 Image(systemName: "iphone.radiowaves.left.and.right")
-                                Text(starting ? "Retry Phone Control" : "Start Phone Control").font(.system(size: 14.5, weight: .semibold))
+                                Text(starting ? "Retry Phone Control" : "Start Phone Control").font(HiveTheme.subheadFont())
                             }.frame(maxWidth: .infinity).padding(.vertical, 12)
                                 .background(HiveTheme.accent, in: Capsule()).foregroundStyle(HiveTheme.onAccent)
                         }
                     }
                     Toggle(isOn: $autoStart) {
-                        Text("Auto-start when an agent requests phone control").font(.system(size: 13.5)).foregroundStyle(HiveTheme.fg)
+                        Text("Auto-start when an agent requests phone control").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
                     }.tint(HiveTheme.accent).onChange(of: autoStart) { _, v in Link.shared.autoStartPhoneControl = v }
                 }.padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
             }.padding(18)
-        }.background(HiveTheme.bg).preferredColorScheme(.dark)
+        }.scrollIndicators(.never).background(HiveTheme.bg).preferredColorScheme(.dark)
     }
 }
 #endif
@@ -1108,21 +1111,21 @@ private struct VoiceWakeWordSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Wake Word & Shortcuts").font(.system(size: 18, weight: .semibold)).foregroundStyle(HiveTheme.fg)
+                    Text("Wake Word & Shortcuts").font(HiveTheme.titleFont()).foregroundStyle(HiveTheme.fg)
                     Spacer()
-                    Button("Done", action: onDismiss).font(.system(size: 14, weight: .medium)).foregroundStyle(HiveTheme.muted)
+                    Button("Done", action: onDismiss).font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Works with Hive closed").font(.system(size: 13, weight: .semibold)).foregroundStyle(HiveTheme.accent)
-                    Text("Bind any custom wake phrase via iOS Vocal Shortcuts or Apple Shortcuts — iOS triggers Ask Hive silently with zero background mic.").font(.system(size: 13.5)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text("Works with Hive closed").font(HiveTheme.bodyFont(.semibold)).foregroundStyle(HiveTheme.accent)
+                    Text("Bind any custom wake phrase via iOS Vocal Shortcuts or Apple Shortcuts — iOS triggers Ask Hive silently with zero background mic.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     Button(action: onOpenVocalShortcuts) {
                         HStack {
                             Image(systemName: "waveform.badge.mic")
-                            Text("Set Up Wake Word in Vocal Shortcuts").font(.system(size: 14.5, weight: .semibold))
+                            Text("Set Up Wake Word in Vocal Shortcuts").font(HiveTheme.subheadFont())
                         }.frame(maxWidth: .infinity).padding(.vertical, 12)
                             .background(HiveTheme.accent, in: Capsule()).foregroundStyle(HiveTheme.onAccent)
                     }
-                    Text("In Vocal Shortcuts: Add Action → Shortcuts → Ask Hive (silent background) or Listen with Hive (live voice) → speak your wake phrase.").font(.system(size: 12.5)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text("In Vocal Shortcuts: Add Action → Shortcuts → Ask Hive (silent background) or Listen with Hive (live voice) → speak your wake phrase.").font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     Button {
                         testStatus = "Testing Ask Hive shortcut…"
                         Task {
@@ -1132,14 +1135,14 @@ private struct VoiceWakeWordSheet: View {
                     } label: {
                         HStack {
                             Image(systemName: "checkmark.circle")
-                            Text("Test Ask Hive Connection").font(.system(size: 13.5, weight: .medium))
+                            Text("Test Ask Hive Connection").font(HiveTheme.bodyFont(.medium))
                             Spacer()
                         }.padding(.horizontal, 12).padding(.vertical, 9)
                             .background(HiveTheme.bg, in: RoundedRectangle(cornerRadius: 10))
                             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(HiveTheme.line)).foregroundStyle(HiveTheme.fg)
                     }
                     if !testStatus.isEmpty {
-                        Text(testStatus).font(.system(size: 12)).foregroundStyle(HiveTheme.accent)
+                        Text(testStatus).font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.accent)
                     }
                     ShortcutsLink()
                         .shortcutsLinkStyle(.dark)
@@ -1152,7 +1155,7 @@ private struct VoiceWakeWordSheet: View {
                     Button(action: onDownloadModel) {
                         HStack {
                             Image(systemName: "arrow.down.circle")
-                            Text(busy ? "Downloading Local Speech Model…" : "Download Local Transcription Model").font(.system(size: 14, weight: .medium))
+                            Text(busy ? "Downloading Local Speech Model…" : "Download Local Transcription Model").font(HiveTheme.bodyFont(.medium))
                             Spacer()
                         }.padding(13).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 12))
                             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(HiveTheme.line)).foregroundStyle(HiveTheme.fg)
@@ -1163,23 +1166,23 @@ private struct VoiceWakeWordSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle(isOn: Binding(get: { wake.active }, set: { v in onToggleContinuous(v) })) {
 #if HIVE_APPSTORE
-                            Text("Listen for “hive <command>” while Hive is open").font(.system(size: 13.5)).foregroundStyle(HiveTheme.fg)
+                            Text("Listen for “hive <command>” while Hive is open").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
 #else
-                            Text("Listen for “hive <command>” while open/minimized").font(.system(size: 13.5)).foregroundStyle(HiveTheme.fg)
+                            Text("Listen for “hive <command>” while open/minimized").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.fg)
 #endif
                         }.tint(HiveTheme.accent)
                         if !wake.lastHeard.isEmpty {
-                            Text("Last heard: “\(wake.lastHeard)”").font(.system(size: 12)).foregroundStyle(HiveTheme.muted)
+                            Text("Last heard: “\(wake.lastHeard)”").font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.muted)
                         }
                         if !wake.lastError.isEmpty {
-                            Text(wake.lastError).font(.system(size: 12)).foregroundStyle(HiveTheme.alert)
+                            Text(wake.lastError).font(HiveTheme.metaFont()).foregroundStyle(HiveTheme.alert)
                         }
                     }.padding(.top, 6)
-                }.font(.system(size: 13, weight: .medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
+                }.font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
                     .padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
             }.padding(18)
-        }.background(HiveTheme.bg).preferredColorScheme(.dark)
+        }.scrollIndicators(.never).background(HiveTheme.bg).preferredColorScheme(.dark)
     }
 }
 
@@ -1194,19 +1197,19 @@ private struct AppStoreEditionSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text("Hive App Store Edition").font(.system(size: 18, weight: .semibold)).foregroundStyle(HiveTheme.fg)
+                    Text("Hive App Store Edition").font(HiveTheme.titleFont()).foregroundStyle(HiveTheme.fg)
                     Spacer()
-                    Button("Done", action: onDismiss).font(.system(size: 14, weight: .medium)).foregroundStyle(HiveTheme.muted)
+                    Button("Done", action: onDismiss).font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted)
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Included out of the box").font(.system(size: 13, weight: .semibold)).foregroundStyle(HiveTheme.accent)
-                    Text("Connect directly to your Hive Server over HTTPS via Cloudflare Edge or your local network with zero Developer Mode and zero VPN profiles.").font(.system(size: 13.5)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text("Included out of the box").font(HiveTheme.bodyFont(.semibold)).foregroundStyle(HiveTheme.accent)
+                    Text("Connect directly to your Hive Server over HTTPS via Cloudflare Edge or your local network with zero Developer Mode and zero VPN profiles.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
 
                     Button(action: onOpenSafariSettings) {
                         HStack {
                             Image(systemName: "puzzlepiece.extension")
-                            Text("Enable Safari Extension").font(.system(size: 14.5, weight: .semibold))
+                            Text("Enable Safari Extension").font(HiveTheme.subheadFont())
                             Spacer()
                             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
                         }.padding(.horizontal, 14).padding(.vertical, 12)
@@ -1216,7 +1219,7 @@ private struct AppStoreEditionSheet: View {
                     Button(action: onOpenVoiceMenu) {
                         HStack {
                             Image(systemName: "waveform.badge.mic")
-                            Text("Set Up Vocal Shortcuts & Siri").font(.system(size: 14, weight: .medium))
+                            Text("Set Up Vocal Shortcuts & Siri").font(HiveTheme.bodyFont(.medium))
                             Spacer()
                             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(HiveTheme.muted)
                         }.padding(.horizontal, 14).padding(.vertical, 11)
@@ -1228,13 +1231,13 @@ private struct AppStoreEditionSheet: View {
 
                 DisclosureGroup("Optional power-user device automation", isExpanded: $showPowerUser) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Standard App Store apps cannot automate touches inside other iOS apps. If you need full cross-app iPhone screen control, build or self-sign the open-source power-user companion from the Hive GitHub repository (github.com/agenticaiuw/hive) with SideStore or Xcode.").font(.system(size: 13)).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                        Text("Standard App Store apps cannot automate touches inside other iOS apps. If you need full cross-app iPhone screen control, build or self-sign the open-source power-user companion from the Hive GitHub repository (github.com/agenticaiuw/hive) with SideStore or Xcode.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     }.padding(.top, 6)
-                }.font(.system(size: 13, weight: .medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
+                }.font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted).tint(HiveTheme.muted)
                     .padding(14).background(HiveTheme.card, in: RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(HiveTheme.line))
             }.padding(18)
-        }.background(HiveTheme.bg).preferredColorScheme(.dark)
+        }.scrollIndicators(.never).background(HiveTheme.bg).preferredColorScheme(.dark)
     }
 }
 #endif

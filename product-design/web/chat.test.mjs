@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml } from './chat.js';
+import { renderRichOutcomeHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
 import { coachLogsHtml, homePageHtml, taskOutcomeWorkspaceHtml } from './panels.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -81,4 +81,19 @@ test('ask_owner / needs decision cards render inline inside scrollable Task Outc
   assert.ok(chip.includes('Selected:') && chip.includes('Submit as drafted (Recommended)') && chip.includes('data-clear-choice="1"'));
   assert.equal(selectedChoiceChipHtml(inspected, null, esc), '');
   assert.ok(inlineDecisionCardHtml({ id: 902, need: 'Reply with your preference' }, null, esc).includes('Waiting on your reply'));
+
+  // #2883: viewing T_other MUST NEVER render T_waiting's decision card inside or over T_other, and mismatched clarify.task_id is rejected.
+  const otherTask = { id: 905, title: 'Completed review', status: 'done', outcome: 'All checks passed.', updated: 6200 };
+  const leakedTask = { id: 906, title: 'Other wait', status: 'needs', workspace_decision: true, need: 'Own prompt', clarify: { task_id: 901, question: 'Review Draft A?', options: [{ label: 'Submit' }] }, updated: 6100 };
+  const byId = new Map([[901, inspected], [905, otherTask], [906, leakedTask]]);
+  assert.equal(activeDecisionTask(inspected, otherTask, byId, new Map(), []), null);
+  assert.equal(activeDecisionTask(null, otherTask, byId, new Map(), []), null);
+  assert.equal(activeDecisionTask(null, leakedTask, byId, new Map(), []), null);
+  assert.equal(activeDecisionTask(null, inspected, byId, new Map(), [])?.id, 901);
+  const otherHtml = taskOutcomeWorkspaceHtml({
+    inspected: otherTask, det: { id: 905, outcome: 'All checks passed.', updated: 6200 },
+    hasCanvas: false, kept: false, now: 6200, ago: () => 'now', stepInfo: st => ({ label: st.text }), esc,
+    inlineDecision: inspected, selectedOptionIndex: 0,
+  });
+  assert.ok(otherHtml.includes('All checks passed.') && !otherHtml.includes('id="inline-decision"') && !otherHtml.includes('Review Draft A'));
 });

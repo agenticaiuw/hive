@@ -229,7 +229,7 @@ pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i6
     let prog = if approved { "Approved — continuing…" } else { "Approval updated — continuing…" };
     if agent_id > 0 {
         hive.db.run(
-            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and ((status='needs' and coalesce(needs_is_error,0)=0) or (status='working' and (progress like '[blocked]%' or lower(progress) like 'waiting%')))",
+            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and (progress='Waiting for approval in floating window' or lower(coalesce(progress,'')) like 'waiting for approval%')",
             args!(prog, ts, agent_id),
         );
     }
@@ -239,7 +239,7 @@ pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i6
             args!(prog, ts, task_id),
         );
     }
-    resolve_open_clarifications(hive, task_id, agent_id, reason);
+    resolve_open_clarifications(hive, task_id, 0, reason);
 }
 
 pub fn expire_takeover_approvals(hive: &Hive, agent: i64) {
@@ -373,6 +373,10 @@ pub fn list_approvals(hive: &Hive, status: &str) -> Vec<Value> {
         });
         r["direct_exec"] = json!(direct);
         r["direct_exec_silent"] = json!(direct && exec.as_ref().is_some_and(|e| e["silent"] == true));
+        if s(&r["status"]) == "pending" {
+            let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
+            r["summary"] = json!(ns); r["detail"] = json!(nd);
+        }
         if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
         r
     }).collect()
@@ -388,6 +392,10 @@ pub fn get_approval(hive: &Hive, id: &str) -> Option<Value> {
         args!(id),
     )?;
     r["can_always_allow"] = json!(!ASK_FIRST.contains(&s(&r["action"]).as_str()));
+    if s(&r["status"]) == "pending" {
+        let (ns, nd) = hive_protocol::rules::normalize_outbound_approval(&s(&r["tool"]), &s(&r["action"]), &s(&r["summary"]), &s(&r["detail"]), &s(&r["target_url"]));
+        r["summary"] = json!(ns); r["detail"] = json!(nd);
+    }
     if let Some(m) = r.as_object_mut() { m.remove("exec_json"); }
     Some(r)
 }
@@ -493,7 +501,9 @@ pub fn create_approval_with_html(hive: &Hive, ids: (i64, i64), what: (&str, &str
 }
 
 pub fn create_approval_full(hive: &Hive, ids: (i64, i64), what: (&str, &str), info: (&str, &str, &str), target: (&str, &str), preview_html: &str, exec_json: &str) -> Value {
-    let ((task_id, agent_id), (tool, action), (summary, detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
+    let ((task_id, agent_id), (tool, action), (raw_summary, raw_detail, payload_hash), (target_app, target_url)) = (ids, what, info, target);
+    let (norm_summary, norm_detail) = hive_protocol::rules::normalize_outbound_approval(tool, action, raw_summary, raw_detail, target_url);
+    let (summary, detail) = (norm_summary.as_str(), norm_detail.as_str());
     let html = short(preview_html.trim(), 48_000);
     let exec_s = exec_json.trim();
     if let Some(mut ex) = hive.db.get(
@@ -656,11 +666,8 @@ fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
 }
 
 fn open_clarify_row(hive: &Hive, task_id: i64) -> Option<Value> {
-    let scope = format!("task:{task_id}");
-    if let Some(row) = hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(scope)) { return Some(row); }
-    let aid = hive.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-    if aid <= 0 { return None; }
-    hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and status='open' and scope in (select 'task:' || id from tasks where agent_id=? and status='needs') order by id desc limit 1", args!(aid))
+    if task_id <= 0 { return None; }
+    hive.db.get("select id, title, data_json from objects where kind='clarification_trajectory' and scope=? and status='open' order by id desc limit 1", args!(format!("task:{task_id}")))
 }
 
 pub fn resolve_open_clarifications(hive: &Hive, task_id: i64, agent_id: i64, reason: &str) {
@@ -707,7 +714,7 @@ pub fn save_clarification(hive: &Hive, task_id: i64, why: &str, need: &str, opti
 pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result<Value, String> {
     if task_id <= 0 { return Err("Give a valid task id.".into()); }
     let task = hive.db.get("select id, agent_id, title, why, need, coalesce(view_html,'') as view_html from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
-    let (aid, scope, prior_view) = (task["agent_id"].as_i64().unwrap_or(0), format!("task:{task_id}"), s(&task["view_html"]));
+    let (_, scope, prior_view) = (task["agent_id"].as_i64().unwrap_or(0), format!("task:{task_id}"), s(&task["view_html"]));
     let open = open_clarify_row(hive, task_id);
     let open_data = open.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or(json!({}));
     let idx = b["option_index"].as_u64().map(|n| n as usize);
@@ -731,10 +738,8 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     let mut reply = if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) } else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
     if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
     hive.message_task(task_id, 0, &reply, "owner")?;
-    if aid > 0 {
-        hive.db.run("update tasks set status='working', why=null, need=null, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and status='needs'", args!(now(), aid));
-        resolve_open_clarifications(hive, task_id, aid, "answered");
-    }
+    hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs'", args!(now(), task_id));
+    resolve_open_clarifications(hive, task_id, 0, "answered");
     if crate::db::view_guard::is_clarify_only_view(&prior_view) {
         let _ = crate::db::ops::set_task_view_checked(hive, task_id, "", &Value::Null, false);
     } else {

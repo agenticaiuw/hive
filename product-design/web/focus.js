@@ -5,38 +5,37 @@ const LAYOUT_KEY = 'hive_ui_layout';
 const FOCUS_CSS = `.fx-home{max-width:720px;margin:8px auto 24px;display:flex;flex-direction:column;gap:24px}
 .fx-head,.fx-upnext-bar,.fx-verdict-top,.fx-back-bar,.fx-token-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .fx-head{margin-bottom:10px} .fx-verdict-top{flex-wrap:wrap} .fx-back-bar{margin:0 0 10px;padding:8px 0;border-bottom:1px solid var(--line)}
-.fx-eye{font-size:11.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--faint);display:inline-flex;align-items:center;gap:8px}
-.fx-chip{min-width:20px;height:20px;padding:0 7px;border-radius:999px;background:var(--honey-surface);color:var(--honey);font:600 11.5px/20px var(--sans);display:inline-flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
-.fx-meta{font-size:12.5px;color:var(--faint);font-variant-numeric:tabular-nums}
-.fx-now,.fx-verdict{background:linear-gradient(180deg,#151924,#12151d);border:1px solid rgba(91,155,248,.34);border-radius:16px;padding:20px 22px 18px;box-shadow:0 14px 36px rgba(0,0,0,.32)}
-.fx-now-title{margin:8px 0 14px;font-size:24px;font-weight:600;letter-spacing:-.02em;line-height:1.25;color:var(--fg);overflow-wrap:anywhere}
-.fx-bar-track{height:8px;border-radius:999px;background:#1d2230;overflow:hidden}
-.fx-bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,rgba(91,155,248,.58),var(--honey));transition:width .3s ease}
-.fx-bar-meta{display:flex;justify-content:space-between;margin-top:6px;font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums}
+.fx-eye{font-size:var(--t-meta);font-weight:600;color:var(--faint);display:inline-flex;align-items:center;gap:8px}
+.fx-chip{min-width:20px;height:20px;padding:0 7px;border-radius:999px;background:var(--honey-surface);color:var(--honey);font:600 var(--t-meta)/20px var(--sans);display:inline-flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
+.fx-meta{font-size:var(--t-meta);color:var(--faint);font-variant-numeric:tabular-nums}
+.fx-now,.fx-verdict{background:var(--surface);border:1px solid var(--line-strong);border-radius:16px;padding:20px 22px 18px}
+.fx-now-title{margin:8px 0 14px;font-size:var(--t-title);font-weight:600;letter-spacing:-.02em;line-height:1.25;color:var(--fg);overflow-wrap:anywhere}
+.fx-bar-track{height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden}
+.fx-bar-fill{height:100%;border-radius:999px;background:var(--honey);transition:width .3s ease}
+.fx-bar-meta{display:flex;justify-content:space-between;margin-top:6px;font-size:var(--t-meta);color:var(--faint);font-variant-numeric:tabular-nums}
 .fx-acts{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px} .fx-acts .btn{min-height:36px;border-color:var(--line-strong)} .fx-acts .btn.primary{border-color:transparent}
-.fx-upnext{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)} .fx-upnext-btn{display:inline-flex;align-items:center;gap:8px;min-height:32px;font-size:13px;color:var(--muted)} .fx-upnext-btn:hover{color:var(--fg)}
+.fx-upnext{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)} .fx-upnext-btn{display:inline-flex;align-items:center;gap:8px;min-height:32px;font-size:var(--t-body);color:var(--muted)} .fx-upnext-btn:hover{color:var(--fg)}
 .fx-list{display:flex;flex-direction:column;gap:7px;margin-top:8px}
 .fx-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:40px;padding:9px 13px;border-radius:11px;background:var(--surface);border:1px solid var(--line);text-align:left;transition:border-color .14s,background .14s}
 .fx-row.quiet{background:rgba(255,255,255,.025);border-color:transparent;min-height:38px} .fx-row:hover,.fx-token:hover{border-color:rgba(91,155,248,.4);background:var(--surface-2)}
-.fx-row-l{display:flex;align-items:center;gap:10px;min-width:0;flex:1} .fx-proj{font-size:13.5px;font-weight:600;color:var(--fg);white-space:nowrap;flex:none}
-.fx-txt{font-size:13.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0} .fx-txt.strong{color:var(--fg);font-weight:500}
-.fx-cue{font-size:12px;font-weight:550;color:var(--honey);white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px}
-.fx-clear{display:flex;align-items:center;gap:10px;padding:13px 16px;border-radius:12px;background:var(--surface);border:1px solid rgba(143,199,154,.24);font-size:13.5px;color:var(--muted)}
-.fx-add-form{display:flex;align-items:center;gap:8px;margin-top:10px} .fx-add-form input{flex:1;min-width:0;min-height:38px;padding:0 12px;border-radius:10px;border:1px solid var(--line-strong);background:var(--bg);color:var(--fg);font-size:14px} .fx-add-form input:focus{border-color:var(--honey);box-shadow:var(--ring)}
+.fx-row-l{display:flex;align-items:center;gap:10px;min-width:0;flex:1} .fx-proj{font-size:var(--t-body);font-weight:600;color:var(--fg);white-space:nowrap;flex:none}
+.fx-txt{font-size:var(--t-body);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0} .fx-txt.strong{color:var(--fg);font-weight:500}
+.fx-cue{font-size:var(--t-meta);font-weight:550;color:var(--honey);white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px}
+.fx-clear{display:flex;align-items:center;gap:10px;padding:13px 16px;border-radius:12px;background:var(--surface);border:1px solid rgba(143,199,154,.24);font-size:var(--t-body);color:var(--muted)}
+.fx-add-form{display:flex;align-items:center;gap:8px;margin-top:10px} .fx-add-form input{flex:1;min-width:0;min-height:38px;padding:0 12px;border-radius:10px;border:1px solid var(--line-strong);background:var(--bg);color:var(--fg);font-size:var(--t-body)} .fx-add-form input:focus{border-color:var(--honey);box-shadow:var(--ring)}
 .fx-dock{display:grid;grid-template-columns:repeat(auto-fill,minmax(164px,1fr));gap:10px}
 .fx-token{display:flex;flex-direction:column;gap:6px;min-height:60px;padding:12px 14px;border-radius:12px;background:var(--surface);border:1px solid var(--line);text-align:left;transition:border-color .14s,background .14s}
-.fx-token-name{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:13.5px;font-weight:600;color:var(--fg)} .fx-token-name>span:last-child,.fx-token-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .fx-token-sub{font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums}
-.fx-dot{width:8px;height:8px;border-radius:50%;flex:none;position:relative;display:inline-block} .fx-dot-blue{background:var(--honey)} .fx-dot-good{background:var(--good)} .fx-dot-muted{background:#4b5263}
-.fx-pulse::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:1.5px solid var(--honey);animation:fxPulse 2.2s ease-out infinite} @keyframes fxPulse{0%{transform:scale(.75);opacity:.7}75%,100%{transform:scale(1.7);opacity:0}} @media(prefers-reduced-motion:reduce){.fx-pulse::after{animation:none}}
-.fx-sess{display:flex;flex-direction:column;gap:18px;padding:12px 0 24px;max-width:820px;margin:0 auto} .fx-verdict{display:flex;flex-direction:column;gap:12px} .fx-verdict-h{margin:0;font-size:19px;font-weight:600;line-height:1.38;color:var(--fg);overflow-wrap:anywhere}
-.fx-timing{display:inline-flex;align-items:center;gap:8px;padding:3px 10px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-.fx-timing b{color:var(--fg);font-weight:550} .fx-timing .fx-twait{color:var(--honey)} .fx-tsep{width:1px;height:11px;background:var(--line-strong);flex:none;overflow:hidden}
+.fx-token-name{display:inline-flex;align-items:center;gap:8px;min-width:0;font-size:var(--t-body);font-weight:600;color:var(--fg)} .fx-token-name>span:last-child,.fx-token-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .fx-token-sub{font-size:var(--t-meta);color:var(--faint);font-variant-numeric:tabular-nums}
+.fx-dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block} .fx-dot-blue{background:var(--honey)} .fx-dot-good{background:var(--good)} .fx-dot-muted{background:#4b5263}
+.fx-sess{display:flex;flex-direction:column;gap:18px;padding:12px 0 24px;max-width:820px;margin:0 auto} .fx-verdict{display:flex;flex-direction:column;gap:12px} .fx-verdict-h{margin:0;font-size:var(--t-title);font-weight:600;line-height:1.38;color:var(--fg);overflow-wrap:anywhere}
+.fx-timing{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--surface-2);border:1px solid var(--line);font-size:var(--t-meta);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.fx-timing b{color:var(--fg);font-weight:550} .fx-timing .fx-twait{color:var(--honey)}
 .fx-strip{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:4px}
-.fx-personal{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)} .fx-personal>summary{display:flex;align-items:center;justify-content:space-between;padding:6px 4px;font-size:12px;font-weight:550;color:var(--muted);list-style:none;cursor:pointer}
+.fx-personal{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)} .fx-personal>summary{display:flex;align-items:center;justify-content:space-between;padding:6px 4px;font-size:var(--t-meta);font-weight:550;color:var(--muted);list-style:none;cursor:pointer}
 .fx-personal>summary::-webkit-details-marker{display:none} .fx-personal .fx-ch{display:inline-block;transition:transform .15s} .fx-personal[open] .fx-ch{transform:rotate(90deg)}
-.fx-personal-list{display:flex;flex-direction:column;gap:5px;padding-top:4px} .fx-you{font-size:11px;color:var(--faint);padding:1px 7px;border-radius:999px;background:var(--surface-2);flex:none}
-#layout-toggle{border:1px solid var(--line);font-size:12.5px} #main-col:has(#sub-rail-reopen:not([hidden])) .fx-back-bar,#main-col:has(#sub-rail-reopen:not([hidden])) .fx-sess{padding-top:46px} #main-col:has(.fx-home) #ask:not(.open) #choices{display:none}
-@media(max-width:620px){.top{padding-left:8px;padding-right:8px;gap:4px}.top .tab{padding:0 5px;font-size:11.5px}.hive-pill{padding:0 6px 0 5px;gap:3px}#layout-toggle{padding:0 6px;font-size:11.5px}#choices>input,.banner .btn.primary{min-height:36px}.fx-now,.fx-verdict{padding:16px}.fx-now-title{font-size:20px}.fx-verdict-h{font-size:16.5px}.fx-dock{grid-template-columns:repeat(2,minmax(0,1fr))}.fx-row{flex-wrap:wrap;gap:6px}}`;
+.fx-personal-list{display:flex;flex-direction:column;gap:5px;padding-top:4px} .fx-you{font-size:var(--t-meta);color:var(--faint);padding:1px 7px;border-radius:999px;background:var(--surface-2);flex:none}
+#layout-toggle{border:1px solid var(--line);font-size:var(--t-meta)} #main-col:has(#sub-rail-reopen:not([hidden])) .fx-back-bar,#main-col:has(#sub-rail-reopen:not([hidden])) .fx-sess{padding-top:46px} #main-col:has(.fx-home) #ask:not(.open) #choices{display:none}
+@media(max-width:620px){.top{padding-left:8px;padding-right:8px;gap:4px}.top .tab{padding:0 5px;font-size:var(--t-meta)}.hive-pill{padding:0 6px 0 5px;gap:3px}#layout-toggle{padding:0 6px;font-size:var(--t-meta)}#choices>input,.banner .btn.primary{min-height:36px}.fx-now,.fx-verdict{padding:16px}.fx-now-title,.fx-verdict-h{font-size:var(--t-title)}.fx-dock{grid-template-columns:repeat(2,minmax(0,1fr))}.fx-row{flex-wrap:wrap;gap:6px}}`;
 
 export function ensureFocusStyles() {
   if (typeof document === 'undefined' || document.getElementById('hive-focus-css')) return;
@@ -76,7 +75,7 @@ export function formatHonestTiming(task, det, now = Date.now()) {
 export function formatTimingPillHtml(task, det, now, esc) {
   const { activeText, waitText, paused } = formatHonestTiming(task, det, now);
   if (!activeText && !waitText) return '';
-  return `<span class="fx-timing">${activeText ? `<b>${esc(activeText)}</b>` : ''}${activeText && waitText ? '<span class="fx-tsep" aria-hidden="true"> </span>' : ''}${waitText ? `<span class="${paused ? 'fx-twait' : ''}">${esc(waitText)}</span>` : ''}</span>`;
+  return `<span class="fx-timing">${activeText ? `<b>${esc(activeText)}</b>` : ''}${activeText && waitText ? '<span style="color:var(--faint)" aria-hidden="true">—</span>' : ''}${waitText ? `<span class="${paused ? 'fx-twait' : ''}">${esc(waitText)}</span>` : ''}</span>`;
 }
 
 export function personalRailHtml(personalTasks, openPanelTaskId, esc) {
@@ -84,7 +83,7 @@ export function personalRailHtml(personalTasks, openPanelTaskId, esc) {
   const open = Boolean(globalThis.window?.__hivePersonalOpen);
   const rows = personalTasks.map(x => {
     const on = Number(x.id) === openPanelTaskId, done = x.status === 'done';
-    const mark = done ? '<span style="color:var(--good)">✓</span>' : (x.status === 'working' ? '<i class="fx-dot fx-dot-blue fx-pulse"></i>' : '<span style="color:var(--faint)">○</span>');
+    const mark = done ? '<span style="color:var(--good)">✓</span>' : (x.status === 'working' ? '<i class="spin"></i>' : '<span style="color:var(--faint)">○</span>');
     return `<button type="button" class="rail-task${done ? ' done' : ''}${on ? ' on' : ''}" onclick="openPanelTask(${x.id})">${mark}<span class="rt-body"><div style="display:flex;align-items:center;gap:6px"><strong style="flex:1">${esc(x.title)}</strong><span class="fx-you">You</span></div></span></button>`;
   }).join('');
   return `<details class="fx-personal"${open ? ' open' : ''} ontoggle="window.__hivePersonalOpen=this.open"><summary><span>Personal follow-ups (${personalTasks.length})</span><span class="fx-ch">›</span></summary><div class="fx-personal-list">${rows}</div></details>`;
@@ -102,18 +101,18 @@ export function createFocusController({ api, getState, getView, getPane, setPane
 
   function homeHtml({ state, sessions, auditPlan, isBgSvc, sessionTitle, recent, approvals, auditPlanHtml, ago }) {
     const now = state.now || Date.now(), owners = openOwnerTasks(), cur = owners[0] || null, rest = owners.slice(1), blk = !cur ? activeLifeBlock(now) : null;
-    let nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-meta">Clear slate</span></div><h1 class="fx-now-title" style="font-size:20px;color:var(--muted)">No active personal task</h1>`;
+    let nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-meta">Clear slate</span></div><h1 class="fx-now-title" style="color:var(--muted)">No active personal task</h1>`;
     if (cur) {
       const est = Number(cur.estimated_mins || 0), sAt = Number(cur.started_at || 0), working = cur.status === 'working';
       const rem = est > 0 ? Math.max(0, est - (working && sAt > 0 ? Math.max(0, Math.floor((now - sAt) / 60000)) : 0)) : 0;
       const pct = est > 0 ? Math.max(4, Math.min(100, Math.round(((working && sAt > 0 ? rem : est) / est) * 100))) : 0;
       const badge = est > 0 ? (working && sAt > 0 ? `${rem > 0 ? `${fmtMins(rem)} left` : 'Time up'} of ${fmtMins(est)}` : `${fmtMins(est)} block`) : (working ? 'In progress' : 'Ready');
       const bar = est > 0 ? `<div class="fx-bar-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="fx-bar-fill" style="width:${pct}%"></div></div>${working && sAt > 0 ? `<div class="fx-bar-meta"><span>${esc(fmtClock(sAt))}</span><span>${esc(fmtClock(sAt + est * 60000))}</span></div>` : ''}` : '';
-      const acts = working ? `<button type="button" class="btn primary" onclick="fxDoneTask(${cur.id})">Done</button><button type="button" class="btn" onclick="fxPush30(${cur.id})">+30m</button>` : `<button type="button" class="btn primary" onclick="fxStartTask(${cur.id})">Start</button><button type="button" class="btn" onclick="fxDoneTask(${cur.id})">Done</button><button type="button" class="btn" onclick="fxPush30(${cur.id})">+30m</button>`;
-      nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-cue"><i class="fx-dot fx-dot-blue${working ? ' fx-pulse' : ''}"></i>${esc(badge)}</span></div><h1 class="fx-now-title">${esc(cur.title)}</h1>${bar}<div class="fx-acts">${acts}</div>`;
+      const acts = working ? `<button type="button" class="btn primary" onclick="fxDoneTask(${cur.id})">Mark done</button><button type="button" class="btn" onclick="fxPush30(${cur.id})">+30m</button>` : `<button type="button" class="btn primary" onclick="fxStartTask(${cur.id})">Start block</button><button type="button" class="btn" onclick="fxDoneTask(${cur.id})">Mark done</button><button type="button" class="btn" onclick="fxPush30(${cur.id})">+30m</button>`;
+      nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-cue"><i class="fx-dot fx-dot-blue"></i>${esc(badge)}</span></div><h1 class="fx-now-title">${esc(cur.title)}</h1>${bar}<div class="fx-acts">${acts}</div>`;
     } else if (blk) {
       const sMs = Date.parse(blk.start), eMs = Date.parse(blk.end), tot = Math.max(1, Math.round((eMs - sMs) / 60000)), rem = Math.max(1, Math.round((eMs - now) / 60000)), pct = Math.max(4, Math.min(100, Math.round((rem / tot) * 100)));
-      nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-cue"><i class="fx-dot fx-dot-blue fx-pulse"></i>${fmtMins(rem)} left of ${fmtMins(tot)}</span></div><h1 class="fx-now-title">${esc(blk.title)}</h1><div class="fx-bar-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="fx-bar-fill" style="width:${pct}%"></div></div><div class="fx-bar-meta"><span>${esc(fmtClock(sMs))}</span><span>${esc(fmtClock(eMs))}</span></div><div class="fx-acts"><button type="button" class="btn" onclick="openLifePlanner()">Open Life Coach</button></div>`;
+      nowCard = `<div class="fx-head" style="margin-bottom:4px"><span class="fx-eye">Right now</span><span class="fx-cue"><i class="fx-dot fx-dot-blue"></i>${fmtMins(rem)} left of ${fmtMins(tot)}</span></div><h1 class="fx-now-title">${esc(blk.title)}</h1><div class="fx-bar-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="fx-bar-fill" style="width:${pct}%"></div></div><div class="fx-bar-meta"><span>${esc(fmtClock(sMs))}</span><span>${esc(fmtClock(eMs))}</span></div><div class="fx-acts"><button type="button" class="btn" onclick="openLifePlanner()">Open Life Coach</button></div>`;
     }
     const addForm = addOpen || (!cur && !blk) ? `<form class="fx-add-form" onsubmit="fxAddOwnerTask(event)"><input id="fx-add-input" type="text" placeholder="Add a focus task…" aria-label="Add a focus task" autocomplete="off"><button type="submit" class="btn primary" style="min-height:38px;padding:0 15px">Add</button></form>` : '';
     const upList = upNextOpen && rest.length ? `<div class="fx-list">${rest.slice(0, 6).map(x => `<button type="button" class="fx-row quiet" onclick="fxStartTask(${x.id})" title="${esc(x.title)}"><span class="fx-txt strong">${esc(x.title)}</span><span class="fx-meta">${x.estimated_mins > 0 ? fmtMins(x.estimated_mins) : 'Do now'}</span></button>`).join('')}</div>` : '';
@@ -140,7 +139,7 @@ export function createFocusController({ api, getState, getView, getPane, setPane
     const runN = agentList.filter(a => a.t.status === 'working').length, vis = showAllAgents ? agentList : agentList.slice(0, 12);
     const dock = vis.length ? `<div class="fx-dock">${vis.map(({ t, unread, latest }) => {
       const name = sessionTitle(t) || t.project || t.title || `Session #${t.id}`;
-      const dot = t.status === 'working' ? 'fx-dot fx-dot-blue fx-pulse' : t.status === 'needs' ? 'fx-dot fx-dot-blue' : t.status === 'done' ? 'fx-dot fx-dot-good' : 'fx-dot fx-dot-muted';
+      const dot = t.status === 'working' ? 'fx-dot fx-dot-blue' : t.status === 'needs' ? 'fx-dot fx-dot-blue' : t.status === 'done' ? 'fx-dot fx-dot-good' : 'fx-dot fx-dot-muted';
       const stTxt = t.status === 'working' ? 'Working' : t.status === 'needs' ? 'Needs you' : t.status === 'done' ? `Done ${ago(now, latest)}` : ago(now, latest);
       return `<button type="button" class="fx-token" onclick="openChat(${t.id})" title="${esc(name)}"><span class="fx-token-top"><span class="fx-token-name"><i class="${dot}"></i><span>${esc(name)}</span></span>${unread > 0 ? `<span class="fx-chip">${unread}</span>` : ''}</span><span class="fx-token-sub">${esc(stTxt)}</span></button>`;
     }).join('')}</div>${agentList.length > 12 ? `<div style="margin-top:8px"><button type="button" class="fx-upnext-btn" onclick="fxToggleAllAgents()">${showAllAgents ? 'Show fewer' : `Show all ${agentList.length} agents`}</button></div>` : ''}` : `<div class="fx-meta">No active agents yet.</div>`;
@@ -155,7 +154,7 @@ export function createFocusController({ api, getState, getView, getPane, setPane
     const detailTarget = agentTasks[0]?.id || pTasks[0]?.id || 0;
     const rows = (agentTasks.length ? agentTasks : [t]).slice(0, 6).map(x => {
       const done = x.status === 'done', work = x.status === 'working', need = x.status === 'needs', tm = formatHonestTiming(x, null, now);
-      const ico = done ? '<span style="color:var(--good);font-weight:700">✓</span>' : work ? '<i class="fx-dot fx-dot-blue fx-pulse"></i>' : need ? '<i class="fx-dot fx-dot-blue"></i>' : '<span style="color:var(--faint)">○</span>';
+      const ico = done ? '<span style="color:var(--good);font-weight:700">✓</span>' : work ? '<i class="spin"></i>' : need ? '<i class="fx-dot fx-dot-blue"></i>' : '<span style="color:var(--faint)">○</span>';
       const st = need ? 'Waiting on you' : (tm.activeText || (done ? `Done ${ago(now, x.updated || now)}` : x.status));
       return `<button type="button" class="fx-row quiet" onclick="${pTasks.length ? `openPanelTask(${x.id})` : 'fxOpenDetail(0)'}" title="${esc(x.title)}"><span class="fx-row-l">${ico}<span class="fx-txt strong">${esc(x.title)}</span></span><span class="fx-meta" style="color:${need || work ? 'var(--honey)' : done ? 'var(--good)' : 'var(--faint)'}">${esc(st)} ›</span></button>`;
     }).join('');

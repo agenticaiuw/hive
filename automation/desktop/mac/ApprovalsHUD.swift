@@ -161,7 +161,7 @@ struct ApprovalCard: View {
         let pat = #"https?://[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])/api/files/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file://)?(?:~/|/(?!/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b"#
         if let re = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
             let det = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            for src in (preview.map { [$0.body, $0.html, det.hasPrefix("{") ? "" : det, targetUrl] } ?? [det, targetUrl]) where !src.isEmpty {
+            for src in (preview.map { [$0.body, $0.html, targetUrl] } ?? [det, targetUrl]) where !src.isEmpty {
                 let ns = src as NSString; for m in re.matches(in: src, range: NSRange(location: 0, length: ns.length)) { addRef(ns.substring(with: m.range), nil, nil) }
             }
         }
@@ -179,128 +179,148 @@ struct ApprovalCard: View {
     }
 
     var body: some View {
-        let detail = a.cleanDetail, preview = a.outboundPreview, ctx = a.contextLabel, refs = Self.extractRefs(detail: a.detail, targetUrl: a.targetUrl, preview: preview), isFull = hud.expandedReview
-        let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 240 || (detail?.count ?? 0) > 240 || refs.contains { $0.icon == "play.fill" || $0.icon == "photo" || $0.icon == "waveform" }
+        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, ctx = a.contextLabel, refs = Self.extractRefs(detail: a.detail, targetUrl: a.targetUrl, preview: preview), isFull = hud.expandedReview
+        let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 200 || (detail?.count ?? 0) > 240 || refs.contains { $0.icon == "play.fill" || $0.icon == "photo" || $0.icon == "waveform" }
         let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
         let htmlH = isFull ? max(240, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : 170
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
-                Text(a.cleanSummary).font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                Text(a.cleanSummary).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                if a.rescue || a.taskId > 0 || canFullReview || isFull { VStack(alignment: .trailing, spacing: 4) {
-                    if a.rescue { Tag(text: "Ready for you", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                    if canFullReview || isFull || a.taskId > 0 { HStack(spacing: 6) {
-                        if canFullReview || isFull {
-                            Button { hud.expandedReview.toggle(); if hud.expandedReview && preview == nil && detail != nil { showDetails = true } } label: {
-                                HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 9.5, weight: .semibold)); Text(isFull ? "Compact" : "Full review") }
-                                    .font(inter(11.5, .medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
-                            }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact corner popup" : "Expand to centered review sheet")
-                        }
-                        if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 9.5, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
-                    } }
+                if canFullReview || isFull || a.taskId > 0 { HStack(spacing: 6) {
+                    if canFullReview || isFull {
+                        Button { hud.expandedReview.toggle(); if hud.expandedReview && preview == nil && detail != nil { showDetails = true } } label: {
+                            HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)); Text(isFull ? "Compact" : "Full review") }
+                                .font(Ink.metaFont(.medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
+                        }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact corner popup" : "Expand to centered review sheet")
+                    }
+                    if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)) }.font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
                 } }
             }
-            if !ctx.isEmpty || detail != nil {
+            if !ctx.isEmpty || inspectDetail != nil {
                 HStack(spacing: 8) {
                     if !ctx.isEmpty {
-                        Text(ctx).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(1)
+                        Text(ctx).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1)
                     }
-                    if detail != nil {
-                        Button(showDetails ? "Hide details" : "Details") { showDetails.toggle() }
-                            .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.link)
+                    if inspectDetail != nil {
+                        Button(showDetails ? "Hide details" : (preview != nil ? "Technical details" : "Details")) { showDetails.toggle() }
+                            .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(preview != nil ? Ink.faint : Ink.link)
                     }
                     Spacer(minLength: 0)
                 }
             }
             if let preview {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !preview.recipients.isEmpty {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("To").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
-                            Text(preview.recipients).font(inter(12)).foregroundStyle(Ink.text).lineLimit(2).textSelection(.enabled)
-                        }
-                    }
-                    if !preview.subject.isEmpty || editingPreview {
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("Subject").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
-                            if editingPreview {
-                                TextField("Subject", text: $editedSubject)
-                                    .textFieldStyle(.plain).font(inter(12.5, .semibold)).foregroundStyle(Ink.text)
-                                    .padding(.horizontal, 6).padding(.vertical, 3)
-                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
-                            } else {
-                                Text(editedSubject.isEmpty ? preview.subject : editedSubject).font(inter(12.5, .semibold)).foregroundStyle(Ink.text).lineLimit(2).textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 8) {
+                    if preview.hasHeaders || editingPreview {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if !preview.recipients.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("To").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint).frame(width: 48, alignment: .leading)
+                                    Text(preview.recipients).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(2).textSelection(.enabled)
+                                }
+                            }
+                            if !preview.cc.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("Cc").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint).frame(width: 48, alignment: .leading)
+                                    Text(preview.cc).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
+                                }
+                            }
+                            if !preview.bcc.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("Bcc").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint).frame(width: 48, alignment: .leading)
+                                    Text(preview.bcc).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
+                                }
+                            }
+                            if !preview.subject.isEmpty || editingPreview {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("Subject").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint).frame(width: 48, alignment: .leading)
+                                    if editingPreview {
+                                        TextField("Subject", text: $editedSubject)
+                                            .textFieldStyle(.plain).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text)
+                                            .padding(.horizontal, 6).padding(.vertical, 3)
+                                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                                    } else {
+                                        Text(editedSubject.isEmpty ? preview.subject : editedSubject).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).textSelection(.enabled)
+                                    }
+                                }
                             }
                         }
+                        Hair()
                     }
-                    if !preview.recipients.isEmpty || !preview.subject.isEmpty { Hair() }
                     if preview.hasHtml && !editingPreview {
                         ApprovalHTMLPreview(html: preview.html, base: s.node?.base ?? "", token: s.node?.token ?? "")
                             .frame(height: htmlH)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
                         HStack(spacing: 10) {
-                            if hasInlineEdits { Text("Edited").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
+                            if hasInlineEdits { Text("Edited").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey) }
                             Spacer()
                             Button("Edit") {
                                 if editedSubject.isEmpty { editedSubject = preview.subject }
                                 if editedBody.isEmpty { editedBody = Self.editablePlainText(preview) }
                                 editingPreview = true
                                 ApprovalHUD.shared.focusForTyping()
-                            }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                            }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                             Button(isFull ? "Compact preview" : "Expand preview") { hud.expandedReview.toggle() }
-                                .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                                .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                         }
                     } else if editingPreview {
                         TextEditor(text: $editedBody)
-                            .font(inter(12.5)).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
+                            .font(Ink.bodyFont).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
                             .padding(6).frame(height: isFull ? min(360, htmlH) : (expandPreview ? 260 : 165))
                             .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
                         HStack(spacing: 10) {
-                            Text(hasInlineEdits ? "Edited — Approve sends your text" : "Editing inline").font(inter(11)).foregroundStyle(hasInlineEdits ? Ink.honey : Ink.faint)
+                            Text(hasInlineEdits ? "Edited — Approve sends your text" : "Editing inline").font(Ink.metaFont).foregroundStyle(hasInlineEdits ? Ink.honey : Ink.faint)
                             Spacer()
                             Button("Done editing") { editingPreview = false }
-                                .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                                .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                         }
                     } else if !preview.body.isEmpty {
                         let shownBody = editedBody.isEmpty ? preview.body : editedBody
-                        ScrollView {
-                            Text(shownBody).font(inter(12.5)).foregroundStyle(Ink.text).lineSpacing(3).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
-                        }.frame(maxHeight: isFull ? min(440, htmlH) : (expandPreview ? 220 : 148)).clipped()
+                        let isLongBody = shownBody.count > 220 || shownBody.filter({ $0 == "\n" }).count >= 6
+                        if isLongBody {
+                            ScrollView {
+                                Text(shownBody).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 6)
+                            }.scrollIndicators(.never).frame(height: isFull ? min(440, htmlH) : (expandPreview ? 260 : 176)).clipped()
+                        } else {
+                            Text(shownBody).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        }
                         Hair()
                         HStack(spacing: 10) {
-                            if hasInlineEdits { Text("Edited").font(inter(11, .medium)).foregroundStyle(Ink.honey) }
+                            if hasInlineEdits { Text("Edited").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey) }
                             Spacer()
                             Button("Edit") {
                                 if editedSubject.isEmpty { editedSubject = preview.subject }
                                 if editedBody.isEmpty { editedBody = preview.body }
                                 editingPreview = true
                                 ApprovalHUD.shared.focusForTyping()
-                            }.buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
-                            if shownBody.count > 240 {
+                            }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
+                            if isLongBody {
                                 Button(expandPreview ? "Show less" : "Expand") { expandPreview.toggle() }
-                                    .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                             }
                         }.padding(.top, 2)
                     }
-                }.padding(10).background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                }.padding(12).background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
             }
-            if showDetails, let detail {
-                ScrollView { Text(detail).font(mono(11.5)).foregroundStyle(Ink.text).lineSpacing(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8) }
-                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 220).clipped().padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+            if showDetails, let inspectDetail {
+                ScrollView { Text(inspectDetail).font(mono(12)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8) }
+                    .scrollIndicators(.never)
+                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 180).clipped().padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
             }
             if !refs.isEmpty { ChipWrap { ForEach(refs, id: \.self) { ref in
-                Button { openRef(ref) } label: { HStack(spacing: 5) { Image(systemName: ref.icon).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.honey); Text(ref.label).font(inter(11.5, .medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().help(ref.target)
+                Button { openRef(ref) } label: { HStack(spacing: 5) { Image(systemName: ref.icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey); Text(ref.label).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().help(ref.target)
             } } }
             if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
                 Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
             }
             Text(a.primaryConsequence(hasEdits: hasInlineEdits))
-                .font(inter(11.5)).foregroundStyle(Ink.muted).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
                 Button(a.primaryActionLabel(hasEdits: hasInlineEdits)) { send("approve") }
                     .buttonStyle(Pill(primary: true)).fixedSize()
@@ -320,14 +340,14 @@ struct ApprovalCard: View {
                 }
             }
             if !actionError.isEmpty {
-                Text(actionError).font(inter(11.5, .medium)).foregroundStyle(Ink.alert)
+                Text(actionError).font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
             }
             if !a.rescue && a.canAlwaysAllow {
                 HStack(spacing: 12) {
                     Button("Always allow") { send("approve", alwaysAllow: true) }
-                        .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                        .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Button("Manage in Rules") { NSApp.activate(); s.openHive(); s.show(.rules) }
-                        .buttonStyle(HandPlain()).font(inter(11.5, .medium)).foregroundStyle(Ink.link)
+                        .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                 }
             }
         }.disabled(sending)
@@ -349,7 +369,7 @@ struct ApprovalStack: View {
             if let current { ApprovalCard(a: current, s: IdeStore.shared).id(current.id) }
             if items.count > 1 {
                 HStack(spacing: 8) {
-                    Text("\(safeIdx + 1) of \(items.count) approvals").font(inter(11.5, .medium)).foregroundStyle(Ink.muted)
+                    Text("\(safeIdx + 1) of \(items.count) approvals").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                     Spacer(minLength: 4)
                     Button { index = (safeIdx - 1 + items.count) % items.count } label: { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Previous approval")
                     Button { index = (safeIdx + 1) % items.count } label: { Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).frame(width: 22, height: 22) }.buttonStyle(HandPlain()).handCursor().help("Next approval")
@@ -359,7 +379,7 @@ struct ApprovalStack: View {
             }
         }
         .frame(width: width).fixedSize(horizontal: false, vertical: true)
-        .font(inter(13)).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
+        .font(Ink.bodyFont).foregroundStyle(Ink.text).environment(\.colorScheme, .dark)
         .onChange(of: items.map(\.id)) { _, _ in if index >= items.count { index = 0 } }
         .onChange(of: current?.id ?? "") { _, newId in hud.syncActiveApproval(newId) }
         .onAppear { hud.syncActiveApproval(current?.id ?? "") }
@@ -426,7 +446,7 @@ private struct CoachNextCard: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good).font(.system(size: 13))
-                Text("Completed \(prompt.completedTitle)").font(inter(12.5, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
+                Text("Completed \(prompt.completedTitle)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(1)
                 Spacer(minLength: 4)
                 Button { act("dismiss") } label: {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.faint)
@@ -434,19 +454,19 @@ private struct CoachNextCard: View {
                 }.buttonStyle(HandPlain()).help("Dismiss")
             }
             if !prompt.nextTitle.isEmpty {
-                Text("Start \(prompt.nextTitle) now?").font(inter(14, .semibold)).foregroundStyle(Ink.text).lineLimit(2)
+                Text("Start \(prompt.nextTitle) now?").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).lineLimit(2)
             }
             if !prompt.goalNote.isEmpty {
-                Text(prompt.goalNote).font(inter(12)).foregroundStyle(Ink.good).lineLimit(1)
+                Text(prompt.goalNote).font(Ink.metaFont).foregroundStyle(Ink.good).lineLimit(1)
             }
             HStack(spacing: 8) {
                 if !prompt.nextTitle.isEmpty {
                     Button(busy ? "Opening…" : "Start & Open Workspace") { act("start") }
-                        .buttonStyle(HandPlain()).font(inter(12.5, .semibold)).foregroundStyle(Color(hex: 0x14110F))
+                        .buttonStyle(HandPlain()).font(Ink.metaFont(.semibold)).foregroundStyle(Color(hex: 0x14110F))
                         .padding(.horizontal, 12).padding(.vertical, 6).background(Ink.honey, in: RoundedRectangle(cornerRadius: 8))
                         .disabled(busy)
                     Button("Delay +30m") { act("delay", minutes: 30) }
-                        .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.text)
+                        .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text)
                         .padding(.horizontal, 10).padding(.vertical, 6).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.strong))
                         .disabled(busy)
                 }
@@ -613,15 +633,15 @@ final class MacControlIndicator {
                     HStack(spacing: 10) {
                         Image(systemName: "cursorarrow").foregroundStyle(Ink.honey)
                         Text("Hive is using mouse & keyboard")
-                            .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white).lineLimit(1)
+                            .font(Ink.bodyFont(.semibold)).foregroundStyle(Color.white).lineLimit(1)
                         Spacer(minLength: 6)
                         Button { [weak self] in
                             self?.takeBackControl()
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "hand.raised.fill").font(.system(size: 11, weight: .semibold))
-                                Text("Take back").font(.system(size: 12, weight: .semibold))
-                                Text("⌃⌥⎋").font(.system(size: 10.5, weight: .semibold))
+                                Text("Take back").font(Ink.metaFont(.semibold))
+                                Text("⌃⌥⎋").font(mono(10.5))
                                     .padding(.horizontal, 4.5).padding(.vertical, 1)
                                     .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 4))
                             }
@@ -631,7 +651,7 @@ final class MacControlIndicator {
                         }.buttonStyle(HandPlain())
                     }
                     Text(line)
-                        .font(.system(size: 12.5))
+                        .font(Ink.metaFont)
                         .foregroundStyle(Color.white.opacity(0.85))
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -644,7 +664,7 @@ final class MacControlIndicator {
             window.contentView = NSHostingView(rootView:
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
-                    Text(statusText).font(.system(size: 14, weight: .semibold))
+                    Text(statusText).font(Ink.bodyFont(.semibold))
                 }.foregroundStyle(Color.green)
                     .frame(width: width, height: height).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
             )
@@ -795,15 +815,15 @@ final class AppUpdateIndicator {
         window.contentView = NSHostingView(rootView:
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(Ink.honey)
-                Text("Hive \(version) is ready").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Color.white)
+                Text("Hive \(version) is ready").font(Ink.bodyFont(.semibold)).foregroundStyle(Color.white)
                 Spacer(minLength: 4)
                 Button("Later") { [weak self] in
                     self?.dismissedVersion = version
                     self?.hide()
-                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.white.opacity(0.75))
+                }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Color.white.opacity(0.75))
                 Button("Restart to Update") { [weak self] in
                     self?.relaunch()
-                }.buttonStyle(HandPlain()).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.black)
+                }.buttonStyle(HandPlain()).font(Ink.metaFont(.semibold)).foregroundStyle(Color.black)
                     .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())
             }.padding(.horizontal, 14)
                 .frame(width: 420, height: 56).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))

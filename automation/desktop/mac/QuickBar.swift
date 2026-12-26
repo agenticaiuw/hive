@@ -19,6 +19,98 @@ extension IdeStore {
     }
 }
 
+/// Runs the global `fn`/`fn+Shift`/`Esc` CGEventTap on a dedicated `.userInteractive` thread so normal keyboard
+/// typing system-wide passes through in <1µs without ever blocking on Hive's SwiftUI/AppKit main runloop.
+private final class QuickBarEventTapRunner: @unchecked Sendable {
+    private final class TapContext {
+        let runner: QuickBarEventTapRunner
+        let onFnTap: @Sendable () -> Void
+        let onFnShift: @Sendable () -> Void
+        let onEscape: @Sendable (TimeInterval) -> Bool
+        init(runner: QuickBarEventTapRunner, onFnTap: @escaping @Sendable () -> Void, onFnShift: @escaping @Sendable () -> Void, onEscape: @escaping @Sendable (TimeInterval) -> Bool) {
+            self.runner = runner; self.onFnTap = onFnTap; self.onFnShift = onFnShift; self.onEscape = onEscape
+        }
+    }
+    private let lock = NSLock()
+    private var _tap: CFMachPort?
+    private var _attached = false
+    private var fnDown: TimeInterval = 0
+    private var fnKeyHeld = false
+    private var fnShiftChord = false
+    /// Zero-IPC in-memory check for hot local key monitors; avoids a Mach call to WindowServer on every keystroke.
+    var isAttached: Bool {
+        lock.lock(); let ok = _attached; lock.unlock()
+        return ok
+    }
+    var isEnabled: Bool {
+        lock.lock(); let t = _tap; lock.unlock()
+        return t.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+    }
+    func start(onFnTap: @escaping @Sendable () -> Void, onFnShift: @escaping @Sendable () -> Void, onEscape: @escaping @Sendable (TimeInterval) -> Bool) -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        final class Flag: @unchecked Sendable { var ok = false }
+        let res = Flag()
+        let thread = Thread { [self] in
+            let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+            let box = TapContext(runner: self, onFnTap: onFnTap, onFnShift: onFnShift, onEscape: onEscape)
+            let userInfo = Unmanaged.passRetained(box).toOpaque()
+            guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, info in
+                guard let info else { return Unmanaged.passUnretained(event) }
+                let ctx = Unmanaged<TapContext>.fromOpaque(info).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    ctx.runner.lock.lock(); let t = ctx.runner._tap; ctx.runner.lock.unlock()
+                    if let t { CGEvent.tapEnable(tap: t, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                guard type == .flagsChanged || type == .keyDown else { return Unmanaged.passUnretained(event) }
+                let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+                if type == .keyDown && keyCode != 53 {
+                    ctx.runner.fnDown = 0; ctx.runner.fnShiftChord = false
+                    return Unmanaged.passUnretained(event)
+                }
+                let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+                if type == .flagsChanged {
+                    let fn = keyCode == 63 || keyCode == 179, shift = keyCode == 56 || keyCode == 60
+                    if (fn || shift) && flags.intersection([.command, .option, .control]).isEmpty {
+                        let st = QuickBar.shouldTriggerFnShift(keyCode: keyCode, flags: flags, fnKeyHeld: ctx.runner.fnKeyHeld)
+                        ctx.runner.fnKeyHeld = st.nextFnHeld
+                        if st.chordActive { ctx.runner.fnShiftChord = true; ctx.runner.fnDown = 0 }
+                        else if ctx.runner.fnShiftChord { ctx.runner.fnShiftChord = false; ctx.onFnShift() }
+                        else if fn && flags.contains(.function) { ctx.runner.fnDown = ProcessInfo.processInfo.systemUptime }
+                        else {
+                            if fn, ctx.runner.fnDown > 0, (ProcessInfo.processInfo.systemUptime - ctx.runner.fnDown) < 1.2 {
+                                ctx.runner.fnDown = 0; ctx.onFnTap(); return nil
+                            }
+                            ctx.runner.fnDown = 0
+                        }
+                        return Unmanaged.passUnretained(event)
+                    }
+                    if !flags.contains(.function) { ctx.runner.fnKeyHeld = false }
+                    ctx.runner.fnDown = 0; ctx.runner.fnShiftChord = false
+                    return Unmanaged.passUnretained(event)
+                }
+                ctx.runner.fnDown = 0; ctx.runner.fnShiftChord = false
+                if flags.intersection([.command, .option, .control]).isEmpty, ctx.onEscape(Double(event.timestamp) / 1e9) { return nil }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: userInfo) else {
+                Unmanaged<TapContext>.fromOpaque(userInfo).release()
+                sem.signal(); return
+            }
+            self.lock.lock(); self._tap = tap; self._attached = true; self.lock.unlock()
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            res.ok = true; sem.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "com.agenticaiuw.hive.eventtap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = sem.wait(timeout: .now() + 1.0)
+        return res.ok
+    }
+}
+
 @MainActor
 final class QuickBar: ObservableObject {
     static let shared = QuickBar()
@@ -91,7 +183,8 @@ final class QuickBar: ObservableObject {
     private var panel: EscapePanel?, host: NSHostingView<QuickBarView>?, fnDown: Date?, fnKeyHeld = false, fnShiftChord = false, pollTask: Task<Void, Never>?
     var isPanelVisible: Bool { panel?.isVisible == true }
     var panelWindow: NSWindow? { panel }
-    private var globalMon: Any?, localMon: Any?, outsideLocalMon: Any?, outsideGlobalMon: Any?, eventTap: CFMachPort?, eventTapSource: CFRunLoopSource?, axTimer: Timer?
+    private nonisolated let tapRunner = QuickBarEventTapRunner()
+    private var globalMon: Any?, localMon: Any?, outsideLocalMon: Any?, outsideGlobalMon: Any?, axTimer: Timer?
 
     func start() {
         guard localMon == nil else { return }
@@ -99,9 +192,15 @@ final class QuickBar: ObservableObject {
         let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
         localMon = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
             let (t, k, m, ts) = (e.type, e.keyCode, e.modifierFlags, e.timestamp)
+            if t == .keyDown && k != 53 {
+                if let self, !self.tapRunner.isAttached {
+                    MainActor.assumeIsolated { self.fnDown = nil; self.fnShiftChord = false }
+                }
+                return e
+            }
             let swallow = MainActor.assumeIsolated {
                 guard let self else { return false }
-                if t == .flagsChanged, let tap = self.eventTap, CGEvent.tapIsEnabled(tap: tap) { return false }
+                if t == .flagsChanged, self.tapRunner.isAttached { return false }
                 return self.handle(type: t, keyCode: k, flags: m, local: true, timestamp: ts)
             }
             return swallow ? nil : e
@@ -116,39 +215,47 @@ final class QuickBar: ObservableObject {
     }
 
     private func attachGlobal() {
-        guard eventTap == nil, globalMon == nil else { return }
-        let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
-        if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
-            MainActor.assumeIsolated {
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let t = QuickBar.shared.eventTap { CGEvent.tapEnable(tap: t, enable: true) }
-                    return Unmanaged.passUnretained(event)
+        guard !tapRunner.isEnabled, globalMon == nil else { return }
+        let started = tapRunner.start(
+            onFnTap: { DispatchQueue.main.async { VoiceEngine.shared.toggle(.superwhisper) } },
+            onFnShift: { DispatchQueue.main.async { QuickBar.shared.toggle() } },
+            onEscape: { ts in
+                final class SwallowBox: @unchecked Sendable { var value = false }
+                let box = SwallowBox(), sem = DispatchSemaphore(value: 0)
+                DispatchQueue.main.async {
+                    box.value = QuickBar.shared.handleEscapeOnly(local: false, timestamp: ts)
+                    sem.signal()
                 }
-                guard type == .flagsChanged || type == .keyDown else { return Unmanaged.passUnretained(event) }
-                let evType: NSEvent.EventType = type == .flagsChanged ? .flagsChanged : .keyDown
-                let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-                let flags = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
-                // Swallow bare fn tap release & active Esc so macOS never plays chimes or leaks Esc behind overlays.
-                if QuickBar.shared.handle(type: evType, keyCode: keyCode, flags: flags, local: false, timestamp: Double(event.timestamp) / 1e9) { return nil }
-                return Unmanaged.passUnretained(event)
+                _ = sem.wait(timeout: .now() + 0.04)
+                return box.value
             }
-        }, userInfo: nil) {
-            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes); CGEvent.tapEnable(tap: tap, enable: true)
-            eventTap = tap; eventTapSource = source; return
-        }
+        )
+        if started { return }
         globalMon = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] e in
             let (t, k, m, ts) = (e.type, e.keyCode, e.modifierFlags, e.timestamp)
+            guard t == .flagsChanged || k == 53 else { return }
             guard let me = self else { return }
             Task { @MainActor in _ = me.handle(type: t, keyCode: k, flags: m, local: false, timestamp: ts) }
         }
     }
 
-    static func shouldTriggerFnShift(keyCode: UInt16, flags: NSEvent.ModifierFlags, fnKeyHeld: Bool) -> (nextFnHeld: Bool, chordActive: Bool) {
+    nonisolated static func shouldTriggerFnShift(keyCode: UInt16, flags: NSEvent.ModifierFlags, fnKeyHeld: Bool) -> (nextFnHeld: Bool, chordActive: Bool) {
         let isFn = keyCode == 63 || keyCode == 179
         let nextFn = isFn ? flags.contains(.function) : (fnKeyHeld && flags.contains(.function))
         let chord = nextFn && flags.contains(.shift) && flags.intersection([.command, .option, .control]).isEmpty
         return (nextFn, chord)
+    }
+
+    private func handleEscapeOnly(local: Bool, timestamp: TimeInterval?) -> Bool {
+        // Priority: always dismiss topmost floating overlay/popover/modal/QuickBar BEFORE cancelling active voice underneath.
+        if OverlayEscapeStack.shared.dismissTopmostOverlay(
+            quickBarVisible: panel?.isVisible == true, quickBarWindow: panel,
+            dismissQuickBar: { self.hide() }, voiceTarget: VoiceEngine.shared.target,
+            includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp
+        ) { return true }
+        if VoiceEngine.shared.isActive { return VoiceEngine.shared.handleEscape(includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp) }
+        if panel?.isVisible == true { hide(); return true }
+        return false
     }
 
     private func handle(type: NSEvent.EventType, keyCode: UInt16, flags: NSEvent.ModifierFlags, local: Bool, timestamp: TimeInterval? = nil) -> Bool {
@@ -169,14 +276,7 @@ final class QuickBar: ObservableObject {
         if type == .flagsChanged && !flags.contains(.function) { fnKeyHeld = false }
         fnDown = nil; fnShiftChord = false
         if type == .keyDown && VoiceEngine.isCancelKey(keyCode: keyCode, flags: flags) {
-            // Priority: always dismiss topmost floating overlay/popover/modal/QuickBar BEFORE cancelling active voice underneath.
-            if OverlayEscapeStack.shared.dismissTopmostOverlay(
-                quickBarVisible: panel?.isVisible == true, quickBarWindow: panel,
-                dismissQuickBar: { self.hide() }, voiceTarget: VoiceEngine.shared.target,
-                includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp
-            ) { return true }
-            if VoiceEngine.shared.isActive { return VoiceEngine.shared.handleEscape(includeInAppModals: local || NSApp.isActive, eventTimestamp: timestamp) }
-            if panel?.isVisible == true { hide(); return true }
+            return handleEscapeOnly(local: local, timestamp: timestamp)
         }
         return false
     }
@@ -308,13 +408,14 @@ final class QuickBar: ObservableObject {
 
     @discardableResult
     func send(_ overrideText: String? = nil) -> Bool {
-        let raw = overrideText ?? text
+        let raw = overrideText ?? textField?.encodedText ?? text
         let parsed = Composer.extractInlineAttachments(raw)
         let q = parsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!q.isEmpty || !parsed.files.isEmpty || parsed.folder != nil), !sending else { return false }
         let label = q.isEmpty ? (parsed.files.first?.lastPathComponent ?? "Screenshot") : q
         pollTask?.cancel(); pollTask = nil
-        text = ""; prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; hasCustomView = false; sharing = false; shareNote = ""; sending = true; resize()
+        text = ""; if overrideText == nil { textField?.clearLiveText() }
+        prompt = label; reply = ""; liveStatus = ""; tasks = []; sessionId = 0; viewRev = 0; hasCustomView = false; sharing = false; shareNote = ""; sending = true; resize()
         pollTask = Task {
             var body = q.isEmpty ? "Look at this attachment." : q
             if let dir = parsed.folder, !dir.isEmpty { body += "\n\nFolder: \(dir)" }
@@ -442,6 +543,7 @@ struct QuickBarView: View {
     @ObservedObject private var store = IdeStore.shared
     @ObservedObject private var wake = MacWakeWordListener.shared
     @State private var widgetLoading = false
+    @State private var imeMarked = false
     @State private var noQuote: (id: Int, text: String)? = nil
     @State private var noElement: (id: Int, ref: WorkspaceElementRef)? = nil
 
@@ -459,13 +561,14 @@ struct QuickBarView: View {
                         }
                     },
                     onBind: { b.textField = $0 },
+                    onMarkedChange: { imeMarked = $0 },
                     submit: { b.send($0) },
                     attach: { _ in },
                     attachmentError: { b.reply = "Couldn’t read attachment." }
                 )
                 .frame(height: 28)
                 .overlay(alignment: .topLeading) {
-                    if b.text.isEmpty {
+                    if b.text.isEmpty && !imeMarked {
                         Text("Ask Hive anything…").font(inter(15.5)).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false)
                     }
                 }

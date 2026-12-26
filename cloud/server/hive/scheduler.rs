@@ -385,7 +385,7 @@ impl Hive {
                 "hive",
             ) {
                 eprintln!("couldn't repeat task {id}: {e}");
-                self.db.run("update tasks set updated=? where id=?", args!(now(), id));
+                let bt = now(); self.db.run("update tasks set reviewed_at=case when coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else reviewed_at end, updated=? where id=?", args!(bt, bt, id));
             }
         }
         const ORPHAN_MS: i64 = 120_000;
@@ -547,7 +547,7 @@ impl Hive {
             return Err(format!("Dependency cycle rejected for task #{task_id}."));
         }
         let (dep, dep_json) = (deps.first().copied().unwrap_or(0), if deps.is_empty() { String::new() } else { json!(deps).to_string() });
-        self.db.run("update tasks set depends_on=?, depends_on_json=?, updated=? where id=?", args!(dep, dep_json, now(), task_id));
+        self.db.run("update tasks set depends_on=?, depends_on_json=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(dep, dep_json, now(), task_id));
         self.bump();
         Ok(deps)
     }
@@ -922,12 +922,12 @@ impl Hive {
     pub(crate) fn resolve_followup_task_id(&self, request_id: i64, agent_id: i64, text: &str) -> i64 {
         let rows = if agent_id > 0 {
             self.db.all(
-                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode='checklist' and status!='dropped' order by id desc limit 60",
+                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where (agent_id=? or (request_id=? and request_id>0)) and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
                 args!(agent_id, request_id),
             )
         } else if request_id > 0 {
             self.db.all(
-                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where request_id=? and mode='checklist' and status!='dropped' order by id desc limit 60",
+                "select id, title, status, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where request_id=? and mode in ('checklist','external') and status!='dropped' order by id desc limit 60",
                 args!(request_id),
             )
         } else {
@@ -1063,24 +1063,19 @@ impl Hive {
         self.message_task_with_delivery(task_id, request, text, from, follows_up_task_id, false)
     }
 
-    pub fn message_task_with_delivery(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool) -> Result<(), String> {
-        let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
+    pub fn message_task_with_delivery(self: &Arc<Self>, mut task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool) -> Result<(), String> {
+        let mut task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         if s(&task["status"]) == "dropped" && from != "owner" { return Ok(()); }
         if from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(()); }
-        let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
-        let req_id = task["request_id"].as_i64().unwrap_or(request);
-        let agent_opt = task["agent_id"].as_i64();
+        let (req_id, mut agent_opt) = (task["request_id"].as_i64().unwrap_or(request), task["agent_id"].as_i64());
         if from == "owner" {
-            let explicit = if follows_up_task_id > 0 { follows_up_task_id } else { self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text) };
+            let explicit = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text) };
             if explicit > 0 {
-                // Immediately flip any waiting (`needs`) checklist task referenced by the owner back to `working` right after Send.
-                let ts = now();
-                self.db.run("update tasks set status='working', progress='Owner replied — continuing…', updated=? where id=? and mode='checklist' and status='needs'", args!(ts, explicit));
-                ops::resolve_open_clarifications(self, explicit, agent_opt.unwrap_or(0), "owner_reply");
                 if let Some(aid) = agent_opt { self.evidence.lock().unwrap().entry(aid).or_default().pending_follows_up = explicit; }
-                self.bump();
+                if explicit != task_id { if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit; task = ft; if fa.is_some() { agent_opt = fa; } } } }
             }
         }
+        let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
         let Some(agent) = agent_opt else {
             self.log(0, task_id, request, from, text);
             let ts = now();
@@ -1106,7 +1101,7 @@ impl Hive {
                 let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
                 self.db.run(sql, args!(ts, task_id));
             }
-            if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+            if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
             if desktop_delivered { self.bump(); return Ok(()); }
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
@@ -1126,10 +1121,10 @@ impl Hive {
             let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=?" };
             self.db.run(sql, args!(ts, task_id));
         }
-        if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, agent, "owner_reply"); }
+        if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
         let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
         if is_ck && root_tid > 0 && root_tid != task_id {
-            self.db.run("update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('idle','needs','done','dropped','queued')", args!(ts, root_tid));
+            self.db.run("update tasks set status='working', progress='', updated=? where id=? and status in ('idle','done','dropped','queued')", args!(ts, root_tid));
         } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy {
@@ -1171,9 +1166,9 @@ impl Hive {
             let requested = raw_m.trim();
             let new_title = s(&b["title"]);
             if !new_title.trim().is_empty() {
-                self.db.run("update tasks set title=?, updated=? where id=?", args!(short(new_title.trim(), 96), now(), tid));
+                self.db.run("update tasks set title=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(short(new_title.trim(), 96), now(), tid));
             }
-            self.db.run("update tasks set provider=?, model=?, effort=?, updated=? where id=?", args!(canon_prov, requested, effort, now(), tid));
+            self.db.run("update tasks set provider=?, model=?, effort=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(canon_prov, requested, effort, now(), tid));
             if aid > 0 && !is_external {
                 if prov_changed { self.db.run("update agents set kind=?, model=?, effort=?, thread=NULL, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
                 else { self.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
@@ -1228,7 +1223,7 @@ impl Hive {
             }
         }
         let ts = now();
-        self.db.run("update tasks set nodes=?, updated=? where id=?", args!(json!(nodes).to_string(), ts, tid));
+        self.db.run("update tasks set nodes=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(json!(nodes).to_string(), ts, tid));
         let note = if reason.trim().is_empty() {
             format!("Execution target switched to {}.", if tgt == "mac" { "Mac (Local-First)" } else { "24/7 Cloud VM" })
         } else {
@@ -1372,7 +1367,7 @@ impl Hive {
     }
 
     pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
-        let info = self.db.get("select request_id, project, title, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let info = self.db.get("select request_id, project, title, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(why,'') as why, coalesce(need,'') as need, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]));
         let reply_txt = s(&e["reply"]);
         if !reply_txt.trim().is_empty() {
@@ -1384,11 +1379,9 @@ impl Hive {
             let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
             let ts = now();
-            self.db.run(
-                if e["manual"] == true { "update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=coalesce(nullif(updated,0), at, ?) where id=?" }
-                else { "update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, updated=? where id=?" },
-                args!(out, out_html, out_html, out_diff, out_diff, prog, ts, ts, task),
-            );
+            let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
+            if e["manual"] == true { self.db.run("update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=max(coalesce(reviewed_at,0), coalesce(nullif(updated,0), at, ?)), updated=coalesce(nullif(updated,0), at, ?) where id=?", args!(out, out_html, out_html, out_diff, out_diff, prog, ts, ts, ts, task)); }
+            else { self.db.run("update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out, out_html, out_html, out_diff, out_diff, prog, ts, chg, chg, ts, task)); }
             self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task));
             ops::resolve_open_clarifications(self, task, agent, "task_done");
             self.advance_or_set_agent_status(agent, "done");
@@ -1419,7 +1412,9 @@ impl Hive {
                 let has_apr = ops::has_pending_approval(self, agent, task);
                 let (why, need) = (s(&e["why"]), s(&e["need"]));
                 let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
-                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=?", args!(i64::from(e["is_error"] == true), if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, prog, now(), task));
+                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]));
+                let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.trim().is_empty() && s(&info["outcome"]).trim() != no.trim()) || (!nh.trim().is_empty() && s(&info["outcome_html"]).trim() != nh.trim()) || (!nd.trim().is_empty() && s(&info["outcome_diff"]).trim() != nd.trim()));
+                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(i64::from(e["is_error"] == true), nw, nn, prog, chg, chg, now(), task));
                 if !has_apr { ops::save_clarification(self, task, &why, &need, &e["options"]); }
                 ops::expire_takeover_approvals(self, agent);
                 self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));

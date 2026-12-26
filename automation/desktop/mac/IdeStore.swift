@@ -213,34 +213,36 @@ final class IdeStore: ObservableObject {
             saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
         }
     }
+    private var draftDefaultsPersistWork: DispatchWorkItem?
+    private func scheduleDraftDefaultsPersist() {
+        draftDefaultsPersistWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.defaults.set(self.uiDrafts, forKey: "hive.ui_drafts")
+            self.defaults.set(self.uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
+            self.defaults.set(Array(self.dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        }
+        draftDefaultsPersistWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
+    }
     func saveDraft(_ key: String, _ text: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
-        let trimmedEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if trimmedEmpty {
-            clearDraftNow(k)
-            return
-        }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(k); return }
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        uiDrafts[k] = text
-        uiDraftTimestamps[k] = ts
-        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
-        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-        guard syncSelection else { return }
+        uiDrafts[k] = text; uiDraftTimestamps[k] = ts
+        guard syncSelection else { scheduleDraftDefaultsPersist(); return }
         // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
         let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart) || text.contains(ChatTextView.followUpStart)
-        guard !hasLocalInline else { return }
+        guard !hasLocalInline else { scheduleDraftDefaultsPersist(); return }
         dirtyDraftKeys.insert(k)
-        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        scheduleDraftDefaultsPersist()
         draftSaveTasks[k]?.cancel()
         draftSaveTasks[k] = Task {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
             if await api("POST", "/api/drafts", body: ["key": k, "text": text, "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts {
-                    dirtyDraftKeys.remove(k)
-                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-                }
+                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k); scheduleDraftDefaultsPersist() }
             }
         }
     }
@@ -1047,11 +1049,19 @@ final class IdeStore: ObservableObject {
     }
     func markPanelTaskReadImmediately(_ taskId: Int, persist: Bool = true, nowMs: Int64? = nil) {
         guard taskId > 0, let idx = tasks.firstIndex(where: { $0.id == taskId }), Self.isPanelTaskUnread(tasks[idx]) else { return }
-        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), ts = max(tasks[idx].updated, max(now, max(wall, 1)))
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), srvBase = max(tasks[idx].updated, now), ts = srvBase > 0 ? srvBase : max(wall, 1)
         tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0
         optimisticUnreadAt.removeValue(forKey: taskId); optimisticReadAt[taskId] = (ts, wall)
         guard persist, syncSelection else { return }
-        Task { if (await api("POST", "/api/tasks/\(taskId)/review", body: ["reviewed": true], timeout: 10, idempotent: true, silent: true) as? [String: Any])?["ok"] as? Bool != true { optimisticReadAt.removeValue(forKey: taskId); refreshState() } }
+        Task {
+            let r = await api("POST", "/api/tasks/\(taskId)/review", body: ["reviewed": true], timeout: 10, idempotent: true, silent: true) as? [String: Any]
+            if r?["ok"] as? Bool == true {
+                if let rv = (r?["reviewed_at"] as? NSNumber)?.int64Value, rv > 0 {
+                    if optimisticReadAt[taskId]?.at == wall { optimisticReadAt[taskId] = (max(ts, rv), wall) }
+                    if let i = tasks.firstIndex(where: { $0.id == taskId }), optimisticUnreadAt[taskId] == nil { tasks[i].reviewedAt = max(tasks[i].reviewedAt, rv) }
+                }
+            } else if optimisticReadAt[taskId]?.at == wall { optimisticReadAt.removeValue(forKey: taskId); refreshState() }
+        }
     }
     func applyOptimisticReadState(to next: inout [TaskItem], nowMs: Int64? = nil) {
         guard !optimisticReadAt.isEmpty || !optimisticUnreadAt.isEmpty else { return }
