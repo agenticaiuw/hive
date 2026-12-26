@@ -59,16 +59,23 @@ fn highest_nonexistent_within(target: &str, folder_norm: &str) -> Option<String>
     }
     Some(highest)
 }
+fn git_folder_and_rel(target: &str, folder: &str) -> (String, String) {
+    let git_dir = folder.strip_prefix(r"\\?\").unwrap_or(folder).to_string();
+    let rel = target.strip_prefix(folder).and_then(|r| r.strip_prefix('/').or_else(|| r.strip_prefix('\\'))).unwrap_or(target.strip_prefix(r"\\?\").unwrap_or(target)).replace('\\', "/");
+    (git_dir, rel)
+}
 fn has_git_tracked_files(target: &str, folder: &str) -> bool {
-    if folder.is_empty() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return false; }
-    std::process::Command::new("git").args(["-C", folder, "ls-files", "--", target]).output()
+    let (git_dir, rel) = git_folder_and_rel(target, folder);
+    if git_dir.is_empty() || !Path::new(&git_dir).ancestors().any(|a| a.join(".git").exists()) { return false; }
+    std::process::Command::new("git").args(["-C", &git_dir, "ls-files", "--", &rel]).output()
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
 }
 fn is_gitignored_build_target(target: &str, folder: &str) -> bool {
     let base = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     if !matches!(base.as_str(), "build" | "out" | "venv" | ".venv" | "tmp" | "temp" | ".cache" | "cache" | "logs" | "artifacts") { return false; }
-    if folder.is_empty() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return false; }
-    let ignored = std::process::Command::new("git").args(["-C", folder, "check-ignore", "-q", "--", target]).status().is_ok_and(|s| s.success());
+    let (git_dir, rel) = git_folder_and_rel(target, folder);
+    if git_dir.is_empty() || !Path::new(&git_dir).ancestors().any(|a| a.join(".git").exists()) { return false; }
+    let ignored = std::process::Command::new("git").args(["-C", &git_dir, "check-ignore", "-q", "--", &rel]).status().is_ok_and(|s| s.success());
     ignored && !has_git_tracked_files(target, folder)
 }
 fn is_workspace_safe_rm(state_path: &Path, sessions: &[&str], folder_norm: &str, rm_idx: usize, res: &str, same_cmd_new: &[(usize, String)]) -> bool {
@@ -83,7 +90,7 @@ pub(super) fn observe_pre_edit(state_path: &Path, sessions: &[&str], folder: &st
     let folder_norm = hook_state::normalize_path_prefix(folder);
     if folder_norm.is_empty() { return; }
     let created: Vec<String> = files.iter().filter_map(|(raw, _)| {
-        let abs = if Path::new(raw).is_absolute() { raw.clone() } else { format!("{folder_norm}/{}", raw.trim_start_matches("./")) };
+        let abs = if Path::new(raw).is_absolute() { raw.clone() } else { PathBuf::from(&folder_norm).join(raw.trim_start_matches("./")).to_string_lossy().into_owned() };
         highest_nonexistent_within(&abs, &folder_norm)
     }).collect();
     if !created.is_empty() { hook_state::record_created(state_path, sessions, &created); }
@@ -284,7 +291,7 @@ mod tests {
         assert!(!is_workspace_safe_rm(&st, &["other-session"], &dir_norm, 0, &new_file.to_string_lossy(), &[]));
         // 3. Same-command mkdir + rm passes ONLY when mkdir precedes rm AND dir didn't exist yet; existing dir stays blocked!
         let fresh_hi = highest_nonexistent_within(&dir.join("fresh_stage/sub").to_string_lossy(), &dir_norm).unwrap();
-        assert!(fresh_hi.ends_with("/fresh_stage"));
+        assert_eq!(Path::new(&fresh_hi).file_name().and_then(|n| n.to_str()), Some("fresh_stage"));
         assert!(is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 1, &dir.join("fresh_stage").to_string_lossy(), &[(0, fresh_hi.clone())]));
         assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("fresh_stage").to_string_lossy(), &[(1, fresh_hi)]));
         assert!(highest_nonexistent_within(&dir.join("font").to_string_lossy(), &dir_norm).is_none());
