@@ -60,10 +60,14 @@ pub fn head_sha(repo: &Path) -> String {
     }
 }
 
+fn tracked_worktree_dirty(repo: &Path) -> bool {
+    let (ok, dirty) = run_cmd("git", &["status", "--porcelain", "-uno"], repo, &[]);
+    !ok || !dirty.trim().is_empty()
+}
+
 pub fn repo_behind_main(repo: &Path) -> bool {
     let (ok_b, b) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
-    let (_, dirty) = run_cmd("git", &["status", "--porcelain"], repo, &[]);
-    if !ok_b || b.trim() != "main" || !dirty.trim().is_empty() { return false; }
+    if !ok_b || b.trim() != "main" || tracked_worktree_dirty(repo) { return false; }
     let (ok_f, _) = run_cmd("git", &["fetch", "--quiet", "origin", "main"], repo, &[]);
     let (ok_c, out) = run_cmd("git", &["rev-list", "--count", "HEAD..origin/main"], repo, &[]);
     ok_f && ok_c && out.trim().parse::<u64>().unwrap_or(0) > 0
@@ -147,14 +151,14 @@ pub fn reinstall_build(repo: &Path, pull: bool) -> Result<Reinstall, String> {
     if pull {
         let (ok_b, b_out) = run_cmd("git", &["rev-parse", "--abbrev-ref", "HEAD"], repo, &[]);
         let branch = if ok_b { b_out.trim().to_string() } else { String::new() };
-        let (_, dirty) = run_cmd("git", &["status", "--porcelain"], repo, &[]);
-        if branch == "main" && dirty.trim().is_empty() {
+        let dirty = tracked_worktree_dirty(repo);
+        if branch == "main" && !dirty {
             let (ok, out) = run_cmd("git", &["pull", "--ff-only", "origin", "main"], repo, &[]);
             if !ok {
                 return Err(format!("git pull failed:\n{}", tail(&out, 2000)));
             }
         } else {
-            let why = if dirty.trim().is_empty() { "" } else { " with uncommitted edits" };
+            let why = if !dirty { "" } else { " with uncommitted edits" };
             note = format!(" (kept local branch '{branch}'{why} without pulling)");
         }
     }
@@ -1132,5 +1136,32 @@ pub mod migrate {
             assert!(!crate::setup::version_needs_update("codex-cli 0.177.4\n", "rust-v0.177.4"));
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+}
+
+#[cfg(test)]
+mod vm_tests {
+    use super::*;
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]).args(args).current_dir(dir).output().expect("git");
+        assert!(out.status.success(), "git {args:?} failed: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    #[test]
+    fn untracked_local_dirs_do_not_block_pull_eligibility_while_tracked_edits_do() {
+        let root = std::env::temp_dir().join(format!("hive-vm-git-{}", crate::hive::runner::unique_tag()));
+        let (origin, local, peer) = (root.join("origin.git"), root.join("local"), root.join("peer"));
+        std::fs::create_dir_all(&origin).unwrap(); git(&origin, &["init", "--bare"]); git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::create_dir_all(&local).unwrap(); git(&local, &["init", "-b", "main"]); git(&local, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        std::fs::write(local.join("README.md"), "v1\n").unwrap(); git(&local, &["add", "README.md"]); git(&local, &["commit", "-m", "initial"]); git(&local, &["push", "-u", "origin", "main"]);
+        git(&root, &["clone", origin.to_str().unwrap(), peer.to_str().unwrap()]);
+        std::fs::write(peer.join("README.md"), "v2\n").unwrap(); git(&peer, &["add", "README.md"]); git(&peer, &["commit", "-m", "upstream"]); git(&peer, &["push", "origin", "main"]);
+        std::fs::create_dir_all(local.join(".hive")).unwrap(); std::fs::create_dir_all(local.join(".vscode")).unwrap();
+        std::fs::write(local.join(".hive/state.json"), "{}").unwrap(); std::fs::write(local.join(".vscode/settings.json"), "{}").unwrap();
+        assert!(!tracked_worktree_dirty(&local) && repo_behind_main(&local), "untracked .hive/.vscode must not block pull");
+        std::fs::write(local.join("README.md"), "local edit\n").unwrap();
+        assert!(tracked_worktree_dirty(&local) && !repo_behind_main(&local), "modified tracked file must block pull");
+        git(&local, &["checkout", "--", "README.md"]); assert!(!tracked_worktree_dirty(&local) && repo_behind_main(&local));
+        git(&local, &["checkout", "-b", "feature-local"]); assert!(!repo_behind_main(&local));
+        std::fs::remove_dir_all(&root).ok();
     }
 }

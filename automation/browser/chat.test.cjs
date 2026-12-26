@@ -674,3 +674,96 @@ test('pending approval suppresses duplicate Web decision cards, clipped Waiting-
   const webCss = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'app.css'), 'utf8');
   assert.ok(rvPin.displayed?.rev === 1 && rvPin.hasNewer && !rvPin.showAll && rvPinHtml.includes('Version one report') && !rvPinHtml.includes('Version two report') && rvPinHtml.includes('New update available') && rvPinHtml.includes('selectOutcomeRev(2884,2)') && rvPinHtml.includes('/api/tasks/2884/outcome/view?rev=701') && rvAllHtml.includes('v1 — 5m ago') && rvAllHtml.includes('Latest — now') && rvAllHtml.indexOf('Version one report') < rvAllHtml.indexOf('Version two report') && idxHtml.includes('viewedOutcomeRev') && idxHtml.includes('selectOutcomeRev') && webCss.includes('.rev-pill.on') && webCss.includes('font-weight:500'));
 });
+
+test('Life Coach Must complete toggle, UTC Z/offset timezone conversion, and Enter-to-confirm focus without Confirm buttons', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../../product-design/web/planner.html'), 'utf8'), vm = require('node:vm');
+  assert.ok(html.includes('lp-must-pill') && html.includes('data-must=') && html.includes('data-exmust=') && html.includes('id="m-must"') && html.includes('id="ws-must"'));
+  assert.ok(!html.includes('· Draft') && !html.includes('id="m-confirm"') && !html.includes('id="ws-confirm"') && html.includes('id="lp-body" tabindex="-1"') && html.includes('id="m-pop" tabindex="-1"') && html.includes('.lp-popover:focus,#lp-body:focus{outline:none}'));
+  // 1. Must complete toggle persists, sorts first, and rescheduleItems respects circadian active_window.
+  const writes = [], mcPay = { section: 'calendar', goals: [], lp: { active_window: { start_min: 760, end_min: 1530, label: '12:40–01:30' }, plan: { generated_at: 100, tz_offset: '-06:00', local_now: '2026-12-25T10:00:00-06:00', items: [
+    { id: 'c1', kind: 'calendar', title: 'Routine review', start: '2026-12-26T14:00:00-06:00', end: '2026-12-26T14:30:00-06:00', status: 'pending', priority: 5, must_complete: false, reminder_ids: ['r1'] },
+    { id: 'r1', kind: 'reminder', title: 'Routine review', block_id: 'c1', status: 'pending', priority: 5, must_complete: false },
+    { id: 'c2', kind: 'calendar', title: 'Submit grant', start: '2026-12-27T15:00:00-06:00', end: '2026-12-27T15:45:00-06:00', status: 'pending', priority: 5, must_complete: false, reminder_ids: ['r2'] },
+    { id: 'r2', kind: 'reminder', title: 'Submit grant', block_id: 'c2', status: 'pending', priority: 5, must_complete: false },
+  ], existing_reminders: [{ external_id: 'ar-1', title: 'Call bank', completed: false, must_complete: false }, { external_id: 'ar-2', title: 'Pay rent', completed: false, must_complete: false }] } } };
+  const w1 = vm.createContext({ window: { hive: { action: p => { writes.push(p); return Promise.resolve({ ok: true }); } }, addEventListener() {} }, render() {}, renderBar() {}, renderPop() {}, setHi() {}, resumeUpdates() {}, setTimeout() {}, clearTimeout() {}, structuredClone });
+  vm.runInContext(html.slice(html.indexOf('const BOOT='), html.indexOf('function renderBar()')).replace('/*planner*/{}', JSON.stringify(mcPay)), w1);
+  assert.equal(vm.runInContext("toggleMustComplete('r2', false)", w1), true);
+  assert.deepEqual([vm.runInContext("ITEMS.find(x=>x.id==='r2').must_complete", w1), vm.runInContext("ITEMS.find(x=>x.id==='c2').must_complete", w1), vm.runInContext("ITEMS.find(x=>x.id==='c2').priority", w1)], [true, true, 1]);
+  assert.equal(vm.runInContext("toggleMustComplete('ex:ar-2', true)", w1), true);
+  assert.ok(vm.runInContext("EX_REMS.find(x=>x.external_id==='ar-2').must_complete", w1) && writes.some(w => w.kind === 'planner_update_items' && Array.isArray(w.existing_reminders)));
+  assert.deepEqual(Array.from(vm.runInContext("ITEMS.filter(i=>i.kind==='reminder').sort((a,b)=>(isMust(b)?1:0)-(isMust(a)?1:0)).map(i=>i.id)", w1)), ['r2', 'r1']);
+  const placedMc = vm.runInContext("prioritizeAsap(['c1', 'c2'], '2026-12-25T10:00:00-06:00')", w1);
+  assert.ok(placedMc[0].id === 'c2' && placedMc[0].start === '2026-12-25T12:40:00-06:00' && placedMc[1].s >= 760);
+  // 2. UTC Z & mismatched-offset ISO conversion into PLAN.tz_offset while preserving matching/offsetless wall-clock times.
+  const tzPay = { section: 'calendar', goals: [], lp: { active_window: { start_min: 760, end_min: 1530 }, plan: { generated_at: 200, tz_offset: '-06:00', local_now: '2026-12-27T12:00:00-06:00',
+    items: [{ id: 'c1', kind: 'calendar', title: 'Prep slides', start: '2026-12-27T13:30:00-06:00', end: '2026-12-27T14:30:00-06:00', status: 'pending', priority: 5 }],
+    existing_events: [{ title: 'Weekly AI Chit Chat', start: '2026-12-27T19:30:00Z', end: '2026-12-27T21:00:00Z', all_day: false }, { title: 'Evening Sync', start: '2026-12-28T01:00:00Z', end: '2026-12-28T02:00:00Z', all_day: false }], existing_reminders: [] } } };
+  const w2 = vm.createContext({ window: { hive: { action: () => Promise.resolve({ ok: true }) }, addEventListener() {} }, render() {}, renderBar() {}, renderPop() {}, setHi() {}, resumeUpdates() {}, setTimeout() {}, clearTimeout() {}, structuredClone });
+  vm.runInContext(html.slice(html.indexOf('const BOOT='), html.indexOf('function renderBar()')).replace('/*planner*/{}', JSON.stringify(tzPay)), w2);
+  assert.deepEqual([vm.runInContext("parseDay('2026-12-27T19:30:00Z')", w2), vm.runInContext("parseMin('2026-12-27T19:30:00Z')", w2), vm.runInContext("parseMin('2026-12-27T21:00:00Z')", w2)], ['2026-12-27', 810, 900]);
+  assert.deepEqual(Array.from(vm.runInContext("blockSpan({start:'2026-12-27T19:30:00Z',end:'2026-12-27T21:00:00Z'},'2026-12-27')", w2)), [810, 900]);
+  assert.deepEqual([vm.runInContext("parseDay('2026-12-28T01:00:00Z')", w2), vm.runInContext("parseMin('2026-12-28T01:00:00Z')", w2), vm.runInContext("blockSpan({start:'2026-12-28T01:00:00Z',end:'2026-12-28T02:00:00Z'},'2026-12-28')", w2)], ['2026-12-27', 1140, null]);
+  assert.deepEqual(Array.from(vm.runInContext("blockSpan({start:'2026-12-28T01:00:00Z',end:'2026-12-28T02:00:00Z'},'2026-12-27')", w2)), [1140, 1200]);
+  assert.match(vm.runInContext("fmtDay('2026-12-28T01:00:00Z')", w2), /Dec 27/);
+  assert.deepEqual([vm.runInContext("parseDay('2026-12-27T15:00:00-05:00')", w2), vm.runInContext("parseMin('2026-12-27T15:00:00-05:00')", w2), vm.runInContext("parseMin('2026-12-27T13:30:00-06:00')", w2), vm.runInContext("parseMin('2026-12-27T13:30:00')", w2), vm.runInContext("parseDay('2026-12-27')", w2)], ['2026-12-27', 840, 810, 810, '2026-12-27']);
+  assert.equal(vm.runInContext("prioritizeAsap(['c1'], '2026-12-27T13:20:00-06:00')", w2)[0].start, '2026-12-27T15:15:00-06:00');
+  vm.runInContext("PLAN.tz_offset=''", w2); const expLoc = new Date('2026-12-27T19:30:00Z');
+  assert.equal(vm.runInContext("parseMin('2026-12-27T19:30:00Z')", w2), expLoc.getHours() * 60 + expLoc.getMinutes());
+  // 3. Enter-to-confirm works while LP.running, moves focus off buttons/composer, and flashes on already-synced items.
+  const scriptSrc = html.slice(html.indexOf('<script>') + 8, html.lastIndexOf('</script>')), actions = [], docListeners = {};
+  let winFocused = 0, activeEl = null;
+  const makeEl = (id, tag = 'DIV', opts = {}) => ({
+    id, tagName: tag, style: {}, dataset: opts.dataset || {}, value: opts.value || '', scrollTop: 0, scrollHeight: 32, blurred: 0, focused: 0, focusOpts: null, _html: '',
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) {
+      this._html = String(v);
+      const valOf = eid => (this._html.match(new RegExp(`id="${eid}"[^>]*value="([^"]*)"`)) || [])[1] || '';
+      if (id === 'lp-pop') {
+        if (this._html.includes('id="m-pop"')) {
+          Object.assign(els, { 'm-pop': makeEl('m-pop'), 'm-t': makeEl('m-t', 'INPUT', { value: valOf('m-t') }), 'm-p': makeEl('m-p', 'INPUT', { value: valOf('m-p') || 'projects' }), 'm-cal': makeEl('m-cal', 'INPUT', { value: valOf('m-cal') || 'Hive' }), 'm-d': makeEl('m-d', 'INPUT', { value: valOf('m-d') }), 'm-s': makeEl('m-s', 'INPUT', { value: valOf('m-s') }), 'm-e': makeEl('m-e', 'INPUT', { value: valOf('m-e') }), 'm-n': makeEl('m-n', 'TEXTAREA') });
+          for (const bid of ['m-ws', 'm-quote', 'm-must', 'm-asap', 'm-later', 'm-done-hd']) els[bid] = makeEl(bid, 'BUTTON');
+        } else delete els['m-pop'];
+      }
+      if (id === 'lp-body' && this._html.includes('id="ws-wrap"')) {
+        Object.assign(els, { 'ws-wrap': makeEl('ws-wrap'), 'ws-title': makeEl('ws-title', 'INPUT', { value: 'Draft Block' }), 'ws-newstep': makeEl('ws-newstep', 'INPUT'), 'ws-newdoc': makeEl('ws-newdoc', 'INPUT') });
+        for (const bid of ['ws-quote', 'ws-del', 'ws-done', 'ws-must']) els[bid] = makeEl(bid, 'BUTTON');
+      }
+      if (id === 'lp-body' && this._html.includes('id="b-addrem"')) Object.assign(els, { 'b-addrem': makeEl('b-addrem', 'BUTTON'), 'lp-scroll': makeEl('lp-scroll'), 'lp-sbody': makeEl('lp-sbody') });
+      if (id === 'lp-bar' && this._html.includes('id="b-more"')) els['b-more'] = makeEl('b-more', 'BUTTON');
+    },
+    focus(o) { this.focused++; this.focusOpts = o || null; activeEl = this; }, blur() { this.blurred++; if (activeEl === this) activeEl = null; },
+    select() {}, click() {}, getBoundingClientRect: () => ({ left: 100, right: 240, top: 120, bottom: 180, width: 140, height: 60 }),
+    closest: sel => (opts.closest ? opts.closest(sel) : null), querySelector: () => null, querySelectorAll: () => [],
+  });
+  const els = Object.fromEntries(['lp-bar', 'lp-next-host', 'lp-reply-host', 'lp-custom', 'lp-body', 'lp-steer', 'lp-pop'].map(k => [k, makeEl(k)]));
+  const doc = { get activeElement() { return activeEl; }, body: { style: {} }, getElementById: id => els[id] || null, querySelector: () => null, querySelectorAll: () => [], addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); } };
+  const entPay = { section: 'calendar', goals: [], lp: { running: true, plan: { generated_at: 300, tz_offset: '-06:00', local_now: '2026-12-25T13:00:00-06:00', items: [
+    { id: 'cal-draft', kind: 'calendar', title: 'Draft Block', start: '2026-12-25T14:00:00-06:00', end: '2026-12-25T15:00:00-06:00', status: 'pending', external_id: '' },
+    { id: 'cal-draft-2', kind: 'calendar', title: 'Draft Block 2', start: '2026-12-25T15:30:00-06:00', end: '2026-12-25T16:30:00-06:00', status: 'proposed', external_id: '' },
+    { id: 'cal-synced', kind: 'calendar', title: 'Synced Block', start: '2026-12-25T17:00:00-06:00', end: '2026-12-25T18:00:00-06:00', status: 'applied', external_id: 'ek-1' },
+  ], existing_events: [], existing_reminders: [] } } };
+  const win = { innerWidth: 1280, innerHeight: 800, focus() { winFocused++; }, addEventListener() {}, hive: { state: { embed_composer: true }, action: p => { actions.push(p); return Promise.resolve({ ok: true }); } } };
+  const w3 = vm.createContext({ window: win, document: doc, innerWidth: 1280, innerHeight: 800, parent: null, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, structuredClone });
+  vm.runInContext(scriptSrc.replace('/*planner*/{}', JSON.stringify(entPay)), w3);
+  const pressEnter = () => { let prevented = false, stopped = false; const ev = { key: 'Enter', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } }; for (const fn of (docListeners.keydown || [])) fn(ev); return { prevented, stopped }; };
+  const composerTa = makeEl('s-in', 'TEXTAREA'); activeEl = composerTa;
+  win.__plannerTest.openItem('cal-draft', null, false);
+  assert.ok(!els['lp-pop'].innerHTML.includes('m-confirm') && composerTa.blurred === 1 && winFocused >= 1 && activeEl === els['m-pop'] && els['m-pop'].focusOpts?.preventScroll === true);
+  const e1 = pressEnter(); await new Promise(r => setImmediate(r));
+  assert.ok(e1.prevented && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft')));
+  actions.length = 0; const chkBtn = makeEl('chk-2', 'BUTTON', { dataset: { pick: 'cal-draft-2' }, closest: sel => sel.includes('.lp-ev') ? { dataset: { id: 'cal-draft-2' } } : null });
+  activeEl = chkBtn; vm.runInContext("toggle(ITEMS.find(i => i.id === 'cal-draft-2'))", w3);
+  assert.ok(chkBtn.blurred === 1 && activeEl === els['lp-body']);
+  const e2 = pressEnter(); await new Promise(r => setImmediate(r));
+  assert.ok(e2.prevented && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft-2')));
+  actions.length = 0; vm.runInContext("selected.clear();toggle(ITEMS.find(i => i.id === 'cal-draft-2'))", w3); activeEl = chkBtn; const pb = chkBtn.blurred;
+  const e3 = pressEnter(); await new Promise(r => setImmediate(r));
+  assert.ok(e3.prevented && e3.stopped && chkBtn.blurred === pb + 1 && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft-2')));
+  actions.length = 0; win.__plannerTest.openItem('cal-synced', null, false);
+  const e4 = pressEnter(); await new Promise(r => setImmediate(r));
+  assert.ok(e4.prevented && actions.filter(a => a.kind === 'planner_apply').length === 0 && win.__plannerTest.state.flashMsg === 'Already synced to Calendar');
+  win.__plannerTest.openTaskWorkspace('cal-draft');
+  assert.ok(!els['lp-body'].innerHTML.includes('ws-confirm') && activeEl === els['lp-body']);
+});

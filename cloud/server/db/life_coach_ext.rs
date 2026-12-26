@@ -97,14 +97,18 @@ fn dependencies_satisfied(item: &Value, all_items: &[Value]) -> bool {
     true
 }
 
+fn is_must_complete(v: &Value) -> bool {
+    v["must_complete"].as_bool().unwrap_or(false)
+}
+
 fn pick_next_ready_block(items: &[Value], skip_id: &str) -> Option<Value> {
-    let mut cands: Vec<(i64, &Value)> = items.iter().filter(|x| {
+    let mut cands: Vec<(bool, i64, i64, &Value)> = items.iter().filter(|x| {
         s(&x["kind"]) == "calendar" && s(&x["id"]) != skip_id && s(&x["checkin"]) != "done"
             && !matches!(s(&x["status"]).as_str(), "done" | "dismissed" | "undone" | "skipped")
             && dependencies_satisfied(x, items)
-    }).map(|x| (Hive::parse_schedule_ms(&x["start"], i64::MAX), x)).collect();
-    cands.sort_by_key(|(t, _)| *t);
-    cands.first().map(|(_, x)| json!({"id": s(&x["id"]), "title": s(&x["title"]), "start": s(&x["start"]), "end": s(&x["end"]), "pillar": s(&x["pillar"]), "linked_task_id": x["linked_task_id"].as_i64().unwrap_or(0), "workspace_slug": s(&x["workspace_slug"]), "project_folder": s(&x["project_folder"]), "documents": x["documents"].clone()}))
+    }).map(|x| (!is_must_complete(x), x["priority"].as_i64().unwrap_or(5), Hive::parse_schedule_ms(&x["start"], i64::MAX), x)).collect();
+    cands.sort_by_key(|(mc, pri, t, _)| (*mc, *pri, *t));
+    cands.first().map(|(_, _, _, x)| json!({"id": s(&x["id"]), "title": s(&x["title"]), "start": s(&x["start"]), "end": s(&x["end"]), "pillar": s(&x["pillar"]), "must_complete": is_must_complete(x), "linked_task_id": x["linked_task_id"].as_i64().unwrap_or(0), "workspace_slug": s(&x["workspace_slug"]), "project_folder": s(&x["project_folder"]), "documents": x["documents"].clone()}))
 }
 
 /// Mark a time block completed right now, snap it to current time, complete bundled reminders, and emit Next-Task HUD.
@@ -459,14 +463,120 @@ pub fn week_day_labels(local_now: &str, tz_off: &str, count: usize) -> Vec<Strin
     }).collect()
 }
 
-pub fn today_remaining_window(local_now: &str, tz_off: &str) -> String {
+/// Circadian active scheduling window in local minutes from midnight (`end_min > 1440` wraps past midnight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveWindow { pub start_min: i64, pub end_min: i64 }
+impl Default for ActiveWindow { fn default() -> Self { Self { start_min: 9 * 60, end_min: 22 * 60 } } }
+impl ActiveWindow {
+    pub fn normalized(start_min: i64, end_min: i64) -> Self {
+        let (s, mut e) = (start_min.clamp(0, 23 * 60 + 45), end_min.clamp(0, 36 * 60));
+        if e <= s { e += 24 * 60; }
+        Self { start_min: s, end_min: e.clamp(s + 60, s + 20 * 60) }
+    }
+    pub fn fmt_hm(min: i64) -> String { let m = min.rem_euclid(1440); format!("{:02}:{:02}", m / 60, m % 60) }
+    pub fn label(self) -> String { format!("{}–{}", Self::fmt_hm(self.start_min), Self::fmt_hm(self.end_min)) }
+}
+fn parse_clock_hm(s: &str) -> Option<(i64, i64, usize)> {
+    let (b, mut i) = (s.as_bytes(), 0usize);
+    while i < b.len() && i < 2 && b[i].is_ascii_digit() { i += 1; }
+    if i == 0 || b.get(i) != Some(&b':') || b.len() < i + 3 || !b[i + 1].is_ascii_digit() || !b[i + 2].is_ascii_digit() || b.get(i + 3).is_some_and(u8::is_ascii_digit) { return None; }
+    let (h, m): (i64, i64) = (s[..i].parse().ok()?, s[i + 1..i + 3].parse().ok()?);
+    if h > 23 || m > 59 { return None; }
+    let end = if b.get(i + 3) == Some(&b':') && b.get(i + 4).is_some_and(u8::is_ascii_digit) && b.get(i + 5).is_some_and(u8::is_ascii_digit) { i + 6 } else { i + 3 };
+    Some((h, m, end))
+}
+fn parse_ampm_after(s: &str) -> Option<(bool, usize)> {
+    let (mut i, b) = (0usize, s.as_bytes());
+    while i < b.len() && matches!(b[i], b' ' | b'\t') { i += 1; }
+    if i + 2 > b.len() || !b[i].is_ascii_alphabetic() || !b[i + 1].is_ascii_alphabetic() || b.get(i + 2).is_some_and(u8::is_ascii_alphanumeric) { return None; }
+    let is_pm = if s[i..i + 2].eq_ignore_ascii_case("pm") { true } else if s[i..i + 2].eq_ignore_ascii_case("am") { false } else { return None; };
+    Some((is_pm, i + 2))
+}
+fn apply_ampm(h: i64, m: i64, is_pm: bool) -> Option<i64> {
+    (1..=12).contains(&h).then(|| match (h, is_pm) { (12, false) => 0, (12, true) => 12, (_, true) => h + 12, (_, false) => h } * 60 + m)
+}
+fn parse_time_token_at(s: &str) -> Option<(i64, usize)> {
+    let (h1, m1, pos) = parse_clock_hm(s)?;
+    if let Some((is_pm, adv)) = parse_ampm_after(&s[pos..]) { return Some((apply_ampm(h1, m1, is_pm)?, pos + adv)); }
+    if s.as_bytes().get(pos) == Some(&b'/') {
+        if let Some((h2, m2, adv2)) = parse_clock_hm(&s[pos + 1..]) {
+            let p2 = pos + 1 + adv2;
+            if let Some((is_pm, adv_ap)) = parse_ampm_after(&s[p2..]) {
+                let (t1, mut t2) = (apply_ampm(h1, m1, is_pm)?, apply_ampm(h2, m2, is_pm)?);
+                if t2 < t1 { t2 += 1440; }
+                return Some((((t1 + t2) / 2).rem_euclid(1440), p2 + adv_ap));
+            }
+            return Some((((h1 * 60 + m1) + (h2 * 60 + m2)) / 2, p2));
+        }
+    }
+    Some((h1 * 60 + m1, pos))
+}
+fn parse_time_range(text: &str) -> Option<(i64, i64)> {
+    let (b, mut i) = (text.as_bytes(), 0usize);
+    while i < b.len() {
+        if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            if let Some((t1, len1)) = parse_time_token_at(&text[i..]) {
+                let tr = text[i + len1..].trim_start_matches([' ', '\t']);
+                let sep = tr.strip_prefix('–').or_else(|| tr.strip_prefix('—')).or_else(|| tr.strip_prefix('-'))
+                    .or_else(|| { let low = tr.to_ascii_lowercase(); (low.starts_with("to ") || low.starts_with("to\t")).then(|| &tr[2..]) });
+                if let Some(after) = sep { if let Some((t2, _)) = parse_time_token_at(after.trim_start_matches([' ', '\t'])) { return Some((t1, if t2 <= t1 { t2 + 1440 } else { t2 })); } }
+                i += len1; continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+fn parse_floor_time(text: &str) -> Option<i64> {
+    let low = text.to_ascii_lowercase();
+    for needle in ["never schedule", "never place", "never before", "not before", "no routine", "before ", ">=", "floor"] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(needle) {
+            let start = from + rel + needle.len();
+            let mut end = text.len().min(start + 72);
+            while end > start && !text.is_char_boundary(end) { end -= 1; }
+            let win = &text[start..end];
+            for (j, ch) in win.as_bytes().iter().enumerate() {
+                if ch.is_ascii_digit() && (j == 0 || !win.as_bytes()[j - 1].is_ascii_alphanumeric()) { if let Some((t, _)) = parse_time_token_at(&win[j..]) { return Some(t); } }
+            }
+            from = start;
+        }
+    }
+    None
+}
+/// Resolve the owner's circadian active scheduling window from `behavioral_model.circadian` and active constraints.
+pub fn resolve_active_window(circadian: &Value, active_constraints: &[Value]) -> ActiveWindow {
+    let (mut start, mut end): (Option<i64>, Option<i64>) = (None, None);
+    if let Some(obj) = circadian.as_object() {
+        start = obj.get("active_start_min").or_else(|| obj.get("start_min")).and_then(Value::as_i64);
+        end = obj.get("active_end_min").or_else(|| obj.get("end_min")).and_then(Value::as_i64);
+        if start.is_none() || end.is_none() {
+            if let Some((s, e)) = obj.iter().filter(|(k, _)| k.to_ascii_lowercase().contains("active")).find_map(|(_, v)| v.as_str().and_then(parse_time_range)) { start = start.or(Some(s)); end = end.or(Some(e)); }
+        }
+        if start.is_none() { start = obj.iter().filter(|(k, _)| k.to_ascii_lowercase().contains("floor")).find_map(|(_, v)| v.as_str().and_then(parse_floor_time)); }
+    }
+    for c in active_constraints {
+        let blob = format!("{} {}", s(&c["title"]), s(&c["detail"]));
+        let low = blob.to_ascii_lowercase();
+        if !["circadian", "active window", "active-day", "planning anchor", "scheduling floor", "never before", "never schedule", "overflow block"].iter().any(|k| low.contains(k)) { continue; }
+        let (rng, fl) = (parse_time_range(&blob), parse_floor_time(&blob));
+        if let Some((cs, ce)) = rng { start = Some(fl.map_or(cs, |f| cs.max(f))); end = Some(ce); break; }
+        if let Some(f) = fl { start = Some(start.map_or(f, |cur| cur.max(f))); break; }
+    }
+    let def = ActiveWindow::default();
+    ActiveWindow::normalized(start.unwrap_or(def.start_min), end.unwrap_or(def.end_min))
+}
+pub fn today_remaining_window(local_now: &str, tz_off: &str, window: ActiveWindow) -> String {
     let (base_ms, off) = (parse_base_ms(local_now), parse_tz_offset_secs(tz_off));
     let loc_sec = base_ms / 1000 + off;
-    let (day, min_now) = (loc_sec.div_euclid(86_400), (loc_sec.rem_euclid(86_400) / 60) as i64);
-    let start_min = ((min_now + 14) / 15) * 15 + 15;
-    if min_now >= 22 * 60 + 30 || start_min >= 23 * 60 { return String::new(); }
-    let dz = (day * 86_400 - off) * 1000;
-    format!("{} to {}", life_os::fmt_iso_with_offset(dz + start_min * 60_000, tz_off), life_os::fmt_iso_with_offset(dz + (23 * 60 + 30) * 60_000, tz_off))
+    let (day, min_now) = (loc_sec.div_euclid(86_400), loc_sec.rem_euclid(86_400) / 60);
+    let fmt_span = |d: i64, st: i64| { let dz = (d * 86_400 - off) * 1000; format!("{} to {}", life_os::fmt_iso_with_offset(dz + st * 60_000, tz_off), life_os::fmt_iso_with_offset(dz + window.end_min * 60_000, tz_off)) };
+    if window.end_min > 1440 && min_now < window.end_min - 1440 {
+        let tail_start = (((min_now + 1440 + 14) / 15) * 15 + 15).max(window.start_min);
+        return if tail_start + 30 <= window.end_min { fmt_span(day - 1, tail_start) } else { fmt_span(day, window.start_min) };
+    }
+    let start_min = (((min_now + 14) / 15) * 15 + 15).max(window.start_min);
+    if start_min + 30 > window.end_min { String::new() } else { fmt_span(day, start_min) }
 }
 
 pub fn unuploaded_local_paths(steer: &str) -> Vec<String> {
@@ -502,43 +612,94 @@ pub fn persist_extracted_image_tasks(hive: &Hive, tasks: &[Value]) -> Vec<String
     out
 }
 
-/// Deterministic anti-cramming & today-respecting safety net (<= 5 blocks & <= 4h per day, 15m gaps).
-pub fn spread_crammed_blocks(items: &mut [Value], existing: &[Value], local_now: &str, tz_off: &str, prefer_today: bool) {
+/// Deterministic anti-cramming & circadian-window-respecting safety net (<= 5 blocks & <= 4h per day, 15m gaps).
+/// Prioritizes `must_complete` blocks first and never places overflow/rebalanced blocks before `window.start_min`.
+pub fn spread_crammed_blocks(items: &mut [Value], existing: &[Value], local_now: &str, tz_off: &str, prefer_today: bool, window: ActiveWindow) {
     const MAX_PER_DAY: usize = 5;
     const MAX_MINS_PER_DAY: i64 = 240;
     const GAP_MS: i64 = 15 * 60_000;
     let (base_ms, off) = (parse_base_ms(local_now), parse_tz_offset_secs(tz_off));
     let loc_now_sec = base_ms / 1000 + off;
-    let (today_day, now_min) = (loc_now_sec.div_euclid(86_400), (loc_now_sec.rem_euclid(86_400) / 60) as i64);
+    let (today_day, now_min) = (loc_now_sec.div_euclid(86_400), loc_now_sec.rem_euclid(86_400) / 60);
     let day_zero_ms = |d: i64| (d * 86_400 - off) * 1000;
-    let day_of_ms = |ms: i64| (ms / 1000 + off).div_euclid(86_400);
+    let active_day_of_ms = |ms: i64| {
+        let ls = ms / 1000 + off;
+        let (d, m) = (ls.div_euclid(86_400), ls.rem_euclid(86_400) / 60);
+        if window.end_min > 1440 && m < window.end_min - 1440 { d - 1 } else { d }
+    };
+    let in_active_window = |st_ms: i64, en_ms: i64| {
+        let ad = active_day_of_ms(st_ms);
+        st_ms >= day_zero_ms(ad) + window.start_min * 60_000 && en_ms <= day_zero_ms(ad) + window.end_min * 60_000
+    };
+    let (effective_today, today_start_min) = if window.end_min > 1440 && now_min < window.end_min - 1440 {
+        let tail_start = (((now_min + 1440 + 14) / 15) * 15 + 15).max(window.start_min);
+        if tail_start + 30 <= window.end_min { (today_day - 1, tail_start) } else { (today_day, window.start_min) }
+    } else {
+        (today_day, (((now_min + 14) / 15) * 15 + 15).max(window.start_min))
+    };
     let mut busy: Vec<(i64, i64)> = existing.iter().filter(|e| e["all_day"] != true).filter_map(|e| { let (a, b) = (Hive::parse_schedule_ms(&e["start"], 0), Hive::parse_schedule_ms(&e["end"], 0)); (a > 0 && b > a).then_some((a, b)) }).collect();
+    for it in items.iter().filter(|it| s(&it["kind"]) == "calendar" && s(&it["status"]) == "applied") {
+        let (a, b) = (Hive::parse_schedule_ms(&it["start"], 0), Hive::parse_schedule_ms(&it["end"], 0));
+        if a > 0 && b > a { busy.push((a, b)); }
+    }
     let find_slot = |day: i64, start_min: i64, end_min: i64, dur_ms: i64, occ: &[(i64, i64)]| -> Option<(i64, i64)> {
-        let (dz, mut st) = (day_zero_ms(day), day_zero_ms(day) + start_min * 60_000);
+        let dz = day_zero_ms(day);
+        let floor_ms = dz + start_min.max(window.start_min) * 60_000;
         let limit = dz + end_min * 60_000;
+        let mut st = floor_ms;
         while st + dur_ms <= limit {
             let en = st + dur_ms;
             if let Some(&(_, be)) = occ.iter().find(|&&(bs, be)| st < be + GAP_MS && en + GAP_MS > bs) {
                 let next = be + GAP_MS; let rem = next.rem_euclid(15 * 60_000);
-                st = if rem == 0 { next } else { next + (15 * 60_000 - rem) };
+                let aligned = if rem == 0 { next } else { next + (15 * 60_000 - rem) };
+                st = aligned.max(floor_ms);
             } else { return Some((st, en)); }
         }
         None
     };
     let (mut placed, mut day_load): (Vec<usize>, std::collections::BTreeMap<i64, (usize, i64)>) = (Vec::new(), Default::default());
     let mut cal_indices: Vec<usize> = items.iter().enumerate().filter(|(_, it)| s(&it["kind"]) == "calendar" && matches!(s(&it["status"]).as_str(), "pending" | "proposed" | "")).map(|(i, _)| i).collect();
-    cal_indices.sort_by_key(|&i| Hive::parse_schedule_ms(&items[i]["start"], i64::MAX));
-    let has_today = cal_indices.iter().any(|&i| { let st = Hive::parse_schedule_ms(&items[i]["start"], 0); st >= base_ms && day_of_ms(st) == today_day });
-    if prefer_today && !has_today && now_min < 22 * 60 {
-        let start_min_today = (((now_min + 14) / 15) * 15 + 15).max(9 * 60);
-        let mut cands: Vec<usize> = cal_indices.iter().copied().filter(|&i| { let (st, en) = (Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["end"], 0)); st > 0 && en > st && day_of_ms(st) <= today_day + 2 && (en - st) <= 60 * 60_000 }).collect();
-        cands.sort_by_key(|&i| (Hive::parse_schedule_ms(&items[i]["end"], 0) - Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["start"], 0)));
-        for i in cands {
-            if placed.len() >= 2 { break; }
-            let dur = (Hive::parse_schedule_ms(&items[i]["end"], 0) - Hive::parse_schedule_ms(&items[i]["start"], 0)).clamp(15 * 60_000, 90 * 60_000);
-            if let Some((ns, ne)) = find_slot(today_day, start_min_today, 23 * 60, dur, &busy) {
+    cal_indices.sort_by_key(|&i| (!is_must_complete(&items[i]), items[i]["priority"].as_i64().unwrap_or(5), Hive::parse_schedule_ms(&items[i]["start"], i64::MAX)));
+    // Pass 1: always place `must_complete` blocks first into the earliest open active-window slots starting today.
+    for &i in &cal_indices {
+        if !is_must_complete(&items[i]) { break; }
+        let (st, en) = (Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["end"], 0));
+        if st <= 0 || en <= st { continue; }
+        let dur = (en - st).clamp(15 * 60_000, 4 * 3_600_000);
+        let (dur_min, raw_day) = (dur / 60_000, active_day_of_ms(st));
+        if raw_day == effective_today && st >= base_ms && in_active_window(st, st + dur) && !busy.iter().any(|&(bs, be)| st < be + GAP_MS && (st + dur) + GAP_MS > bs) {
+            busy.push((st, st + dur)); let e = day_load.entry(effective_today).or_default(); e.0 += 1; e.1 += dur_min; placed.push(i); continue;
+        }
+        for d in 0..=14 {
+            let cand_day = effective_today + d;
+            let (cc, cm) = day_load.get(&cand_day).copied().unwrap_or((0, 0));
+            if cc > 0 && (cc >= MAX_PER_DAY || cm + dur_min > MAX_MINS_PER_DAY) { continue; }
+            let day_start = if cand_day == effective_today { today_start_min } else { window.start_min };
+            if let Some((ns, ne)) = find_slot(cand_day, day_start, window.end_min, dur, &busy) {
                 items[i]["start"] = json!(life_os::fmt_iso_with_offset(ns, tz_off)); items[i]["end"] = json!(life_os::fmt_iso_with_offset(ne, tz_off));
-                busy.push((ns, ne)); let e = day_load.entry(today_day).or_default(); e.0 += 1; e.1 += dur / 60_000; placed.push(i);
+                busy.push((ns, ne)); let e = day_load.entry(cand_day).or_default(); e.0 += 1; e.1 += dur_min; placed.push(i); break;
+            }
+        }
+    }
+    let has_today = day_load.get(&effective_today).is_some_and(|&(c, _)| c > 0) || cal_indices.iter().any(|&i| {
+        if placed.contains(&i) { return false; }
+        let (st, en) = (Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["end"], 0));
+        st >= base_ms && en > st && active_day_of_ms(st) == effective_today && in_active_window(st, en)
+    });
+    if prefer_today && !has_today && today_start_min + 30 <= window.end_min {
+        let mut cands: Vec<usize> = cal_indices.iter().copied().filter(|&i| {
+            if placed.contains(&i) { return false; }
+            let (st, en) = (Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["end"], 0));
+            st > 0 && en > st && active_day_of_ms(st) <= effective_today + 2 && (en - st) <= 60 * 60_000
+        }).collect();
+        cands.sort_by_key(|&i| (items[i]["priority"].as_i64().unwrap_or(5), Hive::parse_schedule_ms(&items[i]["end"], 0) - Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["start"], 0)));
+        let mut pulled = 0usize;
+        for i in cands {
+            if pulled >= 2 { break; }
+            let dur = (Hive::parse_schedule_ms(&items[i]["end"], 0) - Hive::parse_schedule_ms(&items[i]["start"], 0)).clamp(15 * 60_000, 90 * 60_000);
+            if let Some((ns, ne)) = find_slot(effective_today, today_start_min, window.end_min, dur, &busy) {
+                items[i]["start"] = json!(life_os::fmt_iso_with_offset(ns, tz_off)); items[i]["end"] = json!(life_os::fmt_iso_with_offset(ne, tz_off));
+                busy.push((ns, ne)); let e = day_load.entry(effective_today).or_default(); e.0 += 1; e.1 += dur / 60_000; placed.push(i); pulled += 1;
             }
         }
     }
@@ -547,9 +708,11 @@ pub fn spread_crammed_blocks(items: &mut [Value], existing: &[Value], local_now:
         let (st, en) = (Hive::parse_schedule_ms(&items[i]["start"], 0), Hive::parse_schedule_ms(&items[i]["end"], 0));
         if st <= 0 || en <= st { continue; }
         let dur = (en - st).clamp(15 * 60_000, 4 * 3_600_000);
-        let (dur_min, orig_day) = (dur / 60_000, day_of_ms(st));
+        let (dur_min, raw_day) = (dur / 60_000, active_day_of_ms(st));
+        let orig_day = raw_day.max(effective_today);
         let (cnt, mins) = day_load.get(&orig_day).copied().unwrap_or((0, 0));
-        if (cnt == 0 || (cnt < MAX_PER_DAY && mins + dur_min <= MAX_MINS_PER_DAY)) && !busy.iter().any(|&(bs, be)| st < be + GAP_MS && (st + dur) + GAP_MS > bs) {
+        let valid_existing = raw_day >= effective_today && in_active_window(st, st + dur) && (raw_day > effective_today || st >= base_ms);
+        if valid_existing && (cnt == 0 || (cnt < MAX_PER_DAY && mins + dur_min <= MAX_MINS_PER_DAY)) && !busy.iter().any(|&(bs, be)| st < be + GAP_MS && (st + dur) + GAP_MS > bs) {
             busy.push((st, st + dur)); let e = day_load.entry(orig_day).or_default(); e.0 += 1; e.1 += dur_min; continue;
         }
         let mut target_days: Vec<i64> = if cnt == 0 || (cnt < MAX_PER_DAY && mins + dur_min <= MAX_MINS_PER_DAY) { vec![orig_day] } else { Vec::new() };
@@ -557,8 +720,8 @@ pub fn spread_crammed_blocks(items: &mut [Value], existing: &[Value], local_now:
         for cand_day in target_days {
             let (cc, cm) = day_load.get(&cand_day).copied().unwrap_or((0, 0));
             if cand_day != orig_day && cc > 0 && (cc >= MAX_PER_DAY || cm + dur_min > MAX_MINS_PER_DAY) { continue; }
-            let day_start = if cand_day == today_day { (((now_min + 14) / 15) * 15 + 15).max(10 * 60) } else { 10 * 60 };
-            if let Some((ns, ne)) = find_slot(cand_day, day_start, 21 * 60 + 30, dur, &busy) {
+            let day_start = if cand_day == effective_today { today_start_min } else { window.start_min };
+            if let Some((ns, ne)) = find_slot(cand_day, day_start, window.end_min, dur, &busy) {
                 items[i]["start"] = json!(life_os::fmt_iso_with_offset(ns, tz_off)); items[i]["end"] = json!(life_os::fmt_iso_with_offset(ne, tz_off));
                 busy.push((ns, ne)); let e = day_load.entry(cand_day).or_default(); e.0 += 1; e.1 += dur_min; break;
             }
@@ -671,7 +834,7 @@ mod tests {
     fn spread_crammed_blocks_schedules_today_and_distributes_across_week() {
         let existing = vec![json!({"title":"[Hive] RSO wellness","start":"2026-12-21T18:00:00-06:00","end":"2026-12-21T18:30:00-06:00","all_day":false})];
         let mut items: Vec<Value> = (0..14).map(|i| { let sm = 13 * 60 + i * 25; json!({"id":format!("cal-{i}"),"kind":"calendar","title":format!("Task {i}"),"start":format!("2026-12-22T{:02}:{:02}:00-06:00", sm / 60, sm % 60),"end":format!("2026-12-22T{:02}:{:02}:00-06:00", (sm + 20) / 60, (sm + 20) % 60),"status":"pending"}) }).collect();
-        spread_crammed_blocks(&mut items, &existing, "2026-12-21T18:22:00-06:00", "-06:00", true);
+        spread_crammed_blocks(&mut items, &existing, "2026-12-21T18:22:00-06:00", "-06:00", true, ActiveWindow::default());
         let mut by_day: std::collections::BTreeMap<String, usize> = Default::default();
         for it in &items { *by_day.entry(s(&it["start"]).get(0..10).unwrap_or("").to_string()).or_default() += 1; }
         assert!(by_day.get("2026-12-21").copied().unwrap_or(0) >= 1 && by_day.get("2026-12-22").copied().unwrap_or(0) <= 5 && by_day.len() >= 3);
@@ -679,6 +842,34 @@ mod tests {
         for it in items.iter().filter(|x| s(&x["start"]).starts_with("2026-12-21")) { assert!(Hive::parse_schedule_ms(&it["start"], 0) >= ev_end + 15 * 60_000); }
         assert!(life_os::grounded_provenance_ext(&json!({"source_kind":"attached_image","source_quote":"Build room scanner"}), &[], true).is_some());
         assert!(life_os::grounded_provenance_ext(&json!({"source_kind":"attached_image","source_quote":"Build room scanner"}), &[], false).is_none());
+    }
+
+    #[test]
+    fn spread_crammed_blocks_respects_circadian_window_and_prioritizes_must_complete() {
+        let circ = json!({"active_build_window_cst": "14:00–01:30 CST (core peak 19:00–00:59 CST)"});
+        let constraints = vec![json!({"title": "Strict circadian active window (12:40 PM – 1:00/2:00 AM CST; never before 12:40 PM)", "detail": "Owner's circadian active window is 12:40 PM – 1:00/2:00 AM America/Chicago. NEVER schedule routine tasks or overflow blocks before 12:40 PM CST."})];
+        let win = resolve_active_window(&circ, &constraints);
+        assert_eq!((win, resolve_active_window(&json!({}), &[])), (ActiveWindow { start_min: 12 * 60 + 40, end_min: 25 * 60 + 30 }, ActiveWindow::default()));
+        let (morning_rem, dead_night, late_eve) = (today_remaining_window("2026-12-25T10:00:00-06:00", "-06:00", win), today_remaining_window("2026-12-25T02:20:00-06:00", "-06:00", win), today_remaining_window("2026-12-25T23:30:00-06:00", "-06:00", win));
+        assert!(morning_rem.starts_with("2026-12-25T12:40:00-06:00") && morning_rem.ends_with("2026-12-26T01:30:00-06:00") && dead_night.starts_with("2026-12-25T12:40:00-06:00") && late_eve.starts_with("2026-12-25T23:45:00-06:00") && late_eve.ends_with("2026-12-26T01:30:00-06:00"));
+        let mut items: Vec<Value> = (0..11).map(|i| { let sm = 9 * 60 + i * 35; json!({"id":format!("cal-{i}"),"kind":"calendar","title":format!("Routine {i}"),"start":format!("2026-12-25T{:02}:{:02}:00-06:00", sm / 60, sm % 60),"end":format!("2026-12-25T{:02}:{:02}:00-06:00", (sm + 30) / 60, (sm + 30) % 60),"status":"pending","priority":5,"must_complete":false}) }).collect();
+        items.push(json!({"id":"cal-2am","kind":"calendar","title":"Bad 2am slot","start":"2026-12-25T02:20:00-06:00","end":"2026-12-25T02:50:00-06:00","status":"pending","priority":5,"must_complete":false}));
+        items.push(json!({"id":"cal-mc","kind":"calendar","title":"Must finish grant","start":"2026-12-28T15:00:00-06:00","end":"2026-12-28T15:45:00-06:00","status":"pending","priority":1,"must_complete":true}));
+        spread_crammed_blocks(&mut items, &[], "2026-12-25T10:00:00-06:00", "-06:00", true, win);
+        for it in &items {
+            let st_str = s(&it["start"]);
+            let start_m = st_str[11..13].parse::<i64>().unwrap() * 60 + st_str[14..16].parse::<i64>().unwrap();
+            assert!(!(90..12 * 60 + 40).contains(&start_m), "block {} placed before 12:40 PM: {}", s(&it["id"]), st_str);
+        }
+        assert_eq!(s(&items.iter().find(|x| s(&x["id"]) == "cal-mc").unwrap()["start"]), "2026-12-25T12:40:00-06:00");
+        let utc_existing = vec![json!({"title":"Weekly AI Chit Chat","start":"2026-12-27T19:30:00Z","end":"2026-12-27T21:00:00Z","all_day":false}), json!({"title":"Evening Team Call","start":"2026-12-28T01:00:00Z","end":"2026-12-28T02:00:00Z","all_day":false})];
+        let mut tz_items = vec![json!({"id":"u1","kind":"calendar","title":"Conflict afternoon","start":"2026-12-27T14:00:00-06:00","end":"2026-12-27T14:45:00-06:00","status":"pending"}), json!({"id":"u2","kind":"calendar","title":"Conflict evening","start":"2026-12-27T19:15:00-06:00","end":"2026-12-27T19:45:00-06:00","status":"pending"})];
+        spread_crammed_blocks(&mut tz_items, &utc_existing, "2026-12-27T13:00:00-06:00", "-06:00", false, win);
+        let (ev1, ev2) = ((Hive::parse_schedule_ms(&utc_existing[0]["start"], 0), Hive::parse_schedule_ms(&utc_existing[0]["end"], 0)), (Hive::parse_schedule_ms(&utc_existing[1]["start"], 0), Hive::parse_schedule_ms(&utc_existing[1]["end"], 0)));
+        for it in &tz_items {
+            let (st, en) = (Hive::parse_schedule_ms(&it["start"], 0), Hive::parse_schedule_ms(&it["end"], 0));
+            assert!((en + 15 * 60_000 <= ev1.0 || st >= ev1.1 + 15 * 60_000) && (en + 15 * 60_000 <= ev2.0 || st >= ev2.1 + 15 * 60_000), "UTC overlap on {}", s(&it["start"]));
+        }
     }
 
     #[test]

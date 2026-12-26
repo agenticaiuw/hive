@@ -453,6 +453,7 @@ pub mod catchup_view;
 pub mod kb_view;
 pub mod life_coach_ext;
 pub mod life_os;
+pub mod life_os_sync;
 pub mod manager;
 pub mod manager_autopsy;
 pub mod memory;

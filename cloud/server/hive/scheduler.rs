@@ -797,9 +797,11 @@ impl Hive {
                 let (y, m) = if mo <= 2 { (yr - 1, mo + 9) } else { (yr, mo - 3) };
                 let mut secs = (365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + dy - 719_469) * 86_400 + hr * 3600 + mn * 60 + sc;
                 if iso_full { if let Some(tz) = raw.get(16..).and_then(|t| t.find(['+', '-']).map(|i| &t[i..])) {
+                    let sgn = if tz.starts_with('-') { -1 } else { 1 };
                     if tz.len() >= 6 && tz.as_bytes()[3] == b':' {
-                        let sgn = if tz.starts_with('-') { -1 } else { 1 };
                         secs -= sgn * (tz[1..3].parse::<i64>().unwrap_or(0) * 60 + tz[4..6].parse::<i64>().unwrap_or(0)) * 60;
+                    } else if tz.len() >= 5 && tz.as_bytes()[1..5].iter().all(u8::is_ascii_digit) {
+                        secs -= sgn * (tz[1..3].parse::<i64>().unwrap_or(0) * 60 + tz[3..5].parse::<i64>().unwrap_or(0)) * 60;
                     }
                 } }
                 return secs * 1000;
