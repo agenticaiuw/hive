@@ -224,6 +224,53 @@ pub fn record_touched(p: &Path, session: &str, files: &[(String, isize)]) {
     if !ps.is_empty() { mutate(p, session, |s, _| { let mut cur = str_list(s.get("touched").unwrap_or(&Value::Null)); for f in ps { if !cur.contains(&f) { cur.push(f); } } if cur.len() > 128 { cur.drain(0..cur.len() - 128); } s.insert("touched".into(), json!(cur)); }); }
 }
 pub fn touched_files(p: &Path, session: &str) -> Vec<String> { if session.trim().is_empty() { vec![] } else { str_list(&read_doc(p)["sessions"][sid_key(session)]["touched"]) } }
+pub(super) fn normalize_path_prefix(raw: &str) -> String {
+    let clean = super::canonical_folder(raw);
+    if clean.is_empty() { return String::new(); }
+    let mut cur = PathBuf::from(&clean);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() && std::fs::symlink_metadata(&cur).is_err() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name.to_os_string());
+        if !cur.pop() { break; }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in tail.into_iter().rev() { base.push(part); }
+    super::canonical_folder(&base.to_string_lossy())
+}
+fn unique_sessions<'a>(sessions: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for s in sessions {
+        let t = s.trim();
+        if !t.is_empty() && !out.contains(&t) { out.push(t); }
+    }
+    out
+}
+pub fn record_created(p: &Path, sessions: &[&str], paths: &[String]) {
+    let sids = unique_sessions(sessions);
+    let ps: Vec<String> = paths.iter().map(|f| normalize_path_prefix(f)).filter(|s| !s.is_empty()).collect();
+    if sids.is_empty() || ps.is_empty() { return; }
+    for sid in sids {
+        mutate(p, sid, |s, _| {
+            let mut cur = str_list(s.get("created").unwrap_or(&Value::Null));
+            for f in &ps { if !cur.contains(f) { cur.push(f.clone()); } }
+            if cur.len() > 256 { cur.drain(0..cur.len() - 256); }
+            s.insert("created".into(), json!(cur));
+        });
+    }
+}
+pub fn is_session_created(p: &Path, sessions: &[&str], target: &str) -> bool {
+    let norm = normalize_path_prefix(target);
+    if norm.is_empty() { return false; }
+    let sids = unique_sessions(sessions);
+    if sids.is_empty() { return false; }
+    let doc = read_doc(p);
+    sids.iter().any(|sid| {
+        str_list(&doc["sessions"][sid_key(sid)]["created"]).iter().any(|c| {
+            norm == *c || norm.strip_prefix(c.as_str()).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+        })
+    })
+}
 pub fn cached_get(p: &Path, key: &str, ttl: u64, fetch: impl FnOnce() -> Result<Value, String>) -> Value {
     if ttl == 0 { return fetch().unwrap_or(Value::Null); }
     let (now, mut doc) = (now_secs(), read_doc(p));
@@ -250,7 +297,7 @@ pub fn advance_base_head_if_clean(p: &Path, folder: &str, session: &str) {
     let clean = std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok().is_some_and(|st| st.status.success() && String::from_utf8_lossy(&st.stdout).trim().is_empty());
     let Some(head) = clean.then(|| std::process::Command::new("git").args(["-C", folder, "rev-parse", "HEAD"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())).flatten().filter(|h| !h.is_empty()) else { return };
     let key = format!("bh:{}", super::canonical_folder(folder));
-    if read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim) != Some(head.as_str()) { mutate(p, session, |s, _| { s.insert(key, json!(head)); s.remove("touched"); }); }
+    if read_doc(p)["sessions"][sid_key(session)][&key].as_str().map(str::trim) != Some(head.as_str()) { mutate(p, session, |s, _| { s.insert(key, json!(head)); s.remove("touched"); s.remove("created"); }); }
 }
 pub fn check_growth(folder: &str, session: &str) -> Result<(), String> {
     let path = default_path(); let touched = touched_files(&path, session);

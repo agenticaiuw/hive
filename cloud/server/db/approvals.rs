@@ -111,7 +111,7 @@ pub fn approval_policies(hive: &Hive) -> Vec<Value> {
         }),
         json!({
             "tool": "mac_shell", "action": "destructive_shell", "label": "Permanent deletes & force-push",
-            "detail": "Temp/build files and Trash moves run freely; real user rm -rf, SQL DROP, and force-push always ask.",
+            "detail": "Temp, build/cache, and agent-created files run freely; real user rm -rf, SQL DROP, and force-push always ask.",
             "effect_class": "irreversible_destructive",
             "configurable": false, "allowed": false, "allow_id": 0
         }),

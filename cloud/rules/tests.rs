@@ -193,16 +193,21 @@ fn precision_globs_jit_triggers_stopword_filtering_and_one_way_guards() {
     assert!(is_one_way_shell("cp -R target/Hive.app /Applications/Hive.app").is_some());
     assert!(is_one_way_shell("sh automation/desktop/package.sh mac-install target/Hive.app /Applications/Hive.app").is_some());
     assert!(is_one_way_shell("sh automation/desktop/package.sh mac-install --if-closed target/Hive.app /Applications/Hive.app").is_none());
-    // Discarding temporary files and quoted grep mentions must NOT trigger destructive shell approvals.
+    // Discarding temporary files, regenerable caches/build dirs, and quoted grep mentions must NOT trigger destructive shell approvals.
     assert!(destructive_rm_targets("rm -rf /tmp/hive-verify-1325 /tmp/hive-verify-1325.tar.gz").is_empty());
     assert!(destructive_rm_targets("TMPD=$(mktemp -d) && curl -o \"$HOME/Desktop/a.pkg\" https://x && rm -rf \"$TMPD\"").is_empty());
     assert!(destructive_rm_targets("rm -rf $TMPDIR/build-cache /private/tmp/stage /var/folders/ab/cd/T/work").is_empty());
+    assert!(destructive_rm_targets("rm -rf /Users/you/app/font/__pycache__ /Users/you/app/.pytest_cache /Users/you/app/.svelte-kit").is_empty());
+    assert!(destructive_rm_targets("TMP_PROF=\"/Users/you/.gemini/antigravity/brain/s1/scratch/prof\" && rm -rf \"$TMP_PROF-m\" \"$TMP_PROF-d\"").is_empty());
+    assert!(destructive_rm_targets("TRAIN_DIR=\"/Users/you/.gemini/antigravity/brain/s1/scratch/job\" && cd \"$TRAIN_DIR/src/sub\" && rm -rf tmp_pkg build").is_empty());
     assert!(destructive_rm_targets("cd ~/hive && rg -n \"approval|rm -rf|reinstall\" cloud/").is_empty());
     assert!(destructive_rm_targets("echo \"rm -rf /\"").is_empty());
     assert!(!destructive_rm_targets("rm -rf ~/Documents /tmp/ok").is_empty());
     assert!(!destructive_rm_targets("rm -rf /tmp/*").is_empty());
     assert!(!destructive_rm_targets("rm -rf /tmp/../Users/me").is_empty());
     assert!(!destructive_rm_targets("rm -rf \"$HOME/old clips\"").is_empty());
+    assert!(!destructive_rm_targets("rm -rf ~/.cache/huggingface").is_empty());
+    assert!(!destructive_rm_targets("rm -rf /Users/you/app/font/__pycache__/*").is_empty());
     // UI publish / send / post actions must trigger approval while filter tabs & draft saves pass cleanly.
     assert!(classify_ui_publish_action("Publish", "button", "https://creators.spotify.com/pod/show/1/wizard").is_some());
     assert!(classify_ui_publish_action("Publish now", "button", "https://creators.spotify.com").is_some());

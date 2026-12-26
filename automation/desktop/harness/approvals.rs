@@ -1,8 +1,8 @@
 //! External-harness PreToolUse floating 1-click Approval HUD gate (`POST /api/approvals` + poll).
-use super::{hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
-use hive_protocol::rules::{destructive_rm_targets, git_push_target, has_sql_drop, is_destructive_shell, is_hive_restart_shell, is_one_way_shell};
+use super::{canonical_folder, hook::{deny_pretool, PRETOOL_CACHE_TTL}, hook_state, mcp::Hive, urlencode};
+use hive_protocol::rules::{analyze_shell_paths, git_push_target, has_sql_drop, is_hive_restart_shell, is_one_way_shell, is_protected_path};
 use serde_json::{json, Value};
-use std::{path::Path, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
 
 #[cfg(not(test))] const POLL: (Duration, Duration, usize) = (Duration::from_millis(500), Duration::from_secs(12), 32);
 #[cfg(test)] const POLL: (Duration, Duration, usize) = (Duration::from_millis(0), Duration::from_millis(0), 2);
@@ -42,25 +42,85 @@ fn action_auto_allowed(state_path: &Path, hive: Hive, action: &str) -> bool {
     matches!((action, st["autonomy_mode"].as_str().unwrap_or("standard")), ("git_push", "high" | "autopilot") | ("restart_hive", "autopilot"))
         || st["approval_policies"].as_array().into_iter().flatten().any(|p| { let a = p["action"].as_str().unwrap_or(""); (a == action || (action == "git_push" && a == "non_force_git_push")) && (p["allowed"] == true || p["allow"] == true) })
 }
-fn classify_gated_shell(state_path: &Path, hive: Hive, cmd: &str) -> Option<(&'static str, String, String)> {
-    if let Some(why) = is_destructive_shell(cmd) {
-        let rm = destructive_rm_targets(cmd);
-        let sum = if !rm.is_empty() { format!("Delete {} permanently (bypasses Trash)", hive_protocol::short(&rm.join(", "), 90)) }
-            else if git_push_target(cmd).is_some_and(|(f, _)| f) { "Force-push Git changes (overwrites remote history)".into() }
-            else if has_sql_drop(cmd).1 { "Drop a database (deletes all tables and records)".into() }
-            else if has_sql_drop(cmd).0 { "Drop a database table (deletes its records)".into() }
-            else { format!("Run destructive shell command ({why})") };
-        return Some(("destructive_shell", why.into(), sum));
+fn is_strictly_within(target: &str, folder: &str) -> bool {
+    !target.is_empty() && !folder.is_empty() && target != folder
+        && target.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('\\'))
+}
+fn highest_nonexistent_within(target: &str, folder_norm: &str) -> Option<String> {
+    if folder_norm.is_empty() || is_protected_path(target) { return None; }
+    let norm = hook_state::normalize_path_prefix(target);
+    if !is_strictly_within(&norm, folder_norm) || std::fs::symlink_metadata(&norm).is_ok() { return None; }
+    let mut cur = PathBuf::from(&norm);
+    let mut highest = norm;
+    while cur.pop() {
+        let s = canonical_folder(&cur.to_string_lossy());
+        if !is_strictly_within(&s, folder_norm) || std::fs::symlink_metadata(&cur).is_ok() { break; }
+        highest = s;
+    }
+    Some(highest)
+}
+fn has_git_tracked_files(target: &str, folder: &str) -> bool {
+    if folder.is_empty() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return false; }
+    std::process::Command::new("git").args(["-C", folder, "ls-files", "--", target]).output()
+        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+}
+fn is_gitignored_build_target(target: &str, folder: &str) -> bool {
+    let base = Path::new(target).file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(base.as_str(), "build" | "out" | "venv" | ".venv" | "tmp" | "temp" | ".cache" | "cache" | "logs" | "artifacts") { return false; }
+    if folder.is_empty() || !Path::new(folder).ancestors().any(|a| a.join(".git").exists()) { return false; }
+    let ignored = std::process::Command::new("git").args(["-C", folder, "check-ignore", "-q", "--", target]).status().is_ok_and(|s| s.success());
+    ignored && !has_git_tracked_files(target, folder)
+}
+fn is_workspace_safe_rm(state_path: &Path, sessions: &[&str], folder_norm: &str, rm_idx: usize, res: &str, same_cmd_new: &[(usize, String)]) -> bool {
+    if folder_norm.is_empty() { return false; }
+    let norm = hook_state::normalize_path_prefix(res);
+    if !is_strictly_within(&norm, folder_norm) || is_protected_path(&norm) { return false; }
+    let created_earlier_in_cmd = same_cmd_new.iter().any(|(c_idx, c)| *c_idx < rm_idx && (norm == *c || norm.strip_prefix(c.as_str()).is_some_and(|r| r.starts_with('/') || r.starts_with('\\'))));
+    let created_in_session = hook_state::is_session_created(state_path, sessions, &norm) && !has_git_tracked_files(&norm, folder_norm);
+    created_earlier_in_cmd || created_in_session || is_gitignored_build_target(&norm, folder_norm)
+}
+pub(super) fn observe_pre_edit(state_path: &Path, sessions: &[&str], folder: &str, files: &[(String, isize)]) {
+    let folder_norm = hook_state::normalize_path_prefix(folder);
+    if folder_norm.is_empty() { return; }
+    let created: Vec<String> = files.iter().filter_map(|(raw, _)| {
+        let abs = if Path::new(raw).is_absolute() { raw.clone() } else { format!("{folder_norm}/{}", raw.trim_start_matches("./")) };
+        highest_nonexistent_within(&abs, &folder_norm)
+    }).collect();
+    if !created.is_empty() { hook_state::record_created(state_path, sessions, &created); }
+}
+fn classify_gated_shell(state_path: &Path, hive: Hive, sessions: &[&str], folder: &str, cmd: &str) -> (Option<(&'static str, String, String)>, Vec<String>) {
+    let folder_norm = hook_state::normalize_path_prefix(folder);
+    let analysis = analyze_shell_paths(cmd, (!folder_norm.is_empty()).then_some(folder_norm.as_str()));
+    let same_cmd_new: Vec<(usize, String)> = if folder_norm.is_empty() { Vec::new() } else {
+        analysis.created_targets.iter().filter_map(|(idx, p)| highest_nonexistent_within(p, &folder_norm).map(|h| (*idx, h))).collect()
+    };
+    let created_paths: Vec<String> = same_cmd_new.iter().map(|(_, p)| p.clone()).collect();
+    let rm: Vec<String> = analysis.rm_targets.into_iter().filter_map(|(rm_idx, raw, resolved)| {
+        if resolved.as_deref().is_some_and(|res| is_workspace_safe_rm(state_path, sessions, &folder_norm, rm_idx, res, &same_cmd_new)) {
+            return None;
+        }
+        Some(raw)
+    }).collect();
+    if !rm.is_empty() {
+        return (Some(("destructive_shell", "destructive rm -rf".into(), format!("Delete {} permanently (bypasses Trash)", hive_protocol::short(&rm.join(", "), 90)))), created_paths);
+    }
+    if git_push_target(cmd).is_some_and(|(f, _)| f) {
+        return (Some(("destructive_shell", "force git push".into(), "Force-push Git changes (overwrites remote history)".into())), created_paths);
+    }
+    let (dt, dd) = has_sql_drop(cmd);
+    if dt || dd {
+        let sum = if dd { "Drop a database (deletes all tables and records)" } else { "Drop a database table (deletes its records)" };
+        return (Some(("destructive_shell", "destructive SQL drop".into(), sum.into())), created_paths);
     }
     if let Some((false, dest)) = git_push_target(cmd) {
-        if action_auto_allowed(state_path, hive, "git_push") { return None; }
+        if action_auto_allowed(state_path, hive, "git_push") { return (None, created_paths); }
         let suf = if dest.is_empty() { String::new() } else { format!(" ({dest})") };
-        return Some(("git_push", format!("non-force git push{suf}"), format!("Push Git commits to remote{suf}")));
+        return (Some(("git_push", format!("non-force git push{suf}"), format!("Push Git commits to remote{suf}"))), created_paths);
     }
-    let why = is_one_way_shell(cmd)?;
-    if why.contains("git push") && action_auto_allowed(state_path, hive, "git_push") { return None; }
-    if is_hive_restart_shell(cmd).is_some() { return (!action_auto_allowed(state_path, hive, "restart_hive")).then(|| ("restart_hive", why.into(), why.into())); }
-    Some((if why.starts_with("outbound email/message") { "outbound_message" } else { "one_way_door" }, why.into(), why.into()))
+    let Some(why) = is_one_way_shell(cmd) else { return (None, created_paths); };
+    if why.contains("git push") && action_auto_allowed(state_path, hive, "git_push") { return (None, created_paths); }
+    if is_hive_restart_shell(cmd).is_some() { return ((!action_auto_allowed(state_path, hive, "restart_hive")).then(|| ("restart_hive", why.into(), why.into())), created_paths); }
+    (Some((if why.starts_with("outbound email/message") { "outbound_message" } else { "one_way_door" }, why.into(), why.into())), created_paths)
 }
 enum PollRow { Found(Value), Missing, Unreachable }
 fn fetch_approval(hive: Hive, aid: &str) -> PollRow {
@@ -86,12 +146,18 @@ fn interpret_row(state_path: &Path, session: &str, hash: &str, aid: &str, row: &
     }
 }
 // @hive-rule:R297
-pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, harness: &str, session: &str, cmd: &str) -> Option<Value> {
-    gate_shell_command_with(state_path, hive, agy, harness, session, cmd, POLL)
+pub(super) fn gate_shell_command(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str) -> Option<Value> {
+    gate_shell_command_with(state_path, hive, agy, ctx, cmd, POLL)
 }
-pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, harness: &str, session: &str, cmd: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
+pub(super) fn gate_shell_command_with(state_path: &Path, hive: Hive, agy: bool, ctx: (&str, &[&str], &str), cmd: &str, poll: (Duration, Duration, usize)) -> Option<Value> {
+    let (harness, sessions, folder) = ctx;
+    let session = sessions.iter().copied().find(|s| !s.trim().is_empty()).unwrap_or("");
     let (interval, budget, max_polls) = poll;
-    let (action, why, summary) = classify_gated_shell(state_path, hive, cmd)?;
+    let (gated, created_paths) = classify_gated_shell(state_path, hive, sessions, folder, cmd);
+    let Some((action, why, summary)) = gated else {
+        if !created_paths.is_empty() { hook_state::record_created(state_path, sessions, &created_paths); }
+        return None;
+    };
     let hash = payload_hash(session, cmd);
     let mut aid = hook_state::pending_approval(state_path, session, &hash).filter(|id| !hook_state::is_approval_consumed(state_path, session, id));
     if let Some(existing) = aid.clone() {
@@ -136,18 +202,18 @@ mod tests {
             if p == "/api/approvals/apr-1" { *polls.borrow_mut() += 1; return Ok(json!({"id": "apr-1", "status": if *polls.borrow() >= 2 { "approved" } else { "pending" }})); }
             Ok(if p == "/api/approvals/apr-2" { json!({"id": "apr-2", "status": "pending"}) } else { json!([]) })
         };
-        assert!(gate_shell_command_with(&st, &approve_hive, true, "antigravity", "s-ok", "git push --force origin main", (Duration::ZERO, Duration::from_secs(1), 3)).is_none());
+        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], ""), "git push --force origin main", (Duration::ZERO, Duration::from_secs(1), 3)).is_none());
         assert_eq!((posts.borrow().len(), posts.borrow()[0]["tool"].as_str(), posts.borrow()[0]["action"].as_str(), posts.borrow()[0]["payload_hash"].as_str().unwrap().len()), (1, Some("shell"), Some("destructive_shell"), 64));
-        assert!(gate_shell_command_with(&st, &approve_hive, true, "antigravity", "s-ok", "git push --force origin main", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Hive's floating HUD") && posts.borrow().len() == 2);
+        assert!(gate_shell_command_with(&st, &approve_hive, true, ("antigravity", &["s-ok"], ""), "git push --force origin main", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Hive's floating HUD") && posts.borrow().len() == 2);
         let (state, rposts) = (RefCell::new("pending"), RefCell::new(0usize));
         let retry_hive = |m: &str, p: &str, _: Option<&Value>| Ok(if m == "POST" { *rposts.borrow_mut() += 1; json!({"id":"apr-c","status":"pending"}) } else if p == "/api/approvals/apr-c" { json!({"id":"apr-c","status": *state.borrow()}) } else { json!([]) });
-        assert!(gate_shell_command_with(&st, &retry_hive, true, "antigravity", "s-r", "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
+        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
         *state.borrow_mut() = "approved";
-        assert!(gate_shell_command_with(&st, &retry_hive, true, "antigravity", "s-r", "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none() && *rposts.borrow() == 1);
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-cm","status":"commented","comment":"Try dry-run"})), true, "antigravity", "s-cm", "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Try dry-run"));
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-ro","status":"resolved_by_owner"})), true, "antigravity", "s-ro", "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("already completed"));
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"","status":"approved","always_allowed":true})), true, "antigravity", "s-aa", "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none());
-        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Err("offline".into()), true, "antigravity", "s-off", "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
+        assert!(gate_shell_command_with(&st, &retry_hive, true, ("antigravity", &["s-r"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none() && *rposts.borrow() == 1);
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-cm","status":"commented","comment":"Try dry-run"})), true, ("antigravity", &["s-cm"], ""), "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Try dry-run"));
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"apr-ro","status":"resolved_by_owner"})), true, ("antigravity", &["s-ro"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("already completed"));
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Ok(json!({"id":"","status":"approved","always_allowed":true})), true, ("antigravity", &["s-aa"], ""), "killall HiveIDE", (Duration::ZERO, Duration::ZERO, 1)).is_none());
+        assert!(gate_shell_command_with(&st, &|_: &str, _: &str, _: Option<&Value>| Err("offline".into()), true, ("antigravity", &["s-off"], ""), "rm -rf ~/Documents", (Duration::ZERO, Duration::ZERO, 1)).unwrap()["reason"].as_str().unwrap().contains("Waiting for your 1-click approval"));
         let (listener, log) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Mutex::new(Vec::<(String, String, Value)>::new())));
         let (addr, log_s) = (listener.local_addr().unwrap(), Arc::clone(&log));
         let srv = std::thread::spawn(move || {
@@ -174,13 +240,71 @@ mod tests {
         });
         let conf = hive_protocol::Conf { server: format!("http://{addr}"), token: "tok".into(), id: "n1".into() };
         let http_hive = |m: &str, p: &str, b: Option<&Value>| match hive_protocol::call(&conf, m, p, b, 2)? { (200, v) => Ok(v), (_, v) => Err(v["error"].as_str().unwrap_or("err").into()) };
-        assert!(gate_shell_command_with(&st, &http_hive, true, "antigravity", "h1", "git push --force origin main", (Duration::from_millis(5), Duration::from_secs(2), 4)).is_none());
-        let d = gate_shell_command_with(&st, &http_hive, false, "claude", "h2", "rm -rf ./src", (Duration::from_millis(5), Duration::from_secs(2), 2)).unwrap();
+        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h1"], ""), "git push --force origin main", (Duration::from_millis(5), Duration::from_secs(2), 4)).is_none());
+        let d = gate_shell_command_with(&st, &http_hive, false, ("claude", &["h2"], ""), "rm -rf ./src", (Duration::from_millis(5), Duration::from_secs(2), 2)).unwrap();
         assert_eq!((d["decision"].as_str(), d["reason"].as_str().unwrap().contains("Keep src intact")), (Some("block"), true));
-        assert!(gate_shell_command_with(&st, &http_hive, true, "antigravity", "h3", "sendmail boss@example.com", (Duration::from_millis(5), Duration::from_secs(2), 2)).is_none());
+        assert!(gate_shell_command_with(&st, &http_hive, true, ("antigravity", &["h3"], ""), "sendmail boss@example.com", (Duration::from_millis(5), Duration::from_secs(2), 2)).is_none());
         let _ = srv.join();
         let reqs = log.lock().unwrap();
         assert!(reqs.iter().any(|(m, p, b)| m == "POST" && p == "/api/approvals" && b["tool"] == "shell") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals/apr-h1") && reqs.iter().any(|(m, p, _)| m == "GET" && p == "/api/approvals"));
         let _ = std::fs::remove_file(&st);
+    }
+
+    #[test]
+    fn self_created_and_generated_project_files_skip_approval_while_existing_stay_gated() {
+        let dir = std::env::temp_dir().join(format!("hive-selfdel-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("font/__pycache__")).unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("font/build_font.py"), "print('ok')\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "build/\n.env\n").unwrap();
+        let git = |a: &[&str]| std::process::Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status().unwrap();
+        assert!(git(&["init", "-q"]).success() && git(&["add", "font/build_font.py", ".gitignore"]).success() && git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]).success());
+        let (st, dir_norm) = (dir.join("hook-state.json"), hook_state::normalize_path_prefix(&dir.to_string_lossy()));
+        let never_hive = |_: &str, _: &str, _: Option<&Value>| -> Result<Value, String> { Ok(json!({"id":"apr-block","status":"pending"})) };
+        // A. Direct workspace-safety checks on a real git repo (unshadowed by temp-dir prefix).
+        // 1. Gitignored build/ passes; gitignored .env and pre-existing font/ + font/build_font.py stay blocked.
+        assert!(is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("build").to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join(".env").to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("font").to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("font/build_font.py").to_string_lossy(), &[]));
+        // 2. Agent creates new file + new subdir via observe_pre_edit; both parent and sibling subagent can delete them, while existing parent `font/` and pre-existing `font/build_font.py` stay blocked.
+        let new_file = dir.join("font/tmp_probe.py");
+        let new_nested = dir.join("tmp_stage/sub/frame.png");
+        observe_pre_edit(&st, &["sub-1", "root-1"], &dir_norm, &[(new_file.to_string_lossy().into(), 5), (new_nested.to_string_lossy().into(), 1), (dir.join("font/build_font.py").to_string_lossy().into(), 2)]);
+        std::fs::create_dir_all(dir.join("tmp_stage/sub")).unwrap();
+        std::fs::write(&new_file, "# probe\n").unwrap();
+        std::fs::write(&new_nested, "png").unwrap();
+        assert!(is_workspace_safe_rm(&st, &["sub-2", "root-1"], &dir_norm, 0, &new_file.to_string_lossy(), &[]));
+        assert!(is_workspace_safe_rm(&st, &["sub-2", "root-1"], &dir_norm, 0, &dir.join("tmp_stage").to_string_lossy(), &[]));
+        assert!(is_workspace_safe_rm(&st, &["sub-2", "root-1"], &dir_norm, 0, &new_nested.to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("font").to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("font/build_font.py").to_string_lossy(), &[]));
+        assert!(!is_workspace_safe_rm(&st, &["other-session"], &dir_norm, 0, &new_file.to_string_lossy(), &[]));
+        // 3. Same-command mkdir + rm passes ONLY when mkdir precedes rm AND dir didn't exist yet; existing dir stays blocked!
+        let fresh_hi = highest_nonexistent_within(&dir.join("fresh_stage/sub").to_string_lossy(), &dir_norm).unwrap();
+        assert!(fresh_hi.ends_with("/fresh_stage"));
+        assert!(is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 1, &dir.join("fresh_stage").to_string_lossy(), &[(0, fresh_hi.clone())]));
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &dir.join("fresh_stage").to_string_lossy(), &[(1, fresh_hi)]));
+        assert!(highest_nonexistent_within(&dir.join("font").to_string_lossy(), &dir_norm).is_none());
+        // 4. Newly created dir becomes protected once committed to git!
+        let shell_dir = dir.join("shell_created_dir");
+        hook_state::record_created(&st, &["root-1"], &[shell_dir.to_string_lossy().into()]);
+        std::fs::create_dir_all(&shell_dir).unwrap();
+        std::fs::write(shell_dir.join("a.txt"), "x").unwrap();
+        assert!(is_workspace_safe_rm(&st, &["sub-3", "root-1"], &dir_norm, 0, &shell_dir.to_string_lossy(), &[]));
+        assert!(git(&["add", "shell_created_dir/a.txt"]).success() && git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "track"]).success());
+        assert!(!is_workspace_safe_rm(&st, &["root-1"], &dir_norm, 0, &shell_dir.to_string_lossy(), &[]));
+        // B. Full gate_shell_command_with on a non-temp project path (/Users/you/app): __pycache__ & session-created pass; .env & existing dirs stay gated.
+        let proj = "/Users/you/app";
+        let gate = |sessions: &[&str], cmd: &str| gate_shell_command_with(&st, &never_hive, true, ("antigravity", sessions, proj), cmd, (Duration::ZERO, Duration::ZERO, 1));
+        assert!(gate(&["sub-1", "root-1"], "rm -rf /Users/you/app/font/__pycache__ && ls -lh /Users/you/app/font/").is_none());
+        assert!(gate(&["root-1"], "rm -rf .env").is_some());
+        assert!(gate(&["root-1"], "rm -rf /Users/you/app/font").is_some());
+        hook_state::record_created(&st, &["sub-1", "root-1"], &["/Users/you/app/font/tmp_probe.py".into(), "/Users/you/app/tmp_stage".into()]);
+        assert!(gate(&["sub-2", "root-1"], "rm -rf /Users/you/app/font/tmp_probe.py /Users/you/app/tmp_stage").is_none());
+        assert!(gate(&["root-1"], "rm -rf /Users/you/app/font/__pycache__ /Users/you/app/font/build_font.py").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

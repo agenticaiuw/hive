@@ -673,12 +673,12 @@ pub mod hook {
                     }
                 }
                 hook_state::record_touched(&state_path, session, &files);
-                if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); }
+                if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); } else { super::approvals::observe_pre_edit(&state_path, &[session, raw_sid, root_session_id(e)], &folder, &files); }
             }
             let commit = shell_cmd(e).and_then(|cmd| git_commit_target(cmd, &folder));
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
-                if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, harness, session, cmd) { return Some(deny); }
+                if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd) { return Some(deny); }
                 if let Some((dir, commit_all)) = &commit {
                     if !dir.is_empty() && Path::new(dir).is_dir() {
                         let msg = bloat_report_staged(dir).or_else(|| {

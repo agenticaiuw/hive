@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -115,9 +115,56 @@ fn home_relative_subpath(t: &str) -> Option<&str> {
     if let Some(r) = t.strip_prefix("~/") { return (!r.contains('$')).then_some(r); }
     parse_var_prefix(t).filter(|(v, a)| v.eq_ignore_ascii_case("HOME") && !a.contains('$')).and_then(|(_, a)| a.strip_prefix('/'))
 }
-fn has_dir_subpath(low: &str, dir: &str) -> bool {
-    let r = low.strip_prefix("./").unwrap_or(low);
-    r.strip_prefix(&format!("{dir}/")).is_some_and(has_concrete_subpath) || r.find(&format!("/{dir}/")).is_some_and(|p| has_concrete_subpath(&r[p + dir.len() + 2..]))
+fn is_regenerable_dir_name(seg: &str) -> bool {
+    if seg.is_empty() || seg.contains(['*', '?', '[', ']', '{', '}']) { return false; }
+    matches!(
+        seg,
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".pytype" | ".hypothesis"
+            | ".tox" | ".nox" | ".eggs" | "htmlcov"
+            | "target" | "node_modules" | ".next" | ".nuxt" | ".output" | ".svelte-kit" | ".vite"
+            | ".turbo" | ".parcel-cache" | ".astro" | ".vercel" | ".wrangler" | ".webpack"
+            | ".rollup.cache" | ".eslintcache" | ".stylelintcache" | ".angular" | ".expo"
+            | ".docusaurus" | ".storybook-static" | ".build" | "dist" | "coverage" | ".nyc_output"
+            | "deriveddata" | ".gradle" | ".dart_tool" | "pods"
+            | "zig-cache" | ".zig-cache" | "zig-out" | ".sass-cache"
+    ) || (seg.len() > 9 && (seg.ends_with(".egg-info") || seg.ends_with(".dist-info")) && seg.as_bytes()[0].is_ascii_alphanumeric())
+      || (seg.len() > 5 && seg.ends_with(".dsym") && seg.as_bytes()[0].is_ascii_alphanumeric())
+      || (seg.len() > 12 && seg.starts_with("cmake-build-") && seg[12..].chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+}
+fn is_regenerable_file_name(seg: &str) -> bool {
+    if seg.is_empty() || seg.contains(['*', '?', '[', ']', '{', '}']) { return false; }
+    seg == ".ds_store"
+        || (seg.len() > 4 && (seg.ends_with(".pyc") || seg.ends_with(".pyo")) && seg.as_bytes()[0].is_ascii_alphanumeric())
+        || (seg.len() > 12 && seg.ends_with(".tsbuildinfo") && seg.as_bytes()[0].is_ascii_alphanumeric())
+}
+fn is_home_dot_cache(segs: &[&str], home_rel: bool) -> bool {
+    if home_rel { return segs.first() == Some(&".cache"); }
+    (segs.len() == 3 && matches!(segs[0], "users" | "home") && segs[2] == ".cache")
+        || (segs.len() == 2 && segs[0] == "root" && segs[1] == ".cache")
+}
+fn is_regenerable_path(low: &str, home_rel: bool) -> bool {
+    let tr = low.trim_end_matches('/');
+    let rel = tr.strip_prefix("./").unwrap_or(tr);
+    if rel.is_empty() || rel.contains(['{', '}']) { return false; }
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segs.is_empty() { return false; }
+    let has_glob = |s: &str| s.contains(['*', '?', '[', ']']);
+    let last = *segs.last().unwrap();
+    let parents_clean = segs[..segs.len() - 1].iter().all(|s| !has_glob(s));
+    if parents_clean && (is_regenerable_dir_name(last) || is_regenerable_file_name(last)) {
+        return true;
+    }
+    if parents_clean && last == ".cache" && !is_home_dot_cache(&segs, home_rel) && !low.contains("huggingface") && !low.contains("codex-runtimes") {
+        return true;
+    }
+    for i in 0..segs.len().saturating_sub(1) {
+        if has_glob(segs[i]) { break; }
+        if segs[i] == "scratch" || is_regenerable_dir_name(segs[i]) {
+            let rest = segs[i + 1..].join("/");
+            if has_concrete_subpath(&rest) { return true; }
+        }
+    }
+    false
 }
 
 fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
@@ -125,23 +172,14 @@ fn parse_var_prefix(tok: &str) -> Option<(String, &str)> {
         let end = rest.find('}')?;
         let name = &rest[..end];
         if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            let after = &rest[end + 1..];
-            if after.is_empty() || after.starts_with('/') {
-                return Some((name.to_string(), after));
-            }
+            return Some((name.to_string(), &rest[end + 1..]));
         }
         return None;
     }
     let rest = tok.strip_prefix('$')?;
     let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
     if end == 0 { return None; }
-    let name = &rest[..end];
-    let after = &rest[end..];
-    if after.is_empty() || after.starts_with('/') {
-        Some((name.to_string(), after))
-    } else {
-        None
-    }
+    Some((rest[..end].to_string(), &rest[end..]))
 }
 
 // @hive-rule:R297
@@ -152,26 +190,72 @@ fn is_safe_temp_target(raw: &str, temp_vars: &HashSet<String>) -> bool {
         if sub.contains(['{', '}']) { return false; }
         let (low, tr) = (sub.to_ascii_lowercase(), sub.to_ascii_lowercase().trim_end_matches('/').to_string());
         return tr == ".config/hive/pending-update" || low.strip_prefix(".config/hive/pending-update/").is_some_and(has_concrete_subpath)
-            || has_dir_subpath(&low, "scratch") || has_dir_subpath(&low, "target")
-            || ["/target", "/node_modules", "/.next", "/dist"].iter().any(|s| tr.ends_with(s))
-            || low.strip_prefix("library/caches/").is_some_and(has_concrete_subpath);
+            || matches!(tr.as_str(), ".npm/_npx" | ".npm/_cacache" | ".npm/_logs")
+            || [".npm/_npx/", ".npm/_cacache/", ".npm/_logs/"].iter().any(|p| low.strip_prefix(p).is_some_and(has_concrete_subpath))
+            || low.strip_prefix("library/caches/").is_some_and(has_concrete_subpath)
+            || low.strip_prefix("library/developer/xcode/deriveddata/").is_some_and(has_concrete_subpath)
+            || is_regenerable_path(&low, true);
     }
     if let Some((var, after)) = parse_var_prefix(t) {
         if after.contains('$') || after.contains(['{', '}']) { return false; }
-        return if var.eq_ignore_ascii_case("TMPDIR") { has_concrete_subpath(after) } else { temp_vars.contains(&var) && (after.is_empty() || has_concrete_subpath(after)) };
+        if var.eq_ignore_ascii_case("TMPDIR") { return after.starts_with('/') && has_concrete_subpath(after); }
+        if !temp_vars.contains(&var) { return false; }
+        if after.is_empty() { return true; }
+        if after.starts_with('/') { return has_concrete_subpath(after); }
+        if after.starts_with(['-', '.', '_']) {
+            let (suf, rest) = after.split_once('/').map_or((after, ""), |(s, r)| (s, r));
+            let suf_ok = !suf.is_empty() && suf.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+            return suf_ok && (rest.is_empty() || has_concrete_subpath(rest));
+        }
+        return false;
     }
     if t.contains('$') || t.starts_with('~') || t.contains(['{', '}']) { return false; }
     let low = t.to_ascii_lowercase();
     let tr = low.trim_end_matches('/');
-    let rel = tr.strip_prefix("./").unwrap_or(tr);
     ["/tmp/", "/private/tmp/", "/var/tmp/"].iter().any(|r| low.strip_prefix(r).is_some_and(has_concrete_subpath))
         || ["/var/folders/", "/private/var/folders/"].iter().any(|r| low.strip_prefix(r).is_some_and(|rest| rest.find("/t/").or_else(|| rest.find("/c/")).is_some_and(|p| has_concrete_subpath(&rest[p + 3..]))))
-        || has_dir_subpath(&low, "scratch") || has_dir_subpath(&low, "target")
         || tr.ends_with("/.config/hive/pending-update") || low.find("/.config/hive/pending-update/").is_some_and(|p| has_concrete_subpath(&low[p + 30..]))
-        || matches!(rel, "target" | "node_modules" | ".next" | "dist")
-        || ["/target", "/node_modules", "/.next", "/dist"].iter().any(|s| tr.ends_with(s))
+        || ["/.npm/_npx", "/.npm/_cacache", "/.npm/_logs"].iter().any(|p| tr.ends_with(p) || low.find(&format!("{p}/")).is_some_and(|i| has_concrete_subpath(&low[i + p.len() + 1..])))
         || low.find("/library/caches/").is_some_and(|p| has_concrete_subpath(&low[p + 16..]))
+        || low.find("/library/developer/xcode/deriveddata/").is_some_and(|p| has_concrete_subpath(&low[p + 37..]))
+        || is_regenerable_path(&low, false)
         || (low.contains("smoke") && tr.ends_with(".app"))
+}
+
+fn expand_simple_vars(raw: &str, vars: &HashMap<String, String>) -> String {
+    let mut cur = raw.trim().trim_matches(&['"', '\''][..]).to_string();
+    for _ in 0..3 {
+        let Some((name, after)) = parse_var_prefix(&cur) else { break };
+        let Some(val) = vars.get(&name) else { break };
+        cur = format!("{val}{after}");
+    }
+    cur
+}
+
+fn join_shell_path(base: &str, rel: &str) -> String {
+    let b = base.trim_end_matches('/');
+    let r = rel.trim_start_matches("./").trim_end_matches('/');
+    if b.is_empty() { r.to_string() } else if r.is_empty() { b.to_string() } else { format!("{b}/{r}") }
+}
+
+fn resolve_concrete_path(raw: &str, cur_cwd: Option<&str>, vars: &HashMap<String, String>) -> Option<String> {
+    let exp = expand_simple_vars(raw, vars);
+    if exp.is_empty() || has_parent_traversal(&exp) || exp.contains("$(") || exp.contains('`') || exp.contains(['*', '?', '[', ']', '{', '}']) { return None; }
+    if exp.starts_with('/') { return Some(exp); }
+    if let Some(sub) = home_relative_subpath(&exp) {
+        let h = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+        let h = h.trim_end_matches(&['/', '\\'][..]);
+        return (!h.is_empty() && has_concrete_subpath(sub)).then(|| format!("{h}/{sub}"));
+    }
+    if exp.starts_with(['~', '$']) || exp.contains('$') || !has_concrete_subpath(&exp) { return None; }
+    let base = cur_cwd?;
+    let joined = join_shell_path(base, &exp);
+    if let Some(sub) = home_relative_subpath(&joined) {
+        let h = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok()?;
+        let h = h.trim_end_matches(&['/', '\\'][..]);
+        return (!h.is_empty() && has_concrete_subpath(sub)).then(|| format!("{h}/{sub}"));
+    }
+    (!joined.contains('$') && !joined.starts_with('~')).then_some(joined)
 }
 
 fn parse_env_assign(tok: &str) -> Option<(&str, &str)> {
@@ -191,12 +275,19 @@ fn is_mktemp_value(val: &str) -> bool {
     low.starts_with("$(mktemp") || low.starts_with("`mktemp") || low.starts_with("$(/usr/bin/mktemp")
 }
 
-fn seg_head<'a>(seg: &'a [String], temp_vars: &mut HashSet<String>) -> Option<(String, &'a [String])> {
+fn seg_head_with_vars<'a>(seg: &'a [String], temp_vars: &mut HashSet<String>, vars: &mut HashMap<String, String>) -> Option<(String, &'a [String])> {
     let mut idx = 0usize;
     while idx < seg.len() {
         if seg[idx] == "export" || seg[idx] == "local" { idx += 1; continue; }
         if let Some((k, v)) = parse_env_assign(&seg[idx]) {
-            if is_mktemp_value(v) || is_safe_temp_target(v, temp_vars) { temp_vars.insert(k.to_string()); } else { temp_vars.remove(k); }
+            if is_mktemp_value(v) {
+                temp_vars.insert(k.to_string());
+                vars.remove(k);
+            } else {
+                let exp = expand_simple_vars(v, vars);
+                if is_safe_temp_target(&exp, temp_vars) { temp_vars.insert(k.to_string()); } else { temp_vars.remove(k); }
+                if !exp.contains("$(") && !exp.contains('`') { vars.insert(k.to_string(), exp); } else { vars.remove(k); }
+            }
             idx += 1; continue;
         }
         break;
@@ -206,6 +297,11 @@ fn seg_head<'a>(seg: &'a [String], temp_vars: &mut HashSet<String>) -> Option<(S
         while idx < seg.len() && (seg[idx].starts_with('-') || parse_env_assign(&seg[idx]).is_some()) { idx += 1; }
     }
     seg.get(idx).map(|h| (h.to_ascii_lowercase(), &seg[idx + 1..]))
+}
+
+fn seg_head<'a>(seg: &'a [String], temp_vars: &mut HashSet<String>) -> Option<(String, &'a [String])> {
+    let mut vars = HashMap::new();
+    seg_head_with_vars(seg, temp_vars, &mut vars)
 }
 
 fn parse_rm_args<'a>(rest: &'a [String], temp_vars: &HashSet<String>) -> (bool, bool, Vec<&'a str>) {
@@ -227,15 +323,107 @@ fn parse_rm_args<'a>(rest: &'a [String], temp_vars: &HashSet<String>) -> (bool, 
     (has_r, has_f, non_temp)
 }
 
-pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
-    let (mut temp_vars, mut out) = (HashSet::new(), Vec::new());
-    for seg in shell_segments(cmd) {
-        let Some((head_low, rest)) = seg_head(&seg, &mut temp_vars) else { continue };
+fn update_cwd(cur_cwd: &mut Option<String>, rest: &[String], vars: &HashMap<String, String>, temp_vars: &HashSet<String>) {
+    let mut after_dd = false;
+    let mut arg: Option<&str> = None;
+    for tok in rest {
+        if !after_dd && tok == "--" { after_dd = true; continue; }
+        if !after_dd && tok.starts_with('-') && tok != "-" { continue; }
+        arg = Some(tok.as_str());
+        break;
+    }
+    let Some(raw) = arg.filter(|a| !a.is_empty() && *a != "-") else { *cur_cwd = None; return; };
+    let exp = expand_simple_vars(raw, vars);
+    if has_parent_traversal(&exp) || exp.contains("$(") || exp.contains('`') || exp.contains(['*', '?', '[', ']', '{', '}']) {
+        *cur_cwd = None;
+        return;
+    }
+    if exp.starts_with('/') || exp.starts_with("~/") || exp == "~"
+        || parse_var_prefix(&exp).is_some_and(|(v, _)| v.eq_ignore_ascii_case("HOME") || v.eq_ignore_ascii_case("TMPDIR") || temp_vars.contains(&v))
+    {
+        *cur_cwd = Some(exp);
+    } else if !exp.contains('$') {
+        if let Some(base) = cur_cwd.as_deref() { *cur_cwd = Some(join_shell_path(base, &exp)); }
+    } else {
+        *cur_cwd = None;
+    }
+}
+
+fn collect_redirect_targets(seg: &[String], seg_idx: usize, cur_cwd: Option<&str>, vars: &HashMap<String, String>, out: &mut Vec<(usize, String)>) {
+    let mut i = 0usize;
+    while i < seg.len() {
+        let t = seg[i].as_str();
+        let cand = if matches!(t, ">" | ">>" | "1>" | "1>>") {
+            i += 1;
+            seg.get(i).map(String::as_str)
+        } else if let Some(r) = t.strip_prefix("1>>").or_else(|| t.strip_prefix("1>")).or_else(|| t.strip_prefix(">>")).or_else(|| t.strip_prefix('>')) {
+            (!r.is_empty() && !r.starts_with('&')).then_some(r)
+        } else {
+            None
+        };
+        if let Some(c) = cand {
+            if let Some(res) = resolve_concrete_path(c, cur_cwd, vars) { out.push((seg_idx, res)); }
+        }
+        i += 1;
+    }
+}
+
+pub struct ShellPathAnalysis {
+    pub rm_targets: Vec<(usize, String, Option<String>)>,
+    pub created_targets: Vec<(usize, String)>,
+}
+
+pub fn analyze_shell_paths(cmd: &str, initial_cwd: Option<&str>) -> ShellPathAnalysis {
+    let mut temp_vars = HashSet::new();
+    let mut vars = HashMap::new();
+    let mut cur_cwd = initial_cwd.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let (mut rm_targets, mut created_targets) = (Vec::new(), Vec::new());
+    for (seg_idx, seg) in shell_segments(cmd).into_iter().enumerate() {
+        let Some((head_low, rest)) = seg_head_with_vars(&seg, &mut temp_vars, &mut vars) else { continue };
+        collect_redirect_targets(&seg, seg_idx, cur_cwd.as_deref(), &vars, &mut created_targets);
+        if head_low == "cd" {
+            update_cwd(&mut cur_cwd, rest, &vars, &temp_vars);
+            continue;
+        }
+        if head_low == "mkdir" || head_low.ends_with("/mkdir") || head_low == "touch" || head_low.ends_with("/touch") {
+            let is_mkdir = head_low == "mkdir" || head_low.ends_with("/mkdir");
+            let (mut after_dd, mut skip_next) = (false, false);
+            for tok in rest {
+                if skip_next { skip_next = false; continue; }
+                if matches!(tok.as_str(), ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "&>>" | "<") { skip_next = true; continue; }
+                if tok.starts_with("2>") || tok.starts_with("1>") || tok.starts_with("&>") || tok.starts_with('>') || tok.starts_with('<') { continue; }
+                if !after_dd && tok == "--" { after_dd = true; continue; }
+                if !after_dd && tok.starts_with('-') {
+                    if (is_mkdir && tok == "-m") || (!is_mkdir && matches!(tok.as_str(), "-t" | "-d" | "-r")) { skip_next = true; }
+                    continue;
+                }
+                if let Some(res) = resolve_concrete_path(tok, cur_cwd.as_deref(), &vars) {
+                    created_targets.push((seg_idx, res));
+                }
+            }
+            continue;
+        }
         if head_low != "rm" && !head_low.ends_with("/rm") { continue; }
         let (has_r, has_f, non_temp) = parse_rm_args(rest, &temp_vars);
-        if has_r && has_f { out.extend(non_temp.into_iter().map(String::from)); }
+        if !(has_r && has_f) { continue; }
+        for tok in non_temp {
+            let exp = expand_simple_vars(tok, &vars);
+            if exp != tok && is_safe_temp_target(&exp, &temp_vars) { continue; }
+            if !exp.starts_with(['/', '~', '$']) && !exp.contains('$') && !has_parent_traversal(&exp) && has_concrete_subpath(&exp) {
+                if let Some(cwd) = cur_cwd.as_deref() {
+                    let joined = join_shell_path(cwd, &exp);
+                    if is_safe_temp_target(&joined, &temp_vars) { continue; }
+                }
+            }
+            let resolved = resolve_concrete_path(tok, cur_cwd.as_deref(), &vars);
+            rm_targets.push((seg_idx, tok.to_string(), resolved));
+        }
     }
-    out
+    ShellPathAnalysis { rm_targets, created_targets }
+}
+
+pub fn destructive_rm_targets(cmd: &str) -> Vec<String> {
+    analyze_shell_paths(cmd, None).rm_targets.into_iter().map(|(_, raw, _)| raw).collect()
 }
 
 pub fn is_hive_restart_shell(cmd: &str) -> Option<&'static str> {
@@ -586,13 +774,19 @@ mod tests {
             "rm -rf ./target/Hive.app.new", "rm -rf /Users/you/repo/target/Hive.app.new", "rm -rf \"$HOME/.config/hive/pending-update/Hive.app\"",
             "rm -rf \"${HOME}/.config/hive/pending-update/stage\"", "rm -rf \"${TMPDIR}/work-1\"", "rm -rf ~/.config/hive/pending-update/Hive.app",
             "rm -rf \"$HOME/.config/hive/pending-update\"", "rm -rf /tmp/Hive.app.old.* 2> /dev/null", "TMPD=$(mktemp -d) && rm -rf \"$TMPD\"",
-        ] { assert!(is_destructive_shell(safe).is_none(), "expected safe temp/scratch rm to pass: {safe}"); }
+            "rm -rf /Users/you/app/font/__pycache__", "rm -rf font/__pycache__/mod.cpython-312.pyc", "rm -rf ~/app/.pytest_cache ~/app/.mypy_cache ~/app/.ruff_cache",
+            "rm -rf ./web/.svelte-kit ./web/.vite ./web/.turbo ./pkg.egg-info", "rm -rf ~/.npm/_npx ~/Library/Developer/Xcode/DerivedData/AppProf-abc",
+            "rm -rf /Users/you/app/.cache", "TMP_PROF=\"/Users/you/.gemini/antigravity/brain/c1/scratch/prof\" && rm -rf \"$TMP_PROF-m\" \"$TMP_PROF-d\"",
+            "TRAIN_DIR=\"/Users/you/.gemini/antigravity/brain/c1/scratch/job\" && cd \"$TRAIN_DIR/src/sub\" && mkdir -p tmp_pkg && rm -rf tmp_pkg build",
+        ] { assert!(is_destructive_shell(safe).is_none(), "expected safe temp/scratch/artifact rm to pass: {safe}"); }
         for bad in [
             "rm -rf /", "rm -rf ~", "rm -rf \"$HOME\"", "rm -rf \"${HOME}\"", "rm -rf ~/Documents", "rm -rf \"$HOME/.config/hive\"",
             "rm -rf ./src", "rm -rf src", "rm -rf .", "rm -rf ..", "rm -rf ../other-repo", "rm -rf /tmp/..", "rm -rf /tmp/foo/../bar",
             "rm -rf /tmp/*", "rm -rf /tmp/?", "rm -rf /tmp/{a,../etc}", "rm -rf /tmp/.*", "rm -rf /var/folders/*",
             "rm -rf /var/folders/ab/cd/T/*", "rm -rf ./scratch/*", "rm -rf ./scratch/foo/../../src", "rm -rf target/../src",
             "rm -rf \"$HOME/.config/hive/pending-update/../rules.db\"", "rm -rf \"$HOME/.config/hive/pending-update/*\"", "rm -rf /tmp/safe-dir ./src",
+            "rm -rf /Users/you/app/font/__pycache__/*", "rm -rf ~/.cache/huggingface", "rm -rf /Users/you/.cache/huggingface", "rm -rf ~/.cache",
+            "rm -rf /Users/you/app/font", "rm -rf /Users/you/app/.env", "rm -rf \"$TMPDIR-foo\"", "cd ~/Documents && rm -rf notes",
         ] { assert!(is_destructive_shell(bad).is_some(), "expected destructive rm to stay blocked: {bad}"); }
     }
     #[test]
