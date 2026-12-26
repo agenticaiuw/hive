@@ -388,6 +388,84 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     Ok(json!({"ok": true, "started": started}))
 }
 
+/// Promotes richer checklist deliverable(s) produced during the same `(agent_id, request_id)`
+/// onto a root `direct`/`worker` task whose own `end_turn` outcome is only a brief 1-line pointer.
+pub(crate) fn resolve_direct_session_deliverable(
+    hive: &Hive,
+    tid: i64,
+    aid: i64,
+    req_id: i64,
+    cur_out: &str,
+    cur_html: &str,
+    cur_diff: &str,
+    cur_controls: &str,
+) -> Option<(String, String, String, String)> {
+    if aid <= 0 || req_id <= 0 { return None; }
+    let siblings = hive.db.all(
+        "select id, title, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json from tasks where agent_id=?1 and request_id=?2 and id!=?3 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (length(trim(coalesce(outcome,'')))>0 or length(trim(coalesce(outcome_html,'')))>0 or length(trim(coalesce(outcome_diff,'')))>0 or length(trim(coalesce(controls_json,'')))>0) order by id asc limit 12",
+        args!(aid, req_id, tid),
+    );
+    if siblings.is_empty() { return None; }
+    let (base_out, base_html, base_diff, base_ctrl) = (cur_out.trim(), cur_html.trim(), cur_diff.trim(), cur_controls.trim());
+    let (mut next_out, mut next_html, mut next_diff, mut next_ctrl) = (base_out.to_string(), base_html.to_string(), base_diff.to_string(), base_ctrl.to_string());
+    if siblings.len() == 1 {
+        let ck = &siblings[0];
+        let (co, ch, cd, cc) = (s(&ck["outcome"]).trim().to_string(), s(&ck["outcome_html"]).trim().to_string(), s(&ck["outcome_diff"]).trim().to_string(), s(&ck["controls_json"]).trim().to_string());
+        if base_out.len() < 400 && co.len() > base_out.len() { next_out = co; }
+        if next_html.is_empty() && !ch.is_empty() { next_html = ch; }
+        if next_diff.is_empty() && !cd.is_empty() { next_diff = cd; }
+        if next_ctrl.is_empty() && !cc.is_empty() { next_ctrl = cc; }
+    } else {
+        if base_out.len() < 400 {
+            let mut parts = Vec::new();
+            if !base_out.is_empty() { parts.push(base_out.to_string()); }
+            for ck in &siblings {
+                let co = s(&ck["outcome"]);
+                let co_t = co.trim();
+                if co_t.is_empty() { continue; }
+                let ct = s(&ck["title"]);
+                let ct_t = ct.trim();
+                if !ct_t.is_empty() { parts.push(format!("### {ct_t}
+
+{co_t}")); } else { parts.push(co_t.to_string()); }
+            }
+            let joined = parts.join("
+
+");
+            if joined.len() > base_out.len() { next_out = joined; }
+        }
+        if next_html.is_empty() { if let Some(v) = siblings.iter().rev().map(|ck| s(&ck["outcome_html"])).find(|v| !v.trim().is_empty()) { next_html = v.trim().to_string(); } }
+        if next_diff.is_empty() { if let Some(v) = siblings.iter().rev().map(|ck| s(&ck["outcome_diff"])).find(|v| !v.trim().is_empty()) { next_diff = v.trim().to_string(); } }
+        if next_ctrl.is_empty() { if let Some(v) = siblings.iter().rev().map(|ck| s(&ck["controls_json"])).find(|v| !v.trim().is_empty()) { next_ctrl = v.trim().to_string(); } }
+    }
+    if next_out != base_out || next_html != base_html || next_diff != base_diff || next_ctrl != base_ctrl {
+        Some((next_out, next_html, next_diff, next_ctrl))
+    } else {
+        None
+    }
+}
+
+/// Startup backfill promoting full checklist deliverables onto recent `direct`/`worker` tasks
+/// that previously stored only a short 1-line `end_turn` pointer, preserving read state.
+pub(crate) fn backfill_stub_direct_outcomes(hive: &Hive) -> usize {
+    let rows = hive.db.all(
+        "select d.id, d.agent_id, d.request_id, coalesce(d.outcome,'') as outcome, coalesce(d.outcome_html,'') as outcome_html, coalesce(d.outcome_diff,'') as outcome_diff, coalesce(d.controls_json,'') as controls_json from tasks d where coalesce(d.mode,'worker') in ('direct','worker') and d.status='done' and coalesce(d.agent_id,0)>0 and coalesce(d.request_id,0)>0 and length(trim(coalesce(d.outcome,'')))<400 and exists (select 1 from tasks c where c.agent_id=d.agent_id and c.request_id=d.request_id and c.id!=d.id and c.mode='checklist' and coalesce(c.assignee,'agent')!='owner' and c.status='done' and (length(trim(coalesce(c.outcome,'')))>length(trim(coalesce(d.outcome,''))) or length(trim(coalesce(c.outcome_html,'')))>0 or length(trim(coalesce(c.outcome_diff,'')))>0)) order by d.id desc limit 60",
+        &[],
+    );
+    let mut updated = 0usize;
+    for r in rows {
+        let (tid, aid, rid) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), r["request_id"].as_i64().unwrap_or(0));
+        if let Some((out, html, diff, ctrl)) = resolve_direct_session_deliverable(hive, tid, aid, rid, &s(&r["outcome"]), &s(&r["outcome_html"]), &s(&r["outcome_diff"]), &s(&r["controls_json"])) {
+            hive.db.run(
+                "update tasks set outcome=?1, outcome_html=?2, outcome_diff=?3, controls_json=?4, reviewed_at=case when coalesce(reviewed_at,0)>0 and coalesce(reviewed_at,0)>=coalesce(updated,0) then coalesce(updated,0)+1 else reviewed_at end, updated=coalesce(updated,0)+1 where id=?5",
+                args!(out, html, diff, ctrl, tid),
+            );
+            updated += 1;
+        }
+    }
+    updated
+}
+
 pub fn task_outcome_view_row(hive: &Hive, tid: i64, rev: i64) -> Option<Value> {
     if rev > 0 {
         hive.db.get(
@@ -395,16 +473,23 @@ pub fn task_outcome_view_row(hive: &Hive, tid: i64, rev: i64) -> Option<Value> {
             args!(rev, tid),
         )
     } else {
-        hive.db.get(
-            "select id, title, coalesce(outcome_html,'') as outcome_html, coalesce(view_state,'{}') as view_state from tasks where id=?",
+        let mut row = hive.db.get(
+            "select id, agent_id, request_id, coalesce(mode,'worker') as mode, title, coalesce(outcome_html,'') as outcome_html, coalesce(view_state,'{}') as view_state from tasks where id=?",
             args!(tid),
-        )
+        )?;
+        if s(&row["outcome_html"]).trim().is_empty() && !matches!(s(&row["mode"]).as_str(), "checklist" | "external") {
+            let (aid, rid) = (row["agent_id"].as_i64().unwrap_or(0), row["request_id"].as_i64().unwrap_or(0));
+            if let Some((_, html, _, _)) = resolve_direct_session_deliverable(hive, tid, aid, rid, "", "", "", "") {
+                if !html.trim().is_empty() { row["outcome_html"] = json!(html); }
+            }
+        }
+        Some(row)
     }
 }
 
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
-    let mut row = hive.db.get("select id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
-    let aid = row["agent_id"].as_i64().unwrap_or(0);
+    let mut row = hive.db.get("select id, request_id, agent_id, at, title, status, mode, quote, outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, why, need, progress, updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce(estimated_mins,0) as estimated_mins, coalesce(started_at,0) as started_at, coalesce(completed_at,0) as completed_at, coalesce(active_ms,0) as active_ms, coalesce(human_wait_ms,0) as human_wait_ms, coalesce(phase_changed_at,0) as phase_changed_at, coalesce(assignee,'agent') as assignee, coalesce(due_at,0) as due_at from tasks where id=?", args!(tid))?;
+    let (aid, req_id) = (row["agent_id"].as_i64().unwrap_or(0), row["request_id"].as_i64().unwrap_or(0));
     let (created_at, updated_at, mode) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), s(&row["mode"]));
     let mut recalled: Vec<Value> = Vec::new();
     let mut seen_rec: HashSet<(String, i64)> = Default::default();
@@ -464,6 +549,14 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         hive.db.get("select id, title, status, updated, coalesce(outcome,'') as outcome from tasks where id=?", args!(follows_up_id))
     } else { None };
     let st = s(&row["status"]);
+    if !matches!(mode.as_str(), "checklist" | "external") && st == "done" {
+        if let Some((out, html, diff, ctrl)) = resolve_direct_session_deliverable(hive, tid, aid, req_id, &s(&row["outcome"]), &s(&row["outcome_html"]), &s(&row["outcome_diff"]), &s(&row["controls_json"])) {
+            row["outcome"] = json!(out);
+            row["outcome_html"] = json!(html);
+            row["outcome_diff"] = json!(diff);
+            row["controls_json"] = json!(ctrl);
+        }
+    }
     if s(&row["outcome"]).trim().is_empty() && matches!(st.as_str(), "needs" | "done") {
         for lr in hive.db.all("select text from log where task_id=? and who in ('agent','done') order by id desc limit 10", args!(tid)) {
             let raw = s(&lr["text"]);
@@ -916,5 +1009,30 @@ mod tests {
         ops::clear_session_waiting_on_approval(&hive, aid, apr_t, true, "approval_approved");
         assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(apr_t)).unwrap()["status"]), "working");
         assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"]).as_str(), ops::open_clarify_for(&hive, c2)["options"].as_array().map(Vec::len)), ("needs", Some(1)));
+    }
+
+    #[test]
+    fn direct_root_task_surfaces_and_backfills_session_checklist_deliverables() {
+        let hive = crate::hive::Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), String::new());
+        let ts = now();
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Assembly Ideas','done',?,?)", args!(ts, ts));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated,reviewed_at) values(4300,'','Viral Assembly Project Ideas','q','[]','normal','done',?,'direct','Delivered 7 ranked viral pure-assembly project ideas.',?,?,0)", args!(aid, ts, ts));
+        let full_md = "**Top viral angle:** Build a <100 KB pure-assembly GUI/media app.\n\n1. 64 KB Polyphonic Synth (`daw.asm`)\n2. 250 KB Minimal Web Browser (`web.asm`)\n3. 100 KB Native Chat Client (`chat.asm`)".repeat(4);
+        let _ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,outcome_html,at,updated) values(4300,'','Brainstorm pure-assembly project ideas','q','[]','normal','done',?,'checklist',?,'<div>Ranking table</div>',?,?)", args!(aid, full_md.clone(), ts, ts));
+        let p = task_outcome_payload(&hive, root).unwrap();
+        assert_eq!(s(&p["outcome"]), full_md);
+        assert_eq!(s(&task_outcome_view_row(&hive, root, 0).unwrap()["outcome_html"]), "<div>Ranking table</div>");
+        assert_eq!(backfill_stub_direct_outcomes(&hive), 1);
+        let saved = hive.db.get("select outcome, outcome_html, updated, reviewed_at from tasks where id=?", args!(root)).unwrap();
+        assert_eq!(s(&saved["outcome"]), full_md);
+        assert_eq!(s(&saved["outcome_html"]), "<div>Ranking table</div>");
+        assert_eq!(saved["updated"].as_i64(), Some(ts + 1));
+        assert_eq!(saved["reviewed_at"].as_i64(), Some(0));
+        let aid2 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Audit','done',?,?)", args!(ts, ts));
+        let root2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(4301,'demo','Audit','q','[]','normal','done',?,'direct','Completed 2 checks.',?,?)", args!(aid2, ts, ts));
+        hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(4301,'demo','Check A','q','[]','normal','done',?,'checklist','Result A details',?,?)", args!(aid2, ts, ts));
+        hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,at,updated) values(4301,'demo','Check B','q','[]','normal','done',?,'checklist','Result B details',?,?)", args!(aid2, ts, ts));
+        let out2 = s(&task_outcome_payload(&hive, root2).unwrap()["outcome"]);
+        assert!(out2.contains("### Check A") && out2.contains("Result A details") && out2.contains("### Check B") && out2.contains("Result B details"));
     }
 }

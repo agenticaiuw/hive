@@ -423,6 +423,7 @@ impl Hive {
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
+        crate::db::catchup_view::backfill_stub_direct_outcomes(&hive);
         hive
     }
 
