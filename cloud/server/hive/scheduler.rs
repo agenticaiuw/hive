@@ -184,7 +184,7 @@ impl Hive {
             &[],
         );
         self.db.run(
-            "update tasks set status='idle' where status='working' and coalesce(mode,'worker')='checklist' and agent_id in (select a.id from agents a left join tasks pt on pt.id=a.task_id where a.status='done' or pt.status in ('done','needs','dropped','idle'))",
+            "update tasks set status='idle' where status='working' and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and agent_id in (select a.id from agents a left join tasks pt on pt.id=a.task_id where a.status='done' or pt.status in ('done','needs','dropped','idle'))",
             &[],
         );
         for t in self.db.all("select id, coalesce(agent_id,0) as agent_id from tasks where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]) {
@@ -196,8 +196,8 @@ impl Hive {
         for t in self.db.all("select t.id, t.agent_id, coalesce(t.outcome,'') as outcome from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.status='done'", &[]) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
             if tid <= 0 || live.contains(&aid) || self.has_unanswered_owner_messages(tid, aid) { continue; }
-            let open_ck = self.db.get("select count(*) as n from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status not in ('done','dropped')", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-            let last_done = self.db.get("select coalesce(nullif(trim(progress),''), nullif(trim(outcome),''), title) as p from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and status='done' order by id desc limit 1", args!(aid)).map(|r| s(&r["p"])).unwrap_or_default();
+            let open_ck = self.db.get("select count(*) as n from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and status not in ('done','dropped')", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
+            let last_done = self.db.get("select coalesce(nullif(trim(progress),''), nullif(trim(outcome),''), title) as p from tasks where agent_id=? and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and status='done' order by id desc limit 1", args!(aid)).map(|r| s(&r["p"])).unwrap_or_default();
             if open_ck == 0 && (!last_done.is_empty() || !s(&t["outcome"]).trim().is_empty()) {
                 let p = if !last_done.is_empty() { short(&last_done, 240) } else { format!("[done] {}", short(s(&t["outcome"]).trim(), 230)) };
                 self.db.run("update tasks set status='done', why=null, need=null, progress=?, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end where id=?", args!(p, ts, tid));
@@ -736,7 +736,8 @@ impl Hive {
         let run_at = { let p = Self::parse_schedule_ms(&b["run_at"], now_ms); if p > now_ms { p } else if delay_mins > 0 { now_ms + delay_mins * 60_000 } else { 0 } };
         let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
         let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
-        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
+        let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0 || pa_plan.is_some() || b["audit_plan"].is_object());
+        let ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
         let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now_ms, if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let wait_mins = if run_at > now_ms { ((run_at - now_ms) / 60_000).max(1) } else { 0 };
         let mut req_deps = Self::parse_depends_on(&b["depends_on"]);
@@ -879,7 +880,7 @@ impl Hive {
             Ok(selection) => selection,
             Err(e) => {
                 self.db.run(
-                    "update tasks set status='needs', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
+                    "update tasks set status='needs', needs_is_error=1, why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
                     args!(e.clone(), now(), task_id),
                 );
                 self.log(0, task_id, 0, "hive", &e);
@@ -905,8 +906,9 @@ impl Hive {
             self.db.run("update agents set task_id=?, thread=null, tools='', status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
             aid
         } else {
-            self.db.run("insert into agents(task_id,kind,role,name,status,at,updated,model,effort) values(?,?,'worker',?,'working',?,?,?,?)",
-                args!(task_id, kind, short(&s(&task["title"]), 60), now(), now(), model, effort))
+            let role = super::project_lead::worker_role_for_task(self, &task);
+            self.db.run("insert into agents(task_id,kind,role,name,status,at,updated,model,effort) values(?,?,?,?,'working',?,?,?,?)",
+                args!(task_id, kind, role, short(&s(&task["title"]), 60), now(), now(), model, effort))
         };
         let ts = now();
         let upd = if owner.is_some() { "update tasks set agent_id=?, status='working', started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?" } else { "update tasks set agent_id=?, status='working', started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=? and agent_id is null" };
@@ -974,11 +976,8 @@ impl Hive {
 
     pub fn list_queued_messages(&self, task_id: i64) -> Vec<Value> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-        if aid > 0 {
-            self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and (to_task=? or to_agent=?) order by id asc", args!(task_id, aid))
-        } else {
-            self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and to_task=? order by id asc", args!(task_id))
-        }
+        if aid > 0 { self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and (to_task=? or to_agent=?) order by id asc", args!(task_id, aid)) }
+        else { self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and to_task=? order by id asc", args!(task_id)) }
     }
 
     pub fn queue_owner_message(self: &Arc<Self>, task_id: i64, text: &str, follows_up_task_id: i64) -> Result<Value, String> {
@@ -1010,8 +1009,7 @@ impl Hive {
 
     pub fn cancel_queued_message(&self, task_id: i64, msg_id: i64) -> Result<Value, String> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-        let hit = self.db.get("select id from messages where id=? and kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?))", args!(msg_id, task_id, aid, aid));
-        if hit.is_none() { return Err("Queued message not found.".into()); }
+        if self.db.get("select id from messages where id=? and kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?))", args!(msg_id, task_id, aid, aid)).is_none() { return Err("Queued message not found.".into()); }
         self.db.run("update messages set seen=1 where id=?", args!(msg_id));
         self.bump();
         Ok(json!({"ok": true, "queued_messages": self.list_queued_messages(task_id)}))
@@ -1019,13 +1017,9 @@ impl Hive {
 
     pub fn send_queued_message_now(self: &Arc<Self>, task_id: i64, msg_id: i64) -> Result<Value, String> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-        let Some(row) = self.db.get("select id, from_task, text from messages where id=? and kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?))", args!(msg_id, task_id, aid, aid)) else {
-            return Err("Queued message not found.".into());
-        };
+        let row = self.db.get("select id, from_task, text from messages where id=? and kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?))", args!(msg_id, task_id, aid, aid)).ok_or("Queued message not found.")?;
         self.db.run("update messages set seen=1 where id=?", args!(msg_id));
-        let txt = s(&row["text"]);
-        let fu = row["from_task"].as_i64().unwrap_or(0);
-        self.message_task_with_followup(task_id, 0, &txt, "owner", fu)?;
+        self.message_task_with_followup(task_id, 0, &s(&row["text"]), "owner", row["from_task"].as_i64().unwrap_or(0))?;
         Ok(json!({"ok": true, "queued_messages": self.list_queued_messages(task_id)}))
     }
 
@@ -1141,6 +1135,12 @@ impl Hive {
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {
+        if b["provider"].is_null() && b["model"].is_null() && b["effort"].is_null() && !s(&b["title"]).trim().is_empty() {
+            if self.db.get("select 1 from tasks where id=?", args!(tid)).is_none() { return Err("No such task.".into()); }
+            let title = short(s(&b["title"]).trim(), 96);
+            self.db.run("update tasks set title=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(title.clone(), now(), tid));
+            self.bump(); return Ok(json!({"ok":true,"title":title,"resumed":false}));
+        }
         let (aid, canon_prov, stored_m, effort, resume_mode) = {
             let _lock = self.assignments.lock().unwrap();
             let Some(t) = self.db.get("select id,agent_id,status,provider,model,effort from tasks where id=?", args!(tid)) else { return Err("No such task.".into()); };

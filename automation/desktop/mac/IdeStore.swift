@@ -779,7 +779,7 @@ final class IdeStore: ObservableObject {
             if let v = state {
                 if let rs = v["rules"] as? [[String: Any]] { applyRules(rs) }
                 if let ps = v["projects"] as? [[String: Any]] {
-                    let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "") }
+                    let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "", leadAgentId: ($0["lead_agent_id"] as? NSNumber)?.intValue ?? 0, leadTaskId: ($0["lead_task_id"] as? NSNumber)?.intValue ?? 0) }
                     if next != projects { projects = next }
                 }
                 var agentMeta: [Int: (kind: String, model: String, effort: String)] = [:]

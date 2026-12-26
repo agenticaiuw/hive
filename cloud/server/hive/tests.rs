@@ -1052,13 +1052,14 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert_eq!((s(&srow["model"]), s(&srow["effort"])), ("gpt-6.3-astra".into(), "max".into()));
     assert!(s(&srow["nodes"]).contains("mac") && hive.instructions(&srow).contains("mac_shell"));
     let old_ts = crate::db::now() - 600_000;
-    hive.db.run("update tasks set status='queued', outcome='', progress='[verifying] ok', updated=? where id=?", args!(old_ts, tid3));
-    hive.db.run("update agents set status='idle', task_id=? where id=?", args!(tid3, aid3));
+    let aid4 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','reconcile-check','idle',?,?)", args!(old_ts, old_ts));
+    let tid4 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,progress,at,updated) values(0,'','Stale queued','q','[]','normal','queued',?,'direct','','[verifying] ok',?,?)", args!(aid4, old_ts, old_ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid4, aid4));
     hive.reconcile_statuses();
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "idle");
-    hive.db.run("update tasks set status='queued', outcome='Verified and finished', updated=? where id=?", args!(old_ts, tid3));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid4)).unwrap()["status"]), "idle");
+    hive.db.run("update tasks set status='queued', outcome='Verified and finished', updated=? where id=?", args!(old_ts, tid4));
     hive.reconcile_statuses();
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid3)).unwrap()["status"]), "done");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid4)).unwrap()["status"]), "done");
 
     // StreamParser captures Codex collab_agent_tool_call & Claude Agent subagents as structured subagent events,
     // and formats Codex file_change items as readable file actions (never raw JSON).
@@ -1250,13 +1251,13 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let p_tid = hive.add_task(p_req, &json!({"title":"Index My Life","quote":"index","project":"life","nodes":["vm","mac"],"provider":"antigravity","model":"gemini-4-neon","effort":"xhigh","status":"working"}));
     let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Index','working',1,1)", args!(p_tid));
     hive.db.run("update tasks set agent_id=? where id=?", args!(p_aid, p_tid));
-    let sp: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Receipt & Spend Miner","prompt":"Inspect receipts"}), p_aid, p_tid).unwrap())).unwrap();
+    let sp: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Receipt & Spend Miner","prompt":"Inspect receipts","provider":"antigravity","model":"gemini-4-neon","effort":"xhigh"}), p_aid, p_tid).unwrap())).unwrap();
     let c_tid = sp["task_id"].as_i64().unwrap();
     let crow = hive.db.get("select t.project,t.model,t.effort,r.context from tasks t join requests r on r.id=t.request_id where t.id=?", args!(c_tid)).unwrap();
     assert_eq!((s(&crow["project"]), s(&crow["model"]), s(&crow["effort"])), ("life".into(), "gemini-4-neon".into(), "xhigh".into()));
     assert!(s(&crow["context"]).contains(&format!("\"parent_task_id\":{p_tid}")));
-    let gc: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Grandchild","prompt":"Dive deeper"}), p_aid, c_tid).unwrap())).unwrap();
-    assert!(hive.tool_inner("spawn_subagent", &json!({"title":"Too Deep","prompt":"Depth 3"}), p_aid, gc["task_id"].as_i64().unwrap()).is_err());
+    let gc: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Grandchild","prompt":"Dive deeper","provider":"antigravity","model":"gemini-4-neon","effort":"xhigh"}), p_aid, c_tid).unwrap())).unwrap();
+    assert!(hive.tool_inner("spawn_subagent", &json!({"title":"Too Deep","prompt":"Depth 3","provider":"antigravity","model":"gemini-4-neon","effort":"xhigh"}), p_aid, gc["task_id"].as_i64().unwrap()).is_err());
     let c_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Miner','working',1,1)", args!(c_tid));
     hive.db.run("update tasks set agent_id=? where id=?", args!(c_aid, c_tid));
     assert!(hive.finish(c_aid, c_tid, &json!({"done":true,"outcome":"Indexed 42 recurring defaults"})));
@@ -1299,7 +1300,7 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     assert!(hive.instructions(&sch_row).contains("Write-only delegated execution"));
     hive.db.run("update requests set context=json_set(context,'$.run_at',?) where id=?", args!(crate::db::now() - 1000, sch_row["request_id"].clone()));
     assert_eq!(hive.dispatch_due_scheduled(), 1);
-    let dep_sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Wave 4 Verifier","prompt":"Verify","depends_on":[sch_id]}), p_aid, p_tid).unwrap())).unwrap();
+    let dep_sub: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title":"Wave 4 Verifier","prompt":"Verify","provider":"antigravity","model":"gemini-4-neon","effort":"xhigh","depends_on":[sch_id]}), p_aid, p_tid).unwrap())).unwrap();
     assert_eq!(hive.db.get("select depends_on from tasks where id=?", args!(dep_sub["task_id"].clone())).unwrap()["depends_on"], json!(sch_id));
     // Agent schedule_task tool (prompt-driven only, no hardcoded UI): rejects missing future time, queues standalone task when requested.
     assert!(super::tool_schema::worker(&[]).iter().any(|t| t["name"] == "schedule_task"));

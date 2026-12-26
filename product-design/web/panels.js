@@ -967,7 +967,32 @@ export function replyBannerHtml(replyTargets, esc) {
     + (replyTargets.length > 1 ? `<button type="button" class="reply-clear" onclick="clearReplyTarget()">Clear all</button>` : '');
 }
 
-export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab }) {
+function normalizeFileTargetPath(raw) {
+  const t = String(raw || '').trim();
+  if (!t) return '';
+  if (/^hive:\/\/file\?/i.test(t)) {
+    const hashIdx = t.indexOf('#');
+    const outerHash = hashIdx >= 0 ? t.slice(hashIdx) : '';
+    const qs = (hashIdx >= 0 ? t.slice(0, hashIdx) : t).slice(t.indexOf('?') + 1);
+    const m = qs.split('&').find(kv => kv.startsWith('path='));
+    if (!m) return '';
+    let p = m.slice(5); try { p = decodeURIComponent(p); } catch {}
+    if (!p) return '';
+    return p.includes('#') || !outerHash ? p : `${p}${outerHash}`;
+  }
+  if (/^(?:hive:\/\/\/|file:\/\/)/i.test(t)) {
+    let rawPath = t.slice(7).replace(/^localhost(?=\/)/i, '');
+    const hashIdx = rawPath.indexOf('#');
+    const hash = hashIdx >= 0 ? rawPath.slice(hashIdx) : '';
+    const body = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
+    let decoded = body; try { decoded = decodeURIComponent(body); } catch {}
+    return `${decoded}${hash}`;
+  }
+  if (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) return t;
+  return '';
+}
+
+export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer } = {}) {
   const t = String(target || '').trim(); if (!t) return;
   if (t === 'hive://catchup-close') return void go('agents');
   if (t === 'hive://orchestrator') return void openOrchestrator();
@@ -987,17 +1012,180 @@ export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanne
   }
   const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
   if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
-  if (t.startsWith('hive://file?')) {
-    const m = t.match(/[?&]path=([^&#]+)/);
-    let p = m ? m[1] : ''; try { p = decodeURIComponent(p); } catch {}
-    if (p) return void (globalThis.window?.hive?.openNative ? globalThis.window.hive.openNative(t) : open(p.startsWith('file://') ? p : `file://${encodeURI(p).replace(/#/g, '%23')}`, '_blank', 'noopener'));
-    return;
-  }
-  if (t.startsWith('hive:///') || t.startsWith('file://')) {
-    if (globalThis.window?.hive?.openNative) return void globalThis.window.hive.openNative(t);
-    return void open(t.startsWith('hive:///') ? `file://${t.slice(7)}` : t, '_blank', 'noopener');
+  const filePath = normalizeFileTargetPath(t);
+  if (filePath) {
+    if (typeof openFileViewer === 'function') return void openFileViewer(filePath);
+    if (t.startsWith('hive://file?') || t.startsWith('hive:///') || t.startsWith('file://')) {
+      if (globalThis.window?.hive?.openNative) return void globalThis.window.hive.openNative(t);
+      const fUrl = filePath.startsWith('file://') ? filePath : `file://${encodeURI(filePath).replace(/#/g, '%23')}`;
+      return void open(fUrl, '_blank', 'noopener');
+    }
+    return void open(filePath, '_blank', 'noopener');
   }
   if (/^https?:\/\//i.test(t)) open(t, '_blank', 'noopener');
+}
+
+function fmtFileBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
+}
+
+export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeEl, copyBtn, dlLink, closeBtn, api, renderMd, openLightbox, esc } = {}) {
+  let reqSeq = 0, currentPath = '', currentData = null, viewMode = 'rendered', copyTimer = 0;
+
+  const setCopyFeedback = btn => {
+    if (!btn) return;
+    const prev = btn.dataset.origLabel || btn.textContent || 'Copy path';
+    btn.dataset.origLabel = prev;
+    btn.textContent = 'Copied';
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { if (btn.isConnected) btn.textContent = prev; }, 1400);
+  };
+
+  const copyCurrentPath = btn => {
+    const val = currentData?.path || currentPath;
+    if (!val) return;
+    const p = globalThis.navigator?.clipboard?.writeText?.(val);
+    if (p && typeof p.then === 'function') p.then(() => setCopyFeedback(btn)).catch(() => {});
+    else setCopyFeedback(btn);
+  };
+
+  const renderModeToggle = () => {
+    if (!modeEl) return;
+    const hasToggle = currentData && (currentData.kind === 'markdown' || (currentData.kind === 'html' && typeof currentData.content === 'string'));
+    modeEl.hidden = !hasToggle;
+    if (!hasToggle) { modeEl.innerHTML = ''; return; }
+    modeEl.innerHTML = `<button type="button" data-fv-mode="rendered" class="${viewMode === 'rendered' ? 'on' : ''}" aria-pressed="${viewMode === 'rendered'}">Rendered</button><button type="button" data-fv-mode="raw" class="${viewMode === 'raw' ? 'on' : ''}" aria-pressed="${viewMode === 'raw'}">Raw</button>`;
+  };
+
+  const renderBody = () => {
+    if (!bodyEl || !currentData) return;
+    const d = currentData;
+    const baseDir = d.path && d.path.startsWith('/') && !d.path.startsWith('/api/files/') && d.path.includes('/')
+      ? (d.path.slice(0, d.path.lastIndexOf('/')) || '/')
+      : '';
+    if (d.kind === 'markdown') {
+      bodyEl.innerHTML = viewMode === 'raw'
+        ? `<pre class="fv-code"><code>${esc(d.content || '')}</code></pre>`
+        : `<div class="fv-md">${renderMd(d.content || '', esc, { baseDir })}</div>`;
+    } else if (d.kind === 'code' || d.kind === 'text') {
+      const langCls = d.language ? ` class="language-${esc(d.language)}"` : '';
+      bodyEl.innerHTML = `<pre class="fv-code"><code${langCls}>${esc(d.content || '')}</code></pre>`;
+    } else if (d.kind === 'pdf') {
+      bodyEl.innerHTML = `<iframe class="fv-frame fv-pdf" src="${esc(d.raw_url)}" title="${esc(d.name || 'PDF preview')}"></iframe>`;
+    } else if (d.kind === 'html') {
+      bodyEl.innerHTML = viewMode === 'raw' && typeof d.content === 'string'
+        ? `<pre class="fv-code"><code class="language-html">${esc(d.content)}</code></pre>`
+        : `<iframe class="fv-frame fv-html" sandbox="allow-scripts allow-popups" src="${esc(d.raw_url)}" title="${esc(d.name || 'HTML preview')}"></iframe>`;
+    } else {
+      const dlHref = `${d.raw_url}${String(d.raw_url || '').includes('?') ? '&' : '?'}download=1`;
+      bodyEl.innerHTML = `<div class="fv-state"><p>Binary file preview isn’t supported inline.</p><a class="btn primary" href="${esc(dlHref)}" download="${esc(d.name || '')}">Download file</a></div>`;
+    }
+    bodyEl.scrollTop = 0;
+  };
+
+  const renderError = (msg, targetPath) => {
+    if (modeEl) { modeEl.hidden = true; modeEl.innerHTML = ''; }
+    if (dlLink) dlLink.hidden = true;
+    if (metaEl) metaEl.innerHTML = `<span class="fv-meta-path" title="${esc(targetPath)}">${esc(targetPath)}</span>`;
+    if (bodyEl) {
+      bodyEl.innerHTML = `<div class="fv-err"><div class="fv-err-msg">${esc(msg || 'Could not load file.')}</div><code class="fv-err-path">${esc(targetPath)}</code><div><button type="button" class="btn fv-btn" data-fv-err-copy="1">Copy path</button></div></div>`;
+    }
+  };
+
+  const close = () => {
+    reqSeq++;
+    if (dlg?.open) dlg.close();
+  };
+
+  if (dlg) {
+    dlg.addEventListener('click', e => {
+      if (e.target === dlg) { e.preventDefault(); e.stopPropagation(); dlg.close(); }
+    });
+    dlg.addEventListener('close', () => {
+      reqSeq++;
+      currentData = null;
+      if (bodyEl) bodyEl.innerHTML = '';
+    });
+    globalThis.document?.addEventListener('keydown', e => {
+      if (!dlg.open || e.key !== 'Escape') return;
+      if (globalThis.document?.getElementById('img-lightbox')?.open) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      dlg.close();
+    }, true);
+  }
+  closeBtn?.addEventListener('click', () => close());
+  copyBtn?.addEventListener('click', () => copyCurrentPath(copyBtn));
+  modeEl?.addEventListener('click', e => {
+    const btn = e.target?.closest?.('[data-fv-mode]');
+    if (!btn || !currentData) return;
+    const next = btn.dataset.fvMode === 'raw' ? 'raw' : 'rendered';
+    if (next === viewMode) return;
+    viewMode = next;
+    renderModeToggle();
+    renderBody();
+  });
+  metaEl?.addEventListener('click', e => {
+    const pathEl = e.target?.closest?.('.fv-meta-path');
+    if (pathEl) pathEl.classList.toggle('expanded');
+  });
+  bodyEl?.addEventListener('click', e => {
+    const btn = e.target?.closest?.('[data-fv-err-copy]');
+    if (btn) copyCurrentPath(btn);
+  });
+
+  const open = async rawTarget => {
+    const cleanTarget = String(rawTarget || '').trim();
+    if (!cleanTarget || !dlg) return;
+    const seq = ++reqSeq;
+    const displayPath = normalizeFileTargetPath(cleanTarget) || cleanTarget;
+    const pathNoHash = displayPath.split('#')[0];
+    const fallbackName = pathNoHash.split(/[\\/]/).filter(Boolean).pop() || 'File';
+    currentPath = pathNoHash;
+    currentData = null;
+    viewMode = 'rendered';
+    if (titleEl) titleEl.textContent = fallbackName;
+    if (metaEl) metaEl.innerHTML = `<span class="fv-meta-path" title="Click to expand full path: ${esc(pathNoHash)}">${esc(pathNoHash)}</span>`;
+    if (modeEl) { modeEl.hidden = true; modeEl.innerHTML = ''; }
+    if (dlLink) dlLink.hidden = true;
+    if (copyBtn) copyBtn.hidden = false;
+    if (bodyEl) bodyEl.innerHTML = '<div class="fv-state">Loading preview…</div>';
+    if (!dlg.open) { dlg.showModal(); dlg.focus?.({ preventScroll: true }); }
+    try {
+      const data = await api(`/api/file-preview?path=${encodeURIComponent(cleanTarget)}`);
+      if (seq !== reqSeq || !dlg.open) return;
+      if (data?.kind === 'image' && data.raw_url) {
+        dlg.close();
+        openLightbox?.(data.raw_url, data.name || fallbackName);
+        return;
+      }
+      currentData = data;
+      currentPath = data.path || pathNoHash;
+      if (titleEl) titleEl.textContent = data.name || fallbackName;
+      if (metaEl) {
+        const srcLbl = data.source === 'mac' ? 'Mac' : data.source === 'windows' ? 'Windows' : '';
+        metaEl.innerHTML = `<span class="fv-meta-path" title="Click to expand full path: ${esc(currentPath)}">${esc(currentPath)}</span>`
+          + (Number.isFinite(Number(data.size)) ? `<span class="fv-meta-info">${esc(fmtFileBytes(data.size))}</span>` : '')
+          + (srcLbl ? `<span class="fv-meta-info">${esc(srcLbl)}</span>` : '')
+          + (data.truncated ? '<span class="fv-meta-warn">Truncated at 1.5 MB</span>' : '');
+      }
+      if (dlLink && data.raw_url) {
+        dlLink.href = `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1`;
+        dlLink.download = data.name || '';
+        dlLink.hidden = false;
+      }
+      renderModeToggle();
+      renderBody();
+    } catch (err) {
+      if (seq !== reqSeq || !dlg.open) return;
+      renderError(err?.message || 'File not found on Hive server or connected devices.', pathNoHash);
+    }
+  };
+
+  return { open, close, getState: () => ({ open: Boolean(dlg?.open), path: currentPath, mode: viewMode, kind: currentData?.kind || '' }) };
 }
 
 export function queuedStripHtml(list, esc) {

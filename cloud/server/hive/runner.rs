@@ -589,9 +589,16 @@ fn extract_attachment_paths(prompt: &str, input: &str) -> (Vec<PathBuf>, Vec<Pat
 }
 
 pub(super) fn agy_model_args(cmd: &mut Command, model: &str, effort: &str) {
-    cmd.args(["--model", model]);
-    if super::agy_needs_effort_flag(model) {
-        cmd.args(["--effort", effort]);
+    let clean = super::model_routing::canonicalize_display_model(model);
+    let eff = super::model_routing::extract_inline_effort(model).unwrap_or(effort);
+    let final_model = if clean != model && !eff.is_empty() && super::agy_needs_effort_flag(&clean) {
+        format!("{clean}-{eff}")
+    } else {
+        clean
+    };
+    cmd.args(["--model", &final_model]);
+    if super::agy_needs_effort_flag(&final_model) {
+        cmd.args(["--effort", eff]);
     }
 }
 

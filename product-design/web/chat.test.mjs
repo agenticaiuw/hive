@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask , reconcileLogDelivery } from './chat.js';
-import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController } from './panels.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -226,4 +226,169 @@ test('reconcileLogDelivery clears queued owner receipts on cached rows and deriv
     esc,
   });
   assert.ok(html.includes('Club IG Fetch') && html.includes('gemini-helium, low') && !html.includes('·'));
+});
+
+test('renderRichOutcomeHtml routes file://, bare absolute paths, viewable /api/files docs, and baseDir relative links through openHiveTarget', () => {
+  const md = [
+    '- [RECOMMENDER_DESIGN.md](file:///var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md)',
+    '- [foo.md](/var/lib/hive/work/1891/foo.md#L12-L20)',
+    '- [local.sql](/Users/you/queries/local.sql)',
+    '- [notes.md](/api/files/9004-notes.md)',
+    '- [`report.pdf`](/api/files/9003)',
+  ].join('\n');
+  const html = renderRichOutcomeHtml(md, esc);
+  assert.ok(html.includes("openHiveTarget('file:///var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md')"));
+  assert.ok(html.includes('title="/var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md"'));
+  assert.ok(html.includes("openHiveTarget('/var/lib/hive/work/1891/foo.md#L12-L20')"));
+  assert.ok(html.includes("openHiveTarget('/Users/you/queries/local.sql')"));
+  assert.ok(html.includes("openHiveTarget('/api/files/9004-notes.md')"));
+  assert.ok(html.includes("openHiveTarget('/api/files/9003')"));
+
+  const relMd = 'See [0016_recommender_core.sql](0016_recommender_core.sql), [schema](../db/schema.sql#L5), [Docs](https://example.com), and [Top](#top).';
+  const relHtml = renderRichOutcomeHtml(relMd, esc, { baseDir: '/var/lib/hive/work/1891/enrichment/recommender-and-ontology' });
+  assert.ok(relHtml.includes("openHiveTarget('/var/lib/hive/work/1891/enrichment/recommender-and-ontology/0016_recommender_core.sql')"));
+  assert.ok(relHtml.includes("openHiveTarget('/var/lib/hive/work/1891/enrichment/db/schema.sql#L5')"));
+  assert.ok(relHtml.includes('href="https://example.com" target="_blank"') && !relHtml.includes("openHiveTarget('https://example.com')"));
+  assert.ok(!relHtml.includes("openHiveTarget('#top')"));
+});
+
+test('resolveHiveTarget invokes openFileViewer for file://, hive:///, hive://file?path=, bare paths, and /api/files', () => {
+  const opened = [];
+  const deps = {
+    go() {}, openOrchestrator() {}, openLifePlanner() {}, toggleLearn() {},
+    openSingleKbDialog() {}, setSettingsTab() {}, setVaultExpanded() {}, setKbTab() {},
+    openFileViewer: p => opened.push(p),
+  };
+  resolveHiveTarget('file:///var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md', deps);
+  resolveHiveTarget('hive:///Users/you/my%20doc.md#L10', deps);
+  resolveHiveTarget('hive://file?path=%2FUsers%2Fyou%2Fnotes.md&open=1', deps);
+  resolveHiveTarget('/var/lib/hive/work/1891/foo.md', deps);
+  resolveHiveTarget('/opt/project/README.md', deps);
+  resolveHiveTarget('/api/files/9003', deps);
+  assert.deepEqual(opened, [
+    '/var/lib/hive/work/1891/enrichment/recommender-and-ontology/RECOMMENDER_DESIGN.md',
+    '/Users/you/my doc.md#L10',
+    '/Users/you/notes.md',
+    '/var/lib/hive/work/1891/foo.md',
+    '/opt/project/README.md',
+    '/api/files/9003',
+  ]);
+});
+
+test('createFileViewerController renders markdown/code/pdf/html/image/errors and closes cleanly on Escape', async () => {
+  const makeEl = () => {
+    const listeners = new Map();
+    return {
+      open: false, hidden: false, textContent: '', innerHTML: '', href: '', download: '', scrollTop: 0, dataset: {}, isConnected: true,
+      showModal() { this.open = true; },
+      close() { if (this.open) { this.open = false; this.dispatch('close', { target: this }); } },
+      addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+      dispatch(type, ev) { for (const fn of listeners.get(type) || []) fn(ev); },
+    };
+  };
+  const docListeners = [];
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    addEventListener(type, fn) { if (type === 'keydown') docListeners.push(fn); },
+    getElementById() { return null; },
+  };
+  try {
+    const dlg = makeEl(), titleEl = makeEl(), metaEl = makeEl(), bodyEl = makeEl(), modeEl = makeEl(), copyBtn = makeEl(), dlLink = makeEl(), closeBtn = makeEl();
+    const lightboxCalls = [];
+    const responses = new Map([
+      ['/api/file-preview?path=%2Fvar%2Flib%2Fhive%2Fwork%2Fdoc.md', { ok: true, path: '/var/lib/hive/work/doc.md', name: 'doc.md', ext: 'md', size: 120, source: 'server', kind: 'markdown', language: 'markdown', content: '# Title\n\nSee [next](next.sql).', truncated: false, raw_url: '/api/file-preview?path=%2Fvar%2Flib%2Fhive%2Fwork%2Fdoc.md&raw=1' }],
+      ['/api/file-preview?path=%2Fvar%2Flib%2Fhive%2Fwork%2Fnext.sql', { ok: true, path: '/var/lib/hive/work/next.sql', name: 'next.sql', ext: 'sql', size: 42, source: 'server', kind: 'code', language: 'sql', content: 'SELECT * FROM items;', truncated: false, raw_url: '/api/file-preview?path=%2Fvar%2Flib%2Fhive%2Fwork%2Fnext.sql&raw=1' }],
+      ['/api/file-preview?path=%2Fapi%2Ffiles%2F9001', { ok: true, path: '/api/files/9001', name: 'shot.png', ext: 'png', size: 2048, source: 'files', kind: 'image', language: '', content: null, truncated: false, raw_url: '/api/file-preview?path=%2Fapi%2Ffiles%2F9001&raw=1' }],
+      ['/api/file-preview?path=%2Ftmp%2Fpage.html', { ok: true, path: '/tmp/page.html', name: 'page.html', ext: 'html', size: 80, source: 'server', kind: 'html', language: 'html', content: '<h1>Hi</h1>', truncated: false, raw_url: '/api/file-preview?path=%2Ftmp%2Fpage.html&raw=1' }],
+    ]);
+    const ctl = createFileViewerController({
+      dlg, titleEl, metaEl, bodyEl, modeEl, copyBtn, dlLink, closeBtn,
+      api: async url => {
+        if (!responses.has(url)) throw new Error('File not found on Hive server or connected devices.');
+        return responses.get(url);
+      },
+      renderMd: renderRichOutcomeHtml,
+      openLightbox: (src, name) => lightboxCalls.push({ src, name }),
+      esc,
+    });
+
+    await ctl.open('/var/lib/hive/work/doc.md');
+    assert.equal(dlg.open, true);
+    assert.equal(titleEl.textContent, 'doc.md');
+    assert.equal(modeEl.hidden, false);
+    assert.ok(bodyEl.innerHTML.includes('<h1>Title</h1>') && bodyEl.innerHTML.includes("openHiveTarget('/var/lib/hive/work/next.sql')"));
+    assert.equal(dlLink.hidden, false);
+
+    // Toggle to Raw mode
+    modeEl.dispatch('click', { target: { closest: () => ({ dataset: { fvMode: 'raw' } }) } });
+    assert.ok(bodyEl.innerHTML.includes('<pre class="fv-code"><code># Title'));
+
+    // Code file
+    await ctl.open('/var/lib/hive/work/next.sql');
+    assert.equal(modeEl.hidden, true);
+    assert.ok(bodyEl.innerHTML.includes('SELECT * FROM items;'));
+
+    // Sandboxed HTML iframe
+    await ctl.open('/tmp/page.html');
+    assert.ok(bodyEl.innerHTML.includes('<iframe') && bodyEl.innerHTML.includes('sandbox="allow-scripts allow-popups"'));
+
+    // Image closes viewer and delegates to openLightbox
+    await ctl.open('/api/files/9001');
+    assert.equal(dlg.open, false);
+    assert.deepEqual(lightboxCalls, [{ src: '/api/file-preview?path=%2Fapi%2Ffiles%2F9001&raw=1', name: 'shot.png' }]);
+
+    // 404 error state
+    await ctl.open('/tmp/missing.md');
+    assert.equal(dlg.open, true);
+    assert.ok(bodyEl.innerHTML.includes('File not found') && bodyEl.innerHTML.includes('/tmp/missing.md') && bodyEl.innerHTML.includes('Copy path'));
+
+    // Escape closes viewer and stops immediate propagation
+    let prevented = false, stopped = false;
+    docListeners.at(-1)({ key: 'Escape', preventDefault() { prevented = true; }, stopImmediatePropagation() { stopped = true; } });
+    assert.deepEqual([dlg.open, prevented, stopped], [false, true, true]);
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('Web single Project Lead, zero subagents on Agents lists, owner/agent task split, and floating Task detail overlay', () => {
+  const projects = [{ slug: 'demo-app', title: 'Demo App', path: '/Users/you/demo-app', lead_agent_id: 50, lead_task_id: 901 }];
+  const tasks = [
+    { id: 901, agent_id: 50, project: 'demo-app', title: 'Ship core API', session_title: 'Demo App', status: 'working', mode: 'direct', has_view: true, updated: 5000 },
+    { id: 902, agent_id: 51, project: 'demo-app', title: 'Failed launch_agent worker', status: 'needs', needs_is_error: true, mode: 'direct', updated: 6000 },
+    { id: 903, agent_id: 52, project: 'demo-app', parent_task_id: 901, is_subagent: true, title: 'Explicit subagent', status: 'working', mode: 'direct', updated: 7000 },
+    { id: 904, agent_id: 50, project: 'demo-app', assignee: 'owner', title: 'Approve App Store metadata', status: 'open', mode: 'checklist', updated: 8000 },
+  ];
+  const state = { now: 10000, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+
+  assert.equal(isSecondaryProjectSubagent(tasks[1], projects), true);
+  assert.equal(isSecondaryProjectSubagent(tasks[0], projects), false);
+
+  const agents = deriveProjectAgents(tasks, projects);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].rep.id, 901);
+  assert.deepEqual(agents[0].tasks.map(t => t.id), [901]);
+
+  const lead = deriveProjectLead('demo-app', state, []);
+  assert.equal(lead.leadAgent.rep.id, 901);
+  assert.deepEqual(lead.leadAgent.tasks.map(t => t.id), [901]);
+  assert.ok(lead.secondarySubagents.some(s => s.task_id === 902 || s.taskId === 902));
+  assert.deepEqual(lead.ownerTasks.map(t => t.id), [904]);
+
+  const derivedProjs = deriveProjects(state);
+  const derivedViews = deriveViews(state);
+  const html = renderCalmRailShellHtml({
+    state,
+    ui: { route: 'agent', projectSlug: 'demo-app', agentTab: 'tasks', overlayTaskId: 901, overlayShowLiveApp: false },
+    projects: derivedProjs,
+    views: derivedViews,
+    market: [],
+    overlayOutcomeHtml: '<div class="md-body">Verified outcome</div>',
+    esc,
+  });
+  // Renders directly into single Lead Agent tabs, keeps owner tasks separated, and renders floating modal overlay on top of the Tasks list.
+  assert.ok(html.includes('Tasks') && html.includes('Subagents') && html.includes('Logs'));
+  assert.ok(html.includes('Your tasks') && html.includes('Approve App Store metadata'));
+  assert.ok(html.includes('v5-task-modal') && html.includes('Verified outcome') && html.includes('Live App'));
+  assert.ok(html.includes('Ship core API'));
 });

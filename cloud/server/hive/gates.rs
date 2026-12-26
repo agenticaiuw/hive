@@ -194,7 +194,7 @@ impl Hive {
         let aid_for_tasks = task["agent_id"].as_i64().unwrap_or(0);
         if aid_for_tasks > 0 {
             let open_items = self.db.all(
-                "select id, title, status from tasks where agent_id=? and mode='checklist' and status in ('open','working','queued') order by id",
+                "select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by id",
                 args!(aid_for_tasks),
             );
             if !open_items.is_empty() {
@@ -241,7 +241,7 @@ impl Hive {
                 t += "Session identity: this Agent Session does not have a clean session name yet — pass a concise 2-4 word noun-phrase `session_title` (describing this session's role/workspace, e.g. 'Hive Core', 'Glyph Studio', NEVER an imperative task sentence starting with Fix/Add/Explain/Switch) on your first `report_progress` or `end_turn`.\n";
             }
         }
-        t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+        t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent(title, prompt, provider, model, effort)`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
             args!(task["id"].clone()),

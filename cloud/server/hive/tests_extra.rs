@@ -390,7 +390,7 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     for skip in ["You are a Hive worker executing one scoped task.", "Message from orchestrator: Check-in", "Approved & running apr-123: Run on Mac"] { assert_eq!(super::gates::extract_substantive_owner_prompt(skip, true), None); }
     assert_eq!(super::gates::extract_substantive_owner_prompt("work", false), None);
     hive.evidence.lock().unwrap().entry(nt_aid).or_default().needs_add_task = Some("Fix left sidebar".into());
-    let blocked_tool = hive.tool_inner("spawn_subagent", &json!({"title":"x","prompt":"y"}), nt_aid, nt_tid).unwrap_err();
+    let blocked_tool = hive.tool_inner("spawn_subagent", &json!({"title":"x","prompt":"y","provider":"codex","model":"gpt-6.1-sol","effort":"medium"}), nt_aid, nt_tid).unwrap_err();
     assert!(blocked_tool.contains("add_tasks"), "expected add_tasks gate before non-meta tool, got: {blocked_tool}");
     assert_eq!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Done without tracking."})).unwrap_err().0, "done:true untracked prompt");
     let rec_raw = hive.tool_inner("add_tasks", &json!({"title":"Fix left sidebar","quote":"Fix left sidebar"}), nt_aid, nt_tid).unwrap();
@@ -1386,13 +1386,23 @@ fn agent_session_naming_separates_sessions_from_tasks_and_disambiguates_project_
     let mut hdrs = std::collections::HashMap::new();
     hdrs.insert("authorization".into(), format!("Bearer {tok}"));
     let get = |p: &str| -> Value { serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap() };
+    // Also verify two General (non-project) sessions with identical titles still disambiguate by harness.
+    let a_g1 = hive.db.run("insert into agents(task_id,kind,role,name,status,session_title,at,updated) values(0,'claude','external','antigravity:gen-1','working','Release Prep',?,?)", args!(ts, ts));
+    let a_g2 = hive.db.run("insert into agents(task_id,kind,role,name,status,session_title,at,updated) values(0,'agy','worker','antigravity:gen-2','working','Release Prep',?,?)", args!(ts - 2000, ts - 2000));
+    let t_g1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'','Release Prep','q','[]','normal','working',?,'external',?,?)", args!(a_g1, ts, ts));
+    let t_g2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'','Release Prep','q','[]','normal','working',?,'direct',?,?)", args!(a_g2, ts - 2000, ts - 2000));
     let st = get("/api/state");
     let tasks = st["tasks"].as_array().unwrap();
-    let st_of = |id: i64| tasks.iter().find(|t| t["id"].as_i64() == Some(id)).unwrap()["session_title"].as_str().unwrap().to_string();
-    assert_eq!(st_of(t_ext), "Glyph Studio (Antigravity)");
-    assert_eq!(st_of(t_wrk), "Glyph Studio (Hive)");
-    assert_eq!(st_of(t_h1), "Hive Workspace");
-    assert_eq!(st_of(t_h2), "Hive Workspace");
+    let row_of = |id: i64| tasks.iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
+    let st_of = |id: i64| row_of(id)["session_title"].as_str().unwrap().to_string();
+    // Named projects have a single Lead Agent (clean project name), with secondary agents folded as subagents under the lead.
+    assert_eq!(st_of(t_ext), "Glyph Studio");
+    assert_eq!(row_of(t_wrk)["parent_task_id"].as_i64(), Some(t_ext));
+    assert_eq!(row_of(t_wrk)["is_subagent"].as_bool(), Some(true));
+    assert_eq!(st_of(t_g1), "Release Prep (Antigravity)");
+    assert_eq!(st_of(t_g2), "Release Prep (Hive)");
+    assert_eq!(st_of(t_h1), "Hive");
+    assert_eq!(st_of(t_h2), "Hive");
     // Imperative task sentence is rejected by refine_initial_session_title, while clean noun phrase is saved on agents.session_title.
     assert!(!ops::refine_initial_session_title(&hive, t_h2, "Fix the unread green dot bug"));
     assert!(ops::refine_initial_session_title(&hive, t_h2, "Hive Core"));
@@ -1411,33 +1421,56 @@ fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_rec
     let state = std::env::temp_dir().join(format!("hive-sub-routing-{}", std::process::id()));
     std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
-    hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-sonnet-5-5-medium"]);
+    hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-sonnet-5-5-medium"]);
     let parent = hive.start_direct_session(&json!({"prompt": "Enrich campus data", "provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "project": "campus-hub"})).unwrap();
     let p_tid = parent["id"].as_i64().unwrap();
     let p_row = hive.db.get("select * from tasks where id=?", args!(p_tid)).unwrap();
     let p_aid = p_row["agent_id"].as_i64().unwrap();
-    // Lead instructions include live catalog awareness and model/effort routing guidance.
+    // Lead instructions include live catalog awareness and require explicit provider/model/effort on spawn_subagent.
     let inst = hive.instructions(&p_row);
-    assert!(inst.contains("gemini-helium") && inst.contains("gemini-4-neon") && inst.contains("spawn_subagent") && inst.contains("reconfigure"), "missing runtime model awareness:
-{inst}");
-    // 1. Subagent with fuzzy model shorthand + explicit low effort resolves cleanly to gemini-helium / low.
-    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Club IG Fetch", "prompt": "Fetch club events", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
+    assert!(inst.contains("gemini-helium") && inst.contains("gemini-4-neon") && inst.contains("REQUIRED") && inst.contains("spawn_subagent(title, prompt, provider, model, effort)") && inst.contains("reconfigure"), "missing runtime model awareness:\n{inst}");
+    // 0. spawn_subagent rejects missing provider, model, or effort with an actionable error listing missing fields + live catalog.
+    let err_all = hive.tool_inner("spawn_subagent", &json!({"title": "No Runtime", "prompt": "Work"}), p_aid, p_tid).unwrap_err();
+    assert!(err_all.contains("provider") && err_all.contains("model") && err_all.contains("effort") && err_all.contains("antigravity:") && err_all.contains("gemini-helium"), "unexpected missing-all err: {err_all}");
+    let err_prov = hive.tool_inner("spawn_subagent", &json!({"title": "No Prov", "prompt": "Work", "model": "gemini-helium", "effort": "low"}), p_aid, p_tid).unwrap_err();
+    assert!(err_prov.contains("missing: provider") && err_prov.contains("gemini-helium"), "unexpected missing-provider err: {err_prov}");
+    let err_mod = hive.tool_inner("spawn_subagent", &json!({"title": "No Mod", "prompt": "Work", "provider": "antigravity", "effort": "low"}), p_aid, p_tid).unwrap_err();
+    assert!(err_mod.contains("missing: model") && err_mod.contains("gemini-4-neon"), "unexpected missing-model err: {err_mod}");
+    let err_eff = hive.tool_inner("spawn_subagent", &json!({"title": "No Eff", "prompt": "Work", "provider": "antigravity", "model": "gemini-helium"}), p_aid, p_tid).unwrap_err();
+    assert!(err_eff.contains("missing: effort") && err_eff.contains("low|medium|high"), "unexpected missing-effort err: {err_eff}");
+    // 1. Subagent with fuzzy model shorthand + explicit provider & low effort resolves cleanly to gemini-helium / low.
+    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Club IG Fetch", "prompt": "Fetch club events", "provider": "antigravity", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
     let sp: Value = serde_json::from_str(&s(&sp_raw)).unwrap();
     let c1 = sp["task_id"].as_i64().unwrap();
-    assert_eq!((sp["model"].as_str(), sp["effort"].as_str()), (Some("gemini-helium"), Some("low")));
-    let c1_row = hive.db.get("select model, effort, agent_id from tasks where id=?", args!(c1)).unwrap();
-    assert_eq!((s(&c1_row["model"]).as_str(), s(&c1_row["effort"]).as_str()), ("gemini-helium", "low"));
-    // 2. Subagent overriding only model defaults effort to medium instead of inheriting parent's xhigh.
-    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Campus Jobs", "prompt": "Fetch jobs", "model": "helium"}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!((sp["provider"].as_str(), sp["model"].as_str(), sp["effort"].as_str()), (Some("antigravity"), Some("gemini-helium"), Some("low")));
+    let c1_row = hive.db.get("select provider, model, effort, agent_id from tasks where id=?", args!(c1)).unwrap();
+    assert_eq!((s(&c1_row["provider"]).as_str(), s(&c1_row["model"]).as_str(), s(&c1_row["effort"]).as_str()), ("antigravity", "gemini-helium", "low"));
+    // 2. Subagent with Antigravity display names normalizes to canonical family slugs with zero parentheses leakage.
+    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Campus Jobs", "prompt": "Fetch jobs", "provider": "antigravity", "model": "Gemini Helium (Medium)", "effort": "medium"}), p_aid, p_tid).unwrap())).unwrap();
+    let c2 = sp2["task_id"].as_i64().unwrap();
     assert_eq!((sp2["model"].as_str(), sp2["effort"].as_str()), (Some("gemini-helium"), Some("medium")));
-    // 3. Subagent omitting model & effort still inherits parent's runtime.
-    let sp3: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Deep Architecture", "prompt": "Design ontology"}), p_aid, p_tid).unwrap())).unwrap();
+    let c2_row = hive.db.get("select model, effort from tasks where id=?", args!(c2)).unwrap();
+    assert_eq!((s(&c2_row["model"]).as_str(), s(&c2_row["effort"]).as_str()), ("gemini-helium", "medium"));
+    let (agy_m, agy_e) = hive.resolve_worker_selection(&hive.engine, &s(&c2_row["model"]), &s(&c2_row["effort"])).unwrap();
+    assert_eq!((agy_m.as_str(), agy_e.as_str(), super::agy_needs_effort_flag(&agy_m)), ("gemini-helium-medium", "medium", false));
+    // 3. Subagent with explicit Neon XHigh display name normalizes cleanly to gemini-4-neon / xhigh.
+    let sp3: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Deep Architecture", "prompt": "Design ontology", "provider": "antigravity", "model": "Gemini 4 Neon (XHigh)", "effort": "xhigh"}), p_aid, p_tid).unwrap())).unwrap();
     let c3 = sp3["task_id"].as_i64().unwrap();
     assert_eq!((sp3["model"].as_str(), sp3["effort"].as_str()), (Some("gemini-4-neon"), Some("xhigh")));
-    // 4. Live reconfigure via handoff(action='reconfigure') switches a working subagent's model/effort immediately.
+    // 3b. launch_agent with Antigravity display name & omitted effort normalizes to canonical family + inline effort (never inherits parent's xhigh or leaks parens).
+    let la: Value = serde_json::from_str(&s(&hive.tool_inner("launch_agent", &json!({"title": "Standalone Helium", "prompt": "Fetch feed", "model": "Gemini Helium (Medium)"}), p_aid, p_tid).unwrap())).unwrap();
+    let la_tid = la["task_id"].as_i64().unwrap();
+    let la_row = hive.db.get("select provider, model, effort from tasks where id=?", args!(la_tid)).unwrap();
+    assert_eq!((s(&la_row["provider"]).as_str(), s(&la_row["model"]).as_str(), s(&la_row["effort"]).as_str()), ("antigravity", "gemini-helium", "medium"));
+    let la2: Value = serde_json::from_str(&s(&hive.tool_inner("launch_agent", &json!({"title": "Standalone Carbon", "prompt": "Analyze", "model": "Gemini Carbon (High)"}), p_aid, p_tid).unwrap())).unwrap();
+    let la2_row = hive.db.get("select model, effort from tasks where id=?", args!(la2["task_id"].as_i64().unwrap())).unwrap();
+    assert_eq!((s(&la2_row["model"]).as_str(), s(&la2_row["effort"]).as_str()), ("gemini-4-carbon", "high"));
+    // 4. Live reconfigure via handoff(action='reconfigure') switches a working subagent's model/effort immediately without leaking display names.
     hive.db.run("update tasks set status='working' where id=?", args!(c3));
-    let rec: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action": "reconfigure", "task": c3, "model": "Gemini Helium", "effort": "low"}), p_aid, p_tid).unwrap())).unwrap();
+    let rec: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action": "reconfigure", "task": c3, "model": "Gemini Helium (Medium)", "effort": "low"}), p_aid, p_tid).unwrap())).unwrap();
     assert_eq!((rec["ok"].as_bool(), rec["model"].as_str(), rec["effort"].as_str(), rec["resumed"].as_bool()), (Some(true), Some("gemini-helium"), Some("low"), Some(true)));
+    let c3_after = hive.db.get("select model, effort from tasks where id=?", args!(c3)).unwrap();
+    assert_eq!((s(&c3_after["model"]).as_str(), s(&c3_after["effort"]).as_str()), ("gemini-helium", "low"));
     // 5. Subagent internal checklist items must not duplicate as extra subagents in GET /api/tasks/:id.
     let c1_req = hive.db.get("select request_id from tasks where id=?", args!(c1)).unwrap()["request_id"].as_i64().unwrap();
     let c1_aid = c1_row["agent_id"].as_i64().unwrap();

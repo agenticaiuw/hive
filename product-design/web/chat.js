@@ -614,6 +614,8 @@ export function renderDiffOutcomeHtml(raw, esc) {
 }
 
 const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+const VIEWABLE_API_DOC_EXT = /\.(?:md|markdown|mdx|txt|log|json|sql|pdf|html?|csv|tsv|py|rs|ts|tsx|js|jsx|mjs|cjs|swift|svelte|toml|ya?ml|css|scss|sh|zsh|bash|go|java|kt|c|h|cpp|xml|graphql|ini|cfg|conf)$/i;
+const BARE_ABS_FILE_RE = /^\/(?:var|Users|opt|home|tmp)\//;
 function parseSafeHtmlImg(attrs) {
   const raw = String(attrs || '');
   const readAttr = name => {
@@ -658,18 +660,63 @@ export function zoomLightboxAt({ zoom, panX, panY, nextZoom, cursorX, cursorY, c
   const clamped = clampLightboxPan({ zoom: z, panX: ux - cx - dx * z, panY: uy - cy - dy * z, fitW, fitH, viewportWidth, viewportHeight });
   return { zoom: z, panX: clamped.panX, panY: clamped.panY };
 }
-function decodeHiveFileHref(rawHref) {
+export function decodeHiveFileHref(rawHref) {
   const href = String(rawHref || '').replace(/&amp;/g, '&').trim();
   if (/^hive:\/\/file\?/i.test(href)) {
-    const m = href.slice(href.indexOf('?') + 1).split('#')[0].split('&').find(kv => kv.startsWith('path='));
+    const hashIdx = href.indexOf('#');
+    const outerHash = hashIdx >= 0 ? href.slice(hashIdx) : '';
+    const qs = (hashIdx >= 0 ? href.slice(0, hashIdx) : href).slice(href.indexOf('?') + 1);
+    const m = qs.split('&').find(kv => kv.startsWith('path='));
     if (!m) return null;
     let d = m.slice(5); try { d = decodeURIComponent(d); } catch {}
     if (!d) return null;
-    return { localPath: d, target: `hive://${(d.startsWith('/') ? d : `/${d}`).split('/').map(encodeURIComponent).join('/')}` };
+    const innerHashIdx = d.indexOf('#');
+    const innerHash = innerHashIdx >= 0 ? d.slice(innerHashIdx) : '';
+    const cleanPath = innerHashIdx >= 0 ? d.slice(0, innerHashIdx) : d;
+    if (!cleanPath) return null;
+    const encPath = (cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`).split('/').map(encodeURIComponent).join('/');
+    return { localPath: cleanPath, target: `hive://${encPath}${innerHash || outerHash}` };
   }
-  if (!href.startsWith('hive:///') && !href.startsWith('file://')) return null;
-  let d = href.slice(7).replace(/^localhost(?=\/)/i, ''); try { d = decodeURIComponent(d); } catch {}
-  return { localPath: d, target: href };
+  if (href.startsWith('hive:///') || href.startsWith('file://')) {
+    let raw = href.slice(7).replace(/^localhost(?=\/)/i, '');
+    const hashIdx = raw.indexOf('#');
+    const cleanRaw = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+    let d = cleanRaw; try { d = decodeURIComponent(cleanRaw); } catch {}
+    return { localPath: d, target: href };
+  }
+  if (BARE_ABS_FILE_RE.test(href)) {
+    const hashIdx = href.indexOf('#');
+    const cleanRaw = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+    let d = cleanRaw; try { d = decodeURIComponent(cleanRaw); } catch {}
+    return { localPath: d, target: href };
+  }
+  return null;
+}
+function resolveRelativeFileHref(baseDir, rawHref) {
+  const dir = String(baseDir || '').trim().replace(/\/+$/, '');
+  const href = String(rawHref || '').replace(/&amp;/g, '&').trim();
+  if (!dir || !dir.startsWith('/') || dir.startsWith('/api/files')) return null;
+  if (!href || /^(?:#|https?:|mailto:|tel:|javascript:|data:|blob:|hive:|file:|\/)/i.test(href)) return null;
+  const hashIdx = href.indexOf('#');
+  const hash = hashIdx >= 0 ? href.slice(hashIdx) : '';
+  const noHash = (hashIdx >= 0 ? href.slice(0, hashIdx) : href).split('?')[0];
+  if (!noHash) return null;
+  let decoded = noHash; try { decoded = decodeURIComponent(noHash); } catch {}
+  const segs = dir.split('/').concat(decoded.split('/')), out = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') { if (out.length) out.pop(); continue; }
+    out.push(seg);
+  }
+  const joined = `/${out.join('/')}`;
+  return { localPath: joined, target: `${joined}${hash}` };
+}
+function isViewableApiFile(href, plainLabel = '') {
+  const clean = String(href || '').replace(/&amp;/g, '&').trim();
+  if (!/^\/api\/files\/[^\s]+$/i.test(clean)) return false;
+  const noQ = clean.split(/[?#]/)[0];
+  if (OUTCOME_IMG_EXT.test(noQ) || OUTCOME_IMG_EXT.test(plainLabel)) return false;
+  return VIEWABLE_API_DOC_EXT.test(noQ) || VIEWABLE_API_DOC_EXT.test(plainLabel);
 }
 function isWebOutcomeImage(href, plainLabel, isBang = false) {
   const clean = String(href || '').replace(/&amp;/g, '&').trim();
@@ -679,7 +726,7 @@ function isWebOutcomeImage(href, plainLabel, isBang = false) {
   return /^(?:https?:\/\/[^/]+)?\/api\/files\//i.test(clean) ? (OUTCOME_IMG_EXT.test(noQ) || OUTCOME_IMG_EXT.test(plainLabel)) : (/^https?:\/\//i.test(clean) && OUTCOME_IMG_EXT.test(noQ));
 }
 
-export function renderRichOutcomeHtml(raw, esc) {
+export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
   const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
   const shotBtn = (srcEsc, capEsc, compact = false) => {
     const alt = capEsc || 'Evidence screenshot';
@@ -700,7 +747,7 @@ export function renderRichOutcomeHtml(raw, esc) {
     let out = esc(masked);
     out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
       const f = decodeHiveFileHref(href);
       const t = f ? esc(f.target) : href, title = f ? ` title="${esc(f.localPath)}"` : '';
       return `<a href="${t}" class="hive-jump"${title} onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
@@ -711,8 +758,25 @@ export function renderRichOutcomeHtml(raw, esc) {
         if (!gallerySeen.has(href)) { gallerySeen.add(href); gallery.push({ srcEsc: href, capEsc: plain }); }
         return `<a href="${href}" target="_blank" rel="noopener" onclick="event.preventDefault();openLightbox('${jsAttr(href)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`;
       }
+      if (!bang && isViewableApiFile(href, plain)) {
+        return `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${jsAttr(href)}')">${lbl} ›</a>`;
+      }
       return `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`;
     });
+    if (baseDir) {
+      out = out.replace(/(!?)\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (m, bang, lbl, href) => {
+        const rel = resolveRelativeFileHref(baseDir, href);
+        if (!rel) return m;
+        const plain = lbl.replace(/<[^>]+>/g, '').trim();
+        if (bang && OUTCOME_IMG_EXT.test(rel.localPath)) {
+          const rawSrc = esc(`/api/file-preview?path=${encodeURIComponent(rel.localPath)}&raw=1`);
+          if (!gallerySeen.has(rawSrc)) { gallerySeen.add(rawSrc); gallery.push({ srcEsc: rawSrc, capEsc: plain }); }
+          return `<a href="${rawSrc}" onclick="event.preventDefault();openLightbox('${jsAttr(rawSrc)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`;
+        }
+        const t = esc(rel.target);
+        return `<a href="${t}" class="hive-jump" title="${esc(rel.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
+      });
+    }
     if (htmlImgs.length) {
       out = out.replace(/\uE002HIMG(\d+)\uE003/g, (_, idx) => {
         const im = htmlImgs[Number(idx)];
@@ -768,7 +832,7 @@ export function renderRichOutcomeHtml(raw, esc) {
       let body = inner.join('\n').trim(), sum = 'Details';
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
       if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
-      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc)}</div></details>`);
+      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc, { baseDir })}</div></details>`);
       flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
@@ -776,8 +840,16 @@ export function renderRichOutcomeHtml(raw, esc) {
     const imgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$/);
     if (imgM) {
       flushList(); flushGallery();
-      const cap = imgM[1], src = imgM[2], f = decodeHiveFileHref(src);
-      out.push(f ? `<a href="${esc(f.target)}" class="hive-jump" title="${esc(f.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(f.target))}')">${esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')} ›</a>` : shotBtn(esc(src), esc(cap)));
+      const cap = imgM[1], src = imgM[2], f = decodeHiveFileHref(src), rel = !f && baseDir ? resolveRelativeFileHref(baseDir, src) : null;
+      if (f) {
+        out.push(`<a href="${esc(f.target)}" class="hive-jump" title="${esc(f.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(f.target))}')">${esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')} ›</a>`);
+      } else if (rel && OUTCOME_IMG_EXT.test(rel.localPath)) {
+        out.push(shotBtn(esc(`/api/file-preview?path=${encodeURIComponent(rel.localPath)}&raw=1`), esc(cap)));
+      } else if (rel) {
+        out.push(`<a href="${esc(rel.target)}" class="hive-jump" title="${esc(rel.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(rel.target))}')">${esc(cap || rel.localPath.split(/[\\/]/).pop() || 'File')} ›</a>`);
+      } else {
+        out.push(shotBtn(esc(src), esc(cap)));
+      }
       continue;
     }
     const rawImgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?<img\b([^>]*?)\/?>$/i);

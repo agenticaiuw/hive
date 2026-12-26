@@ -181,7 +181,7 @@ pub fn resolve_agent_session_title(
     }
     if !proj_lbl.is_empty() {
         if task_count >= 3 || task_like {
-            return format!("{proj_lbl} Workspace");
+            return proj_lbl;
         }
         return clean_agent_topic(&cleaned);
     }
@@ -226,7 +226,8 @@ fn session_key(task: &Value) -> String {
 pub fn disambiguate_session_titles(tasks: &mut [Value]) {
     // Collect unique agent sessions grouped by (canonical_project, current_title).
     // Value tuple: (session_key, harness, latest_updated)
-    let mut by_group: HashMap<(String, String), Vec<(String, &'static str, i64)>> = HashMap::new();
+    type SessionGroupEntry = (String, &'static str, i64);
+    let mut by_group: HashMap<(String, String), Vec<SessionGroupEntry>> = HashMap::new();
     for t in tasks.iter() {
         if s(&t["status"]) == "dropped"
             || s(&t["assignee"]) == "owner"
@@ -310,7 +311,7 @@ mod tests {
 
         assert_eq!(
             resolve_agent_session_title("", "Switch iPhone MDM from Demo MDM to Hive MDM", "hive", "Hive", 308),
-            "Hive Workspace"
+            "Hive"
         );
         assert_eq!(
             resolve_agent_session_title("Hive Core", "Switch iPhone MDM from Demo MDM to Hive MDM", "hive", "Hive", 308),

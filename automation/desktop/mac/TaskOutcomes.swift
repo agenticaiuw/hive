@@ -34,13 +34,39 @@ enum UnifiedMarkdownBuilder {
         return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, depth: Int = 0) -> NSMutableAttributedString {
+    private static func resolveLinkDestination(_ rawHref: String, baseDir: String?) -> URL? {
+        var href = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+        if href.hasPrefix("<") && href.hasSuffix(">") && href.count > 2 {
+            href = String(href.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !href.isEmpty else { return nil }
+        let low = href.lowercased()
+        let hasScheme = low.hasPrefix("hive://") || low.hasPrefix("file://") || low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("mailto:")
+        let isAbsolute = href.hasPrefix("/api/files/") || href.hasPrefix("/app/") || href.hasPrefix("~/")
+            || ["/Users/", "/home/", "/var/", "/tmp/", "/private/", "/opt/"].contains(where: { href.hasPrefix($0) })
+        if !hasScheme && !isAbsolute {
+            guard let baseDir, !baseDir.isEmpty, !href.hasPrefix("#"), !href.contains("://") else { return nil }
+            let parts = href.split(separator: "#", maxSplits: 1)
+            let rel = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+            let resolved = URL(fileURLWithPath: baseDir).appendingPathComponent(rel).standardized
+            if parts.count > 1 {
+                var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
+                comps?.fragment = String(parts[1])
+                return comps?.url ?? resolved
+            }
+            return resolved
+        }
+        if let url = URL(string: href) { return url }
+        return href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+    }
+
+    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, baseDir: String? = nil, depth: Int = 0) -> NSMutableAttributedString {
         let out = NSMutableAttributedString()
         var baseAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: color]
         if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
         guard depth < 4 else { return NSMutableAttributedString(string: raw, attributes: baseAttrs) }
         // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*
-        let pattern = #"!?\[([^\]]+)\]\(((?:hive://|file://|https?://|mailto:|/api/files/|/app/|/(?:Users|home|var|tmp|private)/|~/)[^)\s]+)\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
+        let pattern = #"!?\[([^\]]+)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
         guard let re = try? NSRegularExpression(pattern: pattern) else {
             return NSMutableAttributedString(string: raw, attributes: baseAttrs)
         }
@@ -50,28 +76,31 @@ enum UnifiedMarkdownBuilder {
             if m.range.location > cursor {
                 out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), attributes: baseAttrs))
             }
-            if m.range(at: 1).location != NSNotFound, m.range(at: 2).location != NSNotFound {
+            let hr = m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3)
+            if m.range(at: 1).location != NSNotFound, hr.location != NSNotFound {
                 let lbl = ns.substring(with: m.range(at: 1))
-                let href = ns.substring(with: m.range(at: 2))
-                let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, depth: depth + 1)
-                let fullR = NSRange(location: 0, length: sub.length)
-                sub.addAttribute(.foregroundColor, value: linkColor, range: fullR)
-                sub.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullR)
-                if let url = URL(string: href) ?? href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)) {
+                let href = ns.substring(with: hr)
+                if let url = resolveLinkDestination(href, baseDir: baseDir) {
+                    let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1)
+                    let fullR = NSRange(location: 0, length: sub.length)
+                    sub.addAttribute(.foregroundColor, value: linkColor, range: fullR)
+                    sub.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullR)
                     sub.addAttribute(.link, value: url, range: fullR)
+                    out.append(sub)
+                } else {
+                    out.append(NSAttributedString(string: ns.substring(with: m.range), attributes: baseAttrs))
                 }
-                out.append(sub)
-            } else if m.range(at: 3).location != NSNotFound {
+            } else if m.range(at: 4).location != NSNotFound {
                 var a = baseAttrs
                 a[.font] = monoFont
                 a[.backgroundColor] = codeBg
-                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 3)), attributes: a))
-            } else if m.range(at: 4).location != NSNotFound {
-                let boldF = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
-                out.append(inlineAttributed(ns.substring(with: m.range(at: 4)), baseFont: boldF, color: color, paraStyle: paraStyle, depth: depth + 1))
+                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 4)), attributes: a))
             } else if m.range(at: 5).location != NSNotFound {
+                let boldF = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 5)), baseFont: boldF, color: color, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1))
+            } else if m.range(at: 6).location != NSNotFound {
                 let italF = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
-                out.append(inlineAttributed(ns.substring(with: m.range(at: 5)), baseFont: italF, color: color, paraStyle: paraStyle, depth: depth + 1))
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 6)), baseFont: italF, color: color, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1))
             }
             cursor = m.range.location + m.range.length
         }
@@ -81,7 +110,7 @@ enum UnifiedMarkdownBuilder {
         return out
     }
 
-    private static func appendTable(headers: [String], rows: [[String]], to doc: NSMutableAttributedString) {
+    private static func appendTable(headers: [String], rows: [[String]], to doc: NSMutableAttributedString, baseDir: String? = nil) {
         let cols = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
         let table = NSTextTable()
         table.numberOfColumns = cols
@@ -101,14 +130,14 @@ enum UnifiedMarkdownBuilder {
                 ps.lineSpacing = 3
                 let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
                 let f = row.isHeader ? boldFont : bodyFont
-                let attr = inlineAttributed(cellText.isEmpty ? " " : cellText, baseFont: f, color: row.isHeader ? fgColor : mutedColor, paraStyle: ps)
+                let attr = inlineAttributed(cellText.isEmpty ? " " : cellText, baseFont: f, color: row.isHeader ? fgColor : mutedColor, paraStyle: ps, baseDir: baseDir)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: f, .paragraphStyle: ps]))
                 doc.append(attr)
             }
         }
     }
 
-    static func build(_ markdown: String) -> NSAttributedString {
+    static func build(_ markdown: String, baseDir: String? = nil) -> NSAttributedString {
         let doc = NSMutableAttributedString()
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var i = 0
@@ -150,7 +179,7 @@ enum UnifiedMarkdownBuilder {
                     tRows.append(splitCells(lines[i]))
                     i += 1
                 }
-                appendTable(headers: headers, rows: tRows, to: doc)
+                appendTable(headers: headers, rows: tRows, to: doc, baseDir: baseDir)
                 continue
             }
             if trim.isEmpty { i += 1; continue }
@@ -164,7 +193,7 @@ enum UnifiedMarkdownBuilder {
                 let ps = NSMutableParagraphStyle()
                 ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0
                 ps.paragraphSpacing = 6
-                let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps)
+                let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps, baseDir: baseDir)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: hf, .paragraphStyle: ps]))
                 doc.append(attr)
                 i += 1
@@ -180,11 +209,11 @@ enum UnifiedMarkdownBuilder {
                 ps.firstLineHeadIndent = 6 + indent
                 ps.headIndent = 18 + indent
                 let content = "• " + String(trim.dropFirst(2))
-                let attr = inlineAttributed(content, baseFont: bodyFont, color: fgColor, paraStyle: ps)
+                let attr = inlineAttributed(content, baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
                 doc.append(attr)
             } else {
-                let attr = inlineAttributed(line, baseFont: bodyFont, color: fgColor, paraStyle: ps)
+                let attr = inlineAttributed(line, baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
                 doc.append(attr)
             }
@@ -204,6 +233,7 @@ enum UnifiedMarkdownBuilder {
 
 struct UnifiedMarkdownView: NSViewRepresentable {
     let markdown: String
+    var baseDir: String? = nil
     let onQuote: (String) -> Void
     var onOpenLink: ((String) -> Void)? = nil
 
@@ -213,6 +243,7 @@ struct UnifiedMarkdownView: NSViewRepresentable {
         let view = ReplyTextView(frame: .zero)
         view.isEditable = false
         view.isSelectable = true
+        view.isAutomaticLinkDetectionEnabled = false
         view.drawsBackground = false
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
@@ -244,7 +275,7 @@ struct UnifiedMarkdownView: NSViewRepresentable {
         view.sourceText = markdown
         view.isCode = false
         view.wraps = true
-        view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown))
+        view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown, baseDir: baseDir))
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
@@ -560,7 +591,7 @@ struct DiffOutcomeView: View {
 }
 
 private struct CollapsibleOutcomeSection: View {
-    let summary: String; let bodyMarkdown: String
+    let summary: String; let bodyMarkdown: String; var baseDir: String? = nil
     let onQuote: (String) -> Void; let onOpenLink: (String) -> Void
     @State private var open = false
     var body: some View {
@@ -574,7 +605,7 @@ private struct CollapsibleOutcomeSection: View {
             }.buttonStyle(HandPlain()).handCursor()
             if open {
                 Hair()
-                RichOutcomeView(markdown: bodyMarkdown, onQuote: onQuote, onOpenLink: onOpenLink)
+                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -657,6 +688,7 @@ private struct OutcomeImageCard: View {
 
 struct RichOutcomeView: View {
     let markdown: String
+    var baseDir: String? = nil
     let onQuote: (String) -> Void
     let onOpenLink: (String) -> Void
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
@@ -666,7 +698,7 @@ struct RichOutcomeView: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case let .document(doc):
-                    UnifiedMarkdownView(markdown: doc, onQuote: onQuote, onOpenLink: onOpenLink)
+                    UnifiedMarkdownView(markdown: doc, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case let .diff(patch):
                     DiffOutcomeView(diff: patch)
@@ -681,7 +713,7 @@ struct RichOutcomeView: View {
                         }
                     }
                 case let .collapsible(summary, body):
-                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, onQuote: onQuote, onOpenLink: onOpenLink)
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
                 }
             }
         }

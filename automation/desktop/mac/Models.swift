@@ -56,7 +56,7 @@ struct ChatEntry: Identifiable, Equatable {
         return "/api/tasks/\(originTask)/inputs/\(id)"
     }
 }
-struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String }
+struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String; var leadAgentId: Int = 0; var leadTaskId: Int = 0 }
 private func hiveTriggerLabel(_ raw: String) -> String {
     switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "pre_tool", "pretooluse", "before_edit": return "before edit"

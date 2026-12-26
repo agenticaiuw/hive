@@ -226,14 +226,15 @@ extension IdeStore {
         }
         if RichOutcomeParser.isImageLink(isBang: false, label: "", href: target) { ImageLightboxPanel.shared.openSource(target); return }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
-        if let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) { NSWorkspace.shared.open(srvURL); return }
-        if let fileURL = Self.localFileURL(for: target), FileManager.default.fileExists(atPath: fileURL.path) {
-            let ext = fileURL.pathExtension.lowercased()
-            let openDirectly: Set<String> = ["html", "htm", "png", "jpg", "jpeg", "webp", "gif", "svg", "pdf", "mp4", "mov", "m4a", "wav", "mp3", "md", "txt", "json"]
-            if openDirectly.contains(ext) { NSWorkspace.shared.open(fileURL) }
-            else { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+        if target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/app/"),
+           let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) {
+            NSWorkspace.shared.open(srvURL); return
+        }
+        if FileViewerTarget.parse(target) != nil {
+            FileViewerPanel.shared.open(target: target)
             return
         }
+        if let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) { NSWorkspace.shared.open(srvURL); return }
     }
     nonisolated static func serverFileURL(for target: String, base: String, token: String) -> URL? {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -834,12 +834,13 @@ impl Hive {
                 if task <= 0 { return Err("spawn_subagent requires an active parent task.".into()); }
                 let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
                 if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for spawn_subagent.".into()); }
+                super::model_routing::validate_subagent_runtime(self, task, a)?;
                 let grand_parent = self.db.get("select cast(coalesce(json_extract(pr.context,'$.parent_task_id'),0) as integer) as gp from tasks t join requests r on r.id=t.request_id left join tasks pt on pt.id=cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) left join requests pr on pr.id=pt.request_id where t.id=?", args!(task)).and_then(|r| r["gp"].as_i64()).unwrap_or(0);
                 if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
                 let active_kids = self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?", args!(task)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 if active_kids >= 6 { return Err("Max 6 concurrent active subagents per session; wait for one to finish first.".into()); }
                 let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"]});
-                for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+                for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 let started = self.start_direct_session(&req)?;
                 return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
@@ -1044,7 +1045,7 @@ impl Hive {
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
-                    resp["tip"] = json!(format!("You now have {open_indep} independent ready tasks — start ALL non-dependent tasks immediately in parallel via `spawn_subagent(title, prompt)` (disjoint edits, independent investigations, user questions, or parallel tracks; only serialize tasks sharing files, UI components, schemas, build/deploy outputs, or prerequisites via `depends_on`/`writes`/`reads`)."));
+                    resp["tip"] = json!(format!("You now have {open_indep} independent ready tasks — start ALL non-dependent tasks immediately in parallel via `spawn_subagent(title, prompt, provider, model, effort)` (disjoint edits, independent investigations, user questions, or parallel tracks; only serialize tasks sharing files, UI components, schemas, build/deploy outputs, or prerequisites via `depends_on`/`writes`/`reads`)."));
                 }
                 return Ok(json!(resp.to_string()));
             }
@@ -1462,13 +1463,6 @@ impl Hive {
         }
     }
 
-    fn inherit_origin_model(&self, req: &mut Value, origin_task: i64) {
-        if origin_task <= 0 { return; }
-        let Some(t) = self.db.get("select provider, model, effort from tasks where id=?", args!(origin_task)) else { return; };
-        let same_prov = s(&req["provider"]).trim().is_empty() || s(&req["provider"]).trim().eq_ignore_ascii_case(s(&t["provider"]).trim());
-        for k in ["provider", "model", "effort"] { if (k != "model" || same_prov) && s(&req[k]).trim().is_empty() && !s(&t[k]).is_empty() { req[k] = json!(s(&t[k])); } }
-    }
-
     pub(crate) fn launch_agent_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
         let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
         if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for launch_agent.".into()); }
@@ -1476,9 +1470,9 @@ impl Hive {
         for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
         if a["nodes"].as_array().is_some_and(|v| !v.is_empty()) { req["nodes"] = a["nodes"].clone(); }
         if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
-        self.inherit_origin_model(&mut req, origin_task);
+        super::model_routing::apply_origin_runtime(self, &mut req, origin_task);
         let started = self.start_direct_session(&req)?;
-        Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "url": format!("hive://task/{}", started["id"])}).to_string())
+        Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "url": format!("hive://task/{}", started["id"])}).to_string())
     }
 
     fn schedule_task_tool(self: &Arc<Self>, a: &Value, origin_task: i64) -> Result<String, String> {
@@ -1491,7 +1485,7 @@ impl Hive {
             return Err("Give a future run_at (ISO-8601 with timezone or +30m/+2h/+1d) or delay_minutes > 0.".into());
         }
         let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "run_at": a["run_at"], "delay_minutes": delay, "repeat_every_mins": a["repeat_every_mins"].as_i64().unwrap_or(0), "approved_draft": a["approved_draft"].as_bool().unwrap_or(false), "folder": s(&a["folder"]), "project": s(&a["project"]), "estimated_mins": a["estimated_mins"]});
-        self.inherit_origin_model(&mut req, origin_task);
+        super::model_routing::apply_origin_runtime(self, &mut req, origin_task);
         let started = self.start_direct_session(&req)?;
         Ok(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "run_at": started["run_at"], "delay_minutes": started["delay_minutes"], "repeat_every_mins": started["repeat_every_mins"]}).to_string())
     }

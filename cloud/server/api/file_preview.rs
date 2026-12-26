@@ -1,0 +1,841 @@
+//! Cross-device file preview API (`GET /api/file-preview`): safely resolves `/api/files/*`,
+//! Hive Server files, and connected desktop device files for the in-app Web/Mac viewer.
+use crate::{
+    args,
+    hive::Hive,
+    http::{Req, Res},
+};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAX_TEXT_PREVIEW_BYTES: usize = 1_500_000;
+const MAX_RAW_BYTES: u64 = 50 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedTarget {
+    path: String,
+    anchor: Option<String>,
+}
+
+enum ResolvedFile {
+    Local { disk_path: PathBuf, name: String, source: &'static str },
+    Remote { bytes: Vec<u8>, name: String, source: String },
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().map(String::from).unwrap_or_default()
+}
+
+pub(super) fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Reconstructs a redirect `Location` URL preserving all query params except `key`.
+pub(super) fn location_without_key(req: &Req) -> String {
+    let mut pairs: Vec<(&String, &String)> = req.query.iter().filter(|(k, _)| k.as_str() != "key").collect();
+    if pairs.is_empty() {
+        return req.path.clone();
+    }
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let qs = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{qs}", req.path)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_windows_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn split_anchor(input: &str, existing: &mut Option<String>) -> String {
+    if let Some((before, frag)) = input.split_once('#') {
+        let f = frag.trim();
+        if !f.is_empty() && existing.is_none() {
+            *existing = Some(f.to_string());
+        }
+        before.to_string()
+    } else {
+        input.to_string()
+    }
+}
+
+fn parse_target(raw: &str) -> Result<ParsedTarget, String> {
+    if raw.contains('\0') {
+        return Err("Invalid path.".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing path parameter.".into());
+    }
+    let mut anchor: Option<String> = None;
+    let mut work = split_anchor(trimmed, &mut anchor);
+
+    if work.len() >= 12 && work[..12].eq_ignore_ascii_case("hive://file?") {
+        let qs = &work[12..];
+        let val = qs
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("path="))
+            .unwrap_or("");
+        if val.is_empty() {
+            return Err("Missing path in hive://file URL.".into());
+        }
+        work = percent_decode(val);
+        work = split_anchor(&work, &mut anchor);
+    } else if work.len() >= 8 && work[..8].eq_ignore_ascii_case("hive:///") {
+        work = percent_decode(&work[7..]);
+        if let Some(rest) = work.strip_prefix("/~/") {
+            work = format!("~/{rest}");
+        }
+        work = split_anchor(&work, &mut anchor);
+    } else if work.len() >= 7 && work[..7].eq_ignore_ascii_case("file://") {
+        let mut rest = &work[7..];
+        if rest.len() >= 10 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' {
+            rest = &rest[9..];
+        }
+        work = percent_decode(rest);
+        if work.starts_with('/') && is_windows_drive_path(&work[1..]) {
+            work = work[1..].to_string();
+        }
+        work = split_anchor(&work, &mut anchor);
+    } else {
+        work = percent_decode(&work);
+        work = split_anchor(&work, &mut anchor);
+    }
+
+    let mut clean = work.trim().to_string();
+    if clean.starts_with("/api/files/") {
+        if let Some((before, _)) = clean.split_once('?') {
+            clean = before.to_string();
+        }
+    }
+    if clean.is_empty() || clean.contains('\0') || clean.contains('\r') || clean.contains('\n') {
+        return Err("Invalid path.".into());
+    }
+    if !(clean.starts_with("/api/files/") || clean.starts_with('/') || clean.starts_with("~/") || is_windows_drive_path(&clean)) {
+        return Err("Path must be absolute, ~/..., or /api/files/...".into());
+    }
+    Ok(ParsedTarget { path: clean, anchor })
+}
+
+fn lexically_normalize(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    let leading_slash = slash.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slash.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !leading_slash {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if leading_slash {
+        format!("/{}", parts.join("/"))
+    } else {
+        parts.join("/")
+    }
+}
+
+fn matches_blocked_rules(normalized: &str) -> bool {
+    let low = normalized.to_ascii_lowercase();
+    if low == "/proc" || low.starts_with("/proc/") || low == "/sys" || low.starts_with("/sys/") || low == "/dev" || low.starts_with("/dev/") {
+        return true;
+    }
+    if low.contains("/.ssh/id_")
+        || low.starts_with("~/.ssh/id_")
+        || low.contains("/.ssh/authorized_keys")
+        || low.starts_with("~/.ssh/authorized_keys")
+        || low.contains("hive-github")
+    {
+        return true;
+    }
+    if low == "/var/lib/hive/tokens" || low.starts_with("/var/lib/hive/tokens/") {
+        return true;
+    }
+    let fname = low.rsplit('/').next().unwrap_or("");
+    if matches!(
+        fname,
+        "hive.db" | "hive.db-wal" | "hive.db-shm" | "creds.json" | "phone-token" | "pair-code.json" | ".env" | ".env.local"
+    ) {
+        return true;
+    }
+    if fname.starts_with(".env.") && !matches!(fname, ".env.example" | ".env.sample" | ".env.template") {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_fs_path(path: &str) -> bool {
+    let raw_slash = path.replace('\\', "/");
+    let norm = lexically_normalize(&raw_slash);
+    matches_blocked_rules(&raw_slash) || matches_blocked_rules(&norm)
+}
+
+fn check_security(clean_path: &str) -> Result<(), (u16, &'static str)> {
+    if clean_path.contains('\0') {
+        return Err((400, "Invalid path."));
+    }
+    if let Some(rest) = clean_path.strip_prefix("/api/files/") {
+        if rest.is_empty() || rest.contains('\\') {
+            return Err((400, "Invalid /api/files path."));
+        }
+        let segs: Vec<&str> = rest.split('/').collect();
+        if segs.len() > 2 || segs.iter().any(|seg| seg.is_empty() || *seg == "." || *seg == ".." || seg.starts_with('.')) {
+            return Err((400, "Invalid /api/files path."));
+        }
+        return Ok(());
+    }
+    if is_blocked_fs_path(clean_path) {
+        return Err((403, "Access to this sensitive or restricted path is blocked."));
+    }
+    Ok(())
+}
+
+fn file_name_of(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file")
+        .to_string()
+}
+
+fn ext_of(name: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn classify_ext(ext: &str) -> Option<(&'static str, &'static str)> {
+    match ext {
+        "md" | "markdown" | "mdx" => Some(("markdown", "markdown")),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "heic" => Some(("image", "")),
+        "pdf" => Some(("pdf", "")),
+        "html" | "htm" => Some(("html", "html")),
+        "rs" => Some(("code", "rust")),
+        "swift" => Some(("code", "swift")),
+        "ts" => Some(("code", "typescript")),
+        "tsx" => Some(("code", "tsx")),
+        "js" | "mjs" | "cjs" => Some(("code", "javascript")),
+        "jsx" => Some(("code", "jsx")),
+        "svelte" => Some(("code", "svelte")),
+        "py" => Some(("code", "python")),
+        "sql" => Some(("code", "sql")),
+        "json" => Some(("code", "json")),
+        "toml" => Some(("code", "toml")),
+        "yaml" | "yml" => Some(("code", "yaml")),
+        "css" => Some(("code", "css")),
+        "scss" => Some(("code", "scss")),
+        "sh" | "zsh" | "bash" => Some(("code", "shell")),
+        "go" => Some(("code", "go")),
+        "java" => Some(("code", "java")),
+        "kt" => Some(("code", "kotlin")),
+        "c" | "h" => Some(("code", "c")),
+        "cpp" => Some(("code", "cpp")),
+        "xml" => Some(("code", "xml")),
+        "graphql" => Some(("code", "graphql")),
+        "csv" => Some(("code", "csv")),
+        "tsv" => Some(("code", "tsv")),
+        "txt" | "log" | "ini" | "cfg" | "conf" => Some(("text", "text")),
+        _ => None,
+    }
+}
+
+fn preview_mime(name: &str, bytes: &[u8]) -> &'static str {
+    match ext_of(name).as_str() {
+        "md" | "markdown" | "mdx" => "text/markdown; charset=utf-8",
+        "pdf" => "application/pdf",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "json" => "application/json",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "css" | "scss" => "text/css; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        ext if matches!(classify_ext(ext), Some(("code" | "text", _))) => "text/plain; charset=utf-8",
+        _ => {
+            let probe = &bytes[..bytes.len().min(4096)];
+            if !probe.contains(&0) && std::str::from_utf8(probe).is_ok() {
+                "text/plain; charset=utf-8"
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+fn sanitize_header_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\\' | '/'))
+        .collect();
+    if cleaned.trim().is_empty() {
+        "file".into()
+    } else {
+        cleaned
+    }
+}
+
+fn truncate_utf8_prefix(bytes: &[u8], cap: usize) -> (&[u8], bool) {
+    if bytes.len() <= cap {
+        return (bytes, false);
+    }
+    let mut end = cap;
+    let floor = cap.saturating_sub(4);
+    while end > floor && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    (&bytes[..end], true)
+}
+
+fn read_prefix_and_size(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut f = std::fs::File::open(path)?;
+    let total = f.metadata()?.len();
+    let to_read = (total as usize).min(max_bytes.saturating_add(4));
+    let mut buf = vec![0u8; to_read];
+    let mut filled = 0;
+    while filled < to_read {
+        let n = f.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    Ok((buf, total))
+}
+
+fn expand_local_path(clean_path: &str) -> PathBuf {
+    if let Some(rest) = clean_path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+    }
+    PathBuf::from(clean_path)
+}
+
+fn err_with_path(status: u16, msg: &str, path: &str) -> Res {
+    Res::new(status, "application/json", json!({ "error": msg, "path": path }).to_string())
+}
+
+fn resolve_file(hive: &Hive, clean_path: &str) -> Result<ResolvedFile, Res> {
+    if let Some(rest) = clean_path.strip_prefix("/api/files/") {
+        let fid = rest.rsplit('/').next().unwrap_or("");
+        let files_dir = hive.state.join("files");
+        let resolved = if let Some(id) = fid.parse::<i64>().ok().filter(|&n| n > 0) {
+            hive.db
+                .get("select name from files where id=?", args!(id))
+                .and_then(|row| {
+                    let fname = s(&row["name"]);
+                    if fname.is_empty() || fname.contains(['/', '\\']) || fname.contains("..") {
+                        return None;
+                    }
+                    let disk_path = files_dir.join(format!("{id}-{fname}"));
+                    disk_path.is_file().then_some((disk_path, fname))
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            let direct = files_dir.join(fid);
+            direct.is_file().then(|| (direct, fid.to_string()))
+        });
+
+        let Some((disk_path, name)) = resolved else {
+            return Err(err_with_path(404, "File not found on Hive server or connected devices.", clean_path));
+        };
+        if let (Ok(canon_dir), Ok(canon_file)) = (std::fs::canonicalize(&files_dir), std::fs::canonicalize(&disk_path)) {
+            if !canon_file.starts_with(&canon_dir) || is_blocked_fs_path(&canon_file.to_string_lossy()) {
+                return Err(err_with_path(403, "Access to this sensitive or restricted path is blocked.", clean_path));
+            }
+        }
+        return Ok(ResolvedFile::Local { disk_path, name, source: "files" });
+    }
+
+    let local_path = expand_local_path(clean_path);
+    if local_path.exists() {
+        if let Ok(canon) = std::fs::canonicalize(&local_path) {
+            if is_blocked_fs_path(&canon.to_string_lossy()) {
+                return Err(err_with_path(403, "Access to this sensitive or restricted path is blocked.", clean_path));
+            }
+        }
+        if local_path.is_file() {
+            return Ok(ResolvedFile::Local {
+                disk_path: local_path,
+                name: file_name_of(clean_path),
+                source: "server",
+            });
+        }
+    }
+
+    let target_kind = if is_windows_drive_path(clean_path) {
+        "windows"
+    } else {
+        "mac"
+    };
+    let nodes = hive.db.all(
+        "select id, kind, coalesce(display_name, name) as name, seen, tools from nodes order by seen desc",
+        &[],
+    );
+    if let Some(node) = nodes
+        .iter()
+        .find(|n| crate::hive::node_online(n) && s(&n["kind"]).eq_ignore_ascii_case(target_kind))
+    {
+        let kind = s(&node["kind"]).to_ascii_lowercase();
+        let tool = format!("{kind}_get_file");
+        if let Ok(res) = hive.call_node(node, &tool, &json!({ "path": clean_path }), 0, 8) {
+            if res["error"].is_null() {
+                if let Some(bytes) = res["data"].as_str().and_then(hive_protocol::b64::decode) {
+                    let name = res["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| file_name_of(clean_path));
+                    return Ok(ResolvedFile::Remote { bytes, name, source: kind });
+                }
+            }
+        }
+    }
+
+    Err(err_with_path(404, "File not found on Hive server or connected devices.", clean_path))
+}
+
+pub fn handle(hive: &Hive, req: &Req) -> Res {
+    let parsed = match parse_target(req.q("path")) {
+        Ok(p) => p,
+        Err(e) => return Res::err(400, &e),
+    };
+    if let Err((status, msg)) = check_security(&parsed.path) {
+        return err_with_path(status, msg, &parsed.path);
+    }
+    let resolved = match resolve_file(hive, &parsed.path) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+
+    let want_raw = matches!(req.q("raw"), "1" | "true");
+    let want_download = matches!(req.q("download"), "1" | "true");
+
+    if want_raw {
+        let (bytes, name) = match resolved {
+            ResolvedFile::Local { disk_path, name, .. } => {
+                let len = match std::fs::metadata(&disk_path) {
+                    Ok(m) => m.len(),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                };
+                if len > MAX_RAW_BYTES {
+                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &parsed.path);
+                }
+                match std::fs::read(&disk_path) {
+                    Ok(b) => (b, name),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                }
+            }
+            ResolvedFile::Remote { bytes, name, .. } => {
+                if bytes.len() as u64 > MAX_RAW_BYTES {
+                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &parsed.path);
+                }
+                (bytes, name)
+            }
+        };
+        let ctype = preview_mime(&name, &bytes);
+        let safe_name = sanitize_header_filename(&name);
+        let disp = format!("{}; filename=\"{safe_name}\"", if want_download { "attachment" } else { "inline" });
+        return Res::new(200, ctype, bytes)
+            .header("Content-Disposition", &disp)
+            .header("X-Content-Type-Options", "nosniff");
+    }
+
+    let (name, source) = match &resolved {
+        ResolvedFile::Local { name, source, .. } => (name.clone(), (*source).to_string()),
+        ResolvedFile::Remote { name, source, .. } => (name.clone(), source.clone()),
+    };
+    let ext = ext_of(&name);
+    let known = classify_ext(&ext);
+
+    let (byte_len, kind, language, content, truncated) = match known {
+        Some((k @ ("image" | "pdf"), lang)) => {
+            let len = match resolved {
+                ResolvedFile::Local { disk_path, .. } => match std::fs::metadata(&disk_path) {
+                    Ok(m) => m.len(),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                },
+                ResolvedFile::Remote { bytes, .. } => bytes.len() as u64,
+            };
+            (len, k, lang, None, false)
+        }
+        Some((k, lang)) => {
+            let (prefix_buf, total_len) = match resolved {
+                ResolvedFile::Local { disk_path, .. } => match read_prefix_and_size(&disk_path, MAX_TEXT_PREVIEW_BYTES) {
+                    Ok(v) => v,
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                },
+                ResolvedFile::Remote { bytes, .. } => {
+                    let len = bytes.len() as u64;
+                    (bytes, len)
+                }
+            };
+            let (slice, sliced) = truncate_utf8_prefix(&prefix_buf, MAX_TEXT_PREVIEW_BYTES);
+            let text = String::from_utf8_lossy(slice).into_owned();
+            let trunc = sliced || total_len > slice.len() as u64;
+            (total_len, k, lang, Some(text), trunc)
+        }
+        None => {
+            let (prefix_buf, total_len) = match resolved {
+                ResolvedFile::Local { disk_path, .. } => match read_prefix_and_size(&disk_path, MAX_TEXT_PREVIEW_BYTES) {
+                    Ok(v) => v,
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                },
+                ResolvedFile::Remote { bytes, .. } => {
+                    let len = bytes.len() as u64;
+                    (bytes, len)
+                }
+            };
+            let (slice, sliced) = truncate_utf8_prefix(&prefix_buf, MAX_TEXT_PREVIEW_BYTES);
+            if !slice.contains(&0) {
+                if let Ok(s_utf8) = std::str::from_utf8(slice) {
+                    let trunc = sliced || total_len > slice.len() as u64;
+                    (total_len, "text", "text", Some(s_utf8.to_string()), trunc)
+                } else {
+                    (total_len, "binary", "", None, false)
+                }
+            } else {
+                (total_len, "binary", "", None, false)
+            }
+        }
+    };
+
+    let raw_url = format!("/api/file-preview?path={}&raw=1", url_encode(&parsed.path));
+    Res::json(&json!({
+        "ok": true,
+        "path": parsed.path,
+        "name": name,
+        "ext": ext,
+        "size": byte_len,
+        "source": source,
+        "kind": kind,
+        "language": language,
+        "anchor": parsed.anchor,
+        "content": content,
+        "truncated": truncated,
+        "raw_url": raw_url,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{handle as api_handle, new_token};
+    use std::sync::Arc;
+
+    fn test_hive(tag: &str) -> (Arc<Hive>, PathBuf) {
+        let state = std::env::temp_dir().join(format!("hive-fp-{tag}-{}-{}", std::process::id(), crate::api::random(4)));
+        std::fs::create_dir_all(&state).unwrap();
+        let db = crate::db::Db::open(":memory:");
+        let hive = Hive::new(
+            db,
+            state.clone(),
+            None,
+            crate::hive::Engine::Codex { cmd: String::new(), env: vec![] },
+            "test".into(),
+            "http://127.0.0.1:8790".into(),
+        );
+        (hive, state)
+    }
+
+    fn make_req(path: &str, query: &[(&str, &str)], headers: &[(&str, &str)]) -> Req {
+        Req {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: vec![],
+            peer: "127.0.0.1".into(),
+        }
+    }
+
+    #[test]
+    fn parse_target_strips_schemes_decodes_and_extracts_anchor() {
+        assert_eq!(
+            parse_target("file:///var/lib/hive/work/1891/design/GUIDE.md#L10-L20").unwrap(),
+            ParsedTarget { path: "/var/lib/hive/work/1891/design/GUIDE.md".into(), anchor: Some("L10-L20".into()) }
+        );
+        assert_eq!(
+            parse_target("file://localhost/Users/you/my%20doc.md#overview").unwrap(),
+            ParsedTarget { path: "/Users/you/my doc.md".into(), anchor: Some("overview".into()) }
+        );
+        assert_eq!(
+            parse_target("hive:///Users/you/my%20shot%20(1).png").unwrap(),
+            ParsedTarget { path: "/Users/you/my shot (1).png".into(), anchor: None }
+        );
+        assert_eq!(
+            parse_target("hive://file?path=%2FUsers%2Fyou%2Fnotes%20c%2B%2B.md%23L42&open=1").unwrap(),
+            ParsedTarget { path: "/Users/you/notes c++.md".into(), anchor: Some("L42".into()) }
+        );
+        assert_eq!(
+            parse_target("/api/files/9003#page=2").unwrap(),
+            ParsedTarget { path: "/api/files/9003".into(), anchor: Some("page=2".into()) }
+        );
+        assert!(parse_target("").is_err());
+        assert!(parse_target("relative/path.md").is_err());
+        assert!(parse_target("/tmp/bad\0file.txt").is_err());
+        assert!(parse_target("/tmp/bad%00file.txt").is_err());
+    }
+
+    #[test]
+    fn security_blocks_sensitive_and_traversal_paths() {
+        for blocked in [
+            "/var/lib/hive/hive.db",
+            "/var/lib/hive/hive.db-wal",
+            "/var/lib/hive/hive.db-shm",
+            "/var/lib/hive/work/../hive.db",
+            "/Users/you/.ssh/id_ed25519",
+            "/Users/you/.ssh/id_rsa",
+            "/Users/you/.ssh/authorized_keys",
+            "/root/.ssh/hive-github",
+            "/var/lib/hive/creds.json",
+            "/var/lib/hive/tokens/session.json",
+            "/opt/project/.env",
+            "/opt/project/.env.local",
+            "/proc/self/environ",
+            "/sys/kernel/notes",
+            "/dev/null",
+        ] {
+            assert!(matches!(check_security(blocked), Err((403, _))), "expected 403 for {blocked}");
+        }
+        assert!(matches!(check_security("/api/files/../hive.db"), Err((400, _))));
+        assert!(matches!(check_security("/api/files/.hidden"), Err((400, _))));
+        assert!(check_security("/var/lib/hive/work/1891/GUIDE.md").is_ok());
+        assert!(check_security("/opt/project/.env.example").is_ok());
+        assert!(check_security("/api/files/42").is_ok());
+    }
+
+    #[test]
+    fn preview_local_markdown_code_binary_raw_and_key_auth() {
+        let (hive, state) = test_hive("local");
+        let tok = new_token(&hive, "test");
+        let auth = format!("Bearer {tok}");
+
+        let md_path = state.join("GUIDE.md");
+        std::fs::write(&md_path, "# Hello\n\nSee [schema](schema.sql).\n").unwrap();
+        let sql_path = state.join("schema.sql");
+        std::fs::write(&sql_path, "SELECT 1;\n").unwrap();
+        let bin_path = state.join("blob.dat");
+        std::fs::write(&bin_path, [0x00u8, 0xFF, 0x80, 0xFE, 0x00]).unwrap();
+        let utf8_no_ext = state.join("README");
+        std::fs::write(&utf8_no_ext, "Plain text without extension.\n").unwrap();
+
+        // Markdown via file:// with anchor
+        let md_arg = format!("file://{}#L1-L3", md_path.to_string_lossy());
+        let res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_arg)], &[("authorization", &auth)]));
+        assert_eq!(res.status, 200);
+        let j: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["kind"], "markdown");
+        assert_eq!(j["language"], "markdown");
+        assert_eq!(j["source"], "server");
+        assert_eq!(j["name"], "GUIDE.md");
+        assert_eq!(j["ext"], "md");
+        assert_eq!(j["anchor"], "L1-L3");
+        assert_eq!(j["truncated"], false);
+        assert!(j["content"].as_str().unwrap().contains("# Hello"));
+        assert!(j["raw_url"].as_str().unwrap().starts_with("/api/file-preview?path="));
+
+        // Raw streaming + Content-Type + inline/download disposition
+        let md_s = md_path.to_string_lossy().to_string();
+        let raw_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s), ("raw", "1")], &[("authorization", &auth)]));
+        assert_eq!(raw_res.status, 200);
+        assert_eq!(raw_res.ctype, "text/markdown; charset=utf-8");
+        assert!(raw_res.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "inline; filename=\"GUIDE.md\""));
+        assert_eq!(String::from_utf8_lossy(&raw_res.body), "# Hello\n\nSee [schema](schema.sql).\n");
+
+        let dl_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s), ("raw", "1"), ("download", "1")], &[("authorization", &auth)]));
+        assert_eq!(dl_res.status, 200);
+        assert!(dl_res.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"GUIDE.md\""));
+
+        // ?key= auth trades for HttpOnly cookie and preserves path + raw query params
+        let key_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s), ("raw", "1"), ("key", &tok)], &[]));
+        assert_eq!(key_res.status, 302);
+        let loc = key_res.headers.iter().find(|(k, _)| k == "Location").map(|(_, v)| v.as_str()).unwrap_or("");
+        assert!(loc.starts_with("/api/file-preview?") && loc.contains("raw=1") && loc.contains("path=") && !loc.contains("key="));
+        assert!(key_res.headers.iter().any(|(k, v)| k == "Set-Cookie" && v.contains("HttpOnly")));
+
+        // Code classification
+        let sql_s = sql_path.to_string_lossy().to_string();
+        let sql_j: Value = serde_json::from_slice(&api_handle(&hive, make_req("/api/file-preview", &[("path", &sql_s)], &[("authorization", &auth)])).body).unwrap();
+        assert_eq!((sql_j["kind"].as_str(), sql_j["language"].as_str()), (Some("code"), Some("sql")));
+
+        // Binary vs extensionless UTF-8 text classification
+        let bin_s = bin_path.to_string_lossy().to_string();
+        let bin_j: Value = serde_json::from_slice(&api_handle(&hive, make_req("/api/file-preview", &[("path", &bin_s)], &[("authorization", &auth)])).body).unwrap();
+        assert_eq!(bin_j["kind"], "binary");
+        assert!(bin_j["content"].is_null());
+
+        let txt_s = utf8_no_ext.to_string_lossy().to_string();
+        let txt_j: Value = serde_json::from_slice(&api_handle(&hive, make_req("/api/file-preview", &[("path", &txt_s)], &[("authorization", &auth)])).body).unwrap();
+        assert_eq!(txt_j["kind"], "text");
+        assert_eq!(txt_j["content"], "Plain text without extension.\n");
+
+        // 404 for missing file
+        let miss = api_handle(&hive, make_req("/api/file-preview", &[("path", "/tmp/definitely-does-not-exist-hive-fp.md")], &[("authorization", &auth)]));
+        assert_eq!(miss.status, 404);
+        let miss_j: Value = serde_json::from_slice(&miss.body).unwrap();
+        assert_eq!(miss_j["path"], "/tmp/definitely-does-not-exist-hive-fp.md");
+        assert!(miss_j["error"].as_str().unwrap().contains("File not found"));
+
+        // 403 for blocked sensitive paths via HTTP handler
+        for secret in ["/var/lib/hive/hive.db", "/Users/you/.ssh/id_ed25519", "/opt/app/.env"] {
+            let blocked = api_handle(&hive, make_req("/api/file-preview", &[("path", secret)], &[("authorization", &auth)]));
+            assert_eq!(blocked.status, 403, "expected 403 for {secret}");
+        }
+
+        // Unauthenticated rejected
+        assert_eq!(api_handle(&hive, make_req("/api/file-preview", &[("path", &md_s)], &[])).status, 401);
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn preview_resolves_api_files_by_id_and_direct_filename() {
+        let (hive, state) = test_hive("api-files");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let saved = hive.save_file("report.md", b"# Saved Report\n", "dashboard");
+        assert!(saved.is_file());
+        let fid = hive.db.get("select id from files order by id desc limit 1", &[]).unwrap()["id"].as_i64().unwrap();
+
+        let api_path = format!("/api/files/{fid}");
+        let res = api_handle(&hive, make_req("/api/file-preview", &[("path", &api_path)], &[("authorization", &auth)]));
+        assert_eq!(res.status, 200);
+        let j: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(j["source"], "files");
+        assert_eq!(j["name"], "report.md");
+        assert_eq!(j["kind"], "markdown");
+        assert_eq!(j["content"], "# Saved Report\n");
+
+        // Direct filename in files dir
+        let direct_name = "direct-note.txt";
+        std::fs::write(state.join("files").join(direct_name), b"Direct note body").unwrap();
+        let direct_res = api_handle(&hive, make_req("/api/file-preview", &[("path", &format!("/api/files/{direct_name}"))], &[("authorization", &auth)]));
+        assert_eq!(direct_res.status, 200);
+        let dj: Value = serde_json::from_slice(&direct_res.body).unwrap();
+        assert_eq!(dj["source"], "files");
+        assert_eq!(dj["kind"], "text");
+        assert_eq!(dj["content"], "Direct note body");
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn preview_truncates_large_utf8_files_cleanly_at_char_boundary() {
+        let (hive, state) = test_hive("trunc");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let big_path = state.join("big.txt");
+        let unit = "é"; // 2-byte UTF-8 char
+        let content = unit.repeat((MAX_TEXT_PREVIEW_BYTES / 2) + 50);
+        std::fs::write(&big_path, content.as_bytes()).unwrap();
+        let big_s = big_path.to_string_lossy().to_string();
+
+        let res = api_handle(&hive, make_req("/api/file-preview", &[("path", &big_s)], &[("authorization", &auth)]));
+        assert_eq!(res.status, 200);
+        let j: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(j["kind"], "text");
+        assert_eq!(j["truncated"], true);
+        assert!(j["size"].as_u64().unwrap() > MAX_TEXT_PREVIEW_BYTES as u64);
+        let got = j["content"].as_str().unwrap();
+        assert!(got.len() <= MAX_TEXT_PREVIEW_BYTES);
+        assert!(!got.contains('\u{FFFD}'));
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn preview_falls_back_to_online_mac_node_when_missing_on_server() {
+        let (hive, state) = test_hive("remote-mac");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        hive.db.run(
+            "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values('mac-1','mac','Test Mac','','[]',?,'1','{}')",
+            args!(crate::db::now()),
+        );
+        let h_bg = hive.clone();
+        let responder = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(c) = h_bg.db.get("select id, tool, args from calls where node='mac-1' and status='queued' order by id limit 1", &[]) {
+                    assert_eq!(s(&c["tool"]), "mac_get_file");
+                    let payload = json!({ "data": hive_protocol::b64::encode(b"# From Mac\n"), "name": "notes.md" });
+                    h_bg.db.run("update calls set status='done', result=? where id=?", args!(payload.to_string(), c["id"].clone()));
+                    h_bg.bump();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        let res = api_handle(
+            &hive,
+            make_req("/api/file-preview", &[("path", "/Users/you/Desktop/notes.md")], &[("authorization", &auth)]),
+        );
+        responder.join().unwrap();
+        assert_eq!(res.status, 200);
+        let j: Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(j["source"], "mac");
+        assert_eq!(j["kind"], "markdown");
+        assert_eq!(j["name"], "notes.md");
+        assert_eq!(j["content"], "# From Mac\n");
+
+        std::fs::remove_dir_all(state).ok();
+    }
+}

@@ -3,6 +3,7 @@
 mod gates;
 pub mod model_routing;
 pub mod planner;
+pub mod project_lead;
 pub mod session_naming;
 pub mod router;
 pub mod runner;
@@ -112,7 +113,7 @@ pub fn strip_effort_suffix(model: &str) -> &str {
         .find_map(|s| model.strip_suffix(s))
         .unwrap_or(model)
 }
-pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model }
+pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model && model_routing::extract_inline_effort(model).is_none() }
 
 fn discover_agy_models(cmd: &mut Command) -> Vec<String> {
     cmd.arg("models").env("BROWSER", "/usr/bin/false")
@@ -292,10 +293,11 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
     };
     let prov = Hive::engine_id(eng);
     if matches!(eng, Engine::Antigravity { .. }) {
-        if matches!(raw_eff, "" | "default") && !agy_needs_effort_flag(requested) {
-            let eff = agy_effort(requested, &effort);
+        let inline_eff = model_routing::extract_inline_effort(requested);
+        if matches!(raw_eff, "" | "default") && (!agy_needs_effort_flag(requested) || inline_eff.is_some()) {
+            let eff = inline_eff.map(str::to_string).unwrap_or_else(|| agy_effort(requested, &effort));
             let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &eff).unwrap_or_else(|| requested.to_string());
-            let actual = agy_effort(&resolved, &eff);
+            let actual = model_routing::extract_inline_effort(&resolved).map(str::to_string).unwrap_or_else(|| agy_effort(&resolved, &eff));
             return Ok((resolved, actual));
         }
         let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &effort)

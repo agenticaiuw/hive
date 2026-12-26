@@ -224,7 +224,7 @@ fn harness_label(task: &Value) -> String {
 
 fn session_task_ids(hive: &Hive, task_id: i64, aid: i64) -> Vec<i64> {
     if aid <= 0 { return vec![task_id]; }
-    let mut ids: Vec<i64> = hive.db.all("select id from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id asc", args!(aid)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
+    let mut ids: Vec<i64> = hive.db.all("select id from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status!='dropped' order by id asc", args!(aid)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
     if !ids.contains(&task_id) { ids.push(task_id); }
     ids
 }
@@ -237,13 +237,13 @@ fn is_subagent_row(r: &Value) -> bool {
 }
 
 fn board_queue(hive: &Hive) -> Vec<Value> {
-    let rows = hive.db.all(r#"select t.id, t.title, t.project, t.agent_id,
+    let rows = hive.db.all(r#"select t.id, t.title, t.project, t.agent_id, coalesce(t.assignee,'agent') as assignee,
         case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,
         coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.checked_at,0) as checked_at,
         coalesce(t.checked_log_id,0) as checked_log_id, t.updated,
         coalesce((select max(ml.id) from log ml where ml.task_id=t.id and ml.who in ('agent','progress','done','needs you','subagent','handoff') and ml.text not like '%{"%'), 0) as latest_ml
         from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id
-        where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and t.title not like 'Index My Life (Incremental%'
+        where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and t.title not like 'Index My Life (Incremental%'
         and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=0
         and coalesce(json_extract(r.context,'$.handoff_from'),'')=''
         and coalesce(a.role,'')!='subagent' and coalesce(t.mode,'worker')!='subagent'
@@ -252,6 +252,7 @@ fn board_queue(hive: &Hive) -> Vec<Value> {
     let prio = |st: &str| match st { "needs" => 0, "working" | "open" | "queued" | "waiting_on" => 1, "done" => 2, _ => 3 };
     let mut by_sess: HashMap<String, (Value, i64, i64, i64)> = HashMap::new();
     for r in rows {
+        if crate::hive::project_lead::is_secondary_project_task(hive, &r) { continue; }
         let aid = r["agent_id"].as_i64().unwrap_or(0);
         let key = if aid > 0 { format!("a:{aid}") } else { format!("t:{}", r["id"].as_i64().unwrap_or(0)) };
         let (ca, cl, ml) = (r["checked_at"].as_i64().unwrap_or(0), r["checked_log_id"].as_i64().unwrap_or(0), r["latest_ml"].as_i64().unwrap_or(0));
@@ -499,10 +500,10 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
 /// Build the delta-first Catch-Up snapshot for a session: waiting blockers, done since `checked_log_id`,
 /// live custom Workspace detection, deterministic proof + edit-staleness detection, and collapsed earlier context.
 pub fn catchup_snapshot(hive: &Hive, task_id: i64) -> Result<Value, String> {
-    let Some(task) = hive.db.get("select t.*, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.session_title,'') as agent_session_title, case when t.agent_id>0 then (select count(*) from tasks tc where tc.agent_id=t.agent_id and tc.status!='dropped') else 1 end as agent_task_count, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(t.checked_at,0) as checked_at, coalesce(t.checked_log_id,0) as checked_log_id, coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.needs_is_error,0) as needs_is_error, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, case when t.status='working' and a.status='idle' then 'idle' else t.status end as eff_status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id)) else { return Err("No such task.".into()); };
-    let is_subagent = is_subagent_row(&task);
+    let Some(task) = hive.db.get("select t.*, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.assignee,'agent')!='owner' and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.session_title,'') as agent_session_title, case when t.agent_id>0 then (select count(*) from tasks tc where tc.agent_id=t.agent_id and tc.status!='dropped' and coalesce(tc.assignee,'agent')!='owner') else case when coalesce(t.assignee,'agent')='owner' then 0 else 1 end end as agent_task_count, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(t.checked_at,0) as checked_at, coalesce(t.checked_log_id,0) as checked_log_id, coalesce(t.reviewed_at,0) as reviewed_at, coalesce(t.needs_is_error,0) as needs_is_error, case when length(coalesce(t.view_html,''))>0 or t.status='done' then 1 else 0 end as has_view, case when t.status='working' and a.status='idle' then 'idle' else t.status end as eff_status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id)) else { return Err("No such task.".into()); };
+    let is_subagent = is_subagent_row(&task) || crate::hive::project_lead::is_secondary_project_task(hive, &task);
     let (aid, st) = (task["agent_id"].as_i64().unwrap_or(0), s(&task["eff_status"]));
-    let siblings = if aid > 0 { hive.db.all("select id, title, quote, status, outcome, progress, why, need, at, updated, coalesce(checked_at,0) as checked_at, coalesce(checked_log_id,0) as checked_log_id, coalesce(reviewed_at,0) as reviewed_at from tasks where agent_id=? and coalesce(quote,'')!='Imported session' and status!='dropped' order by id desc limit 40", args!(aid)) } else { vec![task.clone()] };
+    let siblings = if aid > 0 { hive.db.all("select id, title, quote, status, outcome, progress, why, need, at, updated, coalesce(checked_at,0) as checked_at, coalesce(checked_log_id,0) as checked_log_id, coalesce(reviewed_at,0) as reviewed_at from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status!='dropped' order by id desc limit 40", args!(aid)) } else { vec![task.clone()] };
     let tids = session_task_ids(hive, task_id, aid);
     let in_clause = tids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let watermark_at = siblings.iter().map(|r| r["checked_at"].as_i64().unwrap_or(0)).max().unwrap_or(0).max(task["checked_at"].as_i64().unwrap_or(0));
