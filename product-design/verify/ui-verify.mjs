@@ -70,7 +70,7 @@ const now = Date.now();
 const FIXTURE_TASKS = [
   { id: 100, request_id: 10, title: 'Verification Session', session_title: 'Verification Session', status: 'working', mode: 'direct', agent_id: 1, updated: now - 1000, has_view: false },
   { id: 101, request_id: 10, title: 'Initial task', status: 'done', agent_id: 1, updated: now - 60000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 101, outcome_complete: true, outcome: 'First completed outcome.' },
-  { id: 102, request_id: 10, title: 'Follow-up task', status: 'done', agent_id: 1, updated: now - 20000, reviewed_at: 0, follows_up_id: 101, thread_root_id: 101, outcome_complete: false, outcome: 'Follow-up outcome verified.' },
+  { id: 102, request_id: 10, title: 'Follow-up task', status: 'done', agent_id: 1, updated: now - 20000, reviewed_at: 0, follows_up_id: 101, thread_root_id: 101, outcome_complete: true, outcome: 'Follow-up outcome verified.\n\n![Verified preview](/api/files/501)' },
   { id: 103, request_id: 10, title: 'Active follow-on work', status: 'working', agent_id: 1, updated: now - 5000, reviewed_at: 0, follows_up_id: 0, thread_root_id: 103, outcome: '' },
   { id: 104, request_id: 11, title: 'Review release checklist', assignee: 'owner', status: 'working', estimated_mins: 30, started_at: now - 600000, updated: now - 3000 },
   { id: 105, request_id: 12, title: 'Staging rollout', session_title: 'Staging rollout', project: 'demo-app', status: 'needs', agent_id: 2, need: 'Choose rollout strategy', clarify: { question: 'Choose rollout strategy', options: [{ label: 'Canary 10%', recommended: true }, { label: 'Full rollout' }] }, updated: now - 4000 },
@@ -101,6 +101,7 @@ const server = http.createServer((req, res) => {
     return res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>${raw}</body></html>`);
   }
   if (p === '/inter.woff2' || p === '/icon.png') return sendFile(path.join(PD, p.slice(1)));
+  if (p === '/api/files/501') return sendFile(path.join(PD, 'icon.png'));
   const f = path.join(WEB, p.replace(/^\//, ''));
   if (!p.startsWith('/api/') && fs.existsSync(f) && fs.statSync(f).isFile()) return sendFile(f);
   const j = o => { res.writeHead(200, { 'Content-Type': MIME['.json'] }); res.end(JSON.stringify(o)); };
@@ -113,9 +114,26 @@ const server = http.createServer((req, res) => {
     '/api/tasks/102/outcome': { ...FIXTURE_TASKS[2], thread_chain: [FIXTURE_TASKS[1], FIXTURE_TASKS[2]], follow_ups: [], controls: [],
       recalled: [{ kind: 'rule', id: 1, title: 'Use Inter and obsidian palette', changed_to: 'Applied obsidian blue tokens', source: 'influence' }],
       steps: [{ id: 1, at: now - 15000, who: 'files', text: JSON.stringify({ path: '/opt/hive/cloud/rules/mod.rs', kind: 'edit', added: 10, removed: 4 }) }] },
+    '/api/tasks/106': {
+      log: [
+        { id: 1, at: now - 9000, task_id: 106, who: 'owner', text: 'Check the release preview.\n\nAttachment: /files/501-preview.png' },
+        { id: 2, at: now - 6000, task_id: 106, who: 'agent', text: 'Verified dark contrast across all routes.' },
+      ],
+      subagents: [
+        { id: 'sub-run-1', name: 'UI Auditor', status: 'working', activity: 'Checking contrast tokens', updated: now - 2000 },
+        { id: 'sub-done-1', name: 'Test Runner', status: 'done', summary: 'All 42 tests passed', updated: now - 5000 },
+      ],
+    },
+    '/api/tasks/106/subagent/sub-run-1': {
+      subagent: { id: 'sub-run-1', name: 'UI Auditor', status: 'working' },
+      log: [
+        { id: 1, who: 'owner', text: 'Audit dark palette' },
+        { id: 2, who: 'agent', text: 'Contrast verified across all surfaces.' },
+      ],
+    },
   };
   if (p in API) return j(API[p]);
-  if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100') return j({ log: [] });
+  if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100' || /^\/api\/tasks\/\d+$/.test(p)) return j({ log: [], subagents: [] });
   if (/^\/api\/(?:tasks\/\d+\/(?:review|clarify)|sessions\/\d+\/transfer)$/.test(p)) return j({ ok: true, command: 'claude --resume demo' });
   res.writeHead(404); res.end('not found');
 });
@@ -257,6 +275,7 @@ try {
   const ROUTES = [
     { id: 'home', url: `${base}/`, ready: '#v5-home-composer', shot: 'web-calm-rail-v5-live.png' },
     { id: 'project', url: `${base}/#project/demo-app`, ready: '#v5-proj-q' },
+    { id: 'agent', url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}`, ready: '#v5-session-composer' },
     { id: 'task', url: `${base}/#task=106`, ready: '#structured-review', shot: 'web-structured-review-live.png' },
     { id: 'task-outcome', url: `${base}/#task=102`, ready: '.task-ws' },
     { id: 'catchup', url: `${base}/catchup.html`, ready: '.cu-wait' },
@@ -305,6 +324,58 @@ try {
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
   }
+  // Interactive verification: image lightbox zoom/pan/backdrop-close, task composer removal, and agent subagent/logs flow.
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
+  await cdp('Page.navigate', { url: `${base}/#task=102` });
+  await waitReady('.ev-shot');
+  const lbRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
+    const noReply = !document.querySelector('#v5-task-reply'), noSessBtn = !document.querySelector('[data-v5-sesstasks]');
+    document.querySelector('.ev-shot')?.click();
+    await new Promise(r => setTimeout(r, 150));
+    const opened = window.__hiveLightboxState?.();
+    document.querySelector('#lb-in')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const zoomed = window.__hiveLightboxState?.();
+    const pctText = document.querySelector('#lb-pct')?.textContent || '';
+    document.querySelector('#lb-native')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const nativeSt = window.__hiveLightboxState?.();
+    document.querySelector('#lb-pct')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const resetSt = window.__hiveLightboxState?.();
+    document.querySelector('#lb-stage')?.click();
+    await new Promise(r => setTimeout(r, 80));
+    const closed = window.__hiveLightboxState?.();
+    return { noReply, noSessBtn, opened, zoomed, pctText, nativeSt, resetSt, closed };
+  })()` })).result?.value;
+  if (!lbRes?.noReply) failures.push('interactive: #task=102 must not render #v5-task-reply');
+  if (!lbRes?.noSessBtn) failures.push('interactive: #task=102 must not render data-v5-sesstasks');
+  if (!lbRes?.opened?.open) failures.push('interactive: clicking .ev-shot did not open #img-lightbox');
+  if (!(lbRes?.zoomed?.zoom > 1.2) || !lbRes?.pctText?.includes('%')) failures.push(`interactive: lightbox zoom-in failed (${JSON.stringify(lbRes?.zoomed)}, ${lbRes?.pctText})`);
+  if (!(lbRes?.nativeSt?.zoom >= 2)) failures.push(`interactive: lightbox 1:1 native zoom failed (${JSON.stringify(lbRes?.nativeSt)})`);
+  if (!(lbRes?.resetSt?.zoom === 1)) failures.push(`interactive: lightbox reset to Fit failed (${JSON.stringify(lbRes?.resetSt)})`);
+  if (lbRes?.closed?.open) failures.push('interactive: clicking lightbox backdrop did not close #img-lightbox');
+
+  await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}` });
+  await waitReady('[data-v5-sub-id="sub-run-1"]');
+  const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
+    const hasSubTab = Boolean(document.querySelector('[data-v5-atab-sess="subagents"]'));
+    document.querySelector('[data-v5-sub-id="sub-run-1"]')?.click();
+    await new Promise(r => setTimeout(r, 250));
+    const subText = document.querySelector('#v5-main')?.innerText || '';
+    document.querySelector('[data-v5-atab-sess="logs"]')?.click();
+    await new Promise(r => setTimeout(r, 250));
+    const imgChip = document.querySelector('.v5-logs-wrap .attachment-img');
+    const chipLabel = imgChip?.textContent || '';
+    imgChip?.click();
+    await new Promise(r => setTimeout(r, 120));
+    const chipOpened = Boolean(window.__hiveLightboxState?.()?.open);
+    document.querySelector('#lb-stage')?.click();
+    return { hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified'), chipLabel, chipOpened };
+  })()` })).result?.value;
+  if (!agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent subagent transcript failed (${JSON.stringify(agRes)})`);
+  if (agRes?.chipLabel !== 'Image 1' || !agRes?.chipOpened) failures.push(`interactive: agent Logs Image 1 chip lightbox failed (${JSON.stringify(agRes)})`);
+
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);
 } finally {
@@ -313,4 +384,4 @@ try {
   server.close();
 }
 if (failures.length) { console.error('ui-verify FAILED:\n- ' + failures.join('\n- ')); process.exit(1); }
-console.log(`ui-verify PASSED (Home, Task Detail, Catchup × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);
+console.log(`ui-verify PASSED (Home, Project, Agent, Task Detail, Catchup + Lightbox × desktop 1440, tablet 768, mobile 390 + KLM ${klm.report.summary.speedup}x speedup — 0 violations)`);

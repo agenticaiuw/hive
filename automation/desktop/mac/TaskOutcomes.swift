@@ -365,6 +365,8 @@ enum RichOutcomeParser {
             docLines.removeAll()
         }
         let imgRe = try? NSRegularExpression(pattern: #"^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)$"#)
+        let htmlImgRe = try? NSRegularExpression(pattern: #"<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>"#, options: [.caseInsensitive])
+        let htmlAltRe = try? NSRegularExpression(pattern: #"\balt\s*=\s*["']([^"']*)["']"#, options: [.caseInsensitive])
         let stripped = raw.replacingOccurrences(of: #"\s*\[(?:R|M)\d+\]"#, with: "", options: .regularExpression)
         let allLines = stripped.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var idx = 0
@@ -429,6 +431,20 @@ enum RichOutcomeParser {
                 flushDoc()
                 blocks.append(.image(String(trim[r1]), String(trim[r2])))
                 continue
+            }
+            if let htmlImgRe, let m = htmlImgRe.firstMatch(in: trim, range: NSRange(trim.startIndex..., in: trim)),
+               let srcR = Range(m.range(at: 1), in: trim) {
+                let src = String(trim[srcR]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !src.isEmpty {
+                    var alt = ""
+                    if let htmlAltRe, let am = htmlAltRe.firstMatch(in: trim, range: NSRange(trim.startIndex..., in: trim)),
+                       let altR = Range(am.range(at: 1), in: trim) {
+                        alt = String(trim[altR]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    flushDoc()
+                    blocks.append(.image(alt, src))
+                    continue
+                }
             }
             docLines.append(line)
         }
@@ -605,7 +621,13 @@ private struct OutcomeImageCard: View {
                         }
                     }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
-                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) }; Button("Open in Preview") { onOpenLink(source) }
+                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) }
+                    Button("Open in Preview") {
+                        if let loc = resolved.localURL, FileManager.default.fileExists(atPath: loc.path) { NSWorkspace.shared.open(loc) }
+                        else if let api = resolved.apiPath, let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token) { NSWorkspace.shared.open(u) }
+                        else if let rem = resolved.remoteURL { NSWorkspace.shared.open(rem) }
+                        else { onOpenLink(source) }
+                    }
                 }
             } else if !loadDone {
                 HStack(spacing: 7) {
@@ -672,10 +694,111 @@ struct TaskSettingControl: Identifiable, Equatable {
     var id: String { "\(key):\(targetValue)" }
 }
 
+private struct InlineDecisionSubmitBar: View {
+    let task: TaskItem
+    @Binding var selection: ClarifyOption?
+    @ObservedObject var s: IdeStore
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var errMsg = ""
+
+    private var canSend: Bool {
+        !sending && (selection != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private func submit() {
+        guard canSend else { return }
+        sending = true; errMsg = ""
+        let picked = selection, note = draft
+        Task {
+            let ok = await s.submitClarifyReply(task: task, option: picked, note: note)
+            sending = false
+            if ok { draft = "" } else { errMsg = s.lastFailure.isEmpty ? "Couldn’t send reply. Try again." : s.lastFailure }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Field(prompt: selection != nil ? "Add an optional note…" : (task.clarifyOptions.isEmpty ? "Type your reply…" : "Or type your own reply…"), text: $draft, submit: submit)
+                Button(action: submit) {
+                    HStack(spacing: 6) {
+                        if sending { Spinner() }
+                        Text(sending ? "Sending…" : (selection != nil ? "Send choice" : "Send reply")).font(Ink.bodyFont(.medium))
+                    }
+                    .foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
+                    .padding(.horizontal, 14).frame(height: 34)
+                    .background(canSend ? Ink.honey : Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(canSend ? Color.clear : Ink.line))
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                }.buttonStyle(HandPlain()).handCursor().disabled(!canSend).fixedSize()
+            }
+            if !errMsg.isEmpty {
+                Text(errMsg).font(Ink.metaFont).foregroundStyle(Ink.alert)
+            }
+        }
+        .onChange(of: task.id) { _, _ in draft = ""; errMsg = ""; sending = false }
+    }
+}
+
+private struct InlineNeedsErrorCard: View {
+    let task: TaskItem
+    @ObservedObject var s: IdeStore
+    var body: some View {
+        let providerId = Composer.inferredProvider(for: task).isEmpty ? s.provider : Composer.inferredProvider(for: task)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Circle().fill(Ink.alert).frame(width: 6, height: 6)
+                Text("Needs attention").font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
+            }
+            if !task.why.isEmpty {
+                Text(task.why).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if !task.need.isEmpty && (task.why.isEmpty || !task.need.localizedCaseInsensitiveContains(task.why.prefix(24))) {
+                Text(task.need).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            if task.agentRole != "external" {
+                if task.isProviderError {
+                    let alts = s.providers.filter { $0.signedIn }.sorted { $0.id == providerId && $1.id != providerId }
+                    if !alts.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(alts) { alt in
+                                Button(alt.id == providerId ? "Retry with \(alt.label)" : "Switch to \(alt.label) & retry") {
+                                    s.updateTaskConfig(provider: alt.id, resume: true)
+                                }.buttonStyle(Pill(primary: alt.id == providerId))
+                            }
+                        }
+                    }
+                } else {
+                    Button("Continue") { s.updateTaskConfig(provider: providerId, resume: true) }.buttonStyle(Pill(primary: true))
+                }
+            } else {
+                let ext = Composer.externalWakeActionKind(for: task, localAgySignedIn: s.localAgySignedIn)
+                if !ext.isEmpty {
+                    HStack(spacing: 8) {
+                        if ext == "agy_sign_in" || !s.localAgySignedIn {
+                            Button { s.signInLocalAgyCli() } label: {
+                                HStack(spacing: 6) { if s.signingInLocalAgy { Spinner() }; Text(s.signingInLocalAgy ? "Waiting for sign-in…" : "Sign in to Antigravity") }
+                            }.buttonStyle(Pill(primary: true)).disabled(s.signingInLocalAgy)
+                        }
+                        Button { s.retryExternalWakes() } label: {
+                            HStack(spacing: 6) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Delivering…" : "Deliver now") }
+                        }.buttonStyle(Pill(primary: ext == "retry_wake" && s.localAgySignedIn)).disabled(s.retryingExternalWakes || s.signingInLocalAgy)
+                    }
+                }
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.alertBg, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.alertLine))
+    }
+}
+
 struct TaskOutcomeWorkspaceView: View {
     let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool; var centeredMaxWidth: CGFloat? = nil
+    var showInlineDecisionSubmit = false
     @ObservedObject var s: IdeStore
-    let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
+    let onQuote: (String) -> Void; var onFollowUp: ((TaskItem) -> Void)? = nil; var onSelectTask: ((Int) -> Void)? = nil
     let onToggleKeepUnread: () -> Void
     @State private var showOriginalQuote = false; @State private var showRecalled = false
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
@@ -835,7 +958,7 @@ struct TaskOutcomeWorkspaceView: View {
                         .background(s.ttsSpeaking ? Ink.alertBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(s.ttsSpeaking ? Ink.alertLine : Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
                 let isQueued = s.isFollowUpQueued(item.id)
-                Button { s.toggleFollowUp(task: item) } label: {
+                Button { if let onFollowUp { onFollowUp(item) } else { s.toggleFollowUp(task: item) } } label: {
                     HStack(spacing: 5) {
                         Image(systemName: isQueued ? "checkmark" : "arrowshape.turn.up.left").font(.system(size: 10.5, weight: .semibold))
                         Text(isQueued ? "In prompt" : "Follow up").font(Ink.metaFont(.semibold))
@@ -1031,7 +1154,16 @@ struct TaskOutcomeWorkspaceView: View {
                     }
                     if let dec = inlineDecision {
                         if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
-                        else { ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision").padding(.top, 4) }
+                        else {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
+                                if showInlineDecisionSubmit {
+                                    InlineDecisionSubmitBar(task: dec, selection: $s.selectedClarifyOption, s: s)
+                                }
+                            }.id("inline-decision").padding(.top, 4)
+                        }
+                    } else if isErr && !item.hasPendingApproval && showInlineDecisionSubmit {
+                        InlineNeedsErrorCard(task: item, s: s).id("inline-decision").padding(.top, 4)
                     }
                     let followUps = detail?.followUps ?? []
                     if !followUps.isEmpty {

@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
+import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
 import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } from './panels.js';
-import { canonicalProjectSlug, groupProjectTasks, sessionTransferMeta, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -18,6 +18,21 @@ test('renderRichOutcomeHtml renders clickable dark-mode thumbnail galleries and 
   assert.ok(html.includes("openHiveTarget('hive:///Users/you/my%20shot%20(1).png')") && html.includes('title="/Users/you/my shot (1).png"') && html.includes("openHiveTarget('hive://knowledge?tab=rules')"));
   const explicitLocal = renderRichOutcomeHtml('![Preview](hive://file?path=%2FUsers%2Fyou%2Fpreview.png)', esc);
   assert.ok(!explicitLocal.includes('<img') && explicitLocal.includes("openHiveTarget('hive:///Users/you/preview.png')"));
+  const rawHtmlImg = renderRichOutcomeHtml('<img src="/api/files/9010" alt="Raw shot">\n\nInline <img src="https://example.com/chart.png" alt="Chart"> and <img src="javascript:alert(1)">', esc);
+  assert.ok(rawHtmlImg.includes("openLightbox('/api/files/9010','Raw shot')") && rawHtmlImg.includes("openLightbox('https://example.com/chart.png','Chart')") && !rawHtmlImg.includes('javascript:alert(1)\''));
+});
+
+test('Lightbox math helpers compute native zoom, clamp pan cleanly, and zoom centered on cursor', () => {
+  const big = lightboxNativeZoom({ naturalWidth: 2880, naturalHeight: 1800, viewportWidth: 1440, viewportHeight: 900 });
+  assert.ok(Math.abs(big.fitW - 1296) < 0.01 && Math.abs(big.fitH - 810) < 0.01 && big.nativeZoom > 2.2 && big.maxZoom >= 6);
+  const small = lightboxNativeZoom({ naturalWidth: 320, naturalHeight: 200, viewportWidth: 1440, viewportHeight: 900 });
+  assert.deepEqual([small.fitW, small.fitH, small.nativeZoom, small.maxZoom], [320, 200, 2, 6]);
+  assert.deepEqual(clampLightboxPan({ zoom: 1, panX: 120, panY: -80, fitW: 1000, fitH: 600, viewportWidth: 1440, viewportHeight: 900 }), { panX: 0, panY: 0 });
+  const cl = clampLightboxPan({ zoom: 2, panX: 9999, panY: -9999, fitW: 1000, fitH: 600, viewportWidth: 1200, viewportHeight: 800 });
+  assert.deepEqual(cl, { panX: 400, panY: -200 });
+  const zAt = zoomLightboxAt({ zoom: 1, panX: 0, panY: 0, nextZoom: 2, cursorX: 800, cursorY: 500, centerX: 700, centerY: 450, fitW: 1200, fitH: 800, viewportWidth: 1400, viewportHeight: 900, maxZoom: 6 });
+  assert.deepEqual(zAt, { zoom: 2, panX: -100, panY: -50 });
+  assert.deepEqual(zoomLightboxAt({ zoom: 2, panX: -100, panY: -50, nextZoom: 0.5, cursorX: 800, cursorY: 500, centerX: 700, centerY: 450, fitW: 1200, fitH: 800, viewportWidth: 1400, viewportHeight: 900, maxZoom: 6 }), { zoom: 1, panX: 0, panY: 0 });
 });
 
 test('Life Coach Workspace, Logs, and Home render full untruncated replies (>1,500 chars) and support dismiss/reopen', () => {
@@ -120,20 +135,45 @@ test('#2884 never-override-while-viewing and append-only outcome revision switch
   assert.ok(!singleHtml.includes('class="rev-bar"') && !singleHtml.includes('New update available'));
 });
 
-test('Unified shell (zero Classic/Focus toggles), distinct task titles, agent session grouping & Structured Multi-Field Review', async () => {
-  const now = 1_766_700_000_000, state = { now, approvals: [], projects: [{ slug: 'alpha-proj', name: 'Alpha Project', path: '/tmp/alpha' }, { slug: 'beta-proj', name: 'Beta Project', path: '/tmp/beta' }], apps: [{ slug: 'media-studio', title: 'Media Studio', kind: 'addon', description: 'Local media editor' }], objects: [{ id: 11, kind: 'note', title: 'Architecture note', summary: 'Clean obsidian layout', updated: now - 5000 }], tasks: [{ id: 401, project: 'alpha-proj', session_title: 'Alpha Sprint', title: 'Review external PR', status: 'needs', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, updated: now - 1000 }, { id: 403, project: '/tmp/alpha', session_title: 'Alpha Sprint', title: 'Fix API retry backoff', status: 'working', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, updated: now - 1500 }, { id: 402, project: 'beta-proj', title: 'Run nightly checks', status: 'working', agent_role: 'worker', agent_id: 8, updated: now - 2000 }], life_planner: { mode: 'propose', plan: { items: [{ kind: 'calendar', title: 'Design critique', start: '2026-12-26T15:00:00Z' }] } } };
+test('Unified shell Project -> Agent Session -> Task hierarchy, stable session naming, Subagents, Session Composer & Structured Multi-Field Review', async () => {
+  const now = 1_766_700_000_000, state = { now, approvals: [], projects: [{ slug: 'alpha-proj', name: 'Alpha Project', path: '/tmp/alpha' }, { slug: 'beta-proj', name: 'Beta Project', path: '/tmp/beta' }], apps: [{ slug: 'media-studio', title: 'Media Studio', kind: 'addon', description: 'Local media editor' }], objects: [{ id: 11, kind: 'note', title: 'Architecture note', summary: 'Clean obsidian layout', updated: now - 5000 }], tasks: [
+    { id: 401, project: 'alpha-proj', session_title: 'Alpha Sprint', title: 'Review external PR', status: 'needs', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, at: now - 9000, updated: now - 1000 },
+    { id: 403, project: '/tmp/alpha', session_title: '', title: 'Fix API retry backoff', status: 'working', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, has_view: true, at: now - 5000, updated: now - 1500 },
+    { id: 404, project: 'alpha-proj', title: 'Approve budget', assignee: 'owner', status: 'open', at: now - 4000, updated: now - 1200 },
+    { id: 402, project: 'beta-proj', title: 'Run nightly checks', status: 'working', agent_role: 'worker', agent_id: 8, at: now - 8000, updated: now - 2000 },
+    { id: 405, project: 'beta-proj', title: 'Completed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 7000, updated: now - 3000 },
+  ], life_planner: { mode: 'propose', plan: { items: [{ kind: 'calendar', title: 'Design critique', start: '2026-12-26T15:00:00Z' }] } } };
   assert.equal(canonicalProjectSlug('/tmp/alpha', state.projects), 'alpha-proj');
   assert.equal(canonicalProjectSlug('Alpha Project', state.projects), 'alpha-proj');
   const projects = deriveProjects(state), views = deriveViews(state);
-  const alphaProj = projects.find(p => p.slug === 'alpha-proj');
-  assert.equal(alphaProj.tasks.length, 2);
+  const alphaProj = projects.find(p => p.slug === 'alpha-proj'), betaProj = projects.find(p => p.slug === 'beta-proj');
+  const { agents: alphaAgents, ownerTasks: alphaOwners } = groupProjectAgents(alphaProj.tasks, state.projects);
+  assert.deepEqual([alphaAgents.length, alphaOwners.length, alphaAgents[0].title, alphaAgents[0].tasks.map(t => t.id)], [1, 1, 'Alpha Sprint', [401, 403]]);
+  assert.equal(stableSessionTitle([{ id: 10, at: 1000, title: 'Original Session', status: 'done' }, { id: 11, at: 2000, title: 'Later Task', status: 'needs' }]), 'Original Session');
+  assert.equal(deriveProjectAgents(betaProj.tasks, state.projects).length, 1);
+  assert.equal(deriveProjectAgents([{ id: 501, project: 'beta-proj', title: 'Solo agent', status: 'working', agent_id: 99, updated: now }], state.projects).length, 1);
+  const subs = sortSessionSubagents([{ id: 's-done', name: 'Done helper', status: 'done', updated: now }, { id: 's-run', name: 'Live helper', status: 'working', updated: now - 5000 }]);
+  assert.deepEqual(subs.map(s => s.id), ['s-run', 's-done']);
   const grp = groupProjectTasks(alphaProj.tasks);
   assert.deepEqual([grp.groups.length, grp.agentCount, grp.groups[0].title, grp.groups[0].tasks.map(t => t.id)], [1, 1, 'Alpha Sprint', [401, 403]]);
-  assert.deepEqual([sessionTransferMeta(state.tasks[0]).label, sessionTransferMeta(state.tasks[0]).target, sessionTransferMeta(state.tasks[2]).label, sessionTransferMeta(state.tasks[2]).target], ['Transfer to Hive', 'hive', 'Resume in External Harness', 'external']);
+  assert.deepEqual([sessionTransferMeta(state.tasks[0]).label, sessionTransferMeta(state.tasks[0]).target, sessionTransferMeta(state.tasks[3]).label, sessionTransferMeta(state.tasks[3]).target], ['Transfer to Hive', 'hive', 'Resume in External Harness', 'external']);
   const checkNoSubs = html => { const rows = html.match(/<(?:button|div)[^>]*class="[^"]*\bv5-(?:row|srow)\b[^"]*"[^>]*>[\s\S]*?<\/(?:button|div)>/g) || []; assert.ok(rows.length > 0); for (const r of rows) assert.ok(!/<(?:small|p)\b|class="[^"]*(?:subtitle|preview)/.test(r)); };
-  const homeHtml = renderCalmRailShellHtml({ state, ui: { route: 'home', doneSched: new Set() }, projects, views, market: [], esc }), pExt = renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'alpha-proj' }, projects, views, market: [], esc }), pNat = renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'beta-proj' }, projects, views, market: [], esc }), taskHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 401, showSessTasks: true }, projects, views, market: [], esc }), addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
-  assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('Active tasks') && !homeHtml.includes('Classic layout') && pExt.includes('1 agent, 2 tasks') && pExt.includes('Agent — Alpha Sprint') && pExt.includes('Review external PR') && pExt.includes('Fix API retry backoff') && pExt.includes('data-v5-transfer="401"') && pExt.includes('Transfer to Hive') && pNat.includes('Resume in External Harness') && taskHtml.includes('Tasks (2)') && taskHtml.includes('Fix API retry backoff') && addonsMain.includes('Media Studio') && !addonsMain.includes('Alpha Project'));
-  checkNoSubs(homeHtml); checkNoSubs(pExt); checkNoSubs(addonsHtml);
+  const homeHtml = renderCalmRailShellHtml({ state, ui: { route: 'home', doneSched: new Set() }, projects, views, market: [], esc });
+  const pExt = renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'alpha-proj' }, projects, views, market: [], esc });
+  const aExt = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[0]), agentTab: 'tasks' }, projects, views, market: [], agentSubagents: subs, sessFollowUps: [{ id: 401, title: 'Review external PR' }], sessAttachments: [{ name: 'shot.png', preview: 'blob:1' }], esc });
+  const aSub = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[0]), agentTab: 'subagents', openSubId: 's-run' }, projects, views, market: [], agentSubagents: subs, openSubTranscript: { loading: false, name: 'Live helper', html: '<div class="msg">Running checks</div>' }, esc });
+  const aNat = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[3]), agentTab: 'tasks' }, projects, views, market: [], esc });
+  const taskNeedsHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 401 }, projects, views, market: [], taskOutcomeHtml: '<section id="inline-decision"><strong>Pick one</strong></section>', esc });
+  const taskDoneHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 405 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">All done</div>', esc });
+  const addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
+  assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('Active tasks') && !homeHtml.includes('Classic layout'));
+  assert.ok(pExt.includes('1 agent, 3 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && pExt.includes('Owner tasks') && pExt.includes('Approve budget') && !pExt.includes('·'));
+  assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('Subagents (2)') && aExt.includes('Live App') && aExt.includes('Logs') && aExt.includes('Transfer to Hive') && aExt.includes('Rename session') && aExt.includes('Running subagents') && aExt.includes('Live helper') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
+  assert.ok(aSub.includes('‹ Subagents') && aSub.includes('Running checks') && aNat.includes('Resume in External Harness'));
+  assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"'));
+  assert.ok(!taskDoneHtml.includes('id="v5-task-reply"') && !taskDoneHtml.includes('id="v5-decision-reply"') && !taskDoneHtml.includes('data-v5-sesstasks'));
+  assert.ok(addonsMain.includes('Media Studio') && !addonsMain.includes('Alpha Project'));
+  checkNoSubs(homeHtml); checkNoSubs(pExt); checkNoSubs(aExt); checkNoSubs(addonsHtml);
   const devHtml = devicesPageHtml({ state: { ...state, nodes: [], rules: [] }, settingsTab: 'general', accountList: [], sources: [], ago: () => 'now', esc });
   assert.ok(!devHtml.includes('toggleCalmRailV5') && !devHtml.includes('Classic layout') && !devHtml.includes('Interface Layout'));
   const fields = [{ id: 'ring', label: 'Rollout ring', kind: 'choice', default: 'canary', options: [{ value: 'canary', label: 'Canary', recommended: true }, { value: 'prod', label: 'Production' }] }, { id: 'note', label: 'Release note', kind: 'text', default: 'Ready to ship', required: true }, { id: 'notify', label: 'Notify team', kind: 'toggle', default: 'false' }, { id: 'ack', label: 'Checks verified', kind: 'confirm', default: 'true', required: true }], defs = defaultStructuredAnswers(fields), clarify = { id: 'c-2874', task_id: 2874, question: 'Confirm release details', fields }, task = { id: 2874, title: 'Ship v5', status: 'needs', outcome: 'Prepared release candidate.', clarify, updated: 9000 };

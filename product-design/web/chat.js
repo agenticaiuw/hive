@@ -592,6 +592,50 @@ export function renderDiffOutcomeHtml(raw, esc) {
 }
 
 const OUTCOME_IMG_EXT = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+function parseSafeHtmlImg(attrs) {
+  const raw = String(attrs || '');
+  const readAttr = name => {
+    const m = raw.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i'));
+    return m ? (m[1] ?? m[2] ?? m[3] ?? '').replace(/&amp;/g, '&').trim() : '';
+  };
+  const src = readAttr('src');
+  if (!src || !/^(?:https?:\/\/|\/(?:api\/files|app)\/|data:image\/)/i.test(src)) return null;
+  return { src, alt: readAttr('alt') || readAttr('title') || '' };
+}
+export function lightboxNativeZoom({ naturalWidth, naturalHeight, viewportWidth, viewportHeight, maxRatio = 0.9 } = {}) {
+  const vw = Math.max(1, Number(viewportWidth) || 1), vh = Math.max(1, Number(viewportHeight) || 1);
+  const ratio = Number(maxRatio) > 0 && Number(maxRatio) <= 1 ? Number(maxRatio) : 0.9;
+  const maxW = vw * ratio, maxH = vh * ratio;
+  const nw = Number(naturalWidth) || 0, nh = Number(naturalHeight) || 0;
+  if (nw <= 0 || nh <= 0) return { fitW: maxW, fitH: maxH, nativeZoom: 2, maxZoom: 6 };
+  const scale = Math.min(1, maxW / nw, maxH / nh);
+  const fitW = nw * scale, fitH = nh * scale;
+  const nativeZoom = Math.max(2, Math.min(6, fitW > 0 ? (nw / fitW) : 1));
+  const maxZoom = Math.max(6, nativeZoom * 2.5);
+  return { fitW, fitH, nativeZoom, maxZoom };
+}
+export function clampLightboxPan({ zoom, panX, panY, fitW, fitH, viewportWidth, viewportHeight } = {}) {
+  const z = Number(zoom) || 1;
+  if (z <= 1.001) return { panX: 0, panY: 0 };
+  const sw = Math.max(0, Number(fitW) || 0) * z, sh = Math.max(0, Number(fitH) || 0) * z;
+  const vw = Math.max(0, Number(viewportWidth) || 0), vh = Math.max(0, Number(viewportHeight) || 0);
+  const maxX = Math.max(0, (sw - vw) / 2), maxY = Math.max(0, (sh - vh) / 2);
+  const clamp = (v, m) => Math.max(-m, Math.min(m, Number(v) || 0)) || 0;
+  return { panX: clamp(panX, maxX), panY: clamp(panY, maxY) };
+}
+export function zoomLightboxAt({ zoom, panX, panY, nextZoom, cursorX, cursorY, centerX, centerY, fitW, fitH, viewportWidth, viewportHeight, maxZoom = 6 } = {}) {
+  const prevZ = Math.max(1, Number(zoom) || 1);
+  const lim = Math.max(1, Number(maxZoom) || 6);
+  const z = Math.max(1, Math.min(lim, Number(nextZoom) || 1));
+  if (z <= 1.001) return { zoom: 1, panX: 0, panY: 0 };
+  const cx = Number(centerX) || 0, cy = Number(centerY) || 0;
+  const ux = Number.isFinite(Number(cursorX)) ? Number(cursorX) : cx;
+  const uy = Number.isFinite(Number(cursorY)) ? Number(cursorY) : cy;
+  const px = Number(panX) || 0, py = Number(panY) || 0;
+  const dx = (ux - cx - px) / prevZ, dy = (uy - cy - py) / prevZ;
+  const clamped = clampLightboxPan({ zoom: z, panX: ux - cx - dx * z, panY: uy - cy - dy * z, fitW, fitH, viewportWidth, viewportHeight });
+  return { zoom: z, panX: clamped.panX, panY: clamped.panY };
+}
 function decodeHiveFileHref(rawHref) {
   const href = String(rawHref || '').replace(/&amp;/g, '&').trim();
   if (/^hive:\/\/file\?/i.test(href)) {
@@ -623,7 +667,15 @@ export function renderRichOutcomeHtml(raw, esc) {
   };
   let gallery = [], gallerySeen = new Set();
   const inline = s => {
-    let out = esc(s);
+    const htmlImgs = [];
+    const masked = String(s || '').replace(/<img\b([^>]*?)\/?>/gi, (m, attrs) => {
+      const parsed = parseSafeHtmlImg(attrs);
+      if (!parsed) return m;
+      const idx = htmlImgs.length;
+      htmlImgs.push(parsed);
+      return `\uE002HIMG${idx}\uE003`;
+    });
+    let out = esc(masked);
     out = out.replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
@@ -639,6 +691,12 @@ export function renderRichOutcomeHtml(raw, esc) {
       }
       return `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`;
     });
+    if (htmlImgs.length) {
+      out = out.replace(/\uE002HIMG(\d+)\uE003/g, (_, idx) => {
+        const im = htmlImgs[Number(idx)];
+        return im ? shotBtn(esc(im.src), esc(im.alt), true) : '';
+      });
+    }
     return out;
   };
   const lines = String(raw || '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\r\n/g, '\n').split('\n');
@@ -699,6 +757,11 @@ export function renderRichOutcomeHtml(raw, esc) {
       const cap = imgM[1], src = imgM[2], f = decodeHiveFileHref(src);
       out.push(f ? `<a href="${esc(f.target)}" class="hive-jump" title="${esc(f.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(f.target))}')">${esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')} ›</a>` : shotBtn(esc(src), esc(cap)));
       continue;
+    }
+    const rawImgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?<img\b([^>]*?)\/?>$/i);
+    if (rawImgM) {
+      const parsed = parseSafeHtmlImg(rawImgM[1]);
+      if (parsed) { flushList(); flushGallery(); out.push(shotBtn(esc(parsed.src), esc(parsed.alt))); continue; }
     }
     const hM = t.match(/^(#{1,3})\s+(.+)$/);
     if (hM) { flushList(); const lvl = hM[1].length; out.push(`<h${lvl}>${inline(hM[2])}</h${lvl}>`); flushGallery(); continue; }
@@ -765,9 +828,9 @@ export function stepInfo(r) {
     const output = rest.join('\n').trim().slice(0, 12000);
     return { key: null, kind: 'cmd', label: first.trim().slice(0, 180), badge: '', added: 0, removed: 0, input: first.trim(), output, detail: output };
   }
-  if (r.who === 'tool-item') try {
+  if (r.who === 'tool-item' || (r.who === 'tool' && String(r.text || '').trim().startsWith('{'))) try {
     const v = JSON.parse(r.text), name = String(v.tool || v.command || v.type || 'step'), low = name.toLowerCase();
-    const args = (v.arguments && typeof v.arguments === 'object') ? v.arguments : {};
+    const args = (v.arguments && typeof v.arguments === 'object') ? v.arguments : ((v.args && typeof v.args === 'object') ? v.args : {});
     const badge = v.status === 'failed' ? 'failed' : (v.status === 'inProgress' && !r._staleRunning) ? 'running' : '';
     const output = String(v.output || '').trim().slice(0, 12000);
     const pick = (...ks) => ks.map(k => String(args[k] ?? '').trim()).find(Boolean) || '';
@@ -861,4 +924,148 @@ export function taskProof(t, agents) {
   else if (note) parts.push(note);
   if (note) help.push(note);
   return { line: parts.join('  '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
+}
+
+export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSub = false } = {}) {
+  const out = [], calls = new Map();
+  for (const r of list || []) {
+    if (!r || hidden?.has(r.who) || !String(r.text || '').trim()) continue;
+    let row = r;
+    if (!rawSub) {
+      const tx = r.who === 'agent' ? stripTrailingEndTurn(r.text) : r.text;
+      if (!String(tx || '').trim() || (['progress', 'agent', 'needs you', 'done'].includes(r.who) && tx.trim().startsWith('{') && !clean?.(tx))) continue;
+      row = r.who === 'agent' ? { ...r, text: tx } : r;
+      if (row.who === 'worker' && /^Task #\d+\b.*(?:blocker:|needs owner:)/.test(String(row.text || ''))) continue;
+      if (out.at(-1)?.text === row.text && row.who !== 'owner') continue;
+    }
+    if (!steps?.has(row.who)) { out.push(repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row); continue; }
+    const st = stepInfo(row);
+    if (!rawSub && st.label.startsWith('{') && !clean?.(st.label)) continue;
+    if (st.key && calls.has(st.key)) { Object.assign(calls.get(st.key), st); continue; }
+    const step = { ...st }; if (st.key) calls.set(st.key, step);
+    if (!out.at(-1)?.steps) out.push({ id: row.id || out.length + 1, steps: [] });
+    out.at(-1).steps.push(step);
+  }
+  return out;
+}
+
+export function renderOwnerMessagePartsHtml(text, esc) {
+  let imgIdx = 0;
+  const renderAtt = rawLine => {
+    const m = rawLine.match(/^Attachment:\s*(.+)$/);
+    if (!m) return null;
+    const raw = m[1].trim(), base = raw.split('/').pop() || raw, fid = base.match(/^(\d+)-/)?.[1] || raw.match(/\/api\/files\/(\d+)/)?.[1];
+    if ((fid || raw.startsWith('/api/files/')) && /\.(png|jpe?g|webp|gif|heic|svg)$/i.test(base)) {
+      imgIdx += 1;
+      const url = fid ? `/api/files/${fid}` : raw, nm = esc((fid ? base.slice(fid.length + 1) : base) || `Image ${imgIdx}`);
+      return `<button type="button" class="attachment attachment-img" title="${nm} (Click to view)" onclick="openLightbox('${url}','${nm}')">Image ${imgIdx}</button>`;
+    }
+    return `<span class="attachment">${esc(base)}</span>`;
+  };
+  return String(text || '').split(/\n\n+/).map(p => {
+    const lines = p.split('\n');
+    if (lines.some(l => /^Attachment:\s*.+$/.test(l.trim()))) {
+      const out = []; let chips = [];
+      const flush = () => { if (chips.length) { out.push(`<div style="display:flex;flex-wrap:wrap;gap:5px;margin:4px 0">${chips.join('')}</div>`); chips = []; } };
+      for (const l of lines) { const att = renderAtt(l.trim()); if (att) chips.push(att); else { flush(); if (l.trim()) out.push(`<div>${esc(l)}</div>`); } }
+      flush(); return out.join('');
+    }
+    const quoted = extractOwnerQuote(p);
+    if (quoted !== null) return `<button type="button" data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)" title="Click to view full quote" style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(91,155,248,.42);background:var(--honey-surface);color:var(--fg);font:var(--t-meta)/1.4 var(--sans);cursor:pointer;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.92">${esc(quoteMiddleEllipsis(quoted) || 'Quote')}</span></button>`;
+    return `<div>${esc(p)}</div>`;
+  }).join('');
+}
+
+export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, delegateRoot = '#v5-root, #view' } = {}) {
+  const lb = { zoom: 1, panX: 0, panY: 0, fitW: 0, fitH: 0, nativeZoom: 2, maxZoom: 6, dragging: false, moved: false, justDragged: false, startX: 0, startY: 0, basePanX: 0, basePanY: 0, pointers: new Map(), pinchDist: 0, pinchZoom: 1 };
+  const measure = () => {
+    if (!img) return;
+    const m = lightboxNativeZoom({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800 });
+    lb.fitW = img.offsetWidth > 0 ? img.offsetWidth : m.fitW;
+    lb.fitH = img.offsetHeight > 0 ? img.offsetHeight : m.fitH;
+    lb.nativeZoom = m.nativeZoom;
+    lb.maxZoom = m.maxZoom;
+  };
+  const apply = (instant = false) => {
+    if (!img) return;
+    const c = clampLightboxPan({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800 });
+    lb.panX = c.panX; lb.panY = c.panY;
+    if (lb.zoom <= 1.001) { lb.zoom = 1; lb.panX = 0; lb.panY = 0; }
+    img.classList.toggle('zoomed', lb.zoom > 1.01);
+    img.classList.toggle('dragging', lb.dragging);
+    img.classList.toggle('pinching', instant && !lb.dragging);
+    img.style.transform = `translate3d(${lb.panX.toFixed(2)}px,${lb.panY.toFixed(2)}px,0) scale(${lb.zoom.toFixed(4)})`;
+    if (pctBtn) pctBtn.textContent = lb.zoom <= 1.01 ? 'Fit' : `${Math.round(lb.zoom * 100)}%`;
+    if (nativeBtn) {
+      const scaledDown = img.naturalWidth > 0 && lb.fitW > 0 && (img.naturalWidth / lb.fitW) > 1.05;
+      nativeBtn.textContent = scaledDown ? '1:1' : '2×';
+      nativeBtn.classList.toggle('on', lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08);
+    }
+  };
+  const reset = () => { lb.zoom = 1; lb.panX = 0; lb.panY = 0; lb.dragging = false; apply(false); };
+  const zoomTo = (nextZoom, cx = (globalThis.innerWidth || 1280) / 2, cy = (globalThis.innerHeight || 800) / 2, instant = false) => {
+    if (!lb.fitW) measure();
+    const r = zoomLightboxAt({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nextZoom, cursorX: cx, cursorY: cy, centerX: (globalThis.innerWidth || 1280) / 2, centerY: (globalThis.innerHeight || 800) / 2, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800, maxZoom: lb.maxZoom });
+    lb.zoom = r.zoom; lb.panX = r.panX; lb.panY = r.panY; apply(instant);
+  };
+  const open = (src, title = 'Photo') => {
+    if (!dlg || !img || !src) return;
+    lb.pointers.clear(); lb.dragging = false; lb.moved = false; lb.justDragged = false;
+    img.alt = title || 'Photo'; img.src = src; reset();
+    if (!dlg.open) dlg.showModal();
+    if (img.complete && img.naturalWidth > 0) { measure(); apply(true); }
+  };
+  if (img && dlg) {
+    img.addEventListener('load', () => { measure(); reset(); });
+    dlg.addEventListener('click', e => { if (!lb.justDragged && !e.target.closest('#lb-img, .lb-controls')) { e.preventDefault(); e.stopPropagation(); dlg.close(); } });
+    img.addEventListener('click', e => { if (lb.justDragged) return; e.stopPropagation(); measure(); zoomTo(lb.zoom > 1.01 ? 1 : lb.nativeZoom, e.clientX, e.clientY, false); });
+    dlg.addEventListener('wheel', e => { if (!dlg.open) return; e.preventDefault(); e.stopPropagation(); zoomTo(lb.zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0028)), e.clientX, e.clientY, true); }, { passive: false });
+    stage?.addEventListener('pointerdown', e => {
+      if (e.target.closest('.lb-controls')) return;
+      lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (lb.pointers.size === 2) { const [p1, p2] = [...lb.pointers.values()]; lb.pinchDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)); lb.pinchZoom = lb.zoom; lb.dragging = false; lb.moved = true; return; }
+      if (e.target === img && lb.zoom > 1.01) { lb.startX = e.clientX; lb.startY = e.clientY; lb.basePanX = lb.panX; lb.basePanY = lb.panY; lb.moved = false; img.setPointerCapture?.(e.pointerId); }
+    });
+    stage?.addEventListener('pointermove', e => {
+      if (!lb.pointers.has(e.pointerId)) return;
+      lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (lb.pointers.size === 2 && lb.pinchDist > 0) { const [p1, p2] = [...lb.pointers.values()]; zoomTo(lb.pinchZoom * (Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)) / lb.pinchDist), (p1.x + p2.x) / 2, (p1.y + p2.y) / 2, true); return; }
+      if (lb.pointers.size === 1 && lb.zoom > 1.01 && (e.buttons || e.pointerType === 'touch')) {
+        const dx = e.clientX - lb.startX, dy = e.clientY - lb.startY;
+        if (!lb.moved && Math.hypot(dx, dy) > 4) { lb.moved = true; lb.dragging = true; }
+        if (lb.dragging) { lb.panX = lb.basePanX + dx; lb.panY = lb.basePanY + dy; apply(true); }
+      }
+    });
+    const endPtr = e => { lb.pointers.delete(e.pointerId); if (lb.pointers.size < 2) lb.pinchDist = 0; if (!lb.pointers.size) { if (lb.moved) { lb.justDragged = true; setTimeout(() => { lb.justDragged = false; }, 0); } lb.dragging = false; lb.moved = false; img.classList.remove('dragging', 'pinching'); } };
+    stage?.addEventListener('pointerup', endPtr); stage?.addEventListener('pointercancel', endPtr);
+    outBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom / 1.35); });
+    inBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom * 1.35); });
+    pctBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); lb.zoom > 1.01 ? reset() : zoomTo(lb.nativeZoom); });
+    nativeBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); });
+    dlg.addEventListener('close', () => { lb.pointers.clear(); reset(); });
+    globalThis.addEventListener?.('resize', () => { if (dlg.open) { measure(); apply(true); } });
+    globalThis.document?.addEventListener('keydown', e => {
+      if (!dlg.open) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dlg.close(); }
+      else if (e.key === '+' || e.key === '=') { e.preventDefault(); zoomTo(lb.zoom * 1.35); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomTo(lb.zoom / 1.35); }
+      else if (e.key === '0') { e.preventDefault(); reset(); }
+      else if (e.key === '1') { e.preventDefault(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); }
+      else if (lb.zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+        e.preventDefault();
+        if (e.key === 'ArrowLeft') lb.panX += 80; else if (e.key === 'ArrowRight') lb.panX -= 80;
+        else if (e.key === 'ArrowUp') lb.panY += 80; else lb.panY -= 80;
+        apply(false);
+      }
+    }, true);
+    if (typeof globalThis !== 'undefined') globalThis.__hiveLightboxState = () => ({ open: dlg.open, zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nativeZoom: lb.nativeZoom });
+  }
+  globalThis.document?.addEventListener('click', e => {
+    const t = e.target?.tagName === 'IMG' ? e.target : null;
+    if (!t || !t.closest(delegateRoot) || t.closest('.v5-brand, .hive-pill, .empty, [onclick*="openLightbox"], #img-lightbox')) return;
+    const src = t.currentSrc || t.getAttribute('src') || '';
+    if (!src || /(?:^|\/)icon\.png(?:$|\?)/i.test(src)) return;
+    e.preventDefault(); e.stopPropagation(); open(src, t.alt || 'Image');
+  });
+  return { open, reset, zoomTo };
 }

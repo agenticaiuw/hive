@@ -339,18 +339,29 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
 #attachments { display:flex; flex-wrap:wrap; align-items:center; gap:5px; padding-top:2px; } #attachments:empty { display:none; }
 .box-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:4px; } .box-main textarea { width:100%; }
 .attachment { max-width:100%; display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 8px; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-2); color:var(--fg); font-size:var(--t-meta); font-weight:500; overflow:hidden; }
-.attachment-img { background:rgba(91,155,248,.14); border-color:rgba(91,155,248,.42); color:var(--honey); font-weight:600; }
-.attachment .att-open { background:none; border:0; padding:0; color:inherit; font:inherit; cursor:pointer; }
+.attachment-img { background:rgba(91,155,248,.14); border-color:rgba(91,155,248,.42); color:var(--honey); font-weight:500; }
+button.attachment-img { cursor:zoom-in; }
+.attachment .att-open { background:none; border:0; padding:0; color:inherit; font:inherit; cursor:zoom-in; }
 .attachment .att-x { background:none; border:0; padding:0 2px; color:var(--faint); font-size:var(--t-body); line-height:1; cursor:pointer; }
 .attachment .att-x:hover { color:var(--fg); }
 .shot, .owner-shot { display:block; width:fit-content; padding:0; border:0; background:none; cursor:zoom-in; }
 .shot { margin:0 0 22px; } .shot img, .owner-shot img { display:block; max-width:min(100%,440px); max-height:300px; border-radius:12px; border:1px solid var(--line); }
 .owner-shot { margin:4px 0; }
+#v5-root .md-rich img, #view .md-rich img, #v5-root .v5-logs-wrap img { cursor:zoom-in; }
 dialog::backdrop { background:rgba(14,15,18,.72); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px); }
-#img-lightbox { max-width:92vw; max-height:92dvh; padding:0; border:0; border-radius:14px; background:transparent; box-shadow:none; overflow:visible; outline:none; }
+#img-lightbox { width:100vw; height:100dvh; max-width:100vw; max-height:100dvh; margin:0; padding:0; border:0; background:transparent; box-shadow:none; overflow:hidden; outline:none; }
 #img-lightbox:focus { outline:none; }
-#img-lightbox::backdrop { background:rgba(14,15,18,.76); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); }
-#img-lightbox img { display:block; max-width:92vw; max-height:90dvh; border-radius:14px; border:1px solid var(--line-strong); box-shadow:0 24px 80px #000c; object-fit:contain; }
+#img-lightbox::backdrop { background:rgba(8,10,14,.80); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); }
+.lb-stage { position:relative; width:100%; height:100%; display:flex; align-items:center; justify-content:center; overflow:hidden; user-select:none; -webkit-user-select:none; touch-action:none; }
+#lb-img { display:block; max-width:90vw; max-height:90dvh; border-radius:10px; border:1px solid var(--line-strong); box-shadow:0 24px 80px rgba(0,0,0,.75); object-fit:contain; transform-origin:center center; will-change:transform; cursor:zoom-in; transition:transform 140ms cubic-bezier(.22,1,.36,1); }
+#lb-img.zoomed { cursor:grab; }
+#lb-img.dragging, #lb-img.pinching { transition:none; }
+#lb-img.dragging { cursor:grabbing; }
+.lb-controls { position:fixed; left:50%; bottom:max(18px,env(safe-area-inset-bottom)); transform:translateX(-50%); z-index:2; display:inline-flex; align-items:center; gap:2px; padding:4px; border-radius:999px; background:rgba(21,23,28,.88); border:1px solid var(--line-strong); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); }
+.lb-controls button { min-width:34px; height:30px; padding:0 10px; border-radius:999px; color:var(--fg); font-size:var(--t-meta); font-weight:500; font-variant-numeric:tabular-nums; display:inline-flex; align-items:center; justify-content:center; }
+.lb-controls button:hover { background:var(--surface-2); }
+.lb-controls button.on { background:var(--honey-surface); color:var(--honey); font-weight:500; }
+#lb-pct { min-width:48px; }
 #voice-dl { display:flex; align-items:center; gap:8px; margin:0 0 8px; padding:6px 12px; border-radius:999px; background:var(--surface); border:1px solid var(--line); font-size:var(--t-meta); color:var(--muted); }
 #voice-dl button.dl-go { color:var(--honey); font-weight:600; } #voice-dl .dl-x { margin-left:auto; color:var(--faint); padding:0 4px; }
 .worker-link { display:block; width:100%; text-align:left; margin:6px 0; padding:12px; border:1px solid var(--line-strong); border-radius:12px; color:var(--link); }

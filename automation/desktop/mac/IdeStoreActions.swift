@@ -224,6 +224,7 @@ extension IdeStore {
                 open(task: tid, focusLogId: lid); return
             }
         }
+        if RichOutcomeParser.isImageLink(isBang: false, label: "", href: target) { ImageLightboxPanel.shared.openSource(target); return }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
         if let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) { NSWorkspace.shared.open(srvURL); return }
         if let fileURL = Self.localFileURL(for: target), FileManager.default.fileExists(atPath: fileURL.path) {
@@ -460,7 +461,7 @@ extension IdeStore {
         let name = provider == "antigravity" ? "agy" : provider
         return ["codex", "claude", "agy"].contains(name) ? Self.findCli(name, pathEnv: loginPath) : nil
     }
-    private func tryDeliverToAntigravityDesktop(taskId: Int, text: String, files: [URL] = []) async -> Bool {
+    func tryDeliverToAntigravityDesktop(taskId: Int, text: String, files: [URL] = []) async -> Bool {
         guard let t = tasks.first(where: { $0.id == taskId }), !t.agentName.isEmpty, t.isExternalSession else { return false }
         let agent = t.agentName, role = t.agentRole
         guard agent.hasPrefix("antigravity:") else {

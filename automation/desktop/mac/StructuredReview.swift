@@ -26,6 +26,32 @@ extension IdeStore {
         guard await api("POST", "/api/tasks/\(task.id)/clarify", body: body, timeout: 30, idempotent: true) != nil else { if answeredClarifyKey == subKey { answeredClarifyKey = prev }; refreshState(); return false }
         clearDraftNow("chat:\(task.id)"); flash("Review submitted"); refreshState(); refreshChat(); return true
     }
+    func submitClarifyReply(task: TaskItem, option: ClarifyOption?, note: String) async -> Bool {
+        let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard task.id > 0, (option != nil || !cleanNote.isEmpty) else { return false }
+        let clientMsgId = UUID().uuidString
+        var cb: [String: Any] = ["client_msg_id": clientMsgId]
+        let replyText: String
+        if let option {
+            let ch = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let det = option.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            cb["option_index"] = option.index; cb["choice"] = option.label; cb["detail"] = option.detail; cb["note"] = cleanNote
+            var r = det.isEmpty ? "Clarification selected: \(ch)" : "Clarification selected: \(ch) — \(det)"
+            if !cleanNote.isEmpty && cleanNote.caseInsensitiveCompare(ch) != .orderedSame { r += "\nAdditional owner note: \(cleanNote)" }
+            replyText = r
+        } else {
+            cb["choice"] = cleanNote; cb["answer"] = cleanNote; cb["note"] = ""
+            replyText = cleanNote
+        }
+        let prev = answeredClarifyKey, subKey = Composer.clarifyKey(for: task)
+        answeredClarifyKey = subKey; selectedClarifyOption = nil
+        if let idx = tasks.firstIndex(where: { $0.id == task.id && $0.status == "needs" }) { tasks[idx].status = "working" }
+        if await tryDeliverToAntigravityDesktop(taskId: task.id, text: replyText, files: []) { cb["delivery"] = "desktop_ui" }
+        guard await api("POST", "/api/tasks/\(task.id)/clarify", body: cb, timeout: 30, idempotent: true) != nil else {
+            if answeredClarifyKey == subKey { answeredClarifyKey = prev }; refreshState(); return false
+        }
+        clearDraftNow("chat:\(task.id)"); flash("Reply sent"); refreshState(); refreshChat(); return true
+    }
 }
 struct PillWrapLayout: Layout {
     var spacing: CGFloat = 6, rowSpacing: CGFloat = 6

@@ -467,18 +467,7 @@ final class ChatTextView: NSTextView {
                 if let img = NSImage(contentsOfFile: im.path) {
                     ImageLightboxPanel.shared.show(image: img, title: title, localURL: URL(fileURLWithPath: im.path))
                 } else {
-                    let p = im.path
-                    Task { @MainActor in
-                        let apiPath: String? = p.hasPrefix("/api/files/") ? p : (p.hasPrefix("api/files/") ? "/\(p)" : {
-                            let u = URL(fileURLWithPath: p)
-                            guard u.deletingLastPathComponent().lastPathComponent == "files",
-                                  let fid = u.lastPathComponent.split(separator: "-", maxSplits: 1).first.flatMap({ Int($0) }) else { return nil }
-                            return "/api/files/\(fid)"
-                        }())
-                        if let apiPath, let data = await IdeStore.shared.apiData("GET", apiPath), let img = NSImage(data: data) {
-                            ImageLightboxPanel.shared.show(image: img, title: title, localURL: nil)
-                        }
-                    }
+                    ImageLightboxPanel.shared.openSource(im.path, title: title)
                 }
                 return
             }
@@ -842,6 +831,7 @@ struct Composer: View {
     @Binding var pendingAttachments: [PendingAttachmentItem]
     var focusToken = 0
     var fullWidth = false
+    var sessionLevel = false
     private final class EditorRef { weak var view: ChatTextView? }
     @State private var localAttachSeq = 0
     @State private var editorRef = EditorRef()
@@ -873,9 +863,9 @@ struct Composer: View {
     }
     private var collapseDecisionOverCanvas: Bool { Self.shouldCollapseDecisionOverCanvas(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId) }
     private var decisionInline: Bool { Self.rendersDecisionInline(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId, inFolder: s.inFolder) }
-    private var selectedOutcomeTask: TaskItem? { s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } }
-    private var focusedTask: TaskItem? { s.sessionTab == .tasks ? selectedOutcomeTask : (selectedOutcomeTask ?? s.task) }
-    private var decision: TaskItem? { isCoach ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
+    private var selectedOutcomeTask: TaskItem? { sessionLevel ? nil : s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } }
+    private var focusedTask: TaskItem? { sessionLevel ? nil : (s.sessionTab == .tasks ? selectedOutcomeTask : (selectedOutcomeTask ?? s.task)) }
+    private var decision: TaskItem? { (isCoach || sessionLevel) ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
         guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
         return opt
@@ -887,6 +877,7 @@ struct Composer: View {
             if choice != nil { return "Add optional details or send your choice…" }
             return decision.clarifyOptions.isEmpty ? "Type your reply…" : "Choose above or type your own answer…"
         }
+        if sessionLevel { return "Message this agent…" }
         return s.selectedChat != nil ? "Steer or reply…" : (s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…") }
     private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
     private var editingTask: Bool { (s.selectedChat ?? 0) > 0 && s.task != nil }
@@ -1034,7 +1025,7 @@ struct Composer: View {
     }
 
     var body: some View {
-        if !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, !Self.hasMatchingApproval(task, in: s.approvals), s.answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
+        if !sessionLevel, !s.dashboard, let task = focusedTask, task.status == "needs", !task.effectiveNeedsIsError, !Self.hasMatchingApproval(task, in: s.approvals), s.answeredClarifyKey != Self.clarifyKey(for: task), !s.inFolder {
             Button("Reply in Workspace") { s.sessionTab = .workspace }.buttonStyle(Pill(primary: true))
                 .padding(.vertical, 16).frame(maxWidth: .infinity)
         } else {

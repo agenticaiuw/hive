@@ -98,78 +98,6 @@ enum ChatAttachments {
     }
 }
 
-@MainActor final class ImageLightboxPanel {
-    static let shared = ImageLightboxPanel()
-    private var panel: LightboxWindow?
-    private var localClickMon: Any?
-    private var globalClickMon: Any?
-
-    private final class LightboxWindow: NSPanel {
-        var onClose: () -> Void = {}
-        override var canBecomeKey: Bool { true }
-        override func cancelOperation(_ sender: Any?) { onClose() }
-        override func resignKey() { super.resignKey(); onClose() }
-        override func keyDown(with event: NSEvent) {
-            if event.keyCode == 53 { onClose(); return }
-            super.keyDown(with: event)
-        }
-    }
-
-    func show(image: NSImage, title: String, localURL: URL?) {
-        close()
-        let screen = NSApp.keyWindow?.screen ?? NSScreen.main
-        let fullBounds = screen?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
-        let visBounds = screen?.visibleFrame ?? fullBounds
-        let maxW = max(360, visBounds.width * 0.84), maxH = max(300, visBounds.height * 0.84)
-        let imgSize = image.size.width > 1 && image.size.height > 1 ? image.size : NSSize(width: 800, height: 600)
-        let scale = min(1.0, min(maxW / imgSize.width, maxH / imgSize.height))
-        let w = min(maxW, max(220, ceil(imgSize.width * scale)))
-        let h = min(maxH, max(160, ceil(imgSize.height * scale)))
-        let p = LightboxWindow(contentRect: fullBounds, styleMask: [.borderless], backing: .buffered, defer: false)
-        p.isFloatingPanel = true; p.level = .floating; p.isOpaque = false; p.backgroundColor = .clear
-        p.hasShadow = false; p.isMovableByWindowBackground = false; p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        p.onClose = { [weak self] in self?.close() }
-        let dismiss: () -> Void = { [weak self] in self?.close() }
-        let view = ZStack {
-            Color(red: 0.05, green: 0.05, blue: 0.06).opacity(0.68)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture(perform: dismiss)
-            Image(nsImage: image).resizable().scaledToFit()
-                .frame(width: w, height: h)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.strong))
-                .shadow(color: .black.opacity(0.68), radius: 34, y: 14)
-                .onTapGesture {}
-        }
-        .frame(width: fullBounds.width, height: fullBounds.height)
-        .preferredColorScheme(.dark)
-        p.contentView = FirstClickHostingView(rootView: view)
-        panel = p
-        p.makeKeyAndOrderFront(nil)
-        localClickMon = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] ev in
-            guard let self, let p, p.isVisible else { return ev }
-            if ev.window !== p {
-                self.close()
-                return nil
-            }
-            return ev
-        }
-        globalClickMon = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] _ in
-            guard let self, let p, p.isVisible else { return }
-            if !p.frame.contains(NSEvent.mouseLocation) { Task { @MainActor in self.close() } }
-        }
-    }
-
-    func close() {
-        if let m = localClickMon { NSEvent.removeMonitor(m); localClickMon = nil }
-        if let m = globalClickMon { NSEvent.removeMonitor(m); globalClickMon = nil }
-        panel?.onClose = {}
-        panel?.orderOut(nil)
-        panel = nil
-    }
-}
-
 @MainActor final class QuotePreviewPanel {
     static let shared = QuotePreviewPanel()
     private var panel: PreviewWindow?
@@ -1060,7 +988,7 @@ struct MessageView: View, Equatable {
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }
-                UnifiedMarkdownView(markdown: e.text, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0) })
+                RichOutcomeView(markdown: e.text, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
