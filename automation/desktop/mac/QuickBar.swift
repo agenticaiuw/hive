@@ -401,7 +401,7 @@ final class QuickBar: ObservableObject {
         }
     }
 
-    func openTask(_ id: Int) { hide(); IdeStore.shared.open(task: id); (NSApp.delegate as? AppDelegate)?.showDesktopWindow() }
+    func openTask(_ id: Int) { hide(); IdeStore.shared.open(task: id); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() }
 }
 
 private final class EscapePanel: QuickBarPanel {

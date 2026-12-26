@@ -594,7 +594,7 @@ enum HiveInstance {
         case .focusExisting:
             if !shouldStartInBackground(arguments: CommandLine.arguments) {
                 DistributedNotificationCenter.default().postNotificationName(.init("com.agenticaiuw.hive.showWindow"), object: nil, userInfo: nil, deliverImmediately: true)
-                (others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others.first ?? holderPid.flatMap { NSRunningApplication(processIdentifier: $0) })?.activate(options: [])
+                if let target = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others.first ?? holderPid.flatMap({ NSRunningApplication(processIdentifier: $0) }), target.activationPolicy == .regular { target.activate(options: []) }
             }
             if lock.fd >= 0 { Darwin.close(lock.fd) }; exit(0)
         case .replaceExisting:
@@ -624,7 +624,7 @@ private final class MainWindowKeeper: NSObject, NSWindowDelegate {
     weak var appDelegate: AppDelegate?
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if appDelegate?.allowFullQuit == true { return true }
-        sender.orderOut(nil)
+        appDelegate?.hideToMenuBar()
         return false
     }
 }
@@ -636,6 +636,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var allowFullQuit = false
     var suppressInitialWindow = HiveInstance.shouldStartInBackground(arguments: CommandLine.arguments)
     var openMainWindowAction: (() -> Void)?
+    private var pendingHideToMenuBar = false
+    private var exitingFullScreenWindows: Set<ObjectIdentifier> = []
 
     private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] {
         var list = NSApp.windows.filter { $0 != excluding && !($0 is NSPanel) && $0.canBecomeMain }
@@ -648,7 +650,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if w.delegate == nil || w.delegate === windowKeeper { w.delegate = windowKeeper }
         Self.configureDesktopWindow(w)
     }
-    func hideToMenuBar() { for w in mainWindows() { w.orderOut(nil) } }
+    static func targetActivationPolicy(hasVisibleMainWindow: Bool) -> NSApplication.ActivationPolicy { hasVisibleMainWindow ? .regular : .accessory }
+    static func needsFullScreenExitBeforeHide(styleMask: NSWindow.StyleMask) -> Bool { styleMask.contains(.fullScreen) }
+    static func activationDelay(wasAccessory: Bool) -> TimeInterval { wasAccessory ? 0.08 : 0.0 }
+    private func finishHideToMenuBar() {
+        guard pendingHideToMenuBar, !allowFullQuit else { return }
+        pendingHideToMenuBar = false
+        exitingFullScreenWindows.removeAll()
+        for w in mainWindows() { w.orderOut(nil) }
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+    }
+    func hideToMenuBar() {
+        guard !allowFullQuit else { return }
+        pendingHideToMenuBar = true
+        let wins = mainWindows()
+        var waitingFullScreen: [NSWindow] = []
+        for w in wins {
+            if Self.needsFullScreenExitBeforeHide(styleMask: w.styleMask) {
+                exitingFullScreenWindows.insert(ObjectIdentifier(w))
+                waitingFullScreen.append(w)
+            } else {
+                w.orderOut(nil)
+            }
+        }
+        if waitingFullScreen.isEmpty {
+            finishHideToMenuBar()
+            return
+        }
+        // Exit macOS native fullscreen BEFORE ordering out so Mission Control never keeps a stuck black Fullscreen Space.
+        for w in waitingFullScreen { w.toggleFullScreen(nil) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, self.pendingHideToMenuBar else { return }
+            self.finishHideToMenuBar()
+        }
+    }
     static func desktopCollectionBehavior(from current: NSWindow.CollectionBehavior) -> NSWindow.CollectionBehavior {
         current.subtracting([.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace, .stationary, .transient]).union([.managed, .fullScreenPrimary])
     }
@@ -658,9 +693,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func showDesktopWindow() {
         suppressInitialWindow = false
+        pendingHideToMenuBar = false
+        exitingFullScreenWindows.removeAll()
+        let wasAccessory = NSApp.activationPolicy() != .regular || NSRunningApplication.current.activationPolicy != .regular
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         let activate = { NSRunningApplication.current.activate(options: [.activateAllWindows]); NSApp.activate() }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
+        let present = { [weak self] in
+            guard let self, !self.pendingHideToMenuBar else { return }
             activate()
             let wins = self.mainWindows()
             if let existing = wins.first {
@@ -673,7 +712,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.openMainWindowAction?()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.pendingHideToMenuBar else { return }
                     let opened = self.mainWindows()
                     if let first = opened.first {
                         self.attachMainWindow(first); first.alphaValue = 1
@@ -685,9 +724,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        guard wasAccessory else { DispatchQueue.main.async(execute: present); return }
+        // Wait until WindowServer finishes promoting .accessory -> .regular so macOS switches to a normal Desktop Space instead of floating over another app's fullscreen Space.
+        func waitRegular(_ left: Int) {
+            guard !pendingHideToMenuBar else { return }
+            if NSRunningApplication.current.activationPolicy == .regular || left <= 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.activationDelay(wasAccessory: true), execute: present)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { waitRegular(left - 1) }
+            }
+        }
+        DispatchQueue.main.async { waitRegular(20) }
     }
     func quitCompletely() { allowFullQuit = true; NSApp.terminate(nil) }
-    func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
+    func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(Self.targetActivationPolicy(hasVisibleMainWindow: !suppressInitialWindow)) }
     static weak var shared: AppDelegate?
     static func quitCompletely() {
         shared?.allowFullQuit = true
@@ -706,6 +756,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in if self?.suppressInitialWindow == true { self?.hideToMenuBar() } }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in self?.allowFullQuit = true }
+        NotificationCenter.default.addObserver(forName: NSWindow.didExitFullScreenNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let w = note.object as? NSWindow else { return }
+            let oid = ObjectIdentifier(w)
+            guard self.exitingFullScreenWindows.remove(oid) != nil else { return }
+            if self.pendingHideToMenuBar {
+                w.orderOut(nil)
+                if self.exitingFullScreenWindows.isEmpty { self.finishHideToMenuBar() }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, let closing = note.object as? NSWindow, !(closing is NSPanel), closing.canBecomeMain else { return }
+            if self.keptMainWindow === closing { self.keptMainWindow = nil }
+            self.exitingFullScreenWindows.remove(ObjectIdentifier(closing))
+            DispatchQueue.main.async {
+                guard !self.allowFullQuit, !self.mainWindows(excluding: closing).contains(where: { $0.isVisible }) else { return }
+                if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+            }
+        }
         for (ev, tag) in [(NSWorkspace.didWakeNotification, "wake"), (NSWorkspace.willSleepNotification, "sleep"), (NSWorkspace.screensDidWakeNotification, "screen_wake"), (NSWorkspace.screensDidSleepNotification, "screen_sleep")] {
             NSWorkspace.shared.notificationCenter.addObserver(forName: ev, object: nil, queue: .main) { _ in
                 Task { @MainActor in IdeStore.shared.recordLifePulse(tag); if tag == "wake" { IdeStore.shared.syncAppleCalendarOverlay() } }

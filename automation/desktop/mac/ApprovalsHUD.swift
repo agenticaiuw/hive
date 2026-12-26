@@ -40,7 +40,7 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
                 let isApi = url.path.hasPrefix("/api/") || url.path.hasPrefix("/app/")
                 let target = (isApi && (sc == "applewebdata" || (sameServer && !(url.query ?? "").contains("key=")))) ? pq : url.absoluteString
                 s.openHiveTarget(target)
-                if sc == "hive" { NSApp.activate(ignoringOtherApps: true); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() }
+                if sc == "hive" { (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() }
             }
         }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -197,7 +197,7 @@ struct ApprovalCard: View {
                                     .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
                             }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact corner popup" : "Expand to centered review sheet")
                         }
-                        if a.taskId > 0 { Button { s.open(task: a.taskId); NSApp.activate(ignoringOtherApps: true); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 9.5, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
+                        if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 9.5, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
                     } }
                 } }
             }
@@ -790,7 +790,7 @@ final class AppUpdateIndicator {
         panel = window
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.isOpaque = false; window.backgroundColor = .clear
+        window.isOpaque = false; window.backgroundColor = .clear; window.hidesOnDeactivate = false
         window.hasShadow = true; window.ignoresMouseEvents = false
         window.contentView = NSHostingView(rootView:
             HStack(spacing: 12) {
