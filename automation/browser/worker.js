@@ -25,15 +25,27 @@ const inTab = async (tab, func, args = []) => {
   if (r?.error) throw new Error(String(r.error?.message || r.error));
   return r?.result;
 };
-const withTimeout = (p, ms, label) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms))]);
+const withTimeout = (p, ms, label) => {
+  let timer;
+  const race = Promise.race([
+    Promise.resolve(p),
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms); }),
+  ]);
+  return race.finally(() => { if (timer !== undefined && typeof clearTimeout === 'function') clearTimeout(timer); });
+};
 
+const LOAD_TIMEOUT_MS = 15_000, TAB_GET_TIMEOUT_MS = 3_000;
 async function loaded(tab) {
-  for (let t = 0; t < 60; t++) {
-    let x; try { x = await chrome.tabs.get(tab); } catch { break; }
-    if (x.status === 'complete' && !x.pendingUrl) return x;
+  const deadline = Date.now() + LOAD_TIMEOUT_MS;
+  let last = null;
+  while (Date.now() < deadline) {
+    let x;
+    try { x = await withTimeout(chrome.tabs.get(tab), TAB_GET_TIMEOUT_MS, 'tabs.get'); } catch { break; }
+    if (x) last = x;
+    if (x?.status === 'complete' && !x.pendingUrl) return x;
     await sleep(250);
   }
-  return chrome.tabs.get(tab);
+  return (await withTimeout(chrome.tabs.get(tab), TAB_GET_TIMEOUT_MS, 'tabs.get').catch(() => null)) || last || { id: tab, title: '', url: '' };
 }
 
 async function runJs(tab, code) {
@@ -122,14 +134,29 @@ async function captureVisible(t, required) {
 
 const agentTabs = new Map();
 const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set(), lastMarkMeta = new Map();
-const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, REAP_GRACE_MS = 5_000, MAX_TABS_PER_TASK = 4;
+const markLocks = new Map(), markPending = new Map(), markRetryTimers = new Map();
+const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, REAP_GRACE_MS = 5_000, MAX_TABS_PER_TASK = 4, MARK_TIMEOUT_MS = 4_000;
 const ACTIVE_TASK_STATUSES = new Set(['working', 'open', 'needs']);
 const taskPriority = (s) => (s === 'working' ? 0 : s === 'needs' ? 1 : s === 'open' ? 2 : 3);
 let agentTabsLoaded = false, lastReapPoll = 0, reaping = false;
+let hiveAgentWindowId = null, agentWindowLock = Promise.resolve(), creatingInAgentWindow = false;
 const hasNativeTabGroups = () => typeof chrome.tabs?.group === 'function' && typeof chrome.tabGroups?.update === 'function';
 const agentIconUrl = () => chrome.runtime?.getURL?.('agent-icon.png') || '';
 const isSafariBrowser = () => /^safari-web-extension:/i.test(agentIconUrl())
   || (typeof navigator === 'object' && /Safari/i.test(navigator?.userAgent || '') && !/Chrome|Chromium|Edg|Firefox|OPR/i.test(navigator?.userAgent || ''));
+const isIosBrowser = () => typeof navigator === 'object' && /iPhone|iPad|iPod/i.test(navigator?.userAgent || '');
+const shouldUseDedicatedAgentWindow = () => isSafariBrowser() && !isIosBrowser() && !hasNativeTabGroups() && typeof chrome.windows?.create === 'function';
+const raceTimeout = (p, ms) => {
+  const prom = Promise.resolve(p);
+  if (typeof setTimeout !== 'function' || !(ms > 0)) return prom;
+  let t;
+  return Promise.race([prom, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout')), ms); })])
+    .finally(() => { if (t !== undefined && typeof clearTimeout === 'function') clearTimeout(t); });
+};
+const clearMarkRetry = (id) => {
+  const t = markRetryTimers.get(id);
+  if (t !== undefined) { markRetryTimers.delete(id); if (typeof clearTimeout === 'function') clearTimeout(t); }
+};
 const isHiveFaviconUrl = (u) => typeof u === 'string' && (
   u === HIVE_FAVICON_HREF
   || (u.startsWith('data:image/svg+xml') && u.includes('%235b9bf8'))
@@ -141,11 +168,27 @@ const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)
 const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
 const taskMatchesLabel = (t, lbl) => { const p = labelPrefix(lbl), ttl = String(t?.title || '').trim().toLowerCase(); return Boolean(p && ttl && (ttl.startsWith(p) || p.startsWith(ttl))); };
 const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
-  ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, agentId: Number(v.agentId) || 0, createdAt: Number(v.createdAt) || now, lastUsedAt: Number(v.lastUsedAt) || Number(v.createdAt) || now, keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped && hasNativeTabGroups()) }
-  : { label: cleanLabel(v), taskId: 0, agentId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
+  ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, agentId: Number(v.agentId) || 0, windowId: Number(v.windowId) || 0, createdAt: Number(v.createdAt) || now, lastUsedAt: Number(v.lastUsedAt) || Number(v.createdAt) || now, keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped && hasNativeTabGroups()) }
+  : { label: cleanLabel(v), taskId: 0, agentId: 0, windowId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
 const isActiveAgentTab = (id) => { const tid = Number(id), m = agentTabs.get(tid); return Boolean(tid && !takenOverTabs.has(tid) && m && !m.takenOver); };
-const isOwnerActiveTab = (cur) => Boolean(cur?.active);
-const dropAgentTab = (id) => { lastMarkMeta.delete(id); if (!agentTabs.delete(id)) return false; if (![...agentTabs.values()].some((m) => !m.takenOver)) hiveGroupIds.clear(); return true; };
+async function isOwnerActiveTab(cur) {
+  if (!cur?.active) return false;
+  if (hiveAgentWindowId != null && cur.windowId === hiveAgentWindowId && isActiveAgentTab(cur.id)) {
+    const w = await chrome.windows?.get?.(cur.windowId)?.catch?.(() => null);
+    return Boolean(w?.focused);
+  }
+  return true;
+}
+const dropAgentTab = (id) => {
+  lastMarkMeta.delete(id);
+  clearMarkRetry(id);
+  if (!agentTabs.delete(id)) return false;
+  if (![...agentTabs.values()].some((m) => !m.takenOver)) {
+    hiveGroupIds.clear();
+    hiveAgentWindowId = null;
+  }
+  return true;
+};
 const syncAgentBadge = () => {
   let n = 0; for (const m of agentTabs.values()) if (!m.takenOver) n++;
   chrome.action?.setBadgeText?.({ text: n ? String(n) : '' })?.catch?.(() => {});
@@ -154,6 +197,7 @@ const syncAgentBadge = () => {
 const syncAgentTabs = () => {
   syncAgentBadge();
   const payload = { hiveAgentTabs: [...agentTabs.entries()] };
+  if (hiveAgentWindowId != null || shouldUseDedicatedAgentWindow()) payload.hiveAgentWindowId = hiveAgentWindowId;
   chrome.storage?.session?.set?.(payload)?.catch?.(() => {});
   chrome.storage?.local?.set?.(payload)?.catch?.(() => {});
 };
@@ -162,18 +206,22 @@ const readStoreKey = async (key) => {
   return sv !== undefined && (!Array.isArray(sv) || sv.length) ? sv : (await chrome.storage?.local?.get?.(key)?.catch?.(() => null))?.[key];
 };
 const loadAgentTabs = async () => {
-  if (agentTabsLoaded && agentTabs.size) return;
+  if (agentTabsLoaded && (agentTabs.size || hiveAgentWindowId != null)) return;
   agentTabsLoaded = true;
   for (const item of (await readStoreKey('hiveAgentTabs')) || []) {
     if (Array.isArray(item) && item[0] && !agentTabs.has(Number(item[0]))) agentTabs.set(Number(item[0]), normAgentTab(item[1]));
     else if (typeof item === 'number' && !agentTabs.has(item)) agentTabs.set(item, normAgentTab('Hive Agent'));
+  }
+  if (hiveAgentWindowId == null) {
+    const wid = Number(await readStoreKey('hiveAgentWindowId'));
+    if (Number.isFinite(wid) && wid > 0) hiveAgentWindowId = wid;
   }
   syncAgentBadge();
 };
 const trackAgentTab = (tabId, patch = {}) => {
   if (!tabId) return null;
   const now = Date.now(), prev = agentTabs.get(tabId);
-  const meta = { label: patch.label ? cleanLabel(patch.label) : (prev?.label || 'Hive Agent'), taskId: Number(patch.taskId) || prev?.taskId || 0, agentId: Number(patch.agentId) || prev?.agentId || 0, createdAt: prev?.createdAt || now, lastUsedAt: now, keepOpen: patch.keepOpen !== undefined ? Boolean(patch.keepOpen) : Boolean(prev?.keepOpen), takenOver: patch.takenOver !== undefined ? Boolean(patch.takenOver) : Boolean(prev?.takenOver), grouped: patch.grouped !== undefined ? Boolean(patch.grouped) : Boolean(prev?.grouped) };
+  const meta = { label: patch.label ? cleanLabel(patch.label) : (prev?.label || 'Hive Agent'), taskId: Number(patch.taskId) || prev?.taskId || 0, agentId: Number(patch.agentId) || prev?.agentId || 0, windowId: Number(patch.windowId) || prev?.windowId || 0, createdAt: prev?.createdAt || now, lastUsedAt: now, keepOpen: patch.keepOpen !== undefined ? Boolean(patch.keepOpen) : Boolean(prev?.keepOpen), takenOver: patch.takenOver !== undefined ? Boolean(patch.takenOver) : Boolean(prev?.takenOver), grouped: patch.grouped !== undefined ? Boolean(patch.grouped) : Boolean(prev?.grouped) };
   agentTabs.set(tabId, meta); syncAgentTabs(); return meta;
 };
 const touchAgentTab = (tabId, taskId = 0, agentId = 0) => {
@@ -227,15 +275,68 @@ async function moveAdjacentToAgentTabs(tabId, windowId) {
     await chrome.tabs.move(tabId, { index: targetIndex });
   } catch {}
 }
+async function createDedicatedSafariTab(url, metaPatch = null) {
+  const runLocked = agentWindowLock.catch(() => {}).then(async () => {
+    let tab = null, wid = null;
+    creatingInAgentWindow = true;
+    try {
+      if (hiveAgentWindowId != null) {
+        const win = await chrome.windows?.get?.(hiveAgentWindowId)?.catch?.(() => null);
+        const wTabs = win && typeof chrome.tabs?.query === 'function'
+          ? await chrome.tabs.query({ windowId: hiveAgentWindowId }).catch(() => null)
+          : null;
+        const pureAgentWin = Boolean(win && Array.isArray(wTabs) && wTabs.length > 0 && wTabs.every((t) => isActiveAgentTab(t.id)));
+        if (pureAgentWin) {
+          tab = await chrome.tabs.create({ url, active: false, windowId: hiveAgentWindowId }).catch(() => null);
+          wid = tab?.windowId ?? hiveAgentWindowId;
+        } else {
+          hiveAgentWindowId = null;
+        }
+      }
+      if (!tab?.id) {
+        let win = await chrome.windows.create({ url, focused: false }).catch(() => null);
+        if (!win?.id) win = await chrome.windows.create({ url }).catch(() => null);
+        if (win?.id != null) {
+          wid = win.id;
+          tab = Array.isArray(win.tabs) ? win.tabs[0] : null;
+          if (!tab?.id && typeof chrome.tabs?.query === 'function') {
+            const q = await chrome.tabs.query({ windowId: wid }).catch(() => []);
+            tab = q?.[0] || null;
+          }
+          if (tab?.id) hiveAgentWindowId = wid;
+        }
+      }
+      if (tab?.id != null) {
+        const resolvedWid = tab.windowId ?? wid;
+        if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped: false, windowId: resolvedWid });
+        else if (hiveAgentWindowId != null) syncAgentTabs();
+        return { tab, grouped: false, windowId: resolvedWid };
+      }
+      return null;
+    } finally {
+      creatingInAgentWindow = false;
+    }
+  });
+  agentWindowLock = runLocked.catch(() => {});
+  return runLocked;
+}
 async function createBackgroundTab(url, metaPatch = null) {
+  if (shouldUseDedicatedAgentWindow()) {
+    const dedicated = await createDedicatedSafariTab(url, metaPatch);
+    if (dedicated?.tab?.id != null) {
+      if (metaPatch) markAgentTab(dedicated.tab.id, metaPatch.label, { windowId: dedicated.windowId, grouped: false }).catch(() => {});
+      return dedicated;
+    }
+  }
   const wins = await chrome.windows?.getAll?.({ windowTypes: ['normal'] }).catch(() => null);
   const target = wins?.find((w) => w.state !== 'fullscreen') || wins?.[0];
   const tab = await chrome.tabs.create(target?.id != null ? { url, active: false, windowId: target.id } : { url, active: false });
   const grouped = hasNativeTabGroups(), wid = tab?.windowId ?? target?.id;
   if (tab?.id != null) {
-    if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped });
+    if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped, windowId: wid });
     if (grouped) await ensureHiveTabGroup(tab.id, wid);
     else await moveAdjacentToAgentTabs(tab.id, wid);
+    if (metaPatch) markAgentTab(tab.id, metaPatch.label, { windowId: wid, grouped, skipGroup: true }).catch(() => {});
   }
   return { tab, grouped, windowId: wid };
 }
@@ -257,14 +358,25 @@ chrome.tabs?.onRemoved?.addListener?.((id) => {
   takenOverTabs.delete(id);
   if (dropAgentTab(id)) syncAgentTabs();
 });
-chrome.windows?.onRemoved?.addListener?.((wid) => { hiveGroupIds.delete(wid); });
+chrome.windows?.onRemoved?.addListener?.((wid) => {
+  hiveGroupIds.delete(wid);
+  if (hiveAgentWindowId != null && wid === hiveAgentWindowId) { hiveAgentWindowId = null; syncAgentTabs(); }
+});
 chrome.tabGroups?.onRemoved?.addListener?.((g) => { for (const [wid, gid] of [...hiveGroupIds.entries()]) if (gid === g?.id) hiveGroupIds.delete(wid); });
 chrome.tabs?.onCreated?.addListener?.(async (t) => {
-  if (!t?.id || !t.openerTabId) return;
-  await loadAgentTabs(); const p = agentTabs.get(t.openerTabId); if (!p || p.takenOver) return;
+  if (!t?.id || isActiveAgentTab(t.id)) return;
+  await loadAgentTabs();
+  if (isActiveAgentTab(t.id)) return;
+  let p = t.openerTabId ? agentTabs.get(t.openerTabId) : null;
+  if ((!p || p.takenOver) && !creatingInAgentWindow && hiveAgentWindowId != null && t.windowId === hiveAgentWindowId && !t.active && /^https?:/i.test(t.pendingUrl || t.url || '')) {
+    for (const [id, m] of agentTabs.entries()) {
+      if (isActiveAgentTab(id) && m.windowId === hiveAgentWindowId) { p = m; break; }
+    }
+  }
+  if (!p || p.takenOver) return;
   const grouped = hasNativeTabGroups();
-  trackAgentTab(t.id, { label: p.label, taskId: p.taskId, agentId: p.agentId, keepOpen: p.keepOpen, grouped });
-  if (!grouped) await moveAdjacentToAgentTabs(t.id, t.windowId);
+  trackAgentTab(t.id, { label: p.label, taskId: p.taskId, agentId: p.agentId, keepOpen: p.keepOpen, grouped, windowId: t.windowId });
+  if (!grouped && !(hiveAgentWindowId != null && t.windowId === hiveAgentWindowId)) await moveAdjacentToAgentTabs(t.id, t.windowId);
   markAgentTab(t.id, p.label, { windowId: t.windowId, grouped }).catch(() => {});
 });
 chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
@@ -280,38 +392,85 @@ chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
     if (favHit && !titleHit && !statusHit && prev.fav === ch.favIconUrl && now - prev.at < 1500) return;
     if (!statusHit && now - prev.at < 200 && (!titleHit || prev.title === ch.title) && (!favHit || prev.fav === ch.favIconUrl)) return;
   }
-  lastMarkMeta.set(id, {
-    at: now,
-    fav: favHit ? ch.favIconUrl : (ch?.status === 'complete' ? '' : (prev?.fav || '')),
-    title: titleHit ? ch.title : (ch?.status === 'complete' ? '' : (prev?.title || '')),
-  });
-  await markAgentTab(id, m?.label || 'Hive Agent').catch(() => {});
+  const ok = await markAgentTab(id, m?.label || 'Hive Agent').catch(() => false);
+  if (ok) {
+    lastMarkMeta.set(id, {
+      at: Date.now(),
+      fav: favHit ? ch.favIconUrl : (ch?.status === 'complete' ? '' : (prev?.fav || '')),
+      title: titleHit ? ch.title : (ch?.status === 'complete' ? '' : (prev?.title || '')),
+    });
+  } else {
+    lastMarkMeta.delete(id);
+  }
 });
-async function markAgentTab(tabId, label, opts = {}) {
-  if (!isActiveAgentTab(tabId)) return;
+const scheduleMarkRetry = (tabId, label, opts = {}) => {
+  if (typeof setTimeout !== 'function' || !isActiveAgentTab(tabId) || markRetryTimers.has(tabId)) return;
+  const timer = setTimeout(() => {
+    markRetryTimers.delete(tabId);
+    if (!isActiveAgentTab(tabId)) return;
+    markAgentTab(tabId, label, { ...opts, retry: false }).catch(() => {});
+  }, 600);
+  timer?.unref?.();
+  markRetryTimers.set(tabId, timer);
+};
+async function runMarkAgentTab(tabId, label, opts = {}) {
+  if (!isActiveAgentTab(tabId)) return false;
   const meta = agentTabs.get(Number(tabId));
   const lbl = cleanLabel(label || meta?.label);
   let grouped = Boolean(opts.grouped && hasNativeTabGroups());
   if (hasNativeTabGroups() && !opts.skipGroup) grouped = (await ensureHiveTabGroup(tabId, opts.windowId)) != null;
-  if (!isActiveAgentTab(tabId)) return;
+  if (!isActiveAgentTab(tabId)) return false;
   if (meta && meta.grouped !== grouped) { meta.grouped = grouped; syncAgentTabs(); }
   const skipFavicon = isSafariBrowser();
   const extIconUrl = skipFavicon ? '' : agentIconUrl();
-  if (chrome.scripting?.insertCSS) Promise.resolve(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' })).catch(() => {});
-  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl, skipFavicon] })).catch(() => {});
+  if (chrome.scripting?.insertCSS) raceTimeout(chrome.scripting.insertCSS({ target: { tabId }, css: '@keyframes __hivePulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(91,155,248,.6)}50%{opacity:.55;box-shadow:0 0 0 5px rgba(91,155,248,0)}}' }), MARK_TIMEOUT_MS).catch(() => {});
+  if (!chrome.scripting?.executeScript) return true;
+  try {
+    const res = await raceTimeout(chrome.scripting.executeScript({ target: { tabId }, func: badgeAgentPage, args: [lbl, tabId, grouped, extIconUrl, skipFavicon] }), MARK_TIMEOUT_MS);
+    const ok = !res?.[0]?.error;
+    if (ok) clearMarkRetry(tabId);
+    else if (opts.retry !== false) scheduleMarkRetry(tabId, lbl, { windowId: opts.windowId, grouped, skipGroup: true });
+    return ok;
+  } catch {
+    if (opts.retry !== false) scheduleMarkRetry(tabId, lbl, { windowId: opts.windowId, grouped, skipGroup: true });
+    return false;
+  }
+}
+function markAgentTab(tabId, label, opts = {}) {
+  const id = Number(tabId);
+  if (!isActiveAgentTab(id)) return Promise.resolve(false);
+  if (markLocks.has(id)) {
+    markPending.set(id, { label, opts });
+    return markLocks.get(id).catch(() => false);
+  }
+  const task = (async () => {
+    let ok = await runMarkAgentTab(id, label, opts);
+    while (markPending.has(id) && isActiveAgentTab(id)) {
+      const next = markPending.get(id);
+      markPending.delete(id);
+      ok = (await runMarkAgentTab(id, next.label, next.opts)) || ok;
+    }
+    return ok;
+  })();
+  markLocks.set(id, task);
+  task.finally(() => { if (markLocks.get(id) === task) markLocks.delete(id); });
+  return task;
 }
 async function releaseAgentTab(tabId, { markTakenOver = true } = {}) {
   await loadAgentTabs(); const id = Number(tabId); if (!id) return false;
   lastMarkMeta.delete(id);
+  clearMarkRetry(id);
   if (markTakenOver) takenOverTabs.add(id);
   const m = agentTabs.get(id);
+  const tabWinId = m?.windowId || (hiveAgentWindowId != null ? (await chrome.tabs?.get?.(id)?.catch?.(() => null))?.windowId || 0 : 0);
+  if (markTakenOver && hiveAgentWindowId != null && tabWinId === hiveAgentWindowId) hiveAgentWindowId = null;
   if (m) {
     if (markTakenOver) m.takenOver = true;
-    if (![...agentTabs.values()].some((x) => !x.takenOver)) hiveGroupIds.clear();
+    if (![...agentTabs.values()].some((x) => !x.takenOver)) { hiveGroupIds.clear(); hiveAgentWindowId = null; }
     syncAgentTabs();
   }
   await chrome.tabs?.ungroup?.([id])?.catch?.(() => {});
-  if (chrome.scripting?.executeScript) await Promise.resolve(chrome.scripting.executeScript({ target: { tabId: id }, func: unbadgeAgentPage })).catch(() => {});
+  if (chrome.scripting?.executeScript) await raceTimeout(chrome.scripting.executeScript({ target: { tabId: id }, func: unbadgeAgentPage }), MARK_TIMEOUT_MS).catch(() => {});
   return Boolean(m);
 }
 const takeoverAgentTab = (tabId) => releaseAgentTab(tabId, { markTakenOver: true });
@@ -332,14 +491,16 @@ async function closeAllAgentTabs({ taskId = 0, includeKeepOpen = false } = {}) {
   if (dirty) syncAgentTabs();
   return closed;
 }
-async function findReusableTab(url, label, taskId) {
-  const sameOwner = (id, m) => isActiveAgentTab(id) && !m.keepOpen && (taskId > 0 ? m.taskId === taskId : (label !== 'Hive Agent' && m.label === label));
+async function findReusableTab(url, label, taskId, agentId = 0) {
+  const sameOwner = (id, m) => isActiveAgentTab(id) && !m.keepOpen
+    && !(agentId > 0 && m.agentId > 0 && m.agentId !== agentId)
+    && (taskId > 0 ? m.taskId === taskId : (label !== 'Hive Agent' && m.label === label));
   const wantOrigin = urlOrigin(url), owned = [];
   for (const [id, meta] of [...agentTabs.entries()]) {
     if (!sameOwner(id, meta)) continue;
     const cur = await chrome.tabs.get(id).catch(() => null);
     if (!cur) { dropAgentTab(id); syncAgentTabs(); continue; }
-    if (isOwnerActiveTab(cur)) continue;
+    if (await isOwnerActiveTab(cur)) continue;
     if (wantOrigin && urlOrigin(cur.url) === wantOrigin) return id;
     owned.push([id, meta.lastUsedAt || meta.createdAt || 0]);
   }
@@ -386,7 +547,7 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
             const aid = Number(hit.agent_id ?? hit.agentId) || 0;
             if (aid > 0 && !meta.agentId) meta.agentId = aid;
             dirty = true;
-          } else taskDone = true;
+          } else if (!meta.agentId) taskDone = true;
         }
       }
       if (withinGrace) taskDone = false;
@@ -424,25 +585,28 @@ const RUN = {
       try {
         const cur = await chrome.tabs.get(reqTab).catch(() => null);
         // Never navigate the owner's active tab, taken-over tab, or unowned tab; open a fresh background tab instead.
-        if (cur && !isOwnerActiveTab(cur) && isActiveAgentTab(reqTab)) {
+        if (cur && !(await isOwnerActiveTab(cur)) && isActiveAgentTab(reqTab)) {
           t = await chrome.tabs.update(reqTab, { url, active: false });
           openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(reqTab)?.grouped);
-          trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen });
+          trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen, windowId: openWinId });
+          markAgentTab(reqTab, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
         } else t = await bgCreate();
       } catch { t = await bgCreate(); }
     } else {
-      const reuse = keepOpen ? 0 : await findReusableTab(url, label, tid);
+      const reuse = keepOpen ? 0 : await findReusableTab(url, label, tid, aid);
       if (reuse) {
         t = await chrome.tabs.update(reuse, { url, active: false });
-        openWinId = t?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
-        trackAgentTab(reuse, { label, taskId: tid, agentId: aid });
+        openWinId = t?.windowId ?? agentTabs.get(reuse)?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
+        trackAgentTab(reuse, { label, taskId: tid, agentId: aid, windowId: openWinId });
+        markAgentTab(reuse, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
       } else t = await bgCreate();
     }
     const x = await loaded(t.id);
-    if (chrome.scripting?.executeScript) Promise.resolve(chrome.scripting.executeScript({ target: { tabId: x.id }, world: 'MAIN', func: verifyInPage, args: [[], 0] })).catch(() => {});
+    if (!isSafariBrowser() && chrome.scripting?.executeScript) Promise.resolve(chrome.scripting.executeScript({ target: { tabId: x.id }, world: 'MAIN', func: verifyInPage, args: [[], 0] })).catch(() => {});
     await markAgentTab(x.id, label, { windowId: x.windowId ?? openWinId, grouped: openGrouped });
     touchAgentTab(x.id, tid, aid);
-    return `Tab ${x.id}: ${x.title}\n${x.url}`;
+    const latest = (typeof chrome.tabs?.get === 'function' ? await chrome.tabs.get(x.id).catch(() => null) : null) || x;
+    return `Tab ${latest.id}: ${latest.title}\n${latest.url}`;
   },
   browser_read: async ({ tab, _task_id, task_id, taskId, _agent_id, agent_id, agentId }) => {
     const id = await requireAgentTab(tab, 'browser_read', { taskId: Number(_task_id || task_id || taskId || 0) || 0, agentId: Number(_agent_id || agent_id || agentId || 0) || 0 });
@@ -528,7 +692,7 @@ const RUN = {
   browser_close: async ({ tab }) => {
     const id = await requireAgentTab(tab, 'browser_close', { ensureGroup: false });
     const cur = await chrome.tabs?.get?.(id)?.catch?.(() => null);
-    if (cur && isOwnerActiveTab(cur)) throw new Error(`Refused to close active tab ${id}: the owner is currently viewing it.`);
+    if (cur && await isOwnerActiveTab(cur)) throw new Error(`Refused to close active tab ${id}: the owner is currently viewing it.`);
     await chrome.tabs.remove(id); if (dropAgentTab(id)) syncAgentTabs();
     return 'Closed.';
   },
@@ -731,8 +895,13 @@ async function pageCode(url) {
   const code = rules.filter((r) => r.code).map((r) => { try { return JSON.parse(r.code); } catch { return {}; } });
   cache.set(key, { at: Date.now(), code }); return code;
 }
+const badgeIfAgent = async (tabId) => {
+  await loadAgentTabs();
+  if (isActiveAgentTab(tabId)) markAgentTab(tabId, agentTabs.get(tabId)?.label || 'Hive Agent').catch(() => {});
+};
 chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => {
   if (frameId) return; wakeLoop();
+  badgeIfAgent(tabId);
   for (const { css, js, redirect } of await pageCode(url)) {
     if (redirect?.from && redirect?.to && new URL(url).pathname === redirect.from) {
       const cur = await chrome.tabs.get(tabId).catch(() => null);
@@ -742,10 +911,12 @@ chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId, url }) => 
     if (css) chrome.scripting.insertCSS({ target: { tabId }, css }).catch(() => {});
   }
 });
+chrome.webNavigation.onDOMContentLoaded?.addListener?.(({ tabId, frameId }) => {
+  if (!frameId) badgeIfAgent(tabId);
+});
 const pageJs = async ({ tabId, frameId, url }) => {
   if (frameId) return;
-  await loadAgentTabs();
-  if (isActiveAgentTab(tabId)) markAgentTab(tabId, agentTabs.get(tabId)?.label || 'Hive Agent').catch(() => {});
+  badgeIfAgent(tabId);
   for (const { js } of await pageCode(url)) if (js) runJs(tabId, js).catch((e) => console.warn('Hive rule:', e.message));
 };
 chrome.webNavigation.onCompleted.addListener(pageJs);

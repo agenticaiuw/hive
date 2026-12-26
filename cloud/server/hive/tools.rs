@@ -1297,8 +1297,13 @@ impl Hive {
                 .unwrap_or(0)
         } else { task };
         if name.starts_with("browser_") && name != "browser_tabs" && args.is_object() {
-            if eff_task > 0 { args["_task_id"] = json!(eff_task); if name == "browser_open" { let lbl = self.db.get("select title from tasks where id=?", args!(eff_task)).map(|r| short(&s(&r["title"]), 28)).unwrap_or_default(); if !lbl.is_empty() { args["_owner_label"] = json!(lbl); } } }
+            if eff_task > 0 { args["_task_id"] = json!(eff_task); }
             if agent > 0 { args["_agent_id"] = json!(agent); }
+            if name == "browser_open" && s(&args["_owner_label"]).is_empty() {
+                let lbl = (eff_task > 0).then(|| self.db.get("select title from tasks where id=?", args!(eff_task)).map(|r| short(&s(&r["title"]), 28))).flatten().filter(|v| !v.is_empty())
+                    .or_else(|| (agent > 0).then(|| self.db.get("select name from agents where id=?", args!(agent)).map(|r| short(&s(&r["name"]), 28))).flatten().filter(|v| !v.is_empty() && !(v.starts_with("external:") || v.starts_with("antigravity:") || v.starts_with("claude:") || v.starts_with("codex:"))));
+                if let Some(lbl) = lbl { args["_owner_label"] = json!(lbl); }
+            }
         }
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
         let res = self.call_node(&node, name, &args, agent, secs);

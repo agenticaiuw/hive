@@ -8,7 +8,7 @@ const hiveSrc = code('hive.js').replace(/^export /gm, '');
 const hivePageFns = vm.runInNewContext(`${hiveSrc}\n({ HIVE_FAVICON_HREF, badgeAgentPage, unbadgeAgentPage })`, { URL, URLSearchParams, Response, AbortController, AbortSignal, setTimeout, clearTimeout, JSON, crypto, navigator: {}, chrome: { storage: { local: { get: async () => ({}), set: async () => {} } } } });
 const workerSrc = code('worker.js').replace(/^import .*$/gm, '').split('async function run(c, call)')[0];
 const clipSrc = 'function clipPage(' + code('worker.js').split('function clipPage(')[1].split('try { chrome.contextMenus')[0];
-const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout, ...hivePageFns });
+const workerCtx = (chrome) => vm.runInNewContext(`${workerSrc}\n({ TOOLS, RUN })`, { chrome, setTimeout, clearTimeout, ...hivePageFns });
 const clipCtx = (chrome, api) => vm.runInNewContext(`const inTab = async (tab, func, args = []) => (await chrome.scripting.executeScript({ target: { tabId: tab }, func, args }))[0]?.result;\nconst conf = async () => (await chrome.storage.local.get('hive')).hive;\n${clipSrc}\n({ clipPage, saveIdeaClip, flushIdeaQueue })`, { chrome, api, URL });
 const handlers = (tabs, windows) => workerCtx({ tabs, windows }).RUN;
 const plain = (v) => JSON.parse(JSON.stringify(v));
@@ -54,7 +54,8 @@ test('background browser_type, browser_type_password, and iframe runJs never ste
   assert.ok(!pw.includes('.focus('), 'browser_type_password must not call focus()');
   assert.ok(src.includes('w.focus = () => {}') && src.includes("querySelectorAll('iframe')"), 'runJs must suppress focus/dialogs in top window and iframes');
   assert.ok(src.includes('if (document.hasFocus()) el.scrollIntoView'), 'browser_click must skip scrollIntoView in background tabs');
-  assert.ok(!/chrome\.windows\??\.(?:create|update)\b/.test(src), 'worker.js must never call windows.create or windows.update');
+  assert.ok(!/chrome\.windows\??\.update\b/.test(src), 'worker.js must never call windows.update');
+  assert.ok(src.includes('shouldUseDedicatedAgentWindow()') && src.includes('chrome.windows.create({ url, focused: false })'), 'windows.create must be gated to dedicated background Safari windows with focused: false');
   assert.ok(!/tabs\.update\([^)]*active:\s*true/.test(src), 'worker.js must never activate tabs via tabs.update');
   const runType = async (focused) => {
     const events = [], execs = [], focusOpts = [];
@@ -351,8 +352,9 @@ test('popup composer embeds Image 1 chips inline in #text and persists/restores 
   assert.deepEqual([p2.comp.readText(), stored.popupDraft], ['', undefined]);
 });
 
-function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '', navigator: nav = undefined } = {}) {
-  const src = code('worker.js');
+function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, nativeTabGroups = false, windows, runtimeOrigin = '', navigator: nav = undefined, executeScriptImpl = null, markTimeoutMs = null } = {}) {
+  let src = code('worker.js');
+  if (markTimeoutMs != null) src = src.replace('MARK_TIMEOUT_MS = 4_000', `MARK_TIMEOUT_MS = ${markTimeoutMs}`);
   const start = src.indexOf('const agentTabs = new Map();'), end = src.indexOf('\nasync function run(', start);
   assert.ok(start >= 0 && end > start);
   const tabs = new Map([
@@ -370,7 +372,18 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   const windowsApi = {
     getAll: async () => [...windowsMap.values()],
     get: async (id) => { const w = windowsMap.get(id); if (!w) throw new Error('missing window'); return w; },
-    create: async (opts) => { winCreated.push(opts); const wid = nextWinId++; const w = { id: wid, state: 'normal', focused: !!opts?.focused, tabs: [] }; windowsMap.set(wid, w); return w; },
+    create: async (opts) => {
+      winCreated.push({ ...opts });
+      const wid = nextWinId++;
+      const w = { id: wid, state: 'normal', focused: !!opts?.focused, tabs: [] };
+      if (opts?.url) {
+        const t = { id: nextId++, windowId: wid, active: true, status: 'complete', title: 'Agent Page', url: opts.url };
+        tabs.set(t.id, t);
+        w.tabs.push(t);
+      }
+      windowsMap.set(wid, w);
+      return w;
+    },
     update: async (id, patch) => { winUpdated.push([id, patch]); return windowsMap.get(id); },
     remove: async (id) => { winRemoved.push(id); windowsMap.delete(id); },
     onRemoved: { addListener: (fn) => { listeners.winRemoved = fn; } },
@@ -413,16 +426,16 @@ function makeAgentTabHarness({ initialLocal = {}, hasSession = true, api, native
   }
   const inTabCalls = [], runJsCalls = [];
   const ctx = vm.runInNewContext(
-    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
+    `${src.slice(start, end)}\n({ RUN, agentTabs, hiveGroupIds, getHiveAgentWindowId: () => hiveAgentWindowId, badgeAgentPage, unbadgeAgentPage, HIVE_FAVICON_HREF, isHiveFaviconUrl, isSafariBrowser, isIosBrowser, shouldUseDedicatedAgentWindow, markAgentTab, ensureHiveTabGroup, moveAdjacentToAgentTabs, releaseAgentTab, takeoverAgentTab, closeAgentTabByUser, closeAllAgentTabs, reapAgentTabs, loadAgentTabs, IDLE_TAB_TTL_MS, REAP_GRACE_MS })`,
     {
-      api, ...hivePageFns, ...(nav ? { navigator: nav } : {}),
+      api, setTimeout, clearTimeout, ...hivePageFns, ...(nav ? { navigator: nav } : {}),
       chrome: {
         action: { setBadgeText: async (o) => { badges.push(o.text); }, setBadgeBackgroundColor: async (o) => { badgeColors.push(o.color); } },
         ...(runtimeOrigin ? { runtime: { getURL: (p) => `${runtimeOrigin}/${p}` } } : {}),
         storage, windows: windowsApi, tabs: tabsApi, ...(tabGroupsApi ? { tabGroups: tabGroupsApi } : {}),
         scripting: {
           insertCSS: async (opts) => { cssCalls.push(opts); },
-          executeScript: async (opts) => { scriptCalls.push(opts); return [{ result: 'ok' }]; },
+          executeScript: async (opts) => { scriptCalls.push(opts); return executeScriptImpl ? executeScriptImpl(opts) : [{ result: 'ok' }]; },
         },
       },
       loaded: async (id) => tabs.get(id), verifyInPage: () => {},
@@ -676,24 +689,24 @@ test('Chrome/Chromium native tabGroups groups agent tabs into one blue Hive grou
   assert.equal([...fs.groups.values()][0].title, 'Hive');
 });
 
-test('Safari (no tabGroups) never calls windows.create, targets existing/fullscreen windows in background, right-aligns tabs with ● dot without polluting Safari favicon cache, and auto-closes cleanly', async () => {
-  // 1. Fullscreen-only Safari window: MUST NOT call windows.create; passes explicit windowId + active:false, moves to index:-1, keeps grouped:false & skipFavicon:true.
+test('Desktop Safari opens all agent tabs in one dedicated background window (never polluting owner windows), preserves Safari favicon cache, isolates on takeover/owner tab, while iOS Safari never calls windows.create', async () => {
+  // 1. Desktop Safari: concurrent opens share ONE dedicated background window (focused:false), zero tabs added to owner window 7, zero windows.update, skipFavicon:true, no MAIN-world verifyInPage hang.
   const fs = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://safari-test-ext', windows: [[7, { id: 7, state: 'fullscreen', focused: true }]] });
   assert.equal(fs.ctx.isSafariBrowser(), true);
+  assert.equal(fs.ctx.shouldUseDedicatedAgentWindow(), true);
   await Promise.all([
-    fs.ctx.RUN.browser_open({ url: 'https://first.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
-    fs.ctx.RUN.browser_open({ url: 'https://second.example', tab: 0, _owner_label: 'Scout', _task_id: 21 }),
+    fs.ctx.RUN.browser_open({ url: 'https://first.example', tab: 0, _owner_label: 'Scout', _task_id: 21, _agent_id: 501 }),
+    fs.ctx.RUN.browser_open({ url: 'https://second.example', tab: 0, _owner_label: 'Scout 2', _task_id: 22, _agent_id: 502 }),
   ]);
-  assert.deepEqual([fs.winCreated.length, fs.winUpdated.length], [0, 0], 'Safari must never call windows.create or windows.update');
-  assert.deepEqual(plain(fs.tabCreated), [
-    { url: 'https://first.example', active: false, windowId: 7 },
-    { url: 'https://second.example', active: false, windowId: 7 },
-  ]);
-  assert.deepEqual(plain(fs.moved), [[200, { index: -1 }], [201, { index: -1 }]]);
-  assert.equal(fs.tabs.get(101).active, true, 'owner active tab stays untouched in front');
+  assert.deepEqual(plain(fs.winCreated), [{ url: 'https://first.example', focused: false }], 'concurrent Desktop Safari opens must serialize into ONE dedicated background window');
+  assert.equal(fs.winUpdated.length, 0, 'Desktop Safari must never call windows.update');
+  assert.deepEqual(plain(fs.tabCreated), [{ url: 'https://second.example', active: false, windowId: 50 }], 'subsequent agent tabs must open inside the dedicated window 50, not owner window 7');
+  assert.equal(fs.ctx.getHiveAgentWindowId(), 50);
+  assert.equal(fs.localStore.hiveAgentWindowId, 50, 'dedicated Safari window ID must persist across worker wakes');
+  assert.equal(fs.tabs.get(101).active, true, 'owner active tab stays untouched in owner window');
+  assert.equal(fs.scriptCalls.some((c) => c.world === 'MAIN'), false, 'Safari browser_open must skip MAIN-world verifyInPage pre-injection to avoid WebKit scripting hangs');
   const badgeCalls = fs.scriptCalls.filter((c) => c.func?.name === 'badgeAgentPage');
   assert.ok(badgeCalls.length >= 2 && badgeCalls.every((c) => c.args[2] === false && c.args[3] === '' && c.args[4] === true), 'Safari tabs must pass grouped=false, empty icon URL, and skipFavicon=true so site favicons are never poisoned in Safari Favicon Cache');
-  assert.equal('hiveAgentWindowId' in fs.localStore, false, 'dead hiveAgentWindowId state must not be stored');
   // tabs.onUpdated favIconUrl changes on Safari must NOT trigger re-badging.
   const preFavUpdate = fs.scriptCalls.length;
   await fs.listeners.updated(200, { favIconUrl: 'https://first.example/favicon.ico' });
@@ -728,41 +741,152 @@ test('Safari (no tabGroups) never calls windows.create, targets existing/fullscr
   assert.equal(origIcon.getAttribute('rel'), 'icon', 'Safari must keep original site favicon intact');
   assert.equal(origIcon.getAttribute('data-hive-orig-rel'), null);
   assert.ok(doc.getElementById('__hive_agent_viewport_frame') && doc.getElementById('__hive_agent_top_bar') && doc.getElementById('__hive_agent_tab_badge'));
-  // Active tab in ANY window is protected from overwrite/close; inactive agent tab updates & closes cleanly.
-  fs.tabs.get(200).active = true;
-  await assert.rejects(() => fs.ctx.RUN.browser_close({ tab: 200 }), /Refused to close active tab 200/);
-  fs.tabs.get(200).active = false;
-  await fs.ctx.RUN.browser_open({ url: 'https://first.example/page2', tab: 200, _owner_label: 'Scout', _task_id: 21 });
+  // Inside the unfocused dedicated Safari window, tab 200 has active:true yet agents can still reuse & close it; if owner focuses that window, browser_close protects it!
+  assert.equal(fs.tabs.get(200).active, true);
+  await fs.ctx.RUN.browser_open({ url: 'https://first.example/page2', tab: 200, _owner_label: 'Scout', _task_id: 21, _agent_id: 501 });
   assert.equal(fs.tabs.get(200).url, 'https://first.example/page2');
-  // Child tab via openerTabId moves to far-right with grouped=false and never calls windows.create.
-  fs.tabs.set(205, { id: 205, windowId: 7, active: false, status: 'loading', title: 'Child', url: 'https://child.example', openerTabId: 200 });
+  fs.tabs.get(200).active = true;
+  fs.windowsMap.get(50).focused = true;
+  await assert.rejects(() => fs.ctx.RUN.browser_close({ tab: 200 }), /Refused to close active tab 200/);
+  fs.windowsMap.get(50).focused = false;
+  // Background popup inside dedicated window without openerTabId inherits agent ownership & badges, while owner Start Page tab is NOT hijacked and causes next agent open to spin up a fresh window.
+  fs.tabs.set(205, { id: 205, windowId: 50, active: false, status: 'loading', title: 'Popup', url: 'https://popup.example/report' });
   await fs.listeners.created(fs.tabs.get(205));
-  assert.deepEqual(plain(fs.moved[fs.moved.length - 1]), [205, { index: -1 }]);
-  assert.equal(fs.ctx.agentTabs.get(205).grouped, false);
-  // Grace window protects fresh tabs (<5s) even if active task list is empty; once past grace window & task done -> closes all agent tabs cleanly with zero window removals.
+  assert.equal(fs.ctx.agentTabs.get(205)?.taskId, 21);
+  fs.tabs.set(206, { id: 206, windowId: 50, active: true, status: 'complete', title: 'Start Page', url: 'favorites://' });
+  await fs.listeners.created(fs.tabs.get(206));
+  assert.equal(fs.ctx.agentTabs.has(206), false, 'owner Start Page tab in agent window must not be hijacked');
+  await fs.ctx.RUN.browser_open({ url: 'https://fresh-win.example', tab: 0, _owner_label: 'Scout 3', _task_id: 23, _agent_id: 503 });
+  assert.equal(fs.winCreated.length, 2, 'once an owner tab enters the dedicated window, next agent open must create a new dedicated window');
+  assert.equal(fs.ctx.getHiveAgentWindowId(), 51);
+  // Taking over a tab in dedicated window 51 clears hiveAgentWindowId so the next agent gets window 52.
+  await fs.ctx.takeoverAgentTab(202);
+  assert.equal(fs.ctx.getHiveAgentWindowId(), null);
+  await fs.ctx.RUN.browser_open({ url: 'https://after-takeover.example', tab: 0, _owner_label: 'Scout 4', _task_id: 24, _agent_id: 504 });
+  assert.equal(fs.ctx.getHiveAgentWindowId(), 52);
+  // Reap closes remaining active agent tabs cleanly (protecting grace window first), leaves owner tabs & taken-over tab intact, and clears hiveAgentWindowId.
   assert.deepEqual(plain(await fs.ctx.reapAgentTabs({}, { now: Date.now() + 1_000, force: true, fetchWorking: async () => [] })), []);
   const reaped = await fs.ctx.reapAgentTabs({}, { now: Date.now() + fs.ctx.REAP_GRACE_MS + 1_000, force: true, fetchWorking: async () => [] });
-  assert.deepEqual(plain(reaped).sort((a, b) => a - b), [200, 201, 205]);
-  assert.deepEqual([fs.winCreated.length, fs.winRemoved.length], [0, 0]);
-  assert.ok(fs.tabs.has(101) && fs.tabs.has(102));
-  // 2. Multiple Safari windows (fullscreen + normal): prefers the non-fullscreen window, still zero windows.create.
+  assert.deepEqual(plain(reaped).sort((a, b) => a - b), [200, 201, 203, 205]);
+  assert.equal(fs.ctx.getHiveAgentWindowId(), null);
+  assert.ok(fs.tabs.has(101) && fs.tabs.has(102) && fs.tabs.has(202) && fs.tabs.has(206));
+  // 2. iOS Safari: single-window platform — MUST NOT call windows.create, keeps skipFavicon=true and right-aligns in existing window.
+  const ios = makeAgentTabHarness({
+    hasSession: false,
+    runtimeOrigin: 'safari-web-extension://ios-test-ext',
+    navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
+    windows: [[1, { id: 1, state: 'normal', focused: true }]],
+  });
+  assert.equal(ios.ctx.isSafariBrowser(), true);
+  assert.equal(ios.ctx.isIosBrowser(), true);
+  assert.equal(ios.ctx.shouldUseDedicatedAgentWindow(), false);
+  await ios.ctx.RUN.browser_open({ url: 'https://ios.example', tab: 0, _owner_label: 'Mobile Scout', _task_id: 25 });
+  assert.deepEqual([ios.winCreated.length, ios.winUpdated.length], [0, 0]);
+  assert.deepEqual(plain(ios.tabCreated), [{ url: 'https://ios.example', active: false, windowId: 1 }]);
+  // 3. Non-Safari fallback (no tabGroups): prefers non-fullscreen window, moves adjacent to agent tabs, zero windows.create.
   const multi = makeAgentTabHarness({ hasSession: false, windows: [[1, { id: 1, state: 'fullscreen', focused: true }], [2, { id: 2, state: 'normal', focused: false }]] });
   await multi.ctx.RUN.browser_open({ url: 'https://multi.example', tab: 0, _owner_label: 'Multi', _task_id: 22 });
   assert.deepEqual([multi.winCreated.length, multi.winUpdated.length], [0, 0]);
   assert.deepEqual(plain(multi.tabCreated), [{ url: 'https://multi.example', active: false, windowId: 2 }]);
   assert.deepEqual(plain(multi.moved), [[200, { index: -1 }]]);
-  const multiBadge = multi.scriptCalls.find((c) => c.func?.name === 'badgeAgentPage');
-  assert.equal(multiBadge.args[2], false);
-  // 3. Safari adjacent tab-strip grouping: when numeric indices exist and owner opens a tab after Agent 1, Agent 2 moves directly next to Agent 1 without stealing focus.
   const adj = makeAgentTabHarness({ hasSession: false });
   adj.tabs.get(101).index = 0; adj.tabs.get(102).index = 1;
   await adj.ctx.RUN.browser_open({ url: 'https://agent1.example', tab: 0, _owner_label: 'Sweep', _task_id: 23 });
   adj.tabs.get(200).index = 2;
   adj.tabs.set(103, { id: 103, windowId: 1, index: 3, active: false, status: 'complete', title: 'Owner Later Tab', url: 'https://owner.example' });
   await adj.ctx.RUN.browser_open({ url: 'https://agent2.example', tab: 0, _owner_label: 'Sweep', _task_id: 23 });
-  assert.deepEqual(plain(adj.moved), [[200, { index: -1 }], [201, { index: 3 }]], 'second Safari agent tab must move adjacent to last active Hive agent tab (index 2 -> 3)');
+  assert.deepEqual(plain(adj.moved), [[200, { index: -1 }], [201, { index: 3 }]]);
   assert.equal(adj.tabs.get(101).active, true);
   assert.equal(adj.tabs.get(201).active, false);
+});
+
+test('concurrent subagents on Safari never wedge on stalled executeScript, retry failed early onUpdated badges, isolate tab reuse per agent, and re-apply badgeAgentPage on DOMContentLoaded/load', async () => {
+  // 1. 4 concurrent subagents opening Safari tabs: 1st tab's executeScript stalls past MARK_TIMEOUT_MS, yet all 4 return fast in ONE dedicated window without hanging!
+  let failOnce = true;
+  const h = makeAgentTabHarness({
+    hasSession: false,
+    runtimeOrigin: 'safari-web-extension://subagent-test',
+    markTimeoutMs: 40,
+    executeScriptImpl: async (opts) => {
+      if (opts.target.tabId === 200 && failOnce) { failOnce = false; return new Promise(() => {}); }
+      return [{ result: 'ok' }];
+    },
+  });
+  const t0 = Date.now();
+  const outs = await Promise.all([
+    h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/joins/', tab: 0, _owner_label: 'FB Groups & BuckyBoard', _task_id: 3073, _agent_id: 598 }),
+    h.ctx.RUN.browser_open({ url: 'https://groups.google.com/a/wisc.edu/all-groups', tab: 0, _owner_label: 'UW Platforms & KB', _task_id: 3078, _agent_id: 603 }),
+    h.ctx.RUN.browser_open({ url: 'https://www.asm.wisc.edu/funding/', tab: 0, _owner_label: 'Grants & Sponsors', _task_id: 3077, _agent_id: 602 }),
+    h.ctx.RUN.browser_open({ url: 'https://win.wisc.edu/club_signup', tab: 0, _owner_label: 'Clubs Catalog', _task_id: 3076, _agent_id: 601 }),
+  ]);
+  assert.equal(outs.length, 4);
+  assert.ok(Date.now() - t0 < 2000, 'bounded markAgentTab timeout must prevent 45s browser_open stalls under concurrent subagents');
+  assert.equal(h.winCreated.length, 1, '4 concurrent subagents must share ONE dedicated Safari window');
+  assert.equal(h.tabCreated.every((c) => c.windowId === 50), true);
+  for (const tid of [200, 201, 202, 203]) assert.ok(h.ctx.agentTabs.has(tid), `subagent tab ${tid} must be tracked`);
+  // Two different subagents opening the same origin must NOT steal/reuse each other's tab.
+  const sameOriginOtherAgent = await h.ctx.RUN.browser_open({ url: 'https://www.facebook.com/groups/feed/', tab: 0, _owner_label: 'FB Groups & BuckyBoard', _task_id: 0, _agent_id: 777 });
+  assert.match(sameOriginOtherAgent, /^Tab 204:/, 'distinct subagent agentId must open its own tab instead of hijacking agent 598 tab');
+  // Failed early tabs.onUpdated injection must NOT latch lastMarkMeta and suppress the next retry on title/complete.
+  let throwEarly = true;
+  const retryH = makeAgentTabHarness({
+    hasSession: false,
+    runtimeOrigin: 'safari-web-extension://retry-test',
+    executeScriptImpl: async () => { if (throwEarly) { throwEarly = false; throw new Error('page loading'); } return [{ result: 'ok' }]; },
+  });
+  await retryH.ctx.RUN.browser_open({ url: 'https://retry.example', tab: 0, _owner_label: 'Subagent Retry', _task_id: 91, _agent_id: 610 });
+  throwEarly = true;
+  const beforeRetry = retryH.scriptCalls.length;
+  await retryH.listeners.updated(200, { title: 'Error 404 (Not Found)' });
+  await retryH.listeners.updated(200, { title: 'Error 404 (Not Found)' });
+  assert.equal(retryH.scriptCalls.length, beforeRetry + 2, 'failed early onUpdated must immediately retry on the next identical title event instead of throttling');
+  // badgeAgentPage injected during readyState=loading re-applies ● prefix & upgrades observer to <head> on DOMContentLoaded/load, and unbinds cleanly on Take over.
+  const mk = (tag) => {
+    const attrs = {};
+    return {
+      tagName: String(tag).toUpperCase(), id: '', className: '', textContent: '', childNodes: [], parentNode: null,
+      setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') this.id = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; }, removeAttribute(k) { delete attrs[k]; },
+      append(...kids) { for (const k of kids) { k.parentNode = this; this.childNodes.push(k); } },
+      remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((x) => x !== this); this.parentNode = null; },
+      querySelector(sel) {
+        const cls = sel.startsWith('.') ? sel.slice(1) : null;
+        const find = (n) => { for (const c of n.childNodes || []) { if (cls && c.className === cls) return c; const r = find(c); if (r) return r; } return null; };
+        return find(this);
+      },
+    };
+  };
+  const root = mk('html'), docListeners = new Map(), winListeners = new Map(), obsTargets = [];
+  const all = (n, out = []) => { for (const c of n.childNodes || []) { out.push(c); all(c, out); } return out; };
+  const doc = {
+    readyState: 'loading', title: '', head: null, documentElement: root, createElement: mk,
+    addEventListener: (ev, fn) => docListeners.set(ev, fn),
+    removeEventListener: (ev, fn) => { if (docListeners.get(ev) === fn) docListeners.delete(ev); },
+    getElementById: (id) => all(root).find((n) => n.id === id) || null, querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    addEventListener: (ev, fn) => winListeners.set(ev, fn),
+    removeEventListener: (ev, fn) => { if (winListeners.get(ev) === fn) winListeners.delete(ev); },
+  };
+  class TrackObs { observe(t) { obsTargets.push(t); } takeRecords() { return []; } disconnect() {} }
+  vm.runInNewContext(`(${h.ctx.badgeAgentPage.toString()})('Subagent Scout', 200, false, '', true)`, { window: win, document: doc, MutationObserver: TrackObs, chrome: {} });
+  assert.equal(doc.title, '● Subagent Scout');
+  assert.equal(obsTargets[0], root);
+  assert.ok(docListeners.has('DOMContentLoaded') && winListeners.has('load'));
+  // Simulate HTML parser finishing <head> and setting real page title before DOMContentLoaded fires.
+  const head = mk('head'); doc.head = head; root.append(head); doc.title = 'Error 404 (Not Found)'; doc.readyState = 'interactive';
+  docListeners.get('DOMContentLoaded')();
+  assert.equal(doc.title, '● Error 404 (Not Found)');
+  assert.equal(obsTargets[obsTargets.length - 1], head, 'DOMContentLoaded must upgrade MutationObserver target to document.head');
+  doc.title = 'Hydrated Title'; doc.readyState = 'complete';
+  winListeners.get('load')();
+  assert.equal(doc.title, '● Hydrated Title');
+  win.__hiveAgentCleanup();
+  assert.equal(docListeners.size, 0);
+  assert.equal(winListeners.size, 0);
+  // Clean up any pending retry timers.
+  await h.ctx.closeAllAgentTabs({ includeKeepOpen: true });
+  await retryH.ctx.closeAllAgentTabs({ includeKeepOpen: true });
 });
 
 test('auto-close cleanup closes task tabs via closeAllAgentTabs without closing taken-over user tabs or touching windows', async () => {
@@ -855,10 +979,11 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
   };
 }
 
-test('manifest.json has alarms permission & version 2.0.3, worker.js has zero windows.create, and package.sh stamps Safari manifest version', () => {
+test('manifest.json has alarms permission & version 2.0.3, worker.js never calls windows.update or activates tabs, and package.sh stamps Safari manifest version', () => {
   const manifest = JSON.parse(code('manifest.json')), workerCode = code('worker.js'), pkgSh = readFileSync(`${__dirname}/../desktop/package.sh`, 'utf8');
   assert.ok(manifest.permissions.includes('alarms') && manifest.version === '2.0.3');
-  assert.ok(!/chrome\.windows\??\.(?:create|update)\b/.test(workerCode) && !/tabs\.update\([^)]*active:\s*true/.test(workerCode));
+  assert.ok(!/chrome\.windows\??\.update\b/.test(workerCode) && !/tabs\.update\([^)]*active:\s*true/.test(workerCode));
+  assert.ok(workerCode.includes('shouldUseDedicatedAgentWindow()') && workerCode.includes('chrome.windows.create({ url, focused: false })'));
   assert.ok(/POLL_TIMEOUT_MS = 55_000/.test(workerCode) && /HELLO_INTERVAL_MS = 45_000/.test(workerCode));
   assert.ok(pkgSh.includes('d["version"]=f"2.0.{n}"') && pkgSh.includes('$ext/Contents/Resources/manifest.json'));
 });
