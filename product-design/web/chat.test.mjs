@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask } from './chat.js';
+import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask , reconcileLogDelivery } from './chat.js';
 import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev } from './panels.js';
 import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 
@@ -191,4 +191,39 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   globalThis.__hiveSrSet(2874, 'c-2874', 'ring', 'prod'); globalThis.__hiveSrSet(2874, 'c-2874', 'notify', true); await globalThis.__hiveSrSubmit(2874, 'c-2874');
   assert.deepEqual([calls.length, calls[0].url, calls[0].method, calls[0].body.answers, sent], [1, '/api/tasks/2874/clarify', 'POST', { ring: 'prod', note: 'Ready to ship', notify: true, ack: true }, buildStructuredReviewPayload(fields, { ring: 'prod', note: 'Ready to ship', notify: true, ack: true })]);
   assert.ok(calls[0].body.answer.includes('- Rollout ring: Production') && calls[0].body.answer.includes('- Notify team: Yes'));
+});
+
+test('reconcileLogDelivery clears queued owner receipts on cached rows and deriveProjectAgents disambiguates collisions + renders subagent model/effort', () => {
+  const rows = [
+    { id: 10, who: 'owner', at: 1000, text: 'First', delivery: 'queued' },
+    { id: 11, who: 'model input', at: 1100, text: 'First' },
+    { id: 12, who: 'owner', at: 2000, text: 'Second', delivery: 'queued' },
+  ];
+  assert.equal(reconcileLogDelivery(rows, { queued_from_at: 2000, delivered_through_id: 11, settled_delivery: '' }), true);
+  assert.equal(rows[0].delivery, undefined);
+  assert.equal(rows[2].delivery, 'queued');
+  assert.equal(reconcileLogDelivery(rows, { queued_from_at: 0, delivered_through_id: 13, settled_delivery: '' }), true);
+  assert.equal(rows[2].delivery, undefined);
+  const extRows = [{ id: 20, who: 'owner', at: 5000, text: 'Hi', delivery: 'queued' }];
+  assert.equal(reconcileLogDelivery(extRows, { queued_from_at: 0, delivered_through_id: 0, settled_delivery: 'read' }), true);
+  assert.equal(extRows[0].delivery, 'read');
+
+  const agents = deriveProjectAgents([
+    { id: 1, project: 'glyph-studio', title: 'Task A', session_title: 'Glyph Studio Workspace', status: 'working', agent_id: 597, agent_role: 'external', agent_name: 'antigravity:s1', updated: 200 },
+    { id: 2, project: 'glyph-studio', title: 'Task B', session_title: 'Glyph Studio Workspace', status: 'done', agent_id: 566, agent_role: 'worker', agent_name: 'antigravity:s1', updated: 100 },
+  ], [{ slug: 'glyph-studio', title: 'Glyph Studio' }]);
+  assert.deepEqual(agents.map(a => a.title), ['Glyph Studio (Antigravity)', 'Glyph Studio (Hive)']);
+
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const st = {
+    now: 5000, projects: [{ slug: 'campus-hub', title: 'campus-hub' }], approvals: [], apps: [], always_on_agents: [],
+    tasks: [{ id: 10, project: 'campus-hub', title: 'Campus Enrichment', session_title: 'CampusHub Workspace', status: 'working', agent_id: 550, agent_role: 'worker', agent_name: 'CampusHub', updated: 4900 }],
+  };
+  const html = renderCalmRailShellHtml({
+    state: st, ui: { route: 'agent', agentKey: sessionGroupKey(st.tasks[0]), agentTab: 'tasks' },
+    projects: deriveProjects(st), views: [], market: [],
+    agentSubagents: [{ id: 'task-99', name: 'Club IG Fetch', status: 'working', model: 'gemini-helium', effort: 'low', updated: 4950 }],
+    esc,
+  });
+  assert.ok(html.includes('Club IG Fetch') && html.includes('gemini-helium, low') && !html.includes('·'));
 });

@@ -1017,14 +1017,6 @@ extension IdeStore {
         if inCurrentSession { loadedTask = nil; openHive() }
         Task { _ = await api("POST", "/api/tasks/\(id)/drop"); flash("Retired."); refreshState() }
     }
-    func promptRenameTask(_ t: TaskItem) { guard t.id > 0 else { return }; renameDraft = t.displayTitle; pendingRename = t }
-    func commitRenameTask() {
-        guard let t = pendingRename else { return }; let next = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines); pendingRename = nil
-        guard !next.isEmpty, next != t.displayTitle else { return }
-        for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) { tasks[i].sessionTitle = next; if tasks[i].id == t.id { tasks[i].title = next } }
-        if loadedTask?.id == t.id { loadedTask?.title = next; loadedTask?.sessionTitle = next }
-        Task { let r = await api("POST", "/api/tasks/\(t.id)/rename", body: ["title": next]) as? [String: Any]; flash(r?["ok"] as? Bool == true ? "Renamed session" : "Couldn’t rename session"); refreshState() }
-    }
     func rebindSessionFolder(_ t: TaskItem) {
         guard t.id > 0 else { return }
         let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.prompt = "Set Folder"

@@ -18,7 +18,7 @@ impl Hive {
             let mut es = end_schema();
             if let Some(p) = es["properties"].as_object_mut() {
                 p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (`![caption](/abs/path/to/shot.png)` auto-uploaded to `/api/files/<id>`, or verified `/api/files/<id>`) and preview links directly visible above any <details>—NEVER hide images inside <details> or invent un-uploaded `/api/files/...` paths. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
-                p.insert("session_title".into(), json!({"type":"string","description":"Optional crisp 3-6 word semantic session title when the current task title is still a raw spoken/truncated prompt fragment (applied only once for initial naming; use rename_session for later topic pivots)."}));
+                p.insert("session_title".into(), json!({"type":"string","description":"Optional concise 2-4 word noun-phrase name for this Agent Session's role/workspace when unnamed — NEVER an imperative task sentence starting with Fix/Add/Explain/Switch."}));
                 p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("fields".into(), json!({"type":"array","description":"Optional structured multi-field review inputs (preferred for 2+ decisions/parameters): [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?, default?, placeholder?, hint?, required?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
@@ -827,9 +827,7 @@ impl Hive {
                     .map(|v| json!(self.annotate_inspect_coordinator(v).to_string()));
             }
             "browser_devices" => {
-                if check_node {
-                    self.require_node(task, "browser")?;
-                }
+                if check_node { self.require_node(task, "browser")?; }
                 return Ok(json!(serde_json::to_string(&self.db.all("select id, coalesce(display_name,name) as name, seen from nodes where kind='browser' order by seen desc", &[])).unwrap()));
             }
             "spawn_subagent" => {
@@ -841,20 +839,23 @@ impl Hive {
                 let active_kids = self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?", args!(task)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 if active_kids >= 6 { return Err("Max 6 concurrent active subagents per session; wait for one to finish first.".into()); }
                 let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"]});
+                for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 let started = self.start_direct_session(&req)?;
-                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
+                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
             "life_coach" => return crate::db::life_coach_ext::run_life_coach_tool(self, a).map(|m| json!(m)),
             "handoff" => {
-                if s(&a["action"]).trim() == "list" {
+                let act = s(&a["action"]).trim().to_string();
+                if act == "list" {
                     let mut rows = ops::list_sessions_for(self, task, agent);
                     self.annotate_session_coordinators(&mut rows);
                     return Ok(json!(serde_json::to_string(&rows).unwrap_or_default()));
                 }
                 let to_tid = a["task"].as_i64().ok_or("give the task id")?;
+                if act == "reconfigure" { return super::model_routing::reconfigure_subagent(self, to_tid, a).map(|r| json!(r.to_string())); }
                 let res = ops::handoff(self, actor, to_tid, &s(&a["kind"]), &s(&a["text"])).map(|m| json!(m))?;
                 if let Some(em) = a["estimated_mins"].as_i64().filter(|&n| n > 0) { self.db.run("update tasks set estimated_mins=? where id=?", args!(em.clamp(1, 10_080), to_tid)); }
                 return Ok(res);

@@ -85,7 +85,7 @@ impl Hive {
         {
             let me = self.clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(15));
+                std::thread::sleep(Duration::from_secs(8));
                 if !me.is_stub() { let _ = me.sweep_unseen_external_inboxes(); }
             });
         }
@@ -163,6 +163,12 @@ impl Hive {
     }
 
     pub(crate) fn reconcile_statuses(&self) {
+        // Hive-managed workers consume turns directly via spawn_turn, never /api/inbox; clear any
+        // legacy orphaned kind='inbox' rows on non-external workers so delivery receipts stay accurate.
+        self.db.run(
+            "update messages set seen=1 where kind='inbox' and seen=0 and to_agent in (select id from agents where coalesce(role,'')!='external' and coalesce(kind,'')!='claude')",
+            &[],
+        );
         // A stopped worker cannot leave its task claiming to be running. Keep the
         // activity timestamp so the watchdog can still supervise unfinished work.
         self.db.run(
@@ -691,20 +697,11 @@ impl Hive {
         } else {
             None
         };
-        let raw_prompt = if b["audit_plan"].is_object() {
-            hive_protocol::rules::audit_session_prompt(&b["audit_plan"])
-        } else if let Some(ref pa) = pa_plan {
-            hive_protocol::rules::personal_audit_prompt(pa)
-        } else {
-            let p = s(&b["prompt"]);
-            if p.trim().is_empty() { s(&b["text"]) } else { p }
-        };
-        let prompt = if s(&b["mode"]) == "plan" && !raw_prompt.starts_with("[PLAN MODE:") {
-            format!("[PLAN MODE: outline a plan and wait before editing]\n{raw_prompt}")
-        } else { raw_prompt };
-        if prompt.trim().is_empty() {
-            return Err("Give a starting prompt for the session.".into());
-        }
+        let raw_prompt = if b["audit_plan"].is_object() { hive_protocol::rules::audit_session_prompt(&b["audit_plan"]) }
+            else if let Some(ref pa) = pa_plan { hive_protocol::rules::personal_audit_prompt(pa) }
+            else { let p = s(&b["prompt"]); if p.trim().is_empty() { s(&b["text"]) } else { p } };
+        let prompt = if s(&b["mode"]) == "plan" && !raw_prompt.starts_with("[PLAN MODE:") { format!("[PLAN MODE: outline a plan and wait before editing]\n{raw_prompt}") } else { raw_prompt };
+        if prompt.trim().is_empty() { return Err("Give a starting prompt for the session.".into()); }
         let parent_tid = b["parent_task"].as_i64().or_else(|| b["parent_task_id"].as_i64()).unwrap_or(0).max(0);
         let parent_row = (parent_tid > 0).then(|| self.db.get("select t.project, t.nodes, t.provider, t.model, t.effort, r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(parent_tid))).flatten();
         let parent_ctx = parent_row.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).unwrap_or(Value::Null);
@@ -729,12 +726,10 @@ impl Hive {
             && (b["edit_on_device"].as_bool() == Some(true) || !s(&parent_ctx["edit_on_device"]).is_empty() || !std::path::Path::new(&folder).is_dir());
         if on_device && !nodes.iter().any(|n| n == &dev_node) { nodes.push(dev_node.clone()); }
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
-        let inh = |k: &str| { let v = s(&b[k]); if !v.trim().is_empty() { v } else { parent_row.as_ref().map(|r| s(&r[k])).unwrap_or_default() } };
-        let (provider, model, mut raw_effort) = (inh("provider"), inh("model"), inh("effort"));
+        let (provider, model, mut effort) = super::model_routing::resolve_direct_runtime(self, b, parent_row.as_ref());
         let pa_mode = pa_plan.as_ref().map(|p| hive_protocol::rules::personal_audit_mode(&s(&p["mode"])).to_string()).unwrap_or_default();
         let pa_exclude: Vec<String> = pa_plan.as_ref().map(hive_protocol::rules::personal_audit_exclusions).unwrap_or_default();
-        if raw_effort.trim().is_empty() && !pa_mode.is_empty() { raw_effort = if pa_mode == "sync" { "low" } else { "high" }.into(); }
-        let effort = if raw_effort.trim().is_empty() { String::new() } else if let Ok(eng) = self.resolve_engine(&provider) { super::normalize_effort(&eng, &raw_effort, "") } else { raw_effort };
+        if effort.trim().is_empty() && !pa_mode.is_empty() { effort = if pa_mode == "sync" { "low" } else { "high" }.into(); }
         let is_goal = b["goal"].as_bool() == Some(true) || parent_ctx["goal"] == true || pa_plan.is_some() || Self::has_goal_command(&prompt) || Self::has_goal_command(&title);
         let now_ms = now();
         let delay_mins = b["delay_minutes"].as_i64().unwrap_or(0).clamp(0, 525_600);
@@ -770,12 +765,11 @@ impl Hive {
         self.log(0, tid, 0, "owner", prompt.trim());
         if let Some(msg) = delay_msg {
             self.log(0, tid, 0, "hive", &msg); self.bump();
-            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": init_st, "run_at": run_at, "delay_minutes": wait_mins, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}));
+            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": init_st, "run_at": run_at, "delay_minutes": wait_mins, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}));
         }
         self.bump();
-        let me = self.clone();
-        std::thread::spawn(move || me.start_agent(tid));
-        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "mode": "direct", "status": "open", "run_at": 0, "delay_minutes": 0, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}))
+        if self.is_stub() { self.start_agent(tid); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(tid)); }
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": "open", "run_at": 0, "delay_minutes": 0, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}))
     }
     pub fn parse_schedule_ms(v: &Value, now_ms: i64) -> i64 {
         if let Some(n) = v.as_i64() { return if n > 1_000_000_000_000 { n } else if n > 1_000_000_000 { n * 1000 } else { 0 }; }
@@ -1138,7 +1132,6 @@ impl Hive {
         }
         let _lock = self.assignments.lock().unwrap();
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
-        self.kill_running(agent);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
         if let Some(ev) = self.evidence.lock().unwrap().get_mut(&agent) { ev.gate_rejections = 0; ev.last_gate_tag.clear(); }
@@ -1176,8 +1169,9 @@ impl Hive {
                 else { self.db.run("update agents set kind=?, model=?, effort=?, updated=? where id=? or task_id=?", args!(new_kind, stored_m, effort, now(), aid, tid)); }
             }
             let st = s(&t["status"]);
-            let want_resume = b["resume"].as_bool().unwrap_or(prov_changed || requested != s(&t["model"]) || effort != s(&t["effort"]));
-            let mode = if want_resume && !is_external && matches!(st.as_str(), "needs" | "queued" | "idle") {
+            let cfg_changed = prov_changed || requested != s(&t["model"]) || effort != s(&t["effort"]);
+            let want_resume = b["resume"].as_bool().unwrap_or(cfg_changed);
+            let mode = if want_resume && !is_external && (matches!(st.as_str(), "needs" | "queued" | "idle") || (st == "working" && cfg_changed)) {
                 self.db.run("update tasks set why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
                 if aid > 0 { self.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); 1u8 } else { 2u8 }
             } else { 0u8 };

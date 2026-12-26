@@ -289,6 +289,28 @@ export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
 }
 export const isNeedsError = task => task?.status === 'waiting_on' ? false : (task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why));
 
+export function reconcileLogDelivery(rows, deliveryState) {
+  if (!Array.isArray(rows) || !deliveryState || typeof deliveryState !== 'object') return false;
+  const queuedFromAt = Number(deliveryState.queued_from_at || 0);
+  const deliveredThroughId = Number(deliveryState.delivered_through_id || 0);
+  const settled = String(deliveryState.settled_delivery || '');
+  const isExternal = settled.length > 0;
+  let changed = false;
+  for (const r of rows) {
+    if (!r || r.who !== 'owner') continue;
+    const rowAt = Number(r.at || 0), rowId = Number(r.id || 0);
+    const stillQueued = queuedFromAt > 0 && rowAt >= Math.max(0, queuedFromAt - 500) && (isExternal || rowId > deliveredThroughId);
+    const want = stillQueued ? 'queued' : settled;
+    const cur = String(r.delivery || '');
+    if (cur !== want) {
+      if (want) r.delivery = want;
+      else delete r.delivery;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 export function isProviderError(task) {
   if (!isNeedsError(task)) return false;
   const combined = `${task?.why || ''} ${task?.need || ''}`.toLowerCase();

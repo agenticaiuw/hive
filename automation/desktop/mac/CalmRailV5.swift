@@ -10,6 +10,46 @@ enum CalmRailAgentTab: Equatable {
     case tasks, subagents, liveApp, logs
 }
 
+extension IdeStore {
+    @discardableResult
+    nonisolated static func reconcileLogDelivery(_ rows: inout [[String: Any]], deliveryState: [String: Any]) -> Bool {
+        let queuedFromAt = (deliveryState["queued_from_at"] as? NSNumber)?.int64Value ?? 0
+        let deliveredThroughId = (deliveryState["delivered_through_id"] as? NSNumber)?.intValue ?? 0
+        let settled = deliveryState["settled_delivery"] as? String ?? ""
+        let isExternal = !settled.isEmpty
+        var changed = false
+        for i in rows.indices {
+            guard (rows[i]["who"] as? String) == "owner" else { continue }
+            let rowAt = (rows[i]["at"] as? NSNumber)?.int64Value ?? 0
+            let rowId = (rows[i]["id"] as? NSNumber)?.intValue ?? 0
+            let stillQueued = queuedFromAt > 0 && rowAt >= max(0, queuedFromAt - 500) && (isExternal || rowId > deliveredThroughId)
+            let want = stillQueued ? "queued" : settled
+            let cur = rows[i]["delivery"] as? String ?? ""
+            if cur != want {
+                if want.isEmpty { rows[i].removeValue(forKey: "delivery") } else { rows[i]["delivery"] = want }
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    func promptRenameTask(_ t: TaskItem, currentTitle: String? = nil) {
+        guard t.id > 0 else { return }
+        let seed = (currentTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        renameDraft = seed.isEmpty ? (t.sessionTitle.isEmpty ? t.displayTitle : t.sessionTitle) : seed; pendingRename = t
+    }
+    func commitRenameTask() {
+        guard let t = pendingRename else { return }; let next = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines); pendingRename = nil
+        guard !next.isEmpty else { return }
+        let single = t.agentId <= 0 || tasks.filter { $0.agentId == t.agentId && $0.status != "dropped" && $0.mode != "checklist" }.count <= 1
+        for i in tasks.indices where tasks[i].id == t.id || (t.agentId > 0 && tasks[i].agentId == t.agentId) {
+            tasks[i].sessionTitle = next; if single && tasks[i].id == t.id && tasks[i].mode != "checklist" { tasks[i].title = next }
+        }
+        if loadedTask?.id == t.id { loadedTask?.sessionTitle = next; if single && loadedTask?.mode != "checklist" { loadedTask?.title = next } }
+        Task { let r = await api("POST", "/api/tasks/\(t.id)/rename", body: ["title": next]) as? [String: Any]; flash(r?["ok"] as? Bool == true ? "Renamed session" : "Couldn’t rename session"); refreshState() }
+    }
+}
+
 struct CalmRailProjectSummary: Identifiable, Equatable {
     var id: String { slug.isEmpty ? "_general" : slug }
     let slug, label: String
@@ -205,6 +245,21 @@ struct CalmRailRowMeta: Equatable {
             if aa != ba { return aa < ba }
             if a.latestUpdated != b.latestUpdated { return a.latestUpdated > b.latestUpdated }
             return a.title.lowercased() < b.title.lowercased()
+        }
+        var titleCounts: [String: Int] = [:]
+        for ag in agents { titleCounts[ag.title.lowercased(), default: 0] += 1 }
+        if titleCounts.values.contains(where: { $0 > 1 }) {
+            var seenKey: [String: Int] = [:]
+            agents = agents.map { ag in
+                let lk = ag.title.lowercased()
+                guard (titleCounts[lk] ?? 0) > 1 else { return ag }
+                let stem = ag.title.hasSuffix(" Workspace") ? String(ag.title.dropLast(" Workspace".count)) : ag.title
+                let tag = ag.harness.caseInsensitiveCompare(stem) == .orderedSame ? "Worker" : ag.harness
+                let n = seenKey["\(lk)|\(tag)", default: 0] + 1
+                seenKey["\(lk)|\(tag)"] = n
+                let dis = n == 1 ? "\(stem) (\(tag))" : "\(stem) (\(tag) \(n))"
+                return CalmRailAgentSession(id: ag.id, title: dis, harness: ag.harness, projectSlug: ag.projectSlug, representative: ag.representative, tasks: ag.tasks, waitingCount: ag.waitingCount, workingCount: ag.workingCount, activeCount: ag.activeCount, doneCount: ag.doneCount, unreadDoneCount: ag.unreadDoneCount, hasError: ag.hasError, hasView: ag.hasView, latestUpdated: ag.latestUpdated)
+            }
         }
         return (agents, ownerTasks, agentRows.count + ownerTasks.count)
     }
@@ -972,7 +1027,7 @@ struct CalmRailV5RootView: View {
                             DarkPopoverRow(title: "Resume", icon: "play") { close(); s.resumeTask(item.id) }
                         }
                         DarkPopoverRow(title: item.pinned ? "Unpin from Home" : "Pin to Home", icon: item.pinned ? "pin.slash" : "pin") { close(); s.setPinned(item, pinned: !item.pinned) }
-                        DarkPopoverRow(title: "Rename session…", icon: "pencil") { close(); s.promptRenameTask(item) }
+                        DarkPopoverRow(title: "Rename session…", icon: "pencil") { close(); s.promptRenameTask(item, currentTitle: agentTitle) }
                         DarkPopoverRow(title: "Stage in Life Coach", icon: "calendar.badge.plus") { close(); s.stageThoughtToCoach(item) }
                         if s.vmConnected {
                             Hair().padding(.vertical, 2)
@@ -1139,11 +1194,15 @@ struct CalmRailV5RootView: View {
     private func subagentRow(_ sub: SubagentItem, tap: @escaping () -> Void) -> some View {
         let isErr = sub.status == "error" || sub.status == "failed"
         let rightText = isErr ? "Error" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done"))
+        let modelMeta = [sub.model, sub.effort].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: ", ")
         return Button(action: tap) {
             HStack(spacing: 10) {
                 if sub.isWorking { Spinner() }
                 else { Circle().fill(isErr ? Ink.alert : Ink.strong).frame(width: 6, height: 6) }
                 Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                if !modelMeta.isEmpty {
+                    Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
+                }
                 if isErr {
                     Text(rightText).font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
                         .padding(.horizontal, 8).frame(height: 22)

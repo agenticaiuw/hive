@@ -235,15 +235,32 @@ fn main() {
                 None => (true, sids[0].clone(), sids[0].clone()),
             };
             let hb_url = format!("/api/inbox?session={}&runtime={}&primary={}&peek=1", harness::urlencode(&lease_sid), harness::urlencode(&lease_rt), u8::from(primary));
+            let lp_url = format!("{hb_url}&wait=25");
             let dirty = hive_protocol::conf_path("inbox-dirty");
             let _guards = write_wait_inbox_pids(&sids);
-            match wait_for_inbox_dirty_with_heartbeat(&dirty, &sids, timeout, 45, || {
-                match mcp::call("GET", &hb_url, None, 5) {
-                    Ok(v) if !primary && v["coordinator_conflict"] == true => WaitHeartbeat::Conflict,
-                    Ok(v) if v["messages"].as_array().is_some_and(|m| !m.is_empty()) => WaitHeartbeat::Messages,
-                    _ => WaitHeartbeat::Continue,
+            let stop_lp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel::<WaitHeartbeat>();
+            {
+                let (stop, url) = (stop_lp.clone(), lp_url);
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        match mcp::call("GET", &url, None, 32) {
+                            Ok(v) if !primary && v["coordinator_conflict"] == true => { let _ = tx.send(WaitHeartbeat::Conflict); break; }
+                            Ok(v) if v["messages"].as_array().is_some_and(|m| !m.is_empty()) => { let _ = tx.send(WaitHeartbeat::Messages); break; }
+                            Ok(_) => {}
+                            Err(_) => { std::thread::sleep(std::time::Duration::from_secs(2)); }
+                        }
+                    }
+                });
+            }
+            let outcome = wait_for_inbox_dirty_with_heartbeat(&dirty, &sids, timeout, 1, || {
+                match rx.try_recv() {
+                    Ok(hb) => hb,
+                    Err(_) => WaitHeartbeat::Continue,
                 }
-            }) {
+            });
+            stop_lp.store(true, std::sync::atomic::Ordering::Relaxed);
+            match outcome {
                 WaitOutcome::Dirty(sid, ts) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
                 WaitOutcome::Messages => println!("HIVE_INBOX_NEW:{lease_sid} 0"),
                 WaitOutcome::Conflict => println!("HIVE_INBOX_CONFLICT:{lease_sid}"),
@@ -1402,7 +1419,7 @@ fn wait_for_inbox_dirty_with_heartbeat(path: &std::path::Path, sids: &[String], 
             }
             next_hb = std::time::Instant::now() + hb_every;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
     WaitOutcome::Timeout
 }

@@ -105,7 +105,7 @@ pub(crate) fn handle_inbox(hive: &Arc<Hive>, req: &Req) -> Res {
     let fetch_unread = || { let r = hive.db.all("select id,to_agent as agent_id,to_task as task_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid)); (!r.is_empty()).then_some(r) };
     let rows = if aid > 0 && wait_secs > 0 { hive.wait_until(wait_secs * 1000, fetch_unread).unwrap_or_default() } else if aid > 0 { fetch_unread().unwrap_or_default() } else { Vec::new() };
     if aid > 0 && wait_secs == 0 && !peek { if req.q("idle") == "1" && rows.is_empty() { hive.external_idle(aid); } else { hive.external_check_in(aid); } }
-    if !peek { for r in &rows { if let Some(mid) = r["id"].as_i64() { hive.db.run("update messages set seen=1 where id=?", args!(mid)); } } }
+    if !peek && !rows.is_empty() { for r in &rows { if let Some(mid) = r["id"].as_i64() { hive.db.run("update messages set seen=1 where id=?", args!(mid)); } } hive.bump(); }
     let mut body = json!({"messages":rows,"tasks":inbox_tasks()});
     if let Some(holder) = active_coord { body["active_coordinator"] = json!(holder); }
     Res::json(&body)

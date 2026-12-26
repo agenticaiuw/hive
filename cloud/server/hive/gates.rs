@@ -233,6 +233,14 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
+        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0 || !s(&ctx["handoff_from"]).trim().is_empty();
+        t += &super::model_routing::build_runtime_model_guidance(self, task, is_subagent);
+        if !is_subagent {
+            let aid_nm = task["agent_id"].as_i64().unwrap_or(0);
+            if aid_nm > 0 && self.db.get("select coalesce(session_title,'') as st from agents where id=?", args!(aid_nm)).is_some_and(|r| s(&r["st"]).trim().is_empty()) {
+                t += "Session identity: this Agent Session does not have a clean session name yet — pass a concise 2-4 word noun-phrase `session_title` (describing this session's role/workspace, e.g. 'Hive Core', 'Glyph Studio', NEVER an imperative task sentence starting with Fix/Add/Explain/Switch) on your first `report_progress` or `end_turn`.\n";
+            }
+        }
         t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",

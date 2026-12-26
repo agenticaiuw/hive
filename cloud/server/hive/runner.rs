@@ -848,13 +848,13 @@ impl Hive {
         // back-to-back launches (e.g. grant + message) cannot race and spawn duplicate child processes.
         let slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
         let prev = self.running.lock().unwrap().insert(agent, slot.clone());
-        if let Some(old_slot) = prev {
-            if let Some(mut child) = old_slot.lock().unwrap().take() {
-                hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
-            }
-        }
         let me = self.clone();
         std::thread::spawn(move || {
+            if let Some(old_slot) = prev {
+                if let Some(mut child) = old_slot.lock().unwrap().take() {
+                    hive_protocol::process::kill_process_tree(&mut child, Duration::from_millis(300));
+                }
+            }
             if let Err(e) = me.run_worker_turn(agent, &text, slot.clone()) {
                 let still_current = {
                     let mut running = me.running.lock().unwrap();
@@ -969,6 +969,7 @@ impl Hive {
         let family = super::model_family(&eng, &model);
         self.db
             .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, family, effort, now(), agent));
+        self.bump();
         self.mcp.lock().unwrap().insert(token.clone(), agent);
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));

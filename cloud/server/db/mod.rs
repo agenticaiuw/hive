@@ -145,6 +145,7 @@ impl Db {
             "alter table tasks add column active_ms integer default 0", "alter table tasks add column human_wait_ms integer default 0", "alter table tasks add column phase_changed_at integer default 0",
             "alter table tasks add column assignee text default 'agent'", "alter table tasks add column due_at integer default 0",
             "alter table nodes add column meta text default '{}'",
+            "alter table agents add column session_title text default ''",
         ] { c.execute_batch(sql).ok(); }
         // Backfill active/human-wait phase anchors on existing rows and enforce automatic transition accounting via triggers.
         c.execute_batch(TASK_TIMING_TRIGGERS).expect("task timing triggers");

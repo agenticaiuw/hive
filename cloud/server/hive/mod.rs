@@ -1,7 +1,9 @@
 //! Hive's brain: task scheduling, unified Codex/Claude subprocess runner, HTTP MCP server, and orchestrator planner.
 
 mod gates;
+pub mod model_routing;
 pub mod planner;
+pub mod session_naming;
 pub mod router;
 pub mod runner;
 mod scheduler;
@@ -288,15 +290,21 @@ pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[S
     let Some(requested) = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return automatic_model(Hive::engine_id(eng), raw_models, &effort);
     };
+    let prov = Hive::engine_id(eng);
     if matches!(eng, Engine::Antigravity { .. }) {
         if matches!(raw_eff, "" | "default") && !agy_needs_effort_flag(requested) {
-            return Ok((requested.into(), agy_effort(requested, &effort)));
+            let eff = agy_effort(requested, &effort);
+            let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &eff).unwrap_or_else(|| requested.to_string());
+            let actual = agy_effort(&resolved, &eff);
+            return Ok((resolved, actual));
         }
-        let resolved = resolve_agy_model(raw_models, strip_effort_suffix(requested), &effort)
+        let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &effort)
+            .or_else(|| resolve_agy_model(raw_models, strip_effort_suffix(requested), &effort))
             .unwrap_or_else(|| requested.to_string());
         return Ok((resolved, effort));
     }
-    Ok((requested.into(), effort))
+    let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &effort).unwrap_or_else(|| requested.to_string());
+    Ok((resolved, effort))
 }
 
 pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
@@ -611,16 +619,18 @@ impl Hive {
     }
     pub(crate) fn resolve_worker_selection(&self, eng: &Engine, raw_model: &str, raw_effort: &str) -> Result<(String, String), String> {
         let (_, def_e) = Self::default_for_engine(eng);
-        let mut effort = normalize_effort(eng, raw_effort, def_e);
         let (prov, raw) = (Self::engine_id(eng), raw_model.trim());
+        let inline_eff = if matches!(raw_effort.trim(), "" | "default") { model_routing::extract_inline_effort(raw) } else { None };
+        let mut effort = normalize_effort(eng, inline_eff.unwrap_or(raw_effort), def_e);
+        let catalog = self.raw_provider_models(prov);
         let model = if raw.is_empty() {
-            let selection = automatic_model(prov, &self.raw_provider_models(prov), &effort)?;
+            let selection = automatic_model(prov, &catalog, &effort)?;
             if prov == "antigravity" { return Ok(selection); }
             selection.0
         } else {
-            raw.to_owned()
+            model_routing::match_catalog_model(prov, &catalog, raw, &effort).unwrap_or_else(|| raw.to_owned())
         };
-        if prov == "antigravity" && matches!(raw_effort, "" | "default") && !agy_needs_effort_flag(&model) {
+        if prov == "antigravity" && matches!(raw_effort.trim(), "" | "default") && !agy_needs_effort_flag(&model) {
             let actual = agy_effort(&model, &effort);
             return Ok((model, actual));
         }
@@ -630,7 +640,8 @@ impl Hive {
             effort = allowed.iter().min_by_key(|a| EFFORT_ORDER.iter().position(|&k| k == a.as_str()).unwrap_or(3).abs_diff(want)).cloned().unwrap_or(effort);
         }
         if matches!(eng, Engine::Antigravity { .. }) {
-            let resolved = resolve_agy_model(&self.raw_provider_models("antigravity"), strip_effort_suffix(&model), &effort)
+            let resolved = model_routing::match_catalog_model(prov, &catalog, &model, &effort)
+                .or_else(|| resolve_agy_model(&catalog, strip_effort_suffix(&model), &effort))
                 .unwrap_or(model);
             let actual = agy_effort(&resolved, &effort);
             return Ok((resolved, actual));
@@ -652,7 +663,7 @@ impl Hive {
             let def = crate::setup::engine(&self.state);
             if def != self.engine_name() {
                 if let Some(bin) = crate::setup::find_bin(&self.state, &def) {
-                    if crate::setup::probe_account(&self.state, &def).1 {
+                    if crate::setup::probe_account_swr(&self.state, &def).1 {
                         return Ok(Self::mk_engine(&self.state, &def, &bin));
                     }
                 }
@@ -670,7 +681,7 @@ impl Hive {
         }
         let bin = crate::setup::find_bin(&self.state, target)
             .ok_or_else(|| format!("{} is not installed on this Hive Server.", crate::setup::label(target)))?;
-        if !crate::setup::probe_account(&self.state, target).1 {
+        if !crate::setup::probe_account_swr(&self.state, target).1 {
             return Err(format!(
                 "{} is not signed in on this Hive Server. Open Accounts to sign in on the server.",
                 crate::setup::label(target)
@@ -1102,8 +1113,8 @@ impl Hive {
                 "TF=\"$HOME/.gemini/antigravity/brain/$SID/.system_generated/logs/transcript.jsonl\"; CTF=\"\"; [ -n \"$SAVED\" ] && CTF=\"$HOME/.gemini/antigravity-cli/brain/$SAVED/.system_generated/logs/transcript.jsonl\"; ",
                 "if {{ [ -f \"$TF\" ] || {{ [ -n \"$CTF\" ] && [ -f \"$CTF\" ]; }}; }} && command -v python3 >/dev/null 2>&1 && python3 -c {plive} \"$TF\" \"$CTF\" 2>/dev/null; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi; ",
                 "if [ -f \"$DB\" ] && command -v sqlite3 >/dev/null 2>&1 && pgrep -x Antigravity >/dev/null 2>&1; then case \"$SID\" in *[!A-Za-z0-9_-]*) ;; *) st=$(sqlite3 -init /dev/null -batch -noheader -readonly \"$DB\" \"select status from conversation_summaries where conversation_id='$SID' and killed=0 limit 1;\" 2>/dev/null || true); if [ \"$st\" = \"CASCADE_RUN_STATUS_RUNNING\" ]; then mark_dirty; echo HIVE_WAKE_BUSY; exit 2; fi ;; esac; fi; ",
-                "CL=$(agy conversations list --limit 0 2>/dev/null || true); PF=$(mktemp /tmp/hive-agy-p.XXXXXX); LOG=$(mktemp /tmp/hive-agy-l.XXXXXX); ",
-                "if printf '%s' \"$CL\" | grep -Fq \"$SID\"; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && printf '%s' \"$CL\" | grep -Fq \"$SAVED\"; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else TGT=\"\"; printf '%s' {seed} >\"$PF\"; [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {py} \"$TF\" >>\"$PF\" 2>/dev/null || true; fi; ",
+                "PF=$(mktemp /tmp/hive-agy-p.XXXXXX); LOG=$(mktemp /tmp/hive-agy-l.XXXXXX); ",
+                "if [ -d \"$HOME/.gemini/antigravity-cli/brain/$SID\" ]; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && [ -d \"$HOME/.gemini/antigravity-cli/brain/$SAVED\" ]; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else CL=$(agy conversations list --limit 0 2>/dev/null || true); if printf '%s' \"$CL\" | grep -Fq \"$SID\"; then TGT=\"$SID\"; printf '%s' {dmsg} >\"$PF\"; elif [ -n \"$SAVED\" ] && printf '%s' \"$CL\" | grep -Fq \"$SAVED\"; then TGT=\"$SAVED\"; printf '%s' {dmsg} >\"$PF\"; else TGT=\"\"; printf '%s' {seed} >\"$PF\"; [ -f \"$TF\" ] && command -v python3 >/dev/null 2>&1 && python3 -c {py} \"$TF\" >>\"$PF\" 2>/dev/null || true; fi; fi; ",
                 "launch() {{ M=\"$1\"; P=\"$(cat \"$PF\")\"; set -- --output-format stream-json --dangerously-skip-permissions --disable-slash-commands; [ -n \"$M\" ] && set -- \"$@\" --model \"$M\"; [ -n \"$TGT\" ] && set -- \"$@\" --conversation \"$TGT\"; HIVE_SESSION_OVERRIDE=\"$SID\" nohup /bin/sh -c 'PF_PID=\"$1\"; PR=\"$2\"; shift 2; agy \"$@\" --print \"$PR\"; rc=$?; rm -f \"$PF_PID\"; exit \"$rc\"' _ \"$PIDF\" \"$P\" \"$@\" </dev/null >\"$LOG\" 2>&1 & pid=$!; printf '%s' \"$pid\" >\"$PIDF\"; }}; ",
                 "wait_init() {{ i=0; while [ $i -lt 50 ]; do cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; case \"$(ps -o stat= -p \"$pid\" 2>/dev/null)\" in \"\"|Z*) wait \"$pid\"; wrc=$?; cid=$(grep -oE '\"conversation_id\":\"[A-Za-z0-9_-]+\"' \"$LOG\" 2>/dev/null | head -1 | cut -d'\"' -f4); if [ -n \"$cid\" ]; then echo \"HIVE_CLI_THREAD:$cid\"; rm -f \"$PF\" \"$LOG\"; exit 0; fi; if [ \"$wrc\" -eq 0 ]; then echo HIVE_CLI_DELIVERED; rm -f \"$PF\" \"$LOG\"; exit 0; fi; return $wrc ;; esac; sleep 0.2; i=$((i+1)); done; if kill -0 \"$pid\" 2>/dev/null; then echo HIVE_CLI_DELIVERED; rm -f \"$PF\" \"$LOG\"; exit 0; fi; return 1; }}; ",
                 "launch \"$MDL\"; wait_init; rc=$?; if [ $rc -ne 0 ] && [ -n \"$MDL\" ] && grep -qi 'model' \"$LOG\" 2>/dev/null; then : >\"$LOG\"; launch \"\"; wait_init; rc=$?; fi; tail -c 600 \"$LOG\" 2>/dev/null || true; rm -f \"$PF\" \"$LOG\"; exit \"${{rc:-1}}\""
@@ -1140,7 +1151,7 @@ impl Hive {
             Some(WakeInflightGuard(&self.external_wake_inflight, aid))
         } else { None };
         let primary_active = || aid > 0 && self.active_coordinator(aid).is_some_and(|(_, primary)| primary);
-        if cli == "agy" && aid > 0 && (self.is_external_recently_active(aid, 90_000) || primary_active()) { self.mark_mac_inbox_dirty(&[sid, &saved_thread]); return Err("busy"); }
+        if cli == "agy" && aid > 0 && (self.is_external_recently_active(aid, 30_000) || primary_active()) { self.mark_mac_inbox_dirty(&[sid, &saved_thread]); return Err("busy"); }
         if self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return Err("already_seen"); }
         let unseen = if aid > 0 { self.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc limit 12", args!(aid)) } else { Vec::new() };
         let delivered_ids: Vec<i64> = if unseen.is_empty() { vec![msg_id] } else { unseen.iter().filter_map(|r| r["id"].as_i64()).collect() };
@@ -1264,7 +1275,7 @@ impl Hive {
                 primary_active = aid > 0 && me.active_coordinator(aid).is_some_and(|(_, p)| p);
                 me.mark_mac_inbox_dirty(&[sid.trim(), thr.trim()]);
             }
-            std::thread::sleep(Duration::from_millis(if !was_idle || primary_active { 2_500 } else { 1_000 }));
+            std::thread::sleep(Duration::from_millis(if !was_idle || primary_active { 1_200 } else { 350 }));
             if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
                 if !matches!(reason, "already_seen" | "busy") && (was_idle || matches!(reason, "agy_not_signed_in" | "cli_missing")) { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
             }
@@ -1287,7 +1298,7 @@ impl Hive {
             let (mid, aid, tid, txt, mat, aname) = (r["mid"].as_i64().unwrap_or(0), r["aid"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), s(&r["text"]), r["mat"].as_i64().unwrap_or(0), s(&r["aname"]));
             if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) || Self::cli_resume_args(&aname, &txt).is_none() { continue; }
             if cooldown_secs > 0 {
-                if self.is_external_recently_active(aid, 60_000) { continue; }
+                if self.is_external_recently_active(aid, 30_000) { continue; }
                 if self.db.get("select 1 from log where agent_id=? and who in ('agent','tool','done','progress') and at>=? limit 1", args!(aid, ts - 15_000)).is_some() && ts - mat < 45_000 { continue; }
                 let (key, mut g) = (format!("ext_sweep:{aid}"), self.sent_ids.lock().unwrap());
                 if g.get(&key).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(cooldown_secs)) { continue; }
@@ -1335,7 +1346,7 @@ impl Hive {
         for a in self.db.all("select id from agents where (role='external' or kind='claude') and status='idle' and coalesce(updated,at,0)>=? and coalesce(updated,at,0)<=? order by id desc limit 12", args!(ts - 1_800_000, ts - 60_000)) {
             if let Some(aid) = a["id"].as_i64().filter(|&id| id > 0 && !self.is_external_recently_active(id, 60_000)) { let _ = self.maybe_nudge_abandoned_external_tasks(aid); }
         }
-        self.wake_external_candidates(15_000, 30, false).0
+        self.wake_external_candidates(5_000, 15, false).0
     }
     pub fn retry_pending_external_wakes(self: &Arc<Self>) -> Value { let (w, f) = self.wake_external_candidates(0, 0, true); json!({"ok": true, "woken": w, "pending": f}) }
 

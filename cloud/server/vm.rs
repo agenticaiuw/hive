@@ -937,7 +937,7 @@ pub mod setup {
         probe_account_sync(state, id)
     }
 
-    fn probe_account_swr(state: &Path, id: &str) -> (bool, bool, String) {
+    pub fn probe_account_swr(state: &Path, id: &str) -> (bool, bool, String) {
         let cached = {
             let mut g = cache().lock().unwrap();
             g.get_mut(&(state.to_path_buf(), id.into())).map(|e| {

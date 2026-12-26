@@ -540,7 +540,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "tasks", _]) => {
             let tid = id(2);
-            let mut task = hive.db.get("select t.*, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
+            let mut task = hive.db.get("select t.*, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id, coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from, coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node, coalesce((select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' and ft.title not like '%??%' and substr(trim(ft.title),-1)!='?' order by ft.id asc limit 1), (select ft.title from tasks ft where ft.agent_id=t.agent_id and t.agent_id>0 and coalesce(ft.quote,'')!='Imported session' and ft.status!='dropped' order by ft.id asc limit 1), t.title) as session_title, coalesce(a.name,'') as agent_name, coalesce(a.session_title,'') as agent_session_title, case when t.agent_id>0 then (select count(*) from tasks tc where tc.agent_id=t.agent_id and tc.status!='dropped') else 1 end as agent_task_count, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(a.thread,'') as agent_thread, coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model, coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort, case when t.status='working' and a.status='idle' then 'idle' else t.status end as status from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid));
             let aid = task.as_ref().and_then(|t| t["agent_id"].as_i64()).unwrap_or(0);
             if let Some(ref mut t) = task {
                 let has_html = t["view_html"].as_str().is_some_and(|html| !html.trim().is_empty());
@@ -550,8 +550,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 ops::enrich_task_deps(hive, t);
                 t["needs_is_error"] = json!(ops::is_needs_error_row(t));
                 if let Some(m) = t.as_object_mut() { m.remove("view_html"); }
-                let st = hive_protocol::derive_session_title(&s(&t["session_title"]), &s(&t["project"]));
+                let proj = s(&t["project"]);
+                let p_lbl = hive.db.get("select title from projects where lower(slug)=lower(?)", args!(proj.clone())).map(|r| s(&r["title"])).unwrap_or_default();
+                let st = crate::hive::session_naming::resolve_agent_session_title(&s(&t["agent_session_title"]), &s(&t["session_title"]), &proj, &p_lbl, t["agent_task_count"].as_i64().unwrap_or(1));
                 if !st.is_empty() { t["session_title"] = json!(st); }
+                if let Some(m) = t.as_object_mut() { m.remove("agent_session_title"); m.remove("agent_task_count"); }
                 hive.attach_coordinator_lease(t, aid);
                 session_sync::annotate_task(t);
             }
@@ -598,13 +601,39 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
             let subagents = task_subagents(hive, task.as_ref(), &sub_rows, &nodes);
-            let min_unseen_at = if aid > 0 { hive.db.get("select min(at) as ma from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).and_then(|r| r["ma"].as_i64()).unwrap_or(0) } else { 0 };
             let is_ext_task = task.as_ref().is_some_and(|t| s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
+            let mut delivered_through_id: i64 = 0;
+            let queued_from_at: i64 = if aid > 0 {
+                if is_ext_task {
+                    hive.db.get(
+                        "select min(at) as ma from messages where to_agent=? and kind='inbox' and seen=0 and text not like 'Ambient Manager advisory:%' and text not like 'From hive %' and text not like 'From hive-dependency%' and text not like 'From orchestrator%'",
+                        args!(aid),
+                    ).and_then(|r| r["ma"].as_i64()).unwrap_or(0)
+                } else {
+                    delivered_through_id = hive.db.get(
+                        "select max(id) as mid from log where agent_id=? and who in ('model input','session input','thinking','tool-item','command','agent','done','needs you')",
+                        args!(aid),
+                    ).and_then(|r| r["mid"].as_i64()).unwrap_or(0);
+                    let worker_active = hive.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working");
+                    if worker_active {
+                        hive.db.get(
+                            "select min(at) as ma from log where (agent_id=?1 or task_id in (select id from tasks where agent_id=?1)) and who='owner' and id>?2 and at>=?3",
+                            args!(aid, delivered_through_id, now().saturating_sub(30_000)),
+                        ).and_then(|r| r["ma"].as_i64()).unwrap_or(0)
+                    } else { 0 }
+                }
+            } else { 0 };
+            let settled_delivery = if is_ext_task { "read" } else { "" };
             for row in &mut log {
                 let w = s(&row["who"]);
                 if w == "owner" && aid > 0 {
-                    if min_unseen_at > 0 && row["at"].as_i64().unwrap_or(0) >= min_unseen_at.saturating_sub(2_000) { row["delivery"] = json!("queued"); }
-                    else if is_ext_task { row["delivery"] = json!("read"); }
+                    let row_at = row["at"].as_i64().unwrap_or(0);
+                    let row_id = row["id"].as_i64().unwrap_or(0);
+                    let still_queued = queued_from_at > 0
+                        && row_at >= queued_from_at.saturating_sub(500)
+                        && (is_ext_task || row_id > delivered_through_id);
+                    if still_queued { row["delivery"] = json!("queued"); }
+                    else if !settled_delivery.is_empty() { row["delivery"] = json!(settled_delivery); }
                 } else if w == "agent" { let t = s(&row["text"]); let (c, _) = crate::hive::split_trailing_end_turn(&t); if c.len() != t.len() { row["text"] = json!(c); } }
                 else if !all && matches!(w.as_str(), "session input" | "model input") {
                     let t = s(&row["text"]);
@@ -615,7 +644,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
                 hive_protocol::compact_log_row(row);
             }
-            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"queued_messages":hive.list_queued_messages(tid),"log":log,"has_older":has_older}))
+            Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"queued_messages":hive.list_queued_messages(tid),"delivery_state":{"queued_from_at":queued_from_at,"delivered_through_id":delivered_through_id,"settled_delivery":settled_delivery},"log":log,"has_older":has_older}))
         }
         ("GET", ["api", "tasks", _, "outcome"]) => match crate::db::catchup_view::task_outcome_payload(hive, id(2)) {
             Some(row) => Res::json(&row).header("Cache-Control", "no-store"),

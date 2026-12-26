@@ -1154,6 +1154,7 @@ final class IdeStore: ObservableObject {
             }
             var got: [[String: Any]]? = nil
             var overlayDelta: [[String: Any]] = []
+            var serverDeliveryState: [String: Any]? = nil
             var serverHasOlder: Bool? = nil
             var usedLocal = false, nextOffset: UInt64 = prevOffset, resetLocal = false
             if let tid = target, tryLocal {
@@ -1169,6 +1170,7 @@ final class IdeStore: ObservableObject {
                 }
                 if usedLocal, let resp = await api("GET", "/api/tasks/\(tid)?session=1&after=\(overlayAfter)", timeout: 15) as? [String: Any] {
                     overlayDelta = resp["log"] as? [[String: Any]] ?? []
+                    serverDeliveryState = resp["delivery_state"] as? [String: Any]
                     let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
                     if selectedChat == tid && subs != remoteSubagents { remoteSubagents = subs }
                     let qms = (resp["queued_messages"] as? [[String: Any]] ?? []).map(QueuedMessageItem.init)
@@ -1179,6 +1181,7 @@ final class IdeStore: ObservableObject {
             if !usedLocal, let tid = target,
                let resp = await api("GET", wantAround > 0 ? "/api/tasks/\(tid)?session=1&around=\(wantAround)" : "/api/tasks/\(tid)?session=1&after=\(after)", timeout: 30) as? [String: Any] {
                 got = resp["log"] as? [[String: Any]]
+                serverDeliveryState = resp["delivery_state"] as? [String: Any]
                 serverHasOlder = resp["has_older"] as? Bool
                 let subs = (resp["subagents"] as? [[String: Any]] ?? []).map(SubagentItem.init)
                 if selectedChat == tid && subs != remoteSubagents { remoteSubagents = subs }
@@ -1217,16 +1220,11 @@ final class IdeStore: ObservableObject {
                 if usedLocal {
                     rawLocalActive = true; rawLocalOffset = nextOffset
                     if !rawActive || rawTarget != target || localAfter == 0 || resetLocal { rawLocalRows = rows }
-                    else if !rows.isEmpty {
-                        let seen = Set(rawLocalRows.compactMap { $0["id"] as? Int })
-                        rawLocalRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
-                    }
+                    else if !rows.isEmpty { let seen = Set(rawLocalRows.compactMap { $0["id"] as? Int }); rawLocalRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
                     if rawLocalRows.count > 120 { rawLocalRows = Array(rawLocalRows.suffix(120)) }
                     if rawTarget != target || overlayAfter == 0 { serverOverlayRows = overlayDelta }
-                    else if !overlayDelta.isEmpty {
-                        let seen = Set(serverOverlayRows.compactMap { $0["id"] as? Int })
-                        serverOverlayRows.append(contentsOf: overlayDelta.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
-                    }
+                    else if !overlayDelta.isEmpty { let seen = Set(serverOverlayRows.compactMap { $0["id"] as? Int }); serverOverlayRows.append(contentsOf: overlayDelta.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
+                    if let ds = serverDeliveryState { Self.reconcileLogDelivery(&serverOverlayRows, deliveryState: ds) }
                     if let maxSid = serverOverlayRows.compactMap({ $0["id"] as? Int }).max() { serverOverlayAfter = max(serverOverlayAfter, maxSid) }
                     let lSnap = rawLocalRows, sSnap = serverOverlayRows
                     let merged = await Task.detached(priority: .userInitiated) { ChatEntry.mergeLocalAndServerLogs(local: lSnap, server: sSnap) }.value
@@ -1239,6 +1237,7 @@ final class IdeStore: ObservableObject {
                     let seen = Set(rawRows.compactMap { $0["id"] as? Int })
                     rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
                 }
+                if !usedLocal, let ds = serverDeliveryState { Self.reconcileLogDelivery(&rawRows, deliveryState: ds) }
                 if let tid = target, wantAround == 0 { cacheLog(tid, rawRows, hasOlder: hasOlder) }
                 pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
                 let rowsSnap = rawRows, inTask = target != nil

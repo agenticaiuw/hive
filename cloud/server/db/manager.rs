@@ -401,9 +401,12 @@ pub fn apply_manager_plan(hive: &Arc<Hive>, plan: &Value) -> Value {
         let Some(trow) = (tid > 0 && !trimmed.is_empty()).then(|| hive.db.get("select agent_id, status from tasks where id=?", args!(tid))).flatten() else { continue };
         if matches!(s(&trow["status"]).as_str(), "done" | "dropped") { continue; }
         let (h, body) = (Hive::norm_hash(trimmed), format!("Ambient Manager advisory: {}", short(trimmed, 280)));
-        let dup = hive.db.all("select text from messages where to_task=? and kind='inbox' and text like 'Ambient Manager advisory:%' order by id desc limit 20", args!(tid)).iter().any(|r| Hive::norm_hash(s(&r["text"]).trim_start_matches("Ambient Manager advisory:")) == h);
+        let dup = hive.db.all("select text from messages where to_task=? and kind in ('inbox','advisory') and text like 'Ambient Manager advisory:%' order by id desc limit 20", args!(tid)).iter().any(|r| Hive::norm_hash(s(&r["text"]).trim_start_matches("Ambient Manager advisory:")) == h);
         if dup { continue; }
-        hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(now(), trow["agent_id"].as_i64().unwrap_or(0), tid, body));
+        let aid = trow["agent_id"].as_i64().unwrap_or(0);
+        let is_ext = aid > 0 && hive.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude");
+        let msg_kind = if is_ext { "inbox" } else { "advisory" };
+        hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,?,1,?,0)", args!(now(), aid, tid, msg_kind, body));
         changes.push(json!({"kind":"advisory","label":"Advisory","id":tid,"title":short(trimmed,120),"detail":"","tab":"agents","task_id":tid})); ad += 1;
     }
     for u in plan["upsert_action_defaults"].as_array().into_iter().flatten().filter(|u| u["confidence"].as_f64().unwrap_or(0.0) >= 0.85) {

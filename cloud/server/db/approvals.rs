@@ -620,7 +620,8 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     }
     row["direct_exec"] = json!(false);
     let verb = if approved { if has_edits { "Approved with edits" } else { "Approved" } } else if ignored { "Ignored" } else { "Denied" };
-    if tid > 0 {
+    let target_is_worker = aid > 0 && tid > 0 && hive.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) != "external" && s(&a["kind"]) != "claude");
+    if tid > 0 && !target_is_worker {
         hive.log(0, tid, 0, "owner", &format!("{verb} approval {id}: {}", s(&ex["summary"])));
     }
     if tid > 0 || aid > 0 {

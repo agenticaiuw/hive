@@ -1331,3 +1331,123 @@ fn outbound_browser_approvals_render_decoded_email_and_hide_raw_js() {
     assert_eq!(serde_json::from_str::<Value>(&s(&leg["detail"])).unwrap()["to"].as_str(), Some("contact@example.com"));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn worker_delivery_receipts_clear_stale_advisories_and_reconcile_live_turns() {
+    let state = std::env::temp_dir().join(format!("hive-worker-dlv-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','CampusHub','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'campus-hub','Fix App Store Rejections','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    // Legacy orphaned inbox row on a non-external worker must be cleared by reconcile_statuses.
+    hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Ambient Manager advisory: old',0)", args!(ts - 86_400_000, aid, tid));
+    // New Ambient Manager advisory on a worker must use kind='advisory', not 'inbox'.
+    let _ = crate::db::manager::apply_manager_plan(&hive, &json!({"advisories": [{"task_id": tid, "text": "Fresh worker advisory"}]}));
+    assert_eq!(hive.db.get("select kind from messages where to_task=? and text like '%Fresh worker advisory%'", args!(tid)).map(|r| s(&r["kind"])), Some("advisory".into()));
+    hive.reconcile_statuses();
+    assert_eq!(hive.db.get("select count(*) as n from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).and_then(|r| r["n"].as_i64()), Some(0));
+    let tok = "u".repeat(48);
+    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), ts));
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
+    let get = |p: &str| -> Value { serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap() };
+    // Owner message logged before model input is briefly queued; once model input logs, delivery_state clears it.
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'owner','Change subagents to helium')", args!(aid, tid, ts));
+    let inflight = get(&format!("/api/tasks/{tid}"));
+    assert_eq!(inflight["log"][0]["delivery"], json!("queued"));
+    assert!(inflight["delivery_state"]["queued_from_at"].as_i64().unwrap_or(0) > 0);
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'model input','Message from owner: Change subagents to helium')", args!(aid, tid, ts + 50));
+    let delivered = get(&format!("/api/tasks/{tid}"));
+    assert!(delivered["log"].as_array().unwrap().iter().find(|r| r["who"] == "owner").unwrap()["delivery"].is_null());
+    assert_eq!(delivered["delivery_state"]["queued_from_at"].as_i64(), Some(0));
+    assert!(delivered["delivery_state"]["delivered_through_id"].as_i64().unwrap_or(0) > 0);
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn agent_session_naming_separates_sessions_from_tasks_and_disambiguates_project_agents() {
+    let state = std::env::temp_dir().join(format!("hive-sess-naming-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = now();
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('glyph-studio','Glyph Studio','/tmp/glyph','mac',?)", args!(ts));
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('hive','Hive','/tmp/hive','mac',?)", args!(ts));
+    let a_ext = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:glyph-1','working',?,?)", args!(ts, ts));
+    let a_wrk = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:glyph-1','done',?,?)", args!(ts - 5000, ts - 5000));
+    let a_hive = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:hive-1','working',?,?)", args!(ts, ts));
+    let t_ext = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph-studio','Fix Google Search Console Dataset structured-data warning','q','[]','normal','working',?,'external',?,?)", args!(a_ext, ts, ts));
+    let t_wrk = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph-studio','Explain B2B data sample convention and evaluate','q','[]','normal','done',?,'direct',?,?)", args!(a_wrk, ts - 5000, ts - 5000));
+    let t_h1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Switch iPhone MDM from Demo MDM to Hive MDM','q','[]','normal','open',?,'direct',?,?)", args!(a_hive, ts - 10_000, ts - 10_000));
+    let t_h2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Fix unread green dot','q','[]','normal','working',?,'checklist',?,?)", args!(a_hive, ts, ts));
+    let tok = "n".repeat(48);
+    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), ts));
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
+    let get = |p: &str| -> Value { serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap() };
+    let st = get("/api/state");
+    let tasks = st["tasks"].as_array().unwrap();
+    let st_of = |id: i64| tasks.iter().find(|t| t["id"].as_i64() == Some(id)).unwrap()["session_title"].as_str().unwrap().to_string();
+    assert_eq!(st_of(t_ext), "Glyph Studio (Antigravity)");
+    assert_eq!(st_of(t_wrk), "Glyph Studio (Hive)");
+    assert_eq!(st_of(t_h1), "Hive Workspace");
+    assert_eq!(st_of(t_h2), "Hive Workspace");
+    // Imperative task sentence is rejected by refine_initial_session_title, while clean noun phrase is saved on agents.session_title.
+    assert!(!ops::refine_initial_session_title(&hive, t_h2, "Fix the unread green dot bug"));
+    assert!(ops::refine_initial_session_title(&hive, t_h2, "Hive Core"));
+    let st2 = get("/api/state");
+    let t2s = st2["tasks"].as_array().unwrap();
+    assert_eq!(t2s.iter().find(|t| t["id"].as_i64() == Some(t_h2)).unwrap()["session_title"].as_str(), Some("Hive Core"));
+    // Owner rename updates session title without clobbering individual checklist task titles.
+    ops::rename_task_session(&hive, t_h2, "Hive Platform", "").unwrap();
+    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(t_h2)).unwrap()["title"]), "Fix unread green dot");
+    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(a_hive)).unwrap()["session_title"]), "Hive Platform");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_reconfigure() {
+    let state = std::env::temp_dir().join(format!("hive-sub-routing-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-sonnet-5-5-medium"]);
+    let parent = hive.start_direct_session(&json!({"prompt": "Enrich campus data", "provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "project": "campus-hub"})).unwrap();
+    let p_tid = parent["id"].as_i64().unwrap();
+    let p_row = hive.db.get("select * from tasks where id=?", args!(p_tid)).unwrap();
+    let p_aid = p_row["agent_id"].as_i64().unwrap();
+    // Lead instructions include live catalog awareness and model/effort routing guidance.
+    let inst = hive.instructions(&p_row);
+    assert!(inst.contains("gemini-helium") && inst.contains("gemini-4-neon") && inst.contains("spawn_subagent") && inst.contains("reconfigure"), "missing runtime model awareness:
+{inst}");
+    // 1. Subagent with fuzzy model shorthand + explicit low effort resolves cleanly to gemini-helium / low.
+    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Club IG Fetch", "prompt": "Fetch club events", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
+    let sp: Value = serde_json::from_str(&s(&sp_raw)).unwrap();
+    let c1 = sp["task_id"].as_i64().unwrap();
+    assert_eq!((sp["model"].as_str(), sp["effort"].as_str()), (Some("gemini-helium"), Some("low")));
+    let c1_row = hive.db.get("select model, effort, agent_id from tasks where id=?", args!(c1)).unwrap();
+    assert_eq!((s(&c1_row["model"]).as_str(), s(&c1_row["effort"]).as_str()), ("gemini-helium", "low"));
+    // 2. Subagent overriding only model defaults effort to medium instead of inheriting parent's xhigh.
+    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Campus Jobs", "prompt": "Fetch jobs", "model": "helium"}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!((sp2["model"].as_str(), sp2["effort"].as_str()), (Some("gemini-helium"), Some("medium")));
+    // 3. Subagent omitting model & effort still inherits parent's runtime.
+    let sp3: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Deep Architecture", "prompt": "Design ontology"}), p_aid, p_tid).unwrap())).unwrap();
+    let c3 = sp3["task_id"].as_i64().unwrap();
+    assert_eq!((sp3["model"].as_str(), sp3["effort"].as_str()), (Some("gemini-4-neon"), Some("xhigh")));
+    // 4. Live reconfigure via handoff(action='reconfigure') switches a working subagent's model/effort immediately.
+    hive.db.run("update tasks set status='working' where id=?", args!(c3));
+    let rec: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action": "reconfigure", "task": c3, "model": "Gemini Helium", "effort": "low"}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!((rec["ok"].as_bool(), rec["model"].as_str(), rec["effort"].as_str(), rec["resumed"].as_bool()), (Some(true), Some("gemini-helium"), Some("low"), Some(true)));
+    // 5. Subagent internal checklist items must not duplicate as extra subagents in GET /api/tasks/:id.
+    let c1_req = hive.db.get("select request_id from tasks where id=?", args!(c1)).unwrap()["request_id"].as_i64().unwrap();
+    let c1_aid = c1_row["agent_id"].as_i64().unwrap();
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'campus-hub','Internal subagent checklist item','q','[]','normal','working',?,'checklist',?,?)", args!(c1_req, c1_aid, now(), now()));
+    let tok = "s".repeat(48);
+    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), now()));
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
+    let detail: Value = serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{p_tid}"), query: Default::default(), headers: hdrs, body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap();
+    let subs = detail["subagents"].as_array().unwrap();
+    assert_eq!(subs.len(), 3, "expected 3 real subagents without checklist duplicates, got: {subs:?}");
+    std::fs::remove_dir_all(state).ok();
+}

@@ -1,5 +1,5 @@
 // Hive unified shell (Project -> Agent Session -> Task) + Structured Multi-Field Review.
-import { isNeedsError, isPanelTaskUnread, MAX_ATTACHMENT } from './chat.js';
+import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT } from './chat.js';
 
 const ico = (b, sz = 0, sw = 1.6) => `<svg${sz ? ` width="${sz}" height="${sz}"` : ''} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV = ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8), CHECK = ico('<polyline points="20 6 9 17 4 12"/>', 11, 2.5);
@@ -157,7 +157,19 @@ export function deriveProjectAgents(tasks = [], projects = []) {
       tasks: sorted, waiting, hasError, working, active, done, unreadDone, total: raw.length, latest,
     });
   }
-  return agents.sort((a, b) => (b.waiting - a.waiting) || (b.working - a.working) || (b.active - a.active) || (b.latest - a.latest));
+  agents.sort((a, b) => (b.waiting - a.waiting) || (b.working - a.working) || (b.active - a.active) || (b.latest - a.latest));
+  const tCounts = new Map();
+  for (const a of agents) { const k = `${a.projectSlug.toLowerCase()}|${a.title.toLowerCase()}`; tCounts.set(k, (tCounts.get(k) || 0) + 1); }
+  const seenTag = new Map();
+  for (const a of agents) {
+    const k = `${a.projectSlug.toLowerCase()}|${a.title.toLowerCase()}`;
+    if ((tCounts.get(k) || 0) <= 1) continue;
+    const stem = a.title.endsWith(' Workspace') ? a.title.slice(0, -' Workspace'.length) : a.title;
+    const tag = a.harness.toLowerCase() === stem.toLowerCase() ? 'Worker' : a.harness;
+    const tk = `${k}|${tag}`, n = (seenTag.get(tk) || 0) + 1; seenTag.set(tk, n);
+    a.title = n === 1 ? `${stem} (${tag})` : `${stem} (${tag} ${n})`;
+  }
+  return agents;
 }
 
 export function groupProjectAgents(tasks = [], projects = []) {
@@ -290,13 +302,18 @@ export function renderCalmRailShellHtml({
       const pauseItem = (repSt === 'working' || repSt === 'open') ? `<button type="button" data-v5-sess-pause="${agent.rep.id}">Pause session</button>` : (repSt === 'idle' ? `<button type="button" data-v5-sess-resume="${agent.rep.id}">Resume session</button>` : '');
       const ovMenu = `<details class="ov-menu"><summary aria-label="Session actions">•••</summary><div class="ov-pop">${pauseItem}<button type="button" data-v5-sess-rename="${agent.rootTask.id}">Rename session…</button><button type="button" class="danger" data-v5-sess-retire="${agent.rep.id}">Retire session…</button></div></details>`;
       const subTip = s => [s.name || 'Subagent', s.activity || s.summary || s.prompt || ''].filter(Boolean).join(' — ');
-      const subRow = s => v5Row(
-        s.name || 'Subagent',
-        isSubWorking(s) ? '<span class="v5-meta">Running</span>' : (isSubError(s) ? '<span class="v5-exc alert">Error</span>' : `<span class="v5-meta">${esc(agoS(now, s.updated) || 'Done')}</span>`),
-        `data-v5-sub-id="${esc(s.id)}"`, esc, 'v5-srow',
-        isSubWorking(s) ? '<i class="spin" aria-hidden="true"></i>' : `<span class="v5-dot${isSubError(s) ? ' alert' : ''}"></span>`,
-        subTip(s)
-      );
+      const subRow = s => {
+        const meta = [s.model, s.effort].map(x => String(x || '').trim()).filter(Boolean).join(', ');
+        const metaHtml = meta ? `<span class="v5-meta">${esc(meta)}</span>` : '';
+        const stHtml = isSubWorking(s) ? '<span class="v5-meta">Running</span>' : (isSubError(s) ? '<span class="v5-exc alert">Error</span>' : `<span class="v5-meta">${esc(agoS(now, s.updated) || 'Done')}</span>`);
+        return v5Row(
+          s.name || 'Subagent',
+          `${metaHtml}${stHtml}`,
+          `data-v5-sub-id="${esc(s.id)}"`, esc, 'v5-srow',
+          isSubWorking(s) ? '<i class="spin" aria-hidden="true"></i>' : `<span class="v5-dot${isSubError(s) ? ' alert' : ''}"></span>`,
+          subTip(s)
+        );
+      };
       let body = '';
       if (aTab === 'tasks') {
         const metaTxt = agent.active > 0 && agent.done > 0 ? `${agent.harness}, ${agent.active} active, ${agent.done} completed` : `${agent.harness}, ${agent.total} ${agent.total === 1 ? 'task' : 'tasks'}`;
@@ -416,9 +433,12 @@ export function createCalmRailV5Controller(deps) {
         const cur = sessionLogs.get(key) || [];
         const seen = new Set(cur.map(x => x.id));
         const merged = after > 0 ? [...cur, ...r.log.filter(x => !seen.has(x.id))] : r.log;
+        if (r?.delivery_state) reconcileLogDelivery(merged, r.delivery_state);
         sessionLogs.set(key, merged);
       } else if (!sessionLogs.has(key)) {
         sessionLogs.set(key, []);
+      } else if (r?.delivery_state) {
+        reconcileLogDelivery(sessionLogs.get(key), r.delivery_state);
       }
       if (Array.isArray(r?.subagents)) sessionSubs.set(key, sortSessionSubagents(r.subagents));
       else if (!sessionSubs.has(key)) sessionSubs.set(key, []);
