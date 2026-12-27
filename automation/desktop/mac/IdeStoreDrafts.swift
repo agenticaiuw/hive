@@ -387,7 +387,11 @@ extension IdeStore {
         if reviewed {
             let srvBase = max(t.updated, now), nextVal: Int64 = srvBase > 0 ? srvBase : max(wall, 1)
             optimisticUnreadAt.removeValue(forKey: t.id); optimisticReadAt[t.id] = (nextVal, wall)
-            if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0 }
+            if let idx = tasks.firstIndex(where: { $0.id == t.id }) {
+                let wasUnread = Self.isPanelTaskUnread(tasks[idx])
+                tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0
+                if wasUnread { adjustProjectUnreadDoneCount(for: tasks[idx], delta: -1) }
+            }
         } else { recordOptimisticUnread(t.id, nowMs: wall) }
         Task {
             let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true, silent: silent) as? [String: Any]

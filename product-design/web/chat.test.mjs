@@ -1167,12 +1167,16 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
 
     ctl.openProject('hive');
     assert.ok(htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Mark all read'));
+    assert.ok(htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('Unread (2)'), 'project view with unread done tasks must expose Unread (N) filter pill');
     assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-dot good">'));
+    await clickAttr({ v5Atfilt: 'unread' });
+    assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'Unread filter must isolate only unread done tasks');
+    await clickAttr({ v5Atfilt: 'all' });
     await clickAttr({ v5MarkAllRead: '1', v5MarProj: 'hive', v5MarAgent: '50' });
     const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');
     assert.ok(marCall && marCall.body.project === 'hive' && marCall.body.agent_id === 50);
     assert.ok(tasks[1].reviewed_at >= tasks[1].updated && tasks[2].reviewed_at >= tasks[2].updated && st.projects[0].unread_done_count === 0);
-    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"'), 'Mark all read button must disappear once all done tasks are read');
+    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && !htmlNow.includes('data-v5-atfilt="unread"'), 'Mark all read button and Unread filter must disappear once all done tasks are read');
 
     // Transfer to Cloud shows in-flight spinner + disabled button, blocks double-clicks, and transitions to Cloud on completion
     const txPromise = clickAttr({ v5Transfer: '501', v5Target: 'hive' });

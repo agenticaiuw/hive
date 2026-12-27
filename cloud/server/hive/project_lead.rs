@@ -138,7 +138,7 @@ pub fn canonical_project_slug_from_list(raw: &str, projects: &[Value]) -> String
 }
 
 /// Looks up `(canonical_slug, title, normalized_path)` for a project slug, title, or path.
-fn project_aliases(hive: &Hive, raw: &str) -> (String, String, String) {
+pub(crate) fn project_aliases(hive: &Hive, raw: &str) -> (String, String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (String::new(), String::new(), String::new());

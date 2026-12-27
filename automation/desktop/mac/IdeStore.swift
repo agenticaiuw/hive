@@ -754,15 +754,28 @@ final class IdeStore: ObservableObject {
         isPanelTaskUnread(t) && !keptUnread.contains(t.id)
     }
 
+    func adjustProjectUnreadDoneCount(for task: TaskItem, delta: Int) {
+        guard delta != 0, task.status == "done", !task.isOwnerTask, !task.isSubagentTask else { return }
+        let canon = CalmRailModel.canonicalProjectSlug(task.project, projects: projects)
+        guard !canon.isEmpty else { return }
+        for i in projects.indices where projects[i].slug.caseInsensitiveCompare(canon) == .orderedSame {
+            projects[i].unreadDoneCount = max(0, projects[i].unreadDoneCount + delta)
+        }
+    }
     func recordOptimisticUnread(_ taskId: Int, nowMs: Int64? = nil) {
         guard taskId > 0 else { return }
         optimisticReadAt.removeValue(forKey: taskId); optimisticUnreadAt[taskId] = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
-        if let idx = tasks.firstIndex(where: { $0.id == taskId }) { tasks[idx].reviewedAt = 0 }
+        if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
+            let wasUnread = Self.isPanelTaskUnread(tasks[idx])
+            tasks[idx].reviewedAt = 0
+            if !wasUnread { adjustProjectUnreadDoneCount(for: tasks[idx], delta: 1) }
+        }
     }
     func markPanelTaskReadImmediately(_ taskId: Int, persist: Bool = true, nowMs: Int64? = nil) {
         guard taskId > 0, let idx = tasks.firstIndex(where: { $0.id == taskId }), Self.isPanelTaskUnread(tasks[idx]) else { return }
         let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), srvBase = max(tasks[idx].updated, now), ts = srvBase > 0 ? srvBase : max(wall, 1)
         tasks[idx].reviewedAt = ts; tasks[idx].checkedAt = max(tasks[idx].checkedAt, ts); tasks[idx].unreadUpdates = 0
+        adjustProjectUnreadDoneCount(for: tasks[idx], delta: -1)
         if loadedTask?.id == taskId { loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0 }
         optimisticUnreadAt.removeValue(forKey: taskId); optimisticReadAt[taskId] = (ts, wall)
         guard persist, syncSelection else { return }

@@ -1140,8 +1140,13 @@ struct ChatTests {
             TaskItem(id: 6202, title: "Done 2", status: "done", project: "demo-app", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 2),
             TaskItem(id: 6203, title: "Other done", status: "done", project: "other-proj", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 1),
         ]
+        mStore.markPanelTaskReadImmediately(6201, persist: false, nowMs: 20_500)
+        precondition(!IdeStore.isPanelTaskUnread(mStore.tasks[0]) && IdeStore.isPanelTaskUnread(mStore.tasks[1]) && mStore.projects[0].unreadDoneCount == 1, "markPanelTaskReadImmediately must decrement matching project unreadDoneCount immediately")
+        mStore.recordOptimisticUnread(6201, nowMs: 20_600)
+        precondition(IdeStore.isPanelTaskUnread(mStore.tasks[0]) && mStore.projects[0].unreadDoneCount == 2, "recordOptimisticUnread must increment matching project unreadDoneCount immediately")
         mStore.markAllDoneTasksRead(projectSlug: "demo-app", nowMs: 21_000)
         precondition(!IdeStore.isPanelTaskUnread(mStore.tasks[0]) && !IdeStore.isPanelTaskUnread(mStore.tasks[1]) && IdeStore.isPanelTaskUnread(mStore.tasks[2]) && mStore.projects[0].unreadDoneCount == 0, "markAllDoneTasksRead must clear all unread done tasks for the target project only")
+        precondition(IdeStore.remoteCheckInterval <= 180, "Mac app must poll GitHub Releases frequently (<=180s)")
         // #3675 Collapsible right-panel Files folder tree
         let treeEntries = [
             ProjectFileEntry(path: "README.md", size: 120),

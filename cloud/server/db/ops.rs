@@ -98,31 +98,50 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
 
 pub fn mark_all_done_read(hive: &Hive, project: &str, agent_id: i64) -> Value {
     let ts = now().max(1);
-    let proj = project.trim().to_ascii_lowercase();
-    let affected = if agent_id > 0 {
+    let trimmed = project.trim();
+    let (canon, title, path) = if !trimmed.is_empty() {
+        crate::hive::project_lead::project_aliases(hive, trimmed)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    let use_project_scope = !canon.is_empty()
+        && (agent_id <= 0
+            || crate::hive::project_lead::resolve_project_lead(hive, &canon)
+                .is_some_and(|(lead_aid, _)| lead_aid == agent_id));
+    let unread_cond = "(coalesce(reviewed_at,0)<=0 or reviewed_at<coalesce(updated,0))";
+    let affected = if use_project_scope {
         hive.db.all(
-            "select id from tasks where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))",
-            args!(agent_id),
+            &format!("select id from tasks where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond} and (lower(trim(coalesce(project,'')))=lower(?1) or (?2!='' and lower(trim(coalesce(project,'')))=lower(?2)) or (?3!='' and lower(rtrim(trim(coalesce(project,'')),'/'))=lower(?3)) or (?4>0 and agent_id=?4))"),
+            args!(canon.clone(), title.clone(), path.clone(), agent_id),
         )
-    } else if !proj.is_empty() {
+    } else if agent_id > 0 {
         hive.db.all(
-            "select id from tasks where lower(trim(coalesce(project,'')))=? and status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))",
-            args!(proj.clone()),
+            &format!("select id from tasks where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"),
+            args!(agent_id),
         )
     } else {
         hive.db.all(
-            "select id from tasks where status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))",
+            &format!("select id from tasks where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"),
             &[],
         )
     };
     let count = affected.len();
     if count > 0 {
-        if agent_id > 0 {
-            hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))", args!(ts, ts, agent_id));
-        } else if !proj.is_empty() {
-            hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where lower(trim(coalesce(project,'')))=? and status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))", args!(ts, ts, proj));
+        if use_project_scope {
+            hive.db.run(
+                &format!("update tasks set reviewed_at=max(coalesce(updated,1),?1), checked_at=max(coalesce(checked_at,0),?1) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond} and (lower(trim(coalesce(project,'')))=lower(?2) or (?3!='' and lower(trim(coalesce(project,'')))=lower(?3)) or (?4!='' and lower(rtrim(trim(coalesce(project,'')),'/'))=lower(?4)) or (?5>0 and agent_id=?5))"),
+                args!(ts, canon, title, path, agent_id),
+            );
+        } else if agent_id > 0 {
+            hive.db.run(
+                &format!("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where agent_id=? and status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"),
+                args!(ts, ts, agent_id),
+            );
         } else {
-            hive.db.run("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where status='done' and coalesce(assignee,'agent')!='owner' and (coalesce(reviewed_at,0)=0 or reviewed_at<coalesce(updated,1))", args!(ts, ts));
+            hive.db.run(
+                &format!("update tasks set reviewed_at=max(coalesce(updated,1),?), checked_at=max(coalesce(checked_at,0),?) where status='done' and coalesce(assignee,'agent')!='owner' and {unread_cond}"),
+                args!(ts, ts),
+            );
         }
         hive.bump();
     }
@@ -920,6 +939,8 @@ pub fn suggest_matching_addons(hive: &Hive, texts: &[String]) -> Vec<String> {
 pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
     let target = slug_or_url.trim();
     if target.is_empty() { return Err("Give an add-on slug or https:// .hive-addon.json URL.".into()); }
+    if target.eq_ignore_ascii_case("parakeet-voice") { return Ok(json!({"app": save_parakeet(hive)?, "rules_added": 0, "permissions": ["mic"]})); }
+    if target.eq_ignore_ascii_case("kokoro-tts") { return Ok(json!({"app": save_kokoro(hive)?, "rules_added": 0, "permissions": []})); }
     let (entry, registry_url) = if target.starts_with("https://") || target.starts_with("http://127.0.0.1") || target.starts_with("http://localhost") {
         (json!({"url": target, "slug": target.rsplit('/').next().unwrap_or("").trim_end_matches(".html")}), String::new())
     } else {
@@ -929,8 +950,6 @@ pub fn install_addon(hive: &Hive, slug_or_url: &str) -> Result<Value, String> {
         (it, if reg.is_empty() { s(&found["registry"]) } else { reg })
     };
     if s(&entry["url"]).trim().is_empty() {
-        if target.eq_ignore_ascii_case("parakeet-voice") { return Ok(json!({"app": save_parakeet(hive)?, "rules_added": 0, "permissions": ["mic"]})); }
-        if target.eq_ignore_ascii_case("kokoro-tts") { return Ok(json!({"app": save_kokoro(hive)?, "rules_added": 0, "permissions": []})); }
         if let Some(res) = crate::db::builtin_apps::install_builtin(hive, target) { return Ok(json!({"app": res?, "rules_added": 0, "permissions": []})); }
         return Err(format!("Add-on '{target}' is listed in the catalog without a hosted bundle URL yet."));
     }

@@ -1297,7 +1297,7 @@ extension IdeStore {
         Task {
             let res = await api("POST", "/api/tasks/mark-all-read", body: body, timeout: 15, idempotent: true) as? [String: Any]
             if res?["ok"] as? Bool == true {
-                let count = (res?["marked"] as? NSNumber)?.intValue ?? localCount
+                let count = (res?["updated"] as? NSNumber)?.intValue ?? localCount
                 if count > 0 { flash("Marked \(count) completed \(count == 1 ? "task" : "tasks") read") }
             } else if !markedIds.isEmpty {
                 for tid in markedIds.prefix(60) {

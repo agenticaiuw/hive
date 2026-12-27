@@ -266,13 +266,14 @@ export function renderCalmRailShellHtml({
       let body = '';
       if (aTab === 'tasks') {
         const metaTxt = agent.active > 0 && agent.done > 0 ? `${agent.harness}, ${agent.active} active, ${agent.done} completed` : `${agent.harness}, ${agentTasks.length} ${agentTasks.length === 1 ? 'task' : 'tasks'}`;
-        const atf = ui.agentTaskFilter || 'all';
-        const showFilter = agentTasks.length > 8;
-        const shownTasks = !showFilter || atf === 'all' ? agentTasks : (atf === 'waiting' ? agentTasks.filter(t => t.status === 'needs') : atf === 'done' ? agentTasks.filter(t => t.status === 'done') : agentTasks.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)));
-        const visTasks = shownTasks.slice(0, taskLimit);
-        const filterCtrl = showFilter ? v5Tabs([['active', `Active (${agent.active})`], ['waiting', `Waiting (${agent.waiting})`], ['done', `Completed (${agent.done})`], ['all', `All (${agentTasks.length})`]], atf, 'data-v5-atfilt', esc) : `<span class="v5-meta">${agentTasks.length}</span>`;
         const unreadDoneTasks = agentTasks.filter(t => t.status === 'done' && isPanelTaskUnread(t));
-        const hasUnreadDone = Number(agent.unreadDone || 0) > 0 || unreadDoneTasks.length > 0;
+        const hasUnreadDone = Number(agent.unreadDone || 0) > 0 || unreadDoneTasks.length > 0 || (namedSlug && Number(projMeta?.unread_done_count || 0) > 0);
+        const atf = ui.agentTaskFilter || 'all';
+        const showFilter = agentTasks.length > 8 || unreadDoneTasks.length > 0;
+        const shownTasks = !showFilter || atf === 'all' ? agentTasks : (atf === 'unread' ? unreadDoneTasks : (atf === 'waiting' ? agentTasks.filter(t => t.status === 'needs') : atf === 'done' ? agentTasks.filter(t => t.status === 'done') : agentTasks.filter(t => ACTIVE_AGENT_STATUSES.has(t.status))));
+        const visTasks = shownTasks.slice(0, taskLimit);
+        const filterTabs = [['active', `Active (${agent.active})`], ['waiting', `Waiting (${agent.waiting})`], ...(unreadDoneTasks.length ? [['unread', `Unread (${unreadDoneTasks.length})`]] : []), ['done', `Completed (${agent.done})`], ['all', `All (${agentTasks.length})`]];
+        const filterCtrl = showFilter ? v5Tabs(filterTabs, atf, 'data-v5-atfilt', esc) : `<span class="v5-meta">${agentTasks.length}</span>`;
         const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))];
         const marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
         const markAllBtn = hasUnreadDone ? `<button type="button" class="v5-qbtn" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';

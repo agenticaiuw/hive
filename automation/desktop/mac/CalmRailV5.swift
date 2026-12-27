@@ -190,7 +190,7 @@ struct CalmRailV5RootView: View {
     @State var route: CalmRailRoute = .home
     @State var agentTab: CalmRailAgentTab = .tasks
     @State var agentTaskFilter = "all"
-    @State var taskVisibleLimit = 50
+    @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
     @State var activeViewId = "goals"
     @State var newSessionDraft = ""
@@ -482,7 +482,7 @@ struct CalmRailV5RootView: View {
         }
         .onChange(of: s.page) { _, _ in syncFromStore() }
         .onChange(of: route) { oldRoute, newRoute in
-            taskVisibleLimit = 50
+            taskVisibleLimit = 60
             if case .view(let vid) = newRoute { activeViewId = vid }
             if case .task(let oldId) = oldRoute {
                 let same: Bool = { if case .task(let nid) = newRoute { return nid == oldId }; return false }()
@@ -507,7 +507,7 @@ struct CalmRailV5RootView: View {
             else if case .task(let tid) = route { markOpenedTaskReadIfNeeded(tid) }
         }
         .onChange(of: agentTaskFilter) { _, _ in
-            taskVisibleLimit = 50
+            taskVisibleLimit = 60
         }
         .onChange(of: s.inspectedSubagent?.id) { _, nextId in
             if nextId != nil {
@@ -1033,7 +1033,8 @@ struct CalmRailV5RootView: View {
         let unreadDoneTasks = doneTasks.filter { IdeStore.isPanelTaskUnread($0) }
         let unreadDoneCount = max(unreadDoneTasks.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
         let isTransferringThis = item != nil && transferringId == item?.id
-        let visibleTasks = sessTasks.count <= 8 ? sessTasks : (agentTaskFilter == "waiting" ? waitingTasks : (agentTaskFilter == "active" ? activeTasks : (agentTaskFilter == "done" ? doneTasks : sessTasks)))
+        let showFilterPills = sessTasks.count > 8 || !unreadDoneTasks.isEmpty
+        let visibleTasks = !showFilterPills ? sessTasks : (agentTaskFilter == "unread" ? unreadDoneTasks : (agentTaskFilter == "waiting" ? waitingTasks : (agentTaskFilter == "active" ? activeTasks : (agentTaskFilter == "done" ? doneTasks : sessTasks))))
         let openOwners = ownerTasks.filter { $0.status != "done" }
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1129,9 +1130,12 @@ struct CalmRailV5RootView: View {
                                     }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
                                 }
                                 Spacer()
-                                if sessTasks.count > 8 {
+                                if showFilterPills {
                                     HStack(spacing: 4) {
                                         filterPill("All (\(sessTasks.count))", active: agentTaskFilter == "all") { agentTaskFilter = "all" }
+                                        if !unreadDoneTasks.isEmpty {
+                                            filterPill("Unread (\(unreadDoneTasks.count))", active: agentTaskFilter == "unread") { agentTaskFilter = "unread" }
+                                        }
                                         filterPill("Active (\(activeTasks.count))", active: agentTaskFilter == "active") { agentTaskFilter = "active" }
                                         filterPill("Waiting (\(waitingTasks.count))", active: agentTaskFilter == "waiting") { agentTaskFilter = "waiting" }
                                         filterPill("Done (\(doneTasks.count))", active: agentTaskFilter == "done") { agentTaskFilter = "done" }

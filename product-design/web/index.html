@@ -947,7 +947,12 @@ const closePanelTask = () => { if (openPanelTaskId) viewedOutcomeRev.delete(open
 function toggleKeepUnreadTask(id) { const num = Number(id), item = byId.get(num); if (!item) return; if (isPanelTaskUnread(item)) { keepUnreadTasks.delete(num); setPanelTaskReviewed(num, true); } else { keepUnreadTasks.add(num); setPanelTaskReviewed(num, false); } }
 const openHiveTarget = target => resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, openSingleKbDialog, openFileViewer, openBrowserUrl: u => { if (v5?.isActive() && v5.openBrowserUrl) v5.openBrowserUrl(u); else open(u, '_blank', 'noopener'); }, setSettingsTab: t => { settingsTab = t; }, setVaultExpanded: v => { vaultExpanded = v; }, setKbTab: tab => { kbSubTab = tab; dataTab = 'kb_view'; viewSig = null; } });
 async function setPanelTaskReviewed(id, reviewed) {
-  const num = Number(id), item = byId.get(num), wall = Date.now(), tok = item ? (reviewed ? readGuard.markRead(item, wall, state.now || 0) : readGuard.markUnread(item, wall)) : 0;
+  const num = Number(id), item = byId.get(num), wasUnread = Boolean(item && item.status === 'done' && item.assignee !== 'owner' && !item.is_subagent && isPanelTaskUnread(item));
+  const wall = Date.now(), tok = item ? (reviewed ? readGuard.markRead(item, wall, state.now || 0) : readGuard.markUnread(item, wall)) : 0;
+  if (item && item.status === 'done' && item.assignee !== 'owner' && !item.is_subagent) {
+    const delta = reviewed ? (wasUnread ? -1 : 0) : (!wasUnread ? 1 : 0);
+    if (delta) { const pSlug = String(item.project || '').trim().toLowerCase(), pm = (state.projects || []).find(p => String(p?.slug || '').toLowerCase() === pSlug || String(p?.title || p?.name || '').toLowerCase() === pSlug); if (pm && typeof pm.unread_done_count === 'number') pm.unread_done_count = Math.max(0, pm.unread_done_count + delta); }
+  }
   renderSubRail(); if (v5?.isActive()) v5.render(true); else if (view === 'chat' && pane() === 'dashboard') renderObjectiveDash();
   try {
     const res = await api(`/api/tasks/${num}/review`, { reviewed: !!reviewed }, 'POST', { idempotent: true });

@@ -44,7 +44,7 @@ extension IdeStore {
     nonisolated static var pendingUpdateBundlePath: String { NSHomeDirectory() + "/.config/hive/pending-update/Hive.app" }
     nonisolated static let latestReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
     nonisolated static let latestReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
-    nonisolated static let remoteCheckInterval: TimeInterval = 600
+    nonisolated static let remoteCheckInterval: TimeInterval = 120
     static var remoteReleaseSha: String? = nil
     private static var remoteReleaseIsAncestor = false, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false
 
