@@ -1,7 +1,9 @@
 // Upgrade-resilient Hive pairing storage (Keychain + UserDefaults + Documents),
 // legacy iroh:/loopback auto-migration, Managed App Config sync, and 410/edge_url discovery.
+import AVFoundation
 import Foundation
 import Security
+import UIKit
 
 func safeJSONData(_ obj: Any, options: JSONSerialization.WritingOptions = []) -> Data? {
     guard JSONSerialization.isValidJSONObject(obj) else { return nil }
@@ -175,3 +177,103 @@ struct Pairing: Equatable {
     func save() { PairingStore.shared.save(self) }
     static func clear() { PairingStore.shared.clear() }
 }
+
+// MARK: - QR pairing scanner & background keep-alive
+
+final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onScanned: (String) -> Void, onPasteFallback: () -> Void
+    private let session = AVCaptureSession(), queue = DispatchQueue(label: "app.hive.qr"), hint = UILabel(), fbCard = UIView(), fbMsg = UILabel(), settingsBtn = UIButton(type: .system)
+    private var preview: AVCaptureVideoPreviewLayer?, configured = false, handled = false
+    init(onScanned: @escaping (String) -> Void, onPasteFallback: @escaping () -> Void) { self.onScanned = onScanned; self.onPasteFallback = onPasteFallback; super.init(nibName: nil, bundle: nil) }
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+    override func viewDidLoad() {
+        super.viewDidLoad(); overrideUserInterfaceStyle = .dark; view.backgroundColor = HiveTheme.ui(HiveTheme.bgHex)
+        let title = UILabel(); title.text = "Scan QR Code"; Dashboard.label(title, 19, .semibold, HiveTheme.ui(HiveTheme.fgHex), lines: 1)
+        let close = UIButton(type: .system); Dashboard.pill(close, "Cancel", primary: false, heightInset: 7); close.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.dismiss(animated: true) }, for: .touchUpInside)
+        let header = UIStackView(arrangedSubviews: [title, UIView(), close]); header.alignment = .center
+        let box = UIView(); box.layer.cornerRadius = 20; box.layer.borderWidth = 2.5; box.layer.borderColor = HiveTheme.ui(HiveTheme.accentHex).cgColor; box.isUserInteractionEnabled = false
+        hint.text = "Point at the QR code in Settings → Devices."; Dashboard.label(hint, 13.5, .medium, HiveTheme.ui(HiveTheme.fgHex), center: true)
+        let pasteFooter = UIButton(type: .system); Dashboard.pill(pasteFooter, "Paste Link", primary: false, heightInset: 10); pasteFooter.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
+        let footer = UIStackView(arrangedSubviews: [hint, pasteFooter]); footer.axis = .vertical; footer.alignment = .center; footer.spacing = 14
+        Dashboard.label(fbMsg, 13.5, .regular, HiveTheme.ui(HiveTheme.mutedHex), center: true, lines: 3)
+        let fbPaste = UIButton(type: .system); Dashboard.pill(fbPaste, "Paste Link", primary: true, heightInset: 11); fbPaste.addAction(UIAction { [weak self] _ in self?.stopSession(); self?.onPasteFallback() }, for: .touchUpInside)
+        var sc = UIButton.Configuration.plain(); sc.title = "Open Settings"; sc.baseForegroundColor = HiveTheme.ui(HiveTheme.accentHex); settingsBtn.configuration = sc
+        settingsBtn.addAction(UIAction { _ in if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }, for: .touchUpInside)
+        let fbStack = UIStackView(arrangedSubviews: [fbMsg, fbPaste, settingsBtn]); fbStack.axis = .vertical; fbStack.alignment = .center; fbStack.spacing = 12
+        Dashboard.card(fbCard, fbStack, radius: 18, padV: 22, padH: 20); fbCard.isHidden = true
+        for v in [box, header, footer, fbCard] { v.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(v) }
+        let g = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([header.topAnchor.constraint(equalTo: g.topAnchor, constant: 12), header.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 20), header.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -20),
+            box.centerXAnchor.constraint(equalTo: view.centerXAnchor), box.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -20), box.widthAnchor.constraint(equalToConstant: 240), box.heightAnchor.constraint(equalToConstant: 240),
+            footer.leadingAnchor.constraint(equalTo: g.leadingAnchor, constant: 24), footer.trailingAnchor.constraint(equalTo: g.trailingAnchor, constant: -24), footer.bottomAnchor.constraint(equalTo: g.bottomAnchor, constant: -28),
+            fbCard.centerXAnchor.constraint(equalTo: view.centerXAnchor), fbCard.centerYAnchor.constraint(equalTo: view.centerYAnchor), fbCard.widthAnchor.constraint(lessThanOrEqualToConstant: 320), fbCard.leadingAnchor.constraint(greaterThanOrEqualTo: g.leadingAnchor, constant: 24)])
+        let fail = { (m: String, cfg: Bool) in box.isHidden = true; footer.isHidden = true; self.fbMsg.text = m; self.settingsBtn.isHidden = !cfg; self.fbCard.isHidden = false }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: startSession(onFail: fail)
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in DispatchQueue.main.async { ok ? self?.startSession(onFail: fail) : fail("Camera access is off. Enable it in Settings or paste your link.", true) } }
+        default: fail("Camera access is off. Enable it in Settings or paste your link.", true)
+        }
+    }
+    override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); preview?.frame = view.bounds }
+    override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); stopSession() }
+    private func startSession(onFail: (String, Bool) -> Void) {
+        guard !configured else { queue.async { if !self.session.isRunning { self.session.startRunning() } }; return }
+        guard let dev = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: dev), session.canAddInput(input) else { return onFail("Camera unavailable. Paste your pairing link instead.", false) }
+        let out = AVCaptureMetadataOutput(); guard session.canAddOutput(out) else { return onFail("Camera unavailable. Paste your pairing link instead.", false) }
+        session.beginConfiguration(); session.addInput(input); session.addOutput(out); out.setMetadataObjectsDelegate(self, queue: .main)
+        if out.availableMetadataObjectTypes.contains(.qr) { out.metadataObjectTypes = [.qr] }; session.commitConfiguration(); configured = true
+        let l = AVCaptureVideoPreviewLayer(session: session); l.videoGravity = .resizeAspectFill; l.frame = view.bounds; view.layer.insertSublayer(l, at: 0); preview = l
+        queue.async { [weak self] in self?.session.startRunning() }
+    }
+    private func stopSession() { queue.async { [weak self] in guard let self, self.session.isRunning else { return }; self.session.stopRunning() } }
+    func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        guard !handled else { return }
+        for obj in metadataObjects {
+            guard let code = obj as? AVMetadataMachineReadableCodeObject, code.type == .qr, let raw = code.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            if let t = Pairing.parseTicket(raw), (raw.lowercased().hasPrefix("hive://") || !t.code.isEmpty || Link.shared.hasPreservedToken) { handled = true; UINotificationFeedbackGenerator().notificationOccurred(.success); stopSession(); onScanned(raw); return }
+            hint.text = "Not a Hive pairing QR code."; hint.textColor = HiveTheme.ui(HiveTheme.alertHex)
+        }
+    }
+}
+
+#if !HIVE_APPSTORE
+/// Keeps Hive alive in the background ONLY while the user switches to Settings → Developer Mode to tap Hive for pairing.
+final class PairingKeepAlive {
+    static let shared = PairingKeepAlive()
+    private let engine = AVAudioEngine()
+    private var node: AVAudioSourceNode?
+    private var running = false
+
+    func setActive(_ on: Bool) {
+        DispatchQueue.main.async {
+            if !on {
+                guard self.running else { return }
+                self.running = false
+                if self.engine.isRunning { self.engine.stop() }
+                if let n = self.node { self.engine.detach(n); self.node = nil }
+                return
+            }
+            guard !self.running, !WakeWordListener.shared.active else { return }
+            do {
+                let s = AVAudioSession.sharedInstance()
+                try s.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try s.setActive(true)
+                let src = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
+                    let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                    for b in abl { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
+                    return noErr
+                }
+                self.node = src
+                self.engine.attach(src)
+                self.engine.connect(src, to: self.engine.mainMixerNode, format: nil)
+                self.engine.mainMixerNode.outputVolume = 0
+                try self.engine.start()
+                self.running = true
+            } catch {
+                self.running = false
+            }
+        }
+    }
+}
+#endif

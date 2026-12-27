@@ -361,11 +361,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
-  const queued = (replyTargets || []).some(x => Number(x.id) === Number(inspected.id));
-  const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L', replyKey = mac ? '⌘R' : 'Ctrl+R';
+  const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L';
   const topActions = `<div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">`
     + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 55%,transparent)' : 'var(--line-strong)'};background:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 14%,transparent)' : 'transparent'};color:${ttsSpeaking ? 'var(--alert)' : 'var(--fg)'}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}<span class="kbd">${listenKey}</span></button>`
-    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${queued ? 'var(--honey)' : 'var(--line-strong)'};background:${queued ? 'var(--honey-surface)' : 'transparent'};color:${queued ? 'var(--honey)' : 'var(--fg)'}" onclick="followUpPanelTask(${inspected.id})" title="Add or remove this task in your next prompt (${replyKey})">${queued ? '✓ In prompt' : '↩ Follow up'}<span class="kbd">${replyKey}</span></button>`
     + ((isDone || isNeeds)
       ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
       : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)

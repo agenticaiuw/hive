@@ -1485,7 +1485,7 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Timing','working',1,1)", &[]);
     let root = hive.add_task(0, &json!({"title":"Timing Root","mode":"direct"}));
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
-    let ck_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Human check","assignee":"owner","estimated_mins":15},{"title":"Follow-up step","after":0}]}), aid, root).unwrap())).unwrap();
+    let ck_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Human check","quote":"Human check","assignee":"owner","estimated_mins":15},{"title":"Follow-up step","quote":"Follow-up step","after":0}]}), aid, root).unwrap())).unwrap();
     let (ck_o, ck_a) = (ck_add["tasks"][0]["id"].as_i64().unwrap(), ck_add["tasks"][1]["id"].as_i64().unwrap());
     assert_eq!((&ck_add["tasks"][0]["status"], hive.db.get("select started_at from tasks where id=?", args!(ck_o)).unwrap()["started_at"].as_i64()), (&json!("open"), Some(0)));
     let started_v: Value = serde_json::from_str(&s(&hive.tool_inner("start_tasks", &json!({"task":ck_o,"estimated_mins":25}), aid, root).unwrap())).unwrap();

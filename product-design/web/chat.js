@@ -722,6 +722,12 @@ function isWebOutcomeImage(href, plainLabel, isBang = false) {
   const clean = String(href || '').replace(/&amp;/g, '&').trim();
   if (!clean || /^(?:hive|file):/i.test(clean)) return false;
   if (isBang) return /^(?:\/(?:api|app)\/|https?:\/\/|data:image\/)/i.test(clean);
+  if (/^(?:https?:\/\/[^/]+)?\/api\/file-preview\?/i.test(clean)) {
+    const qs = clean.slice(clean.indexOf('?') + 1).split('#')[0];
+    const pm = qs.split('&').find(kv => kv.startsWith('path='));
+    let p = pm ? pm.slice(5) : ''; try { p = decodeURIComponent(p); } catch {}
+    return OUTCOME_IMG_EXT.test(p) || OUTCOME_IMG_EXT.test(plainLabel);
+  }
   const noQ = clean.split(/[?#]/)[0];
   return /^(?:https?:\/\/[^/]+)?\/api\/files\//i.test(clean) ? (OUTCOME_IMG_EXT.test(noQ) || OUTCOME_IMG_EXT.test(plainLabel)) : (/^https?:\/\//i.test(clean) && OUTCOME_IMG_EXT.test(noQ));
 }
@@ -950,8 +956,14 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
     let out = esc(masked);
     if (codeSpans.length) out = out.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => `<code>${esc(codeSpans[Number(idx)])}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, _b, lbl, href) => {
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, lbl, href) => {
       const f = decodeHiveFileHref(href);
+      const plain = lbl.replace(/<[^>]+>/g, '').trim();
+      if (f && (OUTCOME_IMG_EXT.test(f.localPath) || (bang && OUTCOME_IMG_EXT.test(plain)))) {
+        const rawSrc = esc(`/api/file-preview?path=${encodeURIComponent(f.localPath)}&raw=1`);
+        const cap = plain || esc(f.localPath.split(/[\\/]/).pop() || 'Image');
+        if (!gallerySeen.has(rawSrc)) { gallerySeen.add(rawSrc); gallery.push({ srcEsc: rawSrc, capEsc: cap }); }
+      }
       const t = f ? esc(f.target) : href, title = f ? ` title="${esc(f.localPath)}"` : '';
       return `<a href="${t}" class="hive-jump"${title} onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
     });
@@ -1062,11 +1074,13 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
     flushTable();
-    const imgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    const imgM = t.match(/^(?:[-*•]\s+|\d+\.\s+)?!\[([^\]]*)\]\((?:<([^>\n]+)>|([^)\s]+))\)$/);
     if (imgM) {
       flushList(); flushGallery();
-      const cap = imgM[1], src = imgM[2], f = decodeHiveFileHref(src), rel = !f && baseDir ? resolveRelativeFileHref(baseDir, src) : null;
-      if (f) {
+      const cap = imgM[1], src = imgM[2] || imgM[3], f = decodeHiveFileHref(src), rel = !f && baseDir ? resolveRelativeFileHref(baseDir, src) : null;
+      if (f && OUTCOME_IMG_EXT.test(f.localPath)) {
+        out.push(shotBtn(esc(`/api/file-preview?path=${encodeURIComponent(f.localPath)}&raw=1`), esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')));
+      } else if (f) {
         out.push(`<a href="${esc(f.target)}" class="hive-jump" title="${esc(f.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(esc(f.target))}')">${esc(cap || f.localPath.split(/[\\/]/).pop() || 'Image')} ›</a>`);
       } else if (rel && OUTCOME_IMG_EXT.test(rel.localPath)) {
         out.push(shotBtn(esc(`/api/file-preview?path=${encodeURIComponent(rel.localPath)}&raw=1`), esc(cap)));
@@ -1268,7 +1282,7 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
   return out;
 }
 
-export function renderOwnerMessagePartsHtml(text, esc) {
+export function renderOwnerMessagePartsHtml(text, esc, opts = {}) {
   let imgIdx = 0;
   const renderAtt = rawLine => {
     const m = rawLine.match(/^Attachment:\s*(.+)$/);
@@ -1290,7 +1304,16 @@ export function renderOwnerMessagePartsHtml(text, esc) {
       flush(); return out.join('');
     }
     const quoted = extractOwnerQuote(p);
-    if (quoted !== null) return `<button type="button" data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)" title="Click to view full quote" style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(91,155,248,.42);background:var(--honey-surface);color:var(--fg);font:var(--t-meta)/1.4 var(--sans);cursor:pointer;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.92">${esc(quoteMiddleEllipsis(quoted) || 'Quote')}</span></button>`;
+    if (quoted !== null) {
+      const fuMatch = quoted.match(/^Follow up on [“"](.+)[”"]$/);
+      if (fuMatch) {
+        const fuTitle = fuMatch[1].trim(), tid = Number(opts?.taskId || 0);
+        const clickAttr = tid > 0 ? `onclick="openPanelTask(${tid})"` : `data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)"`;
+        const tip = tid > 0 ? `Associated task: ${fuTitle} (Click to open)` : `Associated task: ${fuTitle}`;
+        return `<button type="button" class="v5-task-assoc-chip"${tid > 0 ? ` data-task-assoc="${tid}"` : ''} ${clickAttr} title="${esc(tip)}" style="display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(91,155,248,.48);background:var(--honey-surface);color:var(--fg);font:500 var(--t-meta)/1.4 var(--sans);cursor:pointer;margin:2px 0"><span aria-hidden="true" style="color:var(--honey);flex:none">↩</span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(quoteMiddleEllipsis(fuTitle, 38) || 'Task')}</span></button>`;
+      }
+      return `<button type="button" data-quote="${esc(quoted)}" onclick="openQuotePreview(this.dataset.quote)" title="Click to view full quote" style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:2px 8px;border-radius:6px;border:1px solid rgba(91,155,248,.42);background:var(--honey-surface);color:var(--fg);font:var(--t-meta)/1.4 var(--sans);cursor:pointer;margin:2px 0"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.92">${esc(quoteMiddleEllipsis(quoted) || 'Quote')}</span></button>`;
+    }
     return `<div>${esc(p)}</div>`;
   }).join('');
 }

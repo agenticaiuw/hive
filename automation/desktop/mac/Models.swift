@@ -790,14 +790,47 @@ struct Fact: Identifiable, Equatable {
         return c.isEmpty ? "general" : c
     }
 }
+struct AlwaysOnRun: Identifiable, Equatable {
+    let id: Int; let title, status, summary: String; let updated: Int64
+    init(_ r: [String: Any]) {
+        id = (r["id"] as? NSNumber)?.intValue ?? 0
+        title = r["title"] as? String ?? "Run"
+        status = r["status"] as? String ?? ""
+        summary = r["summary"] as? String ?? ""
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+    }
+}
+struct AlwaysOnHistoryItem: Identifiable, Equatable {
+    var id: String { "\(at)-\(summaryText)" }
+    let at: Int64; let summaryText, llmError: String
+    init(_ r: [String: Any]) {
+        at = (r["at"] as? NSNumber)?.int64Value ?? 0
+        summaryText = r["summary_text"] as? String ?? ""
+        llmError = r["llm_error"] as? String ?? ""
+    }
+}
+struct AlwaysOnGap: Identifiable, Equatable {
+    let id: Int; let scope, summary: String; let updated: Int64
+    init(_ r: [String: Any]) {
+        id = (r["id"] as? NSNumber)?.intValue ?? 0
+        scope = r["scope"] as? String ?? ""
+        summary = r["summary"] as? String ?? ""
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+    }
+}
 struct AlwaysOnAgent: Identifiable, Equatable {
     let id, name, status, statusLabel, summary: String; let lastRunAt: Int64; let pendingEvents, openDecisions, openGaps, activeTaskId: Int
+    let enabled: Bool; let recentRuns: [AlwaysOnRun]; let history: [AlwaysOnHistoryItem]; let gaps: [AlwaysOnGap]
     init(_ r: [String: Any]) {
         id = r["id"] as? String ?? ""; name = r["name"] as? String ?? id; status = r["status"] as? String ?? "watching"
         statusLabel = (r["status_label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (status == "consolidating" ? "Consolidating…" : status == "indexing" ? "Indexing live" : status == "paused" ? "Paused" : "Watching")
         lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0; pendingEvents = (r["pending_events"] as? NSNumber)?.intValue ?? 0
         openDecisions = (r["open_decisions"] as? NSNumber)?.intValue ?? 0
         openGaps = (r["open_gaps"] as? NSNumber)?.intValue ?? 0; activeTaskId = (r["active_task_id"] as? NSNumber)?.intValue ?? 0
+        enabled = (r["enabled"] as? Bool) ?? (status != "paused")
+        recentRuns = (r["recent_runs"] as? [[String: Any]] ?? []).map(AlwaysOnRun.init)
+        history = (r["history"] as? [[String: Any]] ?? []).map(AlwaysOnHistoryItem.init)
+        gaps = (r["gaps"] as? [[String: Any]] ?? []).map(AlwaysOnGap.init)
         if let s = r["summary"] as? String, !s.isEmpty { summary = s }
         else if let m = r["last_summary"] as? [String: Any] {
             let cm = (m["contacts_merged"] as? NSNumber)?.intValue ?? 0, ou = (m["orgs_unified"] as? NSNumber)?.intValue ?? 0, pr = (m["pruned"] as? NSNumber)?.intValue ?? 0

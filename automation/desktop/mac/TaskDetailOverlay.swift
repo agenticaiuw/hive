@@ -13,7 +13,6 @@ struct TaskDetailOverlayCard: View {
     let onQuote: (String) -> Void
     let onPickElement: (WorkspaceElementRef) -> Void
     let onDropFile: (URL) -> Void
-    let onFollowUp: (TaskItem) -> Void
     let onSelectTask: (Int) -> Void
     let onToggleKeepUnread: (TaskItem) -> Void
 
@@ -73,7 +72,6 @@ struct TaskDetailOverlayCard: View {
                             showInlineDecisionSubmit: true,
                             s: s,
                             onQuote: onQuote,
-                            onFollowUp: onFollowUp,
                             onSelectTask: onSelectTask,
                             onToggleKeepUnread: { onToggleKeepUnread(item) }
                         ).id(item.id)
@@ -88,7 +86,8 @@ struct TaskDetailOverlayCard: View {
                             pendingAttachments: $pendingAttachments,
                             focusToken: focusToken,
                             fullWidth: false,
-                            sessionLevel: true
+                            sessionLevel: true,
+                            associatedTask: item
                         )
                         .padding(.horizontal, 12)
                         .background(Ink.bg)

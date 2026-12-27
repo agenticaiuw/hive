@@ -42,13 +42,28 @@ pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'stati
     None
 }
 
-pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix: bool) -> Option<String> {
+fn strip_owner_rule_header(text: &str) -> &str {
     let mut body = text.trim();
-    if body.starts_with("[Active owner rules you MUST obey on this turn:") {
-        if let Some((_, rest)) = body.split_once("\n]\n") {
-            body = rest.trim();
+    for header in [
+        "[Active owner rules you MUST obey on this turn:",
+        "[Relevant owner rules for this follow-up:",
+    ] {
+        if body.starts_with(header) {
+            if let Some((_, rest)) = body.split_once("\n]\n") {
+                body = rest.trim();
+            }
         }
     }
+    body
+}
+
+pub(super) fn is_owner_followup_turn(text: &str) -> bool {
+    let body = strip_owner_rule_header(text);
+    body.starts_with("Message from owner:") || body.starts_with("Owner follow-up:")
+}
+
+pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix: bool) -> Option<String> {
+    let mut body = strip_owner_rule_header(text);
     let has_owner_prefix = if let Some(rest) = body.strip_prefix("Message from owner:") {
         body = rest.trim();
         true
@@ -233,7 +248,11 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0 || !s(&ctx["handoff_from"]).trim().is_empty();
+        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
+            || ctx["monitor_task"].as_i64().unwrap_or(0) > 0
+            || !s(&ctx["handoff_from"]).trim().is_empty()
+            || s(&task["mode"]) == "subagent"
+            || (aid_for_tasks > 0 && self.db.get("select coalesce(role,'') as r from agents where id=?", args!(aid_for_tasks)).is_some_and(|r| s(&r["r"]) == "subagent"));
         t += &super::model_routing::build_runtime_model_guidance(self, task, is_subagent);
         if !is_subagent {
             let aid_nm = task["agent_id"].as_i64().unwrap_or(0);
@@ -241,7 +260,11 @@ impl Hive {
                 t += "Session identity: this Agent Session does not have a clean session name yet — pass a concise 2-4 word noun-phrase `session_title` (describing this session's role/workspace, e.g. 'Hive Core', 'Glyph Studio', NEVER an imperative task sentence starting with Fix/Add/Explain/Switch) on your first `report_progress` or `end_turn`.\n";
             }
         }
-        t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent(title, prompt, provider, model, effort)`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+        if is_subagent {
+            t += "\nSubagent tracking: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal implementation, testing, or verification steps. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
+        } else {
+            t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding: every `add_tasks` item MUST correspond to a discrete ask in the owner's prompt with a required verbatim owner `quote` — NEVER invent subtasks for internal implementation, experiment, wave, or testing phases in `add_tasks`, use `spawn_subagent(title, prompt, provider, model, effort)` for parallel workstreams instead; declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; start every non-dependent task immediately in parallel via `spawn_subagent`; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+        }
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
             args!(task["id"].clone()),
@@ -392,38 +415,110 @@ impl Hive {
         if agent <= 0 {
             return;
         }
-        let mut map = self.evidence.lock().unwrap();
-        let ev = map.entry(agent).or_default();
-        if edited {
-            ev.edited = true;
-            ev.ever_edited = true;
-        } else if let Some(e) = failed {
-            ev.last_failed = Some(e);
-        } else {
-            if is_git_mutating_command(cmd) {
-                ev.ever_edited = true;
-            }
-            if hive_protocol::rules::is_verify_command(cmd) {
-                ev.last_failed = None; ev.edited = false;
-            } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
-                let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                let browser_recovered = prev.starts_with("browser_screenshot:") && matches!(cmd, "browser_js" | "browser_read" | "browser_verify");
-                browser_recovered || prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
-            }) {
-                ev.last_failed = None;
-            }
+        if failed.as_deref().is_some_and(Self::is_policy_gate_error) {
+            return;
         }
+        self.with_evidence_mut(agent, |ev| {
+            if edited {
+                ev.edited = true;
+                ev.ever_edited = true;
+            } else if let Some(e) = failed {
+                ev.last_failed = Some(e);
+            } else {
+                if is_git_mutating_command(cmd) {
+                    ev.ever_edited = true;
+                }
+                if hive_protocol::rules::is_verify_command(cmd) {
+                    ev.last_failed = None; ev.edited = false;
+                } else if !cmd.is_empty() && ev.last_failed.as_deref().is_some_and(|prev| {
+                    let bin = |s: &str| s.trim().trim_start_matches("$ ").split_once("-lc ").map(|(_, r)| r.trim().trim_matches(&['\'', '"'][..])).unwrap_or(s.trim()).split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                    let browser_recovered = prev.starts_with("browser_screenshot:") && matches!(cmd, "browser_js" | "browser_read" | "browser_verify");
+                    browser_recovered || prev.starts_with(&format!("{cmd}:")) || (!bin(cmd).is_empty() && bin(cmd) == bin(prev)) || (!ev.edited && matches!(cmd, "ui" | "memory" | "objects"))
+                }) {
+                    ev.last_failed = None;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn record_evidence_for_epoch(&self, agent: i64, expected_epoch: u64, edited: bool, cmd: &str, failed: Option<String>) {
+        if agent <= 0 || self.runner_epoch(agent) != expected_epoch {
+            return;
+        }
+        self.record_evidence(agent, edited, cmd, failed);
+    }
+
+    const VERIFIER_INLINE_DIFF_BUDGET: usize = 24_000;
+    const VERIFIER_PROMPT: &'static str = "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. When the inline diff excerpt is truncated, you MUST inspect the listed changed files directly in cwd (or evaluate based on the diff stat, inline excerpt, and files you inspect) and NEVER reject solely because the inline diff excerpt was truncated. Return JSON {approve, issues}.";
+
+    pub(crate) fn format_verifier_input(
+        ref_arg: &str,
+        title: &str,
+        quote: &str,
+        diff_stat: &str,
+        diff: &str,
+        untracked: &[String],
+        max_chars: usize,
+    ) -> String {
+        let is_low_priority = |chunk: &str| -> bool {
+            let hdr = chunk.lines().next().unwrap_or("").to_ascii_lowercase();
+            ["cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "podfile.lock", ".min.js", ".min.css", ".svg", ".csv", ".snap", ".pbxproj"]
+                .iter()
+                .any(|pat| hdr.contains(pat))
+                || (hdr.contains(".json") && chunk.len() > 20_000)
+        };
+        let ordered = if diff.chars().count() > max_chars && diff.contains("diff --git ") {
+            let mut chunks: Vec<&str> = Vec::new();
+            let mut start = 0usize;
+            for (idx, _) in diff.match_indices("\ndiff --git ") {
+                if idx > start { chunks.push(&diff[start..idx]); }
+                start = idx + 1;
+            }
+            if start < diff.len() { chunks.push(&diff[start..]); }
+            let (mut primary, mut secondary): (Vec<&str>, Vec<&str>) = chunks.into_iter().partition(|c| !is_low_priority(c));
+            primary.append(&mut secondary);
+            primary.join("\n")
+        } else {
+            diff.to_string()
+        };
+        let total_bytes = ordered.len();
+        let total_chars = ordered.chars().count();
+        let mut out = format!("Task: {title}\nRequest: {}\n", short(quote, 500));
+        if !diff_stat.trim().is_empty() {
+            out += &format!("\nGit diff --stat ({ref_arg}):\n{}\n", diff_stat.trim());
+        }
+        if !untracked.is_empty() {
+            out += &format!("\nUntracked new files ({}): {}\n", untracked.len(), untracked.join(", "));
+        }
+        if total_chars > max_chars {
+            let shown = short(&ordered, max_chars);
+            let shown_chars = shown.chars().count();
+            let omitted_chars = total_chars.saturating_sub(shown_chars);
+            out += &format!(
+                "\n[Diff excerpt truncated: showing {shown_chars} of {total_chars} chars ({total_bytes} bytes total; {omitted_chars} chars omitted; code files prioritized ahead of lock/data files). Inspect any listed changed files directly in cwd if needed — do NOT reject solely due to inline diff truncation.]\n\nGit diff excerpt ({ref_arg}):\n{shown}"
+            );
+        } else {
+            out += &format!("\nGit diff ({ref_arg}, {total_chars} chars / {total_bytes} bytes):\n{ordered}");
+        }
+        out
     }
 
     fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str) -> Result<(bool, String), String> {
         if self.is_stub() { return Ok((true, "stub".into())); }
         let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
-        let mut diff = Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", ref_arg]).output().ok()
+        let cwd_s = cwd.to_string_lossy();
+        let diff_stat = Command::new("git").args(["-C", &cwd_s, "diff", "--stat", ref_arg]).output().ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        if let Ok(u) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "ls-files", "--others", "--exclude-standard"]).output() {
-            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).take(5) {
-                if let Ok(body) = std::fs::read_to_string(cwd.join(rel)) {
-                    diff.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n{}\n", short(&body, 2_000)));
+        let mut diff = Command::new("git").args(["-C", &cwd_s, "diff", ref_arg]).output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let mut untracked = Vec::new();
+        if let Ok(u) = Command::new("git").args(["-C", &cwd_s, "ls-files", "--others", "--exclude-standard"]).output() {
+            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).take(20) {
+                untracked.push(rel.to_string());
+                if untracked.len() <= 5 {
+                    if let Ok(body) = std::fs::read_to_string(cwd.join(rel)) {
+                        diff.push_str(&format!("\n--- /dev/null\n+++ b/{rel}\n{}\n", short(&body, 2_000)));
+                    }
                 }
             }
         }
@@ -436,9 +531,9 @@ impl Hive {
         let selection = self.catalog_default(Self::engine_id(&eng))?;
         let sel = (selection.0.as_str(), selection.1.as_str());
         let schema = json!({"type":"object","additionalProperties":false,"required":["approve","issues"],"properties":{"approve":{"type":"boolean"},"issues":{"type":"string"}}});
-        let input = format!("Task: {title}\nRequest: {}\n\nGit diff ({ref_arg}):\n{}", short(quote, 500), short(&diff, 12_000));
+        let input = Self::format_verifier_input(ref_arg, title, quote, &diff_stat, &diff, &untracked, Self::VERIFIER_INLINE_DIFF_BUDGET);
         let (v, _) = runner::plan(&eng, cwd, &self.state, runner::PlanOpts {
-            prompt: "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. Return JSON {approve, issues}.",
+            prompt: Self::VERIFIER_PROMPT,
             schema: &schema, input: &input, mcp_url: None, selection: sel, timeout_secs: 90, read_only: true,
         })?;
         Ok((v["approve"].as_bool().ok_or_else(|| "verifier omitted boolean `approve`".to_string())?, s(&v["issues"])))
@@ -460,7 +555,7 @@ impl Hive {
 
     pub(super) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
         let (edited, ever_edited, base_head, protected_baseline) = {
-            let ev = self.evidence.lock().unwrap().get(&agent).cloned().unwrap_or_default();
+            let ev = self.current_evidence(agent);
             if let Some(hit) = gate_completion(end, &ev) { return Err(hit); }
             (ev.edited, ev.ever_edited, ev.base_head, ev.protected_baseline)
         };
@@ -537,9 +632,9 @@ impl Hive {
             let (review, stat, review_files) = hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref);
             diff_stat = stat; needs_review = review;
             let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
-            if needs_review && !only_human_specs && !self.evidence.lock().unwrap().get(&agent).is_some_and(|e| e.verifier_done) {
+            if needs_review && !only_human_specs && !self.current_evidence(agent).verifier_done {
                 match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
-                    Ok((true, _)) => { self.evidence.lock().unwrap().entry(agent).or_default().verifier_done = true; self.log(agent, task, 0, "check", "pass: verifier"); }
+                    Ok((true, _)) => { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); self.log(agent, task, 0, "check", "pass: verifier"); }
                     Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
                     Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
                 }
@@ -594,10 +689,15 @@ impl Hive {
         let edited_work = !diff_files.is_empty() || edited;
         // Only nudge stale Workspace refreshes when a task already has a non-clarify Workspace view; never force fake HTML dashboards on browser/CLI/message tasks.
         if !is_external && !is_bg_service && !self.is_stub() && !view_missing && edited_work {
-            let mut m = self.evidence.lock().unwrap();
-            let ev = m.entry(agent).or_default();
-            if !ev.workspace_updated && !ev.workspace_nudged {
-                ev.workspace_nudged = true;
+            let nudge = self.with_evidence_mut(agent, |ev| {
+                if !ev.workspace_updated && !ev.workspace_nudged {
+                    ev.workspace_nudged = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if nudge {
                 return Err((
                     "stale workspace",
                     "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", html=...)` (or clear it with `ui(action=\"clear_view\")` if no longer relevant), then end again.".into(),
@@ -651,7 +751,25 @@ impl Hive {
             if let Some(tail) = url.strip_prefix("/api/files/").or_else(|| url.strip_prefix("api/files/")).or_else(|| url.find("/api/files/").map(|k| &url[k + "/api/files/".len()..])) {
                 check_api_ref(url, tail)?;
             } else if is_img && !url.is_empty() && !low.starts_with("http://") && !low.starts_with("https://") && !low.starts_with("data:image/") && !low.starts_with("/app/") {
-                return Err(format!("Image `{url}` was not uploaded to Hive (`/api/files/...`). Verify the local file exists at that exact path (Hive MCP auto-uploads existing local images on `end_tasks`) or upload it via `POST /api/files` first."));
+                let remote_resolvable = {
+                    let clean = url
+                        .strip_prefix("file://localhost")
+                        .or_else(|| url.strip_prefix("file://"))
+                        .or_else(|| url.strip_prefix("hive://"))
+                        .unwrap_or(url);
+                    let is_mac_path = clean.starts_with("/Users/");
+                    let is_win_path = clean.as_bytes().len() >= 3 && clean.as_bytes()[0].is_ascii_alphabetic() && clean.as_bytes()[1] == b':';
+                    let target_kind = if is_win_path { Some("windows") } else if is_mac_path { Some("mac") } else { None };
+                    target_kind.is_some_and(|k| {
+                        self.db
+                            .all("select id, kind, seen from nodes where lower(kind)=?", args!(k))
+                            .iter()
+                            .any(super::node_online)
+                    })
+                };
+                if !remote_resolvable {
+                    return Err(format!("Image `{url}` was not uploaded to Hive (`/api/files/...`). Verify the local file exists at that exact path (Hive auto-uploads existing local images on `end_tasks`) or upload it via `POST /api/files` first."));
+                }
             }
             pos = cp + 1;
         }
@@ -908,12 +1026,12 @@ impl Hive {
         let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
         match (end, gate) {
             (Some(_), Some(Err((tag, mut msg)))) => {
-                let (rejections, same_twice) = {
-                    let mut m = self.evidence.lock().unwrap(); let ev = m.entry(agent).or_default();
+                let (rejections, same_twice) = self.with_evidence_mut(agent, |ev| {
                     ev.gate_rejections = ev.gate_rejections.saturating_add(1);
                     let same = ev.last_gate_tag == tag && ev.gate_rejections >= 2;
-                    ev.last_gate_tag = tag.into(); (ev.gate_rejections, same)
-                };
+                    ev.last_gate_tag = tag.into();
+                    (ev.gate_rejections, same)
+                });
                 self.log(agent, task, 0, "gate", tag);
                 let token_cap_hit = !is_goal && active_tokens > 600_000;
                 if rejections >= 3 || token_cap_hit {
@@ -1089,14 +1207,14 @@ mod hygiene_and_dependency_tests {
         std::fs::create_dir_all(state.join("files")).unwrap();
         std::fs::write(state.join("files").join("preview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
-        let tid = hive.add_task(req, &json!({"title": "Outcome Hygiene", "quote": "Outcome Hygiene", "nodes": ["vm"], "mode": "direct"}));
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Outcome Hygiene: install font, update schema, verify schema, read docs A and B, rewrite docs, deploy prod, global deploy audit, second prod deploy, toggle Kakao Pay in Stripe Dashboard','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let tid = hive.add_task(req, &json!({"title": "Outcome Hygiene", "quote": "Outcome Hygiene: install font, update schema, verify schema, read docs A and B, rewrite docs, deploy prod, global deploy audit, second prod deploy", "nodes": ["vm"], "mode": "direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Outcome Hygiene','working',?,?)", args!(tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
         let (hidden, inverted, broken, good) = ("Installed font.\n<details><summary>Render</summary>![Sample](/api/files/preview.png)</details>", format!("{}\n<details><summary>Details</summary>Four brief bullets.</details>", "Long verbose setup narrative explaining every step ".repeat(16)), "Fixed modal.\n\n![QR](/api/files/staging_qa/01_qr.png)", "Installed font and opened ready-to-type sample.\n\n![Sample](/api/files/preview.png)");
         assert!(gate_completion(&json!({"done": true, "outcome": "Done cleanly."}), &TurnEvidence::default()).is_none() && hive.instructions(&hive.db.get("select * from tasks where id=?", args!(tid)).unwrap()).contains("visible screenshots/links above `<details>`"));
         assert_eq!((hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": hidden})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": inverted})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": broken})).unwrap_err().0, hive.check_completion_gates(aid, tid, &json!({"done": true, "outcome": good})).is_ok()), ("outcome hygiene", "outcome hygiene", "broken outcome file reference", true));
-        let cid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Install font", "estimated_mins": 5}), aid, tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let cid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Install font", "quote": "install font", "estimated_mins": 5}), aid, tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
         assert!(hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": hidden}), aid, tid).unwrap_err().contains("Do not hide screenshots or images") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": inverted}), aid, tid).unwrap_err().contains("Outcome is inverted") && hive.tool_inner("end_tasks", &json!({"task": cid, "done": true, "outcome": good}), aid, tid).is_ok());
         // Unresolved owner secret/key prerequisite blocks done=true until paused (needs) or tracked via an open assignee='owner' task.
         let unmet = "Route deployed (falling back to fixed link until the secret STRIPE_SECRET_KEY is added via `npx wrangler secret put STRIPE_SECRET_KEY`).";
@@ -1105,20 +1223,20 @@ mod hygiene_and_dependency_tests {
         assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).unwrap_err().contains("Unresolved owner"));
         let _own_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,assignee,at,updated) values(?,'Add STRIPE_SECRET_KEY to Worker','Add key','open',?,'checklist','owner',1,1)", args!(req, aid));
         assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).is_ok());
-        let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}, {"title": "Global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid, tid).unwrap())).unwrap();
+        let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "quote": "update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Verify schema", "quote": "verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs A", "quote": "read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "quote": "read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "quote": "rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Deploy prod", "quote": "deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}, {"title": "Global deploy audit", "quote": "global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid, tid).unwrap())).unwrap();
         let ts = b1["tasks"].as_array().unwrap();
         let (t_schema, t_r1, t_r2, t_dep, t_dep2) = (ts[0]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap(), ts[5]["id"].as_i64().unwrap(), ts[6]["id"].as_i64().unwrap());
         assert_eq!((&ts[1]["status"], &ts[1]["depends_on"], &ts[2]["status"], ts[2].get("depends_on"), &ts[3]["status"], ts[3].get("depends_on"), &ts[4]["status"], &ts[4]["depends_on"], &ts[6]["status"], &ts[6]["depends_on"]), (&json!("waiting_on"), &json!([t_schema]), &json!("working"), None, &json!("working"), None, &json!("waiting_on"), &json!([t_r1, t_r2]), &json!("waiting_on"), &json!([t_dep])));
         assert!(s(&b1["tip"]).contains("start ALL non-dependent tasks immediately in parallel"));
         hive.tool_inner("end_tasks", &json!({"task": t_dep, "done": false, "why": "Need deploy approval", "need": "Approve deploy?", "options": [{"label": "Approve", "recommended": true}]}), aid, tid).unwrap();
-        let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
+        let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "quote": "second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
         assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
         // Online Hive Safari extension blocks punting Stripe Dashboard steps to the owner until browser_* is attempted or a human-only gate is hit.
         hive.db.run("insert into nodes(id,kind,name,tools,seen) values('browser-safari','browser','Safari','[]',?)", args!(now()));
         let stripe_punt = "Toggle Kakao Pay ON inside https://dashboard.stripe.com/settings/payment_methods — we do not have your Stripe login.";
         let punt_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Enable Stripe wallets','Enable wallets','working',?,'checklist',1,1)", args!(req, aid));
         assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Need dashboard toggle", "need": stripe_punt, "options": [{"label": "I'll do it", "recommended": true}]}), aid, tid).unwrap_err().contains("hive_hive:device"));
-        assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle Kakao Pay in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
+        assert!(hive.tool_inner("add_tasks", &json!({"title": "Toggle Kakao Pay in Stripe Dashboard", "quote": "toggle Kakao Pay in Stripe Dashboard", "assignee": "owner", "estimated_mins": 5}), aid, tid).unwrap_err().contains("Safari"));
         assert!(hive.end_task(punt_tid, &json!({"done": false, "why": "Need dashboard", "need": stripe_punt, "options": [{"label": "OK"}]})).unwrap_err().contains("hive_hive:device"));
         assert!(hive.tool_inner("end_tasks", &json!({"task": punt_tid, "done": false, "why": "Stripe 2FA Passkey required", "need": "Approve Stripe Passkey 2FA on dashboard.stripe.com", "options": [{"label": "Approved 2FA", "recommended": true}]}), aid, tid).is_ok());
         hive.db.run("insert into calls(node,tool,args,result,status,agent_id,at) values('browser-safari','browser_click','{\"tab\":1,\"i\":4}','{\"text\":\"Clicked on https://dashboard.stripe.com/settings/payment_methods\"}','done',?,?)", args!(aid, now()));
@@ -1131,12 +1249,12 @@ mod hygiene_and_dependency_tests {
         let state = std::env::temp_dir().join(format!("hive-deferred-gate-{}", std::process::id()));
         std::fs::create_dir_all(state.join("files")).unwrap();
         let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Ingestion pipeline','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Ship ingestion pipeline, rotate staging TLS certificate, build Parquet export pipeline for nightly snapshots, and publish benchmark report and dataset paper','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
         let root_tid = hive.add_task(req, &json!({"title": "Ingestion pipeline", "quote": "Ship ingestion pipeline", "nodes": ["vm"], "mode": "direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Ingestion pipeline','working',?,?)", args!(root_tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
         let add = |a: Value| -> Value { serde_json::from_str(&s(&hive.tool_inner("add_tasks", &a, aid, root_tid).unwrap())).unwrap() };
-        let work_tid = add(json!({"title": "Ship ingestion worker", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+        let work_tid = add(json!({"title": "Ship ingestion worker", "quote": "Ship ingestion pipeline", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
         let def_out = "Shipped ingestion worker and verified 48 tests.\n\n### Future Roadmap (Deferred)\n1. Build Parquet export pipeline for nightly snapshots\n2. Publish benchmark report and dataset paper\n";
         assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
         hive.db.run("update tasks set status='done' where id=?", args!(work_tid));
@@ -1145,13 +1263,13 @@ mod hygiene_and_dependency_tests {
         assert!(err_root.contains("deferred/future work not tracked as Hive tasks"));
         hive.db.run("update tasks set status='working' where id=?", args!(work_tid));
         // Even with an UNRELATED waiting_on task, untracked deferred items are still rejected.
-        let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "assignee": "owner", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
-        let _unrelated = add(json!({"title": "Rotate staging TLS certificate", "estimated_mins": 5, "depends_on": [prereq_tid]}));
+        let prereq_tid = add(json!({"title": "Collect 30 days of nightly snapshots", "quote": "nightly snapshots", "assignee": "owner", "estimated_mins": 10}))["tasks"][0]["id"].as_i64().unwrap();
+        let _unrelated = add(json!({"title": "Rotate staging TLS certificate", "quote": "rotate staging TLS certificate", "estimated_mins": 5, "depends_on": [prereq_tid]}));
         assert!(hive.tool_inner("end_tasks", &json!({"task": work_tid, "done": true, "outcome": def_out}), aid, root_tid).unwrap_err().contains("deferred/future work not tracked as Hive tasks"));
         // Adding matching waiting_on tasks via depends_on=[prereq_tid] lets done=true pass both with and without #<id> citations.
         let added = add(json!({"tasks": [
-            {"title": "Build Parquet export pipeline for nightly snapshots", "estimated_mins": 15, "depends_on": [prereq_tid]},
-            {"title": "Publish benchmark report and dataset paper", "estimated_mins": 20, "depends_on": [prereq_tid]}
+            {"title": "Build Parquet export pipeline for nightly snapshots", "quote": "build Parquet export pipeline for nightly snapshots", "estimated_mins": 15, "depends_on": [prereq_tid]},
+            {"title": "Publish benchmark report and dataset paper", "quote": "publish benchmark report and dataset paper", "estimated_mins": 20, "depends_on": [prereq_tid]}
         ]}));
         let (d1, d2) = (added["tasks"][0]["id"].as_i64().unwrap(), added["tasks"][1]["id"].as_i64().unwrap());
         assert_eq!((&added["tasks"][0]["status"], &added["tasks"][1]["status"]), (&json!("waiting_on"), &json!("waiting_on")));
@@ -1169,37 +1287,39 @@ mod hygiene_and_dependency_tests {
         let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "test".into(), "http://127.0.0.1:8790".into());
         hive.db.run("insert into tokens(hash,node,at) values(?,'test',1)", args!(crate::api::hash("test")));
         let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Grant drafts','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
-        let root_tid = hive.add_task(req_id, &json!({"title": "Grant drafts", "quote": "Draft applications", "nodes": ["vm"], "mode": "direct"}));
+        let ext_tid = hive.add_task(req_id, &json!({"title": "Grant drafts", "quote": "Draft applications", "nodes": ["mac"], "mode": "external", "agent": "antigravity:grant-ext"}));
+        let root_tid = hive.add_task(req_id, &json!({"title": "Grant drafts worker", "quote": "Draft applications", "nodes": ["vm"], "mode": "direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Grant drafts','working',?,?)", args!(root_tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
         let rich = format!("### Draft A\n{}\n\n### Draft B\n{}", "Complete application draft covering architecture, impact, and timeline. ".repeat(6), "Detailed research grant section ready for submission. ".repeat(5));
         let post_end = |tid: i64, body: Value| crate::api::handle(&hive, crate::http::Req { method: "POST".into(), path: format!("/api/tasks/{tid}/end"), query: Default::default(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: body.to_string().into_bytes(), peer: "127.0.0.1".into() });
-        hive.db.run("update tasks set outcome=?, status='working' where id=?", args!(rich.clone(), root_tid));
+        assert_eq!(post_end(root_tid, json!({"done": true, "outcome": "Stale external close"})).status, 409);
+        hive.db.run("update tasks set outcome=?, status='working' where id=?", args!(rich.clone(), ext_tid));
         let bad_stub = "1. First form submitted. (See full Drafts A–C in the prior grant report above — ready once you approve.)";
-        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Need approval", "need": "Approve remaining drafts", "outcome": bad_stub, "options": [{"label": "Approve", "recommended": true}]})).status, 400);
-        let after_bad = hive.db.get("select status, outcome from tasks where id=?", args!(root_tid)).unwrap();
+        assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Need approval", "need": "Approve remaining drafts", "outcome": bad_stub, "options": [{"label": "Approve", "recommended": true}]})).status, 400);
+        let after_bad = hive.db.get("select status, outcome from tasks where id=?", args!(ext_tid)).unwrap();
         assert_eq!((s(&after_bad["status"]), s(&after_bad["outcome"])), ("working".into(), rich.clone()));
         let delta = "1. First form submitted.\n2. Remaining application drafts are ready for approval.";
-        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
-        let p1 = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+        assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
+        let p1 = crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
         let h1 = p1["outcome_history"].as_array().unwrap();
         assert_eq!((s(&p1["outcome"]).as_str(), h1.len(), p1["outcome_rev_count"].as_i64()), (delta, 2, Some(2)));
         assert_eq!((s(&h1[0]["outcome"]).as_str(), h1[0]["rev"].as_i64(), h1[0]["is_current"].as_bool()), (rich.as_str(), Some(1), Some(false)));
         assert_eq!((s(&h1[1]["outcome"]).as_str(), h1[1]["rev"].as_i64(), h1[1]["is_current"].as_bool()), (delta, Some(2), Some(true)));
         // Idempotent repeat of identical outcome must NOT create a duplicate archived revision.
-        assert_eq!(post_end(root_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
-        assert_eq!(crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
+        assert_eq!(post_end(ext_tid, json!({"done": false, "why": "Ready for review", "need": "Review the full drafts below and approve.", "outcome": delta, "outcome_html": "<div>v2 chart</div>", "options": [{"label": "Approve", "recommended": true}]})).status, 200);
+        assert_eq!(crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap()["outcome_history"].as_array().unwrap().len(), 2);
         // Completing the task archives v2 (with its outcome_html) and serves archived HTML via ?rev=<id>.
-        assert_eq!(post_end(root_tid, json!({"done": true, "outcome": "All applications submitted.", "outcome_html": "<div>v3 final</div>"})).status, 200);
-        let p2 = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
+        assert_eq!(post_end(ext_tid, json!({"done": true, "outcome": "All applications submitted.", "outcome_html": "<div>v3 final</div>"})).status, 200);
+        let p2 = crate::db::catchup_view::task_outcome_payload(&hive, ext_tid).unwrap();
         let h2 = p2["outcome_history"].as_array().unwrap();
         assert_eq!((h2.len(), s(&h2[0]["outcome"]).as_str(), s(&h2[1]["outcome"]).as_str(), s(&h2[2]["outcome"]).as_str()), (3, rich.as_str(), delta, "All applications submitted."));
         let v2_id = h2[1]["id"].as_i64().unwrap();
         assert!(v2_id > 0);
-        let rev_view = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{root_tid}/outcome/view"), query: [("rev".into(), v2_id.to_string())].into_iter().collect(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: vec![], peer: "127.0.0.1".into() });
+        let rev_view = crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{ext_tid}/outcome/view"), query: [("rev".into(), v2_id.to_string())].into_iter().collect(), headers: [("authorization".into(), "Bearer test".into())].into_iter().collect(), body: vec![], peer: "127.0.0.1".into() });
         assert_eq!(rev_view.status, 200);
         assert!(String::from_utf8_lossy(&rev_view.body).contains("<div>v2 chart</div>"));
-        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Review grant drafts", "quote": "Grant drafts", "estimated_mins": 10}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
         hive.db.run("update tasks set outcome=? where id=?", args!(rich.clone(), sub_tid));
         hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Updated status", "need": "Approve Draft B", "outcome": "Second status note: budget line verified.", "options": [{"label": "Approve Draft B", "recommended": true}]}), aid, root_tid).unwrap();
         let sub_p = crate::db::catchup_view::task_outcome_payload(&hive, sub_tid).unwrap();
@@ -1253,7 +1373,7 @@ mod hygiene_and_dependency_tests {
         let state = std::env::temp_dir().join(format!("hive-fields-gate-{}", std::process::id()));
         std::fs::create_dir_all(state.join("files")).unwrap();
         let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Structured review','mac','{}','done',?)", args!(now()));
+        let req = hive.db.run("insert into requests(text, node, context, status, at) values('Structured review: confirm WASM scope and classic options task','mac','{}','done',?)", args!(now()));
         let root_tid = hive.add_task(req, &json!({"title": "OpenAI Grant", "quote": "Submit grant", "nodes": ["vm"], "mode": "direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','OpenAI Grant','working',?,?)", args!(root_tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
@@ -1274,8 +1394,8 @@ mod hygiene_and_dependency_tests {
         assert_eq!((root_cl["fields"].as_array().map(Vec::len), s(&root_cl["fields"][1]["default"]), root_cl["options"].as_array().map(Vec::len), root_out["clarify"]["fields"].as_array().map(Vec::len), root_snap["waiting"]["fields"].as_array().map(Vec::len)), (Some(4), "12 months".into(), Some(1), Some(4), Some(4)));
 
         // 2. Native end_tasks(done=false, fields=...) on a checklist sibling isolates per-task clarify payloads
-        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Confirm WASM scope", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
-        let classic_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Classic options task", "estimated_mins": 3}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Confirm WASM scope", "quote": "confirm WASM scope", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+        let classic_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Classic options task", "quote": "classic options task", "estimated_mins": 3}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
         let sub_fields = json!([{"id": "wasm", "label": "Compile to WASM", "kind": "toggle", "default": "true", "hint": "4ms p95 vs 19ms JS"}]);
         assert!(hive.tool_inner("end_tasks", &json!({"task": sub_tid, "done": false, "why": "Checked benchmarks", "need": "Confirm WASM scope", "fields": sub_fields}), aid, root_tid).is_ok());
         assert!(hive.tool_inner("end_tasks", &json!({"task": classic_tid, "done": false, "why": "Need route", "need": "Pick storage?", "options": [{"label": "SQLite", "recommended": true}, {"label": "Postgres"}]}), aid, root_tid).is_ok());
@@ -1305,5 +1425,22 @@ mod hygiene_and_dependency_tests {
         let classic_ans = ops::answer_clarification(&hive, classic_tid, &json!({"option_index": 0})).unwrap();
         assert_eq!((&classic_ans["ok"], s(&classic_ans["choice"]), classic_ans.get("answers").is_none(), s(&hive.db.get("select status from tasks where id=?", args!(classic_tid)).unwrap()["status"])), (&json!(true), "SQLite".into(), true, "working".into()));
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn verify_diff_input_includes_stat_truncation_notice_and_code_first_guidance() {
+        let lock_chunk = format!("diff --git a/Cargo.lock b/Cargo.lock\n{}", "+lockline\n".repeat(400));
+        let code_chunk = format!("diff --git a/cloud/server/hive/gates.rs b/cloud/server/hive/gates.rs\n+fn real_fix() {{}}\n{}", "+code\n".repeat(120));
+        let full_diff = format!("{lock_chunk}\n{code_chunk}");
+        let stat = " Cargo.lock               | 400 ++++\n cloud/server/hive/gates.rs | 121 ++++\n 2 files changed, 521 insertions(+)";
+        let formatted = Hive::format_verifier_input("HEAD~1", "Ship large refactor", "Fix verifier truncation", stat, &full_diff, &["cloud/server/new.rs".into()], 1_500);
+        assert!(formatted.contains("Git diff --stat (HEAD~1):"));
+        assert!(formatted.contains("cloud/server/hive/gates.rs | 121"));
+        assert!(formatted.contains("Untracked new files (1): cloud/server/new.rs"));
+        assert!(formatted.contains("Diff excerpt truncated:"));
+        assert!(formatted.contains("do NOT reject solely due to inline diff truncation"));
+        assert!(formatted.contains("fn real_fix()"), "code diff must be prioritized ahead of Cargo.lock when truncating");
+        assert!(Hive::VERIFIER_PROMPT.contains("inspect the listed changed files directly in cwd"));
+        assert!(Hive::VERIFIER_PROMPT.contains("NEVER reject solely because the inline diff excerpt was truncated"));
     }
 }

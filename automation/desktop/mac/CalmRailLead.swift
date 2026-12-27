@@ -50,6 +50,9 @@ struct CalmRailProjectLead: Equatable {
 }
 
 extension CalmRailModel {
+    /// Only truly running/queued agent work counts as Active (never waiting-for-owner `needs`, `idle`, or `waiting_on`).
+    static let activeAgentStatuses: Set<String> = ["working", "open", "queued"]
+
     static func isNamedProject(_ slug: String) -> Bool {
         let s = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !s.isEmpty && s != "general" && s != "_general" && s != "scratch"
@@ -127,7 +130,7 @@ extension CalmRailModel {
             tasks: sortedLeadTasks,
             waitingCount: sortedLeadTasks.filter { $0.status == "needs" }.count,
             workingCount: sortedLeadTasks.filter { $0.status == "working" }.count,
-            activeCount: sortedLeadTasks.filter { ["needs", "working", "open", "queued", "idle", "waiting_on"].contains($0.status) }.count,
+            activeCount: sortedLeadTasks.filter { activeAgentStatuses.contains($0.status) }.count,
             doneCount: sortedLeadTasks.filter { $0.status == "done" }.count,
             unreadDoneCount: sortedLeadTasks.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count,
             hasError: sortedLeadTasks.contains { $0.status == "needs" && $0.effectiveNeedsIsError },
@@ -304,7 +307,7 @@ extension CalmRailModel {
             if list.isEmpty && slug.isEmpty { return nil }
             let agentOnly = list.filter { !$0.isOwnerTask }
             let w = agentOnly.filter { $0.status == "needs" }.count
-            let a = agentOnly.filter { ["working", "open", "queued", "idle", "waiting_on"].contains($0.status) }.count
+            let a = agentOnly.filter { activeAgentStatuses.contains($0.status) }.count
             return CalmRailProjectSummary(
                 slug: slug,
                 label: projectLabel(for: slug, projects: projects),

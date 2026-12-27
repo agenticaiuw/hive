@@ -462,6 +462,11 @@ pub fn request_external_approval(hive: &Hive, body: &Value) -> Result<Value, Str
             }
         }
     }
+    if agent_id > 0 {
+        hive.fence_external_agent(agent_id)?;
+    } else if task_id > 0 {
+        hive.fence_external_task(task_id)?;
+    }
 
     // Reuse an already-approved unused request for the exact same payload within 10 minutes.
     if let Some(mut ap) = hive.db.get(

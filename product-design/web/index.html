@@ -79,7 +79,7 @@
     <div id="voice-dl" hidden></div>
     <div id="choices"><input id="s-folder" list="s-folders" placeholder="+ Folder" aria-label="Folder for a coding session (optional)" autocomplete="off" spellcheck="false" oninput="syncComposer()" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('prompt').focus()}"><button type="button" id="audit-btn" class="btn" hidden onclick="loadAuditPlan()" title="Scan this folder and build an audit plan">Audit codebase</button><datalist id="s-folders"></datalist>
       <span id="ai-picks" class="ai-picks" hidden></span><!-- @rule-exempt:hive.no-native-dropdowns-or-sheets reason="hidden backing form controls for custom dark popover #ai-picks" --><select id="provider" aria-label="Provider" hidden><option value="">Provider</option></select><select id="effort" aria-label="Effort" hidden><option value="">Effort</option><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option><option>ultra</option></select><select id="model" aria-label="Model" hidden><option value="">Model</option></select>
-    </div><input id="files" type="file" multiple hidden>
+    </div><input id="files" type="file" multiple style="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none">
     <div class="box">
       <button id="attach" type="button" class="btn" aria-label="Attach pictures or files">＋</button>
       <button id="mic" type="button" class="btn mic" aria-label="Dictate" title="Dictate" aria-pressed="false">
@@ -130,47 +130,164 @@ const DKEY = 'hive_ui_drafts_v1', DTS_KEY = 'hive_ui_drafts_ts_v1';
 let webDrafts = (() => { try { return JSON.parse(localStorage.getItem(DKEY) || '{}') || {}; } catch { return {}; } })();
 let webDraftTs = (() => { try { return JSON.parse(localStorage.getItem(DTS_KEY) || '{}') || {}; } catch { return {}; } })();
 const draftTimers = Object.create(null);
-const draftKey = () => view === 'coach' ? 'coach:main' : (chat ? `chat:${chat}` : 'chat:new');
-const loadDraft = k => String(webDrafts[k] || '');
+const knownServerDraftKeys = new Set();
+function draftKeyFor(taskId) {
+  const tid = Number(taskId || 0);
+  const t = tid ? byId.get(tid) : null;
+  if (t) {
+    if (t.agent_role === 'external' && t.agent_name) return `session:x:${t.agent_name}`.slice(0, 96);
+    if (t.agent_id > 0) return `session:a:${t.agent_id}`;
+  }
+  return tid ? `chat:${tid}` : 'chat:new';
+}
+const draftKey = () => view === 'coach' ? 'coach:main' : (chat ? draftKeyFor(chat) : 'chat:new');
+function draftAliasKeys(key, taskId = 0) {
+  const k = String(key || '').trim();
+  if (!k) return [];
+  const out = [], seen = new Set();
+  const add = s => { const c = String(s || '').trim(); if (c && !seen.has(c)) { seen.add(c); out.push(c); } };
+  add(k);
+  const seedTids = new Set(), seedAids = new Set(), seedExts = new Set();
+  const tid = Number(taskId || 0);
+  if (tid > 0) { seedTids.add(tid); add(`chat:${tid}`); }
+  if (k.startsWith('chat:')) { const n = Number(k.slice(5)); if (n > 0) seedTids.add(n); }
+  else if (k.startsWith('session:a:')) { const n = Number(k.slice(10)); if (n > 0) seedAids.add(n); }
+  else if (k.startsWith('session:x:')) { seedExts.add(k); }
+  if (!tid && chat > 0 && k === draftKey()) { seedTids.add(Number(chat)); add(`chat:${chat}`); }
+  for (const id of seedTids) {
+    const t = byId.get(id);
+    if (t) {
+      if (t.agent_id > 0) { seedAids.add(t.agent_id); add(`session:a:${t.agent_id}`); }
+      if (t.agent_role === 'external' && t.agent_name) { const xk = `session:x:${t.agent_name}`.slice(0, 96); seedExts.add(xk); add(xk); }
+    }
+  }
+  if (seedAids.size || seedExts.size) {
+    for (const t of byId.values()) {
+      const xk = (t.agent_role === 'external' && t.agent_name) ? `session:x:${t.agent_name}`.slice(0, 96) : '';
+      if ((t.agent_id > 0 && seedAids.has(t.agent_id)) || (xk && seedExts.has(xk))) {
+        add(`chat:${t.id}`);
+        if (t.agent_id > 0) add(`session:a:${t.agent_id}`);
+        if (xk) add(xk);
+      }
+    }
+  }
+  return out;
+}
 function persistWebDrafts() {
   try { localStorage.setItem(DKEY, JSON.stringify(webDrafts)); localStorage.setItem(DTS_KEY, JSON.stringify(webDraftTs)); } catch {}
 }
+function clearDraftAlias(alias, ts, syncRemote) {
+  const a = String(alias || '').trim();
+  if (!a) return;
+  clearTimeout(draftTimers[a]); delete draftTimers[a];
+  delete webDrafts[a];
+  if (ts > Number(webDraftTs[a] || 0)) webDraftTs[a] = ts;
+  knownServerDraftKeys.delete(a);
+  if (syncRemote) {
+    const effectiveTs = Number(webDraftTs[a] || ts);
+    api('/api/drafts', { key: a, text: '', client_ts: effectiveTs }, 'POST', { idempotent: true }).catch(() => {});
+  }
+}
+function pruneStaleDraftAliases() {
+  const keys = Object.keys(webDrafts);
+  if (!keys.length) return;
+  let changed = false;
+  for (const k of keys) {
+    if (!webDrafts[k]) continue;
+    const aliases = draftAliasKeys(k);
+    if (aliases.length <= 1) continue;
+    const myTs = Number(webDraftTs[k] || 0);
+    let newestOtherTs = 0;
+    for (const ak of aliases) {
+      if (ak === k) continue;
+      const ats = Number(webDraftTs[ak] || 0);
+      if (ats > newestOtherTs) newestOtherTs = ats;
+    }
+    if (newestOtherTs > myTs) {
+      clearDraftAlias(k, newestOtherTs, knownServerDraftKeys.has(k) || k.startsWith('chat:'));
+      changed = true;
+      const b = $('#prompt'); if (b && draftKey() === k && b.value) { b.value = ''; grow(); }
+    }
+  }
+  if (changed) persistWebDrafts();
+}
+function loadDraft(k, tid = 0) {
+  const canon = String(k || '').trim();
+  if (!canon) return '';
+  if (webDrafts[canon]) return String(webDrafts[canon]);
+  const taskId = Number(tid || (canon === draftKey() ? chat : 0));
+  if (taskId > 0) {
+    const legacyKey = `chat:${taskId}`;
+    if (legacyKey !== canon && webDrafts[legacyKey]) {
+      const legacyText = String(webDrafts[legacyKey]);
+      const canonTs = Number(webDraftTs[canon] || 0), legacyTs = Number(webDraftTs[legacyKey] || 0);
+      if (canonTs <= legacyTs) {
+        saveDraft(canon, legacyText);
+        return legacyText;
+      }
+      clearDraftAlias(legacyKey, Math.max(canonTs, Date.now()), true);
+      persistWebDrafts();
+    }
+  }
+  return '';
+}
 function clearDraftNow(k) {
-  if (!k) return;
+  const canon = String(k || '').trim();
+  if (!canon) return;
   const ts = Date.now();
-  clearTimeout(draftTimers[k]); delete draftTimers[k];
-  delete webDrafts[k]; webDraftTs[k] = ts;
+  const allKeys = draftAliasKeys(canon);
+  for (const dk of allKeys) {
+    const hadLocal = Boolean(webDrafts[dk]);
+    const isActiveChatAlias = chat > 0 && dk === `chat:${chat}`;
+    const shouldSync = dk === canon || hadLocal || knownServerDraftKeys.has(dk) || dk.startsWith('session:') || isActiveChatAlias;
+    clearDraftAlias(dk, ts, shouldSync);
+  }
   persistWebDrafts();
-  api('/api/drafts', { key: k, text: '', client_ts: ts }, 'POST', { idempotent: true }).catch(() => {});
 }
 function saveDraft(k, text) {
-  if (!k) return;
-  if (!String(text || '').trim()) return void clearDraftNow(k);
+  const canon = String(k || '').trim();
+  if (!canon) return;
+  if (!String(text || '').trim()) return void clearDraftNow(canon);
   const ts = Date.now();
-  webDrafts[k] = String(text); webDraftTs[k] = ts;
+  webDrafts[canon] = String(text); webDraftTs[canon] = ts;
+  for (const alias of draftAliasKeys(canon)) {
+    if (alias === canon) continue;
+    clearDraftAlias(alias, ts, Boolean(webDrafts[alias]) || knownServerDraftKeys.has(alias));
+  }
   persistWebDrafts();
-  clearTimeout(draftTimers[k]);
-  draftTimers[k] = setTimeout(() => api('/api/drafts', { key: k, text: String(text || ''), client_ts: ts }, 'POST', { idempotent: true }).catch(() => {}), 350);
+  clearTimeout(draftTimers[canon]);
+  draftTimers[canon] = setTimeout(() => api('/api/drafts', { key: canon, text: String(text || ''), client_ts: ts }, 'POST', { idempotent: true }).then(() => { knownServerDraftKeys.add(canon); }).catch(() => {}), 350);
 }
 api('/api/drafts?with_ts=1').then(r => {
   if (!r || typeof r !== 'object') return;
   const remote = r.drafts && typeof r.drafts === 'object' ? r.drafts : r;
   const rTs = r.ts && typeof r.ts === 'object' ? r.ts : {};
   const rCleared = r.cleared && typeof r.cleared === 'object' ? r.cleared : {};
+  for (const [k, v] of Object.entries(remote)) { if (typeof v === 'string' && v) knownServerDraftKeys.add(k); }
   for (const [k, cAt] of Object.entries(rCleared)) {
-    if (Number(cAt) > Number(webDraftTs[k] || 0)) {
-      delete webDrafts[k]; webDraftTs[k] = Number(cAt);
-      const b = $('#prompt'); if (b && draftKey() === k && b.value) { b.value = ''; grow(); }
+    const clearedAt = Number(cAt);
+    for (const ak of draftAliasKeys(k)) {
+      if (clearedAt > Number(webDraftTs[ak] || 0)) {
+        delete webDrafts[ak]; webDraftTs[ak] = clearedAt;
+        const b = $('#prompt'); if (b && draftKey() === ak && b.value) { b.value = ''; grow(); }
+      }
     }
   }
   for (const [k, v] of Object.entries(remote)) {
-    if (!webDrafts[k] && typeof v === 'string' && v) {
-      const lTs = Number(webDraftTs[k] || 0), remTs = Number(rTs[k] || 0);
-      if (lTs === 0 || remTs > lTs) { webDrafts[k] = v; if (remTs > 0) webDraftTs[k] = remTs; }
-    }
+    if (typeof v !== 'string' || !v) continue;
+    const aliases = draftAliasKeys(k);
+    if (aliases.some(ak => Boolean(webDrafts[ak]))) continue;
+    const maxLocalTs = Math.max(0, ...aliases.map(ak => Number(webDraftTs[ak] || 0)));
+    const maxRemoteCleared = Math.max(0, ...aliases.map(ak => Number(rCleared[ak] || 0)));
+    const remTs = Number(rTs[k] || 0);
+    if (maxRemoteCleared > 0 && remTs <= maxRemoteCleared) continue;
+    if (maxLocalTs > 0 && remTs <= maxLocalTs) continue;
+    webDrafts[k] = v;
+    if (remTs > 0) webDraftTs[k] = remTs;
   }
+  pruneStaleDraftAliases();
   persistWebDrafts();
-  const b = $('#prompt'); if (b && !b.value && webDrafts[draftKey()]) { b.value = webDrafts[draftKey()]; grow(); }
+  const b = $('#prompt'); if (b && !b.value) { const restored = loadDraft(draftKey()); if (restored) { b.value = restored; grow(); } }
 }).catch(() => {});
 const isSubagentTask = t => !!(t && (t.parent_task_id > 0 || (typeof t.handoff_from === 'string' && t.handoff_from.trim()) || t.agent_role === 'subagent' || t.mode === 'subagent'));
 function catchupQueue() {
@@ -227,6 +344,7 @@ function indexTasks() {
   for (const t of state.tasks) { for (const k of ['progress', 'last_log', 'need', 'outcome', 'quote']) t[k] = clean(t[k]); if (STEPS.has(t.last_log_who)) t.last_log = ''; }
   readGuard.reconcile(state.tasks, Date.now());
   byId = new Map(state.tasks.map(t => [t.id, t])); sessions = groupSessions(state.tasks);
+  pruneStaleDraftAliases();
   for (const [tid, key] of answeredClarify) { const cur = byId.get(tid); if (!cur || cur.status !== 'needs' || clarifyKey(cur) !== key) answeredClarify.delete(tid); }
 }
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
@@ -484,7 +602,7 @@ function message(r, sources) {
   if (worker) return `<button class="worker-link" onclick="go('chat',${r.task_id})">Open ${src === 'Orchestrator' ? 'worker' : `${esc(src)} session`} #${r.task_id} — ${esc(r.task_title || r.text)}</button>`;
   let text = r.text.replace(/<!--[\s\S]*?-->/g, '').trim();
   if (r.who.startsWith('owner')) {
-    const parts = renderOwnerMessagePartsHtml(text, esc);
+    const parts = renderOwnerMessagePartsHtml(text, esc, { taskId: r.task_id });
     const ts = formatMsgTime(r.at), dlv = r.delivery === 'queued' ? '<span style="color:var(--honey);font-weight:500">Delivering…</span>' : (r.delivery === 'read' ? '<span>Read</span>' : '');
     return `<div class="msg me" style="flex-direction:column;align-items:flex-end;gap:3px"><div>${parts}</div>${(ts || dlv) ? `<span style="display:flex;align-items:center;gap:6px;font-size:var(--t-meta);color:var(--faint);padding-right:6px">${dlv}${ts ? `<time>${esc(ts)}</time>` : ''}</span>` : ''}</div>`;
   }
@@ -1399,7 +1517,7 @@ const renderV5SubagentLogsHtml = (subRows, subName = 'Subagent', subObj = null) 
   const raw = Array.isArray(subRows) && subRows.length ? subRows : [...(subObj?.prompt ? [{ id: 1, who: 'owner', text: subObj.prompt }] : []), ...(subObj?.summary ? [{ id: 2, who: 'agent', text: subObj.summary }] : [])];
   return foldLogBlocks(raw, { hidden: HIDDEN, steps: STEPS, rawSub: true }).map(r => (r.steps || r.who === 'image' || r.who === 'influence' || r.who === 'session input' || String(r.who || '').startsWith('owner')) ? message(r) : (() => { if (r.who === 'worker' && /^Task #\d+\b.*(?:needs owner:|done:)/.test(String(r.text || ''))) return ''; const txt = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim()); return txt ? `<div class="msg"><div class="who">${esc(subName || 'Subagent')}</div>${renderRichOutcomeHtml(txt, esc)}</div>` : ''; })()).join('');
 };
-const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renameSession, pauseTask, resumeTask, retireTask, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), renderCoachLogs: () => coachLogsHtml(state.life_planner?.coach?.thread, state.now || Date.now(), ago, esc), renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated); if ((!det || (Number(t.updated) > 0 && Number(det.updated || 0) < Number(t.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView }), t, pTasks, esc).replace(/<button\b([^>]*onclick="followUpPanelTask\()/g, '<button data-primary="1"$1').replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
+const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renameSession, pauseTask, resumeTask, retireTask, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), renderCoachLogs: () => coachLogsHtml(state.life_planner?.coach?.thread, state.now || Date.now(), ago, esc), renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated); if ((!det || (Number(t.updated) > 0 && Number(det.updated || 0) < Number(t.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
 bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); tick(); }, note, rerender: () => { viewSig = null; v5.render(true); } });
 Object.assign(window, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, setPlannerMode, openLifePlanner, undoPlan, dismissPlan, hidePlanReceipt, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
   openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, toggleApprovalEdit, onApprovalEditInput, setApprovalPolicy, retry });
@@ -1417,7 +1535,6 @@ document.addEventListener('keydown', e => {
   if (activeTaskId) {
     const k = e.key.toLowerCase();
     if (mod && !e.shiftKey && k === 'l') { e.preventDefault(); readAloud.speakTask(activeTaskId); return; }
-    if (mod && !e.shiftKey && k === 'r') { e.preventDefault(); followUpPanelTask(activeTaskId); return; }
     const tag = (e.target?.tagName || '').toLowerCase();
     if (!v5?.isActive() && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !['input', 'textarea', 'select'].includes(tag) && !e.target?.isContentEditable) {
       const t = task(), list = sortPanelTasks(t ? panelTasksFor(t) : []), idx = list.findIndex(x => Number(x.id) === openPanelTaskId);

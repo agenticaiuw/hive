@@ -744,7 +744,7 @@ fn run_planner_cycle_once(hive: &Arc<Hive>, force: bool, horizon_override: &str,
     struct McpGuard<'a>(&'a Arc<Hive>, String);
     impl Drop for McpGuard<'_> { fn drop(&mut self) { if !self.1.is_empty() { self.0.mcp.lock().unwrap().remove(&self.1); self.0.release_all(0); } } }
     let tok = crate::api::random(24);
-    let mcp_url = (!hive.local.is_empty()).then(|| { hive.mcp.lock().unwrap().insert(tok.clone(), 0); format!("{}/mcp/{tok}", hive.local) });
+    let mcp_url = (!hive.local.is_empty()).then(|| { hive.mcp.lock().unwrap().insert(tok.clone(), (0, 0)); format!("{}/mcp/{tok}", hive.local) });
     let _mcp_guard = McpGuard(hive, if mcp_url.is_some() { tok } else { String::new() });
     let plan_res = match runner::plan(&eng, cwd, &hive.state, runner::PlanOpts { prompt: &prompt, schema: &schema, input: &input, mcp_url: mcp_url.as_deref(), selection: (&sel.0, &sel.1), timeout_secs: 180, read_only: false }) {
         Ok(ok) => Ok(ok),

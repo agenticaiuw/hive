@@ -628,7 +628,7 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
                 NO_HOOKS,
             ]);
             if read_only {
-                let needs_read = !att_dirs.is_empty() || input.contains("Attachment:") || prompt.contains("ATTACHED OWNER IMAGES/FILES");
+                let needs_read = !att_dirs.is_empty() || input.contains("Attachment:") || prompt.contains("ATTACHED OWNER IMAGES/FILES") || prompt.contains("inspect the listed changed files");
                 c.args(["--tools", if needs_read { "Read" } else { "" }]);
             } else {
                 c.args(["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"]);
@@ -844,8 +844,86 @@ pub fn parse_claude_plan(out: &str) -> Result<(Value, Option<Value>), String> {
     extract_plan(r, "result")
 }
 
+pub(crate) const WORKER_TASK_GROUNDING_NOTE: &str = "Task grounding rule: every `add_tasks` entry MUST map 1:1 to a discrete ask in the owner's prompt with a verbatim owner `quote` — NEVER invent subtasks for internal engineering phases, experiments, waves, or verification steps (use `spawn_subagent` for parallel execution workstreams instead). Subagent sessions are already tracked in the Subagents tab and should not call `add_tasks` for internal steps.";
+
 impl Hive {
+    pub(crate) fn is_subagent_session(&self, agent: i64, task: &Value, ctx: &Value) -> bool {
+        ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
+            || ctx["monitor_task"].as_i64().unwrap_or(0) > 0
+            || !s(&ctx["handoff_from"]).trim().is_empty()
+            || s(&task["mode"]) == "subagent"
+            || (agent > 0
+                && self
+                    .db
+                    .get("select coalesce(role,'') as role from agents where id=?", args!(agent))
+                    .is_some_and(|r| s(&r["role"]) == "subagent"))
+    }
+
+    pub(crate) fn resolve_needs_add_task_prompt(
+        &self,
+        agent: i64,
+        task: &Value,
+        req: &Value,
+        ctx: &Value,
+        fresh_initial: bool,
+        text: &str,
+    ) -> Option<String> {
+        if self.is_subagent_session(agent, task, ctx) {
+            return None;
+        }
+        if let Some(followup) = super::gates::extract_substantive_owner_prompt(text, true) {
+            return Some(followup);
+        }
+        if super::gates::is_owner_followup_turn(text) {
+            return None;
+        }
+        if !fresh_initial || s(&task["status"]) == "done" {
+            return None;
+        }
+        if ctx["transferred_at"].as_i64().unwrap_or(0) > 0 {
+            return None;
+        }
+        let tid = task["id"].as_i64().unwrap_or(0);
+        let rid = task["request_id"].as_i64().unwrap_or(0);
+        let has_checklist = self
+            .db
+            .get(
+                "select 1 from tasks where ((?1>0 and request_id=?1) or (?2>0 and agent_id=?2)) and mode='checklist' and status!='dropped' limit 1",
+                args!(rid, agent),
+            )
+            .is_some();
+        if has_checklist {
+            return None;
+        }
+        let has_other_session_task = agent > 0
+            && self
+                .db
+                .get(
+                    "select 1 from tasks where agent_id=? and id!=? and status!='dropped' limit 1",
+                    args!(agent, tid),
+                )
+                .is_some();
+        if has_other_session_task {
+            return None;
+        }
+        let has_prior_work = self
+            .db
+            .get(
+                "select 1 from log where (task_id=?1 or (?2>0 and agent_id=?2)) and who in ('agent','done','handoff') limit 1",
+                args!(tid, agent),
+            )
+            .is_some();
+        if has_prior_work {
+            return None;
+        }
+        super::gates::extract_substantive_owner_prompt(&s(&task["quote"]), false)
+            .or_else(|| super::gates::extract_substantive_owner_prompt(&s(&req["text"]), false))
+    }
+
     pub(super) fn spawn_turn(self: &Arc<Self>, agent: i64, text: String) {
+        if self.is_external_agent(agent) {
+            return;
+        }
         if self.is_stub() {
             let tid = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).unwrap_or(0);
             self.log(agent, tid, 0, "model input", &text);
@@ -893,34 +971,36 @@ impl Hive {
 
     fn run_worker_turn(self: &Arc<Self>, agent: i64, text: &str, slot: Arc<Mutex<Option<std::process::Child>>>) -> Result<(), String> {
         let still_active = || self.running.lock().unwrap().get(&agent).is_some_and(|cur| Arc::ptr_eq(cur, &slot));
-        if !still_active() {
+        if !still_active() || self.is_external_agent(agent) {
             return Ok(());
         }
+        let epoch = self.runner_epoch(agent);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
+        if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
+            return Ok(());
+        }
         let task = self.db.get("select * from tasks where id=?", args!(a["task_id"].clone())).ok_or("no such task")?;
         let tid = task["id"].as_i64().unwrap_or(0);
-        {
-            let mut m = self.evidence.lock().unwrap();
-            let ev = m.entry(agent).or_default();
+        self.with_evidence_mut(agent, |ev| {
             ev.turn_started_at = now();
             ev.created_approvals.clear();
-        }
+        });
         let eng = self.resolve_engine(&s(&task["provider"]))?;
         let (cwd, token) = (self.cwd(&task), crate::api::random(24));
         if let Ok(o) = Command::new("git").args(["-C", &cwd.to_string_lossy(), "rev-parse", "HEAD"]).output() {
             if o.status.success() {
                 let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
                 if !sha.is_empty() {
-                    let mut m = self.evidence.lock().unwrap();
-                    let ev = m.entry(agent).or_default();
-                    if ev.base_head.is_none() {
-                        ev.base_head = Some(sha.clone());
-                    }
-                    if ev.protected_baseline.is_none() {
-                        let base_ref = ev.base_head.as_deref().unwrap_or(&sha);
-                        ev.protected_baseline = Some(Self::snapshot_protected_files(&cwd, base_ref));
-                        ev.had_baseline_diff = !hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref).is_empty();
-                    }
+                    self.with_evidence_mut(agent, |ev| {
+                        if ev.base_head.is_none() {
+                            ev.base_head = Some(sha.clone());
+                        }
+                        if ev.protected_baseline.is_none() {
+                            let base_ref = ev.base_head.as_deref().unwrap_or(&sha);
+                            ev.protected_baseline = Some(Self::snapshot_protected_files(&cwd, base_ref));
+                            ev.had_baseline_diff = !hive_protocol::rules::diff_files_from(&cwd.to_string_lossy(), base_ref).is_empty();
+                        }
+                    });
                 }
             }
         }
@@ -939,9 +1019,9 @@ impl Hive {
                 .get("select text from log where agent_id=? and task_id=? and who='session input' order by id desc limit 1", args!(agent, tid))
                 .map(|r| s(&r["text"]))
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| format!("{}\n\n{MCP_NOTES}", self.instructions(&task)))
+                .unwrap_or_else(|| format!("{}\n\n{WORKER_TASK_GROUNDING_NOTE}\n\n{MCP_NOTES}", self.instructions(&task)))
         } else {
-            let s = format!("{}\n\n{MCP_NOTES}", self.instructions(&task));
+            let s = format!("{}\n\n{WORKER_TASK_GROUNDING_NOTE}\n\n{MCP_NOTES}", self.instructions(&task));
             self.log(agent, tid, 0, "session input", &s);
             s
         };
@@ -949,26 +1029,11 @@ impl Hive {
         if !self.is_stub() && agent > 0 && tid > 0 {
             let req = self.db.get("select context, text from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
             let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-            let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
-                || !s(&ctx["handoff_from"]).trim().is_empty()
-                || s(&a["role"]) == "subagent";
+            let is_subagent = s(&a["role"]) == "subagent" || self.is_subagent_session(agent, &task, &ctx);
             let is_bg = super::gates::is_bg_service_task(&task, &ctx);
             if !is_subagent && !is_bg {
-                let has_checklist = self
-                    .db
-                    .get(
-                        "select 1 from tasks where request_id=? and mode='checklist' limit 1",
-                        args!(task["request_id"].clone()),
-                    )
-                    .is_some();
-                let candidate = if fresh && !has_checklist {
-                    super::gates::extract_substantive_owner_prompt(&s(&task["quote"]), false)
-                        .or_else(|| super::gates::extract_substantive_owner_prompt(&s(&req["text"]), false))
-                } else {
-                    super::gates::extract_substantive_owner_prompt(text, true)
-                };
-                if let Some(preview) = candidate {
-                    self.evidence.lock().unwrap().entry(agent).or_default().needs_add_task = Some(preview);
+                if let Some(preview) = self.resolve_needs_add_task_prompt(agent, &task, &req, &ctx, fresh && !rollover, text) {
+                    self.with_evidence_mut(agent, |ev| ev.needs_add_task = Some(preview));
                 }
             }
         }
@@ -977,7 +1042,13 @@ impl Hive {
         self.db
             .run("update agents set tools=?, model=?, effort=?, status='working', updated=? where id=?", args!(want_tools, family, effort, now(), agent));
         self.bump();
-        self.mcp.lock().unwrap().insert(token.clone(), agent);
+        {
+            let mut mcp = self.mcp.lock().unwrap();
+            if mcp.len() > 256 {
+                mcp.retain(|_, (a, ep)| *a == 0 || *ep == self.runner_epoch(*a));
+            }
+            mcp.insert(token.clone(), (agent, epoch));
+        }
         let mcp_url = format!("{}/mcp/{token}", self.local);
         let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));
         let mut agy_home: Option<PathBuf> = None;
@@ -1079,7 +1150,7 @@ impl Hive {
                 std::fs::remove_dir_all(h).ok();
             }
         };
-        if !still_active() {
+        if !still_active() || self.runner_epoch(agent) != epoch {
             cleanup(&token, &schema_file, &agy_home);
             return Ok(());
         }
@@ -1132,9 +1203,14 @@ impl Hive {
                 continue;
             };
             for ev in parser.parse(&v) {
+                if self.runner_epoch(agent) != epoch {
+                    continue;
+                }
                 match ev {
                     Ev::Session(sid) => {
-                        self.db.run("update agents set thread=? where id=?", args!(sid, agent));
+                        if !self.is_external_agent(agent) {
+                            self.db.run("update agents set thread=? where id=?", args!(sid, agent));
+                        }
                     }
                     Ev::Usage(sid, u) => self.db.save_usage(&sid, agent, &u),
                     Ev::Text(t) => {
@@ -1151,14 +1227,14 @@ impl Hive {
                     }
                     Ev::Command { text, failed } => {
                         let cmd_line = text.lines().next().unwrap_or("").trim_start_matches("$ ");
-                        self.record_evidence(agent, false, cmd_line, failed.then(|| short(&text, 200)));
+                        self.record_evidence_for_epoch(agent, epoch, false, cmd_line, failed.then(|| short(&text, 200)));
                         if !text.is_empty() {
                             self.log(agent, tid, 0, "command", &text);
                         }
                     }
                     Ev::Log(who, t) => {
                         if who == "files" {
-                            self.record_evidence(agent, true, "", None);
+                            self.record_evidence_for_epoch(agent, epoch, true, "", None);
                         }
                         if !t.is_empty() {
                             self.log(agent, tid, 0, who, &t);
@@ -1184,11 +1260,12 @@ impl Hive {
         if let Some(h) = &agy_home {
             std::fs::remove_dir_all(h).ok();
         }
-        if !interrupted {
+        let superseded = interrupted || self.runner_epoch(agent) != epoch;
+        if !superseded {
             self.release_all(agent);
         }
         let turn_err = err_msg.or_else(|| {
-            (!interrupted && !exit_ok).then(|| {
+            (!superseded && !exit_ok).then(|| {
                 if !stderr_tail.is_empty() {
                     short(&stderr_tail, 600)
                 } else if !raw_out.is_empty() {
@@ -1198,10 +1275,12 @@ impl Hive {
                 }
             })
         });
-        if let Some(e) = &turn_err {
-            self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
+        if !superseded {
+            if let Some(e) = &turn_err {
+                self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
+            }
         }
-        self.after_turn(agent, tid, if interrupted { "interrupted" } else { "completed" }, turn_err.as_deref());
+        self.after_turn(agent, tid, if superseded { "interrupted" } else { "completed" }, turn_err.as_deref());
         Ok(())
     }
 

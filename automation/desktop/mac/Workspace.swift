@@ -962,7 +962,6 @@ struct SubagentsRail: View {
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .onTapGesture { onSelectTask(item.id) }.handCursor()
         .contextMenu {
-            Button("Follow up in composer") { s.toggleFollowUp(task: item) }
             Button("Listen") { s.speakTaskOutcome(item) }
             Button("Copy title") {
                 NSPasteboard.general.clearContents()

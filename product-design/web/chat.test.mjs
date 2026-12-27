@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask , reconcileLogDelivery } from './chat.js';
+import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask , reconcileLogDelivery } from './chat.js';
 import { coachLogsHtml, homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, sessionTransferMeta, sessionRuntimeStatus, taskRowDotClass, deriveProjects, deriveViews, renderCalmRailShellHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -17,7 +17,9 @@ test('renderRichOutcomeHtml renders clickable dark-mode thumbnail galleries and 
   assert.ok(!html.includes('src="/api/files/9003"') && !html.includes('src="hive://'));
   assert.ok(html.includes("openHiveTarget('hive:///Users/you/my%20shot%20(1).png')") && html.includes('title="/Users/you/my shot (1).png"') && html.includes("openHiveTarget('hive://knowledge?tab=rules')"));
   const explicitLocal = renderRichOutcomeHtml('![Preview](hive://file?path=%2FUsers%2Fyou%2Fpreview.png)', esc);
-  assert.ok(!explicitLocal.includes('<img') && explicitLocal.includes("openHiveTarget('hive:///Users/you/preview.png')"));
+  assert.ok(explicitLocal.includes('src="/api/file-preview?path=%2FUsers%2Fyou%2Fpreview.png&amp;raw=1"') && explicitLocal.includes("openLightbox('/api/file-preview?path=%2FUsers%2Fyou%2Fpreview.png&amp;raw=1','Preview')"));
+  const explicitLocalDoc = renderRichOutcomeHtml('![Notes](hive://file?path=%2FUsers%2Fyou%2Fnotes.txt)', esc);
+  assert.ok(!explicitLocalDoc.includes('<img') && explicitLocalDoc.includes("openHiveTarget('hive:///Users/you/notes.txt')"));
   const rawHtmlImg = renderRichOutcomeHtml('<img src="/api/files/9010" alt="Raw shot">\n\nInline <img src="https://example.com/chart.png" alt="Chart"> and <img src="javascript:alert(1)">', esc);
   assert.ok(rawHtmlImg.includes("openLightbox('/api/files/9010','Raw shot')") && rawHtmlImg.includes("openLightbox('https://example.com/chart.png','Chart')") && !rawHtmlImg.includes('javascript:alert(1)\''));
 });
@@ -140,7 +142,7 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
     { id: 401, project: 'alpha-proj', session_title: 'Alpha Sprint', title: 'Review external PR', status: 'needs', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, at: now - 9000, updated: now - 1000 },
     { id: 403, project: '/tmp/alpha', session_title: '', title: 'Fix API retry backoff', status: 'working', agent_role: 'external', agent_name: 'codex:a1', agent_id: 7, has_view: true, at: now - 5000, updated: now - 1500 },
     { id: 404, project: 'alpha-proj', title: 'Approve budget', assignee: 'owner', status: 'open', at: now - 4000, updated: now - 1200 },
-    { id: 402, project: 'beta-proj', title: 'Run nightly checks', status: 'working', agent_role: 'worker', agent_id: 8, at: now - 8000, updated: now - 2000 },
+    { id: 402, project: 'beta-proj', title: 'Run nightly checks', status: 'working', agent_role: 'worker', agent_id: 8, device: 'Cloud VM · hive-vm', at: now - 8000, updated: now - 2000 },
     { id: 405, project: 'beta-proj', title: 'Completed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 7000, updated: now - 3000, reviewed_at: 0 },
     { id: 406, project: 'beta-proj', title: 'Reviewed report', status: 'done', agent_role: 'worker', agent_id: 8, at: now - 6000, updated: now - 4000, reviewed_at: now - 3500 },
   ], life_planner: { mode: 'propose', plan: { items: [{ kind: 'calendar', title: 'Design critique', start: '2026-12-26T15:00:00Z' }] } } };
@@ -157,7 +159,16 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.deepEqual(subs.map(s => s.id), ['s-run', 's-done']);
   const grp = groupProjectTasks(alphaProj.tasks);
   assert.deepEqual([grp.groups.length, grp.agentCount, grp.groups[0].title, grp.groups[0].tasks.map(t => t.id)], [1, 1, 'Alpha Sprint', [401, 403]]);
-  assert.deepEqual([sessionTransferMeta(state.tasks[0]).label, sessionTransferMeta(state.tasks[0]).target, sessionTransferMeta(state.tasks[3]).label, sessionTransferMeta(state.tasks[3]).target], ['Transfer to Hive', 'hive', 'Resume in External Harness', 'external']);
+  assert.deepEqual([sessionTransferMeta(state.tasks[0]).label, sessionTransferMeta(state.tasks[0]).target, sessionTransferMeta(state.tasks[3])], ['Transfer to Hive', 'hive', null]);
+  assert.deepEqual(sessionRuntimeStatus(state.tasks[3], [state.tasks[3], state.tasks[4]]), { label: 'Running in Cloud', location: 'Cloud', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 901, status: 'working', device: 'Cloud VM · hive-vm → Evan Mac' }), { label: 'Running in Cloud + Mac', location: 'Cloud + Mac', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 902, status: 'done', device: 'Cloud VM' }), { label: 'Idle in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 903, status: 'queued', nodes: '["vm"]' }), { label: 'Queued in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 904, status: 'needs' }, [], { vmConnected: true }), { label: 'Waiting in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'waiting' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 905, status: 'needs', needs_is_error: true, device: 'Cloud VM' }), { label: 'Needs attention in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'alert' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 906, status: 'working', device: 'This Mac' }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 907, status: 'working', agent_role: 'external', device: "Evan's MacBook" }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 908, status: 'done', agent_role: 'external' }), { label: 'Idle locally', location: 'Local', isCloud: false, isRunning: false, icon: 'device', tone: 'neutral' });
   const checkNoSubs = html => { const rows = html.match(/<(?:button|div)[^>]*class="[^"]*\bv5-(?:row|srow)\b[^"]*"[^>]*>[\s\S]*?<\/(?:button|div)>/g) || []; assert.ok(rows.length > 0); for (const r of rows) assert.ok(!/<(?:small|p)\b|class="[^"]*(?:subtitle|preview)/.test(r)); };
   const homeHtml = renderCalmRailShellHtml({ state, ui: { route: 'home', doneSched: new Set() }, projects, views, market: [], esc });
   const pExt = renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'alpha-proj' }, projects, views, market: [], esc });
@@ -171,7 +182,7 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('Active tasks') && !homeHtml.includes('Classic layout'));
   assert.ok(pExt.includes('1 agent, 3 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && pExt.includes('Owner tasks') && pExt.includes('Approve budget') && !pExt.includes('·'));
   assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('Subagents (2)') && aExt.includes('Live App') && aExt.includes('Logs') && aExt.includes('Transfer to Hive') && aExt.includes('Rename session') && aExt.includes('Running subagents') && aExt.includes('Live helper') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
-  assert.ok(aSub.includes('‹ Subagents') && aSub.includes('Running checks') && aNat.includes('Resume in External Harness'));
+  assert.ok(aSub.includes('‹ Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('Running in Cloud') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('·') && aExt.includes('Running locally'));
   assert.deepEqual([taskRowDotClass(state.tasks[4]), taskRowDotClass(state.tasks[5]), taskRowDotClass(state.tasks[0]), taskRowDotClass({ status: 'needs', needs_is_error: true })], ['v5-dot good', 'v5-dot', 'v5-dot cobalt', 'v5-dot alert']);
   assert.ok(aNat.includes('class="v5-srow" data-v5-task="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-dot good">') && aNat.includes('class="v5-srow is-read" data-v5-task="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-dot">'));
   assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
@@ -427,4 +438,322 @@ test('renderRichOutcomeHtml renders inline & display LaTeX math to native MathML
   assert.ok(html.includes('class="md-math-block"') && html.includes('<mfrac>') && html.includes('<msqrt>'), 'display $$...$$ block must render fraction and square root');
   assert.ok(html.includes('$15 to $30 (or $5-$10)') && html.includes('<code>$x^2$</code>'), 'currency amounts and inline code must never be parsed as math');
   assert.ok(html.includes('<msup><mi>x</mi><mn>2</mn></msup>'), 'math after currency on same line must still render');
+});
+
+
+test('#3358 Logs view auto-scrolls to latest messages on open and after async fetch, without fighting manual scroll-up', async () => {
+  const listeners = new Map();
+  const makeScrollEl = (cls, id = '') => ({
+    id, scrollTop: 0, scrollHeight: 2400, clientHeight: 500, isConnected: true,
+    classList: { contains: c => c === cls },
+    innerHTML: '',
+  });
+  let agentScroll = makeScrollEl('v5-agent-scroll'), mainEl = makeScrollEl('v5-main', 'v5-main');
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; },
+    set innerHTML(v) {
+      htmlNow = v;
+      agentScroll = makeScrollEl('v5-agent-scroll');
+      mainEl = makeScrollEl('v5-main', 'v5-main');
+    },
+    contains: () => false,
+    querySelector: sel => {
+      if (sel === '.v5-agent-scroll') return htmlNow.includes('v5-agent-scroll') ? agentScroll : null;
+      if (sel === '#v5-main') return mainEl;
+      if (sel === '.v5-shell') return htmlNow.includes('v5-shell') ? {} : null;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location, origRaf = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    body: { classList: { add() {}, remove() {} }, append() {} },
+    activeElement: null,
+    getElementById: id => (id === 'v5-root' ? fakeRoot : null),
+    addEventListener() {},
+    querySelector: () => null,
+  };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  globalThis.requestAnimationFrame = fn => fn();
+  try {
+    let resolveLogs;
+    const tasks = [{ id: 10, agent_id: 1, project: 'demo', title: 'Audit logs', session_title: 'Demo', status: 'working', mode: 'direct', updated: 5000 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now: 5000, projects: [{ slug: 'demo', title: 'Demo', lead_agent_id: 1, lead_task_id: 10 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+    const ctl = createCalmRailV5Controller({
+      api: url => url.includes('session=1') ? new Promise(res => { resolveLogs = res; }) : Promise.resolve({}),
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: rows => rows.map(r => `<div class="msg">${esc(r.text)}</div>`).join(''),
+      renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openAgent('a:1', 10, 'logs');
+    assert.equal(agentScroll.scrollTop, 2400, 'opening Logs tab must jump straight to bottom immediately');
+    resolveLogs({ log: [{ id: 1, who: 'owner', text: 'Oldest' }, { id: 2, who: 'agent', text: 'Latest reply' }], subagents: [] });
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(htmlNow.includes('Latest reply') && agentScroll.scrollTop === 2400, 'completing async log load must stay pinned at latest message');
+    // User scrolls up manually -> subsequent background refresh must respect their scroll position
+    agentScroll.scrollTop = 320;
+    for (const fn of listeners.get('scroll') || []) fn({ target: agentScroll });
+    ctl.render(false);
+    assert.equal(agentScroll.scrollTop, 320, 'manual scroll-up in Logs must not be yanked back to bottom');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.requestAnimationFrame = origRaf;
+  }
+});
+
+
+test('#3359 Task detail overlay patches in place without replacing .v5-task-ov-body or resetting scroll/details', () => {
+  // Verify patch-in-place preserves the scroll container node and open <details> when ticks fire while reading
+  const makeNode = (html = '') => {
+    const dets = [{ open: false }];
+    return {
+      innerHTML: html, outerHTML: html, className: '', scrollTop: 0, scrollHeight: 1600, clientHeight: 400, isConnected: true, dataset: {},
+      classList: { contains: () => false },
+      querySelector: sel => (sel === '.v5-task-ov-inner' ? innerNode : null),
+      querySelectorAll: sel => (sel === 'details' ? dets : []),
+      remove() {}, appendChild() {}, cloneNode() { return makeNode(this.innerHTML); },
+    };
+  };
+  let rootHtml = '', replaceCount = 0;
+  const ovBody = makeNode('<div class="v5-task-ov-inner">v1</div>');
+  const innerNode = makeNode('v1');
+  const ovHead = makeNode('Title');
+  const ovSlot = makeNode('<div id="v5-task-overlay"></div>');
+  const rail = makeNode('rail'), subBar = makeNode('sub'), agScroll = makeNode('scroll'), bgCanvas = makeNode('canvas'), ovComp = makeNode('comp');
+  agScroll.querySelector = sel => (sel === '.v5-canvas' ? bgCanvas : null);
+  const shell = makeNode('shell');
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return rootHtml; },
+    set innerHTML(v) { rootHtml = v; replaceCount += 1; },
+    contains: () => false,
+    querySelector: sel => ({
+      '.v5-shell': rootHtml ? shell : null,
+      '#v5-overlay-slot': rootHtml ? ovSlot : null,
+      '#v5-rail': rootHtml ? rail : null,
+      '.v5-sub-bar': rootHtml ? subBar : null,
+      '.v5-agent-scroll': rootHtml ? agScroll : null,
+      '.v5-agent-scroll .v5-canvas': rootHtml ? bgCanvas : null,
+      '.v5-task-ov-body': rootHtml.includes('v5-task-ov-body') || ovSlot.innerHTML.includes('v5-task-ov-body') ? ovBody : null,
+      '.v5-task-ov-head': ovHead,
+      '.v5-task-ov-inner': innerNode,
+      '.v5-task-modal .v5-composer-dock': ovComp,
+    }[sel] || null),
+    querySelectorAll: () => [],
+    addEventListener() {}, appendChild() {},
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = {
+    body: { classList: { add() {}, remove() {} }, append() {} },
+    activeElement: null,
+    getElementById: id => (id === 'v5-root' ? fakeRoot : null),
+    addEventListener() {},
+    querySelector: () => null,
+    createElement: tag => {
+      if (tag !== 'template') return makeNode();
+      let tplHtml = '';
+      return {
+        get innerHTML() { return tplHtml; },
+        set innerHTML(v) { tplHtml = v; },
+        content: {
+          querySelector: sel => {
+            if (sel === '.v5-shell') return makeNode('shell');
+            if (sel === '#v5-rail') return makeNode('rail-v2');
+            if (sel === '.v5-sub-bar') return makeNode('sub');
+            if (sel === '.v5-agent-scroll') { const n = makeNode('scroll'); n.querySelector = s2 => (s2 === '.v5-canvas' ? makeNode('canvas-v2') : null); return n; }
+            if (sel === '#v5-overlay-slot') return makeNode(tplHtml.includes('v5-task-ov-body') ? '<div class="v5-task-ov-body"></div>' : '');
+            if (sel === '.v5-task-ov-head') return makeNode('Title');
+            if (sel === '.v5-task-ov-body') { const n = makeNode('ov-body'); n.querySelector = s2 => (s2 === '.v5-task-ov-inner' ? makeNode(tplHtml.includes('UPDATED_OUTCOME') ? 'UPDATED_OUTCOME' : 'INITIAL_OUTCOME') : null); return n; }
+            if (sel === '.v5-task-ov-inner') return makeNode(tplHtml.includes('UPDATED_OUTCOME') ? 'UPDATED_OUTCOME' : 'INITIAL_OUTCOME');
+            if (sel === '.v5-task-modal .v5-composer-dock') return makeNode('comp');
+            return null;
+          },
+        },
+      };
+    },
+  };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    let outcomeText = 'INITIAL_OUTCOME';
+    const tasks = [{ id: 101, agent_id: 1, project: 'demo', title: 'Read report', session_title: 'Demo', status: 'done', mode: 'direct', updated: 5000 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now: 5000, projects: [{ slug: 'demo', title: 'Demo', lead_agent_id: 1, lead_task_id: 101 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+    const ctl = createCalmRailV5Controller({
+      api: async () => ({ log: [], subagents: [] }),
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => outcomeText, renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openAgent('a:1', 101, 'tasks');
+    ctl.openTaskOverlay(101);
+    const initialReplaces = replaceCount;
+    ovBody.scrollTop = 580;
+    innerNode.querySelectorAll('details')[0].open = true;
+    // Background state poll updates timestamp & rail -> must NOT replace root.innerHTML or reset scrollTop or close <details>
+    st.now = 99000;
+    outcomeText = 'UPDATED_OUTCOME';
+    ctl.render(false);
+    assert.equal(replaceCount, initialReplaces, 'background render must patch in place without replacing root.innerHTML');
+    assert.equal(ovBody.scrollTop, 580, 'scrollTop on .v5-task-ov-body must remain preserved across live updates');
+    assert.equal(innerNode.querySelectorAll('details')[0].open, true, 'expanded <details> inside task overlay must stay open');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+
+test('#3361 Task composer auto-associates sent messages with active task, renders clickable task chip in Logs, and removes Follow up Cmd+R button', async () => {
+  // 1. taskOutcomeWorkspaceHtml must NOT include Follow up / ⌘R button (keeps Listen ⌘L + unread toggle)
+  const ws = taskOutcomeWorkspaceHtml({
+    inspected: { id: 3220, title: 'Merge split session agents', status: 'done', outcome: 'Merged cleanly.', updated: 9000 },
+    det: { id: 3220, outcome: 'Merged cleanly.', updated: 9000 },
+    now: 9000, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc,
+  });
+  assert.ok(!ws.includes('followUpPanelTask') && !ws.includes('⌘R') && !ws.includes('Ctrl+R') && !ws.includes('Follow up'), 'Follow up ⌘R button must be removed from Task Outcomes');
+  assert.ok(ws.includes('Listen') && ws.includes('⌘L'), 'Listen ⌘L button must remain intact');
+
+  // 2. Task-associated owner message renders clickable ↩ task chip in Logs linking back to task
+  const logHtml = renderOwnerMessagePartsHtml('> Follow up on “Merge split session agents”\n\nCheck this button please', esc, { taskId: 3220 });
+  assert.ok(logHtml.includes('v5-task-assoc-chip') && logHtml.includes('openPanelTask(3220)') && logHtml.includes('↩') && logHtml.includes('Merge split session agents'), 'Owner message in Logs must display clickable task association chip');
+
+  // 3. Task overlay composer has task-scoped placeholder and auto-sends follows_up_task_id + "> Follow up on “...”"
+  const calls = [], listeners = new Map();
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (listeners.get(t) || listeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const tasks = [{ id: 3220, agent_id: 50, project: 'hive', title: 'Merge split session agents', session_title: 'Hive', status: 'done', mode: 'direct', updated: 5000 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now: 5000, projects: [{ slug: 'hive', title: 'Hive', lead_agent_id: 50, lead_task_id: 3220 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body) => { calls.push({ url, body }); return { ok: true, log: [], subagents: [] }; },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '<div>Outcome</div>', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openAgent('a:50', 3220, 'tasks');
+    ctl.openTaskOverlay(3220);
+    assert.ok(htmlNow.includes('Reply about this task…') && htmlNow.includes('data-v5-assoc-task="3220"'), 'Task overlay composer must show task-scoped placeholder');
+    const inp = { value: 'Can we clean up the top bar?' };
+    for (const fn of listeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-session-composer', querySelector: () => inp } });
+    }
+    const msgCall = calls.find(c => c.url === '/api/tasks/3220/message');
+    assert.ok(msgCall, 'Message sent from task overlay must target that task');
+    assert.equal(msgCall.body.follows_up_task_id, 3220);
+    assert.ok(msgCall.body.text.startsWith('> Follow up on “Merge split session agents”\n\nCan we clean up the top bar?'), `Unexpected payload: ${msgCall.body.text}`);
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+
+test('#3383 Persistent offscreen file picker survives background renders, supports Home/Session/Coach photo attachments & HEIC', async () => {
+  const pickerListeners = new Map(), rootListeners = new Map(), appended = [], calls = [];
+  const picker = {
+    id: 'v5-file-picker', type: 'file', multiple: true, isConnected: true, style: {}, value: '', files: [],
+    setAttribute() {},
+    addEventListener(t, fn) { (pickerListeners.get(t) || pickerListeners.set(t, []).get(t)).push(fn); },
+  };
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location, origFR = globalThis.FileReader;
+  globalThis.document = {
+    body: { classList: { add() {}, remove() {} }, append(el) { appended.push(el); } },
+    activeElement: null,
+    getElementById: id => (id === 'v5-root' ? fakeRoot : null),
+    createElement: tag => (tag === 'input' ? picker : { innerHTML: '', content: { querySelector: () => null } }),
+    addEventListener() {}, querySelector: () => null,
+  };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  globalThis.FileReader = class { readAsDataURL() { this.result = 'data:image/heic;base64,QUJD'; this.onload(); } };
+  try {
+    const tasks = [{ id: 10, agent_id: 1, project: 'demo', title: 'Mobile upload', session_title: 'Demo', status: 'working', mode: 'direct', updated: 5000 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now: 5000, projects: [{ slug: 'demo', title: 'Demo', lead_agent_id: 1, lead_task_id: 10 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body) => { calls.push({ url, body }); return url.startsWith('/api/files') ? { path: '/var/lib/hive/files/999-IMG_001.HEIC' } : { id: 99, ok: true, log: [], subagents: [] }; },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    assert.ok(appended.includes(picker) && picker.style.opacity === '0' && !picker.hidden, 'persistent file picker must live on document.body outside #v5-root without hidden/display:none');
+    // Home composer must expose native <label for="v5-file-picker"> attach button
+    ctl.render(true);
+    assert.ok(htmlNow.includes('for="v5-file-picker"') && htmlNow.includes('data-v5-attach="home"'), 'Home composer must expose mobile-safe attach label');
+    // Tap attach on Home -> background render fires while picker is open -> user finishes picking an iPhone HEIC photo -> chip appears & submits cleanly!
+    for (const fn of rootListeners.get('pointerdown') || []) fn({ target: { closest: () => ({ dataset: { v5Attach: 'home' } }) } });
+    ctl.render(true); // simulates 4s tick while iOS PHPicker is open
+    picker.files = [{ name: 'IMG_001.HEIC', type: '', size: 42000 }];
+    for (const fn of pickerListeners.get('change') || []) fn({ target: picker });
+    assert.ok(htmlNow.includes('Image 1') && htmlNow.includes('data-v5-att-target="home"'), 'HEIC photo with empty MIME type must render Image 1 chip after background render');
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-home-composer', querySelector: () => ({ value: '' }) } });
+    }
+    assert.ok(calls.some(c => c.url.startsWith('/api/files?name=IMG_001.HEIC')), 'photo-only submit must upload via /api/files');
+    const sessCall = calls.find(c => c.url === '/api/sessions');
+    assert.ok(sessCall && sessCall.body.prompt.includes('Attachment: /var/lib/hive/files/999-IMG_001.HEIC'), 'uploaded photo path must be attached to new session prompt');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.FileReader = origFR;
+  }
+});
+
+test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle items never inflate Active counts', () => {
+  const tasks = [
+    { id: 1, agent_id: 10, project: '', title: 'Idle General Session', status: 'idle', mode: 'direct', updated: 5000 },
+    { id: 2, agent_id: 11, project: '', title: 'Waiting General Session', status: 'needs', mode: 'direct', updated: 5100 },
+    { id: 3, agent_id: 11, project: '', title: 'Owner Draft Task', status: 'needs', assignee: 'owner', mode: 'checklist', updated: 5200 },
+    { id: 4, agent_id: 12, project: 'alpha', title: 'Running Alpha Work', status: 'working', mode: 'direct', updated: 5300 },
+    { id: 5, agent_id: 12, project: 'alpha', title: 'Queued Alpha Follow-up', status: 'waiting_on', mode: 'checklist', updated: 5250 },
+  ];
+  const st = {
+    now: 6000,
+    projects: [{ slug: 'alpha', title: 'Alpha', lead_agent_id: 12, lead_task_id: 4 }],
+    tasks, approvals: [], apps: [], objects: [], facts: [],
+    always_on_agents: [
+      { id: 'consolidation_manager', name: 'Consolidation Manager', status: 'watching', status_label: 'Watching', last_run_at: 5500, pending_events: 3, open_decisions: 1, summary: '2 dupes merged', history: [{ at: 5500, summary_text: '2 dupes merged', llm_error: '' }] },
+      { id: 'continuous_indexer', name: 'Index My Life (Continuous)', enabled: true, status: 'watching', status_label: 'Watching', active_task_id: 99, last_run_at: 5800, open_gaps: 1, gaps: [{ id: 1, scope: 'email', summary: 'Sync recent inbox', updated: 5700 }], recent_runs: [{ id: 99, title: 'Index My Life — Incremental sync', status: 'done', updated: 5800 }] },
+      { id: 'orchestrator', name: 'Orchestrator', status: 'watching', status_label: 'Watching', last_run_at: 5990, summary: 'Routing ambient requests' },
+    ],
+  };
+  const projects = deriveProjects(st);
+  const gen = projects.find(p => p.slug === '');
+  const alpha = projects.find(p => p.slug === 'alpha');
+  assert.equal(gen.active, 0, 'General with only idle + waiting + owner tasks must have 0 active');
+  assert.equal(gen.waiting, 1, 'General waiting count includes non-owner needs task only');
+  assert.equal(alpha.active, 1, 'Alpha active count excludes waiting_on tasks');
+  const genAgents = deriveProjectAgents(gen.tasks, st.projects);
+  assert.equal(genAgents.filter(a => a.active > 0).length, 0, 'Waiting/idle sessions must not appear active');
+  assert.equal(genAgents.filter(a => a.waiting > 0).length, 1);
+
+  // Sidebar & Home separate Waiting on you from Active tasks and never show "active" for waiting-only General
+  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects, views: [], market: [], esc });
+  assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'General sidebar badge must say 1 waiting, not 2 active');
+  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Active tasks'), 'Home must separate Waiting on you from Active tasks');
+
+  // Always-On list makes all 3 monitors consistently clickable with data-v5-alwayson
+  const aoHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson' }, projects, views: [], market: [], esc });
+  assert.ok(aoHtml.includes('data-v5-alwayson="consolidation_manager"') && aoHtml.includes('data-v5-alwayson="continuous_indexer"') && aoHtml.includes('data-v5-alwayson="orchestrator"'), 'All 3 Always-On agents must use unified clickable full-page triggers');
+
+  // Full-page Always-On detail renders consistently for all 3 monitors
+  for (const [id, marker] of [['consolidation_manager', 'data-v5-run-consolidation'], ['continuous_indexer', 'data-v5-run-index-sync'], ['orchestrator', 'data-v5-orch-refresh']]) {
+    const det = renderCalmRailShellHtml({ state: st, ui: { route: 'alwayson_agent', alwaysOnId: id }, projects, views: [], market: [], orchestratorLogsHtml: '<div>Orch log</div>', esc });
+    assert.ok(det.includes('data-v5-route="alwayson"') && det.includes(marker), `Always-On full page for ${id} must render consistent breadcrumb and controls`);
+  }
 });

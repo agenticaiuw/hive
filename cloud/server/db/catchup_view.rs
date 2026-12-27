@@ -915,8 +915,8 @@ mod tests {
     #[test]
     fn end_tasks_pause_requires_options_persists_outcome_and_legacy_fallback_returns_full_proposal() {
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-        let rid = hive.db.run("insert into requests(text, node, context, status, at) values('Proposal','mac','{}','done',?)", args!(now()));
-        let root_tid = hive.add_task(rid, &json!({"title":"Session root","quote":"Proposal","nodes":["vm"],"mode":"direct"}));
+        let rid = hive.db.run("insert into requests(text, node, context, status, at) values('Review redesign plan, build API, and deploy UI','mac','{}','done',?)", args!(now()));
+        let root_tid = hive.add_task(rid, &json!({"title":"Session root","quote":"Review redesign plan, build API, and deploy UI","nodes":["vm"],"mode":"direct"}));
         let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(root_tid, now(), now()));
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root_tid));
         let add_t = |title: &str| serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":title,"quote":title}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();

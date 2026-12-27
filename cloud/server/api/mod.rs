@@ -11,16 +11,18 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub use crate::tools;
+mod assets;
+mod devices;
 mod file_preview;
 pub(crate) mod session_sync;
 mod state;
+pub(crate) use assets::wrap_live_dashboard_url;
+pub(crate) use devices::task_device_label;
+use assets::focus_page_code;
 #[cfg(test)] use state::subagent_tail_activity;
 use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
 
-const DASHBOARD: &str = include_str!("../../../product-design/web/index.html");
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
-const ICON: &[u8] = include_bytes!("../../../product-design/icon.png");
-const MANIFEST: &str = r##"{"name":"Hive","short_name":"Hive","start_url":"./","display":"standalone","background_color":"#14110f","theme_color":"#14110f","icons":[{"src":"icon.png","sizes":"180x180","type":"image/png"}]}"##;
 
 fn s(v: &Value) -> String { v.as_str().map(String::from).unwrap_or_default() }
 pub fn hash(t: &str) -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() }
@@ -109,7 +111,7 @@ fn phone_pairing(hive: &Arc<Hive>) -> Result<(String, String), Res> {
     hive.start_phone();
     Ok((url, key))
 }
-pub(super) fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(code, &e) } }
+pub(super) fn ok_or(r: Result<Value, String>, code: u16) -> Res { match r { Ok(v) => Res::json(&v), Err(e) => Res::err(if e.starts_with("Fenced ") { 409 } else { code }, &e) } }
 
 fn audit_folder(hive: &Hive, folder: &str, project: &str) -> Option<String> {
     let f = folder.trim();
@@ -285,37 +287,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         return Res::err(403, "Forbidden origin or host header (DNS rebinding / CSRF blocked).");
     }
     let m = req.method.as_str();
-    let cached_asset = |ctype: &str, bytes: &[u8], cc: &str| -> Res {
-        let h = bytes.iter().fold(0xcbf29ce484222325u64, |a, &b| (a ^ b as u64).wrapping_mul(0x100000001b3));
-        let etag = format!("\"s-{h:016x}\"");
-        if req.headers.get("if-none-match").is_some_and(|v| v.trim() == etag) {
-            return Res::new(304, ctype, "").header("ETag", &etag).header("Cache-Control", cc);
-        }
-        Res::new(200, ctype, bytes).header("ETag", &etag).header("Cache-Control", cc)
-    };
+    if let Some(res) = assets::serve(&req, m, &parts) { return res; }
     match (m, parts.as_slice()) {
-        ("GET", [""]) => return cached_asset("text/html; charset=utf-8", DASHBOARD.as_bytes(), "no-cache"),
-        ("GET", ["inter.woff2"]) => {
-            return cached_asset("font/woff2", include_bytes!("../../../product-design/inter.woff2").as_slice(), "public, max-age=604800")
-                .header("Access-Control-Allow-Origin", "*")
-        }
-        ("GET", ["chat.js"]) => {
-            return cached_asset("text/javascript", include_str!("../../../product-design/web/chat.js").as_bytes(), "no-cache")
-        }
-        ("GET", ["panels.js"]) => {
-            return cached_asset("text/javascript", include_str!("../../../product-design/web/panels.js").as_bytes(), "no-cache")
-        }
-        ("GET", ["app.css"]) => {
-            return cached_asset("text/css; charset=utf-8", include_str!("../../../product-design/web/app.css").as_bytes(), "no-cache")
-        }
-        ("GET", ["calm-rail-v5.js"]) => {
-            return cached_asset("text/javascript", include_str!("../../../product-design/web/calm-rail-v5.js").as_bytes(), "no-cache")
-        }
-        ("GET", ["calm-rail-v5.css"]) => {
-            return cached_asset("text/css; charset=utf-8", include_str!("../../../product-design/web/calm-rail-v5.css").as_bytes(), "no-cache")
-        }
-        ("GET", ["icon.png"] | ["favicon.ico"]) => return cached_asset("image/png", ICON, "public, max-age=86400"),
-        ("GET", ["manifest.json"]) => return cached_asset("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
         ("OPTIONS", _) => {
             let mut r = Res::new(204, "text/plain", "");
             if let Some(o) = req.headers.get("origin").filter(|o| {
@@ -372,7 +345,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["mcp", t]) => {
             return match hive.mcp(t, &req.json()) {
-                Err(e) => Res::err(404, &e),
+                Err(e) => Res::err(if e.starts_with("Fenced ") { 409 } else { 404 }, &e),
                 Ok(Some(v)) => Res::json(&v),
                 Ok(None) => Res::new(202, "application/json", ""),
             }
@@ -433,6 +406,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let site = crate::db::memory::normalize_host(&if s(&c["site"]).is_empty() { s(&c["url"]) } else { s(&c["site"]) });
             let req_rules = |n: String| ops::rules_for(hive, &[n], &site, &s(&c["app"]), &s(&c["folder"]), &s(&c["project"]));
             if !agent.trim().is_empty() {
+                if let Err(e) = hive.fence_external_session(&agent) { return Res::err(409, &e); }
                 let reply = "Staying in source session; use handoff with relevant context only if you need Hive's orchestrator or another device.";
                 let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external',?)", args!(now(), node.clone(), agent, text, c.clone(), reply));
                 return Res::json(&json!({"id":rid,"status":"external","reply":reply,"tasks":[],"rules":req_rules(node)}));
@@ -724,6 +698,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "end"]) => {
             let tid = id(2);
             let mut payload = b.clone();
+            if payload["manual"] != true {
+                if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
+            }
             if payload["done"] != true {
                 let task_aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
                 let has_pending_apr = ops::has_pending_approval(hive, task_aid, tid);
@@ -812,7 +789,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET" | "POST", ["api", "tasks", _, "state"]) => ok_or(ops::task_state(hive, id(2), if m == "GET" { &Value::Null } else { &b }).map(|st| json!({"state":st})), 404),
         ("GET", ["api", "tasks", _, "context"]) => task_context(hive, id(2), req.q("q"), req.q("limit").parse().unwrap_or(8)),
         ("POST", ["api", "tasks", _, "publish-addon"]) => ok_or(ops::publish_sanitized_workspace(hive, id(2), &s(&b["title"]), &s(&b["description"])), 400),
-        ("POST", ["api", "tasks", _, "use_interface"]) => ok_or(ops::use_interface(hive, id(2), &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400),
+        ("POST", ["api", "tasks", _, "use_interface"]) => {
+            let tid = id(2);
+            if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
+            ok_or(ops::use_interface(hive, tid, &s(&b["slug"]), &b["state"]).map(|m| json!({"ok":true,"message":m})), 400)
+        }
         // The agent's own page (plus automatic Session Summary / Decision Panel), locked down to Hive's files, font, and task state.
         ("GET", ["api", "tasks", _, "view"]) => match hive.db.get("select id, title, status, outcome, progress, why, need, coalesce(needs_is_error,0) as needs_is_error, project, agent_id, request_id, at, updated, view_html, view_state, coalesce(view_rev,0) as view_rev from tasks where id=?", args!(id(2))) {
             Some(r) if !s(&r["view_html"]).trim().is_empty() || (s(&r["status"]) == "needs" && !ops::is_needs_error_row(&r)) => {
@@ -833,6 +814,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
         ("PUT" | "POST", ["api", "tasks", _, "view"]) => {
+            let tid = id(2);
+            if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
             let live_url = s(&b["url"]);
             let raw_html = s(&b["html"]);
             let (html_out, enforce) = if !live_url.trim().is_empty() {
@@ -843,7 +826,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             } else {
                 (raw_html, b["enforce"].as_bool().unwrap_or(false))
             };
-            ok_or(ops::set_task_view_checked(hive, id(2), &html_out, &b["state"], enforce).map(|m| json!({"ok":true,"message":m})), 400)
+            ok_or(ops::set_task_view_checked(hive, tid, &html_out, &b["state"], enforce).map(|m| json!({"ok":true,"message":m})), 400)
         }
         ("GET", ["api", "ui", "kit-guide"]) => Res::json(&json!({"guide": ops::KIT_GUIDE})),
         ("GET", ["api", "sessions"]) => {
@@ -1355,7 +1338,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if hint > 0 { hive.note_device_task_hint(&s(&b["session"]), &s(&b["tool"]), hint); }
             match hive.call_device_tool(&s(&b["tool"]), &b["args"], &s(&b["session"])) {
                 Ok((text, images)) => Res::json(&json!({"ok": true, "text": text, "images": images})),
-                Err(e) => Res::err(400, &e),
+                Err(e) => Res::err(if e.starts_with("Fenced ") { 409 } else { 400 }, &e),
             }
         }
         ("POST", ["api", "reinstall"]) => match ops::reinstall(hive, Actor::owner(), b["pull"].as_bool().unwrap_or(true)) {
@@ -1372,70 +1355,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::err(404, "no such route")
         }
     }
-}
-
-pub(crate) fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
-    let ok = raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://localhost:");
-    if !ok || raw_url.contains('"') || raw_url.contains('<') || raw_url.contains('\'') || raw_url.contains('\n') {
-        return Err("Live Workspace url must be a safe localhost URL (http://127.0.0.1:<port> or http://localhost:<port>).".into());
-    }
-    let has_plan = !plan_html.trim().is_empty();
-    let label = raw_url.trim_start_matches("http://");
-    let tabs = if has_plan { format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>") } else { format!("<span class=\"lbl\">Live App · {label}</span>") };
-    let plan_div = if has_plan { format!("<div id=\"lp-plan\" hidden>{plan_html}</div>") } else { String::new() };
-    Ok(format!(
-        "<style>body{{margin:0!important;padding:0!important;overflow:hidden}}.lp-bar{{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 42px);min-height:540px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<button type=\"button\" class=\"end\" id=\"lp-rel\">Reload</button><a href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\" allow=\"microphone; camera; clipboard-read; clipboard-write; fullscreen; display-capture\" allowfullscreen></iframe>{plan_div}<script>document.getElementById('lp-rel').onclick=()=>{{const f=document.getElementById('lp-live');if(f)f.src=f.src;}};document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
-    ))
-}
-
-fn focus_page_code(site: &str, secs: i64, custom_css: &str) -> (String, String) {
-    let site_js = serde_json::to_string(&site).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c");
-    let js = format!(
-        "(() => {{ if (sessionStorage.getItem('hive_focus_ok')) return; const site={site_js}; const d=document.createElement('div'); d.style='position:fixed;inset:0;z-index:2147483647;background:#14110f;color:#f6f1e6;display:grid;place-items:center;font:500 18px/1.5 -apple-system,sans-serif;text-align:center;padding:24px'; let n={secs}; const b=document.createElement('button'); b.disabled=true; b.style='margin-top:16px;padding:10px 18px;border-radius:99px;border:1px solid #48413a;background:#1c1916;color:#f6f1e6;font:600 14px -apple-system,sans-serif;cursor:pointer'; const t=document.createElement('div'); const wrap=document.createElement('div'); wrap.append(t,b); d.append(wrap); document.documentElement.append(d); const tick=()=>{{ t.textContent=n>0?`Take a breath (${{n}}s) — still want to open ${{site}}?`:`Still want to open ${{site}}?`; b.textContent=n>0?`Wait ${{n}}s`:'Continue intentionally'; b.disabled=n>0; if(n-->0) setTimeout(tick,1000); }}; b.onclick=()=>{{ sessionStorage.setItem('hive_focus_ok','1'); d.remove(); }}; tick(); }})();"
-    );
-    (custom_css.trim().into(), js)
-}
-
-fn server_host_label() -> String {
-    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HOST.get_or_init(|| {
-        let raw = std::process::Command::new("hostname").output().ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().split('.').next().unwrap_or("").to_string())
-            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
-            .unwrap_or_default();
-        if cfg!(target_os = "linux") {
-            if raw.is_empty() { "Cloud VM".into() } else { format!("Cloud VM · {raw}") }
-        } else if cfg!(target_os = "macos") {
-            if raw.is_empty() { "This Mac".into() } else { raw }
-        } else if cfg!(windows) {
-            if raw.is_empty() { "This PC".into() } else { raw }
-        } else if raw.is_empty() { "Hive Server".into() } else { raw }
-    }).clone()
-}
-
-pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
-    let kinds = crate::hive::list(&task["nodes"]);
-    let dev_name = |kind: &str| -> String {
-        nodes.iter().find(|n| s(&n["kind"]).eq_ignore_ascii_case(kind))
-            .map(|n| s(&n["name"])).filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| match kind { "mac" => "Mac", "windows" => "Windows", "phone" | "android" => "Phone", "browser" => "Browser", _ => kind }.into())
-    };
-    let is_ext = s(&task["mode"]) == "external" || s(&task["agent_role"]) == "external";
-    if is_ext {
-        for k in ["mac", "windows", "phone", "android"] {
-            if kinds.iter().any(|n| n == k) { return dev_name(k); }
-        }
-        return nodes.iter().find(|n| matches!(s(&n["kind"]).as_str(), "mac" | "windows"))
-            .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "Local device".into());
-    }
-    let srv = server_host_label();
-    if cfg!(target_os = "linux") {
-        for k in ["mac", "windows"] {
-            if kinds.iter().any(|n| n == k) { return format!("{srv} → {}", dev_name(k)); }
-        }
-    }
-    srv
 }
 
 fn safe_ctx_row(v: &Value) -> bool {

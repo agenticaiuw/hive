@@ -124,6 +124,9 @@ fn parse_target(raw: &str) -> Result<ParsedTarget, String> {
         if rest.len() >= 10 && rest[..9].eq_ignore_ascii_case("localhost") && rest.as_bytes()[9] == b'/' {
             rest = &rest[9..];
         }
+        if let Some((before, _)) = rest.split_once('?') {
+            rest = before;
+        }
         work = percent_decode(rest);
         if work.starts_with('/') && is_windows_drive_path(&work[1..]) {
             work = work[1..].to_string();
@@ -835,6 +838,29 @@ mod tests {
         assert_eq!(j["kind"], "markdown");
         assert_eq!(j["name"], "notes.md");
         assert_eq!(j["content"], "# From Mac\n");
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn preview_raw_serves_file_uri_work_png_cleanly() {
+        let (hive, state) = test_hive("work-png");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let work_dir = state.join("work").join("3446-session");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01";
+        let png_path = work_dir.join("render preview.png");
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let file_uri = format!("file://{}?v=1", png_path.to_string_lossy().replace(' ', "%20"));
+
+        let res = api_handle(
+            &hive,
+            make_req("/api/file-preview", &[("path", &file_uri), ("raw", "1")], &[("authorization", &auth)]),
+        );
+        assert_eq!(res.status, 200);
+        assert_eq!(res.ctype, "image/png");
+        assert!(res.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "inline; filename=\"render preview.png\""));
+        assert_eq!(res.body, png_bytes);
 
         std::fs::remove_dir_all(state).ok();
     }

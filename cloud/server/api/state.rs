@@ -477,7 +477,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
             if m["quote"].is_null() { m["quote"] = json!(title.clone()); }
             if let Err(e) = check_owner_punt(&m, &title, &s(&m["quote"])) { return Res::err(400, &e); }
             push_txt(&title, &s(&m["quote"]));
-            let tid = match hive.try_add_task(req_id, &m) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
+            let tid = match hive.try_add_task_with_batch(req_id, &m, &ids) { Ok(id) => id, Err(e) => return Res::err(if e.starts_with("Fenced ") { 409 } else { 400 }, &e) };
             ops::sync_external_folder(hive, tid, req_id); ids.push(tid); created.push(json!({"id": tid, "title": title}));
         }
         if ids.is_empty() { return Res::err(400, "Give at least one task with a title."); }
@@ -497,6 +497,7 @@ pub(super) fn handle_post_tasks(hive: &Arc<Hive>, b: &Value) -> Res {
 }
 
 pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
+    if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
     let Some(row) = hive.db.get("select agent_id, status, coalesce(outcome,'') as outcome, coalesce(progress,'') as progress from tasks where id=?", args!(tid)) else { return Res::err(404, "No such task."); };
     let (aid, cur_st, is_settled, has_out, cur_prog, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), matches!(s(&row["status"]).as_str(), "done" | "needs" | "dropped"), !s(&row["outcome"]).trim().is_empty(), s(&row["progress"]), now());
     let (who, txt, prog, mut new_prog, mut reopen_sub) = (if s(&b["who"]).is_empty() { "agent".into() } else { s(&b["who"]) }, s(&b["text"]), s(&b["progress"]), None::<String>, false);
@@ -529,6 +530,9 @@ pub(super) fn handle_task_progress(hive: &Hive, tid: i64, b: &Value) -> Res {
 }
 
 pub(super) fn handle_start_task(hive: &Hive, tid: i64, b: &Value) -> Res {
+    if hive.db.get("select coalesce(assignee,'agent') as a from tasks where id=?", args!(tid)).is_some_and(|r| s(&r["a"]) != "owner") {
+        if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
+    }
     match crate::db::catchup_view::start_tasks_batch(hive, &json!({"task": tid, "estimated_mins": b["estimated_mins"].as_i64().unwrap_or(0).clamp(0, 10_080)})) {
         Ok(v) => {
             let item = &v["started"][0];

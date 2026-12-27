@@ -1,0 +1,336 @@
+//! One-way-door classification, UI element cache and direct-exec approval helpers for tool calls.
+use super::Hive;
+use crate::{args, ops};
+use hive_protocol::{short, str_val as s};
+use serde_json::Value;
+use std::collections::{HashMap};
+use std::sync::Arc;
+
+impl Hive {
+    pub(super) fn classify_one_way_door(name: &str, a: &Value) -> Option<(&'static str, String)> {
+        if name == "type_password" && s(&a["kind"]).trim().eq_ignore_ascii_case("card") {
+            let site = s(&a["site"]);
+            return Some(("payment_card", format!("Enter saved payment card for {}. This shares payment information.", if site.is_empty() { "the current site" } else { &site })));
+        }
+        if name == "mac_input" && s(&a["action"]).trim() == "authenticate" {
+            let app = s(&a["app"]);
+            let dest = if app.is_empty() { "this macOS auth prompt".into() } else { app };
+            return Some((
+                "mac_authenticate",
+                format!("Enter your saved Mac admin password into {dest} (clicks 'Use Password...' if Touch ID is shown)."),
+            ));
+        }
+        if name == "mac_apple" && matches!(s(&a["action"]).trim(), "delete_reminder" | "delete_event") {
+            let act = s(&a["action"]);
+            let kind = act.trim().trim_start_matches("delete_");
+            let what = { let t = s(&a["title"]); if !t.is_empty() { format!(" '{t}'") } else { String::new() } };
+            return Some(("delete_apple", format!("Delete Apple {kind}{what} from your synced devices.")));
+        }
+        if matches!(name, "mac_shell" | "windows_shell" | "vm_shell") {
+            let cmd = s(&a["command"]);
+            let where_lbl = match name { "mac_shell" => "Run on Mac", "windows_shell" => "Run on Windows", _ => "Run on VM" };
+            let rm_targets = hive_protocol::rules::destructive_rm_targets(&cmd);
+            let push = hive_protocol::rules::git_push_target(&cmd);
+            let (drop_table, drop_db) = hive_protocol::rules::has_sql_drop(&cmd);
+            let mut effects = Vec::new();
+            if !rm_targets.is_empty() {
+                effects.push(format!("Delete {} permanently (bypasses Trash).", short(&rm_targets.join(", "), 90)));
+            }
+            if push.as_ref().is_some_and(|(force, _)| *force) {
+                effects.push("Force-push Git changes. This can overwrite remote history.".into());
+            }
+            if drop_table {
+                effects.push("Drop a database table. This deletes its records.".into());
+            }
+            if drop_db {
+                effects.push("Drop a database. This deletes all its tables and records.".into());
+            }
+            if let Some(why) = hive_protocol::rules::is_hive_restart_shell(&cmd) {
+                if effects.is_empty() {
+                    return Some(("restart_hive", format!("{where_lbl}: {why}.")));
+                }
+                effects.push(format!("{why}."));
+            } else if let Some(why) = hive_protocol::rules::is_one_way_shell(&cmd) {
+                if why.starts_with("outbound email/message") && effects.is_empty() {
+                    return Some(("outbound_message", format!("{where_lbl}: {why}.")));
+                }
+                effects.push(format!("{why}."));
+            }
+            if !effects.is_empty() {
+                return Some(("destructive_shell", format!("{where_lbl}: {}", effects.join(" "))));
+            }
+            if let Some((false, target)) = push {
+                let dest = if target.is_empty() { String::new() } else { format!(" ({target})") };
+                return Some(("git_push", format!("{where_lbl}: Push Git commits to remote{dest}. Remote branches, CI, and collaborators will see them.")));
+            }
+        }
+        if name == "browser_js" {
+            if let Some(summary) = hive_protocol::rules::classify_browser_js_publish(&s(&a["code"]), &s(&a["target_url"])) {
+                return Some(("publish_action", summary));
+            }
+        }
+        if matches!(name, "send_email" | "reply_or_forward_email" | "schedule_email" | "phone_send_sms") || name.ends_with("_send_message") {
+            return Some(("outbound_message", hive_protocol::rules::format_outbound_tool_summary(name, a)));
+        }
+        if name == "ui" && s(&a["action"]).trim() == "install_addon" {
+            return Some(("install_addon", format!("Install the Hive add-on '{}'. This adds external code to Hive.", s(&a["slug"]))));
+        }
+        if name == "ui" && s(&a["action"]).trim() == "publish_addon" {
+            return Some(("publish_addon", format!("Publish Hive add-on '{}' to Marketplace (PII-scrubbed bundle).", s(&a["slug"]))));
+        }
+        if name == "rename_session" {
+            let next = hive_protocol::short(s(&a["title"]).trim(), 90);
+            if !next.is_empty() {
+                return Some(("rename_session", format!("Rename session to \"{next}\"")));
+            }
+        }
+        if a["one_way_door"] == true {
+            let note = s(&a["approval_summary"]).trim().to_string();
+            return Some(("one_way_door", if note.is_empty() { format!("Run {name}. The agent flagged this action as irreversible.") } else { note }));
+        }
+        None
+    }
+    pub(super) fn cache_ui_elements(&self, name: &str, a: &Value, output: &str) {
+        if name == "browser_read" {
+            let tab = a["tab"].as_i64().unwrap_or(0);
+            if tab <= 0 { return; }
+            let url = output.lines().nth(1).map(str::trim).filter(|l| l.starts_with("http")).unwrap_or("").to_string();
+            let mut map = HashMap::new();
+            let mut body_lines: Vec<&str> = Vec::new();
+            let mut in_els = false;
+            for (idx, line) in output.lines().enumerate() {
+                if line.trim() == "Elements:" { in_els = true; continue; }
+                if !in_els {
+                    if idx >= 2 {
+                        let t = line.trim();
+                        if !t.is_empty() && body_lines.len() < 40 { body_lines.push(t); }
+                    }
+                    continue;
+                }
+                if let Some((i, role, label)) = Self::parse_indexed_ui_line(line) {
+                    map.insert(i, (role, label));
+                }
+            }
+            let excerpt = short(&body_lines.join("\n"), 1200);
+            let key = format!("browser:{}:{tab}", s(&a["browser"]).trim());
+            let mut g = self.ui_elements.lock().unwrap();
+            if g.len() > 64 { g.clear(); }
+            g.insert(key, (url, excerpt, map));
+        } else if name == "browser_type" {
+            let (tab, el_i, text) = (a["tab"].as_i64().unwrap_or(0), a["i"].as_i64().unwrap_or(0), s(&a["text"]));
+            if tab <= 0 || el_i <= 0 || text.trim().is_empty() { return; }
+            let br = s(&a["browser"]).trim().to_string();
+            let mut g = self.ui_elements.lock().unwrap();
+            let bkey = format!("browser:{br}:{tab}");
+            let lbl = g.get(&bkey).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                .and_then(|(_, _, els)| els.get(&el_i)).map(|(_, l)| l.clone()).unwrap_or_default();
+            let low = lbl.to_ascii_lowercase();
+            if ["password", "passcode", "secret", "cvv", "card number", "ssn"].iter().any(|k| low.contains(k)) { return; }
+            let tkey = format!("typed:{br}:{tab}");
+            g.entry(tkey).or_insert_with(|| (String::new(), String::new(), HashMap::new())).2.insert(el_i, (lbl, short(text.trim(), 4000)));
+        } else if name == "mac_input" && s(&a["action"]).trim() == "read" {
+            let app = s(&a["app"]).trim().to_string();
+            if app.is_empty() { return; }
+            let ctx = output.lines().next().map(str::trim).unwrap_or(&app).to_string();
+            let mut map = HashMap::new();
+            let mut text_lines: Vec<String> = Vec::new();
+            for line in output.lines().skip(1) {
+                if let Some((i, role, label)) = Self::parse_indexed_ui_line(line) {
+                    if matches!(role.as_str(), "textArea" | "textField" | "staticText") && label.len() >= 12 && text_lines.len() < 12 {
+                        text_lines.push(label.clone());
+                    }
+                    map.insert(i, (role, label));
+                }
+            }
+            let excerpt = short(&text_lines.join("\n"), 1200);
+            let key = format!("mac:{}", app.to_ascii_lowercase());
+            let mut g = self.ui_elements.lock().unwrap();
+            if g.len() > 64 { g.clear(); }
+            g.insert(key, (ctx, excerpt, map));
+        }
+    }
+    fn parse_indexed_ui_line(line: &str) -> Option<(i64, String, String)> {
+        let rest = line.trim().strip_prefix('[')?;
+        let close = rest.find(']')?;
+        let idx: i64 = rest[..close].trim().parse().ok()?;
+        let after = rest[close + 1..].trim();
+        let sp = after.find(' ')?;
+        let role = after[..sp].trim().to_string();
+        let rem = after[sp + 1..].trim();
+        let q_start = rem.find('"')?;
+        let q_rest = &rem[q_start + 1..];
+        let mut label = String::new();
+        let mut esc = false;
+        for ch in q_rest.chars() {
+            if esc { label.push(ch); esc = false; continue; }
+            if ch == '\\' { esc = true; continue; }
+            if ch == '"' { break; }
+            label.push(ch);
+        }
+        if label.is_empty() { return None; }
+        Some((idx, role, label))
+    }
+    fn browser_target_app(&self, a: &Value) -> String {
+        let bid = s(&a["browser"]).trim().to_string();
+        let row = if !bid.is_empty() {
+            self.db.get("select coalesce(nullif(display_name,''), name) as n from nodes where id=?", args!(bid))
+        } else {
+            self.db.get("select coalesce(nullif(display_name,''), name) as n from nodes where kind='browser' order by seen desc limit 1", &[])
+        };
+        let name = row.map(|r| s(&r["n"]).trim().to_string()).unwrap_or_default();
+        if name.is_empty() { "Browser".into() } else { name }
+    }
+    fn typed_fields_for_tab(&self, browser: &str, tab: i64) -> Vec<(String, String)> {
+        if tab <= 0 { return vec![]; }
+        let g = self.ui_elements.lock().unwrap();
+        let tkey = format!("typed:{}:{tab}", browser.trim());
+        g.get(&tkey).or_else(|| g.iter().find(|(k, _)| k.starts_with("typed:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+            .map(|(_, _, m)| { let mut kv: Vec<(i64, &(String, String))> = m.iter().map(|(&i, v)| (i, v)).collect(); kv.sort_by_key(|(i, _)| *i); kv.into_iter().map(|(_, v)| v.clone()).collect() })
+            .unwrap_or_default()
+    }
+    pub(super) fn classify_one_way_door_with_ctx(&self, name: &str, a: &Value) -> Option<(&'static str, String, String, String, String, String)> {
+        if name == "browser_js" {
+            let (tab, br) = (a["tab"].as_i64().unwrap_or(0), s(&a["browser"]));
+            let (url, excerpt) = if tab > 0 {
+                let g = self.ui_elements.lock().unwrap();
+                let key = format!("browser:{}:{tab}", br.trim());
+                g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                    .map(|(u, ex, _)| (u.clone(), ex.clone())).unwrap_or_else(|| (s(&a["target_url"]), String::new()))
+            } else { (s(&a["target_url"]), String::new()) };
+            let typed = self.typed_fields_for_tab(&br, tab);
+            if let Some((summary, preview)) = hive_protocol::rules::format_browser_approval(Some(&s(&a["code"])), "", "", &url, &excerpt, &typed, &s(&a["preview"])) {
+                return Some(("publish_action", summary, self.browser_target_app(a), url, preview, s(&a["preview_html"])));
+            }
+        }
+        if let Some((act, summary)) = Self::classify_one_way_door(name, a) {
+            let mut summary = summary;
+            let mut preview = s(&a["preview"]).trim().to_string();
+            let preview_html = s(&a["preview_html"]);
+            let mut target_app = s(&a["target_app"]);
+            let mut target_url = s(&a["target_url"]);
+            if name == "rename_session" {
+                let target_tid = a["task"].as_i64().unwrap_or(0);
+                let old = if target_tid > 0 {
+                    self.db.get("select title from tasks where id=?", args!(target_tid)).map(|r| s(&r["title"])).unwrap_or_default()
+                } else { String::new() };
+                let next = hive_protocol::short(s(&a["title"]).trim(), 90);
+                let reason = s(&a["reason"]).trim().to_string();
+                if !old.is_empty() {
+                    summary = format!("Rename session: \"{old}\" → \"{next}\"");
+                }
+                if preview.is_empty() {
+                    let mut lines = Vec::new();
+                    if !old.is_empty() { lines.push(format!("Previous name: {old}")); }
+                    lines.push(format!("New name: {next}"));
+                    if !reason.is_empty() { lines.push(format!("Reason: {reason}")); }
+                    preview = lines.join("\n");
+                }
+            }
+            if preview.is_empty() && act == "install_addon" {
+                preview = format!("Install Marketplace add-on: {} (SHA-256 verified).", s(&a["slug"]));
+            }
+            if act == "publish_addon" {
+                match ops::publish_addon_preview(self, &s(&a["slug"])) {
+                    Ok((p, app, url)) => {
+                        if preview.is_empty() { preview = p; }
+                        if target_app.trim().is_empty() { target_app = app; }
+                        if target_url.trim().is_empty() { target_url = url; }
+                    }
+                    Err(e) => {
+                        if preview.is_empty() { preview = format!("Publish Marketplace add-on '{}': {e}", s(&a["slug"])); }
+                    }
+                }
+            }
+            if preview.is_empty() && matches!(act, "outbound_message" | "publish_action") {
+                let parts: Vec<String> = [
+                    ("To", s(&a["to"])),
+                    ("Cc", s(&a["cc"])),
+                    ("Subject", s(&a["subject"])),
+                    ("Body", { let b = s(&a["body"]); if b.is_empty() { s(&a["text"]) } else { b } }),
+                ].into_iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("{k}: {}", v.trim())).collect();
+                if !parts.is_empty() { preview = short(&parts.join("\n"), 6000); }
+            }
+            return Some((act, summary, target_app, target_url, preview, preview_html));
+        }
+        if name == "browser_click" {
+            let (tab, el_i, br) = (a["tab"].as_i64().unwrap_or(0), a["i"].as_i64().unwrap_or(0), s(&a["browser"]));
+            if tab > 0 && el_i > 0 {
+                let found = {
+                    let g = self.ui_elements.lock().unwrap();
+                    let key = format!("browser:{}:{tab}", br.trim());
+                    g.get(&key).or_else(|| g.iter().find(|(k, _)| k.starts_with("browser:") && k.ends_with(&format!(":{tab}"))).map(|(_, v)| v))
+                        .and_then(|(url, excerpt, els)| els.get(&el_i).map(|(role, label)| (url.clone(), excerpt.clone(), role.clone(), label.clone())))
+                };
+                if let Some((url, excerpt, role, label)) = found {
+                    let typed = self.typed_fields_for_tab(&br, tab);
+                    if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, &label, &role, &url, &excerpt, &typed, &s(&a["preview"])) {
+                        return Some(("publish_action", summary, self.browser_target_app(a), url, detail, s(&a["preview_html"])));
+                    }
+                }
+            }
+        }
+        if name == "mac_input" && s(&a["action"]).trim() == "press" {
+            let (app, el_i) = (s(&a["app"]).trim().to_string(), a["index"].as_i64().or_else(|| a["i"].as_i64()).unwrap_or(-1));
+            if !app.is_empty() && el_i >= 0 {
+                let g = self.ui_elements.lock().unwrap();
+                if let Some((ctx, excerpt, els)) = g.get(&format!("mac:{}", app.to_ascii_lowercase())) {
+                    if let Some((role, label)) = els.get(&el_i) {
+                        if let Some((summary, detail)) = hive_protocol::rules::format_browser_approval(None, label, role, ctx, excerpt, &[], &s(&a["preview"])) {
+                            return Some(("publish_action", summary, app, String::new(), detail, s(&a["preview_html"])));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub(crate) fn is_direct_exec_tool(tool: &str) -> bool {
+        matches!(
+            tool,
+            "mac_shell"
+                | "windows_shell"
+                | "mac_apple"
+                | "mac_input"
+                | "browser_click"
+                | "browser_js"
+                | "ui"
+                | "rename_session"
+                | "send_email"
+                | "reply_or_forward_email"
+                | "schedule_email"
+                | "phone_send_sms"
+        ) || tool.ends_with("_send_message")
+    }
+    pub(crate) fn clean_one_way_args(a: &Value) -> Value {
+        let mut clean = a.clone();
+        if let Some(m) = clean.as_object_mut() {
+            m.remove("approval_id");
+            m.remove("confirmed");
+        }
+        clean
+    }
+    pub(crate) fn one_way_hash(name: &str, a: &Value) -> String {
+        let clean = Self::clean_one_way_args(a);
+        crate::api::hash(&format!("{name}:{clean}"))
+    }
+    pub(crate) fn exec_direct_approval(self: &Arc<Self>, id: &str, task: i64, agent: i64, tool: &str, args: &Value, summary: &str, silent: bool, comment: &str) {
+        let (ok, output) = match self.tool_dispatch(tool, args, agent, task, false) {
+            Ok(v) if !v["error"].is_null() => (false, s(&v["error"])),
+            Ok(v) => (true, if v.is_string() { s(&v) } else if !s(&v["text"]).is_empty() { s(&v["text"]) } else { v.to_string() }),
+            Err(e) => (false, e),
+        };
+        let snippet = short(output.trim(), 1200);
+        let line = if ok {
+            if snippet.is_empty() { format!("Direct approval completed [{id}]: {summary}") } else { format!("Direct approval completed [{id}]: {summary}\n{snippet}") }
+        } else { format!("Direct approval failed [{id}]: {summary}\n{snippet}") };
+        self.log(agent, task, 0, "hive", &line);
+        self.bump();
+        if ok && silent && comment.is_empty() { return; }
+        if task > 0 || agent > 0 {
+            let extra = if comment.is_empty() { String::new() } else { format!(" Owner note: {comment}") };
+            let note = if ok { format!("Owner APPROVED approval {id} ({tool}) and Hive already executed it directly: {}.{} Do not re-run this action; verify and continue.", short(&snippet, 600), extra) }
+            else { format!("Owner APPROVED approval {id} ({tool}) and Hive ran it directly, but it failed: {}.{}", short(&snippet, 600), extra) };
+            self.notify_agent_event(agent, task, "approval", &note);
+        }
+    }
+}

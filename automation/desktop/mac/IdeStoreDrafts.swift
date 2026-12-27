@@ -1,0 +1,442 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// Draft persistence, alias-key clearing, and local-subagent/session hydration helpers.
+@MainActor
+extension IdeStore {
+    func draftKey(for taskId: Int) -> String {
+        if let t = allTasks.first(where: { $0.id == taskId }) ?? (loadedTask?.id == taskId ? loadedTask : nil) {
+            if t.agentRole == "external" && !t.agentName.isEmpty { return String("session:x:\(t.agentName)".prefix(96)) }
+            if t.agentId > 0 { return "session:a:\(t.agentId)" }
+        }
+        return "chat:\(taskId)"
+    }
+    func draftAliasKeys(for key: String, taskId: Int? = nil) -> [String] {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        func add(_ s: String) {
+            let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && seen.insert(clean).inserted { out.append(clean) }
+        }
+        add(k)
+        var pool = allTasks
+        if let lt = loadedTask, !pool.contains(where: { $0.id == lt.id }) { pool.append(lt) }
+        var seedTaskIds: Set<Int> = []
+        var seedAgentIds: Set<Int> = []
+        var seedExtKeys: Set<String> = []
+        if let tid = taskId, tid > 0 { seedTaskIds.insert(tid); add("chat:\(tid)") }
+        if k.hasPrefix("chat:"), let tid = Int(k.dropFirst(5)), tid > 0 { seedTaskIds.insert(tid) }
+        else if k.hasPrefix("session:a:"), let aid = Int(k.dropFirst(10)), aid > 0 { seedAgentIds.insert(aid) }
+        else if k.hasPrefix("session:x:") { seedExtKeys.insert(k) }
+        if taskId == nil, page == .chat, let sel = selectedChat, sel > 0, k == activeDraftKey {
+            seedTaskIds.insert(sel); add("chat:\(sel)")
+        }
+        for tid in seedTaskIds {
+            if let t = pool.first(where: { $0.id == tid }) {
+                if t.agentId > 0 { seedAgentIds.insert(t.agentId); add("session:a:\(t.agentId)") }
+                if t.agentRole == "external" && !t.agentName.isEmpty {
+                    let xk = String("session:x:\(t.agentName)".prefix(96))
+                    seedExtKeys.insert(xk); add(xk)
+                }
+            }
+        }
+        if !seedAgentIds.isEmpty || !seedExtKeys.isEmpty {
+            for t in pool {
+                let xk = (t.agentRole == "external" && !t.agentName.isEmpty) ? String("session:x:\(t.agentName)".prefix(96)) : ""
+                let matchesAgent = t.agentId > 0 && seedAgentIds.contains(t.agentId)
+                let matchesExt = !xk.isEmpty && seedExtKeys.contains(xk)
+                if matchesAgent || matchesExt {
+                    add("chat:\(t.id)")
+                    if t.agentId > 0 { add("session:a:\(t.agentId)") }
+                    if !xk.isEmpty { add(xk) }
+                }
+            }
+        }
+        return out
+    }
+    func clearDraftAlias(_ alias: String, ts: Int64, syncRemote: Bool, persistImmediately: Bool = false) {
+        let a = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty else { return }
+        draftSaveTasks[a]?.cancel()
+        draftSaveTasks.removeValue(forKey: a)
+        uiDrafts.removeValue(forKey: a)
+        if ts > (uiDraftTimestamps[a] ?? 0) { uiDraftTimestamps[a] = ts }
+        knownServerDraftKeys.remove(a)
+        let effectiveTs = uiDraftTimestamps[a] ?? ts
+        if syncRemote && syncSelection {
+            dirtyDraftKeys.insert(a)
+        } else {
+            dirtyDraftKeys.remove(a)
+        }
+        if persistImmediately {
+            defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+            defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
+            defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        } else {
+            scheduleDraftDefaultsPersist()
+        }
+        guard syncRemote && syncSelection else { return }
+        Task {
+            if await api("POST", "/api/drafts", body: ["key": a, "text": "", "client_ts": effectiveTs], idempotent: true, silent: true) != nil {
+                if (uiDraftTimestamps[a] ?? 0) <= effectiveTs {
+                    dirtyDraftKeys.remove(a)
+                    knownServerDraftKeys.remove(a)
+                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+                }
+            }
+        }
+    }
+    func pruneStaleDraftAliases() {
+        guard !uiDrafts.isEmpty else { return }
+        for (k, v) in uiDrafts where !v.isEmpty {
+            let aliases = draftAliasKeys(for: k)
+            guard aliases.count > 1 else { continue }
+            let myTs = uiDraftTimestamps[k] ?? 0
+            var newestOtherTs: Int64 = 0
+            for ak in aliases where ak != k {
+                let ats = uiDraftTimestamps[ak] ?? 0
+                if ats > newestOtherTs { newestOtherTs = ats }
+            }
+            if newestOtherTs > myTs {
+                let syncRemote = knownServerDraftKeys.contains(k) || k.hasPrefix("chat:")
+                clearDraftAlias(k, ts: newestOtherTs, syncRemote: syncRemote, persistImmediately: false)
+                if activeDraftKey == k && !input.isEmpty { loadActiveDraft() }
+            }
+        }
+    }
+    var activeDraftKey: String {
+        if page == .coach { return "coach:main" }
+        if let id = selectedChat { return draftKey(for: id) }
+        if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
+        return "chat:new"
+    }
+    func draft(for key: String) -> String { uiDrafts[key] ?? "" }
+    func files(for key: String) -> [URL] { draftFiles[key] ?? [] }
+    func persistDraftFiles() {
+        let encoded = draftFiles.mapValues { $0.map(\.path) }.filter { !$0.value.isEmpty }
+        defaults.set(encoded, forKey: "hive.ui_draft_files")
+    }
+    func setDraftFiles(_ urls: [URL], forKey key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        if urls.isEmpty { draftFiles.removeValue(forKey: k) } else { draftFiles[k] = urls }
+        persistDraftFiles()
+    }
+    func addDraftFile(_ url: URL, forKey key: String? = nil) {
+        let k = key ?? activeDraftKey; var list = draftFiles[k] ?? []
+        if !list.contains(url) { list.append(url); setDraftFiles(list, forKey: k) }
+    }
+    func removeDraftFile(_ url: URL, forKey key: String? = nil) {
+        let k = key ?? activeDraftKey; guard var list = draftFiles[k] else { return }
+        list.removeAll { $0 == url }; setDraftFiles(list, forKey: k)
+    }
+    func restoreFailedFiles(_ batch: [URL], forKey key: String) {
+        guard !batch.isEmpty else { return }
+        var cur = draftFiles[key] ?? []; cur.insert(contentsOf: batch.filter { !cur.contains($0) }, at: 0); setDraftFiles(cur, forKey: key)
+    }
+    func filesBinding(for key: String) -> Binding<[URL]> {
+        Binding(get: { self.draftFiles[key] ?? [] }, set: { self.setDraftFiles($0, forKey: key) })
+    }
+    var appVersionLabel: String {
+        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+        let b = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        if !v.isEmpty && !b.isEmpty && v != b { return "v\(v) (\(b))" }
+        return !v.isEmpty ? "v\(v)" : (!b.isEmpty ? "build \(b)" : "local")
+    }
+    func loadActiveDraft() {
+        suppressingDraftSave = true
+        input = draft(for: activeDraftKey)
+        suppressingDraftSave = false
+    }
+    func clearDraftNow(_ key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        let allKeys = draftAliasKeys(for: k)
+        var keysToSync: [String] = []
+        for dk in allKeys {
+            let hadLocal = !(uiDrafts[dk] ?? "").isEmpty || dirtyDraftKeys.contains(dk)
+            let isActiveChatAlias = (page == .chat && selectedChat != nil && dk == "chat:\(selectedChat!)")
+            let shouldSync = dk == k || hadLocal || knownServerDraftKeys.contains(dk) || dk.hasPrefix("session:") || isActiveChatAlias
+            draftSaveTasks[dk]?.cancel()
+            draftSaveTasks.removeValue(forKey: dk)
+            uiDrafts.removeValue(forKey: dk)
+            uiDraftTimestamps[dk] = ts
+            knownServerDraftKeys.remove(dk)
+            if shouldSync {
+                dirtyDraftKeys.insert(dk)
+                keysToSync.append(dk)
+            }
+        }
+        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
+        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
+        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        guard syncSelection else { return }
+        for dk in keysToSync {
+            Task {
+                if await api("POST", "/api/drafts", body: ["key": dk, "text": "", "client_ts": ts], idempotent: true, silent: dk != k) != nil {
+                    if (uiDraftTimestamps[dk] ?? 0) <= ts {
+                        dirtyDraftKeys.remove(dk)
+                        knownServerDraftKeys.remove(dk)
+                        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+                    }
+                }
+            }
+        }
+    }
+    func restoreFailedDraft(_ raw: String, forKey key: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if activeDraftKey == k {
+            input = Composer.mergeRestoredDraft(raw, current: input)
+        } else {
+            saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
+        }
+    }
+    func scheduleDraftDefaultsPersist() {
+        draftDefaultsPersistWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.defaults.set(self.uiDrafts, forKey: "hive.ui_drafts")
+            self.defaults.set(self.uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
+            self.defaults.set(Array(self.dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        }
+        draftDefaultsPersistWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
+    }
+    func saveDraft(_ key: String, _ text: String) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(k); return }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000)
+        uiDrafts[k] = text; uiDraftTimestamps[k] = ts
+        for alias in draftAliasKeys(for: k) where alias != k {
+            let hadLocal = !(uiDrafts[alias] ?? "").isEmpty || dirtyDraftKeys.contains(alias)
+            let shouldClearRemote = hadLocal || knownServerDraftKeys.contains(alias)
+            clearDraftAlias(alias, ts: ts, syncRemote: shouldClearRemote, persistImmediately: false)
+        }
+        guard syncSelection else { scheduleDraftDefaultsPersist(); return }
+        // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
+        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart) || text.contains(ChatTextView.followUpStart)
+        guard !hasLocalInline else { scheduleDraftDefaultsPersist(); return }
+        dirtyDraftKeys.insert(k)
+        scheduleDraftDefaultsPersist()
+        draftSaveTasks[k]?.cancel()
+        draftSaveTasks[k] = Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            if await api("POST", "/api/drafts", body: ["key": k, "text": text, "client_ts": ts], idempotent: true) != nil {
+                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k); knownServerDraftKeys.insert(k); scheduleDraftDefaultsPersist() }
+            }
+        }
+    }
+    static func deepMergeJSON(_ base: [String: Any], with patch: [String: Any]) -> [String: Any] {
+        var out = base
+        for (k, v) in patch {
+            if let pd = v as? [String: Any], let bd = out[k] as? [String: Any] {
+                out[k] = deepMergeJSON(bd, with: pd)
+            } else {
+                out[k] = v
+            }
+        }
+        return out
+    }
+    func persistPendingViewState() {
+        var raw: [String: String] = [:]
+        for (k, obj) in pendingViewState {
+            if let s = safeJSONString(obj) { raw[k] = s }
+        }
+        defaults.set(raw, forKey: "hive.pending_view_state")
+    }
+    func queuePendingViewState(taskId: Int, patch: [String: Any]) {
+        guard taskId > 0, !patch.isEmpty else { return }
+        let k = "\(taskId)"
+        pendingViewState[k] = Self.deepMergeJSON(pendingViewState[k] ?? [:], with: patch)
+        pendingViewStateSeq[k, default: 0] += 1
+        persistPendingViewState()
+    }
+    func flushPendingViewState(taskId: Int? = nil) async {
+        let keys: [String] = taskId.map { ["\($0)"] } ?? Array(pendingViewState.keys)
+        for k in keys {
+            guard let tid = Int(k), tid > 0, let payload = pendingViewState[k], !payload.isEmpty else { continue }
+            guard !flushingViewState.contains(k) else { continue }
+            let seq = pendingViewStateSeq[k] ?? 0
+            flushingViewState.insert(k)
+            let ok = await api("POST", "/api/tasks/\(tid)/state", body: payload, idempotent: true) != nil
+            flushingViewState.remove(k)
+            if ok {
+                if (pendingViewStateSeq[k] ?? 0) == seq {
+                    pendingViewState.removeValue(forKey: k)
+                    persistPendingViewState()
+                } else {
+                    await flushPendingViewState(taskId: tid)
+                }
+            }
+        }
+    }
+    func flushDirtyDrafts() async {
+        guard syncSelection, !dirtyDraftKeys.isEmpty else { return }
+        for k in Array(dirtyDraftKeys) {
+            let txt = uiDrafts[k] ?? ""
+            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart) || txt.contains(ChatTextView.followUpStart)
+            if hasLocalInline { dirtyDraftKeys.remove(k); continue }
+            let ts = uiDraftTimestamps[k] ?? Int64(Date().timeIntervalSince1970 * 1000)
+            if await api("POST", "/api/drafts", body: ["key": k, "text": txt, "client_ts": ts], idempotent: true) != nil {
+                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k) }
+            }
+        }
+        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+    }
+
+    nonisolated static func resolveLocalSubagent(_ sub: SubagentItem, parentAgent: String, home: String = NSHomeDirectory()) -> (kind: String, id: String, prompt: String) {
+        let parts = parentAgent.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        let rawK = parts.first?.lowercased() ?? "", pSid = parts.count > 1 ? parts[1] : ""
+        let kind = rawK == "agy" ? "antigravity" : (["antigravity", "claude", "codex"].contains(rawK) ? rawK : "antigravity")
+        let norm: (String) -> String = { String($0.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(64)) }
+        let unq: (Any?) -> String = { v in let r = (v as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return (r.hasPrefix("\"") ? (try? JSONDecoder().decode(String.self, from: Data(r.utf8))) : nil) ?? r }
+        var bestId = sub.id, bestPrompt = sub.prompt
+        guard kind == "antigravity", !pSid.isEmpty, !pSid.contains("/"), !pSid.contains("..") else { return (kind, bestId, bestPrompt) }
+        let np = norm(sub.prompt)
+        for root in ["/.gemini/antigravity/brain/", "/.gemini/antigravity-cli/brain/"] {
+            let logs = home + root + pSid + "/.system_generated/logs/"
+            let path = FileManager.default.fileExists(atPath: logs + "transcript_full.jsonl") ? logs + "transcript_full.jsonl" : logs + "transcript.jsonl"
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { continue }
+            var pending: [(String, String)] = [], found: [(cid: String, role: String, prompt: String)] = []
+            for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+                if line.contains("invoke_subagent"), let v = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], (v["type"] as? String) == "PLANNER_RESPONSE" {
+                    pending = ((v["tool_calls"] as? [[String: Any]]) ?? []).filter { ($0["name"] as? String) == "invoke_subagent" }.map { let a = ($0["args"] as? [String: Any]) ?? [:]; return (unq(a["Role"] ?? a["role"] ?? a["TypeName"]), unq(a["Prompt"] ?? a["prompt"])) }
+                } else if line.contains("Created the following subagent:"), let v = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                          let after = (v["content"] as? String)?.components(separatedBy: "Created the following subagent:").dropFirst().first,
+                          let si = after.firstIndex(of: "{"), let ei = after[si...].firstIndex(of: "}"),
+                          let o = (try? JSONSerialization.jsonObject(with: Data(String(after[si...ei]).utf8))) as? [String: Any],
+                          let cid = (o["conversationId"] as? String) ?? (o["conversation_id"] as? String), !cid.isEmpty {
+                    let m = pending.isEmpty ? ("", "") : pending.removeFirst(); found.append((cid, m.0, m.1))
+                }
+            }
+            if let hit = found.first(where: { $0.cid == sub.id }) ?? (np.count >= 16 ? found.first(where: { norm($0.prompt) == np }) : nil) ?? (!sub.name.isEmpty ? { let ms = found.filter { $0.role == sub.name }; return ms.count == 1 ? ms[0] : nil }() : nil) {
+                bestId = hit.cid; if hit.prompt.count > bestPrompt.count { bestPrompt = hit.prompt }; break
+            }
+        }
+        return (kind, bestId, bestPrompt)
+    }
+    nonisolated static func mergeSubagentLog(local: [[String: Any]], server: [[String: Any]], sub: SubagentItem, extraPrompt: String = "") -> [[String: Any]] {
+        var rows = (local.count > server.count || (!local.isEmpty && server.count <= 2)) ? local : server
+        let prompt = extraPrompt.count > sub.prompt.count ? extraPrompt : sub.prompt
+        if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let i = rows.firstIndex(where: { ($0["who"] as? String) == "owner" }) { if let cur = rows[i]["text"] as? String, prompt.count > cur.count { rows[i]["text"] = prompt } }
+            else { rows.insert(["id": 0, "who": "owner", "text": prompt], at: 0) }
+        }
+        if !rows.contains(where: { ["agent", "worker"].contains(($0["who"] as? String) ?? "") }) && !sub.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { rows.append(["id": (rows.last?["id"] as? Int ?? rows.count) + 1, "who": "agent", "text": sub.summary]) }
+        return rows
+    }
+    nonisolated static func shouldFetchLocalSubagent(_ sub: SubagentItem) -> Bool {
+        sub.kind != "child_task" && sub.kind != "project_subagent"
+            && !sub.id.hasPrefix("task-") && !sub.id.hasPrefix("task:") && !sub.id.hasPrefix("agent-")
+    }
+    func fetchLocalSubagent(_ sub: SubagentItem, tid: Int) async -> (String, [[String: Any]]) {
+        guard Self.shouldFetchLocalSubagent(sub) else { return (sub.prompt, []) }
+        let sib = task.flatMap { cur in cur.agentName.contains(":") ? cur : (cur.agentId > 0 ? tasks.first(where: { $0.agentId == cur.agentId && $0.agentName.contains(":") }) : nil) }
+        let pAgent = (sib?.agentName.contains(":") == true ? sib?.agentName : nil) ?? "\((task?.agentKind.isEmpty == false ? task?.agentKind : task?.provider) ?? ""):"
+        let bin = Self.hiveBin
+        return await Task.detached(priority: .userInitiated) { () -> (String, [[String: Any]]) in
+            let r = Self.resolveLocalSubagent(sub, parentAgent: pAgent)
+            guard !r.id.isEmpty, !r.id.hasPrefix("sub-"), !r.id.hasPrefix("toolu_"), !r.id.hasPrefix("call_") else { return (r.prompt, []) }
+            let obj = (try? JSONSerialization.jsonObject(with: Data(Self.runSync(bin, ["transcript", "\(r.kind):\(r.id)", "0", "\(tid)", "0"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1.utf8))) as? [String: Any]
+            return (r.prompt, (obj?["found"] as? Bool == true ? obj?["rows"] as? [[String: Any]] : nil) ?? [])
+        }.value
+    }
+    func openSubagentHistory(_ sub: SubagentItem, parentTaskId: Int? = nil) {
+        let tid = (parentTaskId ?? 0) > 0 ? parentTaskId! : (selectedChat ?? sub.taskId)
+        guard tid > 0 else { return }
+        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
+        inspectedSubagent = live; inspectedSubagentParentTaskId = tid; subagentLog = []; loadingSubagent = true
+        Task {
+            defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }
+            let local = await fetchLocalSubagent(live, tid: tid)
+            if inspectedSubagent?.id == live.id && !local.1.isEmpty {
+                subagentLog = Self.entries(Self.mergeSubagentLog(local: local.1, server: [], sub: live, extraPrompt: local.0), inTask: true)
+                loadingSubagent = false
+            }
+            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
+            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
+            let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id && merged != subagentLog { subagentLog = merged }
+        }
+    }
+    func refreshInspectedSubagent() {
+        let tid = inspectedSubagentParentTaskId > 0 ? inspectedSubagentParentTaskId : (selectedChat ?? 0)
+        guard let sub = inspectedSubagent, tid > 0 else { return }
+        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
+        if live != sub { inspectedSubagent = live }
+        Task {
+            let local = await fetchLocalSubagent(live, tid: tid)
+            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
+            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
+            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
+            let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
+            if inspectedSubagent?.id == live.id && next != subagentLog { subagentLog = next }
+        }
+    }
+    func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
+    func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {
+        if reviewed && t.status == "working" { return }
+        let prevVal = t.reviewedAt, wall = Int64(Date().timeIntervalSince1970 * 1000)
+        if reviewed {
+            let srvBase = max(t.updated, now), nextVal: Int64 = srvBase > 0 ? srvBase : max(wall, 1)
+            optimisticUnreadAt.removeValue(forKey: t.id); optimisticReadAt[t.id] = (nextVal, wall)
+            if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0 }
+        } else { recordOptimisticUnread(t.id, nowMs: wall) }
+        Task {
+            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true, silent: silent) as? [String: Any]
+            if r?["ok"] as? Bool == true {
+                if reviewed, let rv = (r?["reviewed_at"] as? NSNumber)?.int64Value, rv > 0, optimisticReadAt[t.id]?.at == wall { optimisticReadAt[t.id] = (max(optimisticReadAt[t.id]?.ts ?? 0, rv), wall) }
+            } else {
+                let stale = reviewed ? (optimisticReadAt[t.id]?.at != wall) : (optimisticUnreadAt[t.id] != wall)
+                if !stale {
+                    if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
+                    if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
+                }
+                if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
+            }
+            refreshState()
+        }
+    }
+    func refreshLocalAgyAuth() {
+        let pe = loginPath, me = self
+        Task.detached(priority: .utility) {
+            let ok = Self.findCli("agy", pathEnv: pe).map { Self.runSync($0, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0 } ?? true
+            await MainActor.run { if me.localAgySignedIn != ok { me.localAgySignedIn = ok } }
+        }
+    }
+    func signInLocalAgyCli() {
+        guard !signingInLocalAgy else { return }
+        let pe = loginPath, me = self
+        guard let agy = Self.findCli("agy", pathEnv: pe) else { flash("Antigravity CLI wasn’t found on this Mac."); return }
+        signingInLocalAgy = true; statusNote = "Opening Antigravity sign-in in your browser…"
+        Task.detached(priority: .userInitiated) {
+            let p = Process(); p.executableURL = URL(fileURLWithPath: agy); p.arguments = ["login"]; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+            p.environment = ProcessInfo.processInfo.environment.merging(["PATH": pe]) { _, v in v }
+            p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else {
+                await MainActor.run { me.signingInLocalAgy = false; me.statusNote = ""; me.flash("Couldn’t launch Antigravity sign-in.") }; return
+            }
+            var ok = false
+            for _ in 0..<100 {
+                try? await Task.sleep(for: .milliseconds(1200))
+                ok = Self.runSync(agy, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0
+                if ok || !p.isRunning { break }
+            }
+            if p.isRunning { p.terminate() }
+            let signedIn = ok
+            await MainActor.run {
+                me.signingInLocalAgy = false; me.localAgySignedIn = signedIn; me.statusNote = ""
+                if signedIn { me.flash("Antigravity signed in — delivering queued messages…"); me.retryExternalWakes() }
+                else { me.flash("Antigravity sign-in didn’t finish yet. Try again when ready.") }
+            }
+        }
+    }
+}

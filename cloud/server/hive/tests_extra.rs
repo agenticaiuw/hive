@@ -1,11 +1,11 @@
 use super::*;
 use crate::{db::Db, ops};
-fn make_test_hive() -> Arc<Hive> { Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new()) }
+pub(super) fn make_test_hive() -> Arc<Hive> { Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new()) }
 #[test]
 fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     let hive = make_test_hive();
-    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Session prompt','mac','{}','done',?)", args!(now()));
-    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Session prompt","nodes":["vm"],"mode":"direct"}));
+    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Build multi-store release, open store portals, UI A, UI B','mac','{}','done',?)", args!(now()));
+    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Build multi-store release, open store portals, UI A, UI B","nodes":["vm"],"mode":"direct"}));
     let nt_aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(nt_tid, now(), now()));
     hive.db.run("update tasks set agent_id=? where id=?", args!(nt_aid, nt_tid));
     let evs = super::runner::StreamParser::default().parse(&json!({"event":"step_update","step_update":{"step_id":"s-1","step_type":"TOOL","state":"DONE","tool_info":{"name":"edit_file","parameters":{"Path":"/opt/hive/cloud/rules/mod.rs","Target":"old1\nold2","Replacement":"new1\nnew2\nnew3"},"output":"Made 1 replacement in /opt/hive/cloud/rules/mod.rs (+3/-2 lines)."}}}));
@@ -365,8 +365,8 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     let wnames: Vec<String> = super::tool_schema::worker(&[]).into_iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
     for ok_n in ["add_tasks", "end_tasks", "add_rule", "handoff"] { assert!(wnames.iter().any(|n| n == ok_n), "missing {ok_n}"); }
     for old_n in ["add_task", "end_task", "rule", "hand_off"] { assert!(!wnames.iter().any(|n| n == old_n), "stale {old_n}"); }
-    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt','mac','{}','done',?)", args!(now()));
-    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Multi-ask prompt","nodes":["vm"],"mode":"direct"}));
+    let nt_req = hive.db.run("insert into requests(text, node, context, status, at) values('Multi-ask prompt: fix tasks, no default dropdown, fix left sidebar','mac','{}','done',?)", args!(now()));
+    let nt_tid = hive.add_task(nt_req, &json!({"title":"Session root","quote":"Multi-ask prompt: fix tasks, no default dropdown, fix left sidebar","nodes":["vm"],"mode":"direct"}));
     let nt_aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Session root','working',?,?)", args!(nt_tid, now(), now()));
     hive.db.run("update tasks set agent_id=? where id=?", args!(nt_aid, nt_tid));
     assert!(hive.tool_inner("add_rule", &json!({"text":"Use canonical names","quote":"clean names","scope":""}), nt_aid, nt_tid).unwrap().as_str().unwrap().starts_with("Saved as R"));
@@ -463,8 +463,8 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
     });
 
     crate::edge::save_config(&hive.db, &json!({"enabled": false, "worker_url": format!("http://127.0.0.1:{port}"), "edge_token": "tok"})).unwrap();
-    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Email task','mac','{}','done',?)", args!(now()));
-    let tid = hive.add_task(req_id, &json!({"title":"Email session","quote":"draft newsletter","nodes":["vm"],"mode":"direct"}));
+    let req_id = hive.db.run("insert into requests(text, node, context, status, at) values('Draft a newsletter email with bullets, fix Rust compiler error in parser, and compose newsletter email','mac','{}','done',?)", args!(now()));
+    let tid = hive.add_task(req_id, &json!({"title":"Email session","quote":"draft a newsletter email with bullets","nodes":["vm"],"mode":"direct"}));
     let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Email session','working',?,?)", args!(tid, now(), now()));
     hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
 
@@ -559,11 +559,11 @@ fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
         (aid, tid)
     };
-    let (aid1, root1) = mk_sess("/Users/you/demo_repo", "Session A");
+    let (aid1, root1) = mk_sess("/Users/you/demo_repo", "Edit API router, refactor API dir, update docs guide, edit rules parser, refactor rules module, follow-up rules tweak");
     let batch_raw = hive.tool_inner("add_tasks", &json!({"tasks": [
-        {"title": "Edit API router", "writes": ["./cloud/server/api/mod.rs"], "reads": ["cloud/server/db/mod.rs"]},
-        {"title": "Refactor API dir", "writes": ["/Users/you/demo_repo/cloud/server/api/"]},
-        {"title": "Update docs guide", "writes": ["docs/guide.md"]}
+        {"title": "Edit API router", "quote": "Edit API router", "writes": ["./cloud/server/api/mod.rs"], "reads": ["cloud/server/db/mod.rs"]},
+        {"title": "Refactor API dir", "quote": "refactor API dir", "writes": ["/Users/you/demo_repo/cloud/server/api/"]},
+        {"title": "Update docs guide", "quote": "update docs guide", "writes": ["docs/guide.md"]}
     ]}), aid1, root1).unwrap();
     let batch: Value = serde_json::from_str(&s(&batch_raw)).unwrap();
     let (t0, t1, t2) = (batch["tasks"][0]["id"].as_i64().unwrap(), batch["tasks"][1]["id"].as_i64().unwrap(), batch["tasks"][2]["id"].as_i64().unwrap());
@@ -574,18 +574,18 @@ fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t1)).unwrap()["status"]), "waiting_on");
 
     // 4. Cross-session same-folder auto-wiring vs unrelated-folder isolation.
-    let (aid2, root2) = mk_sess("/Users/you/demo_repo", "Session B");
-    let peer: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Peer API edit", "writes": ["cloud/server/api/mod.rs"]}), aid2, root2).unwrap())).unwrap();
+    let (aid2, root2) = mk_sess("/Users/you/demo_repo", "Peer API edit");
+    let peer: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Peer API edit", "quote": "Peer API edit", "writes": ["cloud/server/api/mod.rs"]}), aid2, root2).unwrap())).unwrap();
     assert_eq!((&peer["tasks"][0]["status"], &peer["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t0, t1])));
-    let (aid3, root3) = mk_sess("/Users/you/other_repo", "Session C");
-    let other: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Other repo API edit", "writes": ["cloud/server/api/mod.rs"]}), aid3, root3).unwrap())).unwrap();
+    let (aid3, root3) = mk_sess("/Users/you/other_repo", "Other repo API edit");
+    let other: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Other repo API edit", "quote": "Other repo API edit", "writes": ["cloud/server/api/mod.rs"]}), aid3, root3).unwrap())).unwrap();
     assert_eq!((&other["tasks"][0]["status"], other["tasks"][0].get("depends_on")), (&json!("open"), None));
 
     // 5. Cross-call add_tasks against an already-open task auto-wires -> waiting_on, and end_tasks unblocks it.
-    let c1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Edit rules parser", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
+    let c1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Edit rules parser", "quote": "edit rules parser", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
     let tid_a = c1["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!(&c1["tasks"][0]["status"], &json!("open"));
-    let c2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Refactor rules module", "writes": ["./cloud/rules"]}), aid1, root1).unwrap())).unwrap();
+    let c2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Refactor rules module", "quote": "refactor rules module", "writes": ["./cloud/rules"]}), aid1, root1).unwrap())).unwrap();
     let tid_b = c2["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!((&c2["tasks"][0]["status"], &c2["tasks"][0]["depends_on"], &c2["tasks"][0]["auto_depends_on"]), (&json!("waiting_on"), &json!([tid_a]), &json!([tid_a])));
     assert!(c2["auto_wired"].as_array().is_some_and(|a| a.iter().any(|x| s(x).contains(&format!("#{tid_a}")))));
@@ -593,7 +593,7 @@ fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
     assert_eq!(&end_a["updated"][0]["unblocked"], &json!([tid_b]));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_b)).unwrap()["status"]), "working");
     hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Refactored rules module."}), aid1, root1).unwrap();
-    let c3: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Follow-up rules tweak", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
+    let c3: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Follow-up rules tweak", "quote": "follow-up rules tweak", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
     assert_eq!((&c3["tasks"][0]["status"], c3["tasks"][0].get("depends_on")), (&json!("open"), None));
 }
 
@@ -1293,194 +1293,3 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
     std::fs::remove_dir_all(state).ok();
 }
 
-#[test]
-fn outbound_browser_approvals_render_decoded_email_and_hide_raw_js() {
-    let state = std::env::temp_dir().join(format!("hive-outbound-apr-{}", now()));
-    std::fs::create_dir_all(&state).unwrap();
-    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "test".into(), "http://127.0.0.1:1".into());
-    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('b1','browser','Safari','','[]',?,'1')", args!(now()));
-    let gmail_url = "https://mail.google.com/mail/u/0/?fs=1&to=contact@example.com&su=820k%2B+handwriting+%26+CJK+dataset&body=Hi+team,%0A%0AI%27m+reaching+out+from+Lab%E2%80%93Alpha.";
-    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":91}), &format!("Gmail\n{gmail_url}\nInbox\nStarred\nElements:\n[7] button \"Send\"\n"));
-    let err = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":91,"i":7}), 11, 21).unwrap_err();
-    assert!(err.contains("Send email to contact@example.com — 820k+ handwriting & CJK dataset"), "got: {err}");
-    let pending = ops::list_approvals(&hive, "pending");
-    let ap = pending.iter().find(|a| a["task_id"] == 21).unwrap();
-    assert_eq!(s(&ap["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
-    let pv: Value = serde_json::from_str(&s(&ap["detail"])).unwrap();
-    assert_eq!((pv["to"].as_str(), pv["subject"].as_str()), (Some("contact@example.com"), Some("820k+ handwriting & CJK dataset")));
-    assert_eq!(pv["body"].as_str(), Some("Hi team,\n\nI'm reaching out from Lab–Alpha."));
-    // Typed fields on an ordinary Gmail compose tab populate the approval preview even without compose query params.
-    hive.cache_ui_elements("browser_read", &json!({"browser":"b1","tab":92}), "Compose\nhttps://mail.google.com/mail/u/0/#inbox?compose=new\nElements:\n[1] textbox \"To\"\n[2] textbox \"Subject\"\n[3] textbox \"Message Body\"\n[4] button \"Send\"\n");
-    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":1,"text":"partners@example.org"}), "ok");
-    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":2,"text":"Partnership inquiry"}), "ok");
-    hive.cache_ui_elements("browser_type", &json!({"browser":"b1","tab":92,"i":3,"text":"Hello partners,\nWould love to collaborate."}), "ok");
-    let _ = hive.tool_inner("browser_click", &json!({"browser":"b1","tab":92,"i":4}), 11, 22).unwrap_err();
-    let ap2 = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["task_id"] == 22).unwrap();
-    assert_eq!(s(&ap2["summary"]), "Send email to partners@example.org — Partnership inquiry");
-    let pv2: Value = serde_json::from_str(&s(&ap2["detail"])).unwrap();
-    assert_eq!(pv2["body"].as_str(), Some("Hello partners,\nWould love to collaborate."));
-    // browser_js approval hides raw JS inside raw_detail and never puts JS code in body.
-    let _ = hive.tool_inner("browser_js", &json!({"browser":"b1","tab":92,"code":"(() => { document.querySelector('[aria-label=\"Send\"]').click(); })()"}), 11, 23).unwrap_err();
-    let ap3 = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["task_id"] == 23).unwrap();
-    let pv3: Value = serde_json::from_str(&s(&ap3["detail"])).unwrap();
-    assert!(!pv3["body"].as_str().unwrap().contains("querySelector") && pv3["raw_detail"].as_str().unwrap().contains("querySelector"));
-    // Legacy pending DB rows with robotic summary + raw Page: URL normalize cleanly when listed.
-    hive.db.run("insert into approvals(id,at,task_id,agent_id,tool,action,summary,detail,preview_html,exec_json,payload_hash,target_app,target_url,status) values('apr-legacy',?,24,11,'browser_click','publish_action','Send or post on mail.google.com: click \"Send\"',?,'','','h','Safari',?,'pending')", args!(now(), format!("Page: {gmail_url}"), gmail_url));
-    let leg = ops::list_approvals(&hive, "pending").into_iter().find(|a| a["id"] == "apr-legacy").unwrap();
-    assert_eq!(s(&leg["summary"]), "Send email to contact@example.com — 820k+ handwriting & CJK dataset");
-    assert_eq!(serde_json::from_str::<Value>(&s(&leg["detail"])).unwrap()["to"].as_str(), Some("contact@example.com"));
-    std::fs::remove_dir_all(state).ok();
-}
-
-#[test]
-fn worker_delivery_receipts_clear_stale_advisories_and_reconcile_live_turns() {
-    let state = std::env::temp_dir().join(format!("hive-worker-dlv-{}", std::process::id()));
-    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
-    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
-    let ts = now();
-    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','CampusHub','working',?,?)", args!(ts, ts));
-    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'campus-hub','Fix App Store Rejections','q','[]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
-    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
-    // Legacy orphaned inbox row on a non-external worker must be cleared by reconcile_statuses.
-    hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'Ambient Manager advisory: old',0)", args!(ts - 86_400_000, aid, tid));
-    // New Ambient Manager advisory on a worker must use kind='advisory', not 'inbox'.
-    let _ = crate::db::manager::apply_manager_plan(&hive, &json!({"advisories": [{"task_id": tid, "text": "Fresh worker advisory"}]}));
-    assert_eq!(hive.db.get("select kind from messages where to_task=? and text like '%Fresh worker advisory%'", args!(tid)).map(|r| s(&r["kind"])), Some("advisory".into()));
-    hive.reconcile_statuses();
-    assert_eq!(hive.db.get("select count(*) as n from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).and_then(|r| r["n"].as_i64()), Some(0));
-    let tok = "u".repeat(48);
-    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), ts));
-    let mut hdrs = std::collections::HashMap::new();
-    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
-    let get = |p: &str| -> Value { serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap() };
-    // Owner message logged before model input is briefly queued; once model input logs, delivery_state clears it.
-    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'owner','Change subagents to helium')", args!(aid, tid, ts));
-    let inflight = get(&format!("/api/tasks/{tid}"));
-    assert_eq!(inflight["log"][0]["delivery"], json!("queued"));
-    assert!(inflight["delivery_state"]["queued_from_at"].as_i64().unwrap_or(0) > 0);
-    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(?,?,0,?,'model input','Message from owner: Change subagents to helium')", args!(aid, tid, ts + 50));
-    let delivered = get(&format!("/api/tasks/{tid}"));
-    assert!(delivered["log"].as_array().unwrap().iter().find(|r| r["who"] == "owner").unwrap()["delivery"].is_null());
-    assert_eq!(delivered["delivery_state"]["queued_from_at"].as_i64(), Some(0));
-    assert!(delivered["delivery_state"]["delivered_through_id"].as_i64().unwrap_or(0) > 0);
-    std::fs::remove_dir_all(state).ok();
-}
-
-#[test]
-fn agent_session_naming_separates_sessions_from_tasks_and_disambiguates_project_agents() {
-    let state = std::env::temp_dir().join(format!("hive-sess-naming-{}", std::process::id()));
-    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
-    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
-    let ts = now();
-    hive.db.run("insert into projects(slug,title,path,node,updated) values('glyph-studio','Glyph Studio','/tmp/glyph','mac',?)", args!(ts));
-    hive.db.run("insert into projects(slug,title,path,node,updated) values('hive','Hive','/tmp/hive','mac',?)", args!(ts));
-    let a_ext = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:glyph-1','working',?,?)", args!(ts, ts));
-    let a_wrk = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:glyph-1','done',?,?)", args!(ts - 5000, ts - 5000));
-    let a_hive = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:hive-1','working',?,?)", args!(ts, ts));
-    let t_ext = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph-studio','Fix Google Search Console Dataset structured-data warning','q','[]','normal','working',?,'external',?,?)", args!(a_ext, ts, ts));
-    let t_wrk = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'glyph-studio','Explain B2B data sample convention and evaluate','q','[]','normal','done',?,'direct',?,?)", args!(a_wrk, ts - 5000, ts - 5000));
-    let t_h1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Switch iPhone MDM from Demo MDM to Hive MDM','q','[]','normal','open',?,'direct',?,?)", args!(a_hive, ts - 10_000, ts - 10_000));
-    let t_h2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Fix unread green dot','q','[]','normal','working',?,'checklist',?,?)", args!(a_hive, ts, ts));
-    let tok = "n".repeat(48);
-    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), ts));
-    let mut hdrs = std::collections::HashMap::new();
-    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
-    let get = |p: &str| -> Value { serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: p.into(), query: Default::default(), headers: hdrs.clone(), body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap() };
-    // Also verify two General (non-project) sessions with identical titles still disambiguate by harness.
-    let a_g1 = hive.db.run("insert into agents(task_id,kind,role,name,status,session_title,at,updated) values(0,'claude','external','antigravity:gen-1','working','Release Prep',?,?)", args!(ts, ts));
-    let a_g2 = hive.db.run("insert into agents(task_id,kind,role,name,status,session_title,at,updated) values(0,'agy','worker','antigravity:gen-2','working','Release Prep',?,?)", args!(ts - 2000, ts - 2000));
-    let t_g1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'','Release Prep','q','[]','normal','working',?,'external',?,?)", args!(a_g1, ts, ts));
-    let t_g2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'','Release Prep','q','[]','normal','working',?,'direct',?,?)", args!(a_g2, ts - 2000, ts - 2000));
-    let st = get("/api/state");
-    let tasks = st["tasks"].as_array().unwrap();
-    let row_of = |id: i64| tasks.iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
-    let st_of = |id: i64| row_of(id)["session_title"].as_str().unwrap().to_string();
-    // Named projects have a single Lead Agent (clean project name), with secondary agents folded as subagents under the lead.
-    assert_eq!(st_of(t_ext), "Glyph Studio");
-    assert_eq!(row_of(t_wrk)["parent_task_id"].as_i64(), Some(t_ext));
-    assert_eq!(row_of(t_wrk)["is_subagent"].as_bool(), Some(true));
-    assert_eq!(st_of(t_g1), "Release Prep (Antigravity)");
-    assert_eq!(st_of(t_g2), "Release Prep (Hive)");
-    assert_eq!(st_of(t_h1), "Hive");
-    assert_eq!(st_of(t_h2), "Hive");
-    // Imperative task sentence is rejected by refine_initial_session_title, while clean noun phrase is saved on agents.session_title.
-    assert!(!ops::refine_initial_session_title(&hive, t_h2, "Fix the unread green dot bug"));
-    assert!(ops::refine_initial_session_title(&hive, t_h2, "Hive Core"));
-    let st2 = get("/api/state");
-    let t2s = st2["tasks"].as_array().unwrap();
-    assert_eq!(t2s.iter().find(|t| t["id"].as_i64() == Some(t_h2)).unwrap()["session_title"].as_str(), Some("Hive Core"));
-    // Owner rename updates session title without clobbering individual checklist task titles.
-    ops::rename_task_session(&hive, t_h2, "Hive Platform", "").unwrap();
-    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(t_h2)).unwrap()["title"]), "Fix unread green dot");
-    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(a_hive)).unwrap()["session_title"]), "Hive Platform");
-    std::fs::remove_dir_all(state).ok();
-}
-
-#[test]
-fn spawn_subagent_supports_model_effort_overrides_runtime_awareness_and_live_reconfigure() {
-    let state = std::env::temp_dir().join(format!("hive-sub-routing-{}", std::process::id()));
-    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(&state).unwrap();
-    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
-    hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-sonnet-5-5-medium"]);
-    let parent = hive.start_direct_session(&json!({"prompt": "Enrich campus data", "provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh", "project": "campus-hub"})).unwrap();
-    let p_tid = parent["id"].as_i64().unwrap();
-    let p_row = hive.db.get("select * from tasks where id=?", args!(p_tid)).unwrap();
-    let p_aid = p_row["agent_id"].as_i64().unwrap();
-    // Lead instructions include live catalog awareness and require explicit provider/model/effort on spawn_subagent.
-    let inst = hive.instructions(&p_row);
-    assert!(inst.contains("gemini-helium") && inst.contains("gemini-4-neon") && inst.contains("REQUIRED") && inst.contains("spawn_subagent(title, prompt, provider, model, effort)") && inst.contains("reconfigure"), "missing runtime model awareness:\n{inst}");
-    // 0. spawn_subagent rejects missing provider, model, or effort with an actionable error listing missing fields + live catalog.
-    let err_all = hive.tool_inner("spawn_subagent", &json!({"title": "No Runtime", "prompt": "Work"}), p_aid, p_tid).unwrap_err();
-    assert!(err_all.contains("provider") && err_all.contains("model") && err_all.contains("effort") && err_all.contains("antigravity:") && err_all.contains("gemini-helium"), "unexpected missing-all err: {err_all}");
-    let err_prov = hive.tool_inner("spawn_subagent", &json!({"title": "No Prov", "prompt": "Work", "model": "gemini-helium", "effort": "low"}), p_aid, p_tid).unwrap_err();
-    assert!(err_prov.contains("missing: provider") && err_prov.contains("gemini-helium"), "unexpected missing-provider err: {err_prov}");
-    let err_mod = hive.tool_inner("spawn_subagent", &json!({"title": "No Mod", "prompt": "Work", "provider": "antigravity", "effort": "low"}), p_aid, p_tid).unwrap_err();
-    assert!(err_mod.contains("missing: model") && err_mod.contains("gemini-4-neon"), "unexpected missing-model err: {err_mod}");
-    let err_eff = hive.tool_inner("spawn_subagent", &json!({"title": "No Eff", "prompt": "Work", "provider": "antigravity", "model": "gemini-helium"}), p_aid, p_tid).unwrap_err();
-    assert!(err_eff.contains("missing: effort") && err_eff.contains("low|medium|high"), "unexpected missing-effort err: {err_eff}");
-    // 1. Subagent with fuzzy model shorthand + explicit provider & low effort resolves cleanly to gemini-helium / low.
-    let sp_raw = hive.tool_inner("spawn_subagent", &json!({"title": "Club IG Fetch", "prompt": "Fetch club events", "provider": "antigravity", "model": "gemini-4-helium", "effort": "low"}), p_aid, p_tid).unwrap();
-    let sp: Value = serde_json::from_str(&s(&sp_raw)).unwrap();
-    let c1 = sp["task_id"].as_i64().unwrap();
-    assert_eq!((sp["provider"].as_str(), sp["model"].as_str(), sp["effort"].as_str()), (Some("antigravity"), Some("gemini-helium"), Some("low")));
-    let c1_row = hive.db.get("select provider, model, effort, agent_id from tasks where id=?", args!(c1)).unwrap();
-    assert_eq!((s(&c1_row["provider"]).as_str(), s(&c1_row["model"]).as_str(), s(&c1_row["effort"]).as_str()), ("antigravity", "gemini-helium", "low"));
-    // 2. Subagent with Antigravity display names normalizes to canonical family slugs with zero parentheses leakage.
-    let sp2: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Campus Jobs", "prompt": "Fetch jobs", "provider": "antigravity", "model": "Gemini Helium (Medium)", "effort": "medium"}), p_aid, p_tid).unwrap())).unwrap();
-    let c2 = sp2["task_id"].as_i64().unwrap();
-    assert_eq!((sp2["model"].as_str(), sp2["effort"].as_str()), (Some("gemini-helium"), Some("medium")));
-    let c2_row = hive.db.get("select model, effort from tasks where id=?", args!(c2)).unwrap();
-    assert_eq!((s(&c2_row["model"]).as_str(), s(&c2_row["effort"]).as_str()), ("gemini-helium", "medium"));
-    let (agy_m, agy_e) = hive.resolve_worker_selection(&hive.engine, &s(&c2_row["model"]), &s(&c2_row["effort"])).unwrap();
-    assert_eq!((agy_m.as_str(), agy_e.as_str(), super::agy_needs_effort_flag(&agy_m)), ("gemini-helium-medium", "medium", false));
-    // 3. Subagent with explicit Neon XHigh display name normalizes cleanly to gemini-4-neon / xhigh.
-    let sp3: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Deep Architecture", "prompt": "Design ontology", "provider": "antigravity", "model": "Gemini 4 Neon (XHigh)", "effort": "xhigh"}), p_aid, p_tid).unwrap())).unwrap();
-    let c3 = sp3["task_id"].as_i64().unwrap();
-    assert_eq!((sp3["model"].as_str(), sp3["effort"].as_str()), (Some("gemini-4-neon"), Some("xhigh")));
-    // 3b. launch_agent with Antigravity display name & omitted effort normalizes to canonical family + inline effort (never inherits parent's xhigh or leaks parens).
-    let la: Value = serde_json::from_str(&s(&hive.tool_inner("launch_agent", &json!({"title": "Standalone Helium", "prompt": "Fetch feed", "model": "Gemini Helium (Medium)"}), p_aid, p_tid).unwrap())).unwrap();
-    let la_tid = la["task_id"].as_i64().unwrap();
-    let la_row = hive.db.get("select provider, model, effort from tasks where id=?", args!(la_tid)).unwrap();
-    assert_eq!((s(&la_row["provider"]).as_str(), s(&la_row["model"]).as_str(), s(&la_row["effort"]).as_str()), ("antigravity", "gemini-helium", "medium"));
-    let la2: Value = serde_json::from_str(&s(&hive.tool_inner("launch_agent", &json!({"title": "Standalone Carbon", "prompt": "Analyze", "model": "Gemini Carbon (High)"}), p_aid, p_tid).unwrap())).unwrap();
-    let la2_row = hive.db.get("select model, effort from tasks where id=?", args!(la2["task_id"].as_i64().unwrap())).unwrap();
-    assert_eq!((s(&la2_row["model"]).as_str(), s(&la2_row["effort"]).as_str()), ("gemini-4-carbon", "high"));
-    // 4. Live reconfigure via handoff(action='reconfigure') switches a working subagent's model/effort immediately without leaking display names.
-    hive.db.run("update tasks set status='working' where id=?", args!(c3));
-    let rec: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action": "reconfigure", "task": c3, "model": "Gemini Helium (Medium)", "effort": "low"}), p_aid, p_tid).unwrap())).unwrap();
-    assert_eq!((rec["ok"].as_bool(), rec["model"].as_str(), rec["effort"].as_str(), rec["resumed"].as_bool()), (Some(true), Some("gemini-helium"), Some("low"), Some(true)));
-    let c3_after = hive.db.get("select model, effort from tasks where id=?", args!(c3)).unwrap();
-    assert_eq!((s(&c3_after["model"]).as_str(), s(&c3_after["effort"]).as_str()), ("gemini-helium", "low"));
-    // 5. Subagent internal checklist items must not duplicate as extra subagents in GET /api/tasks/:id.
-    let c1_req = hive.db.get("select request_id from tasks where id=?", args!(c1)).unwrap()["request_id"].as_i64().unwrap();
-    let c1_aid = c1_row["agent_id"].as_i64().unwrap();
-    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'campus-hub','Internal subagent checklist item','q','[]','normal','working',?,'checklist',?,?)", args!(c1_req, c1_aid, now(), now()));
-    let tok = "s".repeat(48);
-    hive.db.run("insert into tokens(hash,node,node_id,at) values(?,'owner','',?)", args!(crate::api::hash(&tok), now()));
-    let mut hdrs = std::collections::HashMap::new();
-    hdrs.insert("authorization".into(), format!("Bearer {tok}"));
-    let detail: Value = serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: format!("/api/tasks/{p_tid}"), query: Default::default(), headers: hdrs, body: vec![], peer: "127.0.0.1:1".into() }).body).unwrap();
-    let subs = detail["subagents"].as_array().unwrap();
-    assert_eq!(subs.len(), 3, "expected 3 real subagents without checklist duplicates, got: {subs:?}");
-    std::fs::remove_dir_all(state).ok();
-}

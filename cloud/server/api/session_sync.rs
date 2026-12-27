@@ -44,6 +44,7 @@ pub(crate) fn annotate_sessions(rows: &mut [Value]) { for r in rows { annotate_t
 pub(crate) fn claim_inbox_lease(hive: &Hive, aid: i64, req: &Req, peek: bool) -> Result<String, String> {
     let (rt, primary, rk, prov, cont) = (req.q("runtime").trim(), req.q("primary") == "1", req.q("kind").trim().to_ascii_lowercase(), req.q("provider").trim(), req.q("continuation") == "1");
     if aid <= 0 || rt.is_empty() { return Ok(String::new()); }
+    if hive.is_hive_managed_worker(aid) || hive.is_worker_running(aid) { return Err("hive:worker".into()); }
     let (session_bare, saved_thr) = hive.db.get("select coalesce(name,'') as name, coalesce(thread,'') as thread from agents where id=?", args!(aid)).map(|r| {
         let nm = s(&r["name"]); (nm.split_once(':').map(|(_, b)| b.trim().to_string()).unwrap_or_else(|| nm.trim().to_string()), s(&r["thread"]).trim().to_string())
     }).unwrap_or_default();
@@ -99,6 +100,11 @@ pub(crate) fn handle_inbox(hive: &Arc<Hive>, req: &Req) -> Res {
     let aid = if tid > 0 { hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0) } else { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) };
     let (runtime, peek) = (req.q("runtime").trim(), req.q("peek") == "1" || req.q("consume") == "0");
     let inbox_tasks = || hive.db.all("select id,title,status,coalesce(assignee,'agent') as assignee from tasks where agent_id=? and status in ('open','working','idle','needs','waiting_on')", args!(aid));
+    if aid > 0 {
+        if let Err(err) = hive.fence_external_agent(aid) {
+            return Res::json(&json!({"messages":[],"tasks":inbox_tasks(),"coordinator_conflict":true,"active_coordinator":"hive:worker","ownership_transferred":true,"error":err}));
+        }
+    }
     let active_coord = if aid > 0 && !runtime.is_empty() { match claim_inbox_lease(hive, aid, req, peek) { Ok(h) => Some(h), Err(h) => return Res::json(&json!({"messages":[],"tasks":inbox_tasks(),"coordinator_conflict":true,"active_coordinator":h})) } } else { None };
     let wait_secs = req.q("wait").parse::<u64>().unwrap_or(0).min(30);
     if aid > 0 { let (p, m, e) = (req.q("provider").trim(), req.q("model").trim(), req.q("effort").trim()); if !p.is_empty() || !m.is_empty() || !e.is_empty() { hive.sync_external_agent_meta(aid, p, m, e); } }
@@ -177,13 +183,94 @@ pub(crate) fn handle_transfer(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res 
     let res = match dir.as_str() { "hive" | "to_hive" => transfer_to_hive(hive, raw_id, b), "external" | "to_external" => transfer_to_external(hive, raw_id, b), _ => Err("Target must be `hive` or `external`.".into()) };
     match res { Ok(v) => Res::json(&v), Err(e) => Res::err(if e == "Session not found." { 404 } else { 400 }, &e) }
 }
+fn cascade_subagents_to_hive_cloud(
+    hive: &Arc<Hive>,
+    aid: i64,
+    tid: i64,
+    (wk, prov, mdl, eff): (&str, &str, &str, &str),
+    edit_dev: &str,
+    ts: i64,
+) -> usize {
+    let children = hive.non_done_child_subagents(tid, aid, true);
+    let mut moved = 0usize;
+    for ch in &children {
+        let ctid = ch["id"].as_i64().unwrap_or(0);
+        let crid = ch["request_id"].as_i64().unwrap_or(0);
+        let caid = ch["agent_id"].as_i64().unwrap_or(0);
+        if ctid <= 0 { continue; }
+        let mut cnodes = crate::hive::list(&ch["nodes"]);
+        if !cnodes.iter().any(|n| n == "vm") { cnodes.insert(0, "vm".into()); }
+        if !edit_dev.is_empty() && !cnodes.iter().any(|n| n == edit_dev) { cnodes.push(edit_dev.to_string()); }
+        let cnj = json!(cnodes).to_string();
+        let is_ext = s(&ch["agent_role"]) == "external" || s(&ch["agent_kind"]) == "claude" || s(&ch["mode"]) == "external";
+        if is_ext {
+            if caid > 0 {
+                hive.kill_running(caid);
+                clear_lease_hard(hive, caid);
+                hive.bump_runner_epoch(caid);
+                hive.db.run(
+                    "update agents set role='subagent', kind=?, model=case when trim(coalesce(model,''))='' then ? else model end, effort=case when trim(coalesce(effort,''))='' then ? else effort end, thread=NULL, tools='', updated=? where id=?",
+                    args!(wk, mdl, eff, ts, caid),
+                );
+            }
+            hive.db.run(
+                "update tasks set mode='direct', provider=?, model=case when trim(coalesce(model,''))='' then ? else model end, effort=case when trim(coalesce(effort,''))='' then ? else effort end, nodes=?, updated=? where id=?",
+                args!(prov, mdl, eff, cnj, ts, ctid),
+            );
+        } else {
+            hive.db.run("update tasks set nodes=?, updated=? where id=?", args!(cnj, ts, ctid));
+        }
+        if crid > 0 {
+            if let Some(rrow) = hive.db.get("select context from requests where id=?", args!(crid)) {
+                let mut ctx: Value = serde_json::from_str(&s(&rrow["context"])).unwrap_or_else(|_| json!({}));
+                if !ctx.is_object() { ctx = json!({}); }
+                if let Some(m) = ctx.as_object_mut() {
+                    m.insert("execution_target".into(), json!("vm"));
+                    m.insert("edit_on_device".into(), json!(edit_dev));
+                    m.insert("transferred_to".into(), json!("hive"));
+                    m.insert("transferred_at".into(), json!(ts));
+                }
+                hive.db.run("update requests set agent='', context=? where id=?", args!(ctx.to_string(), crid));
+            }
+        }
+        hive.log(caid, ctid, 0, "hive", "Moved subagent to 24/7 Cloud VM with parent session.");
+        moved += 1;
+    }
+    moved
+}
+
 fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, String> {
     let ((mut aid, mut tid), ts) = (resolve_target(hive, raw_id, b)?, now());
     let (folder, proj, orig_ext) = session_meta(hive, aid, tid, &s(&b["folder"]));
-    let (name, wk, prov, mdl, eff, summary, tc, lc, rp) = {
+    let explicit_edit_dev = {
+        let raw = s(&b["edit_on_device"]).trim().to_ascii_lowercase();
+        if !raw.is_empty() {
+            raw
+        } else if b["edit_on_device"].as_bool() == Some(true) {
+            hive.db.all("select kind from nodes where kind in ('mac','windows') order by seen desc limit 1", &[])
+                .first().map(|r| s(&r["kind"])).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let (name, wk, prov, mdl, eff, summary, tc, lc, subagents_moved, rp) = {
         let _lock = hive.assignments.lock().unwrap();
         let cur = (aid > 0).then(|| hive.db.get("select * from agents where id=?", args!(aid))).flatten();
-        if let Some(ref a) = cur { if s(&a["role"]) != "external" && s(&a["kind"]) != "claude" { let (tc, lc) = counts(hive, aid, tid); return Ok(json!({"ok":true,"already":true,"target":"hive","agent_id":aid,"task_id":tid,"name":s(&a["name"]),"role":s(&a["role"]),"kind":s(&a["kind"]),"folder":folder,"project":proj,"tasks_preserved":tc,"logs_preserved":lc,"message":"Session is already managed by Hive.","can_transfer_to_hive":false,"can_transfer_to_external":true})); } }
+        if let Some(ref a) = cur {
+            if s(&a["role"]) != "external" && s(&a["kind"]) != "claude" {
+                let eng = hive.resolve_engine(&s(&b["provider"])).or_else(|_| hive.resolve_engine(""));
+                let (c_prov, c_wk) = eng.as_ref().map(|e| (Hive::engine_id(e).to_string(), Hive::worker_kind_for(e).to_string())).unwrap_or_else(|_| (hive.engine_name().to_string(), s(&a["kind"])));
+                let moved = cascade_subagents_to_hive_cloud(hive, aid, tid, (&c_wk, &c_prov, &s(&a["model"]), &s(&a["effort"])), &explicit_edit_dev, ts);
+                let (tc, lc) = counts(hive, aid, tid);
+                let msg = if moved > 0 {
+                    format!("Session is already managed by Hive, and {moved} subagent(s) moved to Cloud.")
+                } else {
+                    "Session is already managed by Hive.".into()
+                };
+                if moved > 0 { hive.bump(); }
+                return Ok(json!({"ok":true,"already":true,"target":"hive","agent_id":aid,"task_id":tid,"name":s(&a["name"]),"role":s(&a["role"]),"kind":s(&a["kind"]),"folder":folder,"project":proj,"tasks_preserved":tc,"logs_preserved":lc,"subagents_moved":moved,"message":msg,"can_transfer_to_hive":false,"can_transfer_to_external":true}));
+            }
+        }
         if tid <= 0 && aid > 0 { tid = hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by case status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, id desc limit 1", args!(aid)).and_then(|r| r["id"].as_i64()).unwrap_or(0); }
         let trow = (tid > 0).then(|| hive.db.get("select * from tasks where id=?", args!(tid))).flatten();
         let eng = hive.resolve_engine(&{ let p = s(&b["provider"]); if !p.trim().is_empty() { p } else { trow.as_ref().map(|t| s(&t["provider"])).unwrap_or_default() } }).or_else(|_| hive.resolve_engine(""))?;
@@ -195,7 +282,9 @@ fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, 
             aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated,model,effort) values(?,?,'worker',?,'idle',?,?,?,?)", args!(tid, wk.clone(), nm.clone(), ts, ts, mdl.clone(), eff.clone()));
             if tid > 0 { hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid)); } nm
         };
+        hive.kill_running(aid);
         clear_lease_hard(hive, aid);
+        hive.bump_runner_epoch(aid);
         let mut pending = Vec::new();
         for r in hive.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc", args!(aid)) { if let Some(mid) = r["id"].as_i64() { hive.db.run("update messages set seen=1 where id=?", args!(mid)); } let t = s(&r["text"]); if !t.trim().is_empty() { pending.push(t); } }
         let from_lbl = name.split_once(':').map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or("external harness");
@@ -204,7 +293,7 @@ fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, 
         let ag_st = if want { "working" } else if hive.db.get("select 1 from tasks where agent_id=? and status in ('open','working','idle','needs','queued','waiting_on') limit 1", args!(aid)).is_some() { "idle" } else { "done" };
         hive.db.run("update agents set role='worker', kind=?, model=?, effort=?, thread=NULL, tools='', task_id=case when ?>0 then ? else task_id end, status=?, updated=? where id=?", args!(wk.clone(), mdl.clone(), eff.clone(), tid, tid, ag_st, ts, aid));
         let mut nodes = trow.as_ref().map(|t| crate::hive::list(&t["nodes"])).unwrap_or_default(); if !nodes.iter().any(|n| n == "vm") { nodes.insert(0, "vm".into()); }
-        let edit_dev = if !folder.is_empty() && !std::path::Path::new(&folder).is_dir() { hive.db.all("select kind from nodes where kind in ('mac','windows') order by seen desc limit 1", &[]).first().map(|r| s(&r["kind"])).unwrap_or_default() } else { String::new() };
+        let edit_dev = explicit_edit_dev;
         if !edit_dev.is_empty() && !nodes.iter().any(|n| n == &edit_dev) { nodes.push(edit_dev.clone()); }
         if !folder.is_empty() && hive.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
         let nj = json!(nodes).to_string();
@@ -214,20 +303,26 @@ fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, 
             if want { hive.db.run("update tasks set status='working', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped'", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(ts, aid)); }
         }
         let orig = if !orig_ext.is_empty() { orig_ext } else if name.contains(':') { name.clone() } else { String::new() };
-        let mut patch = vec![("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("transferred_to", json!("hive")), ("transferred_at", json!(ts))];
+        let mut patch = vec![("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("vm")), ("edit_on_device", json!(edit_dev.clone())), ("transferred_to", json!("hive")), ("transferred_at", json!(ts))];
         if !orig.is_empty() { patch.push(("original_external_agent", json!(orig))); }
-        if !edit_dev.is_empty() { patch.push(("edit_on_device", json!(edit_dev))); }
         patch_requests(hive, aid, tid, "", &patch);
+        let subagents_moved = cascade_subagents_to_hive_cloud(hive, aid, tid, (&wk, &prov, &mdl, &eff), &edit_dev, ts);
         if tid > 0 { hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'handoff',1,?,1)", args!(ts, aid, tid, &summary)); }
-        hive.log(aid, tid, 0, "hive", &format!("Transferred session from {from_lbl} into Hive-native worker ({prov} · {mdl}). All tasks, logs, and history preserved."));
+        let sub_note = if subagents_moved > 0 { format!(" {subagents_moved} subagent(s) also moved to Cloud.") } else { String::new() };
+        hive.log(aid, tid, 0, "hive", &format!("Transferred session from {from_lbl} into Hive-native worker ({prov} · {mdl}). All tasks, logs, and history preserved.{sub_note}"));
         hive.log(aid, tid, 0, "handoff", &summary);
         let (tc, lc) = counts(hive, aid, tid);
         let rp = if !up.is_empty() { Some(up) } else if !pending.is_empty() { Some(format!("Continue this transferred session and address pending owner message(s):\n{}", pending.join("\n"))) } else if b["resume"] == true { Some("Session transferred cleanly into Hive. Review the handoff context and continue open tasks.".into()) } else { None };
-        (name, wk, prov, mdl, eff, summary, tc, lc, rp)
+        (name, wk, prov, mdl, eff, summary, tc, lc, subagents_moved, rp)
     };
     let resumed = if let Some(prompt) = rp { hive.trigger_worker_turn(aid, prompt); true } else { false };
     hive.bump();
-    Ok(json!({"ok":true,"already":false,"target":"hive","agent_id":aid,"task_id":tid,"name":name,"role":"worker","kind":wk,"provider":prov,"model":mdl,"effort":eff,"folder":folder,"project":proj,"tasks_preserved":tc,"logs_preserved":lc,"handoff_summary":summary,"resumed":resumed,"message":format!("Transferred session into Hive ({prov}) — {tc} task(s) & history preserved."),"can_transfer_to_hive":false,"can_transfer_to_external":true}))
+    let msg = if subagents_moved > 0 {
+        format!("Transferred session into Hive ({prov}) — {tc} task(s) & history preserved, and {subagents_moved} subagent(s) moved to Cloud.")
+    } else {
+        format!("Transferred session into Hive ({prov}) — {tc} task(s) & history preserved.")
+    };
+    Ok(json!({"ok":true,"already":false,"target":"hive","agent_id":aid,"task_id":tid,"name":name,"role":"worker","kind":wk,"provider":prov,"model":mdl,"effort":eff,"folder":folder,"project":proj,"tasks_preserved":tc,"logs_preserved":lc,"subagents_moved":subagents_moved,"handoff_summary":summary,"resumed":resumed,"message":msg,"can_transfer_to_hive":false,"can_transfer_to_external":true}))
 }
 fn transfer_to_external(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, String> {
     let ((mut aid, mut tid), ts) = (resolve_target(hive, raw_id, b)?, now());
@@ -235,9 +330,13 @@ fn transfer_to_external(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Val
     let (cur, trow) = ((aid > 0).then(|| hive.db.get("select * from agents where id=?", args!(aid))).flatten(), (tid > 0).then(|| hive.db.get("select * from tasks where id=?", args!(tid))).flatten());
     let raw_h = s(&b["harness"]);
     let harness = if !raw_h.trim().is_empty() { norm_harness(&raw_h).ok_or_else(|| format!("Unsupported harness '{}'. Use `antigravity`, `claude`, or `codex`.", raw_h.trim()))? } else { cur.as_ref().and_then(|a| s(&a["name"]).split_once(':').and_then(|(p, _)| norm_harness(p))).or_else(|| trow.as_ref().and_then(|t| norm_harness(&s(&t["provider"])))).unwrap_or("antigravity") };
-    if aid > 0 { hive.kill_running(aid); hive.release_all(aid); clear_lease_hard(hive, aid); }
     let (sid, ext_name, summary, tc, lc) = {
         let _lock = hive.assignments.lock().unwrap();
+        if aid > 0 {
+            hive.kill_running(aid);
+            hive.bump_runner_epoch(aid);
+            clear_lease_hard(hive, aid);
+        }
         let sid = extract_uuid(&cur.as_ref().map(|a| s(&a["name"])).unwrap_or_default(), &orig_ext).unwrap_or_else(new_uuid_v4);
         let ext_name = format!("{harness}:{sid}");
         if aid <= 0 { aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'idle',?,?)", args!(tid, ext_name.clone(), ts, ts)); if tid > 0 { hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid)); } }
@@ -249,6 +348,7 @@ fn transfer_to_external(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Val
         let (tc, lc) = counts(hive, aid, tid);
         (sid, ext_name, summary, tc, lc)
     };
+    if aid > 0 { hive.release_all(aid); }
     let resume_prompt = format!("{}\n{summary}", continuity_prompt(hive, aid, &sid, &folder, &[]));
     let cli_bin = match harness { "antigravity" => "agy", "claude" => "claude", "codex" => "codex", other => other };
     let cli_command = format!("{}HIVE_SESSION_OVERRIDE={} {cli_bin}", if folder.is_empty() { String::new() } else { format!("cd {} && ", Hive::shell_quote(&folder)) }, Hive::shell_quote(&ext_name));
@@ -332,6 +432,138 @@ mod tests {
         let (sne, rne) = call(&hive, &tok, "POST", &format!("/api/sessions/{ntid}/transfer"), &[], Some(json!({"direction": "to_external", "harness": "antigravity"})));
         assert!(sne == 200 && rne["session"].as_str().unwrap().len() == 36 && rne["cli_command"].as_str().unwrap().contains("agy") && rne["message"].as_str().is_some_and(|m| !m.is_empty()) && ops::resolve_session_agent(&hive, rne["session"].as_str().unwrap()).is_some());
         assert_eq!((call(&hive, &tok, "POST", &format!("/api/sessions/{ntid}/transfer"), &[], Some(json!({"target": "mars"}))).0, call(&hive, &tok, "POST", &format!("/api/sessions/{ntid}/transfer"), &[], Some(json!({"target": "external", "harness": "bogus"}))).0, call(&hive, &tok, "POST", "/api/sessions/999999/transfer", &[], Some(json!({"target": "hive"}))).0), (400, 400, 404));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn dual_runner_transfer_fences_external_api_and_stale_native_mcp_tokens() {
+        let (hive, tok, dir) = mk("fence");
+        let sid = "6cc30e38-fd29-4164-bb87-1ae6f2d4161c";
+        let ext_agent = format!("antigravity:{sid}");
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,?,?,?,'external','')", args!(now(), "mac", &ext_agent, "use vector deformer cuz you said it's much better", json!({"folder": dir.to_string_lossy(), "project": "sinosphere-sans"}).to_string()));
+        let t1 = hive.add_task(rid, &json!({"title":"Vector deformer","quote":"use vector deformer cuz you said it's much better","mode":"external","agent":&ext_agent,"project":"sinosphere-sans"}));
+        let aid = hive.db.get("select agent_id from tasks where id=?", args!(t1)).unwrap()["agent_id"].as_i64().unwrap();
+        let _ = call(&hive, &tok, "GET", "/api/inbox", &[("session", sid), ("runtime", sid), ("primary", "1"), ("kind", "desktop")], None);
+        assert!(hive.active_coordinator(aid).is_some());
+        // Record a failure on external runner A before transfer.
+        hive.record_evidence(aid, false, "mac_shell", Some("mac_shell: old external failure".into()));
+        let ep0 = hive.runner_epoch(aid);
+
+        // 1. Transfer External -> Hive worker: bumps epoch, clears external leases & TurnEvidence, fences ALL external calls!
+        let (st_tx, rx) = call(&hive, &tok, "POST", &format!("/api/sessions/{t1}/transfer"), &[], Some(json!({"target": "hive", "resume": true})));
+        assert_eq!((st_tx, rx["ok"].as_bool(), rx["role"].as_str()), (200, Some(true), Some("worker")));
+        let ep1 = hive.runner_epoch(aid);
+        assert!(ep1 > ep0, "transfer_to_hive must bump runner_epoch");
+        assert!(hive.active_coordinator(aid).is_none());
+        let before_count = hive.db.get("select count(*) as n from tasks where agent_id=?", args!(aid)).unwrap()["n"].as_i64().unwrap();
+
+        // Stale external runner calls targeting this session/task must ALL be fenced (409) BEFORE mutating DB or evidence!
+        let (s_req, r_req) = call(&hive, &tok, "POST", "/api/requests", &[], Some(json!({"text":"how can i test this out?","node":"mac","agent":&ext_agent,"context":{"project":"sinosphere-sans"}})));
+        let (s_add, r_add) = call(&hive, &tok, "POST", "/api/tasks", &[], Some(json!({"title":"Explain testing","quote":"how can i test this out?","mode":"external","agent":&ext_agent,"project":"sinosphere-sans"})));
+        let (s_end, r_end) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/end"), &[], Some(json!({"done":true,"outcome":"Stale external finish"})));
+        let (s_prg, r_prg) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/progress"), &[], Some(json!({"who":"agent","text":"Stale progress"})));
+        let (s_st, r_st) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/start"), &[], Some(json!({})));
+        let (s_vw, r_vw) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/view"), &[], Some(json!({"html":"<div>stale</div>"})));
+        let (s_dev, r_dev) = call(&hive, &tok, "POST", "/api/device/call", &[], Some(json!({"tool":"mac_shell","args":{"command":"echo hi","timeout":5},"session":&ext_agent})));
+        let (s_apr, r_apr) = call(&hive, &tok, "POST", "/api/approvals", &[], Some(json!({"session":sid,"tool":"shell","action":"destructive_shell","summary":"rm","detail":"rm -rf /tmp/x"})));
+        for (lbl, st, body) in [("requests", s_req, r_req), ("tasks", s_add, r_add), ("end", s_end, r_end), ("progress", s_prg, r_prg), ("start", s_st, r_st), ("view", s_vw, r_vw), ("device", s_dev, r_dev), ("approvals", s_apr, r_apr)] {
+            assert_eq!(st, 409, "stale external {lbl} must be fenced with 409, got {st}: {body}");
+            assert!(s(&body["error"]).contains("Fenced stale external runner"), "{lbl} error must explain fencing: {body}");
+        }
+        assert_eq!(hive.db.get("select count(*) as n from tasks where agent_id=?", args!(aid)).unwrap()["n"].as_i64(), Some(before_count), "fenced add_tasks must insert zero rows");
+        assert_eq!(s(&hive.db.get("select role from agents where id=?", args!(aid)).unwrap()["role"]), "worker", "fenced external calls must never hijack agents.role back to external");
+
+        // /api/inbox, external_idle, and try_resume_external_cli_detail must also fence transferred sessions.
+        let (s_inb, r_inb) = call(&hive, &tok, "GET", "/api/inbox", &[("session", sid), ("runtime", sid), ("primary", "1")], None);
+        assert_eq!((s_inb, r_inb["coordinator_conflict"].as_bool(), r_inb["ownership_transferred"].as_bool(), r_inb["active_coordinator"].as_str()), (200, Some(true), Some(true), Some("hive:worker")));
+        assert!(hive.active_coordinator(aid).is_none(), "fenced /api/inbox must never acquire an external lease");
+        hive.external_idle(aid);
+        assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t1)).unwrap()["status"]), "working", "stale external_idle must never flip Hive worker task to idle");
+        let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: stale',0)", args!(now(), aid, t1));
+        assert_eq!(hive.try_resume_external_cli_detail(&ext_agent, t1, mid, "From owner: stale"), Err("transferred"));
+
+        // 2. Native worker MCP token registered for epoch `ep1` works while owned by Hive, and is fenced after transfer_to_external!
+        let mcp_tok = "native-worker-tok-ep1";
+        hive.mcp.lock().unwrap().insert(mcp_tok.into(), (aid, ep1));
+        let (sm_ok, _) = call(&hive, &tok, "POST", &format!("/mcp/{mcp_tok}"), &[], Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})));
+        assert_eq!(sm_ok, 200, "current-epoch native worker MCP token must work");
+        hive.record_evidence(aid, false, "mac_shell", Some("mac_shell: native worker fail".into()));
+
+        // Transfer Worker -> External: bumps epoch, clears TurnEvidence, fences stale native worker MCP token!
+        let (st_ex, rex) = call(&hive, &tok, "POST", &format!("/api/sessions/{t1}/transfer"), &[], Some(json!({"target": "external", "harness": "antigravity"})));
+        assert_eq!((st_ex, rex["ok"].as_bool(), rex["role"].as_str()), (200, Some(true), Some("external")));
+        let ep2 = hive.runner_epoch(aid);
+        assert!(ep2 > ep1, "transfer_to_external must bump runner_epoch");
+        let (sm_fenced, rm_fenced) = call(&hive, &tok, "POST", &format!("/mcp/{mcp_tok}"), &[], Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_tasks","arguments":{"title":"Zombie task","estimated_mins":5}}})));
+        assert_eq!(sm_fenced, 409, "stale native worker MCP token must be fenced with 409: {rm_fenced}");
+        assert!(s(&rm_fenced["error"]).contains("Fenced stale Hive worker"), "got: {rm_fenced}");
+        // Late evidence from superseded native epoch must never bleed into external runner!
+        hive.record_evidence_for_epoch(aid, ep1, false, "mac_shell", Some("late zombie fail".into()));
+        // External runner now owns the session cleanly and can close its task without cross-runner failure bleed!
+        let (s_end_ok, r_end_ok) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/end"), &[], Some(json!({"done":true,"outcome":"Verified cleanly after transfer back to external."})));
+        assert_eq!(s_end_ok, 200, "external end_tasks must succeed without native failure bleed: {r_end_ok}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn transfer_to_hive_sets_vm_target_and_cascades_to_all_non_done_subagents() {
+        let (hive, tok, dir) = mk("cascade-cloud");
+        let ts = now();
+        let sid = "aa11bb22-3344-4555-8666-77889900aabb";
+        let ext_agent = format!("antigravity:{sid}");
+        let req_id = hive.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac',?,'Ship project',?,'external','')",
+            args!(ts, &ext_agent, json!({"folder": "/Users/you/nonexistent-mac-only-repo", "project": "cloud-proj", "execution_target": "mac", "edit_on_device": "mac"}).to_string()),
+        );
+        let parent_tid = hive.add_task(req_id, &json!({"title":"Parent Lead","quote":"Ship project","mode":"external","agent":&ext_agent,"project":"cloud-proj","nodes":["mac"]}));
+        let parent_aid = hive.db.get("select agent_id from tasks where id=?", args!(parent_tid)).unwrap()["agent_id"].as_i64().unwrap();
+
+        // Child 1: active Hive subagent running on Mac.
+        let c1_rid = hive.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Subagent 1',?,'direct','')",
+            args!(ts, json!({"parent_task_id": parent_tid, "project": "cloud-proj", "execution_target": "mac", "edit_on_device": "mac"}).to_string()),
+        );
+        let c1_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Sub 1','working',?,?)", args!(ts, ts));
+        let c1_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'cloud-proj','Sub 1','Sub 1','[\"mac\"]','normal','working',?,'direct',?,?)", args!(c1_rid, c1_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(c1_tid, c1_aid));
+
+        // Child 2: somehow external child subagent -> must convert to role='subagent' / mode='direct' + VM target!
+        let c2_rid = hive.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','antigravity:child-ext-9999','Subagent 2',?,'external','')",
+            args!(ts, json!({"parent_task_id": parent_tid, "project": "cloud-proj", "execution_target": "mac", "edit_on_device": "mac"}).to_string()),
+        );
+        let c2_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:child-ext-9999','working',?,?)", args!(ts, ts));
+        let c2_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'cloud-proj','Sub 2','Sub 2','[\"mac\"]','normal','working',?,'external',?,?)", args!(c2_rid, c2_aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(c2_tid, c2_aid));
+
+        // Child 3: already done subagent -> must NOT be moved.
+        let c3_rid = hive.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Done sub',?,'direct','')",
+            args!(ts, json!({"parent_task_id": parent_tid, "project": "cloud-proj", "execution_target": "mac", "edit_on_device": "mac"}).to_string()),
+        );
+        let c3_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'cloud-proj','Done Sub','Done Sub','[\"mac\"]','normal','done',0,'direct',?,?)", args!(c3_rid, ts, ts));
+
+        let (st, resp) = call(&hive, &tok, "POST", &format!("/api/sessions/{parent_tid}/transfer"), &[], Some(json!({"target": "hive"})));
+        assert_eq!(st, 200);
+        assert_eq!(resp["subagents_moved"].as_i64(), Some(2), "got: {resp}");
+        assert!(s(&resp["message"]).contains("and 2 subagent(s) moved to Cloud"), "got: {resp}");
+
+        let ctx_of = |rid: i64| serde_json::from_str::<Value>(&s(&hive.db.get("select context from requests where id=?", args!(rid)).unwrap()["context"])).unwrap();
+        let (p_ctx, c1_ctx, c2_ctx, c3_ctx) = (ctx_of(req_id), ctx_of(c1_rid), ctx_of(c2_rid), ctx_of(c3_rid));
+        assert_eq!((p_ctx["execution_target"].as_str(), p_ctx["edit_on_device"].as_str()), (Some("vm"), Some("")));
+        assert_eq!((c1_ctx["execution_target"].as_str(), c1_ctx["edit_on_device"].as_str(), c1_ctx["transferred_to"].as_str()), (Some("vm"), Some(""), Some("hive")));
+        assert_eq!((c2_ctx["execution_target"].as_str(), c2_ctx["edit_on_device"].as_str(), c2_ctx["transferred_to"].as_str()), (Some("vm"), Some(""), Some("hive")));
+        assert_eq!(c3_ctx["execution_target"].as_str(), Some("mac"), "done child subagent must stay untouched");
+
+        assert!(crate::hive::list(&hive.db.get("select nodes from tasks where id=?", args!(c1_tid)).unwrap()["nodes"]).iter().any(|n| n == "vm"));
+        let c2_task = hive.db.get("select mode, nodes from tasks where id=?", args!(c2_tid)).unwrap();
+        let c2_ag = hive.db.get("select role, kind from agents where id=?", args!(c2_aid)).unwrap();
+        assert_eq!((s(&c2_task["mode"]).as_str(), s(&c2_ag["role"]).as_str()), ("direct", "subagent"));
+        assert_ne!(s(&c2_ag["kind"]), "claude");
+        assert!(crate::hive::list(&c2_task["nodes"]).iter().any(|n| n == "vm"));
+        assert!(hive.db.get("select 1 from log where task_id=? and who='hive' and text like '%Cloud VM%'", args!(c1_tid)).is_some());
+        assert!(hive.db.get("select 1 from log where task_id=? and who='hive' and text like '%Cloud VM%'", args!(c2_tid)).is_some());
+        assert!(parent_aid > 0 && c3_tid > 0);
         std::fs::remove_dir_all(dir).ok();
     }
 }

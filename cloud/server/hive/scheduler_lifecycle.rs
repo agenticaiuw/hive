@@ -1,0 +1,398 @@
+//! Scheduler task lifecycle: subagent cascade, node handoff, pause/resume/drop, finish and end_task.
+use super::{list, Hive};
+use crate::{args, db::now, ops};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+impl Hive {
+    /// Finds all non-done, non-dropped child subagent tasks belonging to `(tid, aid)` (including depth-2 children
+    /// and optionally project-scoped subagents in the same named project).
+    pub(crate) fn non_done_child_subagents(&self, tid: i64, aid: i64, include_project_subagents: bool) -> Vec<Value> {
+        let mut session_tids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        if tid > 0 { session_tids.insert(tid); }
+        if aid > 0 {
+            for r in self.db.all("select id from tasks where agent_id=? and status!='dropped'", args!(aid)) {
+                if let Some(id) = r["id"].as_i64().filter(|&n| n > 0) { session_tids.insert(id); }
+            }
+        }
+        let session_name = (aid > 0)
+            .then(|| self.db.get("select coalesce(name,'') as name from agents where id=?", args!(aid)).map(|r| s(&r["name"])))
+            .flatten()
+            .unwrap_or_default();
+        let proj_raw = if tid > 0 {
+            self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(tid)).map(|r| s(&r["p"])).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let canon_proj = if include_project_subagents {
+            super::project_lead::canonical_project_slug(self, &proj_raw)
+        } else {
+            String::new()
+        };
+        let match_named_proj = include_project_subagents && super::project_lead::is_named_project(&canon_proj);
+        let rows = self.db.all(
+            "select t.id, t.request_id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, t.status, t.nodes, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as agent_role, coalesce(a.kind,'') as agent_kind, coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) as parent_task_id, trim(coalesce(json_extract(r.context,'$.handoff_from'),'')) as handoff_from from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where t.status not in ('done','dropped') and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' order by t.id asc",
+            &[],
+        );
+        let mut parent_frontier = session_tids.clone();
+        let mut found_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut out: Vec<Value> = Vec::new();
+        for _depth in 0..4 {
+            let mut added = false;
+            for r in &rows {
+                let cid = r["id"].as_i64().unwrap_or(0);
+                let caid = r["agent_id"].as_i64().unwrap_or(0);
+                if cid <= 0 || session_tids.contains(&cid) || (aid > 0 && caid == aid) || found_ids.contains(&cid) {
+                    continue;
+                }
+                let p_id = r["parent_task_id"].as_i64().unwrap_or(0);
+                let hf = s(&r["handoff_from"]);
+                let by_parent = p_id > 0 && parent_frontier.contains(&p_id);
+                let by_handoff = !session_name.is_empty() && !hf.is_empty() && hf == session_name;
+                let by_project = match_named_proj
+                    && super::project_lead::canonical_project_slug(self, &s(&r["project"])).eq_ignore_ascii_case(&canon_proj)
+                    && (p_id > 0 || s(&r["agent_role"]) == "subagent" || s(&r["mode"]) == "subagent");
+                if by_parent || by_handoff || by_project {
+                    found_ids.insert(cid);
+                    parent_frontier.insert(cid);
+                    out.push(r.clone());
+                    added = true;
+                }
+            }
+            if !added { break; }
+        }
+        out
+    }
+
+    /// 1-click handoff of a session between Local-First Mac and 24/7 Cloud VM (with optional auto-failover on Mac sleep).
+    pub fn handoff_task_node(self: &Arc<Self>, tid: i64, target: &str, reason: &str) -> Result<Value, String> {
+        let tgt = target.trim().to_ascii_lowercase();
+        if !matches!(tgt.as_str(), "mac" | "vm" | "auto") {
+            return Err("Target must be `mac`, `vm`, or `auto`.".into());
+        }
+        let t = self.db.get("select id, request_id, agent_id, status, nodes from tasks where id=?", args!(tid)).ok_or("No such task.")?;
+        let req_id = t["request_id"].as_i64().unwrap_or(0);
+        let aid = t["agent_id"].as_i64().unwrap_or(0);
+        let want_node = if tgt == "mac" { "mac" } else { "vm" };
+        let edit_dev = if tgt == "mac" { "mac" } else { "" };
+        let ts = now();
+        let apply_one = |task_id: i64, rid: i64, nodes_val: &Value| {
+            let mut nodes = list(nodes_val);
+            if !nodes.iter().any(|n| n == want_node) { nodes.push(want_node.into()); }
+            if rid > 0 {
+                if let Some(req_row) = self.db.get("select context from requests where id=?", args!(rid)) {
+                    let mut ctx: Value = serde_json::from_str(&s(&req_row["context"])).unwrap_or_else(|_| json!({}));
+                    if !ctx.is_object() { ctx = json!({}); }
+                    if let Some(m) = ctx.as_object_mut() {
+                        m.insert("execution_target".into(), json!(tgt));
+                        m.insert("edit_on_device".into(), json!(edit_dev));
+                        m.insert("auto_failover".into(), json!(true));
+                    }
+                    self.db.run("update requests set context=? where id=?", args!(ctx.to_string(), rid));
+                }
+            }
+            self.db.run("update tasks set nodes=?, updated=case when status in ('done','needs','dropped') then updated else ? end where id=?", args!(json!(nodes).to_string(), ts, task_id));
+        };
+        apply_one(tid, req_id, &t["nodes"]);
+        let target_lbl = if tgt == "mac" { "Mac (Local-First)" } else { "24/7 Cloud VM" };
+        let children = self.non_done_child_subagents(tid, aid, false);
+        let mut subagents_moved = 0usize;
+        for ch in &children {
+            let ctid = ch["id"].as_i64().unwrap_or(0);
+            let crid = ch["request_id"].as_i64().unwrap_or(0);
+            let caid = ch["agent_id"].as_i64().unwrap_or(0);
+            if ctid <= 0 { continue; }
+            apply_one(ctid, crid, &ch["nodes"]);
+            let cnote = if reason.trim().is_empty() {
+                format!("Execution target cascaded to {target_lbl} with parent session.")
+            } else {
+                format!("Handed off to {target_lbl} with parent session ({})", reason.trim())
+            };
+            self.log(caid, ctid, 0, "hive", &cnote);
+            subagents_moved += 1;
+        }
+        let base_note = if reason.trim().is_empty() {
+            format!("Execution target switched to {target_lbl}.")
+        } else {
+            format!("Handed off to {target_lbl} ({})", reason.trim())
+        };
+        let note = if subagents_moved > 0 {
+            format!("{base_note} ({subagents_moved} subagent(s) moved).")
+        } else {
+            base_note
+        };
+        self.log(aid, tid, 0, "hive", &note);
+        self.bump();
+        Ok(json!({"ok": true, "task_id": tid, "target": tgt, "subagents_moved": subagents_moved, "note": note}))
+    }
+
+    /// Record Mac sleep/wake power transitions and automatically fail over active Mac-local tasks to 24/7 Cloud VM on sleep.
+    pub fn handle_node_power(self: &Arc<Self>, node_kind: &str, power_state: &str) -> Value {
+        let kind = if node_kind.trim().is_empty() { "mac" } else { node_kind.trim() };
+        let st = power_state.trim().to_ascii_lowercase();
+        let ts = now();
+        let mut handed_off = Vec::new();
+        if st == "sleeping" || st == "offline" {
+            let rows = self.db.all(
+                "select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued','waiting_on') and t.mode!='checklist'",
+                &[],
+            );
+            for r in rows {
+                let ctx: Value = serde_json::from_str(&s(&r["context"])).unwrap_or_else(|_| json!({}));
+                let on_dev = s(&ctx["edit_on_device"]);
+                let exec_tgt = s(&ctx["execution_target"]);
+                if on_dev == kind || exec_tgt == kind {
+                    let tid = r["id"].as_i64().unwrap_or(0);
+                    if tid > 0 && self.handoff_task_node(tid, "vm", &format!("{kind} went to sleep — automatic Cloud VM failover")).is_ok() {
+                        handed_off.push(tid);
+                    }
+                }
+            }
+        }
+        self.db.run("update nodes set meta=json_set(coalesce(meta,'{}'), '$.power', ?, '$.power_at', ?) where kind=?", args!(st.clone(), ts, kind));
+        self.bump();
+        json!({"ok": true, "node": kind, "state": st, "handed_off": handed_off})
+    }
+
+    pub fn start_now(&self, task_id: i64) -> Result<(), String> {
+        let _lock = self.assignments.lock().unwrap();
+        let t = self.db.get("select status, coalesce(assignee,'agent') as assignee from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        if s(&t["assignee"]) == "owner" { return Ok(()); }
+        if !matches!(s(&t["status"]).as_str(), "queued" | "waiting_on") { return Err(format!("it's {}, not waiting", s(&t["status"]))); }
+        self.db.run("update tasks set agent_id=null, status='open', updated=? where id=?", args!(now(), task_id));
+        self.bump();
+        Ok(())
+    }
+
+    fn halt_task_locked(self: &Arc<Self>, task_id: i64, drop_it: bool) -> Result<(), String> {
+        let task = self.db.get("select status, agent_id, request_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        let st = s(&task["status"]);
+        let aid_row = task["agent_id"].as_i64().unwrap_or(0);
+        let req_row = task["request_id"].as_i64().unwrap_or(0);
+        if !drop_it && !matches!(st.as_str(), "open" | "queued" | "waiting_on" | "working" | "needs") {
+            return Err(format!("task is {st}, cannot pause"));
+        }
+        let ts = now();
+        let (sql, child_sql) = if drop_it {
+            ("update tasks set status='dropped', updated=? where id=?", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs','idle') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
+        } else {
+            ("update tasks set status='idle', progress='Paused by owner.', updated=? where id=?", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
+        };
+        self.db.run(sql, args!(ts, task_id));
+        self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task_id));
+        if drop_it {
+            let sib_ids: Vec<i64> = if aid_row > 0 { self.db.all("select id from tasks where id!=? and agent_id=? and status!='dropped'", args!(task_id, aid_row)) }
+                else if req_row > 0 { self.db.all("select id from tasks where id!=? and request_id=? and status!='dropped'", args!(task_id, req_row)) }
+                else { vec![] }.into_iter().filter_map(|r| r["id"].as_i64()).collect();
+            for sid in sib_ids {
+                self.db.run("update tasks set status='dropped', updated=? where id=?", args!(ts, sid));
+                self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, sid));
+                ops::resolve_open_clarifications(self, sid, aid_row, "task_dropped");
+            }
+            ops::resolve_open_clarifications(self, task_id, aid_row, "task_dropped");
+        }
+        for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
+            let _ = self.halt_task_locked(cid, drop_it);
+        }
+        let mut aids: Vec<i64> = self.db.all("select id from agents where task_id=?", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
+        if let Some(aid) = task["agent_id"].as_i64().filter(|&id| id > 0 && !aids.contains(&id)) { aids.push(aid); }
+        for aid in aids {
+            self.kill_running(aid);
+            self.bump_runner_epoch(aid);
+            self.release_all(aid);
+            self.db.run("update agents set status='idle', updated=? where id=? and task_id=?", args!(ts, aid, task_id));
+        }
+        if !drop_it { self.log(0, task_id, 0, "hive", "Paused by owner."); }
+        self.bump();
+        Ok(())
+    }
+
+    pub fn pause_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
+        let _lock = self.assignments.lock().unwrap();
+        self.halt_task_locked(task_id, false)
+    }
+
+    pub fn resume_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
+        let task = self.db.get("select status, agent_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
+        if !matches!(s(&task["status"]).as_str(), "idle" | "queued" | "waiting_on" | "needs") {
+            return Err(format!("task is {}, not paused", s(&task["status"])));
+        }
+        if task["agent_id"].as_i64().is_some_and(|id| id > 0) {
+            return self.message_task(task_id, 0, "Resume where you left off.", "owner");
+        }
+        self.db.run("update tasks set status='open', progress='Resuming…', why=null, need=null, updated=? where id=?", args!(now(), task_id));
+        self.log(0, task_id, 0, "hive", "Resumed by owner.");
+        self.bump();
+        let me = self.clone();
+        std::thread::spawn(move || me.start_agent(task_id));
+        Ok(())
+    }
+
+    pub fn drop_task(self: &Arc<Self>, task_id: i64) {
+        let _lock = self.assignments.lock().unwrap();
+        let _ = self.halt_task_locked(task_id, true);
+    }
+
+    pub fn unblock_dependents(self: &Arc<Self>, completed_tid: i64) -> Vec<i64> {
+        crate::db::catchup_view::unblock_dependents(self, completed_tid)
+    }
+
+    fn advance_or_set_agent_status(&self, agent: i64, fallback_status: &str) {
+        let is_ext = self.db.get("select kind, coalesce(role,'') as role from agents where id=?", args!(agent)).is_some_and(|a| s(&a["kind"]) == "claude" || s(&a["role"]) == "external");
+        let sql = if is_ext { "select id from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and status in ('working','open') order by case status when 'working' then 0 else 1 end, id desc limit 1" } else { "select id from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and status='working' order by id desc limit 1" };
+        if let Some(next_id) = self.db.get(sql, args!(agent)).and_then(|r| r["id"].as_i64()) { self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent)); }
+        else { self.db.run("update agents set status=?, updated=? where id=?", args!(fallback_status, now(), agent)); }
+    }
+
+    pub(super) fn close_agent_tabs(self: &Arc<Self>, task: i64) {
+        let tabs = self.agent_tabs.lock().unwrap().remove(&task).unwrap_or_default();
+        if tabs.is_empty() { return; }
+        let hive = Arc::clone(self);
+        std::thread::spawn(move || {
+            for (node_id, tab_id) in tabs {
+                if let Some(node) = hive.db.get("select id, kind, name, seen, tools from nodes where id=?", args!(node_id)) {
+                    let _ = hive.call_node(&node, "browser_close", &json!({"tab": tab_id}), 0, 15);
+                }
+            }
+        });
+    }
+
+    pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
+        let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let (req_id, proj, title, mode) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]), s(&info["mode"]));
+        let reply_txt = s(&e["reply"]);
+        if !reply_txt.trim().is_empty() {
+            let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
+            if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
+        }
+        if e["done"] == true {
+            let (out, out_html, out_diff, out_ctrl) = (!matches!(mode.as_str(), "checklist" | "external")).then(|| crate::db::catchup_view::resolve_direct_session_deliverable(self, task, agent, req_id, &s(&e["outcome"]), &s(&e["outcome_html"]), &s(&e["outcome_diff"]), &s(&info["controls_json"]))).flatten().unwrap_or_else(|| (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"])));
+            let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
+            let prog = format!("[done] {}", short(summary_src, 240));
+            let ts = now();
+            let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
+            if e["manual"] == true { self.db.run("update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=max(coalesce(reviewed_at,0), coalesce(nullif(updated,0), at, ?)), updated=coalesce(nullif(updated,0), at, ?) where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, ts, ts, task)); }
+            else { self.db.run("update tasks set status='done', needs_is_error=0, resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, chg, chg, ts, task)); }
+            self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task));
+            ops::resolve_open_clarifications(self, task, agent, "task_done");
+            self.advance_or_set_agent_status(agent, "done");
+            self.release_all(agent);
+            self.close_agent_tabs(task);
+            self.log(agent, task, 0, "done", &out);
+            ops::record_project_outcome(self, &proj, task, &title, &out);
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
+            crate::db::life_os::complete_linked_opportunity(self, task, &out);
+            self.unblock_dependents(task);
+            if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
+                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(&out, 400)), "handoff");
+            }
+        } else {
+            let unresolved = self.unresolved_deps(&self.task_deps(&info));
+            if !unresolved.is_empty() {
+                let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                let (w, no, nh, nd) = (s(&e["why"]), s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
+                let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
+                self.db.run("update tasks set status='waiting_on', needs_is_error=0, resume_at=0, why=null, need=null, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, updated=? where id=?", args!(no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog.clone(), now(), task));
+                ops::resolve_open_clarifications(self, task, agent, "waiting_on");
+                ops::expire_takeover_approvals(self, agent);
+                self.advance_or_set_agent_status(agent, "idle");
+                self.log(agent, task, 0, "progress", &prog);
+                self.log(0, task, 0, "worker", &format!("Task #{task} ({}) waiting on {wait_lbl}", short(&title, 100)));
+            } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
+                if let Some(apr) = self.turn_decided_approval(agent, task) { self.resume_from_decided_approval(agent, task, &apr); return true; }
+                let has_apr = ops::has_pending_approval(self, agent, task);
+                let (why, need) = (s(&e["why"]), s(&e["need"]));
+                let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
+                let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
+                let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
+                self.db.run("update tasks set status='needs', needs_is_error=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(i64::from(e["is_error"] == true), nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
+                if !has_apr { ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]); }
+                ops::expire_takeover_approvals(self, agent);
+                self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
+                self.advance_or_set_agent_status(agent, "idle");
+                if !has_apr {
+                    self.log(agent, task, 0, "needs you", &format!("{why} Needs: {need}"));
+                    self.log(0, task, 0, "worker", &format!("Task #{task} ({}) needs owner: {}", short(&title, 100), short(&need, 200)));
+                    if !self.local.is_empty() {
+                        self.maybe_schedule_monitor(task, "needs", &format!("Task #{task} ({}) stopped needing help: {why} | Needs: {need}. Inspect task #{task}; unblock via manage_worker if you can, else leave a clear note (or empty reply if already clear).", short(&title, 100)));
+                    }
+                }
+            } else { return false; }
+        }
+        self.monitors.lock().unwrap().remove(&task);
+        self.nudges.lock().unwrap().remove(&agent);
+        self.rechecked.lock().unwrap().remove(&agent);
+        self.evidence.lock().unwrap().remove(&agent);
+        self.bump();
+        let _ = self.drain_queued_messages(agent, task);
+        true
+    }
+
+    pub fn end_task(self: &Arc<Self>, task: i64, e: &Value) -> Result<(), String> {
+        let agent = self.db.get("select agent_id from tasks where id=?", args!(task)).and_then(|r| r["agent_id"].as_i64()).ok_or(format!("there's no task #{task} with an agent"))?;
+        let mut owned_e;
+        let e = if let Some(raw_out) = e["outcome"].as_str().filter(|o| o.contains("![")) {
+            let folder = self.task_folder(task);
+            let uploaded = self.auto_upload_outcome_images(raw_out, &folder);
+            if uploaded != raw_out {
+                owned_e = e.clone();
+                if let Some(m) = owned_e.as_object_mut() { m.insert("outcome".into(), json!(uploaded)); }
+                &owned_e
+            } else {
+                e
+            }
+        } else {
+            e
+        };
+        if e["done"] == true {
+            if let Err((tag, msg)) = self.check_completion_gates(agent, task, e) { self.log(agent, task, 0, "gate", tag); return Err(msg); }
+        } else {
+            let mut passed_deps = Self::parse_depends_on(&e["depends_on"]);
+            for d in Self::parse_depends_on(&e["depends_on_json"]) { if d > 0 && !passed_deps.contains(&d) { passed_deps.push(d); } }
+            if !passed_deps.is_empty() { self.update_task_depends_on(task, &json!(passed_deps))?; }
+            if e["is_error"] != true && !s(&e["need"]).trim().is_empty() { self.check_browser_autonomy_before_punt(agent, task, &format!("{} {}", s(&e["why"]), s(&e["need"])))?; }
+        }
+        if self.finish(agent, task, e) {
+            if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {
+                crate::db::catchup_view::record_influences(self, agent, task, "end_tasks", infs);
+            }
+            Ok(())
+        } else {
+            Err("Say done with outcome, or needs with why and need.".into())
+        }
+    }
+
+    /// The owner worked a control in a task's live view: save the state they changed, then steer the task's agent with the exact action.
+    pub fn view_action(self: &Arc<Self>, task_id: i64, action: &Value) -> Result<Value, String> {
+        let state = ops::task_state(self, task_id, &action["state"])?;
+        let kind = s(&action["kind"]);
+        if kind == "clarify" || !s(&action["choice"]).trim().is_empty() {
+            let mut res = ops::answer_clarification(self, task_id, action)?;
+            res["state"] = state;
+            return Ok(res);
+        }
+        self.message_task(task_id, 0, &ops::action_text("this task's live view", action, &state), "owner")?;
+        Ok(json!({"ok": true, "state": state}))
+    }
+
+    /// A new request from the owner for the orchestrator to plan.
+    pub fn owner_request(&self, node: &str, text: &str, context: &Value) -> i64 {
+        let rid = self.db.run("insert into requests(at,node,agent,text,context) values(?,?,'',?,?)", args!(now(), node, text, context.clone()));
+        self.log(0, 0, rid, &format!("owner via {node}"), text);
+        self.bump();
+        rid
+    }
+
+    /// "Tweak with Agent": open a session whose live view is the interface itself, so the owner can point at any part and say what to change.
+    pub fn tweak_app(self: &Arc<Self>, slug: &str) -> Result<Value, String> {
+        let app = ops::list_apps(self).into_iter().find(|a| a["slug"] == slug).ok_or("No such app.")?;
+        let title = s(&app["title"]);
+        let task = self.start_direct_session(&json!({
+            "title": format!("Tweak {title}"),
+            "prompt": format!("Customize my installed interface \"{title}\" (`{slug}`). It is this task's live view: I'll point at parts of it and say what to change. Read its HTML with ui(action=\"export_addon\", slug=\"{slug}\"), save each change with ui(action=\"publish_app\", slug=\"{slug}\"), then show it again with ui(action=\"use_interface\", slug=\"{slug}\")."),
+        }))?;
+        ops::use_interface(self, task["id"].as_i64().unwrap_or(0), slug, &Value::Null)?;
+        Ok(task)
+    }
+}

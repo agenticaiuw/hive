@@ -375,19 +375,53 @@ struct OutcomeImageItem: Equatable, Identifiable { let caption, source: String; 
 
 struct OutcomeImageSource: Equatable {
     let apiPath: String?; let localURL, remoteURL: URL?; let displayName: String
+    private static let queryValueAllowed: CharacterSet = {
+        var c = CharacterSet.alphanumerics
+        c.insert(charactersIn: "-_.~")
+        return c
+    }()
+    static func filePreviewAPIPath(for localPath: String) -> String {
+        let enc = localPath.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? localPath
+        return "/api/file-preview?path=\(enc)&raw=1"
+    }
+    private static func previewTargetPath(from api: String) -> String? {
+        guard let comps = URLComponents(string: "http://localhost\(api)"),
+              let raw = comps.queryItems?.first(where: { $0.name == "path" })?.value else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    private static func ensureRawPreviewQuery(_ api: String) -> String {
+        let low = api.lowercased()
+        if low.contains("&raw=1") || low.contains("?raw=1") { return api }
+        return api.contains("?") ? "\(api)&raw=1" : "\(api)?raw=1"
+    }
     static func resolve(_ raw: String) -> OutcomeImageSource {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), p = (t.hasPrefix("<") && t.hasSuffix(">")) ? String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) : t
         let low = p.lowercased(), nm: (String) -> String = { let n = ($0 as NSString).lastPathComponent; return n.isEmpty ? "Image" : n }
         if low.hasPrefix("http://") || low.hasPrefix("https://") {
+            if let r = p.range(of: "/api/file-preview?") {
+                let api = ensureRawPreviewQuery(String(p[r.lowerBound...]))
+                let target = previewTargetPath(from: api)
+                let loc = target.flatMap { ($0.hasPrefix("/") && !$0.hasPrefix("/api/")) ? URL(fileURLWithPath: $0) : nil }
+                return .init(apiPath: api, localURL: loc, remoteURL: URL(string: p), displayName: nm(target ?? api))
+            }
             if let r = p.range(of: "/api/files/") { let api = String(p[r.lowerBound...]); return .init(apiPath: api, localURL: nil, remoteURL: URL(string: p), displayName: nm(api)) }
             let u = URL(string: p); return .init(apiPath: nil, localURL: nil, remoteURL: u, displayName: nm(u?.lastPathComponent ?? ""))
+        }
+        if low.hasPrefix("/api/file-preview?") || low.hasPrefix("api/file-preview?") {
+            let api = ensureRawPreviewQuery(p.hasPrefix("/") ? p : "/\(p)")
+            let target = previewTargetPath(from: api)
+            let loc = target.flatMap { ($0.hasPrefix("/") && !$0.hasPrefix("/api/")) ? URL(fileURLWithPath: $0) : nil }
+            return .init(apiPath: api, localURL: loc, remoteURL: nil, displayName: nm(target ?? api))
         }
         if low.hasPrefix("/api/files/") || low.hasPrefix("api/files/") {
             let api = p.hasPrefix("/") ? p : "/\(p)", rest = String(api.dropFirst("/api/files".count))
             let loc = ["/Users/", "/home/", "/var/", "/tmp/", "/private/"].contains(where: { rest.hasPrefix($0) }) ? URL(fileURLWithPath: rest.removingPercentEncoding ?? rest) : nil
             return .init(apiPath: api, localURL: loc, remoteURL: nil, displayName: nm(loc?.path ?? api))
         }
-        if let loc = IdeStore.localFileURL(for: p) { return .init(apiPath: nil, localURL: loc, remoteURL: nil, displayName: nm(loc.path)) }
+        if let loc = IdeStore.localFileURL(for: p) {
+            return .init(apiPath: filePreviewAPIPath(for: loc.path), localURL: loc, remoteURL: nil, displayName: nm(loc.path))
+        }
         return .init(apiPath: nil, localURL: nil, remoteURL: nil, displayName: "Image")
     }
 }
@@ -407,6 +441,9 @@ enum RichOutcomeParser {
         let h = href.trimmingCharacters(in: .whitespacesAndNewlines), low = h.lowercased()
         guard !h.isEmpty else { return false }
         if isBang { return true }
+        if low.hasPrefix("/api/file-preview?") || low.hasPrefix("api/file-preview?") || ((low.hasPrefix("http://") || low.hasPrefix("https://")) && low.contains("/api/file-preview?")) {
+            return isImageFilename(OutcomeImageSource.resolve(h).displayName) || isImageFilename(label)
+        }
         if low.hasPrefix("/api/files/") || low.hasPrefix("api/files/") || ((low.hasPrefix("http://") || low.hasPrefix("https://")) && low.contains("/api/files/")) { return isImageFilename(h) || isImageFilename(label) }
         if let loc = IdeStore.localFileURL(for: h) { return isImageFilename(loc.path) || isImageFilename(label) }
         return (low.hasPrefix("http://") || low.hasPrefix("https://")) && isImageFilename(h)
@@ -674,27 +711,35 @@ private struct OutcomeImageCard: View {
         let cached = Self.cache.object(forKey: source as NSString); _picture = State(initialValue: cached); _loadDone = State(initialValue: cached != nil)
     }
     private func store(_ img: NSImage) { Self.cache.setObject(img, forKey: source as NSString, cost: max(1, Int(img.size.width * img.size.height * 4))); picture = img; loadDone = true }
+    private func fetchAPI(_ api: String) async -> Data? {
+        let parts = api.split(separator: "?", maxSplits: 1)
+        let rawPath = String(parts[0])
+        let encPath = rawPath.contains("%") ? rawPath : (rawPath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawPath)
+        let encApi = parts.count > 1 ? "\(encPath)?\(parts[1])" : encPath
+        if let d = await IdeStore.shared.apiData("GET", encApi, silent: true) { return d }
+        if let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token), let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200 { return d }
+        return nil
+    }
     private func loadBytes(_ src: OutcomeImageSource) async -> Data? {
         if let loc = src.localURL {
             if let d = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: loc) }).value { return d }
-            if src.apiPath == nil && loc.deletingLastPathComponent().lastPathComponent == "files" {
+            if loc.deletingLastPathComponent().lastPathComponent == "files" {
                 let nm = loc.lastPathComponent, api = nm.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }.map { "/api/files/\($0)" } ?? "/api/files/\(nm)"
-                if let d = await IdeStore.shared.apiData("GET", api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api) { return d }
+                if let d = await fetchAPI(api) { return d }
             }
+            let previewApi = src.apiPath ?? OutcomeImageSource.filePreviewAPIPath(for: loc.path)
+            if let d = await fetchAPI(previewApi) { return d }
         }
-        if let api = src.apiPath {
-            let encApi = api.contains("%") ? api : (api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
-            if let d = await IdeStore.shared.apiData("GET", encApi) { return d }
-            if let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token), let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200 { return d }
-        }
+        if let api = src.apiPath, src.localURL == nil, let d = await fetchAPI(api) { return d }
         if let r = src.remoteURL, src.apiPath == nil, let (d, resp) = try? await URLSession.shared.data(from: r), (resp as? HTTPURLResponse)?.statusCode == 200 { return d }
         return nil
     }
     var body: some View {
         let resolved = OutcomeImageSource.resolve(source), title = caption.isEmpty ? resolved.displayName : caption
+        let existingLocal = resolved.localURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         Group {
             if let picture {
-                Button { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) } label: {
+                Button { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: existingLocal) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
                             .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
@@ -703,10 +748,11 @@ private struct OutcomeImageCard: View {
                         }
                     }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
-                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: resolved.localURL) }
+                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: existingLocal) }
                     Button("Open in Preview") {
-                        if let loc = resolved.localURL, FileManager.default.fileExists(atPath: loc.path) { NSWorkspace.shared.open(loc) }
-                        else if let api = resolved.apiPath, let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token) { NSWorkspace.shared.open(u) }
+                        if let loc = existingLocal { NSWorkspace.shared.open(loc) }
+                        else if let api = resolved.apiPath ?? resolved.localURL.map({ OutcomeImageSource.filePreviewAPIPath(for: $0.path) }),
+                                let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token) { NSWorkspace.shared.open(u) }
                         else if let rem = resolved.remoteURL { NSWorkspace.shared.open(rem) }
                         else { onOpenLink(source) }
                     }
@@ -881,7 +927,7 @@ struct TaskOutcomeWorkspaceView: View {
     let item: TaskItem; var sessionTasks: [TaskItem] = []; let keptUnread: Bool; var centeredMaxWidth: CGFloat? = nil
     var showInlineDecisionSubmit = false
     @ObservedObject var s: IdeStore
-    let onQuote: (String) -> Void; var onFollowUp: ((TaskItem) -> Void)? = nil; var onSelectTask: ((Int) -> Void)? = nil
+    let onQuote: (String) -> Void; var onSelectTask: ((Int) -> Void)? = nil
     let onToggleKeepUnread: () -> Void
     @State private var showOriginalQuote = false; @State private var showRecalled = false
     @State private var expandedRecalledIds: Set<String> = []; @State private var openRecalledMenuId: String? = nil
@@ -1040,16 +1086,6 @@ struct TaskOutcomeWorkspaceView: View {
                     }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).padding(.horizontal, 10).frame(height: 28)
                         .background(s.ttsSpeaking ? Ink.alertBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(s.ttsSpeaking ? Ink.alertLine : Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
-                let isQueued = s.isFollowUpQueued(item.id)
-                Button { if let onFollowUp { onFollowUp(item) } else { s.toggleFollowUp(task: item) } } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: isQueued ? "checkmark" : "arrowshape.turn.up.left").font(.system(size: 10.5, weight: .semibold))
-                        Text(isQueued ? "In prompt" : "Follow up").font(Ink.metaFont(.semibold))
-                        Text("⌘R").font(mono(9.5)).foregroundStyle(isQueued ? Ink.honey : Ink.faint)
-                            .padding(.horizontal, 4).padding(.vertical, 1).background(Ink.hover, in: RoundedRectangle(cornerRadius: 4))
-                    }.foregroundStyle(isQueued ? Ink.honey : Ink.text).padding(.horizontal, 10).frame(height: 28)
-                        .background(isQueued ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isQueued ? Ink.honey.opacity(0.5) : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("r", modifiers: .command).help("Add or remove this task inline in your next prompt (⌘R)")
                 if isDone || isNeeds {
                     Button {
                         if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }

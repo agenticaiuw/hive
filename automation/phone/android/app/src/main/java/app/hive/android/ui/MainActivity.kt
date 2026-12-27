@@ -19,6 +19,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -51,6 +53,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var update: Button
     private var latest: String? = null
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
     @Volatile private var activeBase: String = ""
 
     // Hive's dark-only obsidian + crisp blue design tokens.
@@ -96,6 +99,19 @@ class MainActivity : Activity() {
                     val host = r.url.host ?: return false
                     if (host == "127.0.0.1" || host == Uri.parse(activeBase).host) return false
                     startActivity(Intent(Intent.ACTION_VIEW, r.url)); return true
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(v: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                    fileCallback?.onReceiveValue(null)
+                    fileCallback = cb
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    return runCatching { startActivityForResult(Intent.createChooser(intent, "Attach photo or file"), 9042); true }
+                        .getOrElse { fileCallback = null; false }
                 }
             }
         }
@@ -242,6 +258,19 @@ class MainActivity : Activity() {
     }
 
     private val tick = object : Runnable { override fun run() { refresh(); ui.postDelayed(this, 1500) } }
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 9042) return
+        val cb = fileCallback; fileCallback = null
+        if (resultCode != RESULT_OK || data == null) { cb?.onReceiveValue(null); return }
+        val uris = buildList {
+            data.clipData?.let { clip -> for (i in 0 until clip.itemCount) clip.getItemAt(i)?.uri?.let(::add) }
+            if (isEmpty()) data.data?.let(::add)
+        }
+        cb?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
     override fun onResume() { super.onResume(); ui.post(tick) }
     override fun onPause() { super.onPause(); ui.removeCallbacks(tick) }
 

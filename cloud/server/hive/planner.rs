@@ -243,7 +243,7 @@ impl Hive {
         let selection = chat_selection_with_models(&eng, &ctx, &self.raw_provider_models(Self::engine_id(&eng)))?;
         let (cwd, tok) = (self.repo.as_deref().unwrap_or(&self.state), crate::api::random(24));
         let mcp_url = (!self.local.is_empty()).then(|| {
-            self.mcp.lock().unwrap().insert(tok.clone(), 0);
+            self.mcp.lock().unwrap().insert(tok.clone(), (0, 0));
             format!("{}/mcp/{tok}", self.local)
         });
         let kinds = self.kinds();

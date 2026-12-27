@@ -76,9 +76,10 @@ final class IdeStore: ObservableObject {
     var uiDrafts: [String: String] = [:]
     var uiDraftTimestamps: [String: Int64] = [:]
     var dirtyDraftKeys: Set<String> = []
+    var knownServerDraftKeys: Set<String> = []
     var pendingViewState: [String: [String: Any]] = [:]
     var pendingViewStateSeq: [String: Int] = [:]
-    private var flushingViewState = Set<String>()
+    var flushingViewState = Set<String>()
     @Published var draftFiles: [String: [URL]] = [:]
     var draftSaveTasks: [String: Task<Void, Never>] = [:]
     var suppressingDraftSave = false
@@ -139,178 +140,7 @@ final class IdeStore: ObservableObject {
             saveDraft(activeDraftKey, input)
         }
     }
-    func draftKey(for taskId: Int) -> String {
-        if let t = allTasks.first(where: { $0.id == taskId }) ?? (loadedTask?.id == taskId ? loadedTask : nil) {
-            if t.agentRole == "external" && !t.agentName.isEmpty { return String("session:x:\(t.agentName)".prefix(96)) }
-            if t.agentId > 0 { return "session:a:\(t.agentId)" }
-        }
-        return "chat:\(taskId)"
-    }
-    var activeDraftKey: String {
-        if page == .coach { return "coach:main" }
-        if let id = selectedChat { return draftKey(for: id) }
-        if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
-        return "chat:new"
-    }
-    func draft(for key: String) -> String { uiDrafts[key] ?? "" }
-    func files(for key: String) -> [URL] { draftFiles[key] ?? [] }
-    private func persistDraftFiles() {
-        let encoded = draftFiles.mapValues { $0.map(\.path) }.filter { !$0.value.isEmpty }
-        defaults.set(encoded, forKey: "hive.ui_draft_files")
-    }
-    func setDraftFiles(_ urls: [URL], forKey key: String) {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { return }
-        if urls.isEmpty { draftFiles.removeValue(forKey: k) } else { draftFiles[k] = urls }
-        persistDraftFiles()
-    }
-    func addDraftFile(_ url: URL, forKey key: String? = nil) {
-        let k = key ?? activeDraftKey; var list = draftFiles[k] ?? []
-        if !list.contains(url) { list.append(url); setDraftFiles(list, forKey: k) }
-    }
-    func removeDraftFile(_ url: URL, forKey key: String? = nil) {
-        let k = key ?? activeDraftKey; guard var list = draftFiles[k] else { return }
-        list.removeAll { $0 == url }; setDraftFiles(list, forKey: k)
-    }
-    func restoreFailedFiles(_ batch: [URL], forKey key: String) {
-        guard !batch.isEmpty else { return }
-        var cur = draftFiles[key] ?? []; cur.insert(contentsOf: batch.filter { !cur.contains($0) }, at: 0); setDraftFiles(cur, forKey: key)
-    }
-    func filesBinding(for key: String) -> Binding<[URL]> {
-        Binding(get: { self.draftFiles[key] ?? [] }, set: { self.setDraftFiles($0, forKey: key) })
-    }
-    var appVersionLabel: String {
-        let v = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
-        let b = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
-        if !v.isEmpty && !b.isEmpty && v != b { return "v\(v) (\(b))" }
-        return !v.isEmpty ? "v\(v)" : (!b.isEmpty ? "build \(b)" : "local")
-    }
-    func loadActiveDraft() {
-        suppressingDraftSave = true
-        input = draft(for: activeDraftKey)
-        suppressingDraftSave = false
-    }
-    func clearDraftNow(_ key: String) {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { return }
-        let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        draftSaveTasks[k]?.cancel()
-        draftSaveTasks.removeValue(forKey: k)
-        uiDrafts.removeValue(forKey: k)
-        uiDraftTimestamps[k] = ts
-        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
-        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-        dirtyDraftKeys.insert(k)
-        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-        guard syncSelection else { return }
-        Task {
-            if await api("POST", "/api/drafts", body: ["key": k, "text": "", "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts {
-                    dirtyDraftKeys.remove(k)
-                    defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-                }
-            }
-        }
-    }
-    func restoreFailedDraft(_ raw: String, forKey key: String) {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if activeDraftKey == k {
-            input = Composer.mergeRestoredDraft(raw, current: input)
-        } else {
-            saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
-        }
-    }
-    private var draftDefaultsPersistWork: DispatchWorkItem?
-    private func scheduleDraftDefaultsPersist() {
-        draftDefaultsPersistWork?.cancel()
-        let w = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.defaults.set(self.uiDrafts, forKey: "hive.ui_drafts")
-            self.defaults.set(self.uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-            self.defaults.set(Array(self.dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-        }
-        draftDefaultsPersistWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
-    }
-    func saveDraft(_ key: String, _ text: String) {
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty else { return }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(k); return }
-        let ts = Int64(Date().timeIntervalSince1970 * 1000)
-        uiDrafts[k] = text; uiDraftTimestamps[k] = ts
-        guard syncSelection else { scheduleDraftDefaultsPersist(); return }
-        // Keep local-only inline attachment tokens (images/files/folders/elements) in local UserDefaults without leaking raw PUA paths to Web drafts.
-        let hasLocalInline = text.contains(ChatTextView.imgStart) || text.contains(ChatTextView.fileStart) || text.contains(ChatTextView.folderStart) || text.contains(ChatTextView.elemStart) || text.contains(ChatTextView.followUpStart)
-        guard !hasLocalInline else { scheduleDraftDefaultsPersist(); return }
-        dirtyDraftKeys.insert(k)
-        scheduleDraftDefaultsPersist()
-        draftSaveTasks[k]?.cancel()
-        draftSaveTasks[k] = Task {
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            if await api("POST", "/api/drafts", body: ["key": k, "text": text, "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k); scheduleDraftDefaultsPersist() }
-            }
-        }
-    }
-    static func deepMergeJSON(_ base: [String: Any], with patch: [String: Any]) -> [String: Any] {
-        var out = base
-        for (k, v) in patch {
-            if let pd = v as? [String: Any], let bd = out[k] as? [String: Any] {
-                out[k] = deepMergeJSON(bd, with: pd)
-            } else {
-                out[k] = v
-            }
-        }
-        return out
-    }
-    private func persistPendingViewState() {
-        var raw: [String: String] = [:]
-        for (k, obj) in pendingViewState {
-            if let s = safeJSONString(obj) { raw[k] = s }
-        }
-        defaults.set(raw, forKey: "hive.pending_view_state")
-    }
-    func queuePendingViewState(taskId: Int, patch: [String: Any]) {
-        guard taskId > 0, !patch.isEmpty else { return }
-        let k = "\(taskId)"
-        pendingViewState[k] = Self.deepMergeJSON(pendingViewState[k] ?? [:], with: patch)
-        pendingViewStateSeq[k, default: 0] += 1
-        persistPendingViewState()
-    }
-    func flushPendingViewState(taskId: Int? = nil) async {
-        let keys: [String] = taskId.map { ["\($0)"] } ?? Array(pendingViewState.keys)
-        for k in keys {
-            guard let tid = Int(k), tid > 0, let payload = pendingViewState[k], !payload.isEmpty else { continue }
-            guard !flushingViewState.contains(k) else { continue }
-            let seq = pendingViewStateSeq[k] ?? 0
-            flushingViewState.insert(k)
-            let ok = await api("POST", "/api/tasks/\(tid)/state", body: payload, idempotent: true) != nil
-            flushingViewState.remove(k)
-            if ok {
-                if (pendingViewStateSeq[k] ?? 0) == seq {
-                    pendingViewState.removeValue(forKey: k)
-                    persistPendingViewState()
-                } else {
-                    await flushPendingViewState(taskId: tid)
-                }
-            }
-        }
-    }
-    func flushDirtyDrafts() async {
-        guard syncSelection, !dirtyDraftKeys.isEmpty else { return }
-        for k in Array(dirtyDraftKeys) {
-            let txt = uiDrafts[k] ?? ""
-            let hasLocalInline = txt.contains(ChatTextView.imgStart) || txt.contains(ChatTextView.fileStart) || txt.contains(ChatTextView.folderStart) || txt.contains(ChatTextView.elemStart) || txt.contains(ChatTextView.followUpStart)
-            if hasLocalInline { dirtyDraftKeys.remove(k); continue }
-            let ts = uiDraftTimestamps[k] ?? Int64(Date().timeIntervalSince1970 * 1000)
-            if await api("POST", "/api/drafts", body: ["key": k, "text": txt, "client_ts": ts], idempotent: true) != nil {
-                if (uiDraftTimestamps[k] ?? 0) <= ts { dirtyDraftKeys.remove(k) }
-            }
-        }
-        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
-    }
+    var draftDefaultsPersistWork: DispatchWorkItem?
     @Published var lifePlanner = LifePlannerState()
     var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
@@ -454,7 +284,7 @@ final class IdeStore: ObservableObject {
         }
     }
 
-    private let syncSelection: Bool
+    let syncSelection: Bool
 
     init(defaults: UserDefaults = .standard, startPolling: Bool = true) {
         self.defaults = defaults
@@ -490,19 +320,26 @@ final class IdeStore: ObservableObject {
                let remote = resp["drafts"] as? [String: String] {
                 let rTs = (resp["ts"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
                 let rCleared = (resp["cleared"] as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]
-                for (k, clearedAt) in rCleared where clearedAt > (uiDraftTimestamps[k] ?? 0) {
-                    uiDrafts.removeValue(forKey: k)
-                    uiDraftTimestamps[k] = clearedAt
-                    if activeDraftKey == k && !input.isEmpty { loadActiveDraft() }
-                }
-                for (k, v) in remote where (uiDrafts[k] ?? "").isEmpty && !v.isEmpty {
-                    let localTs = uiDraftTimestamps[k] ?? 0
-                    let remoteTs = rTs[k] ?? 0
-                    if localTs == 0 || remoteTs > localTs {
-                        uiDrafts[k] = v
-                        if remoteTs > 0 { uiDraftTimestamps[k] = remoteTs }
+                for (k, v) in remote where !v.isEmpty { knownServerDraftKeys.insert(k) }
+                for (k, clearedAt) in rCleared {
+                    for ak in draftAliasKeys(for: k) where clearedAt > (uiDraftTimestamps[ak] ?? 0) {
+                        uiDrafts.removeValue(forKey: ak)
+                        uiDraftTimestamps[ak] = clearedAt
+                        if activeDraftKey == ak && !input.isEmpty { loadActiveDraft() }
                     }
                 }
+                for (k, v) in remote where !v.isEmpty {
+                    let aliases = draftAliasKeys(for: k)
+                    if aliases.contains(where: { !(uiDrafts[$0] ?? "").isEmpty }) { continue }
+                    let maxLocalTs = aliases.map { uiDraftTimestamps[$0] ?? 0 }.max() ?? 0
+                    let maxRemoteCleared = aliases.map { rCleared[$0] ?? 0 }.max() ?? 0
+                    let remoteTs = rTs[k] ?? 0
+                    if maxRemoteCleared > 0 && remoteTs <= maxRemoteCleared { continue }
+                    if maxLocalTs > 0 && remoteTs <= maxLocalTs { continue }
+                    uiDrafts[k] = v
+                    if remoteTs > 0 { uiDraftTimestamps[k] = remoteTs }
+                }
+                pruneStaleDraftAliases()
                 defaults.set(uiDrafts, forKey: "hive.ui_drafts")
                 defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
                 if input.isEmpty, let restored = uiDrafts[activeDraftKey], !restored.isEmpty {
@@ -869,7 +706,7 @@ final class IdeStore: ObservableObject {
                         let names = Self.codexTitles()
                         for i in next.indices { next[i].applyChatName(from: names) }
                     }
-                    applyOptimisticReadState(to: &next); if next != tasks { tasks = next }
+                    applyOptimisticReadState(to: &next); if next != tasks { tasks = next; pruneStaleDraftAliases() }
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let rows = v["approvals"] as? [[String: Any]] {

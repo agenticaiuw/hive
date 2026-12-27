@@ -1,0 +1,46 @@
+//! Human-readable device labels for tasks (server host vs. paired Mac/Windows/phone).
+
+use super::s;
+use serde_json::Value;
+
+pub(super) fn server_host_label() -> String {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let raw = std::process::Command::new("hostname").output().ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().split('.').next().unwrap_or("").to_string())
+            .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("localhost"))
+            .unwrap_or_default();
+        if cfg!(target_os = "linux") {
+            if raw.is_empty() { "Cloud VM".into() } else { format!("Cloud VM · {raw}") }
+        } else if cfg!(target_os = "macos") {
+            if raw.is_empty() { "This Mac".into() } else { raw }
+        } else if cfg!(windows) {
+            if raw.is_empty() { "This PC".into() } else { raw }
+        } else if raw.is_empty() { "Hive Server".into() } else { raw }
+    }).clone()
+}
+
+pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
+    let kinds = crate::hive::list(&task["nodes"]);
+    let dev_name = |kind: &str| -> String {
+        nodes.iter().find(|n| s(&n["kind"]).eq_ignore_ascii_case(kind))
+            .map(|n| s(&n["name"])).filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| match kind { "mac" => "Mac", "windows" => "Windows", "phone" | "android" => "Phone", "browser" => "Browser", _ => kind }.into())
+    };
+    let is_ext = s(&task["mode"]) == "external" || s(&task["agent_role"]) == "external";
+    if is_ext {
+        for k in ["mac", "windows", "phone", "android"] {
+            if kinds.iter().any(|n| n == k) { return dev_name(k); }
+        }
+        return nodes.iter().find(|n| matches!(s(&n["kind"]).as_str(), "mac" | "windows"))
+            .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "Local device".into());
+    }
+    let srv = server_host_label();
+    if cfg!(target_os = "linux") {
+        for k in ["mac", "windows"] {
+            if kinds.iter().any(|n| n == k) { return format!("{srv} → {}", dev_name(k)); }
+        }
+    }
+    srv
+}

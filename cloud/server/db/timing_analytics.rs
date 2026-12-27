@@ -350,7 +350,7 @@ mod tests {
         assert_eq!((calibrate_estimate_mins(&hive, "demo-api", 20), calibrate_estimate_mins(&hive, "other", 20), calibrate_estimate_mins(&hive, "demo-api", 0)), (30, 30, 0));
         let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w','working',?,?)", args!(now(), now()));
         let ptid = hive.db.run("insert into tasks(project,title,status,agent_id,mode,at,updated) values('demo-api','Session','working',?,'worker',?,?)", args!(aid, now(), now()));
-        let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Track A","estimated_mins":20},{"title":"Track B","estimated_mins":10}]}), aid, ptid).unwrap())).unwrap();
+        let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Track A","quote":"Run Track A","estimated_mins":20},{"title":"Track B","quote":"Run Track B","estimated_mins":10}]}), aid, ptid).unwrap())).unwrap();
         assert_eq!((added["tasks"][0]["estimated_mins"].as_i64(), added["tasks"][0]["raw_estimated_mins"].as_i64()), (Some(30), Some(20)));
         assert!(s(&added["calibration_hint"]).contains("1.50x") && s(&added["tip"]).contains("spawn_subagent"));
         for i in 0..3 { add(&hive, ("slow-svc", &format!("Slow {i}"), "done", "agent"), (10, t0 + i * 60 * m, t0 + (i * 60 + 50) * m), (0, "", 0)); add(&hive, ("fast-svc", &format!("Fast {i}"), "done", "agent"), (20, t0 + i * 60 * m, t0 + (i * 60 + 4) * m), (0, "", 0)); }
@@ -400,7 +400,7 @@ mod tests {
         // add_tasks auto-fills omitted estimated_mins and never stores 0.
         let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','external','antigravity:sess-timing','working',?,?)", args!(now(), now()));
         let ptid = hive.db.run("insert into tasks(project,title,status,agent_id,mode,at,updated) values('beta-app','Session','working',?,'worker',?,?)", args!(aid, now(), now()));
-        let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"No est task"}]}), aid, ptid).unwrap())).unwrap();
+        let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"No est task","quote":"No est task"}]}), aid, ptid).unwrap())).unwrap();
         let ck_id = added["tasks"][0]["id"].as_i64().unwrap();
         assert_eq!((added["tasks"][0]["estimated_mins"].as_i64(), added["tasks"][0].get("raw_estimated_mins")), (Some(16), None));
         assert_eq!(hive.db.get("select estimated_mins from tasks where id=?", args!(ck_id)).unwrap()["estimated_mins"].as_i64(), Some(16));

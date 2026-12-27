@@ -1004,4 +1004,33 @@ mod tests {
 
         std::fs::remove_dir_all(state).ok();
     }
+
+    #[test]
+    fn subagent_checklist_tasks_always_carry_is_subagent_true_in_state() {
+        let (hive, state) = mk_hive("subagent-checklist");
+        let ts = now();
+        hive.db.run("insert into projects(slug,title,path,node,updated) values('nova','Nova','/tmp/nova','mac',?)", args!(ts));
+        let a_lead = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Nova Lead','working',?,?)", args!(ts, ts));
+        let t_lead = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'nova','Lead work','Lead work','[\"vm\"]','normal','working',?,'direct',?,?)", args!(a_lead, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_lead, a_lead));
+
+        let a_sub_named = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Named Sub','working',?,?)", args!(ts, ts));
+        let t_sub_ck_named = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'nova','Internal sub step','Internal sub step','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(a_sub_named, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_sub_ck_named, a_sub_named));
+
+        let a_sub_gen = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','General Sub','working',?,?)", args!(ts, ts));
+        let t_sub_ck_gen = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'general','General sub step','General sub step','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(a_sub_gen, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_sub_ck_gen, a_sub_gen));
+
+        let st = get_state_json(&hive);
+        let tasks = st["tasks"].as_array().unwrap();
+        let lead_row = tasks.iter().find(|t| t["id"].as_i64() == Some(t_lead)).unwrap();
+        let sub_named_row = tasks.iter().find(|t| t["id"].as_i64() == Some(t_sub_ck_named)).unwrap();
+        let sub_gen_row = tasks.iter().find(|t| t["id"].as_i64() == Some(t_sub_ck_gen)).unwrap();
+        assert_eq!(lead_row["is_subagent"].as_bool(), Some(false));
+        assert_eq!(sub_named_row["is_subagent"].as_bool(), Some(true), "named-project subagent checklist task must have is_subagent=true");
+        assert_eq!(sub_gen_row["is_subagent"].as_bool(), Some(true), "general-project subagent checklist task must have is_subagent=true");
+
+        std::fs::remove_dir_all(state).ok();
+    }
 }

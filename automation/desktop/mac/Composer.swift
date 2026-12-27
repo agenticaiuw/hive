@@ -134,7 +134,8 @@ final class ChatTextView: NSTextView {
         return (id, ttl.isEmpty ? "Task" : ttl)
     }
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
-    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil; var onBeforeSubmit: (() -> Void)? = nil; var onDidClearLiveText: (() -> Void)? = nil
+    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
+    var onOpenTask: ((Int) -> Void)? = nil; var onBeforeSubmit: (() -> Void)? = nil; var onDidClearLiveText: (() -> Void)? = nil
     private var lastReportedVisualContent = false
     private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
     private var cachedAttrFontSize: CGFloat = -1; private var cachedBaseAttrs: [NSAttributedString.Key: Any] = [:]
@@ -469,6 +470,11 @@ final class ChatTextView: NSTextView {
                 } else {
                     ImageLightboxPanel.shared.openSource(im.path, title: title)
                 }
+                return
+            }
+            if let fu = att as? FollowUpAttachment {
+                if fu.taskId > 0, let onOpenTask { onOpenTask(fu.taskId) }
+                else { QuotePreviewPanel.shared.show(title: "Associated task", text: fu.title) }
                 return
             }
             if let q = att as? QuoteAttachment {
@@ -832,6 +838,7 @@ struct Composer: View {
     var focusToken = 0
     var fullWidth = false
     var sessionLevel = false
+    var associatedTask: TaskItem? = nil
     private final class EditorRef { weak var view: ChatTextView? }
     @State private var localAttachSeq = 0
     @State private var editorRef = EditorRef()
@@ -877,6 +884,7 @@ struct Composer: View {
             if choice != nil { return "Add optional details or send your choice…" }
             return decision.clarifyOptions.isEmpty ? "Type your reply…" : "Choose above or type your own answer…"
         }
+        if associatedTask != nil { return "Reply about this task…" }
         if sessionLevel { return "Message this agent…" }
         return s.selectedChat != nil ? "Steer or reply…" : (s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…") }
     private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
@@ -955,8 +963,21 @@ struct Composer: View {
         guard !lines.isEmpty, lines.allSatisfy({ $0 == ">" || $0.hasPrefix("> ") }) else { return nil }
         return lines.map { $0.hasPrefix("> ") ? String($0.dropFirst(2)) : "" }.joined(separator: "\n")
     }
+    static func composeTaskAssociatedSend(composed: String, followUpIds: [Int], associatedTask: TaskItem?) -> (text: String, followUpIds: [Int], targetTaskId: Int?) {
+        guard let task = associatedTask, task.id > 0, !task.isOwnerTask else { return (composed, followUpIds, nil) }
+        var ids = followUpIds
+        if !ids.contains(task.id) { ids.insert(task.id, at: 0) }
+        let rawTitle = task.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? task.displayTitle : task.title
+        let cleanTitle = CalmRailModel.cleanTitle(rawTitle)
+        let label = cleanTitle.isEmpty ? "Task #\(task.id)" : cleanTitle
+        let trimmed = composed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let out = trimmed.contains("Follow up on ")
+            ? composed
+            : (trimmed.isEmpty ? "> Follow up on “\(label)”" : "> Follow up on “\(label)”\n\n\(composed)")
+        return (out, ids, task.id)
+    }
     @discardableResult private func send(_ overrideText: String? = nil, queue: Bool = false) -> Bool {
-        let raw = overrideText ?? editorRef.view?.encodedText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), fuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = s.selectedChat, dk = s.activeDraftKey
+        let raw = overrideText ?? editorRef.view?.encodedText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), parsedFuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = associatedTask?.id ?? s.selectedChat, dk = s.activeDraftKey
         let uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
         var composed = parsed.text
         if let dir = parsed.folder, !dir.isEmpty {
@@ -966,7 +987,9 @@ struct Composer: View {
             } else { composed = composed.isEmpty ? "Folder: \(dir)" : "\(composed)\n\nFolder: \(dir)" }
         }
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil else { return false }
-        let sendSig = "ui:\(target ?? -999)|\(queue)|\(option?.label ?? "")|\(composed)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
+        let assoc = Self.composeTaskAssociatedSend(composed: composed, followUpIds: parsedFuIds, associatedTask: option == nil ? associatedTask : nil)
+        let sendText = assoc.text, fuIds = assoc.followUpIds, targetTaskId = assoc.targetTaskId
+        let sendSig = "ui:\(target ?? -999)|\(queue)|\(option?.label ?? "")|\(sendText)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let prevAnswered = s.answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
         if let submittedKey { s.answeredClarifyKey = submittedKey }
@@ -975,7 +998,7 @@ struct Composer: View {
         s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
-            let ok = await s.send(composed, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds)
+            let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }

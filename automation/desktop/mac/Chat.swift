@@ -850,7 +850,9 @@ struct LogInputView: View {
 // Renders owner messages in Logs with the exact same inline chip cells used by the Composer (quotes inline, clickable Image 1 / <filename> pills).
 struct OwnerInlineMessageView: NSViewRepresentable {
     let raw: String
-    private static func encodedFromLog(_ text: String) -> String {
+    var taskId: Int = 0
+    var onOpenTask: ((Int) -> Void)? = nil
+    static func encodedFromLog(_ text: String, taskId: Int = 0) -> String {
         let parts = text.components(separatedBy: "\n\n")
         var attachedPaths: [String] = []
         for p in parts where p.hasPrefix("Attachment: ") {
@@ -867,7 +869,11 @@ struct OwnerInlineMessageView: NSViewRepresentable {
             guard !trimmed.isEmpty else { continue }
             if trimmed.hasPrefix("Attachment: ") { continue }
             if let quoted = Composer.extractQuote(trimmed) {
-                pieces.append("\(ChatTextView.quoteStart)\(quoted)\(ChatTextView.quoteEnd)")
+                if let fuTitle = Self.extractFollowUpTitle(quoted) {
+                    pieces.append(ChatTextView.followUpToken(id: max(taskId, 1), title: fuTitle))
+                } else {
+                    pieces.append("\(ChatTextView.quoteStart)\(quoted)\(ChatTextView.quoteEnd)")
+                }
             } else if trimmed.hasPrefix("[Image "), trimmed.hasSuffix("]"), let colon = trimmed.firstIndex(of: ":") {
                 let idxStr = trimmed.dropFirst("[Image ".count).prefix { $0.isNumber }
                 let n = Int(idxStr) ?? 0
@@ -889,6 +895,16 @@ struct OwnerInlineMessageView: NSViewRepresentable {
         }
         return pieces.joined(separator: " ")
     }
+    private static func extractFollowUpTitle(_ quoted: String) -> String? {
+        let q = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (pre, suf) in [("Follow up on “", "”"), ("Follow up on \"", "\"")] {
+            if q.hasPrefix(pre), q.hasSuffix(suf), q.count > pre.count + suf.count {
+                let inner = String(q.dropFirst(pre.count).dropLast(suf.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty { return inner }
+            }
+        }
+        return nil
+    }
     func makeNSView(context: Context) -> ChatTextView {
         let v = ChatTextView(frame: NSRect(x: 0, y: 0, width: 532, height: 22))
         v.isEditable = false; v.isSelectable = true; v.drawsBackground = false
@@ -900,11 +916,13 @@ struct OwnerInlineMessageView: NSViewRepresentable {
         v.lockReadOnlyWrap = true
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         v.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        v.setEncodedText(Self.encodedFromLog(raw))
+        v.onOpenTask = taskId > 0 ? onOpenTask : nil
+        v.setEncodedText(Self.encodedFromLog(raw, taskId: taskId))
         return v
     }
     func updateNSView(_ v: ChatTextView, context: Context) {
-        let enc = Self.encodedFromLog(raw)
+        v.onOpenTask = taskId > 0 ? onOpenTask : nil
+        let enc = Self.encodedFromLog(raw, taskId: taskId)
         if v.encodedText != enc { v.setEncodedText(enc) }
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ChatTextView, context: Context) -> CGSize? {
@@ -956,7 +974,7 @@ struct MessageView: View, Equatable {
             AttachmentPreview(path: e.text).frame(maxWidth: .infinity, alignment: .leading)
         } else if e.who.hasPrefix("owner") {
             VStack(alignment: .trailing, spacing: 3) {
-                OwnerInlineMessageView(raw: e.text)
+                OwnerInlineMessageView(raw: e.text, taskId: e.task, onOpenTask: openTask)
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     .background(Ink.hover, in: RoundedRectangle(cornerRadius: 18))
                     .frame(maxWidth: 560, alignment: .trailing)
@@ -1210,6 +1228,10 @@ struct ChatScrollPosition: Equatable {
     }
     static func nextFollowing(wasFollowing: Bool, old: ChatScrollPosition, new: ChatScrollPosition) -> (following: Bool, pinToBottom: Bool) {
         if new.nearBottom { return (true, false) }
+        // Initial hydration from empty/short content to full log height must stay pinned at the latest messages.
+        if wasFollowing && old.content <= old.viewport + 16 && new.content > new.viewport + 16 && new.offset <= 24 {
+            return (true, true)
+        }
         // Content grew (e.g., async screenshot decoded or new output arrived) without the user scrolling up: stay pinned at the bottom.
         if wasFollowing && new.content > old.content + 1 && new.offset >= old.offset - 4 {
             return (true, true)
@@ -1278,6 +1300,18 @@ struct ChatView: View {
             lastMsg = norm; out.append(.message(raw))
         }
         return out
+    }
+
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        guard s.focusLogId <= 0 else { return }
+        DispatchQueue.main.async {
+            guard s.focusLogId <= 0 else { return }
+            proxy.scrollTo("end", anchor: .bottom)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard following && s.focusLogId <= 0 else { return }
+            proxy.scrollTo("end", anchor: .bottom)
+        }
     }
 
     private func focusTarget(in list: [Row], lid: Int) -> Int? {
@@ -1385,22 +1419,31 @@ struct ChatView: View {
           .onChange(of: s.latestRowId) { _, _ in
               if let tid = focusTarget(in: list, lid: s.focusLogId) {
                   following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
-              } else if s.focusLogId <= 0 && following { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+              } else if s.focusLogId <= 0 && following { scrollToLatest(proxy) }
+          }
+          .onChange(of: s.loadingChat) { wasLoading, isLoading in
+              if wasLoading && !isLoading && following && s.focusLogId <= 0 { scrollToLatest(proxy) }
+          }
+          .onChange(of: shown.count) { oldCount, newCount in
+              if newCount > oldCount && following && s.focusLogId <= 0 { scrollToLatest(proxy) }
           }
           .onChange(of: s.focusLogId) { _, lid in
               guard let tid = focusTarget(in: list, lid: lid) else { return }
               following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
           }
-          .onChange(of: s.ownerSendRevision) { _, _ in following = true; DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+          .onChange(of: s.ownerSendRevision) { _, _ in following = true; scrollToLatest(proxy) }
           .onChange(of: s.selectedChat) { _, _ in
               opened = []; visibleCount = 35; following = s.focusLogId <= 0
-              if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+              scrollToLatest(proxy)
           }
           .onAppear {
               if s.log.isEmpty && !s.loadingChat && s.selectedChat != nil { s.refreshChat() }
               if let tid = focusTarget(in: list, lid: s.focusLogId) {
                   following = false; DispatchQueue.main.async { proxy.scrollTo(tid, anchor: .center) }
-              } else if s.focusLogId <= 0 { DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
+              } else {
+                  following = true
+                  scrollToLatest(proxy)
+              }
           }
         }
         .overlay {

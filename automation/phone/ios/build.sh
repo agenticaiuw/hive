@@ -145,7 +145,8 @@ info = {
     "LSRequiresIPhoneOS": True,
     "MinimumOSVersion": "18.0",
     "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
-    "NSCameraUsageDescription": "Hive uses the camera to scan the pairing QR code from your computer.",
+    "NSCameraUsageDescription": "Hive uses the camera to scan the pairing QR code or attach a photo to a message.",
+    "NSPhotoLibraryUsageDescription": "Hive accesses your photo library when you attach photos or screenshots to a message.",
     "NSLocalNetworkUsageDescription": "Hive connects directly to your Hive Server over HTTPS or your local Wi-Fi network.",
     "NSMicrophoneUsageDescription": "Hive listens for the wake word 'hive' when hands-free voice control is enabled.",
     "NSSpeechRecognitionUsageDescription": "Hive recognizes the wake word 'hive' and your spoken commands on-device.",
@@ -407,7 +408,8 @@ ditto target/HivePhone/HiveSafari.appex $app/PlugIns/HiveSafari.appex
 plutil -replace UIFileSharingEnabled -bool true $app/Info.plist
 plutil -replace NSLocalNetworkUsageDescription -string "Hive connects to this iPhone's developer services and offers pairing in Developer Mode." $app/Info.plist
 plutil -replace NSBonjourServices -json '["_remotepairing._tcp","_remotepairing-pairable-host._tcp"]' $app/Info.plist
-plutil -replace NSCameraUsageDescription -string "Hive uses the camera to scan the pairing QR code from your computer." $app/Info.plist
+plutil -replace NSCameraUsageDescription -string "Hive uses the camera to scan the pairing QR code or attach a photo to a message." $app/Info.plist
+plutil -replace NSPhotoLibraryUsageDescription -string "Hive accesses your photo library when you attach photos or screenshots to a message." $app/Info.plist
 plutil -replace NSMicrophoneUsageDescription -string "Hive listens for the exact wake word 'hive' when hands-free voice control is enabled." $app/Info.plist
 plutil -replace NSSpeechRecognitionUsageDescription -string "Hive recognizes the exact wake word 'hive' and your spoken command on-device." $app/Info.plist
 plutil -replace UIBackgroundModes -json '["audio"]' $app/Info.plist

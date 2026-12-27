@@ -239,11 +239,15 @@ extension IdeStore {
     nonisolated static func serverFileURL(for target: String, base: String, token: String) -> URL? {
         let t = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (t.hasPrefix("/api/") || t.hasPrefix("/app/")), !base.isEmpty else { return nil }
-        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/")), parts = t.split(separator: "?", maxSplits: 1)
+        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let fragParts = t.split(separator: "#", maxSplits: 1)
+        let noFrag = String(fragParts[0]), frag = fragParts.count > 1 ? "#\(fragParts[1])" : ""
+        let parts = noFrag.split(separator: "?", maxSplits: 1)
         let encPath = String(parts[0]).contains("%") ? String(parts[0]) : (String(parts[0]).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(parts[0]))
         let full = parts.count > 1 ? "\(encPath)?\(parts[1])" : encPath, sep = parts.count > 1 ? "&" : "?"
-        let encKey = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        return URL(string: "\(cleanBase)\(full)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")")
+        let keyAllowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&=+"))
+        let encKey = token.addingPercentEncoding(withAllowedCharacters: keyAllowed) ?? token
+        return URL(string: "\(cleanBase)\(full)\(token.isEmpty ? "" : "\(sep)key=\(encKey)")\(frag)")
     }
     func openExternalApp(for agentName: String, harness: String = "") {
         let low = "\(agentName) \(harness)".lowercased()
@@ -275,13 +279,21 @@ extension IdeStore {
             guard let p = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
             return URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
         }
-        if t.hasPrefix("hive:///") { let r = String(t.dropFirst("hive://".count)); return URL(fileURLWithPath: ((r.removingPercentEncoding ?? r) as NSString).expandingTildeInPath) }
+        if t.hasPrefix("hive:///") {
+            let raw = String(t.dropFirst("hive://".count))
+            let noFrag = String(raw.split(separator: "#", maxSplits: 1).first ?? raw[...])
+            return URL(fileURLWithPath: ((noFrag.removingPercentEncoding ?? noFrag) as NSString).expandingTildeInPath)
+        }
         if t.hasPrefix("file://") {
             if let u = URL(string: t), u.isFileURL { return u }
-            let r = String(t.dropFirst("file://".count))
-            return URL(fileURLWithPath: ((r.removingPercentEncoding ?? r) as NSString).expandingTildeInPath)
+            let raw = String(t.dropFirst("file://".count))
+            let noFrag = String(raw.split(separator: "#", maxSplits: 1).first ?? raw[...])
+            return URL(fileURLWithPath: ((noFrag.removingPercentEncoding ?? noFrag) as NSString).expandingTildeInPath)
         }
-        if (t.hasPrefix("/") && !t.hasPrefix("/api/") && !t.hasPrefix("/app/")) || t.hasPrefix("~") { return URL(fileURLWithPath: (t as NSString).expandingTildeInPath) }
+        if (t.hasPrefix("/") && !t.hasPrefix("/api/") && !t.hasPrefix("/app/")) || t.hasPrefix("~") {
+            let noFrag = String(t.split(separator: "#", maxSplits: 1).first ?? t[...])
+            return URL(fileURLWithPath: (noFrag as NSString).expandingTildeInPath)
+        }
         return nil
     }
     func open(task id: Int, focusLogId: Int = 0) {
@@ -313,7 +325,27 @@ extension IdeStore {
         resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let openTasks = id.flatMap { tid in sessions.first { $0.focus.id == tid || $0.tasks.contains { $0.id == tid } }?.tasks }.map(BoardSession.visiblePanelTasks) ?? []
         sessionTab = (fresh || inFolder || preferActivity) ? .activity : (!openTasks.isEmpty ? .tasks : .workspace)
-        if activeDraftKey != prevDraftKey { let d = draft(for: activeDraftKey); suppressingDraftSave = true; input = d.isEmpty && id != nil ? draft(for: "chat:\(id!)") : d; suppressingDraftSave = false }
+        if activeDraftKey != prevDraftKey {
+            let canon = activeDraftKey
+            var resolved = draft(for: canon)
+            if resolved.isEmpty, let tid = id {
+                let legacyKey = "chat:\(tid)"
+                if legacyKey != canon {
+                    let legacyText = draft(for: legacyKey)
+                    if !legacyText.isEmpty {
+                        let canonTs = uiDraftTimestamps[canon] ?? 0
+                        let legacyTs = uiDraftTimestamps[legacyKey] ?? 0
+                        if canonTs <= legacyTs {
+                            resolved = legacyText
+                            saveDraft(canon, legacyText)
+                        } else {
+                            clearDraftAlias(legacyKey, ts: max(canonTs, Int64(Date().timeIntervalSince1970 * 1000)), syncRemote: true, persistImmediately: true)
+                        }
+                    }
+                }
+            }
+            suppressingDraftSave = true; input = resolved; suppressingDraftSave = false
+        }
         if let local { provider = local.provider; log = local.entries; latestRowId = log.count }
         if inFolder && provider.isEmpty { provider = providers.first { localExecutable($0.id) != nil }?.id ?? "" }
         refreshChat()
@@ -478,11 +510,11 @@ extension IdeStore {
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = []) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil) async -> Bool {
         if page == .coach {
             return await sendToCoach(draft, files: files)
         }
-        let tid = selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = selectedChat == nil && (direct || !folder.isEmpty)
+        let uiChat = selectedChat, tid = targetTaskId ?? selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = tid == nil && (direct || !folder.isEmpty)
         let draftKey = tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)")
         let clientMsgId = UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -505,10 +537,10 @@ extension IdeStore {
         let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
         let pid = nextPendingId; nextPendingId -= 1
         if !queue {
-            pendingMessages.append(PendingMessage(id: pid, target: tid, folder: folder, text: previewText))
-            if selectedChat == tid && chatFolder == folder {
+            pendingMessages.append(PendingMessage(id: pid, target: uiChat ?? tid, folder: folder, text: previewText))
+            if selectedChat == (uiChat ?? tid) && chatFolder == folder {
                 ownerSendRevision &+= 1
-                applyLog(target: tid, folder: folder)
+                applyLog(target: uiChat ?? tid, folder: folder)
             }
         }
         let previous = sendQueue
@@ -838,154 +870,6 @@ extension IdeStore {
                 else if tasks[idx].status == "working" { flash("Updated — applies on next turn") }
             }
             refreshState(); if resumed { refreshChat() }
-        }
-    }
-    nonisolated static func resolveLocalSubagent(_ sub: SubagentItem, parentAgent: String, home: String = NSHomeDirectory()) -> (kind: String, id: String, prompt: String) {
-        let parts = parentAgent.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-        let rawK = parts.first?.lowercased() ?? "", pSid = parts.count > 1 ? parts[1] : ""
-        let kind = rawK == "agy" ? "antigravity" : (["antigravity", "claude", "codex"].contains(rawK) ? rawK : "antigravity")
-        let norm: (String) -> String = { String($0.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(64)) }
-        let unq: (Any?) -> String = { v in let r = (v as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return (r.hasPrefix("\"") ? (try? JSONDecoder().decode(String.self, from: Data(r.utf8))) : nil) ?? r }
-        var bestId = sub.id, bestPrompt = sub.prompt
-        guard kind == "antigravity", !pSid.isEmpty, !pSid.contains("/"), !pSid.contains("..") else { return (kind, bestId, bestPrompt) }
-        let np = norm(sub.prompt)
-        for root in ["/.gemini/antigravity/brain/", "/.gemini/antigravity-cli/brain/"] {
-            let logs = home + root + pSid + "/.system_generated/logs/"
-            let path = FileManager.default.fileExists(atPath: logs + "transcript_full.jsonl") ? logs + "transcript_full.jsonl" : logs + "transcript.jsonl"
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { continue }
-            var pending: [(String, String)] = [], found: [(cid: String, role: String, prompt: String)] = []
-            for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-                if line.contains("invoke_subagent"), let v = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], (v["type"] as? String) == "PLANNER_RESPONSE" {
-                    pending = ((v["tool_calls"] as? [[String: Any]]) ?? []).filter { ($0["name"] as? String) == "invoke_subagent" }.map { let a = ($0["args"] as? [String: Any]) ?? [:]; return (unq(a["Role"] ?? a["role"] ?? a["TypeName"]), unq(a["Prompt"] ?? a["prompt"])) }
-                } else if line.contains("Created the following subagent:"), let v = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                          let after = (v["content"] as? String)?.components(separatedBy: "Created the following subagent:").dropFirst().first,
-                          let si = after.firstIndex(of: "{"), let ei = after[si...].firstIndex(of: "}"),
-                          let o = (try? JSONSerialization.jsonObject(with: Data(String(after[si...ei]).utf8))) as? [String: Any],
-                          let cid = (o["conversationId"] as? String) ?? (o["conversation_id"] as? String), !cid.isEmpty {
-                    let m = pending.isEmpty ? ("", "") : pending.removeFirst(); found.append((cid, m.0, m.1))
-                }
-            }
-            if let hit = found.first(where: { $0.cid == sub.id }) ?? (np.count >= 16 ? found.first(where: { norm($0.prompt) == np }) : nil) ?? (!sub.name.isEmpty ? { let ms = found.filter { $0.role == sub.name }; return ms.count == 1 ? ms[0] : nil }() : nil) {
-                bestId = hit.cid; if hit.prompt.count > bestPrompt.count { bestPrompt = hit.prompt }; break
-            }
-        }
-        return (kind, bestId, bestPrompt)
-    }
-    nonisolated static func mergeSubagentLog(local: [[String: Any]], server: [[String: Any]], sub: SubagentItem, extraPrompt: String = "") -> [[String: Any]] {
-        var rows = (local.count > server.count || (!local.isEmpty && server.count <= 2)) ? local : server
-        let prompt = extraPrompt.count > sub.prompt.count ? extraPrompt : sub.prompt
-        if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            if let i = rows.firstIndex(where: { ($0["who"] as? String) == "owner" }) { if let cur = rows[i]["text"] as? String, prompt.count > cur.count { rows[i]["text"] = prompt } }
-            else { rows.insert(["id": 0, "who": "owner", "text": prompt], at: 0) }
-        }
-        if !rows.contains(where: { ["agent", "worker"].contains(($0["who"] as? String) ?? "") }) && !sub.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { rows.append(["id": (rows.last?["id"] as? Int ?? rows.count) + 1, "who": "agent", "text": sub.summary]) }
-        return rows
-    }
-    nonisolated static func shouldFetchLocalSubagent(_ sub: SubagentItem) -> Bool {
-        sub.kind != "child_task" && sub.kind != "project_subagent"
-            && !sub.id.hasPrefix("task-") && !sub.id.hasPrefix("task:") && !sub.id.hasPrefix("agent-")
-    }
-    private func fetchLocalSubagent(_ sub: SubagentItem, tid: Int) async -> (String, [[String: Any]]) {
-        guard Self.shouldFetchLocalSubagent(sub) else { return (sub.prompt, []) }
-        let sib = task.flatMap { cur in cur.agentName.contains(":") ? cur : (cur.agentId > 0 ? tasks.first(where: { $0.agentId == cur.agentId && $0.agentName.contains(":") }) : nil) }
-        let pAgent = (sib?.agentName.contains(":") == true ? sib?.agentName : nil) ?? "\((task?.agentKind.isEmpty == false ? task?.agentKind : task?.provider) ?? ""):"
-        let bin = Self.hiveBin
-        return await Task.detached(priority: .userInitiated) { () -> (String, [[String: Any]]) in
-            let r = Self.resolveLocalSubagent(sub, parentAgent: pAgent)
-            guard !r.id.isEmpty, !r.id.hasPrefix("sub-"), !r.id.hasPrefix("toolu_"), !r.id.hasPrefix("call_") else { return (r.prompt, []) }
-            let obj = (try? JSONSerialization.jsonObject(with: Data(Self.runSync(bin, ["transcript", "\(r.kind):\(r.id)", "0", "\(tid)", "0"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: false).1.utf8))) as? [String: Any]
-            return (r.prompt, (obj?["found"] as? Bool == true ? obj?["rows"] as? [[String: Any]] : nil) ?? [])
-        }.value
-    }
-    func openSubagentHistory(_ sub: SubagentItem, parentTaskId: Int? = nil) {
-        let tid = (parentTaskId ?? 0) > 0 ? parentTaskId! : (selectedChat ?? sub.taskId)
-        guard tid > 0 else { return }
-        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
-        inspectedSubagent = live; inspectedSubagentParentTaskId = tid; subagentLog = []; loadingSubagent = true
-        Task {
-            defer { if inspectedSubagent?.id == live.id { loadingSubagent = false } }
-            let local = await fetchLocalSubagent(live, tid: tid)
-            if inspectedSubagent?.id == live.id && !local.1.isEmpty {
-                subagentLog = Self.entries(Self.mergeSubagentLog(local: local.1, server: [], sub: live, extraPrompt: local.0), inTask: true)
-                loadingSubagent = false
-            }
-            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
-            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
-            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
-            let merged = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
-            if inspectedSubagent?.id == live.id && merged != subagentLog { subagentLog = merged }
-        }
-    }
-    func refreshInspectedSubagent() {
-        let tid = inspectedSubagentParentTaskId > 0 ? inspectedSubagentParentTaskId : (selectedChat ?? 0)
-        guard let sub = inspectedSubagent, tid > 0 else { return }
-        let live = subagents.first(where: { $0.id == sub.id }) ?? sub
-        if live != sub { inspectedSubagent = live }
-        Task {
-            let local = await fetchLocalSubagent(live, tid: tid)
-            let enc = live.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? live.id
-            let resp = (await api("GET", "/api/tasks/\(tid)/subagent/\(enc)", timeout: 30)) as? [String: Any]
-            let srvPrompt = (resp?["subagent"] as? [String: Any])?["prompt"] as? String ?? ""
-            let next = Self.entries(Self.mergeSubagentLog(local: local.1, server: resp?["log"] as? [[String: Any]] ?? [], sub: live, extraPrompt: local.0.count >= srvPrompt.count ? local.0 : srvPrompt), inTask: true)
-            if inspectedSubagent?.id == live.id && next != subagentLog { subagentLog = next }
-        }
-    }
-    func settleTask(_ id: Int) { Task { _ = await api("POST", "/api/tasks/\(id)/end", body: ["done": true, "manual": true, "outcome": "Closed from Board"]); refreshState() } }
-    func setTaskReviewed(_ t: TaskItem, reviewed: Bool, silent: Bool = false) {
-        if reviewed && t.status == "working" { return }
-        let prevVal = t.reviewedAt, wall = Int64(Date().timeIntervalSince1970 * 1000)
-        if reviewed {
-            let srvBase = max(t.updated, now), nextVal: Int64 = srvBase > 0 ? srvBase : max(wall, 1)
-            optimisticUnreadAt.removeValue(forKey: t.id); optimisticReadAt[t.id] = (nextVal, wall)
-            if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = nextVal; tasks[idx].checkedAt = max(tasks[idx].checkedAt, nextVal); tasks[idx].unreadUpdates = 0 }
-        } else { recordOptimisticUnread(t.id, nowMs: wall) }
-        Task {
-            let r = await api("POST", "/api/tasks/\(t.id)/review", body: ["reviewed": reviewed], timeout: 10, idempotent: true, silent: silent) as? [String: Any]
-            if r?["ok"] as? Bool == true {
-                if reviewed, let rv = (r?["reviewed_at"] as? NSNumber)?.int64Value, rv > 0, optimisticReadAt[t.id]?.at == wall { optimisticReadAt[t.id] = (max(optimisticReadAt[t.id]?.ts ?? 0, rv), wall) }
-            } else {
-                let stale = reviewed ? (optimisticReadAt[t.id]?.at != wall) : (optimisticUnreadAt[t.id] != wall)
-                if !stale {
-                    if reviewed { optimisticReadAt.removeValue(forKey: t.id) } else { optimisticUnreadAt.removeValue(forKey: t.id) }
-                    if let idx = tasks.firstIndex(where: { $0.id == t.id }) { tasks[idx].reviewedAt = prevVal }
-                }
-                if !silent { flash(reviewed ? "Couldn’t mark read" : "Couldn’t mark unread") }
-            }
-            refreshState()
-        }
-    }
-    func refreshLocalAgyAuth() {
-        let pe = loginPath, me = self
-        Task.detached(priority: .utility) {
-            let ok = Self.findCli("agy", pathEnv: pe).map { Self.runSync($0, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0 } ?? true
-            await MainActor.run { if me.localAgySignedIn != ok { me.localAgySignedIn = ok } }
-        }
-    }
-    func signInLocalAgyCli() {
-        guard !signingInLocalAgy else { return }
-        let pe = loginPath, me = self
-        guard let agy = Self.findCli("agy", pathEnv: pe) else { flash("Antigravity CLI wasn’t found on this Mac."); return }
-        signingInLocalAgy = true; statusNote = "Opening Antigravity sign-in in your browser…"
-        Task.detached(priority: .userInitiated) {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: agy); p.arguments = ["login"]; p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
-            p.environment = ProcessInfo.processInfo.environment.merging(["PATH": pe]) { _, v in v }
-            p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else {
-                await MainActor.run { me.signingInLocalAgy = false; me.statusNote = ""; me.flash("Couldn’t launch Antigravity sign-in.") }; return
-            }
-            var ok = false
-            for _ in 0..<100 {
-                try? await Task.sleep(for: .milliseconds(1200))
-                ok = Self.runSync(agy, ["login", "--status"], cwd: NSHomeDirectory(), pathEnv: pe).0
-                if ok || !p.isRunning { break }
-            }
-            if p.isRunning { p.terminate() }
-            let signedIn = ok
-            await MainActor.run {
-                me.signingInLocalAgy = false; me.localAgySignedIn = signedIn; me.statusNote = ""
-                if signedIn { me.flash("Antigravity signed in — delivering queued messages…"); me.retryExternalWakes() }
-                else { me.flash("Antigravity sign-in didn’t finish yet. Try again when ready.") }
-            }
         }
     }
     func retryExternalWakes() {

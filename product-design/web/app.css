@@ -331,7 +331,7 @@ button.row { width:100%; text-align:left; transition:background-color .12s; } bu
   .col, #ask, #bar, #view.workspace { padding-left:12px; padding-right:12px; max-width:100%; }
   .box { padding:6px 8px; gap:4px; max-width:100%; } .agent, .card { max-width:100%; min-width:0; } .approval input { font-size:16px; }
   .box textarea { font-size:16px; }
-  #choices { flex-wrap:wrap; gap:6px; width:100%; max-width:100%; } #choices select { flex:1 1 88px; min-width:0; max-width:100%; } #choices > :is(select,input) { padding:0 8px; font-size:var(--t-meta); }
+  #choices { flex-wrap:wrap; gap:6px; width:100%; max-width:100%; } #choices select { flex:1 1 88px; min-width:0; max-width:100%; } #choices > :is(select,input) { padding:0 8px; font-size:16px; }
   #s-folder { flex:1 1 104px; width:auto; min-width:0; max-width:100%; } #s-folder:is(:focus,:not(:placeholder-shown)) { flex-basis:100%; font-size:16px; } #model { max-width:100%; }
   .label { flex-wrap:wrap; max-width:100%; overflow-wrap:anywhere; height:auto; min-height:28px; }
   #spot > .row { gap:4px; padding:10px 12px; } #spot .tab { padding:0 6px; } #find::placeholder { font-size:var(--t-body); } .session { gap:8px; padding:0 12px; }
@@ -495,4 +495,25 @@ dialog::backdrop { background:rgba(14,15,18,.72); backdrop-filter:blur(4px); -we
   .fv-md .md-rich table { display:block; overflow-x:auto; -webkit-overflow-scrolling:touch; }
   .fv-md .md-rich th, .fv-md .md-rich td { white-space:nowrap; }
   .fv-code { padding:14px 12px 28px; }
+}
+@media (max-width:900px), (pointer:coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  textarea,
+  select,
+  #prompt,
+  #find,
+  #s-folder,
+  #choices > :is(select, input),
+  .approval input,
+  .add input,
+  .rules-find input,
+  .box textarea,
+  .v5-in,
+  .v5-comp input[type="text"],
+  .v5-comp-row input,
+  .v5-comp-row textarea,
+  .v5-dec-form input,
+  .sr-input,
+  .sr-input.mono,
+  .sr-textarea { font-size:16px; }
 }

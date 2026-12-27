@@ -8,13 +8,22 @@ pub mod session_naming;
 pub mod router;
 pub mod runner;
 mod scheduler;
+mod scheduler_dispatch;
+mod scheduler_lifecycle;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_extra;
+#[cfg(test)]
+mod tests_failover;
 pub mod tool_schema;
 pub use tool_schema as tools_schema;
+mod model_catalog;
+pub use model_catalog::*;
+mod runner_fence;
+mod tool_helpers;
 mod tools;
+mod tool_one_way;
 
 use crate::{args, db::{now, Db}};
 use hive_protocol::{short, str_val as s};
@@ -26,8 +35,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunnerOwner {
+    #[default]
+    Native,
+    External,
+}
+
 #[derive(Default, Clone, Debug)]
 pub(super) struct TurnEvidence {
+    pub(super) runner_epoch: u64,
+    pub(super) runner_owner: RunnerOwner,
     pub(super) last_failed: Option<String>,
     pub(super) edited: bool,
     pub(super) ever_edited: bool,
@@ -88,7 +106,8 @@ pub struct Hive {
     pub(crate) reinstall_lock: Mutex<()>,
     pub(super) changed: (Mutex<u64>, Condvar),
     state_ver: AtomicU64,
-    pub(crate) mcp: Mutex<HashMap<String, i64>>,
+    pub(crate) mcp: Mutex<HashMap<String, (i64, u64)>>,
+    pub(crate) runner_epoch: Mutex<HashMap<i64, u64>>,
     pub moved_to: Mutex<Option<String>>,
     model_cache: Mutex<HashMap<String, ModelCatalog>>,
     pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
@@ -107,208 +126,6 @@ pub struct Hive {
 }
 
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
-pub fn strip_effort_suffix(model: &str) -> &str {
-    ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal", "-none"]
-        .into_iter()
-        .find_map(|s| model.strip_suffix(s))
-        .unwrap_or(model)
-}
-pub(crate) fn agy_needs_effort_flag(model: &str) -> bool { strip_effort_suffix(model) == model && model_routing::extract_inline_effort(model).is_none() }
-
-fn discover_agy_models(cmd: &mut Command) -> Vec<String> {
-    cmd.arg("models").env("BROWSER", "/usr/bin/false")
-        .output().ok().filter(|res| res.status.success())
-        .map(|res| parse_agy_models(&String::from_utf8_lossy(&res.stdout)))
-        .unwrap_or_default()
-}
-
-type ModelCatalog = (Instant, Vec<String>, HashMap<String, Vec<String>>);
-
-fn push_unique(out: &mut Vec<String>, item: impl Into<String>) {
-    let s = item.into();
-    if !s.is_empty() && !out.iter().any(|x| x == &s) {
-        out.push(s);
-    }
-}
-
-pub fn parse_agy_models(stdout: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let line = line.trim();
-        // agy can include headings and status messages before its model list.
-        let (id, label) = line.split_at(line.find(char::is_whitespace).unwrap_or(line.len()));
-        if label.starts_with(' ') && !label.starts_with("  ") && !id.contains(['-', '_', '.']) {
-            continue;
-        }
-        if id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            push_unique(&mut out, id);
-        }
-    }
-    out
-}
-
-pub fn parse_codex_models(json_text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(v) = serde_json::from_str::<Value>(json_text) else { return out };
-    let Some(models) = v["models"].as_array() else { return out };
-    for m in models {
-        if m["visibility"].as_str() == Some("hide") {
-            continue;
-        }
-        if let Some(slug) = m["slug"].as_str().or_else(|| m["id"].as_str()) {
-            push_unique(&mut out, slug.trim());
-        }
-    }
-    out
-}
-
-const EFFORT_ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
-
-fn sort_efforts(list: &mut Vec<String>) {
-    list.sort_by_key(|e| EFFORT_ORDER.iter().position(|&k| k == e.as_str()).unwrap_or(99));
-    list.dedup();
-}
-
-pub fn parse_help_efforts(help: &str) -> Vec<String> {
-    let lines: Vec<&str> = help.lines().collect();
-    let mut out = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        if !line.contains("--effort") { continue; }
-        let chunk = format!("{} {}", line, lines.get(i + 1).copied().unwrap_or(""));
-        if let Some(open) = chunk.find('(') {
-            if let Some(close) = chunk[open + 1..].find(')') {
-                for tok in chunk[open + 1..open + 1 + close].split(|c: char| matches!(c, '|' | ',' | '/' | ' ')) {
-                    let t = tok.trim().to_ascii_lowercase();
-                    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_lowercase()) && t != "default" { push_unique(&mut out, t); }
-                }
-            }
-        }
-        if !out.is_empty() { break; }
-    }
-    sort_efforts(&mut out);
-    out
-}
-
-pub fn parse_codex_model_efforts(json_text: &str) -> HashMap<String, Vec<String>> {
-    let mut map = HashMap::new();
-    let Ok(v) = serde_json::from_str::<Value>(json_text) else { return map };
-    for m in v["models"].as_array().into_iter().flatten() {
-        if m["visibility"].as_str() == Some("hide") { continue; }
-        let Some(slug) = m["slug"].as_str().or_else(|| m["id"].as_str()) else { continue };
-        let mut lvls: Vec<String> = m["supported_reasoning_levels"].as_array().into_iter().flatten()
-            .filter_map(|x| x.as_str().or_else(|| x["effort"].as_str())).map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty()).collect();
-        sort_efforts(&mut lvls);
-        if !lvls.is_empty() { map.insert(slug.to_string(), lvls); }
-    }
-    map
-}
-
-fn static_raw_models(provider: &str) -> Vec<String> {
-    match provider {
-        "codex" => vec![PLANNER_MODEL.0.into()],
-        "claude" => vec![CLAUDE_PLANNER.0.into()],
-        "antigravity" => vec![AGY_PLANNER.0.into()],
-        _ => vec![],
-    }
-}
-
-pub(super) fn display_models(provider: &str, raw: &[String]) -> Vec<String> {
-    let strip = provider == "antigravity";
-    let mut models = Vec::new();
-    for m in raw {
-        push_unique(&mut models, if strip { strip_effort_suffix(m) } else { m.as_str() });
-    }
-    models
-}
-
-pub fn provider_default(provider: &str) -> Option<(&'static str, &'static str)> {
-    match provider {
-        "codex" => Some(PLANNER_MODEL),
-        "claude" => Some(CLAUDE_PLANNER),
-        "antigravity" => Some((strip_effort_suffix(AGY_PLANNER.0), AGY_PLANNER.1)),
-        _ => None,
-    }
-}
-
-pub(crate) fn resolve_agy_model(raw_models: &[String], base: &str, effort: &str) -> Option<String> {
-    if !raw_models.iter().any(|m| strip_effort_suffix(m) == base) { return None; }
-    let mut cands = vec![format!("{base}-{effort}")];
-    if matches!(effort, "xhigh" | "ultra" | "max") { cands.push(format!("{base}-xhigh")); cands.push(format!("{base}-high")); }
-    cands.push(base.to_string());
-    cands.push(format!("{base}-medium"));
-    cands.into_iter().find(|c| raw_models.iter().any(|m| m == c)).or_else(|| raw_models.iter().find(|m| strip_effort_suffix(m) == base).cloned())
-}
-
-// Keep a supported preference, then follow catalog order. Version numbers and
-// product names are not reliable indicators of availability or capability.
-fn automatic_model(provider: &str, models: &[String], effort: &str) -> Result<(String, String), String> {
-    let (preferred, _) = provider_default(provider).ok_or("Unknown model provider.")?;
-    if provider == "antigravity" {
-        let model = resolve_agy_model(models, preferred, effort)
-            .or_else(|| resolve_agy_model(models, strip_effort_suffix(models.first()?), effort))
-            .ok_or("No Antigravity models are available. Check Accounts or choose another provider.")?;
-        let actual = agy_effort(&model, effort);
-        return Ok((model, actual));
-    }
-    // Claude settings put the configured model first. Codex's cache can also
-    // contain other visible families ahead of Hive's preferred model.
-    let model = if provider == "codex" && models.iter().any(|m| m == preferred) {
-        preferred
-    } else {
-        models.first().map(String::as_str).unwrap_or(preferred)
-    };
-    Ok((model.into(), effort.into()))
-}
-
-fn agy_effort(model: &str, fallback: &str) -> String {
-    let suffix = &model[strip_effort_suffix(model).len()..];
-    suffix.strip_prefix('-').unwrap_or(fallback).to_owned()
-}
-
-// The picker and persisted agent metadata use a family and effort separately.
-pub(crate) fn model_family<'a>(eng: &Engine, model: &'a str) -> &'a str {
-    if matches!(eng, Engine::Antigravity { .. }) { strip_effort_suffix(model) } else { model }
-}
-
-pub(crate) fn normalize_effort(eng: &Engine, raw: &str, fallback: &str) -> String {
-    let low = raw.trim().to_ascii_lowercase();
-    let eff = match low.as_str() { "" | "default" => fallback, "fast" => "low", "deep" => "high", x @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra") => x, _ => fallback };
-    match eng {
-        Engine::Codex { .. } => match eff { "none" | "minimal" => "low", _ => eff }.into(),
-        Engine::Claude { .. } => match eff { "ultra" => "max", "none" | "minimal" => "low", _ => eff }.into(),
-        Engine::Antigravity { .. } => match eff { "ultra" => "max", "minimal" => "low", _ => eff }.into(),
-    }
-}
-
-pub fn chat_selection_with_models(eng: &Engine, context: &Value, raw_models: &[String]) -> Result<(String, String), String> {
-    let default = Hive::default_for_engine(eng);
-    let raw_eff = context["effort"].as_str().unwrap_or("default");
-    let effort = normalize_effort(eng, raw_eff, default.1);
-    let Some(requested) = context["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return automatic_model(Hive::engine_id(eng), raw_models, &effort);
-    };
-    let prov = Hive::engine_id(eng);
-    if matches!(eng, Engine::Antigravity { .. }) {
-        let inline_eff = model_routing::extract_inline_effort(requested);
-        if matches!(raw_eff, "" | "default") && (!agy_needs_effort_flag(requested) || inline_eff.is_some()) {
-            let eff = inline_eff.map(str::to_string).unwrap_or_else(|| agy_effort(requested, &effort));
-            let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &eff).unwrap_or_else(|| requested.to_string());
-            let actual = model_routing::extract_inline_effort(&resolved).map(str::to_string).unwrap_or_else(|| agy_effort(&resolved, &eff));
-            return Ok((resolved, actual));
-        }
-        let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &effort)
-            .or_else(|| resolve_agy_model(raw_models, strip_effort_suffix(requested), &effort))
-            .unwrap_or_else(|| requested.to_string());
-        return Ok((resolved, effort));
-    }
-    let resolved = model_routing::match_catalog_model(prov, raw_models, requested, &effort).unwrap_or_else(|| requested.to_string());
-    Ok((resolved, effort))
-}
-
 pub(crate) const CLAUDE_PLANNER: (&str, &str) = ("claude-sonnet-5-5", "medium");
 pub(crate) const AGY_PLANNER: (&str, &str) = ("gemini-4-neon-medium", "medium");
 pub(super) const CLAUDE_AGENT: &str = "claude-agent";
@@ -405,6 +222,7 @@ impl Hive {
             changed: (Mutex::new(0), Condvar::new()),
             state_ver: AtomicU64::new(0),
             mcp: Mutex::new(HashMap::new()),
+            runner_epoch: Mutex::new(HashMap::new()),
             moved_to: Mutex::new(None),
             model_cache: Mutex::new(HashMap::new()),
             call_loops: Mutex::new(HashMap::new()),
@@ -1012,18 +830,66 @@ impl Hive {
         path
     }
 
-    pub(crate) fn infer_external_provider(agent: &str) -> String {
-        match agent.trim().to_ascii_lowercase().split_once(':').map(|(p, _)| p).unwrap_or("") {
-            "antigravity" | "agy" => "antigravity".into(),
-            "codex" => "codex".into(),
-            "claude" | "claude-code" => "claude".into(),
-            "cursor" => "cursor".into(),
-            "gemini" | "gemini-cli" => "gemini".into(),
-            _ => String::new(),
+    pub(crate) fn find_recent_duplicate_task(
+        &self,
+        agent: i64,
+        assignee: &str,
+        (title, quote): (&str, &str),
+        (exclude_ids, skip_quote_ids): (&[i64], &[i64]),
+        window_ms: i64,
+    ) -> Option<Value> {
+        if agent <= 0 { return None; }
+        let norm = |raw: &str| -> String {
+            raw.to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']'))
+                .trim()
+                .to_string()
+        };
+        let near_dup = |a: &str, b: &str| -> bool {
+            if a.is_empty() || b.is_empty() { return false; }
+            if a == b { return true; }
+            let (sh, lg) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+            if sh.len() >= 16 && (lg.starts_with(sh) || lg.contains(sh)) && sh.len() * 100 >= lg.len() * 85 {
+                return true;
+            }
+            fn toks(x: &str) -> HashSet<&str> {
+                x.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2).collect()
+            }
+            let (ta, tb) = (toks(a), toks(b));
+            if ta.len() >= 3 && tb.len() >= 3 {
+                let inter = ta.intersection(&tb).count();
+                let union = ta.len() + tb.len() - inter;
+                if union > 0 && inter * 100 >= union * 85 {
+                    return true;
+                }
+            }
+            false
+        };
+        let (nt, nq) = (norm(title), norm(quote));
+        if nt.is_empty() && nq.len() < 12 { return None; }
+        let since = now().saturating_sub(window_ms.max(1_000));
+        let rows = self.db.all(
+            "select id, title, quote, status, coalesce(assignee,'agent') as assignee, coalesce(estimated_mins,0) as estimated_mins, coalesce(due_at,0) as due_at, depends_on, coalesce(depends_on_json,'') as depends_on_json, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id from tasks where agent_id=? and status not in ('done','dropped') and coalesce(mode,'worker') in ('checklist','external') and coalesce(assignee,'agent')=? and at>=? order by id desc limit 16",
+            args!(agent, assignee, since),
+        );
+        for r in rows {
+            let rid = r["id"].as_i64().unwrap_or(0);
+            if rid <= 0 || exclude_ids.contains(&rid) { continue; }
+            let (et, eq) = (norm(&s(&r["title"])), norm(&s(&r["quote"])));
+            if !nt.is_empty() && near_dup(&et, &nt) {
+                return Some(r);
+            }
+            if nq.len() >= 12 && !skip_quote_ids.contains(&rid) && near_dup(&eq, &nq) {
+                return Some(r);
+            }
         }
+        None
     }
 
-    pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
+    pub(crate) fn note_external_active(&self, aid: i64) { if aid <= 0 || self.is_hive_managed_worker(aid) || self.is_worker_running(aid) { return; } let mut g = self.external_active.lock().unwrap(); let ts = now(); if g.len() > 256 { g.retain(|_, v| ts.saturating_sub(*v) <= 300_000); } g.insert(aid, ts); }
     pub(crate) fn trigger_worker_turn(self: &Arc<Self>, agent: i64, text: String) { self.spawn_turn(agent, text); }
     pub(crate) fn clear_external_active(&self, aid: i64) { crate::api::session_sync::clear_external_active(self, aid); }
     pub(crate) fn is_external_recently_active(&self, aid: i64, window_ms: i64) -> bool { aid > 0 && self.external_active.lock().unwrap().get(&aid).is_some_and(|&ts| now().saturating_sub(ts) <= window_ms) }
@@ -1147,9 +1013,12 @@ impl Hive {
         let sid = agent_name.split_once(':').map(|(_, id)| id.trim()).unwrap_or("");
         let mut folder = self.db.get("select r.context from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id)).and_then(|r| serde_json::from_str::<Value>(&s(&r["context"])).ok()).and_then(|c| c["folder"].as_str().map(String::from)).unwrap_or_default();
         if folder.trim().is_empty() { folder = self.db.get("select p.path from tasks t join projects p on lower(p.slug)=lower(t.project) where t.id=?", args!(task_id)).map(|r| s(&r["path"])).unwrap_or_default(); }
-        let agent_row = self.db.get("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
-            .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where coalesce(a.role,'')!='subagent' and {} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
+        let agent_row = self.db.get("select a.id, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id))
+            .or_else(|| { let (raw, bare) = crate::db::ops::session_args(agent_name); self.db.get(&format!("select a.id, coalesce(a.role,'') as role, coalesce(a.kind,'') as kind, coalesce(a.thread,'') as thread, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from agents a where coalesce(a.role,'')!='subagent' and {} order by case when a.role='external' or a.kind='claude' then 0 else 1 end, a.id desc limit 1", crate::db::ops::SESSION_NAME_SQL), args!(raw, bare)) });
         let (aid, saved_thread) = (agent_row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), agent_row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
+        if aid > 0 && (agent_row.as_ref().is_some_and(|r| s(&r["role"]) != "external" && s(&r["kind"]) != "claude") || self.is_worker_running(aid)) {
+            return Err("transferred");
+        }
         let _inflight = if aid > 0 {
             if !self.external_wake_inflight.lock().unwrap().insert(aid) { return Err("busy"); }
             Some(WakeInflightGuard(&self.external_wake_inflight, aid))
@@ -1195,6 +1064,7 @@ impl Hive {
             }
         } else { Err("offline") };
         if res.is_ok() {
+            if aid > 0 && (self.is_hive_managed_worker(aid) || self.is_worker_running(aid)) { return Err("transferred"); }
             if cli == "agy" && primary_active() { self.mark_mac_inbox_dirty(&[sid, &saved_thread]); return Err("busy"); }
             let ts = now();
             if aid > 0 { if let Some(thr) = new_thread.filter(|t| !t.is_empty() && t != sid) { self.db.run("update agents set thread=?, status='working', updated=? where id=?", args!(thr, ts, aid)); } }
@@ -1210,9 +1080,10 @@ impl Hive {
     }
 
     pub(crate) fn report_external_resume_failure(&self, agent_name: &str, task_id: i64, msg_id: i64, reason: &str) -> bool {
-        if reason == "busy" || self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
+        if matches!(reason, "busy" | "transferred") || self.db.get("select seen from messages where id=?", args!(msg_id)).is_none_or(|r| r["seen"].as_i64() != Some(0)) { return false; }
         let Some(row) = self.db.get("select agent_id, status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task_id)) else { return false; };
         let (aid, st, ts) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["status"]), now());
+        if aid > 0 && (self.is_hive_managed_worker(aid) || self.is_worker_running(aid)) { return false; }
         let has_unmet_deps = !self.unresolved_deps(&self.task_deps(&row)).is_empty();
         if st == "waiting_on" || has_unmet_deps || !matches!(st.as_str(), "working" | "open") {
             if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
@@ -1276,12 +1147,13 @@ impl Hive {
             if let Some(("antigravity", sid)) = name.split_once(':') {
                 let row = me.db.get("select a.id, coalesce(a.thread,'') as thread from tasks t join agents a on a.id=t.agent_id where t.id=?", args!(task_id));
                 let (aid, thr) = (row.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0), row.as_ref().map(|r| s(&r["thread"])).unwrap_or_default());
+                if aid > 0 && (me.is_hive_managed_worker(aid) || me.is_worker_running(aid)) { return; }
                 primary_active = aid > 0 && me.active_coordinator(aid).is_some_and(|(_, p)| p);
                 me.mark_mac_inbox_dirty(&[sid.trim(), thr.trim()]);
             }
             std::thread::sleep(Duration::from_millis(if !was_idle || primary_active { 1_200 } else { 350 }));
             if let Err(reason) = me.try_resume_external_cli_detail(&name, task_id, msg_id, &text) {
-                if !matches!(reason, "already_seen" | "busy") && (was_idle || matches!(reason, "agy_not_signed_in" | "cli_missing")) { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
+                if !matches!(reason, "already_seen" | "busy" | "transferred") && (was_idle || matches!(reason, "agy_not_signed_in" | "cli_missing")) { me.report_external_resume_failure(&name, task_id, msg_id, reason); }
             }
         });
     }
@@ -1300,7 +1172,7 @@ impl Hive {
         let (mut woken, mut failed, mut seen_agents, ts) = (0usize, 0usize, std::collections::HashSet::new(), now());
         for r in self.unseen_external_inbox_candidates(min_age_ms, include_errored) {
             let (mid, aid, tid, txt, mat, aname) = (r["mid"].as_i64().unwrap_or(0), r["aid"].as_i64().unwrap_or(0), r["tid"].as_i64().unwrap_or(0), s(&r["text"]), r["mat"].as_i64().unwrap_or(0), s(&r["aname"]));
-            if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) || Self::cli_resume_args(&aname, &txt).is_none() { continue; }
+            if mid <= 0 || aid <= 0 || !seen_agents.insert(aid) || self.is_hive_managed_worker(aid) || self.is_worker_running(aid) || Self::cli_resume_args(&aname, &txt).is_none() { continue; }
             if cooldown_secs > 0 {
                 if self.is_external_recently_active(aid, 30_000) { continue; }
                 if self.db.get("select 1 from log where agent_id=? and who in ('agent','tool','done','progress') and at>=? limit 1", args!(aid, ts - 15_000)).is_some() && ts - mat < 45_000 { continue; }
@@ -1316,7 +1188,7 @@ impl Hive {
                     self.db.run("update agents set status='working', updated=? where id=?", args!(nts, aid));
                     self.db.run("update tasks set status='working', needs_is_error=0, why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and needs_is_error=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(nts, aid));
                 }
-                Err("already_seen" | "busy") => {}
+                Err("already_seen" | "busy" | "transferred") => {}
                 Err(_) => { failed += 1; }
             }
         }
@@ -1332,7 +1204,7 @@ impl Hive {
     pub(crate) fn maybe_nudge_abandoned_external_tasks(self: &Arc<Self>, agent: i64) -> bool {
         let Some(a) = (agent > 0).then(|| self.db.get("select name, role, kind from agents where id=?", args!(agent))).flatten() else { return false };
         let (aname, open, ts) = (s(&a["name"]), self.actionable_external_tasks(agent), now());
-        if (s(&a["role"]) != "external" && s(&a["kind"]) != "claude") || Self::cli_resume_args(&aname, "x").is_none() || open.is_empty() || !open.iter().any(|t| ts.saturating_sub(t["updated"].as_i64().unwrap_or(0)) <= 1_800_000) || self.db.get("select 1 from messages where to_agent=? and kind='inbox' and seen=0 limit 1", args!(agent)).is_some() { return false; }
+        if (s(&a["role"]) != "external" && s(&a["kind"]) != "claude") || self.is_worker_running(agent) || Self::cli_resume_args(&aname, "x").is_none() || open.is_empty() || !open.iter().any(|t| ts.saturating_sub(t["updated"].as_i64().unwrap_or(0)) <= 1_800_000) || self.db.get("select 1 from messages where to_agent=? and kind='inbox' and seen=0 limit 1", args!(agent)).is_some() { return false; }
         let mut ids: Vec<i64> = open.iter().filter_map(|t| t["id"].as_i64()).filter(|&n| n > 0).collect(); ids.sort_unstable();
         let marker = format!("[abandoned-tasks:{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         if self.db.get("select 1 from log where agent_id=? and who='hive-nudge' and at>=? and (at>=? or instr(text,?)>0) limit 1", args!(agent, ts - 1_800_000, ts - 120_000, &marker)).is_some() || self.db.get("select count(*) as n from log where agent_id=? and who='hive-nudge' and at>=?", args!(agent, ts - 1_800_000)).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= 2 { return false; }
@@ -1348,7 +1220,7 @@ impl Hive {
     pub fn sweep_unseen_external_inboxes(self: &Arc<Self>) -> usize {
         let ts = now();
         for a in self.db.all("select id from agents where (role='external' or kind='claude') and status='idle' and coalesce(updated,at,0)>=? and coalesce(updated,at,0)<=? order by id desc limit 12", args!(ts - 1_800_000, ts - 60_000)) {
-            if let Some(aid) = a["id"].as_i64().filter(|&id| id > 0 && !self.is_external_recently_active(id, 60_000)) { let _ = self.maybe_nudge_abandoned_external_tasks(aid); }
+            if let Some(aid) = a["id"].as_i64().filter(|&id| id > 0 && !self.is_worker_running(id) && !self.is_external_recently_active(id, 60_000)) { let _ = self.maybe_nudge_abandoned_external_tasks(aid); }
         }
         self.wake_external_candidates(5_000, 15, false).0
     }
@@ -1357,16 +1229,15 @@ impl Hive {
     pub(super) fn record_created_approval(&self, agent: i64, id: &str) {
         let id = id.trim();
         if agent <= 0 || id.is_empty() { return; }
-        let mut g = self.evidence.lock().unwrap();
-        let ev = g.entry(agent).or_default();
-        if ev.turn_started_at <= 0 { ev.turn_started_at = now(); }
-        if !ev.created_approvals.iter().any(|x| x == id) { ev.created_approvals.push(id.to_string()); }
+        self.with_evidence_mut(agent, |ev| {
+            if ev.turn_started_at <= 0 { ev.turn_started_at = now(); }
+            if !ev.created_approvals.iter().any(|x| x == id) { ev.created_approvals.push(id.to_string()); }
+        });
     }
 
     pub(super) fn turn_decided_approval(&self, agent: i64, task: i64) -> Option<Value> {
-        let (ids, since) = self.evidence.lock().unwrap().get(&agent)
-            .map(|e| (e.created_approvals.clone(), e.turn_started_at))
-            .unwrap_or_default();
+        let ev = self.current_evidence(agent);
+        let (ids, since) = (ev.created_approvals, ev.turn_started_at);
         if ids.is_empty() && since <= 0 { return None; }
         crate::ops::recent_decided_approval(self, &ids, agent, task, since)
     }
