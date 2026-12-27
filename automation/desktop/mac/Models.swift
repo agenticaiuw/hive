@@ -188,6 +188,7 @@ struct TaskItem: Identifiable, Equatable {
     var needsIsError: Bool? = nil
     var hasPendingApproval = false
     var isSystemService = false
+    var isSessionRoot = false
     var reviewedAt: Int64 = 0
     var checkedAt: Int64 = 0
     var checkedLogId = 0
@@ -282,7 +283,7 @@ struct TaskItem: Identifiable, Equatable {
         case "done": return "Done"
         case "open": return "Pending"
         case "queued": return "Queued"
-        case "idle": return "Idle"
+        case "idle": return (completedAt > 0 && !outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? "Done" : "Paused"
         case "dropped": return "Dropped"
         default: return status.capitalized
         }

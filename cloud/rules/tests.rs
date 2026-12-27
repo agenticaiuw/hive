@@ -422,6 +422,28 @@ fn outbound_approval_decodes_compose_urls_and_hides_raw_js() {
     assert!(nv["body"].as_str().unwrap().starts_with("Hi team,\n\nI'm reaching out from Lab–Alpha."));
 }
 
+#[test]
+fn taste_manifesto_ui_session_start_declarative_compiler_jit_and_preflight() {
+    let mut rules: Vec<Value> = (1..=11).map(|i| json!({"id":i,"scope":"project:demo","text":format!("Pinned rule #{i}: enforce modular architecture cleanly. {}", "Extra verbose explanation padding to simulate bloated pins. ".repeat(4)),"when_json":r#"{"pin_workspace":true}"#})).collect();
+    rules.extend([json!({"id":50,"scope":"","text":"Always verify tests before marking a task complete in any repository."}), json!({"id":51,"scope":"","text":"Always verify tests before marking tasks complete in repositories."}), json!({"id":60,"scope":"","text":"Maintain obsidian dark-mode surface luminance with crisp contrast.","when_json":r#"{"category":"ui"}"#}), json!({"id":61,"scope":"","text":"Never use raw native select dropdowns in web views.","when_json":r#"{"pin_workspace":true,"category":"ui"}"#}), json!({"id":70,"scope":"","text":"Never push directly to production without explicit owner confirmation."})]);
+    let (m1, m2, pers) = (compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "/Users/you/demo_app", "", DEFAULT_MANIFESTO_CHARS), compile_taste_manifesto(&rules, "session_start", "", "", DEFAULT_MANIFESTO_CHARS));
+    assert!(m1.text == m2.text && (m1.rule_ids.contains(&60) || m1.rule_ids.contains(&61)) && m1.rule_ids.contains(&70) && m1.deduped_count >= 1 && m1.text.contains("[UI]") && m1.text.contains("[Guardrails]") && !pers.rule_ids.contains(&60) && !pers.rule_ids.contains(&61) && !category_matches("ui", true, "/Users/you/demo_app/train.py", "", "edit_file") && category_matches("ui", true, "/Users/you/demo_app", "", ""));
+    let crules = vec![json!({"id":101,"scope":"","text":"Never run `terraform destroy` against shared envs"}), json!({"id":102,"scope":"","text":"Never add dependency `lodash` to any package"}), json!({"id":103,"scope":"","text":"Never use `eval(` in app code","when_json":r#"{"path_glob":"**/*.{js,ts}"}"#}), json!({"id":104,"scope":"","text":"Keep HTTP routes unique with no duplicate route registrations","when_json":r#"{"path_glob":"**/*.rs"}"#}), json!({"id":105,"scope":"","text":"No native <select> in UI","when_json":r#"{"check":{"kind":"dom_assert","forbidden_tags":["<select"],"required_attr":"data-theme","path_glob":"**/*.html"}}"#}), json!({"id":106,"scope":"","text":"Follow Rust error style","when_json":r#"{"path_glob":"**/*.rs"}"#})];
+    let checks = compile_rule_checks(&crules);
+    let types: Vec<&str> = checks.iter().map(|c| c.check_type).collect();
+    assert!(["cmd_guard", "dependency_ban", "diff_ban", "route_unique", "dom_assert"].iter().all(|k| types.contains(k)));
+    assert!(evaluate_pretool_checks(&checks, "", "run_command", "terraform destroy -auto-approve", "").is_some() && evaluate_pretool_checks(&checks, "", "run_command", "terraform plan", "").is_none() && evaluate_pretool_checks(&checks, "", "run_command", "npm install lodash", "").is_some() && evaluate_pretool_checks(&checks, "package.json", "edit_file", "", "\"lodash\": \"^4.17.21\"").is_some() && evaluate_pretool_checks(&checks, "src/app.ts", "edit_file", "", "eval(x);").is_some() && evaluate_pretool_checks(&checks, "src/app.rs", "edit_file", "", "eval(x);").is_none() && evaluate_pretool_checks(&checks, "web/index.html", "edit_file", "", "<select></select>").is_some());
+    let root = mk_git_temp("compiler");
+    std::fs::write(root.join("package.json"), "{\"dependencies\":{}}\n").unwrap(); std::fs::write(root.join("src/routes.rs"), "pub fn init() { app.route(\"/api/items\"); }\n").unwrap(); std::fs::write(root.join("src/page.html"), "<div data-theme=\"dark\">ok</div>\n").unwrap();
+    git_cmd(&root, &["add", "."]); git_cmd(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    std::fs::write(root.join("package.json"), "{\"dependencies\":{\"lodash\":\"^4.17.21\"}}\n").unwrap(); std::fs::write(root.join("src/routes.rs"), "pub fn init() {\n  app.route(\"/api/items\");\n  app.route(\"/api/items\");\n}\n").unwrap(); std::fs::write(root.join("src/page.html"), "<div><select></select></div>\n").unwrap();
+    let vrids: Vec<String> = evaluate_diff_checks(&checks, &root, "HEAD", &[]).into_iter().map(|v| v.rule_id).collect();
+    assert!(vrids.iter().any(|r| r == "R102") && vrids.iter().any(|r| r == "R104") && vrids.iter().any(|r| r == "R105"), "got {vrids:?}");
+    std::fs::remove_dir_all(&root).ok();
+    let mut seen = HashSet::new();
+    assert!(match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).iter().any(|r| r["id"] == 106) && match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).is_empty() && preflight_alignment_guidance("Build a new dashboard page for analytics", true).is_some() && preflight_alignment_guidance("Deploy to prod after migrating schema", true).is_some() && preflight_alignment_guidance("Build a new dashboard page", false).is_none() && preflight_alignment_guidance("Fix typo", true).is_none());
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

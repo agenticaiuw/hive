@@ -39,25 +39,21 @@ const STRIP_LEADING_ARTICLES: &[&str] = &[
 ];
 
 pub fn pretty_project_label(slug: &str, name: &str) -> String {
-    let n = name.trim();
-    if !n.is_empty() {
-        return n.to_string();
-    }
-    let sl = slug.trim();
-    if sl.is_empty() || matches!(sl.to_ascii_lowercase().as_str(), "general" | "scratch" | "_general") {
+    let (sl, n) = (slug.trim(), name.trim());
+    let anchor = if !sl.is_empty() { sl } else { n };
+    if !super::project_lead::is_named_project(anchor) || hive_protocol::is_ephemeral_workspace_dir(anchor) {
         return String::new();
     }
-    sl.split(['_', '-'])
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut c = w.chars();
-            match c.next() {
-                Some(h) => format!("{}{}", h.to_ascii_uppercase(), c.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    if !n.is_empty()
+        && super::project_lead::is_named_project(n)
+        && !hive_protocol::is_ephemeral_workspace_dir(n)
+    {
+        return n.to_string();
+    }
+    sl.split(['_', '-']).filter(|w| !w.is_empty()).map(|w| {
+        let mut c = w.chars();
+        c.next().map(|h| format!("{}{}", h.to_ascii_uppercase(), c.as_str())).unwrap_or_default()
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// Returns true when `raw` looks like a single-task imperative sentence, raw spoken
@@ -172,7 +168,8 @@ pub fn resolve_agent_session_title(
         return short(exp, 72);
     }
     let proj_lbl = pretty_project_label(project_slug, project_name);
-    let cleaned = derive_session_title(founding_task_title, project_slug);
+    let eff_slug = if proj_lbl.is_empty() { "" } else { project_slug };
+    let cleaned = derive_session_title(founding_task_title, eff_slug);
     let task_like = is_task_like_title(&cleaned);
     let sprawling_project_session = !proj_lbl.is_empty() && task_count >= 12;
 
@@ -221,9 +218,24 @@ fn session_key(task: &Value) -> String {
     }
 }
 
+fn canonical_group_project(task: &Value) -> String {
+    let p = s(&task["project"]).trim().to_ascii_lowercase();
+    if super::project_lead::is_named_project(&p) && !hive_protocol::is_ephemeral_workspace_dir(&p) {
+        p
+    } else {
+        String::new()
+    }
+}
+
 /// Disambiguates colliding fallback session titles across distinct agents in the same project
-/// (e.g., two unnamed agents in Glyph Studio become "Glyph Studio · Antigravity" and "Glyph Studio · Hive").
+/// (e.g., two unnamed agents in Glyph Studio become "Glyph Studio (Antigravity)" and "Glyph Studio (Hive)").
 pub fn disambiguate_session_titles(tasks: &mut [Value]) {
+    let mut sk_proj: HashMap<String, String> = HashMap::new();
+    for t in tasks.iter() {
+        let p = canonical_group_project(t);
+        if !p.is_empty() { sk_proj.entry(session_key(t)).or_insert(p); }
+    }
+    let eff_proj = |t: &Value, sk: &str| sk_proj.get(sk).cloned().unwrap_or_else(|| canonical_group_project(t));
     // Collect unique agent sessions grouped by (canonical_project, current_title).
     // Value tuple: (session_key, harness, latest_updated)
     type SessionGroupEntry = (String, &'static str, i64);
@@ -240,8 +252,8 @@ pub fn disambiguate_session_titles(tasks: &mut [Value]) {
         }
         let st = s(&t["session_title"]);
         if st.is_empty() { continue; }
-        let proj = s(&t["project"]).trim().to_ascii_lowercase();
         let sk = session_key(t);
+        let proj = eff_proj(t, &sk);
         let h = harness_tag(t);
         let upd = t["updated"].as_i64().or_else(|| t["at"].as_i64()).unwrap_or(0);
         let entry = by_group.entry((proj, st.to_ascii_lowercase())).or_default();
@@ -252,15 +264,21 @@ pub fn disambiguate_session_titles(tasks: &mut [Value]) {
         }
     }
 
-    let mut overrides: HashMap<String, String> = HashMap::new();
-    for ((proj, _), mut members) in by_group {
+    let mut overrides: HashMap<(String, String, String), String> = HashMap::new();
+    for ((proj, title_low), mut members) in by_group {
         if members.len() < 2 { continue; }
         // Sort newest first so the primary/most recent session stays clean (#1 or harness).
         members.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let base_title = tasks.iter()
-            .find(|t| session_key(t) == members[0].0)
+            .find(|t| {
+                let sk = session_key(t);
+                sk == members[0].0
+                    && eff_proj(t, &sk) == proj
+                    && s(&t["session_title"]).to_ascii_lowercase() == title_low
+            })
             .map(|t| s(&t["session_title"]))
             .unwrap_or_default();
+        if base_title.is_empty() { continue; }
         let stem = base_title.strip_suffix(" Workspace").unwrap_or(&base_title).trim();
         let mut harness_counts: HashMap<&str, usize> = HashMap::new();
         for (_, h, _) in &members { *harness_counts.entry(*h).or_insert(0) += 1; }
@@ -279,14 +297,15 @@ pub fn disambiguate_session_titles(tasks: &mut [Value]) {
             } else {
                 format!("{stem} ({tag} {})", *n)
             };
-            overrides.insert(sk.clone(), label);
+            overrides.insert((sk.clone(), proj.clone(), title_low.clone()), label);
         }
     }
 
     if overrides.is_empty() { return; }
     for t in tasks.iter_mut() {
         let sk = session_key(t);
-        if let Some(lbl) = overrides.get(&sk) {
+        let key = (sk.clone(), eff_proj(t, &sk), s(&t["session_title"]).to_ascii_lowercase());
+        if let Some(lbl) = overrides.get(&key) {
             t["session_title"] = json!(lbl);
         }
     }
@@ -333,5 +352,29 @@ mod tests {
         disambiguate_session_titles(&mut rows);
         assert_eq!(rows[0]["session_title"].as_str(), Some("Glyph Studio (Antigravity)"));
         assert_eq!(rows[1]["session_title"].as_str(), Some("Glyph Studio (Hive)"));
+    }
+
+    #[test]
+    fn scratch_projects_never_collapse_or_cross_contaminate_session_titles() {
+        for (sl, nm) in [("scratch", "scratch"), ("scratch", "Scratch"), ("general", "General"), ("_general", "_general"), ("", "scratch")] {
+            assert_eq!(pretty_project_label(sl, nm), "");
+        }
+        assert_eq!(resolve_agent_session_title("", "Build camera-tracked board game recorder and replay UI", "scratch", "scratch", 24), "Camera-tracked board game recorder");
+        assert_eq!(resolve_agent_session_title("", "Local Model 30B", "scratch", "scratch", 8), "Local Model 30B");
+        let mut rows = vec![
+            json!({"id": 10, "agent_id": 595, "agent_role": "external", "agent_name": "antigravity:a595", "project": "", "status": "done", "updated": 500, "session_title": "Camera-tracked board game"}),
+            json!({"id": 9, "agent_id": 595, "agent_role": "external", "agent_name": "antigravity:a595", "project": "scratch", "status": "done", "updated": 400, "session_title": "scratch"}),
+            json!({"id": 8, "agent_id": 600, "agent_role": "external", "agent_name": "antigravity:a600", "project": "scratch", "status": "done", "updated": 300, "session_title": "scratch"}),
+            json!({"id": 7, "agent_id": 601, "agent_role": "external", "agent_name": "antigravity:a601", "project": "scratch", "status": "done", "updated": 200, "session_title": "Local Model 30B"}),
+        ];
+        disambiguate_session_titles(&mut rows);
+        assert_eq!(rows.iter().map(|r| s(&r["session_title"])).collect::<Vec<_>>(), vec!["Camera-tracked board game", "scratch (Antigravity)", "scratch (Antigravity 2)", "Local Model 30B"]);
+        let mut mixed = vec![
+            json!({"id": 20, "agent_id": 701, "agent_role": "external", "agent_name": "antigravity:m1", "project": "demo-app", "status": "done", "updated": 300, "session_title": "Demo App"}),
+            json!({"id": 19, "agent_id": 701, "agent_role": "external", "agent_name": "antigravity:m1", "project": "scratch", "status": "done", "updated": 200, "session_title": "Demo App"}),
+            json!({"id": 18, "agent_id": 702, "agent_role": "worker", "agent_name": "codex:m2", "project": "demo-app", "status": "done", "updated": 100, "session_title": "Demo App"}),
+        ];
+        disambiguate_session_titles(&mut mixed);
+        assert_eq!(mixed.iter().map(|r| s(&r["session_title"])).collect::<Vec<_>>(), vec!["Demo App (Antigravity)", "Demo App (Antigravity)", "Demo App (Hive)"]);
     }
 }

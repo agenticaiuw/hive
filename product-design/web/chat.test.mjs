@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
 import './calm-rail-v5-shell.test.mjs';
 import { formatPickedElementChip, formatPickedElementPrompt, sortProjectFiles, buildProjectFileTree, createRightPanelController, normalizeProjectLinks } from './calm-rail-v5-right-panel.js';
@@ -760,12 +760,12 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
     projects: [
       { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, default_nodes: ['vm'], lead_agent_id: 10, lead_task_id: 101 },
       { slug: 'local-tool', name: 'Local Tool', path: '/Users/you/local-tool', has_folder: true, default_nodes: ['mac'] },
-      { slug: 'scratch', name: 'Scratch', path: '', has_folder: false },
+      { slug: 'scratch-proj', name: 'Scratch', path: '', has_folder: false },
     ],
     tasks: [
       { id: 101, agent_id: 10, project: 'hive', title: 'Ship web UI', session_title: 'Hive', status: 'working', has_view: true, has_custom_view: true, device: 'Cloud VM', updated: now - 1000 },
       { id: 201, agent_id: 20, project: '', title: 'Quick brainstorm', session_title: 'Brainstorm', status: 'needs', device: 'This Mac', updated: now - 500 },
-      { id: 202, agent_id: 21, project: 'scratch', title: 'Scratch notes', session_title: 'Scratchpad', status: 'idle', device: 'Cloud VM', updated: now - 2000 },
+      { id: 202, agent_id: 21, project: 'scratch-proj', title: 'Scratch notes', session_title: 'Scratchpad', status: 'idle', device: 'Cloud VM', updated: now - 2000 },
     ],
     objects: [
       { id: 1, kind: 'life_goal', title: 'Ship v2', updated: now - 500 },
@@ -780,7 +780,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.deepEqual(fProjs.map(p => p.slug), ['hive', 'local-tool']);
   assert.deepEqual(sSess.map(s => s.title), ['Brainstorm', 'Scratchpad']);
   assert.deepEqual(allProjs.find(p => p.slug === 'hive').defaultNodes, ['vm']);
-  assert.equal(allProjs.find(p => p.slug === 'scratch').hasFolder, false);
+  assert.equal(allProjs.find(p => p.slug === 'scratch-proj').hasFolder, false);
 
   // 2. Idle project runtime status uses default_nodes (Cloud vs Mac)
   assert.deepEqual(sessionRuntimeStatus(null, [], { defaultNodes: ['vm'] }), { label: 'Idle in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
@@ -832,7 +832,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   const ctxHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', ctxMenu: { x: 100, y: 120, kind: 'session', taskId: 201, rootTaskId: 201, title: 'Brainstorm', status: 'needs', pinned: false, hasFolder: false } }, projects: allProjs, views, market: [], esc });
   assert.ok(ctxHtml.includes('id="v5-ctx-menu"') && ctxHtml.includes('data-v5-ctx-close="backdrop"') && ctxHtml.includes('Resume session') && ctxHtml.includes('Pin to Home') && ctxHtml.includes('Rename session') && !ctxHtml.includes('Stage in Life Coach') && ctxHtml.includes('Assign folder → Project…') && ctxHtml.includes('Run Local on Mac') && ctxHtml.includes('Hand off to Cloud VM') && ctxHtml.includes('Retire session') && !ctxHtml.includes('Open Folder'));
 
-  // 7. Right-side panel Files tab (Markdown viewer + project files sorting .md first) & Browser tab (Interactive, Machine Code, saved/discovered links, Pick element)
+  // 7. Right-side panel Files tab (Markdown viewer + project files sorting .md first) & Browser tab (saved/discovered links, Pick element, no Machine Code)
   assert.deepEqual(sortProjectFiles([{ path: '/a/z.js', rel_path: 'z.js' }, { path: '/a/README.md', rel_path: 'README.md' }, { path: '/a/AUDIT.md', rel_path: 'AUDIT.md' }]).map(f => f.name), ['AUDIT.md', 'README.md', 'z.js']);
   const normLinks = normalizeProjectLinks({ saved: [{ id: '1', url: 'https://docs.example.com', title: 'Docs' }], discovered: [{ url: 'https://staging.example.com', title: 'Staging' }, { url: 'https://docs.example.com', title: 'Dup' }] });
   assert.deepEqual([normLinks.saved.length, normLinks.discovered.length], [1, 1]);
@@ -844,15 +844,9 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
 
   const brInteractiveHtml = renderRightPanelHtml({
     open: true, tab: 'browser', projectSlug: 'hive', esc,
-    browserState: { url: 'http://localhost:3000', mode: 'interactive', pickMode: true, history: ['http://localhost:3000'], historyIdx: 0, links: normLinks },
+    browserState: { url: 'http://localhost:3000', pickMode: true, history: ['http://localhost:3000'], historyIdx: 0, links: normLinks },
   });
-  assert.ok(brInteractiveHtml.includes('id="v5-browser-frame"') && brInteractiveHtml.includes('/api/browser/proxy?url=http%3A%2F%2Flocalhost%3A3000') && brInteractiveHtml.includes('data-v5-browser-pick="1"') && brInteractiveHtml.includes('aria-pressed="true"') && brInteractiveHtml.includes('Docs') && brInteractiveHtml.includes('Staging') && brInteractiveHtml.includes('Pin'));
-
-  const brMachineHtml = renderRightPanelHtml({
-    open: true, tab: 'browser', projectSlug: 'hive', esc,
-    browserState: { url: 'http://localhost:3000', mode: 'machine', history: ['http://localhost:3000'], historyIdx: 0, links: normLinks, machine: { png_base64: 'QUJD', layout_text: 'Box[0,0,800,600] Hero' } },
-  });
-  assert.ok(brMachineHtml.includes('data:image/png;base64,QUJD') && brMachineHtml.includes('Box[0,0,800,600] Hero') && !brMachineHtml.includes('id="v5-browser-frame"'));
+  assert.ok(brInteractiveHtml.includes('id="v5-browser-frame"') && brInteractiveHtml.includes('/api/browser/proxy?url=http%3A%2F%2Flocalhost%3A3000') && brInteractiveHtml.includes('data-v5-browser-pick="1"') && brInteractiveHtml.includes('aria-pressed="true"') && brInteractiveHtml.includes('Docs') && brInteractiveHtml.includes('Staging') && brInteractiveHtml.includes('Pin') && brInteractiveHtml.includes('title="Browser"') && !brInteractiveHtml.includes('Machine Code') && !brInteractiveHtml.includes('data-v5-browser-mode'));
 
   // 8. Picked element formatting and serialization
   const chip = formatPickedElementChip({ tag: 'BUTTON', id: 'submit-btn', className: 'primary wide extra' });

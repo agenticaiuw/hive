@@ -1,16 +1,17 @@
-//! Project workspace folder assignment, project file browser, saved/discovered project links,
-//! embedded HTML proxy with Cursor-style element picker, and Machine Browser PPM->PNG rendering.
+//! Project workspace folder assignment, project file browser, project git/recent changes,
+//! saved/discovered project links, and embedded HTML proxy with Cursor-style element picker.
 use crate::{args, db::now, hive::Hive, http::{Req, Res}, ops::{self, Actor}};
-use flate2::{write::ZlibEncoder, Compression};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_PROJECT_FILES: usize = 250;
+const MAX_RECENT_FILES: usize = 30;
+const MAX_DIFF_BYTES: usize = 120 * 1024;
 const MAX_PROXY_BYTES: u64 = 5 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".build", "dist", "__pycache__", ".next"];
 
@@ -220,7 +221,7 @@ pub(super) fn handle_get_project_links(hive: &Hive, slug: &str) -> Res {
         push_disc(r, app_title);
     }
     for u in raw_urls { push_disc(u, String::new()); }
-    Res::json(&json!({ "ok": true, "slug": slug, "machine_browser_available": find_machine_browser().is_some(), "saved": saved, "discovered": discovered }))
+    Res::json(&json!({ "ok": true, "slug": slug, "saved": saved, "discovered": discovered }))
 }
 
 /// `POST /api/projects/:slug/links`
@@ -288,15 +289,18 @@ fn validate_browser_url(raw: &str) -> Result<String, (u16, &'static str)> {
 fn inject_proxy_html(html: &str, final_url: &str) -> String {
     let base_href = final_url.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
     let url_js = serde_json::to_string(final_url).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c");
+    let err_hook = format!(
+        r#"<script data-hive-console="1">(()=>{{const U={url_js};const send=m=>{{try{{const s=String(m||'').trim().slice(0,240);if(s)window.parent.postMessage({{type:'hive-console-error',url:U,message:s}},'*');}}catch{{}}}};const oe=console.error;console.error=function(...a){{send(a.map(x=>x&&x.message?x.message:typeof x==='object'?(()=>{{try{{return JSON.stringify(x);}}catch{{return String(x);}}}})():String(x)).join(' '));return oe&&oe.apply(console,a);}};window.addEventListener('error',e=>send(e&&(e.message||(e.error&&e.error.message))||'Script error'));window.addEventListener('unhandledrejection',e=>send(e&&e.reason&&(e.reason.message||String(e.reason))||'Unhandled rejection'));}})();</script>"#
+    );
     let picker = format!(
         r#"<script data-hive-picker="1">(()=>{{const PAGE_URL={url_js};let on=false,ov=null,lbl=null,cur=null;const css=el=>{{if(!el||el.nodeType!==1)return'';if(el.id)return'#'+CSS.escape(el.id);const p=[];let c=el;while(c&&c.nodeType===1&&p.length<5){{let s=c.tagName.toLowerCase();const cls=[...c.classList].filter(Boolean).slice(0,2);if(cls.length)s+='.'+cls.map(x=>CSS.escape(x)).join('.');const sib=c.parentElement?[...c.parentElement.children].filter(x=>x.tagName===c.tagName):[];if(sib.length>1)s+=':nth-of-type('+(sib.indexOf(c)+1)+')';p.unshift(s);c=c.parentElement;}}return p.join(' > ');}};const ensure=()=>{{if(ov)return;ov=document.createElement('div');ov.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563eb;background:rgba(37,99,235,0.14);border-radius:3px;display:none;box-sizing:border-box';lbl=document.createElement('div');lbl.style.cssText='position:fixed;pointer-events:none;z-index:2147483647;background:#2563eb;color:#fff;font:600 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 6px;border-radius:3px;display:none;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';document.documentElement.append(ov,lbl);}};const hide=()=>{{if(ov)ov.style.display='none';if(lbl)lbl.style.display='none';cur=null;}};const show=el=>{{if(!on||!el||el===ov||el===lbl||el===document.documentElement)return;ensure();cur=el;const r=el.getBoundingClientRect();ov.style.cssText+=';display:block;left:'+r.left+'px;top:'+r.top+'px;width:'+r.width+'px;height:'+r.height+'px';const tag=el.tagName.toLowerCase(),id=el.id?'#'+el.id:'',cls=[...el.classList].slice(0,2).map(c=>'.'+c).join('');lbl.textContent='<'+tag+id+cls+'>';lbl.style.display='block';lbl.style.left=Math.max(4,r.left)+'px';lbl.style.top=Math.max(4,r.top-22)+'px';}};window.addEventListener('message',e=>{{if(e.data&&e.data.type==='hive-browser-pick'){{on=!!e.data.enabled;if(!on)hide();}}}},false);document.addEventListener('mousemove',e=>{{if(on)show(e.target);}},true);document.addEventListener('keydown',e=>{{if(on&&e.key==='Escape'){{on=false;hide();}}}},true);document.addEventListener('click',e=>{{if(!on)return;e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();const el=cur||e.target;if(!el||el.nodeType!==1)return;const r=el.getBoundingClientRect();window.parent.postMessage({{type:'hive-element-picked',url:PAGE_URL,tag:el.tagName.toLowerCase(),id:el.id||'',classes:[...el.classList],selector:css(el),text:(el.innerText||el.textContent||'').trim().slice(0,400),html:(el.outerHTML||'').slice(0,1200),rect:{{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)}}}},'*');}},true);}})();</script>"#
     );
     let low = html.to_ascii_lowercase();
-    let mut out = if low.contains("<base ") || low.contains("<base>") { html.to_string() }
-        else if let Some(hpos) = low.find("<head") {
-            if let Some(gt) = html[hpos..].find('>') { let ins = hpos + gt + 1; format!("{}<base href=\"{base_href}\">{}", &html[..ins], &html[ins..]) }
-            else { format!("<base href=\"{base_href}\">{html}") }
-        } else { format!("<base href=\"{base_href}\">{html}") };
+    let head_prefix = if low.contains("<base ") || low.contains("<base>") { err_hook } else { format!("<base href=\"{base_href}\">{err_hook}") };
+    let mut out = if let Some(hpos) = low.find("<head") {
+        if let Some(gt) = html[hpos..].find('>') { let ins = hpos + gt + 1; format!("{}{head_prefix}{}", &html[..ins], &html[ins..]) }
+        else { format!("{head_prefix}{html}") }
+    } else { format!("{head_prefix}{html}") };
     if let Some(bpos) = out.to_ascii_lowercase().rfind("</body>") { out.insert_str(bpos, &picker); } else { out.push_str(&picker); }
     out
 }
@@ -333,16 +337,14 @@ pub(super) fn handle_browser_proxy(hive: &Hive, req: &Req) -> Res {
     Res::new(status, &ctype, body).header("Cache-Control", "no-store")
 }
 
-pub(super) fn find_machine_browser() -> Option<PathBuf> {
-    let mut cands = Vec::new();
-    if let Ok(env_bin) = std::env::var("HIVE_MACHINE_BROWSER_BIN") { if !env_bin.trim().is_empty() { cands.push(PathBuf::from(env_bin.trim())); } }
-    cands.push(PathBuf::from("/var/lib/hive/work/machine-browser/browser"));
-    if let Ok(home) = std::env::var("HOME") { if !home.is_empty() { cands.push(PathBuf::from(&home).join("machine-browser/browser-macos")); cands.push(PathBuf::from(home).join("machine-browser/browser")); } }
-    cands.into_iter().find(|p| p.is_file())
-}
-
-fn run_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(bin).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn {}: {e}", bin.display()))?;
+fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git spawn failed: {e}"))?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = stdout_pipe { let _ = p.read_to_end(&mut v); } v });
@@ -353,108 +355,258 @@ fn run_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Result<Stri
             Ok(Some(st)) => {
                 let stdout = out_t.join().unwrap_or_default();
                 let stderr = err_t.join().unwrap_or_default();
-                if !st.success() { return Err(format!("machine-browser exited {st}: {}", String::from_utf8_lossy(&stderr).trim())); }
+                if !st.success() { return Err(String::from_utf8_lossy(&stderr).trim().to_string()); }
                 return Ok(String::from_utf8_lossy(&stdout).into_owned());
             }
             Ok(None) => {
-                if Instant::now() >= deadline { let _ = child.kill(); let _ = child.wait(); return Err("machine-browser timed out.".into()); }
-                std::thread::sleep(Duration::from_millis(25));
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("git command timed out.".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            Err(e) => return Err(format!("wait failed: {e}")),
+            Err(e) => return Err(format!("git wait failed: {e}")),
         }
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data { crc ^= b as u32; for _ in 0..8 { crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }; } }
-    !crc
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let mut crc_buf = Vec::with_capacity(4 + data.len());
-    crc_buf.extend_from_slice(tag);
-    crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
-}
-
-fn next_ppm_token<'a>(bytes: &'a [u8], idx: &mut usize) -> Option<&'a str> {
-    while *idx < bytes.len() {
-        if bytes[*idx] == b'#' { while *idx < bytes.len() && bytes[*idx] != b'\n' { *idx += 1; } }
-        else if bytes[*idx].is_ascii_whitespace() { *idx += 1; }
-        else { break; }
+fn validate_safe_rel_path(raw: &str) -> Result<String, (u16, &'static str)> {
+    let rel = raw.trim().replace('\\', "/");
+    if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') {
+        return Err((400, "Invalid relative file path."));
     }
-    let start = *idx;
-    while *idx < bytes.len() && !bytes[*idx].is_ascii_whitespace() && bytes[*idx] != b'#' { *idx += 1; }
-    (start < *idx).then(|| std::str::from_utf8(&bytes[start..*idx]).ok()).flatten()
+    let b = rel.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Err((400, "Invalid relative file path."));
+    }
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return Err((403, "Path traversal outside project root is blocked.")),
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err((400, "Invalid relative file path."));
+    }
+    let norm = parts.join("/");
+    if super::file_preview::is_blocked_fs_path(&norm) {
+        return Err((403, "Access to this sensitive or restricted path is blocked."));
+    }
+    Ok(norm)
 }
 
-fn ppm_to_png(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut i = 0usize;
-    let magic = next_ppm_token(ppm, &mut i).ok_or("Empty PPM data.")?;
-    if !matches!(magic, "P6" | "P3") { return Err(format!("Unsupported PPM magic: {magic}")); }
-    let w: u32 = next_ppm_token(ppm, &mut i).and_then(|t| t.parse().ok()).ok_or("Invalid PPM width.")?;
-    let h: u32 = next_ppm_token(ppm, &mut i).and_then(|t| t.parse().ok()).ok_or("Invalid PPM height.")?;
-    let maxv: u32 = next_ppm_token(ppm, &mut i).and_then(|t| t.parse().ok()).ok_or("Invalid PPM maxval.")?;
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || maxv == 0 { return Err("PPM dimensions or maxval out of range.".into()); }
-    let need = (w as usize) * (h as usize) * 3;
-    let mut rgb = Vec::with_capacity(need);
-    if magic == "P6" {
-        if i < ppm.len() && ppm[i].is_ascii_whitespace() { i += 1; }
-        let rem = &ppm[i..];
-        if maxv <= 255 {
-            if rem.len() < need { return Err("Truncated P6 PPM body.".into()); }
-            for &v in &rem[..need] { rgb.push(if maxv == 255 { v } else { ((v as u32 * 255) / maxv) as u8 }); }
-        } else {
-            if rem.len() < need * 2 { return Err("Truncated 16-bit P6 PPM body.".into()); }
-            for ch in rem[..need * 2].chunks_exact(2) { rgb.push(((u16::from_be_bytes([ch[0], ch[1]]) as u32 * 255) / maxv) as u8); }
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = Vec::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                match bytes[i] {
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'0'..=b'7' if i + 2 < bytes.len() => {
+                        if let Ok(oct) = std::str::from_utf8(&bytes[i..i + 3]) {
+                            if let Ok(val) = u8::from_str_radix(oct, 8) {
+                                out.push(val);
+                                i += 2;
+                            } else {
+                                out.push(bytes[i]);
+                            }
+                        } else {
+                            out.push(bytes[i]);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(bytes[i]);
+            }
+            i += 1;
         }
+        String::from_utf8_lossy(&out).into_owned()
     } else {
-        for _ in 0..need {
-            let val: u32 = next_ppm_token(ppm, &mut i).and_then(|t| t.parse().ok()).ok_or("Truncated P3 PPM body.")?;
-            rgb.push(((val.min(maxv) * 255) / maxv) as u8);
-        }
+        trimmed.to_string()
     }
-    let row_bytes = (w as usize) * 3;
-    let mut raw = Vec::with_capacity((h as usize) * (1 + row_bytes));
-    for row in rgb.chunks_exact(row_bytes) { raw.push(0); raw.extend_from_slice(row); }
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-    enc.write_all(&raw).map_err(|e| format!("zlib encode: {e}"))?;
-    let idat = enc.finish().map_err(|e| format!("zlib finish: {e}"))?;
-    let mut png = Vec::with_capacity(64 + idat.len());
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &idat);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    Ok((w, h, png))
 }
 
-/// `POST /api/browser/machine-render`
-pub(super) fn handle_machine_render(b: &Value) -> Res {
-    let url = match validate_browser_url(&s(&b["url"])) { Ok(u) => u, Err((code, msg)) => return Res::err(code, msg) };
-    let Some(bin) = find_machine_browser() else {
-        return Res::json(&json!({ "ok": false, "error": "Machine Browser binary not found on this host." }));
-    };
-    let tmp = std::env::temp_dir().join(format!("hive-mb-{}-{}.ppm", std::process::id(), now()));
-    let tmp_s = tmp.to_string_lossy().into_owned();
-    let timeout = Duration::from_secs(12);
-    if let Err(e) = run_with_timeout(&bin, &["--dump-ppm", &tmp_s, &url], timeout) {
-        let _ = std::fs::remove_file(&tmp);
-        return Res::json(&json!({ "ok": false, "error": e, "binary": bin.to_string_lossy() }));
+fn parse_numstat(output: &str, out: &mut HashMap<String, (u64, u64)>) {
+    for line in output.lines() {
+        let mut cols = line.splitn(3, '\t');
+        let (Some(a), Some(r), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
+        let added = a.parse::<u64>().unwrap_or(0);
+        let removed = r.parse::<u64>().unwrap_or(0);
+        let key = unquote_git_path(path);
+        let entry = out.entry(key).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(added);
+        entry.1 = entry.1.saturating_add(removed);
     }
-    let ppm = std::fs::read(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    let ppm = match ppm { Ok(b) => b, Err(e) => return Res::json(&json!({ "ok": false, "error": format!("read dumped ppm: {e}"), "binary": bin.to_string_lossy() })) };
-    let (w, h, png) = match ppm_to_png(&ppm) { Ok(v) => v, Err(e) => return Res::json(&json!({ "ok": false, "error": e, "binary": bin.to_string_lossy() })) };
-    let layout = run_with_timeout(&bin, &["--dump-layout", &url], timeout).unwrap_or_default();
-    Res::json(&json!({ "ok": true, "url": url, "width": w, "height": h, "image_data_url": format!("data:image/png;base64,{}", hive_protocol::b64::encode(&png)), "layout": layout, "binary": bin.to_string_lossy() }))
+}
+
+fn truncate_diff_utf8(mut diff: String) -> String {
+    if diff.len() <= MAX_DIFF_BYTES {
+        return diff;
+    }
+    let mut end = MAX_DIFF_BYTES;
+    while end > 0 && !diff.is_char_boundary(end) {
+        end -= 1;
+    }
+    diff.truncate(end);
+    diff.push_str("\n... (diff truncated at 120 KB)");
+    diff
+}
+
+fn synthesize_untracked_diff(root: &Path, canon_root: &Path, rel: &str) -> Result<String, (u16, &'static str)> {
+    let full = root.join(rel);
+    let canon = std::fs::canonicalize(&full).map_err(|_| (404, "File not found."))?;
+    if !canon.starts_with(canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) {
+        return Err((403, "Access to this sensitive or restricted path is blocked."));
+    }
+    let mut f = std::fs::File::open(&canon).map_err(|_| (404, "File not found."))?;
+    let mut buf = vec![0u8; MAX_DIFF_BYTES.min(64 * 1024)];
+    let n = f.read(&mut buf).map_err(|_| (404, "Could not read file."))?;
+    buf.truncate(n);
+    if buf.contains(&0) {
+        return Ok(format!("Binary file {rel} (new untracked file)\n"));
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = format!("--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n", lines.len());
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(truncate_diff_utf8(out))
+}
+
+/// `GET /api/projects/:slug/changes`
+pub(super) fn handle_project_changes(hive: &Hive, slug: &str, req: &Req) -> Res {
+    let (root_opt, _) = resolve_project_root(hive, slug);
+    let Some(root) = root_opt else {
+        return Res::json(&json!({ "ok": true, "slug": slug, "is_git": false, "branch": "", "files": [] }));
+    };
+    let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    if !root.join(".git").exists() {
+        let mut queue = VecDeque::from([(root.clone(), 0usize)]);
+        let mut recent: Vec<(i64, String, u64)> = Vec::new();
+        let mut dirs_visited = 0usize;
+        while let Some((dir, depth)) = queue.pop_front() {
+            if dirs_visited >= 600 || recent.len() >= 1000 { break; }
+            dirs_visited += 1;
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(ft) = entry.file_type() else { continue; };
+                let path = entry.path();
+                if ft.is_dir() {
+                    if depth < 3 && !SKIP_DIRS.contains(&name.as_str()) { queue.push_back((path, depth + 1)); }
+                    continue;
+                }
+                if !ft.is_file() { continue; }
+                let Ok(canon) = std::fs::canonicalize(&path) else { continue; };
+                if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { continue; }
+                let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                let meta = std::fs::metadata(&canon).ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let modified_ms = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                recent.push((modified_ms, rel, size));
+            }
+        }
+        recent.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        recent.truncate(MAX_RECENT_FILES);
+        let files: Vec<Value> = recent.into_iter().map(|(modified_ms, path, size)| {
+            json!({ "path": path, "modified_ms": modified_ms, "size": size })
+        }).collect();
+        return Res::json(&json!({ "ok": true, "slug": slug, "is_git": false, "branch": "", "files": files }));
+    }
+
+    let timeout = Duration::from_secs(5);
+    let branch = run_git_with_timeout(&root, &["rev-parse", "--abbrev-ref", "HEAD"], timeout)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let status_out = run_git_with_timeout(&root, &["status", "--porcelain=v1", "-uall"], timeout).unwrap_or_default();
+    let mut numstat: HashMap<String, (u64, u64)> = HashMap::new();
+    let has_head = match run_git_with_timeout(&root, &["diff", "--numstat", "HEAD"], timeout) {
+        Ok(out) => { parse_numstat(&out, &mut numstat); true }
+        Err(_) => {
+            if let Ok(staged) = run_git_with_timeout(&root, &["diff", "--cached", "--numstat"], timeout) {
+                parse_numstat(&staged, &mut numstat);
+            }
+            if let Ok(unstaged) = run_git_with_timeout(&root, &["diff", "--numstat"], timeout) {
+                parse_numstat(&unstaged, &mut numstat);
+            }
+            false
+        }
+    };
+
+    let mut files = Vec::new();
+    let mut untracked_set = HashSet::new();
+    for line in status_out.lines() {
+        if line.len() < 4 { continue; }
+        let xy = &line[..2];
+        let raw_path = &line[3..];
+        let rel = if let Some((_, new_p)) = raw_path.split_once(" -> ") {
+            unquote_git_path(new_p)
+        } else {
+            unquote_git_path(raw_path)
+        };
+        if super::file_preview::is_blocked_fs_path(&rel) { continue; }
+        let untracked = xy == "??";
+        if untracked { untracked_set.insert(rel.clone()); }
+        let status = match xy {
+            "??" => "untracked",
+            s if s.contains('U') || s == "AA" || s == "DD" => "conflicted",
+            s if s.contains('D') => "deleted",
+            s if s.contains('R') => "renamed",
+            s if s.contains('A') => "added",
+            _ => "modified",
+        };
+        let (added, removed) = numstat.get(&rel).copied().unwrap_or((0, 0));
+        files.push(json!({ "path": rel, "status": status, "added": added, "removed": removed, "untracked": untracked }));
+    }
+
+    let req_file = req.q("file").trim();
+    if req_file.is_empty() {
+        return Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files }));
+    }
+    let rel = match validate_safe_rel_path(req_file) {
+        Ok(r) => r,
+        Err((code, msg)) => return Res::err(code, msg),
+    };
+    let full_cand = root.join(&rel);
+    if full_cand.exists() {
+        if let Ok(canon) = std::fs::canonicalize(&full_cand) {
+            if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) {
+                return Res::err(403, "Access to this sensitive or restricted path is blocked.");
+            }
+        }
+    }
+    let diff = if untracked_set.contains(&rel) {
+        match synthesize_untracked_diff(&root, &canon_root, &rel) {
+            Ok(d) => d,
+            Err((code, msg)) => return Res::err(code, msg),
+        }
+    } else if has_head {
+        truncate_diff_utf8(run_git_with_timeout(&root, &["diff", "HEAD", "--", &rel], timeout).unwrap_or_default())
+    } else {
+        let mut combined = run_git_with_timeout(&root, &["diff", "--cached", "--", &rel], timeout).unwrap_or_default();
+        let unstaged = run_git_with_timeout(&root, &["diff", "--", &rel], timeout).unwrap_or_default();
+        if !unstaged.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') { combined.push('\n'); }
+            combined.push_str(&unstaged);
+        }
+        truncate_diff_utf8(combined)
+    };
+    Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files, "diff": diff }))
 }
 
 #[cfg(test)]
@@ -529,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_proxy_blocks_metadata_injects_picker_and_ppm_converts_to_png() {
+    fn browser_proxy_blocks_metadata_and_injects_picker() {
         assert_eq!(validate_browser_url("http://169.254.169.254/latest/meta-data").unwrap_err().0, 403);
         assert_eq!(validate_browser_url("http://[fd00:ec2::254]/").unwrap_err().0, 403);
         assert_eq!(validate_browser_url("http://[fe80::1]/").unwrap_err().0, 403);
@@ -538,18 +690,65 @@ mod tests {
 
         let out = inject_proxy_html("<html><head><title>X</title></head><body><h1>Hi</h1></body></html>", "https://example.com/a");
         assert!(out.contains("<base href=\"https://example.com/a\">") && out.contains("hive-browser-pick") && out.contains("hive-element-picked"));
+        assert!(out.contains("data-hive-console=\"1\"") && out.contains("hive-console-error") && out.contains("unhandledrejection"));
+        let out_with_base = inject_proxy_html("<html><head><base href=\"https://other.test/\"></head><body></body></html>", "https://example.com/a");
+        assert!(out_with_base.contains("hive-console-error") && out_with_base.matches("<base ").count() == 1);
+    }
 
-        let mut p6 = b"P6\n# comment\n2 1\n255\n".to_vec();
-        p6.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
-        let (w, h, png) = ppm_to_png(&p6).unwrap();
-        assert_eq!((w, h), (2, 1));
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[test]
+    fn project_changes_handles_non_git_and_git_repos_with_diff_and_traversal_block() {
+        let (hive, state) = mk_hive("changes");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
 
-        let (w3, h3, png3) = ppm_to_png(b"P3\n1 2\n255\n10 20 30\n40 50 60\n").unwrap();
-        assert_eq!((w3, h3), (1, 2));
-        assert!(png3.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // Non-git directory returns recently changed safe files
+        let ng_dir = state.join("work").join("notes");
+        std::fs::create_dir_all(&ng_dir).unwrap();
+        std::fs::write(ng_dir.join("doc.md"), "# Notes").unwrap();
+        std::fs::write(ng_dir.join(".env"), "SECRET=1").unwrap();
+        let ng_res = api_handle(&hive, req("GET", "/api/projects/notes/changes", &[], &auth, Value::Null));
+        assert_eq!(ng_res.status, 200);
+        let ng_j: Value = serde_json::from_slice(&ng_res.body).unwrap();
+        assert_eq!((ng_j["ok"].as_bool(), ng_j["is_git"].as_bool()), (Some(true), Some(false)));
+        let ng_files = ng_j["files"].as_array().unwrap();
+        assert_eq!(ng_files.len(), 1);
+        assert_eq!(s(&ng_files[0]["path"]), "doc.md");
+        assert!(ng_files[0]["modified_ms"].as_i64().unwrap_or(0) > 0);
 
-        let mr = handle_machine_render(&json!({"url": "http://169.254.169.254/latest"}));
-        assert_eq!(mr.status, 403);
+        // Git repo returns branch, tracked numstat, untracked synthesized diff, and blocks traversal
+        let git_dir = state.join("work").join("repo");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        assert!(Command::new("git").current_dir(&git_dir).args(["init", "-b", "main"]).status().unwrap().success());
+        let _ = Command::new("git").current_dir(&git_dir).args(["config", "user.email", "test@example.com"]).status();
+        let _ = Command::new("git").current_dir(&git_dir).args(["config", "user.name", "Test"]).status();
+        std::fs::write(git_dir.join("app.rs"), "fn main() {\n}\n").unwrap();
+        assert!(Command::new("git").current_dir(&git_dir).args(["add", "app.rs"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&git_dir).args(["commit", "-m", "init"]).status().unwrap().success());
+        std::fs::write(git_dir.join("app.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+        std::fs::write(git_dir.join("new.txt"), "hello\nworld\n").unwrap();
+
+        let gr = api_handle(&hive, req("GET", "/api/projects/repo/changes", &[], &auth, Value::Null));
+        assert_eq!(gr.status, 200);
+        let gj: Value = serde_json::from_slice(&gr.body).unwrap();
+        assert_eq!((gj["ok"].as_bool(), gj["is_git"].as_bool(), gj["branch"].as_str()), (Some(true), Some(true), Some("main")));
+        let gfiles = gj["files"].as_array().unwrap();
+        let app_row = gfiles.iter().find(|f| s(&f["path"]) == "app.rs").unwrap();
+        assert_eq!((s(&app_row["status"]).as_str(), app_row["added"].as_u64(), app_row["untracked"].as_bool()), ("modified", Some(1), Some(false)));
+        let new_row = gfiles.iter().find(|f| s(&f["path"]) == "new.txt").unwrap();
+        assert_eq!((s(&new_row["status"]).as_str(), new_row["untracked"].as_bool()), ("untracked", Some(true)));
+
+        let diff_mod: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/repo/changes", &[("file", "app.rs")], &auth, Value::Null)).body).unwrap();
+        assert!(s(&diff_mod["diff"]).contains("+    println!(\"hi\");"));
+
+        let diff_new: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/repo/changes", &[("file", "new.txt")], &auth, Value::Null)).body).unwrap();
+        assert!(s(&diff_new["diff"]).contains("+hello\n+world\n"));
+
+        let trav = api_handle(&hive, req("GET", "/api/projects/repo/changes", &[("file", "../notes/doc.md")], &auth, Value::Null));
+        assert_eq!(trav.status, 403);
+
+        // `machine_browser_available` is removed from project links JSON
+        let links: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/repo/links", &[], &auth, Value::Null)).body).unwrap();
+        assert!(links.get("machine_browser_available").is_none());
+
+        std::fs::remove_dir_all(state).ok();
     }
 }

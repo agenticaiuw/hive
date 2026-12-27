@@ -218,7 +218,7 @@ extension CalmRailModel {
 
     static func canonicalProjectSlug(_ raw: String, projects: [ProjectItem]) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
+        guard isNamedProject(trimmed) else { return "" }
         let low = trimmed.lowercased()
         let normPath = trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed
         let normLow = normPath.lowercased()
@@ -488,12 +488,15 @@ extension CalmRailModel {
         if t.status == "waiting_on" {
             return .init(title: title, rightText: "Up next", isException: false, isAlert: false)
         }
+        if t.status == "idle" && !isTaskDone(t) {
+            return .init(title: title, rightText: "Paused", isException: false, isAlert: false)
+        }
         let ago = t.updated > 0 ? IdeStore.ago(now, t.updated) : ""
         return .init(title: title, rightText: ago.isEmpty ? t.statusLabel : ago, isException: false, isAlert: false)
     }
 
     static func projectDisplayLabel(slug: String, project: ProjectItem?) -> String {
-        if slug.isEmpty { return "General" }
+        if !isNamedProject(slug) { return "General" }
         if let p = project {
             let rawPath = !p.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.path : p.vmPath
             let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -544,7 +547,7 @@ extension CalmRailModel {
         }
         func resolveSlug(_ raw: String) -> String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return "" }
+            guard isNamedProject(trimmed) else { return "" }
             let low = trimmed.lowercased()
             let norm = (trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed).lowercased()
             if let hit = projBySlug[low] ?? projByTitle[low] ?? projByPath[norm] { return hit.slug }
@@ -573,7 +576,10 @@ extension CalmRailModel {
         }
 
         var slugs = Set(grouped.keys)
-        for p in projects where !p.slug.isEmpty && p.status.lowercased() != "archived" { slugs.insert(p.slug) }
+        for p in projects where !p.slug.isEmpty && p.status.lowercased() != "archived" {
+            let canon = resolveSlug(p.slug)
+            if !canon.isEmpty { slugs.insert(canon) }
+        }
         return slugs.compactMap { slug in
             let list = (grouped[slug] ?? []).sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
             if list.isEmpty && slug.isEmpty { return nil }
@@ -679,21 +685,49 @@ extension CalmRailModel {
     static let taskFilterStorageKey = "hive.taskFilterByScope"
     static let validTaskFilterIds: Set<String> = ["not_started", "in_progress", "unread", "done"]
 
+    static func isSessionRootAnchor(_ t: TaskItem) -> Bool {
+        t.mode != "checklist" && (t.isSessionRoot || t.mode == "direct" || t.mode == "worker")
+    }
+
+    static func filterVisibleSessionTasks(_ tasks: [TaskItem]) -> [TaskItem] {
+        guard tasks.contains(where: { $0.mode == "checklist" }) else { return tasks }
+        let hasActiveChecklist = tasks.contains { $0.mode == "checklist" && ($0.status == "working" || $0.status == "needs") }
+        return tasks.filter { t in
+            !isSessionRootAnchor(t) || (!hasActiveChecklist && (t.status == "working" || t.status == "needs"))
+        }
+    }
+
+    static func isTaskDone(_ t: TaskItem) -> Bool {
+        t.status == "done" || (t.status == "idle" && t.completedAt > 0 && !t.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    static func isTaskUnreadDone(_ t: TaskItem) -> Bool {
+        isTaskDone(t) && (t.status == "done" ? IdeStore.isPanelTaskUnread(t) : !(t.reviewedAt > 0 && t.reviewedAt >= t.updated))
+    }
+
+    static func taskGlyph(for t: TaskItem) -> TaskStatusGlyph {
+        if t.status == "working" { return .running }
+        if t.status == "needs" { return t.effectiveNeedsIsError ? .error : .waiting }
+        if isTaskDone(t) { return isTaskUnreadDone(t) ? .unreadDone : .readDone }
+        return t.status == "waiting_on" ? .dependency : .idle
+    }
+
     static func isTaskNotStarted(_ t: TaskItem) -> Bool {
-        t.status == "waiting_on" || ((t.status == "open" || t.status == "queued") && !t.dependsOn.isEmpty)
+        guard t.status != "dropped", !isTaskDone(t) else { return false }
+        return t.status == "waiting_on" || ((t.status == "open" || t.status == "queued") && !t.dependsOn.isEmpty)
     }
 
     static func isTaskInProgress(_ t: TaskItem) -> Bool {
-        t.status != "done" && t.status != "dropped" && !isTaskNotStarted(t)
+        t.status != "dropped" && !isTaskDone(t) && !isTaskNotStarted(t)
     }
 
     static func matchesTaskFilter(_ t: TaskItem, filter: String) -> Bool {
         switch filter {
         case "not_started": return isTaskNotStarted(t)
         case "in_progress": return isTaskInProgress(t)
-        case "unread": return t.status == "done" && IdeStore.isPanelTaskUnread(t)
-        case "done": return t.status == "done"
-        default: return t.status == "done" && IdeStore.isPanelTaskUnread(t)
+        case "unread": return isTaskUnreadDone(t)
+        case "done": return isTaskDone(t)
+        default: return isTaskUnreadDone(t)
         }
     }
 

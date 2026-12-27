@@ -449,3 +449,41 @@ test('/phone/device WebSocket relay enforces host auth (401), tunnels bidirectio
   hostWs.close();
   assert.equal(okRes2.webSocket.closed, true);
 });
+
+test('HEAD and Range 206 media responses preserve Content-Length, Content-Range, and Accept-Ranges', async () => {
+  const { env } = createTestEnv('media-edge-tok');
+  const hostUp = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?token=media-edge-tok&id=host-media&name=VM', {
+    headers: { upgrade: 'websocket' },
+  }), env);
+  assert.equal(hostUp.status, 101);
+  const hostWs = hostUp.webSocket;
+  hostWs.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.type !== 'http_req') return;
+    if (msg.method === 'HEAD') {
+      hostWs.send(JSON.stringify({
+        type: 'http_res', id: msg.id, status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '2623614', 'accept-ranges': 'bytes' },
+        body_b64: '',
+      }));
+    } else if (msg.headers?.range === 'bytes=0-3') {
+      hostWs.send(JSON.stringify({
+        type: 'http_res', id: msg.id, status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-3/2623614', 'accept-ranges': 'bytes' },
+        body_b64: Buffer.from('ftyp').toString('base64'),
+      }));
+    }
+  });
+  const headRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/files/demo.mp4', { method: 'HEAD' }), env);
+  assert.equal(headRes.status, 200);
+  assert.equal(headRes.headers.get('content-length'), '2623614');
+  assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+  assert.equal((await headRes.arrayBuffer()).byteLength, 0);
+
+  const rangeRes = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/api/files/demo.mp4', { headers: { range: 'bytes=0-3' } }), env);
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('content-range'), 'bytes 0-3/2623614');
+  assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+  assert.equal(await rangeRes.text(), 'ftyp');
+  hostWs.close();
+});

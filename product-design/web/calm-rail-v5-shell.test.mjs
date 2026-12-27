@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { devicesPageHtml, resolveHiveTarget } from './panels.js';
-import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, extractInteractiveDeliverables, createCalmRailV5Controller } from './calm-rail-v5.js';
-import { buildProjectFileTree, createRightPanelController } from './calm-rail-v5-right-panel.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller } from './calm-rail-v5.js';
+import { buildProjectFileTree, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -107,7 +107,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
 
     // Switching task filter resets limit back to 60
     await clickAttr({ v5Atfilt: 'in_progress' });
-    assert.equal(countRows(), 5);
+    assert.equal(countRows(), 4);
     await clickAttr({ v5Atfilt: 'done' });
     assert.equal(countRows(), 60);
     assert.ok(htmlNow.includes('Show 80 more'));
@@ -126,7 +126,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
   }
 });
 
-test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/view, surface deliverable bar in task view, and load internal apps directly in right-panel iframe', () => {
+test('#3609/#3980/#3990 Auto-link /app/<slug> & /api/tasks/:id/view, remove v5-deliv-bar & Machine Code, and load internal apps directly in Browser iframe', () => {
   const outcome = 'Built minimal explainer in `explainer/index.html`, live in Workspace and published at `/app/quantum-gr-explainer` or /api/tasks/3526/view.';
   const mdHtml = renderRichOutcomeHtml(outcome, esc, { project: 'quantum-gr', baseDir: '/Users/you/quantum-gr' });
   assert.ok(mdHtml.includes('href="hive://app/quantum-gr-explainer"'), 'backticked /app/<slug> must auto-link to hive://app/<slug>');
@@ -134,24 +134,19 @@ test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/vie
   assert.ok(mdHtml.includes('hive://file?path=explainer%2Findex.html'), 'explainer/index.html must auto-link to file viewer');
 
   const task = { id: 3526, title: 'Build minimal Quantum-GR explainer dashboard', status: 'done', project: 'quantum-gr', agent_id: 628, has_view: true, outcome };
-  const items = extractInteractiveDeliverables(task, outcome);
-  assert.deepEqual(items.map(i => i.kind), ['app', 'html_file']);
-  assert.equal(items[0].target, '/app/quantum-gr-explainer');
-  assert.equal(items[1].target, 'explainer/index.html');
-
   const shell = renderCalmRailShellHtml({
     state: { tasks: [task], projects: [{ slug: 'quantum-gr', name: 'Quantum GR', path: '/tmp/q', has_folder: true, lead_agent_id: 628, lead_task_id: 3526 }], approvals: [], apps: [], now: 10000 },
     ui: { route: 'task', taskId: 3526 },
     taskOutcomeHtml: '<div class="task-ws"><h2 class="task-ws-title">Build minimal Quantum-GR explainer dashboard</h2><div class="md-rich">ok</div></div>',
     esc,
   });
-  assert.ok(shell.includes('v5-deliv-bar') && shell.includes('data-v5-browser-open-url="/app/quantum-gr-explainer"') && shell.includes('data-v5-open-file="explainer/index.html"'));
-  assert.ok(!shell.includes('Open Workspace view') && !shell.includes('Open interactive dashboard') && !shell.includes('data-v5-browser-open-url="/api/tasks/3526/view"'), 'deliverable bar must not render removed task_view / Workspace view button');
+  assert.ok(!shell.includes('v5-deliv-bar'), 'v5-deliv-bar must be completely removed (#3990)');
 
-  const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/quantum-gr-explainer', mode: 'interactive' }, esc });
+  const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/quantum-gr-explainer' }, esc });
   assert.ok(internalPanel.includes('src="/app/quantum-gr-explainer"') && !internalPanel.includes('/api/browser/proxy?url=%2Fapp%2F'), 'internal /app/ URLs must load directly without /api/browser/proxy');
+  assert.ok(internalPanel.includes('title="Browser"') && internalPanel.includes('allow="fullscreen; autoplay"') && !internalPanel.includes('Machine Code') && !internalPanel.includes('Machine Browser') && !internalPanel.includes('data-v5-browser-mode'), 'removed Machine Code / Interactive toggle (#3980)');
 
-  const externalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: 'https://example.com', mode: 'interactive' }, esc });
+  const externalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: 'https://example.com' }, esc });
   assert.ok(externalPanel.includes('src="/api/browser/proxy?url=https%3A%2F%2Fexample.com"'), 'external URLs must continue using /api/browser/proxy');
 
   let openedUrl = '';
@@ -159,6 +154,72 @@ test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/vie
   assert.equal(openedUrl, '/app/quantum-gr-explainer');
   resolveHiveTarget('hive://task-view/3526', { openBrowserUrl: u => { openedUrl = u; } });
   assert.equal(openedUrl, '/api/tasks/3526/view');
+});
+
+test('#3978/#3976/#3989 Right panel fullscreen, drag-resize, video/audio playback, Changes tab, inline find/quote, mentioned files, and auto-hidden console error badge', async () => {
+  // 1. Fullscreen toggle & reset on close + drag-resize handle
+  const rp = createRightPanelController({
+    api: async url => {
+      if (url.includes('/changes?file=')) return { ok: true, is_git: true, diff: '@@ -1,1 +1,2 @@\n-old line\n+new line\n' };
+      if (url.includes('/changes')) return { ok: true, is_git: true, branch: 'main', files: [{ path: 'src/app.js', status: 'modified', added: 1, removed: 1 }] };
+      return { files: [] };
+    },
+    getProjectSlug: () => 'hive',
+    getSessionTasks: () => [{ outcome: 'Updated `README.md` and `src/app.js`.' }],
+    onQuote: q => { quotes.push(q); return true; },
+    onRender: () => {},
+  });
+  const quotes = [];
+  rp.setOpen(true, 'browser');
+  assert.equal(rp.isFullscreen(), false);
+  await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-rpanel-full') ? { dataset: { v5RpanelFull: '1' } } : null } });
+  assert.equal(rp.isFullscreen(), true);
+  const fullHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
+  assert.ok(fullHtml.includes('is-fullscreen') && fullHtml.includes('v5-rp-full') && fullHtml.includes('data-v5-rpanel-full="1"') && fullHtml.includes('data-v5-rp-resizer="1"'));
+  rp.setOpen(false);
+  assert.equal(rp.isFullscreen(), false, 'closing panel must reset fullscreen');
+
+  // 2. Auto-hidden console error badge (hidden at 0 errors, shown & clears on click)
+  rp.setOpen(true, 'browser');
+  rp.navigateBrowser('https://example.com');
+  assert.ok(!renderRightPanelHtml({ ...rp.getRenderProps(), esc }).includes('v5-console-err-pill'), 'console badge must stay hidden when 0 errors');
+  rp.handleMessage({ data: { type: 'hive-console-error', message: 'TypeError: boom' } });
+  assert.ok(renderRightPanelHtml({ ...rp.getRenderProps(), esc }).includes('Send 1 error'));
+  await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-send-console-errors') ? { dataset: { v5SendConsoleErrors: '1' } } : null } });
+  assert.ok(quotes.some(q => q.includes('TypeError: boom')));
+  assert.ok(!renderRightPanelHtml({ ...rp.getRenderProps(), esc }).includes('v5-console-err-pill'));
+
+  // 3. Video & Audio playback in Files pane
+  const vidHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/demo.mp4', data: { path: '/tmp/demo.mp4', name: 'demo.mp4', kind: 'video', raw_url: '/api/file-preview?path=%2Ftmp%2Fdemo.mp4&raw=1' } }, esc });
+  assert.ok(vidHtml.includes('<video class="v5-rp-video"') && vidHtml.includes('playsinline') && vidHtml.includes('preload="metadata"'));
+  const audHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/clip.mp3', data: { path: '/tmp/clip.mp3', name: 'clip.mp3', kind: 'audio', raw_url: '/api/file-preview?path=%2Ftmp%2Fclip.mp3&raw=1' } }, esc });
+  assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="metadata"'));
+
+  // 4. In-file find & line quote + Mentioned in session
+  assert.deepEqual(extractSessionMentionedFiles([{ outcome: 'Check README.md and src/app.js' }]).map(f => f.name), ['README.md', 'app.js']);
+  const codeHtml = renderRightPanelHtml({ open: true, tab: 'files', fileFindOpen: true, fileFindQuery: 'needle', fileState: { path: '/repo/a.js', data: { path: '/repo/a.js', name: 'a.js', kind: 'code', content: 'alpha\nneedle here\nomega' } }, esc });
+  assert.ok(codeHtml.includes('id="v5-file-find-inp"') && codeHtml.includes('1 line') && codeHtml.includes('is-match') && codeHtml.includes('data-v5-quote-line="2"'));
+  const mentHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'hive', mentionedFiles: [{ path: 'README.md', relPath: 'README.md', name: 'README.md', size: 0 }], projectFiles: [], esc });
+  assert.ok(mentHtml.includes('Mentioned in session') && mentHtml.includes('README.md'));
+
+  // 5. Minimal Changes tab list + diff + line quote
+  rp.setOpen(true, 'changes');
+  await new Promise(r => setTimeout(r, 0));
+  const chListHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
+  assert.ok(chListHtml.includes('Changes (main)') && chListHtml.includes('app.js') && chListHtml.includes('+1') && chListHtml.includes('-1'));
+  await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-change-file') ? { dataset: { v5ChangeFile: 'src/app.js', v5ChangeGit: '1' } } : null } });
+  await new Promise(r => setTimeout(r, 0));
+  const chDiffHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
+  assert.ok(chDiffHtml.includes('v5-diff-add') && chDiffHtml.includes('v5-diff-del') && chDiffHtml.includes('new line'));
+  await rp.handleClick({ target: { closest: sel => sel.includes('data-v5-quote-path') ? { dataset: { v5QuotePath: 'src/app.js', v5QuoteLine: '1', v5QuoteText: 'new line' } } : null } });
+  assert.ok(quotes.some(q => q.includes('`src/app.js:1` new line')));
+
+  // 6. Zero forbidden legacy strings in owned Web right-panel sources
+  const webDir = import.meta.dirname;
+  for (const file of ['calm-rail-v5-right-panel.js', 'calm-rail-v5.js']) {
+    const src = fs.readFileSync(path.join(webDir, file), 'utf8');
+    assert.ok(!/Machine Code|Open MachineBrowser|machine-render|InteractiveDeliverablesBar|v5-deliv-bar|renderInteractiveDeliverablesHtml|extractInteractiveDeliverables/.test(src), `${file} must not contain removed legacy symbols`);
+  }
 });
 
 test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist sessions + unified project naming', () => {

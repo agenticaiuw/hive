@@ -1,10 +1,12 @@
 import AppKit
+import AVFoundation
+import AVKit
 import Foundation
 import SwiftUI
 import WebKit
 
 enum FileViewerKind: String, Equatable {
-    case markdown, code, text, pdf, html, image, binary
+    case markdown, code, text, pdf, html, image, video, audio, binary
 }
 
 enum FileMentionLinker {
@@ -13,7 +15,8 @@ enum FileMentionLinker {
         "rs", "swift", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "svelte",
         "json", "toml", "yaml", "yml", "css", "scss", "sql", "lean", "c", "h",
         "cpp", "go", "java", "kt", "csv", "tsv", "xml", "png", "jpg", "jpeg",
-        "webp", "svg", "tex",
+        "webp", "svg", "tex", "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a",
+        "wav", "ogg", "flac", "aac",
     ]
     private static let blockedDomains: Set<String> = [
         "com", "org", "net", "io", "ai", "dev", "app", "edu", "gov", "co", "uk", "me", "gg", "xyz",
@@ -283,6 +286,8 @@ struct FileViewerTarget: Equatable {
         switch ext {
         case "md", "markdown", "mdx": return .markdown
         case "png", "jpg", "jpeg", "webp", "gif", "svg", "heic", "bmp", "ico", "avif": return .image
+        case "mp4", "m4v", "mov", "webm", "ogv": return .video
+        case "mp3", "m4a", "wav", "ogg", "flac", "aac": return .audio
         case "pdf": return .pdf
         case "html", "htm": return .html
         case "rs", "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "svelte", "py", "sql", "json", "toml",
@@ -539,6 +544,17 @@ struct FileViewerTarget: Equatable {
                     var isDir: ObjCBool = false
                     return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
                 }) {
+                    let extKind = FileViewerTarget.classifyKind(ext: next.ext)
+                    if extKind == .video || extKind == .audio || extKind == .image || extKind == .pdf {
+                        let size = ((try? FileManager.default.attributesOfItem(atPath: locPath))?[.size] as? NSNumber)?.intValue ?? 0
+                        self.localURL = URL(fileURLWithPath: locPath)
+                        self.resolvedPath = locPath
+                        self.sourceLabel = "This Mac"
+                        self.fileSize = size
+                        self.kind = extKind
+                        self.loading = false
+                        return
+                    }
                     let result: (Data?, Int, String?) = await Task.detached(priority: .userInitiated) {
                         do {
                             let attrs = try FileManager.default.attributesOfItem(atPath: locPath)
@@ -555,11 +571,6 @@ struct FileViewerTarget: Equatable {
                     guard !Task.isCancelled, seq == self.loadSeq else { return }
                     if let data = result.0 {
                         let detectedKind = FileViewerTarget.classifyKind(ext: next.ext, bytes: data)
-                        if detectedKind == .image {
-                            ImageLightboxPanel.shared.openSource(URL(fileURLWithPath: locPath).absoluteString)
-                            self.loading = false
-                            return
-                        }
                         self.localURL = URL(fileURLWithPath: locPath)
                         self.resolvedPath = locPath
                         self.sourceLabel = "This Mac"
@@ -617,20 +628,11 @@ struct FileViewerTarget: Equatable {
                 let rawUrlPath = obj["raw_url"] as? String ?? ""
                 let rawURL = rawUrlPath.isEmpty ? nil : IdeStore.serverFileURL(for: rawUrlPath, base: node.base, token: node.token)
                 let serverKind = FileViewerKind(rawValue: (obj["kind"] as? String ?? "").lowercased()) ?? next.kind
-                if serverKind == .image {
-                    if let rawURL {
-                        ImageLightboxPanel.shared.openSource(rawURL.absoluteString)
-                    } else {
-                        ImageLightboxPanel.shared.openSource(next.path)
-                    }
-                    self.loading = false
-                    return
-                }
                 self.displayName = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? next.name
                 self.resolvedPath = (obj["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? next.path
                 self.fileSize = (obj["size"] as? NSNumber)?.intValue ?? 0
                 self.kind = serverKind
-                self.content = obj["content"] as? String ?? ""
+                self.content = [.markdown, .code, .text].contains(serverKind) ? (obj["content"] as? String ?? "") : ""
                 self.truncated = obj["truncated"] as? Bool ?? false
                 self.remoteRawURL = rawURL
                 let src = (obj["source"] as? String ?? "").lowercased()
@@ -742,6 +744,160 @@ private struct FileViewerWebView: NSViewRepresentable {
     }
 }
 
+private struct FileViewerMediaView: NSViewRepresentable {
+    let localURL: URL?
+    let remoteURL: URL?
+    let isAudio: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let pv = AVPlayerView()
+        pv.controlsStyle = .inline
+        pv.showsFullScreenToggleButton = !isAudio
+        pv.showsSharingServiceButton = false
+        load(pv, context: context)
+        return pv
+    }
+
+    func updateNSView(_ pv: AVPlayerView, context: Context) {
+        pv.showsFullScreenToggleButton = !isAudio
+        load(pv, context: context)
+    }
+
+    static func dismantleNSView(_ pv: AVPlayerView, coordinator: Coordinator) {
+        pv.player?.pause()
+        pv.player = nil
+        coordinator.loadedKey = ""
+    }
+
+    private func load(_ pv: AVPlayerView, context: Context) {
+        let key = localURL?.path ?? remoteURL?.absoluteString ?? ""
+        guard !key.isEmpty, context.coordinator.loadedKey != key else { return }
+        context.coordinator.loadedKey = key
+        pv.player?.pause()
+        if let localURL {
+            pv.player = AVPlayer(url: localURL)
+        } else if let remoteURL {
+            let token = IdeStore.shared.node?.token ?? ""
+            if !token.isEmpty {
+                let asset = AVURLAsset(url: remoteURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
+                pv.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            } else {
+                pv.player = AVPlayer(url: remoteURL)
+            }
+        }
+    }
+
+    final class Coordinator {
+        var loadedKey = ""
+    }
+}
+
+private struct FileViewerImageView: View {
+    let localURL: URL?
+    let remoteURL: URL?
+    let name: String
+    @State private var image: NSImage?
+    @State private var failed = false
+
+    private var loadKey: String { localURL?.path ?? remoteURL?.absoluteString ?? "" }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                if let image {
+                    Button {
+                        if let src = localURL?.absoluteString ?? remoteURL?.absoluteString {
+                            ImageLightboxPanel.shared.openSource(src)
+                        }
+                    } label: {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 540)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    }.buttonStyle(HandPlain()).handCursor().help("Open full size image")
+                    Text(name).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
+                } else if failed {
+                    Text("Could not load image preview.").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                } else {
+                    Spinner().padding(24)
+                }
+            }.padding(16).frame(maxWidth: .infinity)
+        }
+        .task(id: loadKey) {
+            image = nil
+            failed = false
+            if let localURL, let img = NSImage(contentsOf: localURL) {
+                image = img
+                return
+            }
+            guard let remoteURL else { failed = true; return }
+            var req = URLRequest(url: remoteURL, timeoutInterval: 20)
+            if let token = IdeStore.shared.node?.token, !token.isEmpty {
+                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let img = NSImage(data: data) {
+                image = img
+            } else {
+                failed = true
+            }
+        }
+    }
+}
+
+private struct FileViewerLinesView: View {
+    let text: String
+    let path: String
+    let query: String
+    let onQuote: (String) -> Void
+    @State private var hoveredLine: Int? = nil
+
+    var body: some View {
+        let lines = text.components(separatedBy: "\n")
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                    let lineNum = idx + 1
+                    let matched = !q.isEmpty && line.lowercased().contains(q)
+                    let isHover = hoveredLine == lineNum
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(lineNum)")
+                            .font(mono(11).monospacedDigit())
+                            .foregroundStyle(matched ? Ink.honey : Ink.faint)
+                            .frame(width: 40, alignment: .trailing)
+                        Text(line.isEmpty ? " " : line)
+                            .font(mono(12))
+                            .foregroundStyle(Ink.text)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if isHover {
+                            Button("Quote") {
+                                let snip = line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)
+                                onQuote("> `\(path):\(lineNum)` \(snip)")
+                            }
+                            .buttonStyle(HandPlain()).handCursor()
+                            .font(Ink.metaFont(.medium))
+                            .foregroundStyle(Ink.honey)
+                            .padding(.horizontal, 6).frame(height: 18)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 4))
+                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Ink.line))
+                        }
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 2)
+                    .background(matched ? Ink.honeyBg.opacity(0.6) : (isHover ? Ink.hover : Color.clear))
+                    .onHover { on in hoveredLine = on ? lineNum : (hoveredLine == lineNum ? nil : hoveredLine) }
+                }
+            }.padding(.vertical, 10)
+        }
+    }
+}
+
 struct FileViewerContentView: View {
     @ObservedObject var model: FileViewerModel
     var embedded: Bool = false
@@ -749,15 +905,63 @@ struct FileViewerContentView: View {
     let onClose: () -> Void
     let onOpenLink: (String) -> Void
     var onShowFilesList: (() -> Void)? = nil
+    var onQuote: ((String) -> Void)? = nil
+
+    @State private var showFind = false
+    @State private var findQuery = ""
+
+    private var canSearch: Bool {
+        !model.loading && model.error == nil && [.markdown, .code, .text].contains(model.kind) && !model.content.isEmpty
+    }
+
+    private var findMatchCount: Int {
+        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return 0 }
+        return model.content.components(separatedBy: "\n").reduce(0) { $0 + ($1.lowercased().contains(q) ? 1 : 0) }
+    }
+
+    private func sendQuote(_ snippet: String) {
+        if let onQuote { onQuote(snippet) }
+        else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(snippet, forType: .string)
+            IdeStore.shared.flash("Copied quote")
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
             Hair()
+            if showFind && canSearch {
+                findBar
+                Hair()
+            }
             bodyArea
         }
         .background(Ink.bg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var findBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
+            TextField("Search in file…", text: $findQuery)
+                .textFieldStyle(.plain)
+                .font(Ink.metaFont)
+                .foregroundStyle(Ink.text)
+            if !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let cnt = findMatchCount
+                Text("\(cnt) \(cnt == 1 ? "line" : "lines")")
+                    .font(Ink.metaFont.monospacedDigit())
+                    .foregroundStyle(cnt > 0 ? Ink.honey : Ink.faint)
+                Button { findQuery = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint)
+                }.buttonStyle(HandPlain()).handCursor().help("Clear search")
+            }
+        }
+        .padding(.horizontal, 12).frame(height: 30)
+        .background(Ink.side)
     }
 
     private var headerBar: some View {
@@ -817,6 +1021,16 @@ struct FileViewerContentView: View {
                     segBtn("Rendered", on: !model.showRawMarkdown) { model.showRawMarkdown = false }
                     segBtn("Raw", on: model.showRawMarkdown) { model.showRawMarkdown = true }
                 }.padding(2).background(Ink.bg, in: Capsule())
+            }
+            if canSearch {
+                Button { showFind.toggle(); if !showFind { findQuery = "" } } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(showFind ? Ink.honey : Ink.muted)
+                        .frame(width: 26, height: 26)
+                        .background(showFind ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(showFind ? Ink.honey.opacity(0.45) : Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Find in file")
             }
             if !model.content.isEmpty {
                 headerBtn(model.copied ? "Copied" : "Copy") { model.copyContent() }
@@ -896,18 +1110,14 @@ struct FileViewerContentView: View {
                     Hair()
                 }
                 switch model.kind {
-                case .markdown where !model.showRawMarkdown:
+                case .markdown where !model.showRawMarkdown && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             RichOutcomeView(
                                 markdown: model.content,
                                 baseDir: model.parentDir,
                                 projectSlug: projectSlug ?? model.target?.projectSlug,
-                                onQuote: { snippet in
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(snippet, forType: .string)
-                                    IdeStore.shared.flash("Copied quote")
-                                },
+                                onQuote: { snippet in sendQuote(snippet) },
                                 onOpenLink: onOpenLink
                             )
                         }
@@ -918,10 +1128,35 @@ struct FileViewerContentView: View {
                     }
                     .scrollIndicators(.never)
                 case .markdown, .code, .text:
-                    FileViewerCodeView(text: model.content)
+                    let qActive = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if qActive || model.content.count <= 120_000 {
+                        FileViewerLinesView(
+                            text: model.content,
+                            path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath,
+                            query: findQuery,
+                            onQuote: { sendQuote($0) }
+                        )
+                    } else {
+                        FileViewerCodeView(text: model.content)
+                    }
                 case .pdf, .html:
                     FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
-                case .binary, .image:
+                case .image:
+                    FileViewerImageView(localURL: model.localURL, remoteURL: model.remoteRawURL, name: model.displayName)
+                case .video:
+                    FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black)
+                case .audio:
+                    VStack(spacing: 16) {
+                        Image(systemName: "waveform").font(.system(size: 28)).foregroundStyle(Ink.honey)
+                        Text(model.displayName).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
+                        FileViewerMediaView(localURL: model.localURL, remoteURL: model.remoteRawURL, isAudio: true)
+                            .frame(height: 44)
+                            .padding(.horizontal, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                case .binary:
                     VStack(spacing: 12) {
                         Image(systemName: "doc")
                             .font(.system(size: 28))
@@ -954,6 +1189,8 @@ struct FileViewerContentView: View {
         case .pdf: "doc.text.fill"
         case .html: "globe"
         case .image: "photo"
+        case .video: "film"
+        case .audio: "waveform"
         case .text, .binary: "doc.text"
         }
     }
@@ -1003,10 +1240,6 @@ struct FileViewerContentView: View {
     func open(target raw: String, baseDir: String? = nil, projectSlug: String? = nil) {
         guard let parsed = FileViewerTarget.parse(raw, baseDir: baseDir, projectSlug: projectSlug) else {
             IdeStore.shared.openHiveTarget(raw, projectSlug: projectSlug, baseDir: baseDir)
-            return
-        }
-        if parsed.kind == .image {
-            ImageLightboxPanel.shared.openSource(parsed.isServerApiFile ? parsed.path : parsed.raw)
             return
         }
         if let handler = openInRightPanelHandler, handler(raw, projectSlug ?? parsed.projectSlug, baseDir ?? parsed.baseDir) {
@@ -1075,101 +1308,6 @@ struct FileViewerContentView: View {
             win.setFrameOrigin(NSPoint(x: x, y: y))
         } else {
             win.center()
-        }
-    }
-}
-
-
-struct InteractiveDeliverable: Identifiable, Equatable {
-    enum Kind: Equatable { case taskView, app, htmlFile }
-    let id: String
-    let kind: Kind
-    let label: String
-    let target: String
-    let externalPath: String?
-}
-
-extension FileMentionLinker {
-    static func extractInteractiveDeliverables(task: TaskItem, outcomeText: String) -> [InteractiveDeliverable] {
-        var out: [InteractiveDeliverable] = []
-        var seen: Set<String> = []
-        let appSlugs = extractHiveAppSlugs(from: outcomeText)
-        for slug in appSlugs {
-            let path = "/app/\(slug)"
-            if seen.insert(path.lowercased()).inserted {
-                out.append(InteractiveDeliverable(id: "app:\(slug)", kind: .app, label: "Open /app/\(slug)", target: "hive://app/\(slug)", externalPath: path))
-            }
-        }
-        if task.hasView {
-            let path = "/api/tasks/\(task.id)/view"
-            if seen.insert(path.lowercased()).inserted {
-                out.append(InteractiveDeliverable(id: "view:\(task.id)", kind: .taskView, label: appSlugs.isEmpty ? "Open interactive dashboard" : "Open Workspace view", target: "hive://task-view/\(task.id)", externalPath: path))
-            }
-        }
-        for p in extractMentionedPaths(from: [outcomeText]) {
-            let ext = (p as NSString).pathExtension.lowercased()
-            if (ext == "html" || ext == "htm"), seen.insert("file:" + p.lowercased()).inserted {
-                let name = (p as NSString).lastPathComponent
-                out.append(InteractiveDeliverable(id: "html:\(p)", kind: .htmlFile, label: "View \(name.isEmpty ? p : name)", target: p, externalPath: nil))
-            }
-        }
-        return Array(out.prefix(4))
-    }
-}
-
-struct InteractiveDeliverablesBar: View {
-    let task: TaskItem
-    let outcomeText: String
-    var projectSlug: String? = nil
-    var baseDir: String? = nil
-    @ObservedObject var s: IdeStore
-
-    var body: some View {
-        let items = FileMentionLinker.extractInteractiveDeliverables(task: task, outcomeText: outcomeText)
-        if !items.isEmpty {
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    ForEach(items) { item in
-                        HStack(spacing: 0) {
-                            Button {
-                                if item.kind == .htmlFile {
-                                    FileViewerPanel.shared.open(target: item.target, baseDir: baseDir, projectSlug: projectSlug)
-                                } else {
-                                    s.openHiveTarget(item.target, projectSlug: projectSlug, baseDir: baseDir)
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: item.kind == .htmlFile ? "doc.richtext" : "globe")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Ink.honey)
-                                    Text(item.label)
-                                        .font(Ink.metaFont(.medium))
-                                        .foregroundStyle(Ink.text)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
-                                .contentShape(Rectangle())
-                            }.buttonStyle(HandPlain()).handCursor()
-                            if let ext = item.externalPath, let n = s.node,
-                               let u = IdeStore.serverFileURL(for: ext, base: n.base, token: n.token) {
-                                Rectangle().fill(Ink.line).frame(width: 1, height: 14)
-                                Button {
-                                    NSWorkspace.shared.open(u)
-                                } label: {
-                                    Image(systemName: "arrow.up.right.square")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(Ink.muted)
-                                        .frame(width: 26, height: 28)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(HandPlain()).handCursor().help("Open in default browser")
-                            }
-                        }
-                        .background(Ink.honeyBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
-                    }
-                }
-            }.scrollIndicators(.never)
         }
     }
 }

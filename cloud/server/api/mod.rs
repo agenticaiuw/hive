@@ -17,7 +17,6 @@ mod file_preview;
 mod project_browser;
 pub(crate) mod session_sync;
 mod state;
-pub(crate) use assets::wrap_live_dashboard_url;
 pub(crate) use devices::task_device_label;
 #[cfg(test)] use state::subagent_tail_activity;
 use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_owner_tasks, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
@@ -78,24 +77,13 @@ fn with_kit(hive: &Hive, html: &str, mut about: Value) -> String {
     format!("<!doctype html>{}{html}", KIT.replace("/*hive*/{}", &about.to_string().replace('<', "\\u003c")))
 }
 /// A stored file, or only the slice a `Range: bytes=a-b` request asks for, read from disk without loading the rest:
-/// Safari and the Mac app only play video they can seek this way.
+/// Safari and the Mac app only play video they can seek this way. Supports `HEAD` without reading file bytes.
 fn file_res(req: &Req, path: &std::path::Path, name: &str) -> std::io::Result<Res> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let total = file.metadata()?.len();
-    let span = req.headers.get("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')).and_then(|(a, b)| match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(a), Ok(b)) => Some((a, b.saturating_add(1).min(total))),
-        (Ok(a), Err(_)) if b.trim().is_empty() => Some((a, total)),
-        (Err(_), Ok(n)) if a.trim().is_empty() => Some((total.saturating_sub(n), total)),
-        _ => None,
-    });
-    let span = span.filter(|(a, b)| a < b);
-    let (start, end) = span.unwrap_or((0, total));
-    let mut body = vec![0; (end - start) as usize];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut body)?;
-    let res = Res::new(if span.is_some() { 206 } else { 200 }, mime(name), body).header("Accept-Ranges", "bytes").header("Cache-Control", "private, max-age=3600, immutable").header("Content-Disposition", &format!("inline; filename=\"{name}\""));
-    Ok(if span.is_some() { res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1)) } else { res })
+    let total = std::fs::metadata(path)?.len();
+    let range = file_preview::parse_byte_range(req, total, None);
+    let disp = format!("inline; filename=\"{name}\"");
+    let res = file_preview::serve_local_range(req, path, range, total, |_| mime(name), &disp)?;
+    Ok(if res.status == 416 { res } else { res.header("Cache-Control", "private, max-age=3600, immutable") })
 }
 fn phone_token_matches(hive: &Hive, candidate: &str) -> bool { let k = std::fs::read_to_string(hive.state.join("phone-token")).unwrap_or_default(); !k.is_empty() && !candidate.is_empty() && candidate == k }
 fn phones(hive: &Hive, req: &Req) -> bool { phone_token_matches(hive, &token(req)) }
@@ -390,7 +378,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         _ => {}
     }
-    let file_pass = matches!((m, parts.as_slice()), ("GET", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
+    let file_pass = matches!((m, parts.as_slice()), ("GET" | "HEAD", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
     // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
     // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
     if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..] | ["api", "file-preview"] | ["api", "browser", "proxy"]) {
@@ -470,6 +458,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             ok_or(ops::archive_project(hive, &target), 400)
         }
         ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
+        ("GET", ["api", "projects", slug, "changes"]) => project_browser::handle_project_changes(hive, slug, &req),
         ("GET", ["api", "projects", slug, "links"]) => project_browser::handle_get_project_links(hive, slug),
         ("POST", ["api", "projects", slug, "links"]) => project_browser::handle_post_project_link(hive, slug, &b),
         ("DELETE", ["api", "projects", slug, "links", _]) => project_browser::handle_delete_project_link(hive, slug, id(4)),
@@ -647,7 +636,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                     let st = serde_json::from_str::<Value>(&s(&r["view_state"])).unwrap_or(json!({}));
                     let html = s(&r["outcome_html"]).replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                     Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
-                        .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' {host}/api/files/ http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/settings/apply {host}/api/settings/catalog http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
+                        .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' {host}/api/files/ http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src 'self' data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/settings/apply {host}/api/settings/catalog http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
                 }
                 _ => Res::err(404, "No interactive HTML outcome for this task."),
             }
@@ -862,7 +851,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 }
                 let html = raw_html.replace("/api/files/", &format!("/api/files/{}/", file_key(&hash(&token(&req)))));
                 Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"task":tid,"state":st})))
-                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' {host}/api/files/ http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
+                    .header("Content-Security-Policy", &format!("default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; frame-src 'self' {host}/api/files/ http://127.0.0.1:* http://localhost:* blob:; img-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; media-src 'self' data: blob: {host}/api/files/ http://127.0.0.1:* http://localhost:*; font-src 'self' data: {host}/inter.woff2 http://127.0.0.1:* http://localhost:*; connect-src 'self' {host}/api/tasks/{tid}/action {host}/api/tasks/{tid}/state {host}/api/tasks/{tid}/context {host}/api/drafts http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'"))
             }
             _ => Res::err(404, "No HTML dashboard for this task yet."),
         },
@@ -871,16 +860,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if m == "POST" {
                 if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
             }
-            let live_url = s(&b["url"]);
-            let raw_html = s(&b["html"]);
-            let (html_out, enforce) = if !live_url.trim().is_empty() {
-                match wrap_live_dashboard_url(live_url.trim(), &raw_html) {
-                    Ok(h) => (h, false),
-                    Err(e) => return Res::err(400, &e),
-                }
-            } else {
-                (raw_html, b["enforce"].as_bool().unwrap_or(false))
-            };
+            if !s(&b["url"]).trim().is_empty() {
+                return Res::err(400, "Live App URL wrapper has been removed; pass html directly.");
+            }
+            let (html_out, enforce) = (s(&b["html"]), b["enforce"].as_bool().unwrap_or(false));
             ok_or(ops::set_task_view_checked(hive, tid, &html_out, &b["state"], enforce).map(|m| json!({"ok":true,"message":m})), 400)
         }
         ("GET", ["api", "ui", "kit-guide"]) => Res::json(&json!({"guide": ops::KIT_GUIDE})),
@@ -1162,7 +1145,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(data.len() as u64) { return Res::err(500, "Couldn't save attachment"); }
             Res::json(&json!({"path":path.to_string_lossy()}))
         },
-        ("GET", ["api", "files", .., fid]) => match hive.db.get("select * from files where id=?", args!(fid.parse::<i64>().unwrap_or(0))) {
+        ("GET" | "HEAD", ["api", "files", .., fid]) => match hive.db.get("select * from files where id=?", args!(fid.parse::<i64>().unwrap_or(0))) {
             Some(f) => file_res(&req, &hive.state.join("files").join(format!("{fid}-{}", s(&f["name"]))), &s(&f["name"])).unwrap_or_else(|_| Res::err(404, "file gone")),
             None if !fid.is_empty() && !fid.starts_with('.') && !fid.contains(['/', '\\']) && !fid.contains("..") => {
                 let direct = hive.state.join("files").join(fid);
@@ -1170,9 +1153,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             None => Res::err(404, "no such file"),
         },
-        ("GET", ["api", "file-preview"]) => file_preview::handle(hive, &req),
+        ("GET" | "HEAD", ["api", "file-preview"]) => file_preview::handle(hive, &req),
         ("GET", ["api", "browser", "proxy"]) => project_browser::handle_browser_proxy(hive, &req),
-        ("POST", ["api", "browser", "machine-render"]) => project_browser::handle_machine_render(&b),
         ("GET", ["api", "tools"]) => Res::json(&json!([json!({"node":"orchestrator (agent)","tools":crate::tools::orchestrator()}), json!({"node":"worker (cloud)","tools":crate::tools::worker(&["vm".into(),"browser".into(),"hive".into()])})].into_iter().chain(hive.db.all("select id,kind,coalesce(display_name,name) as name,tools from nodes order by kind", &[]).into_iter().map(|n| json!({"node":format!("{} ({})", s(&n["kind"]), s(&n["name"])),"tools":serde_json::from_str::<Value>(&s(&n["tools"])).unwrap_or(json!([]))}))).collect::<Vec<_>>())),
         ("GET", ["api", "vm", "screen"]) => match crate::vm::screen() { Some(png) => Res::new(200, "image/png", png), None => Res::err(404, "VM screen not running.") },
         ("POST", ["api", "node", "hello"]) => {
@@ -1353,8 +1335,8 @@ fn mime(name: &str) -> &'static str {
     match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
         "html" => "text/html; charset=utf-8", "js" => "text/javascript", "css" => "text/css", "json" => "application/json",
         "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "svg" => "image/svg+xml", "webp" => "image/webp",
-        "pdf" => "application/pdf", "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm",
-        "mp3" => "audio/mpeg", "m4a" => "audio/mp4", "wav" => "audio/wav", "txt" | "md" | "log" => "text/plain; charset=utf-8",
+        "pdf" => "application/pdf", "mp4" | "m4v" => "video/mp4", "mov" => "video/quicktime", "webm" => "video/webm", "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg", "m4a" => "audio/mp4", "wav" => "audio/wav", "ogg" => "audio/ogg", "flac" => "audio/flac", "aac" => "audio/aac", "txt" | "md" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

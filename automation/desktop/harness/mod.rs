@@ -338,7 +338,7 @@ pub mod hook {
     }
     fn select_rules(rows: &Value, event: &str, folder: &str, prompt: &str, full: bool) -> (String, Vec<i64>) {
         let slice = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        select_context_rules(slice, event, folder, prompt, full, if full { 1400 } else { 400 })
+        select_context_rules(slice, event, folder, prompt, full, if full { 1600 } else { 400 })
     }
     fn stop_bucket() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 90).unwrap_or(0) }
     fn append_open_tasks(out: &mut String, tasks: &[Value]) {
@@ -643,30 +643,31 @@ pub mod hook {
                 else if matches!(bt.as_str(), "invoke_subagent" | "run_workflow" | "spawn_subagent" | "spawn_agent" | "agent" | "swarm") { if !tracked { hook_state::track_subagent_start(&state_path, session, &format!("sub-{bt}-{:016x}", fnv1a(&e.to_string()))); } }
                 else if !can_run_before_add_tasks(e, &tname) && (is_work_tool(e, &tname, is_edit) || bt.starts_with("browser_")) { let ot = hook_state::cached_get(&state_path, &format!("open_tasks:{session}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None)); if let Some(reason) = hook_state::parallel_subagent_gate(&state_path, session, &bt, ot.as_array().map(Vec::as_slice).unwrap_or(&[])) { return Some(deny_pretool(agy, reason)); } }
             } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), &tname, target, shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
-            if !agy {
-                let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
-                if !target.is_empty() || !tname.is_empty() || !cmd_s.is_empty() || !dom_s.is_empty() {
-                    let raw_rs = hook_state::cached_get(&state_path, &format!("rules:{folder}:{project}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None));
-                    let rows = raw_rs.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    let (mut hits, mut rids) = (Vec::new(), Vec::new());
-                    let mut matched = match_jit_rules(rows, target, &tname, cmd_s, &dom_s);
-                    if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { &folder } else { target }, "before_edit", "")); }
-                    for r in matched {
-                        let rid = r["id"].as_i64().unwrap_or(0);
-                        if !session.is_empty() && seen.mark_once(&format!("toolrule:{session}:{rid}")) { continue; }
-                        if rid > 0 { rids.push(rid); }
-                        hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
-                    }
-                    if !hits.is_empty() {
-                        let ctx_lbl = if !target.is_empty() { target } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
-                        send_telemetry(hive, &rids, "before_edit", session, ctx_lbl, true);
-                        notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
-                    }
+            let (cmd_s, dom_s) = (shell_cmd(e).unwrap_or(""), tool_domain(e));
+            if !target.is_empty() || !tname.is_empty() || !cmd_s.is_empty() || !dom_s.is_empty() {
+                let raw_rs = hook_state::cached_get(&state_path, &format!("rules:{folder}:{project}"), PRETOOL_CACHE_TTL, || hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None));
+                let rows = raw_rs.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let added_txt = if is_edit { hook_state::extract_added_edit_text(e, &tname) } else { String::new() };
+                if let Some(v) = hive_protocol::rules::evaluate_pretool_checks(&hive_protocol::rules::compile_rule_checks(rows), target, &tname, cmd_s, &added_txt) {
+                    if let Ok(rid) = v.rule_id.trim_start_matches('R').parse::<i64>() { send_telemetry(hive, &[rid], "check", session, &v.message, false); }
+                    return Some(deny_pretool(agy, format!("Blocked by compiled rule [{}]: {}", v.rule_id, v.message)));
+                }
+                let (mut hits, mut rids, mut matched) = (Vec::new(), Vec::new(), match_jit_rules(rows, target, &tname, cmd_s, &dom_s));
+                if is_edit { matched.extend(hive_protocol::rules::workspace_pins(rows, if target.is_empty() { &folder } else { target }, "before_edit", "")); }
+                for r in matched {
+                    let rid = r["id"].as_i64().unwrap_or(0);
+                    if !session.is_empty() && seen.mark_once(&format!("toolrule:{session}:{rid}")) { continue; }
+                    if rid > 0 { rids.push(rid); }
+                    hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
+                }
+                if !hits.is_empty() {
+                    let ctx_lbl = if !target.is_empty() { target } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
+                    send_telemetry(hive, &rids, "before_edit", session, ctx_lbl, true);
+                    notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
                 }
             }
-            notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, !agy));
-            if notes.is_empty() || agy { return None; }
-            return emit(false, out_event, &notes.join("\n"));
+            notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, true));
+            return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
 
         if event == "PostToolUse" {
@@ -736,6 +737,11 @@ pub mod hook {
                             Ok(()) => send_telemetry(hive, &[rid], "check_cmd", session, cmd, true),
                             Err(err) => { send_telemetry(hive, &[rid], "check_cmd", session, cmd, false); return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Executable Hive rule R{rid} failed (`{cmd}`):\n{err}\nFix before stopping.")})); }
                         }
+                    }
+                    let touched = hook_state::touched_files(&state_path, session);
+                    if !touched.is_empty() {
+                        let cviols = hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(rv.as_array().map(Vec::as_slice).unwrap_or(&[])), Path::new(&folder), &base_head, &touched);
+                        if !cviols.is_empty() { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Compiled Hive rule checks failed:\n{}\nFix before stopping.", cviols.iter().take(4).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n"))})); }
                     }
                 }
                 let touched = hook_state::touched_files(&state_path, session);
@@ -820,6 +826,7 @@ pub mod hook {
                 if !raw.is_empty() && !prompt.contains(raw) { out += &format!("Message: {}\n", hook_state::materialize_remote_attachments(raw)); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(raw) { out += h; } } }
             }
             if let Some(att) = hook_state::sync_prompt_attachments(prompt) { out += &att; } if let Some(h) = hook_state::browser_autonomy_hint(prompt) { out += h; }
+            if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
             if reachable {
@@ -1453,6 +1460,13 @@ pub mod hook {
             hook_state::set_pending_prompt(&state, "demo-2", "Old ask");
             let legacy_tx = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"hive:worker"}) } else { json!([{"id":902,"status":"open","title":"Worker task"}]) });
             assert!(handle_with_override(&stop_ev("demo-2"), "antigravity", "Stop", &legacy_tx, Some(&seen), None).is_none() && hook_state::pending_prompt(&state, "demo-2").is_none() && hook_state::is_ownership_transferred(&state, "demo-2"));
+            // Antigravity PreToolUse JIT rule parity + compiled zero-token PreToolUse guard.
+            let jit_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/rules?") { json!([{"id":701,"text":"Use obsidian dark popover","scope":"","when_json":"{\"path_glob\":\"**/*.html\"}"},{"id":702,"text":"Never add dependency `lodash`","scope":""}]) } else { json!([]) });
+            let agy_jit = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"web/index.html","Replacement":"<div>ok</div>"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).unwrap();
+            assert!(agy_jit.get("decision").is_none() && agy_jit["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("R701 Use obsidian dark popover"));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"web/index.html","Replacement":"<div>ok</div>"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).is_none());
+            let agy_ban = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"npm install lodash"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).unwrap();
+            assert!(agy_ban["decision"] == "deny" && agy_ban["reason"].as_str().unwrap().contains("R702"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

@@ -1,0 +1,245 @@
+//! Taste Manifesto compiler, semantic prose deduplicator, declarative rule-to-verifier auto-compiler,
+//! native worker JIT matching, and pre-flight alignment guidance.
+use super::verifiers::{compile_verifier_for_rule, git_added_lines, hex_is_banned_yellow, scan_hex_tokens, VerifierViolation};
+use super::{category_matches, consequence_weight_low, content_words, glob_matches, is_jit_when, is_ui_file, match_jit_rules, rule_category, rule_when_obj, when_obj_matches, word_stem_eq, workspace_pins};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+pub const DEFAULT_MANIFESTO_CHARS: usize = 1600;
+const UI_GLOB: &str = "**/*.{css,html,htm,jsx,tsx,swift,vue,svelte}";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompiledCheckKind {
+    CmdGuard { deny_patterns: Vec<String> },
+    DependencyBan { packages: Vec<String> },
+    DiffBan { literals: Vec<String>, path_glob: String, ban_yellow_hex: bool },
+    RouteUnique { path_glob: String },
+    DomAssert { forbidden_tags: Vec<String>, forbidden_css: Vec<String>, required_attr: Option<String>, path_glob: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledCheck { pub rule_id: i64, pub check_type: &'static str, pub kind: CompiledCheckKind, pub summary: String }
+#[derive(Debug, Clone)]
+pub struct TasteManifesto { pub text: String, pub rule_ids: Vec<i64>, pub deduped_count: usize, pub omitted_count: usize, pub compiled_checks: Vec<CompiledCheck> }
+
+pub fn prose_tokens_overlap(a: &[String], b: &[String]) -> bool {
+    let (inter, min_l) = (a.iter().filter(|wa| b.iter().any(|wb| word_stem_eq(wa, wb))).count(), a.len().min(b.len()));
+    inter > 0 && min_l > 0 && ((min_l >= 3 && inter as f64 / (a.len() + b.len()).saturating_sub(inter).max(1) as f64 >= 0.55) || (min_l >= 4 && inter as f64 / min_l as f64 >= 0.78))
+}
+pub fn deduplicate_prose_indices(items: &[(&Value, Vec<String>)]) -> (Vec<usize>, usize) {
+    let (mut kept, mut meta, mut dup) = (Vec::with_capacity(items.len()), Vec::<(String, Vec<String>)>::with_capacity(items.len()), 0usize);
+    for (i, (r, toks)) in items.iter().enumerate() {
+        let sc = r["scope"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+        if meta.iter().any(|(ks, kt)| (ks == &sc || ks.is_empty() || sc.is_empty()) && prose_tokens_overlap(kt, toks)) { dup += 1; } else { kept.push(i); meta.push((sc, toks.clone())); }
+    }
+    (kept, dup)
+}
+pub fn compact_rule_text(raw: &str, max_chars: usize) -> String {
+    let mut s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max_chars { return s; }
+    for m in [" (e.g.", " — e.g.", " - e.g.", "; e.g."] { if let Some(p) = s.to_ascii_lowercase().find(m).filter(|&p| p >= 48) { s = s[..p].trim_end_matches([',', ';', '—', '-', ' ']).into(); if s.chars().count() <= max_chars { return s; } } }
+    let (mut cut, mut ws_cut) = (0usize, 0usize);
+    for (n, (bi, ch)) in s.char_indices().enumerate() {
+        if n + 1 >= max_chars { break; }
+        if matches!(ch, '.' | ';' | '!' | '?') && n + 1 >= max_chars / 2 { cut = bi + ch.len_utf8(); }
+        if ch.is_whitespace() && n >= max_chars / 2 { ws_cut = bi; }
+    }
+    if cut > 0 { s[..cut].trim().into() } else if ws_cut > 0 { format!("{}…", s[..ws_cut].trim_end()) } else { format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
+}
+pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, prompt: &str, max_chars: usize) -> TasteManifesto {
+    let (prompt_low, has_folder, rid) = (prompt.to_ascii_lowercase(), !target_path.trim().is_empty(), |r: &Value| r["id"].as_i64().unwrap_or(0));
+    let (pwords, scope_w) = (content_words(&prompt_low), |sc: &str| match sc.trim().split(':').next().unwrap_or("") { "site" | "app" => 1.6, "folder" | "project" => 1.3, "node" => 1.0, _ => 0.45 });
+    let (mut jit_hidden, mut pins, mut standing) = (0usize, Vec::new(), Vec::new());
+    for r in rows {
+        if !((r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty)) && r["check_cmd"].as_str().unwrap_or("").trim().is_empty()) || r["noisy"] == true { continue; }
+        let (w, low) = (rule_when_obj(r), r["text"].as_str().unwrap_or("").to_ascii_lowercase());
+        if w.as_ref().is_some_and(is_jit_when) || !category_matches(rule_category(r, &low), w.as_ref().and_then(|o| o.get("category")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()), target_path, &prompt_low, "") { jit_hidden += 1; continue; }
+        if !w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)) { continue; }
+        if has_folder && w.as_ref().is_some_and(|o| o.get("pin_workspace") == Some(&Value::Bool(true))) { pins.push((r, low)); } else { standing.push((r, low)); }
+    }
+    let rels: Vec<f64> = if pwords.is_empty() { vec![0.0; standing.len()] } else {
+        let (n, has_w) = (standing.len().max(4) as f64, |hay: &str, sc: &str, pw: &str| { let st = match pw.char_indices().nth(4) { Some((i, _)) => &pw[..i], None => pw }; (hay.contains(st) || sc.contains(st)) && hay.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').chain(sc.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')).any(|w| !w.is_empty() && word_stem_eq(w, pw)) });
+        let idfs: Vec<f64> = pwords.iter().map(|pw| { let df = standing.iter().filter(|(r, l)| has_w(l, r["scope"].as_str().unwrap_or(""), pw)).count() as f64; (1.0 + (n - df + 0.5).max(0.5) / (df + 0.5)).ln() }).collect();
+        standing.iter().map(|(r, l)| { let sc = r["scope"].as_str().unwrap_or(""); let s: f64 = pwords.iter().zip(&idfs).filter(|(pw, _)| has_w(l, sc, pw)).map(|(_, v)| *v).sum(); if s <= 0.0 { 0.0 } else { s / (s + 3.0) } }).collect()
+    };
+    let mut scored: Vec<(i64, i64, &Value, String)> = standing.into_iter().zip(rels).filter_map(|((r, low), rel)| {
+        let (sc, exps, acks, ov) = (r["scope"].as_str().unwrap_or("").trim(), r["exposures"].as_f64().unwrap_or(0.0).max(r["hits"].as_f64().unwrap_or(0.0)), r["acks"].as_f64().unwrap_or(0.0), r["overrides"].as_f64().unwrap_or(0.0));
+        let (util, cw) = (((acks + 1.0) / (exps + 5.0)).clamp(0.12, 1.0) * (1.0 - (ov * 0.35).min(0.8)), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
+        (!(sc.is_empty() && cw < 1.4 && exps >= 15.0 && acks <= 0.0 && rel < 0.32)).then(|| (((scope_w(sc) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9) * 1000.0) as i64, rid(r), r, low))
+    }).collect();
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    pins.sort_by_key(|a| std::cmp::Reverse(rid(a.0)));
+    let combined: Vec<(&Value, String, bool)> = pins.into_iter().map(|(r, l)| (r, l, true)).chain(scored.into_iter().map(|(_, _, r, l)| (r, l, false))).collect();
+    let (kept_idx, deduped_count) = deduplicate_prose_indices(&combined.iter().map(|(r, l, _)| (*r, content_words(l))).collect::<Vec<_>>());
+    let (cap, kept_pins, kept_stand) = (max_chars.max(200), kept_idx.iter().copied().filter(|&i| combined[i].2).collect::<Vec<_>>(), kept_idx.iter().copied().filter(|&i| !combined[i].2).collect::<Vec<_>>());
+    let pin_cap = if !kept_stand.is_empty() && cap >= 500 { (cap * 45 / 100).max(240) } else { cap };
+    let (mut chosen, mut ids, mut omitted, mut used, mut pin_used) = (Vec::<(&'static str, String)>::new(), Vec::new(), jit_hidden, 0usize, 0usize);
+    for (is_pin, idx) in kept_pins.into_iter().take(6).map(|i| (true, i)).chain(kept_stand.into_iter().map(|i| (false, i))) {
+        let (r, ref low, _) = combined[idx];
+        let (cw, sc) = (consequence_weight_low(low, r["enforcement_mode"].as_str().unwrap_or("")), r["scope"].as_str().unwrap_or("").trim());
+        let txt = compact_rule_text(r["text"].as_str().unwrap_or(""), if cw >= 1.4 { 260 } else { 220 });
+        let line = if sc.is_empty() { format!("- R{} {txt}", r["id"]) } else { format!("- R{} [{sc}] {txt}", r["id"]) };
+        let need = line.chars().count() + 1;
+        if (is_pin && pin_used + need > pin_cap && !chosen.is_empty()) || (used + need > cap && !chosen.is_empty()) { omitted += 1; continue; }
+        used += need; if is_pin { pin_used += need; }
+        let id = rid(r); if id > 0 { ids.push(id); }
+        chosen.push((if rule_category(r, low) == "ui" { "UI" } else if cw >= 1.4 { "Guardrails" } else if is_pin || !sc.is_empty() { "Workspace" } else { "Workflow" }, line));
+    }
+    let groups: Vec<&'static str> = ["Guardrails", "Workspace", "UI", "Workflow"].into_iter().filter(|g| chosen.iter().any(|(cg, _)| cg == g)).collect();
+    let mut lines = Vec::new();
+    if groups.len() >= 2 && cap >= 500 { for g in groups { lines.push(format!("[{g}]")); lines.extend(chosen.iter().filter(|(cg, _)| *cg == g).map(|(_, l)| l.clone())); } } else { lines.extend(chosen.into_iter().map(|(_, l)| l)); }
+    if omitted > 0 || deduped_count > 0 {
+        let ns: Vec<String> = [(omitted > 0).then(|| format!("+{omitted} JIT/extra rules fire on matching files/tools or via get_rules")), (deduped_count > 0).then(|| format!("{deduped_count} overlapping prose rule(s) deduplicated"))].into_iter().flatten().collect();
+        lines.push(format!("({})", ns.join("; ")));
+    }
+    TasteManifesto { text: lines.join("\n"), rule_ids: ids, deduped_count, omitted_count: omitted, compiled_checks: compile_rule_checks(rows) }
+}
+fn backtick_tokens(s: &str) -> Vec<String> {
+    let (mut out, mut rest) = (Vec::new(), s);
+    while let Some(a) = rest.find('`') { let after = &rest[a + 1..]; let Some(b) = after.find('`') else { break }; let tok = after[..b].trim(); if !tok.is_empty() && tok.len() <= 80 && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(tok)) { out.push(tok.into()); } rest = &after[b + 1..]; }
+    out
+}
+fn str_arr(v: &Value, k: &str) -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).or_else(|| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| vec![s.into()])).unwrap_or_default() }
+fn is_prohib(low: &str) -> bool { ["never ", "do not ", "don't ", "must not ", "must never ", "forbid", "prohibit", "ban ", "no "].iter().any(|p| low.contains(p)) }
+fn dep_ban_pkgs(text: &str, low: &str) -> Vec<String> {
+    if !is_prohib(low) || !["dependency", "dependencies", "package", "crate", "npm install", "cargo add", "pip install", "external library", "external crate"].iter().any(|k| low.contains(k)) { return vec![]; }
+    let mut pkgs: Vec<String> = backtick_tokens(text).into_iter().filter(|t| !t.contains(' ') && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'/' | b'.'))).collect();
+    if pkgs.is_empty() {
+        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '@' | '/')).filter(|w| !w.is_empty()).collect();
+        for (i, w) in ws.iter().enumerate() { if matches!(*w, "crate" | "package" | "dependency" | "library") && i > 0 && ws[i - 1].len() >= 2 && !matches!(ws[i - 1], "external" | "new" | "any" | "a" | "the" | "no" | "third-party" | "heavy" | "extra" | "this" | "that" | "add" | "install" | "use") { pkgs.push(ws[i - 1].into()); } }
+    }
+    pkgs.sort(); pkgs.dedup(); pkgs
+}
+fn check_from_kind(rid: i64, summary: &str, pg: &str, kind: &str, cfg: &Value) -> Option<CompiledCheck> {
+    let mk = |ct: &'static str, k: CompiledCheckKind| Some(CompiledCheck { rule_id: rid, check_type: ct, kind: k, summary: summary.into() });
+    match kind {
+        "cmd_guard" => { let d = [str_arr(cfg, "deny_patterns"), str_arr(cfg, "deny")].concat(); (!d.is_empty()).then(|| mk("cmd_guard", CompiledCheckKind::CmdGuard { deny_patterns: d })).flatten() }
+        "dependency_ban" => { let p = [str_arr(cfg, "packages"), str_arr(cfg, "ban_dependency")].concat(); (!p.is_empty()).then(|| mk("dependency_ban", CompiledCheckKind::DependencyBan { packages: p })).flatten() }
+        "diff_ban" | "no_yellow_accent" | "no_middle_dot" => {
+            let mut l = [str_arr(cfg, "added_literals"), str_arr(cfg, "literals")].concat(); if kind == "no_middle_dot" && l.is_empty() { l.push(" · ".into()); }
+            let by = kind == "no_yellow_accent" || cfg["ban_yellow_hex"].as_bool().unwrap_or(false);
+            let g = cfg["path_glob"].as_str().or_else(|| cfg["diff_glob"].as_str()).unwrap_or(if kind == "diff_ban" { pg } else { UI_GLOB }).into();
+            (!l.is_empty() || by).then(|| mk("diff_ban", CompiledCheckKind::DiffBan { literals: l, path_glob: g, ban_yellow_hex: by })).flatten()
+        }
+        "route_unique" => mk("route_unique", CompiledCheckKind::RouteUnique { path_glob: cfg["path_glob"].as_str().unwrap_or(pg).into() }),
+        "dom_assert" | "css_dark_mode" | "no_native_dropdown" => {
+            let (mut ft, mut fc, req) = (str_arr(cfg, "forbidden_tags"), str_arr(cfg, "forbidden_css"), cfg["required_attr"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+            if kind == "no_native_dropdown" && ft.is_empty() { ft.push("<select".into()); }
+            if kind == "css_dark_mode" && fc.is_empty() { fc.extend(["prefers-color-scheme: light".into(), "prefers-color-scheme:light".into()]); }
+            (!ft.is_empty() || !fc.is_empty() || req.is_some()).then(|| mk("dom_assert", CompiledCheckKind::DomAssert { forbidden_tags: ft, forbidden_css: fc, required_attr: req, path_glob: cfg["path_glob"].as_str().unwrap_or(UI_GLOB).into() })).flatten()
+        }
+        _ => None,
+    }
+}
+pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
+    let low = text.to_ascii_lowercase();
+    let pkgs = dep_ban_pkgs(text, &low);
+    if !pkgs.is_empty() { return Some(("dependency_ban", json!({"packages": pkgs}))); }
+    if (low.contains("unique") || low.contains("no duplicate") || low.contains("never duplicate")) && (low.contains("route") || low.contains("endpoint")) { return Some(("route_unique", json!({}))); }
+    if is_prohib(&low) {
+        let bts = backtick_tokens(text);
+        if !bts.is_empty() && ["never run ", "do not run ", "don't run ", "never execute ", "ban command "].iter().any(|p| low.contains(p)) { return Some(("cmd_guard", json!({"deny_patterns": bts}))); }
+        if !bts.is_empty() && ["never use ", "do not use ", "don't use ", "never introduce ", "do not introduce ", "ban "].iter().any(|p| low.contains(p)) {
+            let lits: Vec<String> = bts.into_iter().filter(|t| t.len() >= 3 && (t.contains(['(', '<', ':', '_', '-']) || t.chars().any(|c| c.is_ascii_uppercase()))).collect();
+            if !lits.is_empty() { return Some(("diff_ban", json!({"literals": lits}))); }
+        }
+    }
+    None
+}
+pub fn compile_single_rule_check(r: &Value) -> Option<CompiledCheck> {
+    if r["noisy"] == true { return None; }
+    let (rid, text, w) = (r["id"].as_i64().unwrap_or(0), r["text"].as_str().unwrap_or("").trim(), rule_when_obj(r));
+    let (summary, pg) = (compact_rule_text(text, 140), w.as_ref().and_then(|o| o.get("path_glob").or_else(|| o.get("diff_glob"))).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*").to_string());
+    let exp_obj = w.as_ref().and_then(|o| o.get("check")).and_then(Value::as_object).cloned();
+    let exp_kind = exp_obj.as_ref().and_then(|c| c.get("kind")).and_then(Value::as_str).or_else(|| r["verifier_kind"].as_str()).unwrap_or("").trim().to_string();
+    let cfg: Value = if let Some(c) = exp_obj { Value::Object(c) } else if let Some(raw) = r["verifier_config"].as_str().filter(|s| !s.trim().is_empty()) { serde_json::from_str(raw).unwrap_or_else(|_| json!({})) } else { w.clone().map(Value::Object).unwrap_or_else(|| json!({})) };
+    if let Some(c) = check_from_kind(rid, &summary, &pg, &exp_kind, &cfg) { return Some(c); }
+    if let Some(o) = &w {
+        let ov = Value::Object(o.clone());
+        for (k, ck) in [("cmd_guard", "cmd_guard"), ("ban_dependency", "dependency_ban"), ("diff_ban", "diff_ban")] { if let Some(c) = (!str_arr(&ov, k).is_empty()).then(|| check_from_kind(rid, &summary, &pg, ck, &json!({"deny_patterns": str_arr(&ov, k), "packages": str_arr(&ov, k), "literals": str_arr(&ov, k)}))).flatten() { return Some(c); } }
+        if o.get("route_unique") == Some(&Value::Bool(true)) { return check_from_kind(rid, &summary, &pg, "route_unique", &json!({})); }
+    }
+    (!text.is_empty()).then(|| compile_verifier_for_rule(text).and_then(|(k, c)| check_from_kind(rid, &summary, &pg, k, &c))).flatten()
+}
+pub fn compile_rule_checks(rows: &[Value]) -> Vec<CompiledCheck> { let mut s = HashSet::new(); rows.iter().filter_map(compile_single_rule_check).filter(|c| c.rule_id == 0 || s.insert(c.rule_id)).collect() }
+
+fn is_manifest(p: &str) -> bool { matches!(p.rsplit(['/', '\\']).next().unwrap_or(p).to_ascii_lowercase().as_str(), "cargo.toml" | "package.json" | "pyproject.toml" | "requirements.txt" | "go.mod" | "podfile") }
+fn glob_hit(g: &str, p: &str) -> bool { g.trim().is_empty() || g.trim() == "*" || (!p.trim().is_empty() && (glob_matches(g, p) || g.strip_prefix("**/").is_some_and(|s| glob_matches(s, p)))) }
+fn cmd_hit(cmd_low: &str, pat: &str) -> bool { let pl = pat.trim().to_ascii_lowercase(); !pl.is_empty() && cmd_low.split([';', '\n', '|', '&']).any(|seg| { let s = seg.split_whitespace().collect::<Vec<_>>().join(" "); s == pl || s.starts_with(&format!("{pl} ")) || s.contains(&format!(" {pl} ")) || s.ends_with(&format!(" {pl}")) }) }
+fn cmd_installs(cmd_low: &str, pkg: &str) -> bool {
+    const INS: &[&str] = &["npm install ", "npm i ", "npm add ", "pnpm add ", "pnpm install ", "yarn add ", "bun add ", "cargo add ", "pip install ", "pip3 install ", "uv add ", "uv pip install ", "poetry add ", "go get "];
+    let pl = pkg.trim().to_ascii_lowercase();
+    !pl.is_empty() && cmd_low.split([';', '\n', '|', '&']).any(|seg| { let n = seg.split_whitespace().collect::<Vec<_>>().join(" "); INS.iter().any(|i| n.find(i).is_some_and(|p| n[p + i.len()..].split_whitespace().filter(|t| !t.starts_with('-')).any(|t| t == pl || t.split(['@', '=', '>', '<', '~', '^']).next() == Some(pl.as_str())))) })
+}
+fn manifest_adds(line: &str, pkg: &str) -> bool {
+    let (low, pl) = (line.trim().to_ascii_lowercase(), pkg.trim().to_ascii_lowercase());
+    !low.is_empty() && !pl.is_empty() && !low.starts_with('#') && !low.starts_with("//") && (low.starts_with(&format!("\"{pl}\"")) || low.starts_with(&format!("{pl} ")) || low.starts_with(&format!("{pl}=")) || low.starts_with(&format!("{pl}==")) || low.starts_with(&format!("{pl}>=")) || low.contains(&format!("\"{pl}\":")))
+}
+fn check_line_match(chk: &CompiledCheck, file: &str, ln: usize, line: &str) -> Option<VerifierViolation> {
+    let (rid, low) = (format!("R{}", chk.rule_id), line.to_ascii_lowercase());
+    if line.contains(&format!("@rule-exempt:{rid}")) { return None; }
+    let mk = |msg: String| Some(VerifierViolation { rule_id: rid.clone(), file: file.into(), line: ln, message: msg });
+    match &chk.kind {
+        CompiledCheckKind::DependencyBan { packages } if is_manifest(file) => packages.iter().find(|p| manifest_adds(line, p)).and_then(|p| mk(format!("Compiled dependency_ban blocked `{p}` ({})", chk.summary))),
+        CompiledCheckKind::DiffBan { literals, path_glob, ban_yellow_hex } if glob_hit(path_glob, file) => literals.iter().find(|l| low.contains(&l.to_ascii_lowercase())).and_then(|l| mk(format!("Compiled diff_ban matched `{l}` ({})", chk.summary))).or_else(|| (*ban_yellow_hex).then(|| scan_hex_tokens(line).into_iter().find(|h| hex_is_banned_yellow(h))).flatten().and_then(|hx| mk(format!("Compiled diff_ban caught banned yellow `{hx}` ({})", chk.summary)))),
+        CompiledCheckKind::DomAssert { forbidden_tags, forbidden_css, path_glob, .. } if glob_hit(path_glob, file) => forbidden_tags.iter().chain(forbidden_css.iter()).find(|x| low.contains(&x.to_ascii_lowercase())).and_then(|x| mk(format!("Compiled dom_assert blocked `{x}` ({})", chk.summary))),
+        _ => None,
+    }
+}
+pub fn evaluate_pretool_checks(checks: &[CompiledCheck], target_path: &str, _tool_name: &str, cmd: &str, added: &str) -> Option<VerifierViolation> {
+    let cmd_low = cmd.trim().to_ascii_lowercase();
+    for chk in checks {
+        let rid = format!("R{}", chk.rule_id);
+        match &chk.kind {
+            CompiledCheckKind::CmdGuard { deny_patterns } if !cmd_low.is_empty() => if let Some(p) = deny_patterns.iter().find(|p| cmd_hit(&cmd_low, p)) { return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled cmd_guard blocked `{p}` ({})", chk.summary) }); }
+            CompiledCheckKind::DependencyBan { packages } if !cmd_low.is_empty() => if let Some(p) = packages.iter().find(|p| cmd_installs(&cmd_low, p)) { return Some(VerifierViolation { rule_id: rid, file: String::new(), line: 0, message: format!("Compiled dependency_ban blocked installing `{p}` ({})", chk.summary) }); }
+            _ => {}
+        }
+        if !added.is_empty() { for (i, line) in added.lines().enumerate() { if let Some(v) = check_line_match(chk, target_path, i + 1, line) { return Some(v); } } }
+    }
+    None
+}
+fn route_sig(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.starts_with("//") || t.starts_with('#') || t.starts_with('*') { return None; }
+    for p in [".route(", "app.get(", "app.post(", "app.put(", "app.delete(", "router.get(", "router.post(", "router.put(", "router.delete("] {
+        if let Some(i) = t.find(p) { let after = &t[i + p.len()..]; let q = after.chars().find(|c| matches!(c, '"' | '\''))?; let rest = &after[after.find(q)? + 1..]; let r = rest[..rest.find(q)?].trim(); if r.starts_with('/') { return Some(format!("{}:{r}", p.trim_end_matches('(').rsplit('.').next().unwrap_or("route"))); } }
+    }
+    None
+}
+pub fn evaluate_diff_checks(checks: &[CompiledCheck], repo_dir: &Path, base_ref: &str, scoped: &[String]) -> Vec<VerifierViolation> {
+    if checks.is_empty() || !repo_dir.is_dir() { return vec![]; }
+    let dir_s = repo_dir.to_string_lossy();
+    let scope_set = (!scoped.is_empty()).then(|| { let (nf, cf) = (crate::normalize_rel_path(&dir_s), crate::normalize_rel_path(&crate::canonical_folder(&dir_s))); scoped.iter().map(|p| super::bloat::norm_scope_rel(&nf, &cf, p)).filter(|p| !p.is_empty()).collect::<HashSet<_>>() });
+    let added: Vec<_> = git_added_lines(repo_dir, base_ref).into_iter().filter(|(f, _, _)| scope_set.as_ref().is_none_or(|s| s.contains(&crate::normalize_rel_path(f)))).collect();
+    if added.is_empty() { return vec![]; }
+    let mut viols = Vec::new();
+    for chk in checks {
+        let (rid, exempt) = (format!("R{}", chk.rule_id), format!("@rule-exempt:R{}", chk.rule_id));
+        for (f, ln, txt) in &added { if let Some(v) = check_line_match(chk, f, *ln, txt) { viols.push(v); } }
+        match &chk.kind {
+            CompiledCheckKind::RouteUnique { path_glob } => for rel in added.iter().filter(|(f, _, _)| glob_hit(path_glob, f)).map(|(f, _, _)| f.as_str()).collect::<HashSet<_>>() {
+                if let Ok(body) = std::fs::read_to_string(repo_dir.join(rel)) { let mut seen = HashMap::new(); for (i, l) in body.lines().enumerate() { if !l.contains(&exempt) { if let Some(sig) = route_sig(l) { if let Some(prev) = seen.insert(sig.clone(), i + 1) { viols.push(VerifierViolation { rule_id: rid.clone(), file: rel.into(), line: i + 1, message: format!("Duplicate route `{sig}` (line {prev}; {})", chk.summary) }); } } } } }
+            },
+            CompiledCheckKind::DomAssert { required_attr: Some(req), path_glob, .. } => for rel in added.iter().filter(|(f, _, _)| glob_hit(path_glob, f)).map(|(f, _, _)| f.as_str()).collect::<HashSet<_>>() {
+                if let Ok(body) = std::fs::read_to_string(repo_dir.join(rel)) { if !body.contains(&exempt) && !body.contains(req.as_str()) { viols.push(VerifierViolation { rule_id: rid.clone(), file: rel.into(), line: 1, message: format!("Compiled dom_assert missing `{req}` ({})", chk.summary) }); } }
+            },
+            _ => {}
+        }
+    }
+    viols
+}
+pub fn match_native_jit_rules(rows: &[Value], paths: &[String], tool_name: &str, cmd: &str, is_edit: bool, seen: &mut HashSet<i64>) -> Vec<Value> {
+    let eff = if !tool_name.trim().is_empty() { tool_name } else if is_edit { "edit_file" } else { "run_command" };
+    let mut out = Vec::new();
+    for t in if paths.is_empty() { vec![""] } else { paths.iter().map(String::as_str).collect() } {
+        for r in match_jit_rules(rows, t, eff, cmd, "") { let id = r["id"].as_i64().unwrap_or(0); if id > 0 && seen.insert(id) { out.push(r.clone()); } }
+        if is_edit && (!t.is_empty() || is_ui_file(t)) { for r in workspace_pins(rows, t, "before_edit", "") { let id = r["id"].as_i64().unwrap_or(0); if id > 0 && seen.insert(id) { out.push(r.clone()); } } }
+    }
+    out
+}
+pub fn preflight_alignment_guidance(prompt: &str, in_workspace: bool) -> Option<&'static str> {
+    let low = prompt.to_ascii_lowercase();
+    if !in_workspace || low.trim().len() < 12 { return None; }
+    const CUES: &[&str] = &["new page", "new route", "new view", "new screen", "new tab", "new dashboard", "redesign", "build a ui", "build ui", "create a page", "add a page", "choose a stack", "pick a stack", "which framework", "which database", "migrate to ", "rewrite in ", "switch database", "architecture for", "deploy to prod", "production deploy", "ship to prod", "publish to ", "release to prod", "drop table", "delete database", "migrate prod", "remove the ", "delete the ", "deprecate ", "rip out ", "sunset ", "remove feature", "delete feature"];
+    CUES.iter().any(|k| low.contains(k)).then_some("Pre-flight alignment: this task touches a high-blast-radius or underspecified surface (new UI/route, stack choice, prod deploy, or feature removal). Ground in the repo first; if scope, UX, or tradeoffs are ambiguous, pause BEFORE coding with one concise `ask_owner(question, grounded_in, options=[...])` (or `fields=[...]`) pre-filled with your recommended default so the owner can align in 1 click.")
+}

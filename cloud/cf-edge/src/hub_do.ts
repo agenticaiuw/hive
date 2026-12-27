@@ -12,7 +12,7 @@ export interface EdgeEnv { HIVE_HUB: DurableObjectNamespaceLike; EDGE_TOKEN?: st
 export interface AppRecord { slug: string; title: string; description: string; html: string; state: Record<string, unknown>; version: number; is_public: boolean; updated_at: number; }
 export interface MarketplaceAddonMeta { slug: string; title: string; description: string; kind: string; category: string; tags: string[]; oss_engines: string[]; author: string; repo_url: string; preview_url: string; how_to_use: string; tweakable: boolean; votes: number; sha256: string; url: string; updated_at: number; }
 interface SocketMeta { kind: 'host' | 'client' | 'room' | 'tunnel'; deviceId: string; name: string; platform: string; slug?: string; wsId?: string; path?: string; connectedAt: number; }
-interface PendingHttp { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; status?: number; headers?: Record<string, string>; chunks?: Uint8Array[]; }
+interface PendingHttp { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; method?: string; status?: number; headers?: Record<string, string>; chunks?: Uint8Array[]; }
 interface PendingWsOpen { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; reqUpgrade: boolean; path: string; }
 const HTTP_CHUNK_BYTES = 512 * 1024, WS_TEXT_INLINE_BYTES = 350 * 1024, HTTP_TIMEOUT_MS = 75_000, WS_OPEN_TIMEOUT_MS = 15_000, MAX_APP_BYTES = 2 * 1024 * 1024;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -261,11 +261,11 @@ export class HiveEdgeHubDO {
       if (!this.sendJson(host, { type: 'ws_open', id, path, headers })) this.finishWsOpen(id, jsonRes({ error: 'Host connection dropped while opening WebSocket.', host_offline: true, edge_online: true }, 503));
     });
   }
-  private async buildHttpResponse(status: number, headersObj: unknown, body: Uint8Array | string): Promise<Response> {
+  private async buildHttpResponse(status: number, headersObj: unknown, body: Uint8Array | string, isHead = false): Promise<Response> {
     const headers = new Headers(); let edgeGzip = false;
-    if (headersObj && typeof headersObj === 'object') for (const [k, v] of Object.entries(headersObj as Record<string, unknown>)) { const lk = k.toLowerCase(); if (typeof v === 'string') { if (lk === 'x-hive-edge-gzip' && v === '1') { edgeGzip = true; continue; } if (lk !== 'content-length' && lk !== 'transfer-encoding' && lk !== 'connection' && lk !== 'content-encoding') headers.set(k, v); } }
-    const outBody = edgeGzip && body instanceof Uint8Array && status !== 204 && status !== 304 ? await gunzipBytes(body) : body;
-    return new Response(status === 204 || status === 304 ? null : outBody, { status, headers });
+    if (headersObj && typeof headersObj === 'object') for (const [k, v] of Object.entries(headersObj as Record<string, unknown>)) { const lk = k.toLowerCase(); if (typeof v === 'string') { if (lk === 'x-hive-edge-gzip' && v === '1') { edgeGzip = true; continue; } if ((!isHead && lk === 'content-length') || lk === 'transfer-encoding' || lk === 'connection' || lk === 'content-encoding') continue; headers.set(k, v); } }
+    const outBody = !isHead && edgeGzip && body instanceof Uint8Array && status !== 204 && status !== 304 ? await gunzipBytes(body) : body;
+    return new Response(isHead || status === 204 || status === 304 ? null : outBody, { status, headers });
   }
   private async forwardHttpToHost(req: Request): Promise<Response> {
     const hosts = this.socketsForTag('host');
@@ -275,7 +275,7 @@ export class HiveEdgeHubDO {
     const method = req.method.toUpperCase(), rawBody = method === 'GET' || method === 'HEAD' ? new Uint8Array(0) : new Uint8Array(await req.arrayBuffer()), id = crypto.randomUUID(), path = `${url.pathname}${url.search}`;
     return await new Promise<Response>((resolve) => {
       const timer = setTimeout(() => this.finishHttp(id, jsonRes({ error: 'Host timed out answering request.', host_timeout: true, edge_online: true }, 504)), HTTP_TIMEOUT_MS);
-      this.pendingHttp.set(id, { resolve, timer }); let ok = false;
+      this.pendingHttp.set(id, { resolve, timer, method }); let ok = false;
       if (rawBody.length <= HTTP_CHUNK_BYTES) ok = this.sendJson(host, { type: 'http_req', id, method, path, headers, body_b64: bytesToBase64(rawBody) });
       else { ok = this.sendJson(host, { type: 'http_req_start', id, method, path, headers }); for (let off = 0; ok && off < rawBody.length; off += HTTP_CHUNK_BYTES) ok = this.sendJson(host, { type: 'http_req_chunk', id, data_b64: bytesToBase64(rawBody.subarray(off, off + HTTP_CHUNK_BYTES)) }); if (ok) ok = this.sendJson(host, { type: 'http_req_end', id }); }
       if (!ok) this.finishHttp(id, jsonRes({ error: 'Host connection dropped while sending request.', host_offline: true, edge_online: true }, 503));
@@ -308,10 +308,10 @@ export class HiveEdgeHubDO {
     }
     if (meta.kind === 'host') {
       this.recordDevice(meta);
-      if (msg.type === 'http_res' && msg.id) { this.finishHttp(String(msg.id), await this.buildHttpResponse(Number(msg.status || 200), msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''))); }
+      if (msg.type === 'http_res' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); this.finishHttp(String(msg.id), await this.buildHttpResponse(Number(msg.status || 200), msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''), p?.method === 'HEAD')); }
       else if (msg.type === 'http_res_start' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) { p.status = Number(msg.status || 200); p.headers = safeJsonObject(msg.headers) as Record<string, string>; p.chunks = []; } }
       else if (msg.type === 'http_res_chunk' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p?.chunks && typeof msg.data_b64 === 'string') p.chunks.push(base64ToBytes(msg.data_b64)); }
-      else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), await this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []))); }
+      else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), await this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []), p.method === 'HEAD')); }
       else if (msg.type === 'ws_open_res' && msg.id) {
         const id = String(msg.id), status = Number(msg.status || 401), pending = this.pendingWsOpen.get(id);
         if (!pending) { if (status === 101) this.sendJson(ws, { type: 'ws_close', id }); return; }

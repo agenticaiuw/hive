@@ -44,8 +44,12 @@ final class IdeStore: ObservableObject {
                           "human_required":$0.isOwnerWaitingTask])
         })
     }
-    enum RightPanelTab: String, Equatable { case subagents, files, browser }
-    @Published var rightPanelOpen = false
+    enum RightPanelTab: String, Equatable { case subagents, files, changes, browser }
+    @Published var rightPanelOpen = false {
+        didSet { if !rightPanelOpen && rightPanelFullscreen { rightPanelFullscreen = false } }
+    }
+    @Published var rightPanelFullscreen = false
+    @Published var rightPanelWidth: CGFloat = 420
     @Published var rightPanelTab: RightPanelTab = .subagents
     @Published var rightPanelShowFilesList = false
     @Published var rightPanelProjectFiles: [ProjectFileEntry] = []

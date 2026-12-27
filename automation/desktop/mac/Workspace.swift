@@ -217,6 +217,51 @@ struct TaskDashboard: NSViewRepresentable {
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
     static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    private static let keyedFileRegex = try? NSRegularExpression(pattern: #"^/api/files/[0-9a-fA-F]{64}/.+?"#)
+    private static let mediaAttrRegex = try? NSRegularExpression(pattern: #"(?i)\b(src|poster|href)\s*=\s*(["'])(/api/files/[^"']*)\2"#)
+    /// Extract exact `scheme://host[:port]` origin from `serverBase` (never wildcards or arbitrary hosts).
+    private static func exactOrigin(from serverBase: String) -> String {
+        guard let comps = URLComponents(string: serverBase.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = comps.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = comps.host, !host.isEmpty else { return "" }
+        let hostFmt = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        if let port = comps.port { return "\(scheme)://\(hostFmt):\(port)" }
+        return "\(scheme)://\(hostFmt)"
+    }
+    /// Rewrite relative `/api/files/...` media/links to direct server URLs so AVFoundation can stream
+    /// `<video>`/`<audio>` natively over HTTP/HTTPS Range/206 instead of failing on `hive-view://`.
+    static func prepareMediaDoc(_ raw: Data, serverBase: String, token: String, appMode: Bool) -> Data {
+        var csp = appMode ? appLock : lock
+        let cleanBase = serverBase.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let origin = exactOrigin(from: cleanBase)
+        if !origin.isEmpty {
+            let allowFiles = "\(origin)/api/files/"
+            for directive in ["frame-src hive-view:", "img-src data: blob: https: hive-view:", "img-src data: blob: hive-view:", "media-src data: blob: https: hive-view:", "media-src data: blob: hive-view:"] {
+                if csp.contains(directive) {
+                    csp = csp.replacingOccurrences(of: directive, with: "\(directive) \(allowFiles)")
+                }
+            }
+        }
+        guard !cleanBase.isEmpty, let attrRe = mediaAttrRegex, var html = String(data: raw, encoding: .utf8) else {
+            return Data(csp.utf8) + raw
+        }
+        let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        for m in matches.reversed() {
+            guard let pathR = Range(m.range(at: 3), in: html) else { continue }
+            let rawPath = String(html[pathR])
+            let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
+            let replacement: String?
+            if hasFileKey {
+                replacement = "\(cleanBase)\(rawPath)"
+            } else {
+                replacement = IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
+            }
+            if let replacement {
+                html.replaceSubrange(pathR, with: replacement)
+            }
+        }
+        return Data((csp + html).utf8)
+    }
     // .page world (.atDocumentStart, all frames): 50-event ring buffer capturing console.error, window.onerror, unhandledrejection, failed fetch (>=400/throw), and WebSocket errors on local/hive-view origins.
     static let diagScript = #"""
     (()=>{const h=location.hostname,ok=location.protocol==='hive-view:'||h==='127.0.0.1'||h==='localhost'||h==='[::1]';if(!ok||window.__hiveDiagOn)return;window.__hiveDiagOn=1;const buf=window.__hiveDiag=[];const fmt=a=>{if(a instanceof Error)return a.stack||a.message;if(a&&typeof a==='object'){try{return JSON.stringify(a);}catch{}}return String(a);};const push=(kind,msg)=>{const m=String(msg||'').replace(/\s+/g,' ').trim().slice(0,280);if(!m)return;const ev={kind,msg:m,href:location.href,at:Date.now()};buf.push(ev);if(buf.length>50)buf.shift();try{window.webkit?.messageHandlers?.hiveDiag?.postMessage({count:buf.length,event:ev});}catch{}};const ce=console.error;if(typeof ce==='function')console.error=function(...a){try{push('console.error',a.map(fmt).join(' '));}catch{}return ce.apply(this,a);};addEventListener('error',e=>{const m=e.message||(e.target&&(e.target.src||e.target.href)?'Failed to load '+(e.target.src||e.target.href):'');if(m)push('error',m+(e.filename?' ('+e.filename.split('/').pop()+':'+e.lineno+')':''));},true);addEventListener('unhandledrejection',e=>push('unhandledrejection',fmt(e.reason)));const of=window.fetch;if(typeof of==='function')window.fetch=function(inp,init){const u=typeof inp==='string'?inp:(inp&&inp.url)||'',m=(init&&init.method)||(inp&&inp.method)||'GET';return of.apply(this,arguments).then(r=>{if(r&&r.status>=400)push('fetch',m+' '+u+' -> '+r.status);return r;},err=>{push('fetch',m+' '+u+' -> '+fmt(err));throw err;});};const OW=window.WebSocket;if(typeof OW==='function'){class HWS extends OW{constructor(u,p){super(...arguments);this.addEventListener('error',()=>push('websocket','WebSocket error: '+u));}}window.WebSocket=HWS;}})();
@@ -306,8 +351,9 @@ struct TaskDashboard: NSViewRepresentable {
         /// Serve HTML via our WKURLSchemeHandler instead of WKWebView.loadHTMLString, avoiding WebKit's ~2 MB IPC drop/hang cliff.
         private func loadDoc(_ raw: Data, in view: WKWebView) {
             docSeq += 1; docLoading = true
-            let csp = (task == -3 || loadedPath.hasPrefix("/app/")) ? TaskDashboard.appLock : TaskDashboard.lock
-            pendingDoc = Data(csp.utf8) + raw
+            let appMode = (task == -3 || loadedPath.hasPrefix("/app/"))
+            let node = IdeStore.shared.node
+            pendingDoc = TaskDashboard.prepareMediaDoc(raw, serverBase: node?.base ?? loadedServer, token: node?.token ?? "", appMode: appMode)
             guard let url = URL(string: "hive-view://task/__doc/\(docSeq)") else { return }
             navigation = view.load(URLRequest(url: url))
         }
@@ -403,7 +449,7 @@ struct TaskDashboard: NSViewRepresentable {
             let cacheable = range == nil && (url.path.hasPrefix("/api/files/") || url.path == "/inter.woff2")
             let cacheKey = "\(node.base)\(url.path)" as NSString
             if cacheable, let hit = TaskDashboard.mediaCache.object(forKey: cacheKey),
-               let answer = HTTPURLResponse(url: url, statusCode: hit.statusCode, httpVersion: nil, headerFields: hit.headers) {
+               let answer = HTTPURLResponse(url: url, statusCode: hit.statusCode, httpVersion: "HTTP/1.1", headerFields: hit.headers) {
                 schemeTask.didReceive(answer); schemeTask.didReceive(hit.data); schemeTask.didFinish(); return
             }
             var request = URLRequest(url: source); request.setValue("Bearer \(node.token)", forHTTPHeaderField: "Authorization")
@@ -417,7 +463,7 @@ struct TaskDashboard: NSViewRepresentable {
                 if cacheable && http.statusCode == 200 && data.count <= 16 * 1024 * 1024 {
                     TaskDashboard.mediaCache.setObject(CachedSchemePayload(statusCode: http.statusCode, headers: hdrs, data: data), forKey: cacheKey, cost: data.count)
                 }
-                guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: nil, headerFields: hdrs) else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
+                guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: hdrs) else { return schemeTask.didFailWithError(URLError(.resourceUnavailable)) }
                 schemeTask.didReceive(answer); schemeTask.didReceive(data); schemeTask.didFinish()
             }
         }

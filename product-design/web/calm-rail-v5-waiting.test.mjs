@@ -2,9 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount,
-  sessionTransferMeta, deriveProjects, deriveFolderProjects, deriveStandaloneSessions,
-  sidebarRowMeta, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress,
-  isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets,
+  sessionTransferMeta, deriveProjects, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents,
+  sidebarRowMeta, isExtTask, taskOutcomeAt, filterVisibleSessionTasks, isTaskNotStarted, isTaskInProgress,
+  isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, canonicalProjectSlug, projectDisplayLabel,
   renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, createOptimisticWaitingGuard,
 } from './calm-rail-v5.js';
 import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
@@ -497,4 +497,80 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   } finally {
     globalThis.document = oDoc; globalThis.history = oHist; globalThis.location = oLoc;
   }
+});
+
+test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, Paused label & #3970 scratch standalone breadcrumb parity', () => {
+  const now = 1_767_800_000_000;
+
+  // 1. #3969: Hide redundant session-root anchor when checklist tasks exist
+  const rootIdle = { id: 10, agent_id: 50, mode: 'direct', status: 'idle', title: 'Sinosphere Font ML', session_title: 'Sinosphere Font ML', project: 'font-ml', updated: now - 7200_000 };
+  const rootWorking = { id: 11, agent_id: 51, mode: 'worker', status: 'working', title: 'Active Root', updated: now - 1000 };
+  const rootFlagged = { id: 12, agent_id: 52, mode: 'external', is_session_root: true, status: 'idle', title: 'Flagged Root', updated: now - 2000 };
+  const ckWorking = { id: 20, agent_id: 50, mode: 'checklist', status: 'working', title: 'Train glyph CNN', project: 'font-ml', updated: now - 500 };
+  const ckDone = { id: 21, agent_id: 50, mode: 'checklist', status: 'done', title: 'Prepare dataset', project: 'font-ml', updated: now - 1000, reviewed_at: now - 500 };
+  const ckIdleDone = { id: 22, agent_id: 50, mode: 'checklist', status: 'idle', title: 'Export weights', project: 'font-ml', completed_at: now - 3000, outcome: 'Saved model.pt', reviewed_at: 0, updated: now - 3000 };
+  const ckIdlePaused = { id: 23, agent_id: 50, mode: 'checklist', status: 'idle', title: 'Eval fonts', project: 'font-ml', completed_at: 0, outcome: '', updated: now - 7200_000 };
+
+  assert.deepEqual(filterVisibleSessionTasks([rootIdle, ckWorking, ckDone]).map(t => t.id), [20, 21], 'idle direct root anchor must hide when checklist tasks exist');
+  assert.deepEqual(filterVisibleSessionTasks([rootIdle]).map(t => t.id), [10], 'standalone direct session without checklist tasks must remain visible');
+  assert.deepEqual(filterVisibleSessionTasks([rootWorking, ckDone]).map(t => t.id), [11, 21], 'actively working root anchor stays visible when no checklist task is active');
+  assert.deepEqual(filterVisibleSessionTasks([rootWorking, ckWorking]).map(t => t.id), [20], 'root anchor hides when a checklist task is actively working');
+  assert.deepEqual(filterVisibleSessionTasks([rootFlagged, ckDone]).map(t => t.id), [21], 'server-flagged is_session_root anchor hides when checklist tasks exist');
+
+  // 2. #3969: Completed idle -> Done (and Unread if unreviewed); non-completed idle -> Paused (not Done)
+  assert.equal(isTaskDone(ckIdleDone), true);
+  assert.equal(isTaskUnreadDone(ckIdleDone), true);
+  assert.equal(isTaskInProgress(ckIdleDone), false);
+  assert.equal(isTaskNotStarted(ckIdleDone), false);
+  assert.equal(isTaskDone(ckIdlePaused), false);
+  assert.equal(isTaskUnreadDone(ckIdlePaused), false);
+  assert.equal(isTaskInProgress(ckIdlePaused), true);
+  assert.deepEqual(countTaskFilterBuckets([ckWorking, ckDone, ckIdleDone, ckIdlePaused]), { notStarted: 0, inProgress: 2, unread: 1, done: 2 });
+
+  const st3969 = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [{ slug: 'font-ml', name: 'font-ml', path: '/tmp/font-ml', has_folder: true, lead_agent_id: 50, lead_task_id: 10 }],
+    tasks: [rootIdle, ckWorking, ckDone, ckIdleDone, ckIdlePaused],
+  };
+  const html3969 = renderCalmRailShellHtml({
+    state: st3969,
+    ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'in_progress' },
+    projects: deriveProjects(st3969), views: [], market: [], esc,
+  });
+  assert.ok(html3969.includes('Not started (0)') && html3969.includes('In progress (2)') && html3969.includes('Unread (1)') && html3969.includes('Done (2)'), '4 tab counts must exclude hidden root anchor and classify completed idle as Done/Unread');
+  assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
+  assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
+
+  // 3. #3970: Treat scratch, general, _general uniformly as standalone ("") / "General"
+  for (const s of ['', 'scratch', 'Scratch', 'general', '_GENERAL']) {
+    assert.equal(canonicalProjectSlug(s, [{ slug: 'scratch', name: 'Scratch', has_folder: false }]), '');
+    assert.equal(projectDisplayLabel(s, { slug: s, name: 'Scratch' }), 'General');
+  }
+  const st3970 = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [{ slug: 'scratch', name: 'Scratch', path: '', has_folder: false }],
+    tasks: [
+      { id: 901, agent_id: 91, project: 'scratch', title: 'Camera-tracked Chinese Checkers game', session_title: 'Camera-tracked Chinese Checkers game', status: 'working', mode: 'direct', agent_name: 'antigravity:a1', agent_role: 'external', updated: now - 100 },
+      { id: 902, agent_id: 92, project: 'proj-a', title: 'Shared Name', session_title: 'Shared Name', status: 'working', mode: 'direct', agent_name: 'antigravity:a2', agent_role: 'external', updated: now - 200 },
+      { id: 903, agent_id: 93, project: 'proj-b', title: 'Shared Name', session_title: 'Shared Name', status: 'working', mode: 'direct', agent_name: 'antigravity:a3', agent_role: 'external', updated: now - 300 },
+      { id: 904, agent_id: 94, project: '', title: '', session_title: '', status: 'idle', mode: 'direct', updated: now - 400 },
+      { id: 905, agent_id: 95, project: '', title: '', session_title: '', status: 'idle', mode: 'direct', updated: now - 500 },
+    ],
+  };
+  assert.equal(deriveProjects(st3970).find(p => p.slug === 'scratch'), undefined, 'deriveProjects must not emit a bogus scratch project');
+  const htmlAgent = renderCalmRailShellHtml({
+    state: st3970, ui: { route: 'agent', agentKey: 'x:antigravity:a1', agentTab: 'tasks' },
+    projects: deriveProjects(st3970), views: [], market: [], esc,
+  });
+  assert.ok(htmlAgent.includes('>General</button>') && !htmlAgent.includes('>scratch<') && !htmlAgent.includes('>Scratch<'), 'standalone scratch session breadcrumb must show General, never scratch');
+  const htmlTask = renderCalmRailShellHtml({
+    state: st3970, ui: { route: 'task', taskId: 901 },
+    projects: deriveProjects(st3970), views: [], market: [], esc,
+  });
+  assert.ok(htmlTask.includes('>General</button>') && !htmlTask.includes('>scratch<') && !htmlTask.includes('>Scratch<'), 'task route breadcrumb must show General, never scratch');
+  const disAgents = deriveProjectAgents(st3970.tasks, st3970.projects);
+  assert.equal(disAgents.find(a => a.rep.id === 902).title, 'Shared Name', 'same title across different projects must not collide');
+  assert.equal(disAgents.find(a => a.rep.id === 903).title, 'Shared Name', 'same title across different projects must not collide');
+  assert.equal(disAgents.find(a => a.rep.id === 904).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
+  assert.equal(disAgents.find(a => a.rep.id === 905).title, 'Agent session', 'generic Agent session fallback must not be disambiguated');
 });

@@ -107,6 +107,7 @@ extension IdeStore {
                     needsIsError: r["needs_is_error"] as? Bool,
                     hasPendingApproval: (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1),
                     isSystemService: (r["is_system_service"] as? Bool) ?? false,
+                    isSessionRoot: (r["is_session_root"] as? Bool) ?? (((r["is_session_root"] as? NSNumber)?.intValue ?? 0) != 0),
                     reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
                     checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
                     checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,

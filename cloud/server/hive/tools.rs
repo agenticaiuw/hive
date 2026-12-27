@@ -90,6 +90,7 @@ impl Hive {
     pub(crate) fn tools_for(&self, kinds: &[String]) -> Vec<Value> {
         const HIDDEN: &[&str] = &["browser_type_password", "mac_type_password", "windows_type_password", "mac_hand_back", "mac_restore_phone_passcode"];
         let mut out = tools::worker(kinds);
+        Self::augment_bug_class_schemas(&mut out);
         let mut seen: HashSet<String> = out.iter().map(|t| s(&t["name"])).collect();
         for n in self.db.all("select kind, tools from nodes order by seen desc", &[]) {
             if !kinds.contains(&s(&n["kind"])) { continue; }
@@ -1008,6 +1009,8 @@ impl Hive {
                 if !auto_wired_notes.is_empty() { resp["auto_wired"] = json!(auto_wired_notes); }
                 let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
+                let bc = self.matching_bug_classes_for_project(&parent_proj, &folder, &discover_texts, 5);
+                if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
                     let (active_subs, queued_subs) = self.session_subagent_counts(task);
@@ -1023,13 +1026,11 @@ impl Hive {
                 }
                 return Ok(json!(resp.to_string()));
             }
-            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|v| json!(v.to_string())),
+            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(task, &mut v); json!(v.to_string()) }),
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
                 let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
-                if items.is_empty() {
-                    items.push(a.clone());
-                }
+                if items.is_empty() { items.push(a.clone()); } else if a["bug_class"].is_object() && !items.iter().any(|it| it["bug_class"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["bug_class"] = a["bug_class"].clone(); } }
                 let ts = now();
                 let mut closed = Vec::new();
                 for item in items {
@@ -1333,6 +1334,7 @@ impl Hive {
         if matches!(act.as_str(), "put" | "update" | "delete") && (s(&a["kind"]).trim().eq_ignore_ascii_case("life_goal") || (id > 0 && self.db.get("select 1 from objects where id=? and kind='life_goal'", args!(id)).is_some())) {
             return Err("Refused: Long-Term Goals (life_goal) are strictly human-authored and can only be created or edited directly by the owner.".into());
         }
+        if matches!(act.as_str(), "put" | "update") && (s(&a["kind"]).trim().eq_ignore_ascii_case("bug_class") || (id > 0 && self.db.get("select 1 from objects where id=? and kind='bug_class'", args!(id)).is_some())) { return self.handle_bug_class_object_tool(a); }
         match act.as_str() {
             "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(self, &s(&a["kind"]), &s(&a["scope"]), &s(&a["status"]), &s(&a["query"]), a["limit"].as_i64().unwrap_or(50))).unwrap_or_default()),
             "put" => ops::put_object(self, a).map(|v| v.to_string()),

@@ -368,3 +368,67 @@ fn transferred_external_session_preserves_founding_checklist_title_over_restart_
     assert!(mr["updated"].as_i64().unwrap_or(0) >= 1 && hive.state_ver() > ver_before, "mark_all_done_read must bump state_ver");
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn video_head_range_outcome_csp_and_removed_legacy_routes() {
+    let (hive, state) = test_hive("video-csp-clean", true);
+    let token = new_token(&hive, "test");
+    let auth = format!("Bearer {token}");
+    let pass = file_key(&hash(&token));
+
+    // /api/files/* supports HEAD + Range (206 & 416) with both file_pass and Bearer auth
+    let saved = hive.save_file("clip.mp4", b"0123456789ABCDEF", "test");
+    let fid = saved.file_name().unwrap().to_string_lossy().split('-').next().unwrap().to_string();
+
+    let h_full = handle(&hive, req("HEAD", &format!("/api/files/{pass}/{fid}"), &[], &[], &[], "127.0.0.1"));
+    assert_eq!((h_full.status, h_full.ctype.as_str(), h_full.body.len()), (200, "video/mp4", 0));
+    assert!(h_full.headers.contains(&("Content-Length".into(), "16".into())));
+    assert!(h_full.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+
+    let h_part = handle(&hive, req("HEAD", &format!("/api/files/{pass}/{fid}"), &[], &[("range", "bytes=4-7")], &[], "127.0.0.1"));
+    assert_eq!((h_part.status, h_part.body.len()), (206, 0));
+    assert!(h_part.headers.contains(&("Content-Length".into(), "4".into())));
+    assert!(h_part.headers.contains(&("Content-Range".into(), "bytes 4-7/16".into())));
+
+    let r416 = handle(&hive, req("GET", &format!("/api/files/{pass}/{fid}"), &[], &[("range", "bytes=99-100")], &[], "127.0.0.1"));
+    assert_eq!(r416.status, 416);
+    assert!(r416.headers.contains(&("Content-Range".into(), "bytes */16".into())));
+    assert!(r416.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+
+    let r_bad_range = handle(&hive, req("GET", &format!("/api/files/{pass}/{fid}"), &[], &[("range", "bytes=abc-def")], &[], "127.0.0.1"));
+    assert_eq!(r_bad_range.status, 416);
+
+    // HEAD with wrong file_pass is still rejected with 401
+    assert_eq!(handle(&hive, req("HEAD", &format!("/api/files/badkey/{fid}"), &[], &[], &[], "127.0.0.1")).status, 401);
+
+    // /api/tasks/:id/outcome/view CSP includes 'self' for img-src, media-src, frame-src, font-src
+    let tid = hive.add_task(0, &json!({"title":"Video outcome"}));
+    hive.db.run(
+        "update tasks set outcome_html=? where id=?",
+        args!(format!("<video controls src=\"/api/files/{fid}\"></video>"), tid),
+    );
+    let out_view = handle(
+        &hive,
+        req("GET", &format!("/api/tasks/{tid}/outcome/view"), &[], &[("authorization", &auth), ("host", "127.0.0.1:8790")], &[], "127.0.0.1"),
+    );
+    assert_eq!(out_view.status, 200);
+    let csp = out_view.headers.iter().find(|(k, _)| k == "Content-Security-Policy").map(|(_, v)| v.as_str()).unwrap_or("");
+    for dir in [
+        "media-src 'self' data: blob: 127.0.0.1:8790/api/files/",
+        "img-src 'self' data: blob: 127.0.0.1:8790/api/files/",
+        "frame-src 'self' 127.0.0.1:8790/api/files/",
+        "font-src 'self' data: 127.0.0.1:8790/inter.woff2",
+    ] {
+        assert!(csp.contains(dir), "missing `{dir}` in outcome CSP: {csp}");
+    }
+
+    // Machine Browser render endpoint is removed (404)
+    let mr = handle(&hive, req("POST", "/api/browser/machine-render", &[], &[("authorization", &auth)], br#"{"url":"https://example.com"}"#, "127.0.0.1"));
+    assert!(matches!(mr.status, 404 | 405), "expected 404/405 for removed machine-render route, got {}", mr.status);
+
+    // Live App URL wrapper is removed (400)
+    let lv = handle(&hive, req("POST", &format!("/api/tasks/{tid}/view"), &[], &[("authorization", &auth)], br#"{"url":"http://127.0.0.1:8080"}"#, "127.0.0.1"));
+    assert_eq!(lv.status, 400);
+
+    std::fs::remove_dir_all(state).ok();
+}

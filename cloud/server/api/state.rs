@@ -11,9 +11,43 @@ static STATE_CACHE: OnceLock<Mutex<Vec<StateCacheEntry>>> = OnceLock::new();
 fn etag_matches(req: &Req, etag: &str) -> bool { req.headers.get("if-none-match").is_some_and(|inm| inm.split(',').map(|x| x.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*")) }
 pub(super) fn handle_autonomy(hive: &Hive) -> Res { Res::json(&json!({"autonomy_mode": ops::autonomy_mode(hive), "approval_policies": ops::approval_policies(hive)})) }
 
-fn batch_agent_task_counts(hive: &Hive) -> HashMap<i64, i64> {
-    hive.db.all("SELECT agent_id, count(*) as n FROM tasks WHERE agent_id>0 AND status!='dropped' AND coalesce(assignee,'agent')!='owner' GROUP BY agent_id", &[])
-        .into_iter().filter_map(|r| Some((r["agent_id"].as_i64()?, r["n"].as_i64().unwrap_or(0)))).collect()
+fn norm_named_project(raw: &str) -> String {
+    let p = raw.trim();
+    if crate::hive::project_lead::is_named_project(p) && !hive_protocol::is_ephemeral_workspace_dir(p) { p.to_string() } else { String::new() }
+}
+
+fn resolve_task_session_title(task: &Value, raw_st: &str, task_count: i64, agent_proj: &HashMap<i64, String>, proj_map: &HashMap<String, String>) -> String {
+    let aid = task["agent_id"].as_i64().unwrap_or(0);
+    let eff = if aid > 0 { agent_proj.get(&aid).cloned().unwrap_or_default() } else { norm_named_project(&s(&task["project"])) };
+    let p_lbl = if eff.is_empty() { "" } else { proj_map.get(&eff.to_ascii_lowercase()).map(String::as_str).unwrap_or("") };
+    let st = crate::hive::session_naming::resolve_agent_session_title(&s(&task["agent_session_title"]), raw_st, &eff, p_lbl, task_count);
+    if !st.is_empty() { st } else { raw_st.to_string() }
+}
+
+fn batch_agent_task_counts(hive: &Hive) -> (HashMap<i64, i64>, std::collections::HashSet<i64>) {
+    let (mut counts, mut has_ck) = (HashMap::new(), std::collections::HashSet::new());
+    for r in hive.db.all(
+        "SELECT agent_id, sum(CASE WHEN coalesce(assignee,'agent')!='owner' THEN 1 ELSE 0 END) as n, max(CASE WHEN coalesce(mode,'worker')='checklist' THEN 1 ELSE 0 END) as ck FROM tasks WHERE agent_id>0 AND status!='dropped' GROUP BY agent_id",
+        &[],
+    ) {
+        if let Some(aid) = r["agent_id"].as_i64().filter(|&id| id > 0) {
+            let n = r["n"].as_i64().unwrap_or(0);
+            if n > 0 { counts.insert(aid, n); }
+            if r["ck"].as_i64().unwrap_or(0) > 0 { has_ck.insert(aid); }
+        }
+    }
+    (counts, has_ck)
+}
+
+fn canonical_agent_projects(tasks: &[Value]) -> HashMap<i64, String> {
+    let mut out: HashMap<i64, String> = HashMap::new();
+    for task in tasks {
+        let aid = task["agent_id"].as_i64().unwrap_or(0);
+        if aid <= 0 { continue; }
+        let np = norm_named_project(&s(&task["project"]));
+        if !np.is_empty() { out.entry(aid).or_insert(np); }
+    }
+    out
 }
 
 fn batch_agent_session_titles(hive: &Hive) -> HashMap<i64, String> {
@@ -176,23 +210,21 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
     let etag = format!("\"sp-{}\"", hive.state_ver());
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     let extra_ids: Vec<i64> = req.q("ids").split(',').filter_map(|x| x.trim().parse::<i64>().ok()).filter(|&n| n > 0).take(12).collect();
-    let cols = r#"t.id,t.agent_id,coalesce(a.name,'') as agent_name,coalesce(a.role,'') as agent_role,coalesce(a.session_title,'') as agent_session_title,coalesce(t.mode,'worker') as mode,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.project,t.title,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,substr(coalesce(t.progress,''),1,240) as progress,substr(coalesce(t.need,''),1,500) as need,substr(coalesce(t.why,''),1,320) as why,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,substr(coalesce(t.outcome,''),1,240) as outcome,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,t.updated,coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id,coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from,coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1)"#;
+    let cols = r#"t.id,t.agent_id,coalesce(a.name,'') as agent_name,coalesce(a.role,'') as agent_role,coalesce(a.session_title,'') as agent_session_title,coalesce(t.mode,'worker') as mode,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.project,t.title,case when t.status='working' and a.status='idle' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and a.status='idle' then 'idle' else t.status end as status,substr(coalesce(t.progress,''),1,240) as progress,substr(coalesce(t.need,''),1,500) as need,substr(coalesce(t.why,''),1,320) as why,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,substr(coalesce(t.outcome,''),1,240) as outcome,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,t.updated,coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id,coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from,coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1)"#;
     let mut tasks = hive.db.all(&format!("select {cols} where coalesce(t.quote,'')!='Imported session' and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0)=0 and t.status in ('working','open','needs','waiting_on') order by case when t.status='needs' then 0 else 1 end, t.updated desc, t.id desc limit 24"), &[]);
     let mut seen_agents = std::collections::HashSet::new();
     tasks.retain(|t| { let aid = t["agent_id"].as_i64().unwrap_or(0); aid == 0 || seen_agents.insert(aid) });
     for eid in &extra_ids { if !tasks.iter().any(|t| t["id"].as_i64() == Some(*eid)) { if let Some(row) = hive.db.get(&format!("select {cols} where t.id=? and t.status!='dropped'"), args!(*eid)) { tasks.push(row); } } }
-    let (agent_counts, session_titles) = if tasks.is_empty() { (HashMap::new(), HashMap::new()) } else { (batch_agent_task_counts(hive), batch_agent_session_titles(hive)) };
+    let (agent_counts, session_titles) = if tasks.is_empty() { (HashMap::new(), HashMap::new()) } else { (batch_agent_task_counts(hive).0, batch_agent_session_titles(hive)) };
     let mut projects_list = ops::list_projects(hive);
     let lead_map = crate::hive::project_lead::annotate_projects_with_leads(hive, &mut projects_list);
     let proj_map: HashMap<String, String> = projects_list.iter().map(|p| (s(&p["slug"]).to_ascii_lowercase(), s(&p["title"]))).collect();
+    let agent_canon_proj = canonical_agent_projects(&tasks);
     for task in &mut tasks {
         let aid = task["agent_id"].as_i64().unwrap_or(0);
         let raw_st = if aid > 0 { session_titles.get(&aid).cloned().unwrap_or_else(|| s(&task["title"])) } else { s(&task["title"]) };
         let task_count = if aid > 0 { agent_counts.get(&aid).copied().unwrap_or(0) } else if s(&task["assignee"]) == "owner" { 0 } else { 1 };
-        let proj = s(&task["project"]);
-        let p_lbl = proj_map.get(&proj.to_ascii_lowercase()).map(String::as_str).unwrap_or("");
-        let st = crate::hive::session_naming::resolve_agent_session_title(&s(&task["agent_session_title"]), &raw_st, &proj, p_lbl, task_count);
-        task["session_title"] = json!(if !st.is_empty() { st } else { raw_st.clone() });
+        task["session_title"] = json!(resolve_task_session_title(task, &raw_st, task_count, &agent_canon_proj, &proj_map));
         if let Some(m) = task.as_object_mut() { m.remove("agent_session_title"); }
         for (key, cap) in [("progress", 240usize), ("last_log", 240), ("need", NEED_CAP), ("outcome", OUTCOME_CAP)] { if let Some(text) = task[key].as_str() { task[key] = json!(hive_protocol::short(ops::summary_text(text), cap)); } }
         task["origin"] = json!(hive_protocol::task_origin_label(&s(&task["source_node"])));
@@ -233,7 +265,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let mut projects_list = ops::list_projects(hive);
     let archived_projects = ops::archived_project_keys(hive);
     let lead_map = crate::hive::project_lead::annotate_projects_with_leads(hive, &mut projects_list);
-    let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,coalesce(a.session_title,'') as agent_session_title,coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,substr(coalesce(t.outcome,''),1,240) as outcome,length(coalesce(t.outcome,'')) as outcome_len,case when length(trim(coalesce(t.outcome_html,'')))>0 then 1 else 0 end as has_outcome_html,case when length(trim(coalesce(t.outcome_diff,'')))>0 then 1 else 0 end as has_outcome_diff,(select count(*) from task_outcome_revisions orv where orv.task_id=t.id) as outcome_rev_count,case when length(trim(coalesce(t.controls_json,'')))>0 then 1 else 0 end as has_controls,substr(coalesce(t.why,''),1,320) as why,substr(coalesce(t.need,''),1,500) as need,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,t.at,t.updated,coalesce(t.outcome_at,0) as outcome_at,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,coalesce(t.pinned,0) as pinned,(select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,case when t.agent_id>0 and coalesce(a.role,'')='external' and coalesce(a.status,'')!='working' then (select count(*) from messages pm where pm.to_agent=t.agent_id and pm.kind='inbox' and pm.seen=0 and pm.at >= (strftime('%s','now')*1000 - 86400000)) else 0 end as pending_inbox_count,t.every,t.depends_on,coalesce(t.depends_on_json,'') as depends_on_json,coalesce(t.follows_up_id,0) as follows_up_id,coalesce(t.thread_root_id,0) as thread_root_id,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.continue_agent,t.external_ref,substr(coalesce(t.progress,''),1,240) as progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id,coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from,coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node,(select count(*) from log where task_id=t.id and who='check' and lower(text) like 'pass%') as checks_passed,(select count(*) from log where task_id=t.id and who='check' and lower(text) not like 'pass%') as checks_failed,substr(coalesce((select text from log where task_id=t.id and who='diff' order by id desc limit 1),''),1,240) as diff_stat,(select text from log where task_id=t.id and who='context' order by id desc limit 1) as context_inject,(select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1) where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and (t.status!='done' or coalesce(t.pinned,0)=1 or t.id in (with active_agents as (select distinct agent_id from tasks where agent_id>0 and status!='dropped' and (status!='done' or updated > (strftime('%s','now')*1000 - 7*86400000)) union select lead_agent_id from projects where coalesce(lead_agent_id,0)>0), capped_done as (select id from (select id, row_number() over (partition by agent_id order by case when coalesce(reviewed_at,0) <= 0 or coalesce(reviewed_at,0) < coalesce(updated,0) then 0 else 1 end, updated desc, id desc) as rn from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(assignee,'agent')!='owner' and coalesce(mode,'worker')!='subagent' and agent_id in (select agent_id from active_agents)) where rn <= 60) select id from capped_done) or t.id in (select max(id) from tasks where status='done' and coalesce(mode,'worker')!='checklist' and coalesce(quote,'')!='Imported session' group by case when agent_id>0 then 'a'||agent_id else 't'||id end order by max(updated) desc, max(id) desc limit 40)) order by t.id desc"#, &[]);
+    let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,case when t.status='working' and a.status='idle' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and a.status='idle' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,coalesce(a.session_title,'') as agent_session_title,coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,substr(coalesce(t.outcome,''),1,240) as outcome,length(coalesce(t.outcome,'')) as outcome_len,case when length(trim(coalesce(t.outcome_html,'')))>0 then 1 else 0 end as has_outcome_html,case when length(trim(coalesce(t.outcome_diff,'')))>0 then 1 else 0 end as has_outcome_diff,(select count(*) from task_outcome_revisions orv where orv.task_id=t.id) as outcome_rev_count,case when length(trim(coalesce(t.controls_json,'')))>0 then 1 else 0 end as has_controls,substr(coalesce(t.why,''),1,320) as why,substr(coalesce(t.need,''),1,500) as need,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,t.at,t.updated,coalesce(t.outcome_at,0) as outcome_at,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,coalesce(t.pinned,0) as pinned,(select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,case when t.agent_id>0 and coalesce(a.role,'')='external' and coalesce(a.status,'')!='working' then (select count(*) from messages pm where pm.to_agent=t.agent_id and pm.kind='inbox' and pm.seen=0 and pm.at >= (strftime('%s','now')*1000 - 86400000)) else 0 end as pending_inbox_count,t.every,t.depends_on,coalesce(t.depends_on_json,'') as depends_on_json,coalesce(t.follows_up_id,0) as follows_up_id,coalesce(t.thread_root_id,0) as thread_root_id,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.continue_agent,t.external_ref,substr(coalesce(t.progress,''),1,240) as progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id,coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from,coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node,(select count(*) from log where task_id=t.id and who='check' and lower(text) like 'pass%') as checks_passed,(select count(*) from log where task_id=t.id and who='check' and lower(text) not like 'pass%') as checks_failed,substr(coalesce((select text from log where task_id=t.id and who='diff' order by id desc limit 1),''),1,240) as diff_stat,(select text from log where task_id=t.id and who='context' order by id desc limit 1) as context_inject,(select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1) where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and (t.status!='done' or coalesce(t.pinned,0)=1 or t.id in (with active_agents as (select distinct agent_id from tasks where agent_id>0 and status!='dropped' and (status!='done' or updated > (strftime('%s','now')*1000 - 7*86400000)) union select lead_agent_id from projects where coalesce(lead_agent_id,0)>0), capped_done as (select id from (select id, row_number() over (partition by agent_id order by case when coalesce(reviewed_at,0) <= 0 or coalesce(reviewed_at,0) < coalesce(updated,0) then 0 else 1 end, updated desc, id desc) as rn from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(assignee,'agent')!='owner' and coalesce(mode,'worker')!='subagent' and agent_id in (select agent_id from active_agents)) where rn <= 60) select id from capped_done) or t.id in (select max(id) from tasks where status='done' and coalesce(mode,'worker')!='checklist' and coalesce(quote,'')!='Imported session' group by case when agent_id>0 then 'a'||agent_id else 't'||id end order by max(updated) desc, max(id) desc limit 40)) order by t.id desc"#, &[]);
     if !archived_projects.is_empty() {
         tasks.retain(|t| {
             let raw = s(&t["project"]).trim().to_ascii_lowercase();
@@ -241,13 +273,14 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
             !archived_projects.contains(&raw) && (norm.is_empty() || !archived_projects.contains(&norm))
         });
     }
-    let (agent_counts, session_titles, call_stats, proj_done_counts, agent_runtime) = (batch_agent_task_counts(hive), batch_agent_session_titles(hive), batch_agent_call_stats(hive), batch_project_done_counts(hive, &projects_list, &lead_map), batch_agent_runtime(hive));
+    let ((agent_counts, agents_with_checklists), session_titles, call_stats, proj_done_counts, agent_runtime) = (batch_agent_task_counts(hive), batch_agent_session_titles(hive), batch_agent_call_stats(hive), batch_project_done_counts(hive, &projects_list, &lead_map), batch_agent_runtime(hive));
     let (db_proj_last_outcome, db_proj_created) = batch_project_timestamps(hive, &projects_list);
     let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
     let pending_approvals = ops::list_approvals(hive, "pending");
     let pending_apr_tasks: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["task_id"].as_i64()).filter(|&id| id > 0).collect();
     let pending_apr_agents: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["agent_id"].as_i64()).filter(|&id| id > 0).collect();
     let proj_map: HashMap<String, String> = projects_list.iter().map(|p| (s(&p["slug"]).to_ascii_lowercase(), s(&p["title"]))).collect();
+    let agent_canon_proj = canonical_agent_projects(&tasks);
     for task in &mut tasks {
         let aid = task["agent_id"].as_i64().unwrap_or(0);
         let raw_st = if aid > 0 { session_titles.get(&aid).cloned().unwrap_or_else(|| s(&task["title"])) } else { s(&task["title"]) };
@@ -255,10 +288,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         let (tool_calls, tool_errors) = if aid > 0 { call_stats.get(&aid).copied().unwrap_or((0, 0)) } else { (0, 0) };
         task["tool_calls"] = json!(tool_calls);
         task["tool_errors"] = json!(tool_errors);
-        let proj = s(&task["project"]);
-        let p_lbl = proj_map.get(&proj.to_ascii_lowercase()).map(String::as_str).unwrap_or("");
-        let st = crate::hive::session_naming::resolve_agent_session_title(&s(&task["agent_session_title"]), &raw_st, &proj, p_lbl, task_count);
-        task["session_title"] = json!(if !st.is_empty() { st } else { raw_st.clone() });
+        task["session_title"] = json!(resolve_task_session_title(task, &raw_st, task_count, &agent_canon_proj, &proj_map));
         if let Some(m) = task.as_object_mut() { m.remove("agent_session_title"); }
         let (is_ck, out_len, raw_out, rev_count) = (s(&task["mode"]) == "checklist", task["outcome_len"].as_i64().unwrap_or(0), s(&task["outcome"]), task["outcome_rev_count"].as_i64().unwrap_or(0));
         let has_rich = task["has_outcome_html"].as_i64().unwrap_or(0) != 0 || task["has_outcome_diff"].as_i64().unwrap_or(0) != 0 || task["has_controls"].as_i64().unwrap_or(0) != 0;
@@ -315,7 +345,17 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         task["context_inject"] = task["context_inject"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok()).unwrap_or(Value::Null);
     }
     crate::hive::project_lead::annotate_tasks_with_project_leads(&mut tasks, &projects_list, &lead_map);
-    // Sidebar unread_done_count must strictly match the visible non-subagent, non-owner, non-system done tasks returned in `tasks`.
+    for task in &mut tasks {
+        let aid = task["agent_id"].as_i64().unwrap_or(0);
+        let mode = s(&task["mode"]);
+        let is_root = aid > 0
+            && !matches!(mode.as_str(), "checklist" | "external")
+            && s(&task["assignee"]) != "owner"
+            && task["is_subagent"] != true
+            && agents_with_checklists.contains(&aid);
+        task["is_session_root"] = json!(is_root);
+    }
+    // Sidebar unread_done_count must strictly match the visible non-subagent, non-owner, non-system, non-session-root done tasks returned in `tasks`.
     let (mut visible_done_counts, mut visible_unread_counts): (HashMap<String, i64>, HashMap<String, i64>) = (HashMap::new(), HashMap::new());
     let (mut visible_last_outcome, mut visible_created): (HashMap<String, i64>, HashMap<String, i64>) = (HashMap::new(), HashMap::new());
     for task in &tasks {
@@ -328,7 +368,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         if let Some(at_v) = task["at"].as_i64().filter(|&v| v > 0) {
             visible_created.entry(key.clone()).and_modify(|e| *e = (*e).min(at_v)).or_insert(at_v);
         }
-        if s(&task["status"]) != "done" { continue; }
+        if s(&task["status"]) != "done" || task["is_session_root"] == true { continue; }
         *visible_done_counts.entry(key.clone()).or_insert(0) += 1;
         let (reviewed, updated) = (task["reviewed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0));
         if !(reviewed > 0 && reviewed >= updated) { *visible_unread_counts.entry(key).or_insert(0) += 1; }
@@ -605,7 +645,7 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             else if kind == "antigravity" || kind == "agy" || s(&t["provider"]) == "antigravity" { for (sub, _) in agy_subagents_in(hive, &thread, &device, working) { upsert(sub, ""); } }
         }
         let (aname, t_aid) = (s(&t["agent_name"]), t["agent_id"].as_i64().unwrap_or(0));
-        for ch in hive.db.all("select t.id,t.agent_id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and a.status='idle' then 'idle' else t.status end as status,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,coalesce(t.why,'') as why,coalesce(t.need,'') as need,t.progress,t.outcome,t.updated,t.request_id,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?3>0 and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select pt.id from tasks pt where pt.agent_id=?3)) or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 40", args!(tid, aname, t_aid)) {
+        for ch in hive.db.all("select t.id,t.agent_id,t.title,t.quote,t.nodes,t.project,coalesce(t.mode,'worker') as mode,case when t.status='working' and a.status='idle' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and a.status='idle' then 'idle' else t.status end as status,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,coalesce(t.why,'') as why,coalesce(t.need,'') as need,t.progress,t.outcome,t.updated,t.request_id,coalesce(a.role,'') as agent_role,coalesce(a.name,'') as agent_name,coalesce(nullif(a.model,''),nullif(t.model,''),'') as model,coalesce(nullif(a.effort,''),nullif(t.effort,''),'') as effort from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id!=?1 and t.status!='dropped' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.mode,'worker')!='checklist' and (coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=?1 or (?3>0 and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) in (select pt.id from tasks pt where pt.agent_id=?3)) or (?2!='' and coalesce(json_extract(r.context,'$.handoff_from'),'')=?2)) order by t.updated desc limit 40", args!(tid, aname, t_aid)) {
             let cid = ch["id"].as_i64().unwrap_or(0);
             let caid = ch["agent_id"].as_i64().unwrap_or(0);
             let is_err = ops::is_needs_error_row(&ch);
@@ -1272,6 +1312,35 @@ mod tests {
         let st2 = api("GET", "/api/state", Value::Null);
         let alpha2 = st2["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "alpha-ext").unwrap();
         assert_eq!(alpha2["unread_done_count"].as_i64(), Some(0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn state_filters_ephemeral_projects_keeps_agent_titles_consistent_and_marks_session_roots() {
+        let dir = std::env::temp_dir().join(format!("hive-state-root-scratch-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+        let hive = Hive::new(crate::db::Db::open(":memory:"), dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into());
+        let (auth, ts) = (format!("Bearer {}", crate::api::new_token(&hive, "test")), now());
+        hive.db.run("insert into projects(slug,title,summary,default_nodes,path,status,updated) values('scratch','scratch','','[]','','active',?),('general','general','','[]','','active',?),('_general','_general','','[]','','active',?),('real-proj','Real Proj','','[]','','active',?)", args!(ts, ts, ts, ts));
+        let (a_g, a_m, a_r, a_s) = (
+            hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('claude','antigravity:595','external','idle','595',0,?,?)", args!(ts, ts)),
+            hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('claude','antigravity:601','external','idle','601',0,?,?)", args!(ts, ts)),
+            hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('codex','codex:root','worker','working','root',0,?,?)", args!(ts, ts)),
+            hive.db.run("insert into agents(kind,name,role,status,thread,task_id,at,updated) values('codex','codex:solo','worker','working','solo',0,?,?)", args!(ts, ts)),
+        );
+        let t_g1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'scratch','Build camera-tracked board game recorder and replay UI','q','done',?,'external',?,?)", args!(a_g, ts - 5000, ts - 5000));
+        let t_g2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'','Refine occlusion tracking','q','done',?,'external',?,?)", args!(a_g, ts - 2000, ts - 2000));
+        let t_m = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'scratch','Local Model 30B','q','done',?,'external',?,?)", args!(a_m, ts - 3000, ts - 3000));
+        let t_r = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,reviewed_at,at,updated) values(0,'real-proj','Session Root Anchor','q','done',?,'direct',0,?,?)", args!(a_r, ts - 4000, ts - 4000));
+        let t_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,reviewed_at,at,updated) values(0,'real-proj','Actual deliverable','q','done',?,'checklist',?,?,?)", args!(a_r, ts - 1000, ts - 1000, ts - 1000));
+        let t_s = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'real-proj','Solo direct','q','working',?,'direct',?,?)", args!(a_s, ts - 1000, ts - 1000));
+        let t_o = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,assignee,mode,at,updated) values(0,'real-proj','Owner action','q','open',?,'owner','direct',?,?)", args!(a_r, ts - 1000, ts - 1000));
+        assert!(ops::list_projects(&hive).iter().all(|p| !matches!(s(&p["slug"]).to_ascii_lowercase().as_str(), "scratch" | "general" | "_general")));
+        let st: Value = serde_json::from_slice(&crate::api::handle(&hive, crate::api::Req { method: "GET".into(), path: "/api/state".into(), query: Default::default(), headers: [("authorization".into(), auth)].into(), body: vec![], peer: "127.0.0.1".into() }).body).unwrap();
+        let find_t = |id: i64| st["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
+        assert_eq!((s(&find_t(t_g1)["session_title"]).as_str(), s(&find_t(t_g2)["session_title"]).as_str(), s(&find_t(t_m)["session_title"]).as_str()), ("Camera-tracked board game recorder", "Camera-tracked board game recorder", "Local Model 30B"));
+        assert_eq!((&find_t(t_r)["is_session_root"], &find_t(t_ck)["is_session_root"], &find_t(t_s)["is_session_root"], &find_t(t_o)["is_session_root"], &find_t(t_m)["is_session_root"]), (&json!(true), &json!(false), &json!(false), &json!(false), &json!(false)));
+        assert_eq!(st["projects"].as_array().unwrap().iter().find(|p| s(&p["slug"]) == "real-proj").unwrap()["unread_done_count"].as_i64(), Some(0));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

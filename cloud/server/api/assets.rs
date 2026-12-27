@@ -1,4 +1,4 @@
-//! Embedded dashboard shell, static web assets, and live-workspace HTML wrappers.
+//! Embedded dashboard shell and static web assets.
 
 use crate::http::{Req, Res};
 
@@ -35,20 +35,6 @@ pub(super) fn serve(req: &Req, method: &str, parts: &[&str]) -> Option<Res> {
         ["manifest.json"] => cached("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
         _ => return None,
     })
-}
-
-pub(crate) fn wrap_live_dashboard_url(raw_url: &str, plan_html: &str) -> Result<String, String> {
-    let ok = raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://localhost:");
-    if !ok || raw_url.contains('"') || raw_url.contains('<') || raw_url.contains('\'') || raw_url.contains('\n') {
-        return Err("Live Workspace url must be a safe localhost URL (http://127.0.0.1:<port> or http://localhost:<port>).".into());
-    }
-    let has_plan = !plan_html.trim().is_empty();
-    let label = raw_url.trim_start_matches("http://");
-    let tabs = if has_plan { format!("<button class=\"on\" data-t=\"live\">Live App ({label})</button><button data-t=\"plan\">Agent Plan</button>") } else { format!("<span class=\"lbl\">Live App · {label}</span>") };
-    let plan_div = if has_plan { format!("<div id=\"lp-plan\" hidden>{plan_html}</div>") } else { String::new() };
-    Ok(format!(
-        "<style>body{{margin:0!important;padding:0!important;overflow:hidden}}.lp-bar{{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid #2d2924;background:#181512;font:500 12.5px/1.3 Inter,-apple-system,sans-serif}}.lp-bar button,.lp-bar a{{cursor:pointer;border:1px solid #2d2924;background:transparent;color:#b5ada2;border-radius:99px;padding:4px 11px;font:inherit;text-decoration:none}}.lp-bar button.on{{background:#2f2a25;color:#f6f1e6;border-color:#48413a}}.lp-bar .lbl{{color:#f6f1e6;font-weight:600}}.lp-bar .end{{margin-left:auto}}#lp-live{{width:100%;height:calc(100vh - 42px);min-height:540px;border:0;background:#14110f;display:block}}</style><div class=\"lp-bar\">{tabs}<button type=\"button\" class=\"end\" id=\"lp-rel\">Reload</button><a href=\"{raw_url}\" target=\"_blank\" rel=\"noopener\">Open ↗</a></div><iframe id=\"lp-live\" src=\"{raw_url}\" allow=\"microphone; camera; clipboard-read; clipboard-write; fullscreen; display-capture\" allowfullscreen></iframe>{plan_div}<script>document.getElementById('lp-rel').onclick=()=>{{const f=document.getElementById('lp-live');if(f)f.src=f.src;}};document.querySelectorAll('.lp-bar button[data-t]').forEach(b=>b.onclick=()=>{{document.querySelectorAll('.lp-bar button[data-t]').forEach(x=>x.classList.toggle('on',x===b));const live=b.dataset.t==='live';document.getElementById('lp-live').style.display=live?'block':'none';const p=document.getElementById('lp-plan');if(p)p.hidden=live;}});</script>"
-    ))
 }
 
 #[cfg(test)]

@@ -7,11 +7,130 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 1_500_000;
 const MAX_RAW_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_MEDIA_RAW_BYTES: u64 = 250 * 1024 * 1024;
+const MEDIA_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(super) enum ByteRange {
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+/// Parses an HTTP `Range: bytes=...` header against `total` bytes.
+/// Headers without a `bytes=` prefix are ignored (`ByteRange::Full`).
+pub(super) fn parse_byte_range(req: &Req, total: u64, max_chunk: Option<u64>) -> ByteRange {
+    let Some(raw) = req.headers.get("range").map(|v| v.trim()) else {
+        return ByteRange::Full;
+    };
+    let rest = match raw.get(..6).map(|p| p.eq_ignore_ascii_case("bytes=")) {
+        Some(true) => raw[6..].trim(),
+        _ => return ByteRange::Full,
+    };
+    let first = rest.split(',').next().unwrap_or("").trim();
+    let Some((a, b)) = first.split_once('-') else {
+        return ByteRange::Unsatisfiable;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    let span = match (a.is_empty(), b.is_empty()) {
+        (false, false) => match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(start), Ok(end_incl)) if start <= end_incl && start < total => {
+                Some((start, end_incl.saturating_add(1).min(total)))
+            }
+            _ => None,
+        },
+        (false, true) => match a.parse::<u64>() {
+            Ok(start) if start < total => Some((start, total)),
+            _ => None,
+        },
+        (true, false) => match b.parse::<u64>() {
+            Ok(suffix) if suffix > 0 && total > 0 => Some((total.saturating_sub(suffix), total)),
+            _ => None,
+        },
+        (true, true) => None,
+    };
+    match span {
+        Some((start, mut end)) if start < end => {
+            if let Some(cap) = max_chunk {
+                if end - start > cap {
+                    end = start + cap;
+                }
+            }
+            ByteRange::Partial(start, end)
+        }
+        _ => ByteRange::Unsatisfiable,
+    }
+}
+
+pub(super) fn range_unsatisfiable(total: u64) -> Res {
+    Res::new(416, "text/plain; charset=utf-8", "")
+        .header("Content-Range", &format!("bytes */{total}"))
+        .header("Accept-Ranges", "bytes")
+}
+
+/// Builds a `200`/`206`/`416` response for a local file, skipping body reads on `HEAD`
+/// and reading only the requested byte slice on `Range` requests.
+pub(super) fn serve_local_range(
+    req: &Req,
+    path: &Path,
+    range: ByteRange,
+    total: u64,
+    ctype: impl FnOnce(&[u8]) -> &'static str,
+    disp: &str,
+) -> std::io::Result<Res> {
+    let (status, start, end) = match range {
+        ByteRange::Unsatisfiable => return Ok(range_unsatisfiable(total)),
+        ByteRange::Partial(a, b) => (206u16, a, b),
+        ByteRange::Full => (200u16, 0, total),
+    };
+    let slice_len = end - start;
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let (resolved_ctype, body) = if is_head {
+        (ctype(&[]), Vec::new())
+    } else {
+        let mut file = std::fs::File::open(path)?;
+        let mut buf = vec![0u8; slice_len as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf)?;
+        (ctype(&buf), buf)
+    };
+    let mut res = Res::new(status, resolved_ctype, body)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Disposition", disp);
+    if is_head {
+        res = res.header("Content-Length", &slice_len.to_string());
+    }
+    if status == 206 {
+        res = res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1));
+    }
+    Ok(res)
+}
+
+fn serve_memory_range(req: &Req, bytes: &[u8], ctype: &'static str, disp: &str) -> Res {
+    let total = bytes.len() as u64;
+    let (status, start, end) = match parse_byte_range(req, total, None) {
+        ByteRange::Unsatisfiable => return range_unsatisfiable(total),
+        ByteRange::Partial(a, b) => (206u16, a, b),
+        ByteRange::Full => (200u16, 0, total),
+    };
+    let slice_len = end - start;
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let body = if is_head { Vec::new() } else { bytes[start as usize..end as usize].to_vec() };
+    let mut res = Res::new(status, ctype, body)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Disposition", disp);
+    if is_head {
+        res = res.header("Content-Length", &slice_len.to_string());
+    }
+    if status == 206 {
+        res = res.header("Content-Range", &format!("bytes {start}-{}/{total}", end - 1));
+    }
+    res
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedTarget {
@@ -298,6 +417,17 @@ fn classify_ext(ext: &str) -> Option<(&'static str, &'static str)> {
     match ext {
         "md" | "markdown" | "mdx" => Some(("markdown", "markdown")),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "heic" => Some(("image", "")),
+        "mp4" => Some(("video", "mp4")),
+        "m4v" => Some(("video", "m4v")),
+        "mov" => Some(("video", "mov")),
+        "webm" => Some(("video", "webm")),
+        "ogv" => Some(("video", "ogv")),
+        "mp3" => Some(("audio", "mp3")),
+        "m4a" => Some(("audio", "m4a")),
+        "wav" => Some(("audio", "wav")),
+        "ogg" => Some(("audio", "ogg")),
+        "flac" => Some(("audio", "flac")),
+        "aac" => Some(("audio", "aac")),
         "pdf" => Some(("pdf", "")),
         "html" | "htm" => Some(("html", "html")),
         "rs" => Some(("code", "rust")),
@@ -356,9 +486,13 @@ fn preview_mime(name: &str, bytes: &[u8]) -> &'static str {
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "ogv" => "video/ogg",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
         "xml" => "application/xml; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
         "tsv" => "text/tab-separated-values; charset=utf-8",
@@ -712,17 +846,28 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
     let want_download = matches!(req.q("download"), "1" | "true");
 
     if want_raw {
-        let (bytes, name) = match resolved {
+        let disp_kind = if want_download { "attachment" } else { "inline" };
+        let res = match resolved {
             ResolvedFile::Local { disk_path, name, .. } => {
-                let len = match std::fs::metadata(&disk_path) {
+                let total = match std::fs::metadata(&disk_path) {
                     Ok(m) => m.len(),
                     Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 };
-                if len > MAX_RAW_BYTES {
-                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path);
+                let is_media = matches!(classify_ext(&ext_of(&name)), Some(("video" | "audio", _)));
+                let limit = if is_media { MAX_MEDIA_RAW_BYTES } else { MAX_RAW_BYTES };
+                if total > limit {
+                    let msg = if is_media { "Media file exceeds 250 MB raw preview limit." } else { "File exceeds 50 MB raw preview limit." };
+                    return err_with_path(413, msg, &resolved_path);
                 }
-                match std::fs::read(&disk_path) {
-                    Ok(b) => (b, name),
+                let range = if is_media && total > MAX_RAW_BYTES && !req.headers.contains_key("range") {
+                    ByteRange::Partial(0, MEDIA_RANGE_CHUNK_BYTES.min(total))
+                } else {
+                    parse_byte_range(req, total, is_media.then_some(MEDIA_RANGE_CHUNK_BYTES))
+                };
+                let safe_name = sanitize_header_filename(&name);
+                let disp = format!("{disp_kind}; filename=\"{safe_name}\"");
+                match serve_local_range(req, &disk_path, range, total, |probe| preview_mime(&name, probe), &disp) {
+                    Ok(r) => r,
                     Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 }
             }
@@ -730,15 +875,13 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
                 if bytes.len() as u64 > MAX_RAW_BYTES {
                     return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path);
                 }
-                (bytes, name)
+                let ctype = preview_mime(&name, &bytes);
+                let safe_name = sanitize_header_filename(&name);
+                let disp = format!("{disp_kind}; filename=\"{safe_name}\"");
+                serve_memory_range(req, &bytes, ctype, &disp)
             }
         };
-        let ctype = preview_mime(&name, &bytes);
-        let safe_name = sanitize_header_filename(&name);
-        let disp = format!("{}; filename=\"{safe_name}\"", if want_download { "attachment" } else { "inline" });
-        return Res::new(200, ctype, bytes)
-            .header("Content-Disposition", &disp)
-            .header("X-Content-Type-Options", "nosniff");
+        return if res.status == 416 { res } else { res.header("X-Content-Type-Options", "nosniff") };
     }
 
     let (name, source) = match &resolved {
@@ -749,7 +892,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
     let known = classify_ext(&ext).or_else(|| classify_ext(&name));
 
     let (byte_len, kind, language, content, truncated) = match known {
-        Some((k @ ("image" | "pdf"), lang)) => {
+        Some((k @ ("image" | "pdf" | "video" | "audio"), lang)) => {
             let len = match resolved {
                 ResolvedFile::Local { disk_path, .. } => match std::fs::metadata(&disk_path) {
                     Ok(m) => m.len(),
@@ -1175,6 +1318,90 @@ mod tests {
         assert!(matches!(r_trav.status, 400 | 403), "expected 400/403, got {}", r_trav.status);
         let r_trav2 = api_handle(&hive, make_req("/api/file-preview", &[("path", "Exp 20/../../../hive.db"), ("project", "physics")], &[("authorization", &auth)]));
         assert!(matches!(r_trav2.status, 400 | 403), "expected 400/403, got {}", r_trav2.status);
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn preview_classifies_media_and_supports_head_and_range_streaming() {
+        let (hive, state) = test_hive("media-range");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        for (ext, kind, mime) in [
+            ("mp4", "video", "video/mp4"),
+            ("m4v", "video", "video/mp4"),
+            ("mov", "video", "video/quicktime"),
+            ("webm", "video", "video/webm"),
+            ("ogv", "video", "video/ogg"),
+            ("mp3", "audio", "audio/mpeg"),
+            ("m4a", "audio", "audio/mp4"),
+            ("wav", "audio", "audio/wav"),
+            ("ogg", "audio", "audio/ogg"),
+            ("flac", "audio", "audio/flac"),
+            ("aac", "audio", "audio/aac"),
+        ] {
+            assert_eq!(classify_ext(ext).map(|(k, _)| k), Some(kind), "classify_ext({ext})");
+            assert_eq!(preview_mime(&format!("sample.{ext}"), &[]), mime, "preview_mime({ext})");
+        }
+
+        let mp4 = state.join("demo.mp4");
+        std::fs::write(&mp4, b"0123456789ABCDEF").unwrap();
+        let mp4_s = mp4.to_string_lossy().to_string();
+
+        // Metadata call reports video kind without reading text content
+        let meta = api_handle(&hive, make_req("/api/file-preview", &[("path", &mp4_s)], &[("authorization", &auth)]));
+        assert_eq!(meta.status, 200);
+        let mj: Value = serde_json::from_slice(&meta.body).unwrap();
+        assert_eq!((mj["kind"].as_str(), mj["size"].as_u64()), (Some("video"), Some(16)));
+        assert!(mj["content"].is_null());
+
+        // Range 206 GET
+        let r206 = api_handle(&hive, make_req("/api/file-preview", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=4-9")]));
+        assert_eq!((r206.status, r206.ctype.as_str(), r206.body.as_slice()), (206, "video/mp4", &b"456789"[..]));
+        assert!(r206.headers.contains(&("Content-Range".into(), "bytes 4-9/16".into())));
+        assert!(r206.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+
+        // Out-of-range 416 GET
+        let r416 = api_handle(&hive, make_req("/api/file-preview", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=20-25")]));
+        assert_eq!(r416.status, 416);
+        assert!(r416.headers.contains(&("Content-Range".into(), "bytes */16".into())));
+
+        // HEAD without Range returns exact Content-Length and empty body
+        let mut h_full = make_req("/api/file-preview", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth)]);
+        h_full.method = "HEAD".into();
+        let hr = api_handle(&hive, h_full);
+        assert_eq!((hr.status, hr.ctype.as_str(), hr.body.len()), (200, "video/mp4", 0));
+        assert!(hr.headers.contains(&("Content-Length".into(), "16".into())));
+        assert!(hr.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+
+        // HEAD with Range returns 206, slice Content-Length, Content-Range, empty body
+        let mut h_part = make_req("/api/file-preview", &[("path", &mp4_s), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=2-5")]);
+        h_part.method = "HEAD".into();
+        let hpr = api_handle(&hive, h_part);
+        assert_eq!((hpr.status, hpr.body.len()), (206, 0));
+        assert!(hpr.headers.contains(&("Content-Length".into(), "4".into())));
+        assert!(hpr.headers.contains(&("Content-Range".into(), "bytes 2-5/16".into())));
+
+        // Remote fallback supports Range slicing
+        hive.db.run(
+            "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values('mac-r','mac','Test Mac','','[]',?,'1','{}')",
+            args!(crate::db::now()),
+        );
+        let h_bg = hive.clone();
+        let responder = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(c) = h_bg.db.get("select id from calls where node='mac-r' and status='queued' order by id limit 1", &[]) {
+                    let payload = json!({ "data": hive_protocol::b64::encode(b"abcdefghij"), "name": "clip.mp4" });
+                    h_bg.db.run("update calls set status='done', result=? where id=?", args!(payload.to_string(), c["id"].clone()));
+                    h_bg.bump();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let rem = api_handle(&hive, make_req("/api/file-preview", &[("path", "/Users/you/Movies/clip.mp4"), ("raw", "1")], &[("authorization", &auth), ("range", "bytes=3-6")]));
+        responder.join().unwrap();
+        assert_eq!((rem.status, rem.ctype.as_str(), rem.body.as_slice()), (206, "video/mp4", &b"defg"[..]));
+        assert!(rem.headers.contains(&("Content-Range".into(), "bytes 3-6/10".into())));
 
         std::fs::remove_dir_all(state).ok();
     }

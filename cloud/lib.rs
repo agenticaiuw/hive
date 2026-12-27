@@ -158,6 +158,10 @@ pub fn canonical_folder(raw: &str) -> String {
 }
 
 pub fn is_ephemeral_workspace_dir(folder: &str) -> bool {
+    let raw_low = folder.trim().trim_matches(&['/', '\\'][..]).to_ascii_lowercase();
+    if raw_low.is_empty() || matches!(raw_low.as_str(), "scratch" | "general" | "_general") {
+        return true;
+    }
     let low = canonical_folder(folder).replace('\\', "/").trim().trim_end_matches('/').to_ascii_lowercase();
     let segs: Vec<&str> = low.split('/').filter(|s| !s.is_empty()).collect();
     let last = *segs.last().unwrap_or(&"");
@@ -298,7 +302,8 @@ pub fn derive_session_title(raw: &str, project: &str) -> String {
     if s.is_empty() {
         if let Some(fb) = att_fallback { return fb.into(); }
     }
-    if s.is_empty() || (is_noisy_question_title(line) && !project.trim().is_empty()) {
+    let named_project = !project.trim().is_empty() && !matches!(project.trim().to_ascii_lowercase().as_str(), "scratch" | "general" | "_general");
+    if named_project && (s.is_empty() || is_noisy_question_title(line)) {
         let p = project.split(['_', '-']).filter(|w| !w.is_empty()).map(|w| { let mut c = w.chars(); c.next().map(|h| format!("{}{}", h.to_ascii_uppercase(), c.as_str())).unwrap_or_default() }).collect::<Vec<_>>().join(" ");
         if !p.is_empty() { return p; }
     }
@@ -1262,7 +1267,7 @@ mod ephemeral_project_tests {
     use super::{infer_project, is_ephemeral_workspace_dir};
     #[test]
     fn ephemeral_scratch_dirs_never_infer_project() {
-        for p in ["/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/Users/you/.t3/scratch/2026-11-24-fetch-abc", "/Users/you/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-2026-11-11", "/private/tmp/claude-501/x/scratchpad/cxprobe", "/Users/you/Documents/Codex/2026-11-24/task-1", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
+        for p in ["scratch", "SCRATCH", "general", "General", "_general", "/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/Users/you/.t3/scratch/2026-11-24-fetch-abc", "/Users/you/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-2026-11-11", "/private/tmp/claude-501/x/scratchpad/cxprobe", "/Users/you/Documents/Codex/2026-11-24/task-1", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
             assert!(is_ephemeral_workspace_dir(p) && infer_project(p).is_empty(), "expected ephemeral: {p}");
         }
         assert_eq!((infer_project("/Users/you/my-app"), infer_project("/tmp/demo-app")), ("my-app".into(), "demo-app".into()));

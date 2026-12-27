@@ -917,7 +917,7 @@ struct TaskOutcomeWorkspaceView: View {
     @ViewBuilder private func outcomeEmbed(html: String, path: String, version: Int64, loading: Binding<Bool>) -> some View {
         if !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             TaskDashboard(id: item.id, version: version, customPath: path, loading: loading)
-                .frame(minHeight: 360, idealHeight: 460).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
+                .frame(minHeight: 380, idealHeight: 500).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line))
         }
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
@@ -1152,8 +1152,6 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
                             }.buttonStyle(HandPlain()).handCursor()
                         }
-                        let barTask: TaskItem = { var c = item; c.hasView = false; return c }()
-                        InteractiveDeliverablesBar(task: barTask, outcomeText: bodyText, projectSlug: taskProjectSlug, baseDir: taskBaseDir, s: s)
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }

@@ -144,10 +144,6 @@ extension IdeStore {
             return activeSlug.flatMap { resolvedProjectBaseDir(slug: $0) }
         }()
         guard let parsed = FileViewerTarget.parse(raw, baseDir: effBaseDir, projectSlug: activeSlug) else { return false }
-        if parsed.kind == .image {
-            ImageLightboxPanel.shared.openSource(parsed.isServerApiFile ? parsed.path : parsed.raw)
-            return true
-        }
         rightPanelOpen = true
         rightPanelTab = .files
         rightPanelShowFilesList = false
@@ -235,6 +231,298 @@ extension IdeStore {
     }
 }
 
+struct ProjectChangeItem: Identifiable, Equatable {
+    var id: String { path }
+    let path: String
+    let status: String
+    let added: Int
+    let removed: Int
+    let modifiedMs: Int64
+    let isGit: Bool
+
+    var name: String { (path as NSString).lastPathComponent }
+}
+
+struct RightPanelResizeHandle: View {
+    @ObservedObject var s: IdeStore
+    @State private var dragStartWidth: CGFloat? = nil
+    @State private var hovering = false
+
+    var body: some View {
+        Rectangle()
+            .fill(hovering || dragStartWidth != nil ? Ink.honey.opacity(0.6) : Ink.line)
+            .frame(width: hovering || dragStartWidth != nil ? 2 : 1)
+            .frame(width: 6)
+            .contentShape(Rectangle())
+            .onHover { on in
+                if on && !hovering { hovering = true; NSCursor.resizeLeftRight.push() }
+                else if !on && hovering { hovering = false; NSCursor.pop() }
+            }
+            .onDisappear { if hovering { NSCursor.pop(); hovering = false } }
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { val in
+                        if dragStartWidth == nil { dragStartWidth = s.rightPanelWidth }
+                        let base = dragStartWidth ?? s.rightPanelWidth
+                        let next = min(max(base - val.translation.width, 320), 860)
+                        s.rightPanelWidth = next
+                    }
+                    .onEnded { _ in
+                        dragStartWidth = nil
+                        UserDefaults.standard.set(Double(s.rightPanelWidth), forKey: "hive.rightPanelWidth")
+                    }
+            )
+            .help("Drag to resize right panel")
+    }
+}
+
+private struct RightPanelEscapeModifier: ViewModifier {
+    @ObservedObject var s: IdeStore
+    let blocked: Bool
+    @State private var monitor: Any? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard monitor == nil else { return }
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+                    guard ev.keyCode == 53 else { return ev }
+                    guard !blocked, s.rightPanelOpen, s.rightPanelFullscreen else { return ev }
+                    guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return ev }
+                    Task { @MainActor in s.rightPanelFullscreen = false }
+                    return nil
+                }
+            }
+            .onDisappear {
+                if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+            }
+    }
+}
+
+extension View {
+    func rightPanelEscapeHandler(s: IdeStore, blocked: Bool) -> some View {
+        modifier(RightPanelEscapeModifier(s: s, blocked: blocked))
+    }
+}
+
+struct ProjectChangesPane: View {
+    @ObservedObject var s: IdeStore
+    let projectSlug: String
+    let localBaseDir: String?
+    let onQuote: (String) -> Void
+
+    @State private var loading = false
+    @State private var isGit = false
+    @State private var branch = ""
+    @State private var files: [ProjectChangeItem] = []
+    @State private var selectedFile: ProjectChangeItem? = nil
+    @State private var diffText = ""
+    @State private var loadingDiff = false
+    @State private var loadError = ""
+    @State private var loadedSlug = ""
+    @State private var showLineQuotes = false
+
+    private var diffLines: [(lineNum: Int, text: String)] {
+        guard !diffText.isEmpty else { return [] }
+        var out: [(Int, String)] = []
+        var cur = 0
+        let hre = try? NSRegularExpression(pattern: #"^@@ -\d+(?:,\d+)? \+(\d+)"#)
+        for raw in diffText.components(separatedBy: "\n") {
+            if let hre, let m = hre.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
+               m.range(at: 1).location != NSNotFound,
+               let n = Int((raw as NSString).substring(with: m.range(at: 1))) {
+                cur = n
+                continue
+            }
+            if raw.hasPrefix("diff ") || raw.hasPrefix("index ") || raw.hasPrefix("---") || raw.hasPrefix("+++") { continue }
+            if raw.hasPrefix("+") {
+                out.append((max(1, cur), String(raw.dropFirst())))
+                cur += 1
+            } else if raw.hasPrefix("-") {
+                out.append((max(1, cur), String(raw.dropFirst())))
+            } else if raw.hasPrefix(" ") {
+                cur += 1
+            }
+        }
+        return Array(out.prefix(80))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let sel = selectedFile {
+                    Button { selectedFile = nil; diffText = ""; showLineQuotes = false } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
+                            Text("Changes").font(Ink.metaFont(.medium))
+                        }.foregroundStyle(Ink.muted)
+                    }.buttonStyle(HandPlain()).handCursor()
+                    Text(sel.name).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    if !diffLines.isEmpty {
+                        Button(showLineQuotes ? "Hide lines" : "Quote line") { showLineQuotes.toggle() }
+                            .buttonStyle(HandPlain()).handCursor()
+                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                    }
+                    Button("Quote file") { onQuote("> `\(sel.path)`") }
+                        .buttonStyle(HandPlain()).handCursor()
+                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
+                } else {
+                    Text(isGit ? (branch.isEmpty ? "Changes" : "Changes (\(branch))") : "Recent files")
+                        .font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !projectSlug.isEmpty {
+                        Button { loadChanges(force: true) } label: {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted)
+                                .frame(width: 24, height: 24)
+                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        }.buttonStyle(HandPlain()).handCursor().help("Refresh changes")
+                    }
+                }
+            }
+            .padding(.horizontal, 12).frame(height: 40)
+            .background(Ink.card)
+            Hair()
+            if let sel = selectedFile {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if loadingDiff {
+                            HStack(spacing: 8) { Spinner(); Text("Loading diff…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(12)
+                        } else if showLineQuotes && !diffLines.isEmpty {
+                            Card {
+                                ForEach(Array(diffLines.enumerated()), id: \.offset) { idx, row in
+                                    if idx > 0 { Hair() }
+                                    Button {
+                                        let snip = row.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)
+                                        onQuote("> `\(sel.path):\(row.lineNum)` \(snip)")
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Text("\(row.lineNum)").font(mono(11).monospacedDigit()).foregroundStyle(Ink.faint).frame(width: 34, alignment: .trailing)
+                                            Text(row.text.trimmingCharacters(in: .whitespacesAndNewlines)).font(mono(11.5)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                            Text("Quote").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                        }.padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor()
+                                }
+                            }
+                        } else if diffText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("No diff available for \(sel.path).").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(12)
+                        } else {
+                            DiffOutcomeView(diff: diffText)
+                        }
+                    }.padding(12)
+                }.scrollIndicators(.never)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if projectSlug.isEmpty {
+                            Text("Open a project to inspect modified files.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                        } else if loading && files.isEmpty {
+                            HStack(spacing: 8) { Spinner(); Text("Checking changes…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(14)
+                        } else if !loadError.isEmpty && files.isEmpty {
+                            Text(loadError).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                        } else if files.isEmpty {
+                            Text(isGit ? "Working tree clean." : "No recent file changes found.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                        } else {
+                            Card {
+                                ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
+                                    if idx > 0 { Hair() }
+                                    Button {
+                                        if item.isGit { loadDiff(for: item) }
+                                        else { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "doc.text").font(.system(size: 12)).foregroundStyle(Ink.muted).frame(width: 14)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                                                if item.path != item.name {
+                                                    Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
+                                                }
+                                            }.frame(maxWidth: .infinity, alignment: .leading)
+                                            if item.isGit {
+                                                HStack(spacing: 4) {
+                                                    if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
+                                                    if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
+                                                    if item.added == 0 && item.removed == 0 {
+                                                        Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                                    }
+                                                }.fixedSize()
+                                            } else if item.modifiedMs > 0 {
+                                                Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                                            }
+                                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                        }.padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
+                                    }.buttonStyle(HandPlain()).handCursor().help(item.path)
+                                }
+                            }
+                        }
+                    }.padding(12)
+                }.scrollIndicators(.never)
+            }
+        }
+        .onAppear { loadChanges(force: false) }
+        .onChange(of: projectSlug) { _, _ in
+            selectedFile = nil; diffText = ""; files = []; loadedSlug = ""; showLineQuotes = false
+            loadChanges(force: true)
+        }
+    }
+
+    private func loadChanges(force: Bool) {
+        let slug = projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !slug.isEmpty else { files = []; isGit = false; branch = ""; return }
+        if !force && loadedSlug == slug && !files.isEmpty { return }
+        loadedSlug = slug
+        loading = true
+        loadError = ""
+        let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+        Task {
+            defer { if loadedSlug == slug { loading = false } }
+            guard let res = await s.api("GET", "/api/projects/\(enc)/changes", timeout: 12, idempotent: true, silent: true) as? [String: Any] else {
+                loadError = "Changes view unavailable right now."
+                return
+            }
+            guard loadedSlug == slug else { return }
+            let gitFlag = (res["is_git"] as? Bool) ?? false
+            isGit = gitFlag
+            branch = res["branch"] as? String ?? ""
+            let arr = res["files"] as? [[String: Any]] ?? []
+            files = arr.compactMap { d in
+                let p = (d["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !p.isEmpty else { return nil }
+                return ProjectChangeItem(
+                    path: p,
+                    status: d["status"] as? String ?? "modified",
+                    added: (d["added"] as? NSNumber)?.intValue ?? 0,
+                    removed: (d["removed"] as? NSNumber)?.intValue ?? 0,
+                    modifiedMs: (d["modified_ms"] as? NSNumber)?.int64Value ?? 0,
+                    isGit: gitFlag
+                )
+            }
+        }
+    }
+
+    private func loadDiff(for item: ProjectChangeItem) {
+        let slug = projectSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !slug.isEmpty else { return }
+        selectedFile = item
+        diffText = ""
+        showLineQuotes = false
+        loadingDiff = true
+        let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+        var comps = URLComponents()
+        comps.queryItems = [URLQueryItem(name: "file", value: item.path)]
+        let q = comps.percentEncodedQuery ?? ""
+        Task {
+            defer { loadingDiff = false }
+            guard let res = await s.api("GET", "/api/projects/\(enc)/changes?\(q)", timeout: 15, idempotent: true, silent: true) as? [String: Any] else { return }
+            if selectedFile?.path == item.path { diffText = res["diff"] as? String ?? "" }
+        }
+    }
+}
+
 struct CalmRailRightPanel: View {
     @ObservedObject var s: IdeStore
     let projectSlug: String
@@ -243,12 +531,15 @@ struct CalmRailRightPanel: View {
     let sessionTasks: [TaskItem]
     let sortedSubs: [SubagentItem]
     let onPickElement: (WorkspaceElementRef) -> Void
+    var onQuote: ((String) -> Void)? = nil
     let onClose: () -> Void
 
     @State private var openedSubSteps: Set<Int> = []
     @State private var fileFilter = ""
     @State private var expandedFolders: Set<String> = []
     @State private var initializedTreeSlug = ""
+    @State private var subReplyDraft = ""
+    @State private var sendingSubReply = false
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
@@ -305,12 +596,34 @@ struct CalmRailRightPanel: View {
                 subagentsBody
             case .files:
                 filesBody
+            case .changes:
+                ProjectChangesPane(
+                    s: s,
+                    projectSlug: projectSlug,
+                    localBaseDir: localBaseDir,
+                    onQuote: { snippet in
+                        if let onQuote { onQuote(snippet) }
+                        else {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(snippet, forType: .string)
+                            s.flash("Copied quote")
+                        }
+                    }
+                )
             case .browser:
                 ProjectBrowserPanel(
                     s: s,
                     projectSlug: projectSlug,
                     sessionTasks: sessionTasks,
-                    onPickElement: onPickElement
+                    onPickElement: onPickElement,
+                    onSendConsoleErrors: { snippet in
+                        if let onQuote { onQuote(snippet) }
+                        else {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(snippet, forType: .string)
+                            s.flash("Copied console errors")
+                        }
+                    }
                 )
             }
         }
@@ -342,11 +655,24 @@ struct CalmRailRightPanel: View {
                     s.rightPanelTab = .files
                     if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
                 }
+                panelTab("Changes", on: s.rightPanelTab == .changes) {
+                    s.rightPanelTab = .changes
+                }
                 panelTab("Browser", on: s.rightPanelTab == .browser) {
                     s.rightPanelTab = .browser
                 }
             }.padding(3).background(Ink.card, in: Capsule())
             Spacer(minLength: 4)
+            Button { s.rightPanelFullscreen.toggle() } label: {
+                Image(systemName: s.rightPanelFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(s.rightPanelFullscreen ? Ink.honey : Ink.muted)
+                    .frame(width: 26, height: 26)
+                    .background(s.rightPanelFullscreen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(s.rightPanelFullscreen ? Ink.honey.opacity(0.45) : Ink.line))
+            }
+            .buttonStyle(HandPlain()).handCursor()
+            .help(s.rightPanelFullscreen ? "Exit full screen" : "Expand panel to full screen")
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
@@ -422,6 +748,24 @@ struct CalmRailRightPanel: View {
                 .background(Ink.bg)
                 Hair()
                 SubagentHistoryBody(sub: sub, s: s, opened: $openedSubSteps)
+                if sub.taskId > 0 {
+                    Hair()
+                    HStack(spacing: 6) {
+                        TextField("Reply to subagent…", text: $subReplyDraft)
+                            .textFieldStyle(.plain)
+                            .font(Ink.metaFont)
+                            .foregroundStyle(Ink.text)
+                            .onSubmit { sendSubagentReply(taskId: sub.taskId) }
+                            .padding(.horizontal, 8).frame(height: 28)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        Button(sendingSubReply ? "Sending…" : "Send reply") { sendSubagentReply(taskId: sub.taskId) }
+                            .buttonStyle(Pill(primary: true))
+                            .disabled(sendingSubReply || subReplyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(Ink.card)
+                }
             }
         } else {
             ScrollView {
@@ -542,6 +886,18 @@ struct CalmRailRightPanel: View {
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
+    private func sendSubagentReply(taskId: Int) {
+        let msg = subReplyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard taskId > 0, !msg.isEmpty, !sendingSubReply else { return }
+        sendingSubReply = true
+        s.replyToSubagent(taskId: taskId, text: msg) { ok in
+            Task { @MainActor in
+                sendingSubReply = false
+                if ok { subReplyDraft = "" }
+            }
+        }
+    }
+
     @ViewBuilder private var filesBody: some View {
         if s.rightPanelFileModel.target != nil && !s.rightPanelShowFilesList {
             FileViewerContentView(
@@ -563,7 +919,8 @@ struct CalmRailRightPanel: View {
                 onShowFilesList: {
                     s.rightPanelShowFilesList = true
                     if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
-                }
+                },
+                onQuote: onQuote
             )
         } else {
             VStack(spacing: 0) {

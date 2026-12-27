@@ -9,7 +9,7 @@ use std::path::Path;
 #[allow(unused_imports)]
 use std::process::Command;
 
-fn rule_when_obj(r: &Value) -> Option<serde_json::Map<String, Value>> {
+pub(super) fn rule_when_obj(r: &Value) -> Option<serde_json::Map<String, Value>> {
     let raw = r["when_json"].as_str().unwrap_or("").trim();
     let w = if !raw.is_empty() { serde_json::from_str::<Value>(raw).unwrap_or(Value::Null) } else { r["when"].clone() };
     w.as_object().cloned()
@@ -141,7 +141,7 @@ fn keyword_matches(prompt_low: &str, kw: &str) -> bool {
     prompt_low.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').any(|w| w == k || (k.len() >= 5 && w.starts_with(&k)))
 }
 
-fn is_jit_when(obj: &serde_json::Map<String, Value>) -> bool {
+pub(super) fn is_jit_when(obj: &serde_json::Map<String, Value>) -> bool {
     let non_star = |k: &str| obj.get(k).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty() && v.trim() != "*");
     if non_star("path_glob") || non_star("tool_glob") || non_star("cmd_prefix") || non_star("domain") {
         return true;
@@ -156,7 +156,7 @@ pub fn is_jit_rule(r: &Value) -> bool {
     rule_when_obj(r).as_ref().is_some_and(is_jit_when)
 }
 
-fn when_obj_matches(obj: &serde_json::Map<String, Value>, event: &str, target_path: &str, prompt_low: &str) -> bool {
+pub(super) fn when_obj_matches(obj: &serde_json::Map<String, Value>, event: &str, target_path: &str, prompt_low: &str) -> bool {
     if obj.get("workspace_only").and_then(Value::as_bool) == Some(true) && target_path.trim().is_empty() {
         return false;
     }
@@ -263,7 +263,7 @@ pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low
     if !explicit && prompt_low.is_empty() && tool_name.is_empty() && !has_ext { return true; }
     let tl = tool_name.to_ascii_lowercase();
     match cat {
-        "ui" => is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
+        "ui" => (prompt_low.is_empty() && tool_name.is_empty() && !target_path.trim().is_empty() && !has_ext) || is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
         "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "codex", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
         "video" => [".mp4", ".mov", ".wav", ".mp3"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "demo", "beat", "swoosh", "downbeat", "audio", "music", "ffmpeg", "timeline", "clip"].iter().any(|k| prompt_low.contains(k)),
         "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com", "ghostwrit"].iter().any(|k| prompt_low.contains(k)),
@@ -314,12 +314,12 @@ pub fn infer_enforcement_mode(text: &str, raw_mode: &str) -> &'static str {
 pub fn is_negative_guardrail(r: &Value) -> bool {
     infer_enforcement_mode(r["text"].as_str().unwrap_or(""), r["enforcement_mode"].as_str().unwrap_or("")) == "negative_guardrail"
 }
-fn content_words(s: &str) -> Vec<String> {
+pub(super) fn content_words(s: &str) -> Vec<String> {
     const STOP: &[&str] = &["the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one", "our", "out", "has", "his", "how", "its", "may", "now", "use", "way", "who", "any", "with", "that", "this", "from", "they", "will", "have", "been", "into", "your", "some", "them", "than", "then", "only", "also", "just", "like", "about", "through", "should", "would", "could"];
     let mut ws: Vec<String> = words_of(s).into_iter().filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str())).collect();
     ws.sort(); ws.dedup(); ws
 }
-fn word_stem_eq(a: &str, b: &str) -> bool {
+pub(super) fn word_stem_eq(a: &str, b: &str) -> bool {
     a == b || { let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) }; s.len() >= 4 && l.len() <= s.len() + 3 && l.starts_with(s) }
 }
 fn score_docs(docs: &[(&Value, Vec<String>)], pwords: &[String]) -> (Vec<f64>, f64) {
@@ -343,7 +343,7 @@ pub fn workspace_pins<'a>(rows: &'a [Value], target_path: &str, event: &str, pro
     }).collect()
 }
 
-fn consequence_weight_low(low: &str, raw_mode: &str) -> f64 {
+pub(super) fn consequence_weight_low(low: &str, raw_mode: &str) -> f64 {
     let is_neg = match raw_mode.trim() {
         "negative_guardrail" => true,
         "active_guidance" => false,
@@ -354,111 +354,38 @@ fn consequence_weight_low(low: &str, raw_mode: &str) -> f64 {
 }
 
 pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prompt: &str, full: bool, max_chars: usize) -> (String, Vec<i64>) {
-    let prompt_low = prompt.to_ascii_lowercase();
-    let mut jit_hidden = 0usize;
-    let mut prose_vec: Vec<(&Value, Option<serde_json::Map<String, Value>>)> = Vec::with_capacity(rows.len());
-    for r in rows {
-        let no_exec = (r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty))
-            && r["check_cmd"].as_str().unwrap_or("").trim().is_empty();
-        if !no_exec { continue; }
+    if full { let m = compiler::compile_taste_manifesto(rows, event, target_path, prompt, max_chars); return (m.text, m.rule_ids); }
+    let (prompt_low, rid) = (prompt.to_ascii_lowercase(), |r: &Value| r["id"].as_i64().unwrap_or(0));
+    let (pwords, fmt) = (content_words(&prompt_low), |r: &Value| { let sc = r["scope"].as_str().unwrap_or("").trim(); if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) } });
+    let docs: Vec<(&Value, bool, Vec<String>)> = rows.iter().filter_map(|r| {
+        if !((r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty)) && r["check_cmd"].as_str().unwrap_or("").trim().is_empty()) || r["noisy"] == true { return None; }
         let w = rule_when_obj(r);
-        if w.as_ref().is_some_and(is_jit_when) { jit_hidden += 1; continue; }
-        if r["noisy"] != true { prose_vec.push((r, w)); }
-    }
-    let fmt = |r: &Value| { let sc = r["scope"].as_str().unwrap_or("").trim(); if sc.is_empty() { format!("- R{} {}", r["id"], r["text"].as_str().unwrap_or("")) } else { format!("- R{} [{sc}] {}", r["id"], r["text"].as_str().unwrap_or("")) } };
-    let rid = |r: &Value| r["id"].as_i64().unwrap_or(0);
-    let pwords = content_words(&prompt_low);
-    let scope_weight = |sc: &str| match sc.trim().split(':').next().unwrap_or("") { "site" | "app" => 1.6, "folder" | "project" => 1.3, "node" => 1.0, _ => 0.45 };
-    if !full {
-        let docs: Vec<(&Value, bool, Vec<String>)> = prose_vec.into_iter()
-            .filter(|(_, w)| w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)))
-            .map(|(r, w)| {
-                let has_kw = w.as_ref().and_then(|o| o.get("keywords").and_then(Value::as_array)).is_some_and(|a| !a.is_empty());
-                (r, has_kw, content_words(&format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or(""))))
-            }).collect();
-        let score_in: Vec<(&Value, Vec<String>)> = docs.iter().map(|(r, _, ws)| (*r, ws.clone())).collect();
-        let (p_idfs, cm) = score_docs(&score_in, &pwords);
-        let mut hits: Vec<(i64, i64, &Value)> = Vec::new();
-        for (r, has_kw, rws) in &docs {
-            if *has_kw { hits.push((10_000, rid(r), *r)); continue; }
-            let (mut score, mut m_cnt) = (0.0f64, 0usize);
-            for (pw, idf_v) in pwords.iter().zip(p_idfs.iter()) { if rws.iter().any(|rw| word_stem_eq(rw, pw)) { score += *idf_v; m_cnt += 1; } }
-            let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
-            let (rel, cw) = (((score / cm).min(1.0) * (score / (score + 4.5))).sqrt(), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
-            let cat = rule_category(r, &low);
-            let cat_neg_hit = !cat.is_empty() && cw >= 1.4 && category_matches(cat, true, target_path, &prompt_low, "");
-            if (m_cnt >= 2 && rel >= 0.38) || (cw >= 1.4 && ((m_cnt >= 2 && rel >= 0.25) || (m_cnt >= 1 && rel >= 0.10))) || cat_neg_hit {
-                let eff_rel = if cat_neg_hit { rel.max(0.42) } else { rel };
-                hits.push((((eff_rel * (1.0 + 0.45 * cw)) * 1000.0) as i64, rid(r), *r));
-            }
-        }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let (cap, mut lines, mut ids, mut used) = (max_chars.min(2000), Vec::new(), Vec::new(), 0usize);
-        for (_, id, r) in hits.into_iter().take(6) {
-            let line = fmt(r);
-            if used + line.len() + 1 > cap && !lines.is_empty() { break; }
-            used += line.len() + 1; if id > 0 { ids.push(id); } lines.push(line);
-        }
-        return (lines.join("\n"), ids);
-    }
-    let (has_folder, mut pins, mut standing) = (!target_path.trim().is_empty(), Vec::new(), Vec::with_capacity(prose_vec.len()));
-    for (r, w) in prose_vec {
-        let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
-        let explicit = w.as_ref().and_then(|o| o.get("category")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
-        if !category_matches(rule_category(r, &low), explicit, target_path, &prompt_low, "") { jit_hidden += 1; continue; }
-        if has_folder && w.as_ref().is_some_and(|o| o.get("pin_workspace") == Some(&Value::Bool(true))) {
-            if w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)) { pins.push(r); }
-        } else if w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)) { standing.push((r, low)); }
-    }
-    let rel_scores: Vec<f64> = if pwords.is_empty() {
-        vec![0.0; standing.len()]
-    } else {
-        let n = (standing.len().max(4)) as f64;
-        let has_word = |hay: &str, sc: &str, pw: &str| -> bool {
-            let stem = match pw.char_indices().nth(4) { Some((i, _)) => &pw[..i], None => pw };
-            if !hay.contains(stem) && !sc.contains(stem) { return false; }
-            hay.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                .chain(sc.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
-                .any(|w| !w.is_empty() && word_stem_eq(w, pw))
-        };
-        let p_idfs: Vec<f64> = pwords.iter().map(|pw| {
-            let df = standing.iter().filter(|(r, low)| has_word(low, r["scope"].as_str().unwrap_or(""), pw)).count() as f64;
-            (1.0 + (n - df + 0.5).max(0.5) / (df + 0.5)).ln()
-        }).collect();
-        standing.iter().map(|(r, low)| {
-            let sc = r["scope"].as_str().unwrap_or("");
-            let score: f64 = pwords.iter().zip(p_idfs.iter()).filter(|(pw, _)| has_word(low, sc, pw)).map(|(_, v)| *v).sum();
-            if score <= 0.0 { 0.0 } else { score / (score + 3.0) }
-        }).collect()
-    };
-    let mut scored: Vec<(i64, i64, &Value)> = standing.into_iter().zip(rel_scores).filter_map(|((r, low), rel)| {
-        let id = rid(r);
-        let sc_str = r["scope"].as_str().unwrap_or("").trim();
-        let exps = r["exposures"].as_f64().unwrap_or(0.0).max(r["hits"].as_f64().unwrap_or(0.0));
-        let acks = r["acks"].as_f64().unwrap_or(0.0);
-        let ov = r["overrides"].as_f64().unwrap_or(0.0);
-        let util = ((acks + 1.0) / (exps + 5.0)).clamp(0.12, 1.0) * (1.0 - (ov * 0.35).min(0.8));
-        let cw = consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or(""));
-        if sc_str.is_empty() && cw < 1.4 && exps >= 15.0 && acks <= 0.0 && rel < 0.32 { return None; }
-        let s = scope_weight(sc_str) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9;
-        Some((((s * 1000.0) as i64), id, r))
+        if w.as_ref().is_some_and(is_jit_when) || !w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)) { return None; }
+        let has_kw = w.as_ref().and_then(|o| o.get("keywords").and_then(Value::as_array)).is_some_and(|a| !a.is_empty());
+        Some((r, has_kw, content_words(&format!("{} {}", r["scope"].as_str().unwrap_or(""), r["text"].as_str().unwrap_or("")))))
     }).collect();
-    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let (mut lines, mut ids, mut omitted, mut used) = (Vec::new(), Vec::new(), jit_hidden, 0usize);
-    let cap = max_chars.max(200);
-    for r in pins.into_iter().take(6) {
-        let line = fmt(r);
-        if used + line.len() + 1 > cap && !lines.is_empty() { omitted += 1; continue; }
-        used += line.len() + 1;
-        if rid(r) > 0 { ids.push(rid(r)); }
-        lines.push(line);
+    let score_in: Vec<(&Value, Vec<String>)> = docs.iter().map(|(r, _, ws)| (*r, ws.clone())).collect();
+    let ((p_idfs, cm), mut hits) = (score_docs(&score_in, &pwords), Vec::<(i64, i64, &Value, Vec<String>)>::new());
+    for (r, has_kw, rws) in docs {
+        if has_kw { hits.push((10_000, rid(r), r, rws)); continue; }
+        let (mut score, mut m_cnt) = (0.0f64, 0usize);
+        for (pw, idf_v) in pwords.iter().zip(&p_idfs) { if rws.iter().any(|rw| word_stem_eq(rw, pw)) { score += *idf_v; m_cnt += 1; } }
+        let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
+        let (rel, cw) = (((score / cm).min(1.0) * (score / (score + 4.5))).sqrt(), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
+        let cat = rule_category(r, &low);
+        let cat_neg = !cat.is_empty() && cw >= 1.4 && category_matches(cat, true, target_path, &prompt_low, "");
+        if (m_cnt >= 2 && rel >= 0.38) || (cw >= 1.4 && ((m_cnt >= 2 && rel >= 0.25) || (m_cnt >= 1 && rel >= 0.10))) || cat_neg {
+            hits.push(((((if cat_neg { rel.max(0.42) } else { rel }) * (1.0 + 0.45 * cw)) * 1000.0) as i64, rid(r), r, rws));
+        }
     }
-    for (_, id, r) in scored {
-        let line = fmt(r);
-        if used + line.len() + 1 > cap && !lines.is_empty() { omitted += 1; continue; }
-        used += line.len() + 1; if id > 0 { ids.push(id); } lines.push(line);
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let (kept_idx, _) = compiler::deduplicate_prose_indices(&hits.iter().map(|(_, _, r, ws)| (*r, ws.clone())).collect::<Vec<_>>());
+    let (cap, mut lines, mut ids, mut used) = (max_chars.min(2000), Vec::new(), Vec::new(), 0usize);
+    for idx in kept_idx.into_iter().take(6) {
+        let (_, id, r, _) = &hits[idx]; let line = fmt(r);
+        if used + line.len() + 1 > cap && !lines.is_empty() { break; }
+        used += line.len() + 1; if *id > 0 { ids.push(*id); } lines.push(line);
     }
-    if omitted > 0 { lines.push(format!("(+{omitted} JIT/extra rules fire on matching files/tools or via get_rules)")); }
     (lines.join("\n"), ids)
 }
 
@@ -466,8 +393,10 @@ pub fn select_context_rules(rows: &[Value], event: &str, target_path: &str, prom
 mod guards;
 mod bloat;
 mod outbound;
+pub mod compiler;
 pub mod verifiers;
 pub use bloat::*;
+pub use compiler::*;
 pub use guards::*;
 pub use outbound::*;
 

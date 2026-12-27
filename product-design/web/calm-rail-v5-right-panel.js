@@ -1,4 +1,4 @@
-// Unified right-side inspector panel for Hive Web/Mobile: Subagents, Files/Docs, and Machine Browser.
+// Unified right-side inspector panel for Hive Web/Mobile: Subagents, Files/Docs, Changes, and Browser.
 import { cleanLabel, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, matchSubagentRef, statusIconHtml, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
 
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
@@ -76,16 +76,30 @@ const ico = (b, sz = 14, sw = 1.7) => `<svg width="${sz}" height="${sz}" viewBox
 const CHEV = ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8);
 const RP_IC = {
   close: ico('<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>', 14, 1.8),
+  expand: ico('<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>', 13, 1.8),
+  collapse: ico('<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>', 13, 1.8),
   back: ico('<polyline points="15 18 9 12 15 6"/>', 14, 1.8),
   fwd: ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8),
   reload: ico('<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>', 13, 1.8),
   bookmark: ico('<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>', 13, 1.8),
   crosshair: ico('<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>', 14, 1.8),
+  ext: ico('<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>', 13, 1.8),
+  search: ico('<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 13, 1.8),
+  alert: ico('<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>', 12, 1.8),
   file: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>', 14, 1.6),
   md: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>', 14, 1.6),
   folder: ico('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', 14, 1.6),
   chevRight: ico('<polyline points="9 18 15 12 9 6"/>', 13, 1.8),
   chevDown: ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8),
+};
+
+const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth';
+const clampRpWidth = w => Math.min(RP_MAX_W, Math.max(RP_MIN_W, Math.round(Number(w) || RP_DEFAULT_W)));
+const readStoredRpWidth = () => {
+  try {
+    const v = Number(globalThis.localStorage?.getItem?.(RP_W_KEY));
+    return Number.isFinite(v) && v >= RP_MIN_W && v <= RP_MAX_W ? Math.round(v) : RP_DEFAULT_W;
+  } catch { return RP_DEFAULT_W; }
 };
 
 const agoShort = (now, at) => {
@@ -102,6 +116,37 @@ const fmtBytes = n => {
 };
 
 const isMarkdownPath = p => /\.(?:md|markdown|mdx)$/i.test(String(p || ''));
+const MENTION_EXTS = new Set([
+  'md', 'markdown', 'mdx', 'txt', 'pdf', 'html', 'htm', 'sh', 'bash', 'zsh',
+  'rs', 'swift', 'py', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'svelte',
+  'json', 'toml', 'yaml', 'yml', 'css', 'scss', 'sql', 'c', 'h', 'cpp', 'go',
+  'java', 'kt', 'csv', 'tsv', 'xml', 'png', 'jpg', 'jpeg', 'webp', 'svg',
+  'mp4', 'm4v', 'mov', 'webm', 'ogv', 'mp3', 'm4a', 'wav', 'ogg', 'flac', 'aac',
+]);
+const MENTION_RE = /(?<![A-Za-z0-9_@:/])((?:\.\/|\.\.\/|~\/|\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.([A-Za-z0-9]{1,8}))(?![A-Za-z0-9_/])/g;
+
+export function extractSessionMentionedFiles(tasks = []) {
+  const seen = new Set(), out = [];
+  for (const t of (Array.isArray(tasks) ? tasks.slice(0, 30) : [])) {
+    const blob = [t?.outcome, t?.progress, t?.quote].filter(Boolean).join('\n');
+    if (!blob) continue;
+    MENTION_RE.lastIndex = 0;
+    let m;
+    while ((m = MENTION_RE.exec(blob))) {
+      const p = m[1].replace(/^\.\//, ''), ext = m[2].toLowerCase();
+      if (!MENTION_EXTS.has(ext)) continue;
+      if (/^v?\d+(?:\.\d+)+$/i.test(p)) continue;
+      const before = blob.slice(Math.max(0, m.index - 16), m.index).toLowerCase();
+      if (before.includes('://') || before.includes('www.') || before.includes('@')) continue;
+      const key = p.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ path: p, relPath: p, name: p.split(/[\\/]/).pop() || p, size: 0 });
+      }
+    }
+  }
+  return out.sort((a, b) => (isMarkdownPath(a.name) ? 0 : 1) - (isMarkdownPath(b.name) ? 0 : 1) || a.path.localeCompare(b.path)).slice(0, 24);
+}
 
 export function normalizeBrowserUrl(raw) {
   const s = String(raw || '').trim();
@@ -110,43 +155,6 @@ export function normalizeBrowserUrl(raw) {
   if (/^https?:\/\//i.test(s)) return s;
   if (/^(?:localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+)(?::\d+)?(?:\/|$)/i.test(s)) return `http://${s}`;
   return `https://${s}`;
-}
-
-export function extractInteractiveDeliverables(task, outcomeText = '') {
-  const out = [], seen = new Set(), text = String(outcomeText || '');
-  const appRe = /(?<![A-Za-z0-9_@:/-])(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})(?![A-Za-z0-9_/-])/gi;
-  let m;
-  while ((m = appRe.exec(text))) {
-    const slug = m[1].replace(/\.+$/, '');
-    const target = `/app/${slug}`;
-    if (slug && !seen.has(target.toLowerCase())) {
-      seen.add(target.toLowerCase());
-      out.push({ kind: 'app', label: `Open /app/${slug}`, target, externalUrl: target });
-    }
-  }
-  const htmlRe = /(?<![A-Za-z0-9_@/.:-])((?:~\/|\.\.?\/|\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.html?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/gi;
-  while ((m = htmlRe.exec(text))) {
-    const p = m[1].replace(/^\.\//, '');
-    if (p && !seen.has('file:' + p.toLowerCase())) {
-      seen.add('file:' + p.toLowerCase());
-      const name = p.split('/').pop() || p;
-      out.push({ kind: 'html_file', label: `View ${name}`, target: p, externalUrl: '' });
-    }
-  }
-  return out.slice(0, 4);
-}
-
-export function renderInteractiveDeliverablesHtml(task, outcomeText, esc) {
-  const items = extractInteractiveDeliverables(task, outcomeText);
-  if (!items.length) return '';
-  const btns = items.map(it => {
-    const openBtn = it.kind === 'html_file'
-      ? `<button type="button" class="v5-qbtn" data-v5-open-file="${esc(it.target)}" style="border-color:rgba(91,155,248,.45);background:rgba(19,32,54,.65);color:var(--fg)">${esc(it.label)}</button>`
-      : `<button type="button" class="v5-qbtn" data-v5-browser-open-url="${esc(it.target)}" style="border-color:rgba(91,155,248,.45);background:rgba(19,32,54,.65);color:var(--fg)">${esc(it.label)}</button>`;
-    const pop = it.externalUrl ? `<a class="v5-qbtn" href="${esc(it.externalUrl)}" target="_blank" rel="noopener" title="Open in new tab" style="padding:0 7px">↗</a>` : '';
-    return `<span style="display:inline-flex;gap:3px;align-items:center">${openBtn}${pop}</span>`;
-  }).join('');
-  return `<div class="v5-acts v5-deliv-bar" style="margin:6px 0 10px;gap:8px">${btns}</div>`;
 }
 
 export function sortProjectFiles(rawList = []) {
@@ -320,16 +328,37 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
   return `${bulkBar}<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
 
-function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
+function renderCodeLinesHtml(text, cleanPath, findQuery, esc) {
+  const lines = String(text || '').split('\n');
+  const q = String(findQuery || '').trim().toLowerCase();
+  const capped = lines.slice(0, 1200);
+  const rows = capped.map((line, idx) => {
+    const ln = idx + 1;
+    const hit = q && line.toLowerCase().includes(q);
+    const snip = line.trim().slice(0, 140);
+    return `<div class="v5-code-line${hit ? ' is-match' : ''}"><span class="v5-code-ln">${ln}</span><code class="v5-code-txt">${esc(line || ' ')}</code><button type="button" class="v5-line-quote" data-v5-quote-path="${esc(cleanPath)}" data-v5-quote-line="${ln}" data-v5-quote-text="${esc(snip)}" title="Quote line into composer">Quote</button></div>`;
+  }).join('');
+  const tail = lines.length > capped.length ? `<div class="v5-rp-empty">Showing first ${capped.length} of ${lines.length} lines.</div>` : '';
+  return `<div class="v5-code-lines">${rows}${tail}</div>`;
+}
+
+function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
   const { path = '', loading = false, error = '', data = null, mode = 'rendered', copied = false } = fileState;
   if (path) {
     const cleanPath = String(data?.path || path).split('#')[0];
     const name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
     const hasToggle = Boolean(data && (data.kind === 'markdown' || (data.kind === 'html' && typeof data.content === 'string')));
+    const canFind = Boolean(data && ['markdown', 'code', 'text'].includes(data.kind) && typeof data.content === 'string' && data.content.length > 0);
     const srcLbl = data?.source === 'mac' ? 'Mac' : data?.source === 'windows' ? 'Windows' : (data?.source === 'vm' || data?.source === 'server' ? 'Cloud' : '');
     const dlHref = data?.raw_url ? `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1` : '';
     const toggleHtml = hasToggle
       ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${mode !== 'raw' ? ' on' : ''}" data-v5-file-mode="rendered">Rendered</button><button type="button" class="v5-tbtn${mode === 'raw' ? ' on' : ''}" data-v5-file-mode="raw">Raw</button></div>`
+      : '';
+    const findBtn = canFind ? `<button type="button" class="v5-qbtn v5-br-ibtn${fileFindOpen ? ' on' : ''}" data-v5-file-find-toggle="1" aria-label="Search in file" title="Search in file">${RP_IC.search}</button>` : '';
+    const fq = String(fileFindQuery || '').trim().toLowerCase();
+    const matchCount = canFind && fq ? String(data.content || '').split('\n').filter(l => l.toLowerCase().includes(fq)).length : 0;
+    const findBar = canFind && fileFindOpen
+      ? `<div class="v5-rp-find">${RP_IC.search}<input id="v5-file-find-inp" class="v5-in" type="search" value="${esc(fileFindQuery)}" placeholder="Search in file…" aria-label="Search in file">${fq ? `<span class="v5-meta">${matchCount} ${matchCount === 1 ? 'line' : 'lines'}</span>` : ''}</div>`
       : '';
     const metaBits = [
       `<span class="v5-rp-fpath" title="${esc(cleanPath)}">${esc(cleanPath)}</span>`,
@@ -347,30 +376,37 @@ function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = fal
         ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/')
         : '';
       if (data.kind === 'markdown') {
-        body = mode === 'raw'
-          ? `<div class="v5-rp-pad"><pre class="fv-code"><code>${esc(data.content || '')}</code></pre></div>`
-          : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : `<pre class="fv-code"><code>${esc(data.content || '')}</code></pre>`}</div>`;
+        body = (mode === 'raw' || fq)
+          ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc)
+          : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc)}</div>`;
       } else if (data.kind === 'code' || data.kind === 'text') {
-        const langCls = data.language ? ` class="language-${esc(data.language)}"` : '';
-        body = `<div class="v5-rp-pad"><pre class="fv-code"><code${langCls}>${esc(data.content || '')}</code></pre></div>`;
+        body = renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc);
       } else if (data.kind === 'image' && data.raw_url) {
         body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
+      } else if (data.kind === 'video' && data.raw_url) {
+        body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="metadata" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
+      } else if (data.kind === 'audio' && data.raw_url) {
+        body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="metadata" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
       } else if (data.kind === 'pdf') {
-        body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
+        body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
       } else if (data.kind === 'html') {
         body = mode === 'raw' && typeof data.content === 'string'
-          ? `<div class="v5-rp-pad"><pre class="fv-code"><code class="language-html">${esc(data.content)}</code></pre></div>`
-          : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
+          ? renderCodeLinesHtml(data.content, cleanPath, fileFindQuery, esc)
+          : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
       } else {
         body = `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
       }
     }
     const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw')));
-    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div><div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
+    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts">${findBtn}<button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
   const sorted = sortProjectFiles(projectFiles);
   const q = String(fileFilter || '').trim().toLowerCase();
   const filtered = q ? sorted.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : sorted;
+  const filteredMent = q ? mentionedFiles.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : mentionedFiles;
+  const mentHtml = filteredMent.length
+    ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Mentioned in session</span><span class="v5-meta">${filteredMent.length}</span></div><div class="v5-rp-list">${filteredMent.map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.path)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-chev">${CHEV}</span></button>`).join('')}</div>`
+    : '';
   const tree = buildProjectFileTree(filtered);
   const forceExpand = Boolean(q), smartExpand = filtered.length <= 12, hasAnyDirs = tree.dirs.length > 0;
   const isDirOpen = dirPath => {
@@ -398,23 +434,81 @@ function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = fal
   };
   walkTree(tree, 0);
   const rows = rowsArr.join('');
-  const listBody = filesLoading && !sorted.length
+  const treeHead = mentHtml && rows ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Project files</span><span class="v5-meta">${filtered.length}</span></div>` : '';
+  const listBody = filesLoading && !sorted.length && !mentHtml
     ? '<div class="v5-rp-empty">Loading project files…</div>'
-    : (filesError && !sorted.length ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : (rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
+    : (filesError && !sorted.length && !mentHtml ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : ((mentHtml || rows) ? `${mentHtml}${treeHead}${rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : ''}` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
   return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
+}
+
+function renderDiffLinesHtml(diffText, filePath, esc) {
+  const lines = String(diffText || '').split('\n');
+  let curLine = 0;
+  const rows = lines.map(raw => {
+    const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)/);
+    if (hunk) {
+      curLine = Number(hunk[1]) || 1;
+      return `<div class="v5-diff-line v5-diff-hunk"><span class="v5-diff-ln"></span><code class="v5-code-txt">${esc(raw)}</code></div>`;
+    }
+    if (raw.startsWith('diff ') || raw.startsWith('index ') || raw.startsWith('---') || raw.startsWith('+++')) {
+      return `<div class="v5-diff-line v5-diff-meta"><span class="v5-diff-ln"></span><code class="v5-code-txt">${esc(raw)}</code></div>`;
+    }
+    const isAdd = raw.startsWith('+'), isDel = raw.startsWith('-');
+    const ln = isDel ? '' : (curLine > 0 ? curLine : '');
+    if (!isDel && curLine > 0) curLine += 1;
+    const cls = isAdd ? 'v5-diff-add' : (isDel ? 'v5-diff-del' : 'v5-diff-ctx');
+    const snip = raw.slice(1).trim().slice(0, 140);
+    const quoteBtn = (isAdd || isDel) ? `<button type="button" class="v5-line-quote" data-v5-quote-path="${esc(filePath)}" data-v5-quote-line="${ln || 1}" data-v5-quote-text="${esc(snip)}" title="Quote line into composer">Quote</button>` : '';
+    return `<div class="v5-diff-line ${cls}"><span class="v5-diff-ln">${ln}</span><code class="v5-code-txt">${esc(raw || ' ')}</code>${quoteBtn}</div>`;
+  }).join('');
+  return `<div class="v5-diff-lines">${rows}</div>`;
+}
+
+function renderChangesPane({ changesState = {}, projectSlug = '', now = Date.now(), esc }) {
+  const { loading = false, error = '', isGit = false, branch = '', files = [], selectedFile = '', diff = '', diffLoading = false } = changesState;
+  if (selectedFile) {
+    const name = selectedFile.split(/[\\/]/).pop() || selectedFile;
+    const body = diffLoading
+      ? '<div class="v5-rp-empty">Loading diff…</div>'
+      : (diff ? renderDiffLinesHtml(diff, selectedFile, esc) : `<div class="v5-rp-empty">No diff available for ${esc(selectedFile)}.</div>`);
+    return `<div class="v5-rp-subhead"><div class="v5-acts" style="min-width:0;flex:1"><button type="button" class="v5-qbtn" data-v5-changes-back="1">← Changes</button><span class="v5-rp-stitle" title="${esc(selectedFile)}">${esc(name)}</span></div><button type="button" class="v5-qbtn" data-v5-quote-path="${esc(selectedFile)}" data-v5-quote-line="0" data-v5-quote-text="">Quote file</button></div><div class="v5-rp-scroll">${body}</div>`;
+  }
+  const label = isGit ? (branch ? `Changes (${branch})` : 'Changes') : 'Recent files';
+  const rows = (files || []).map(f => {
+    const p = String(f.path || ''), name = p.split(/[\\/]/).pop() || p;
+    const added = Number(f.added || 0), removed = Number(f.removed || 0);
+    const metaHtml = isGit
+      ? `${added > 0 ? `<span class="v5-diff-stat-add">+${added}</span>` : ''}${removed > 0 ? `<span class="v5-diff-stat-del">-${removed}</span>` : ''}${!added && !removed ? `<span class="v5-meta">${esc(f.status || 'modified')}</span>` : ''}`
+      : (f.modified_ms ? `<span class="v5-meta">${esc(agoShort(now, f.modified_ms))}</span>` : '');
+    return `<button type="button" class="v5-srow v5-tree-file" data-v5-change-file="${esc(p)}" data-v5-change-git="${isGit ? '1' : '0'}" title="${esc(p)}">${RP_IC.file}<span class="v5-trunc">${esc(name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${metaHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
+  }).join('');
+  const body = !projectSlug
+    ? '<div class="v5-rp-empty">Open a project to inspect modified files.</div>'
+    : (loading && !files.length ? '<div class="v5-rp-empty">Checking changes…</div>'
+      : (error && !files.length ? `<div class="v5-rp-empty">${esc(error)}</div>`
+        : (rows ? `<div class="v5-rp-list">${rows}</div>` : `<div class="v5-rp-empty">${isGit ? 'Working tree clean.' : 'No recent file changes found.'}</div>`)));
+  return `<div class="v5-rp-subhead"><span class="v5-meta">${esc(label)}</span><button type="button" class="v5-qbtn" data-v5-changes-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${body}</div>`;
 }
 
 function renderBrowserPane({ browserState = {}, esc }) {
   const {
-    url = '', draftUrl = '', mode = 'interactive', pickMode = false,
+    url = '', draftUrl = '', pickMode = false,
     history = [], historyIdx = -1, reloadSeq = 0,
     links = { saved: [], discovered: [] }, linksLoading = false,
-    machine = null, machineLoading = false, machineError = '',
+    consoleErrors = [],
   } = browserState;
   const canBack = historyIdx > 0, canFwd = historyIdx >= 0 && historyIdx < history.length - 1;
   const inputVal = draftUrl || url;
   const isSaved = url && (links.saved || []).some(l => l.url.replace(/\/+$/, '').toLowerCase() === url.replace(/\/+$/, '').toLowerCase());
-  const toolbar = `<div class="v5-br-bar"><div class="v5-br-nav"><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-back="1" ${canBack ? '' : 'disabled'} aria-label="Back" title="Back">${RP_IC.back}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-fwd="1" ${canFwd ? '' : 'disabled'} aria-label="Forward" title="Forward">${RP_IC.fwd}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-reload="1" ${url ? '' : 'disabled'} aria-label="Reload" title="Reload">${RP_IC.reload}</button><form id="v5-browser-form" class="v5-br-form"><input id="v5-browser-url" class="v5-in v5-br-url" type="text" value="${esc(inputVal)}" placeholder="Enter URL (https://…)" aria-label="Browser URL" autocomplete="off" spellcheck="false"></form><button type="button" class="v5-qbtn v5-br-ibtn${isSaved ? ' on' : ''}" data-v5-browser-save="1" ${url ? '' : 'disabled'} aria-label="Bookmark link" title="Bookmark link">${RP_IC.bookmark}</button></div><div class="v5-br-mode-row"><button type="button" class="v5-qbtn${pickMode ? ' on' : ''}" data-v5-browser-pick="1" aria-pressed="${pickMode}" ${url && mode !== 'machine' ? '' : 'disabled'} title="Pick an element to attach to composer">${RP_IC.crosshair}<span>${pickMode ? 'Picking…' : 'Pick element'}</span></button><div class="v5-tabs" role="group" aria-label="Browser render mode"><button type="button" class="v5-tbtn${mode !== 'machine' ? ' on' : ''}" data-v5-browser-mode="interactive">Interactive</button><button type="button" class="v5-tbtn${mode === 'machine' ? ' on' : ''}" data-v5-browser-mode="machine">Machine Code</button></div></div></div>`;
+  const errCount = Array.isArray(consoleErrors) ? consoleErrors.length : 0;
+  const errBadge = errCount > 0
+    ? `<button type="button" class="v5-qbtn v5-console-err-pill" data-v5-send-console-errors="1" title="Send captured console errors to composer">${RP_IC.alert}<span>Send ${errCount} ${errCount === 1 ? 'error' : 'errors'}</span></button>`
+    : '';
+  const statusRow = (pickMode || errBadge)
+    ? `<div class="v5-br-mode-row">${pickMode ? '<span class="v5-meta" style="color:var(--honey)">Click an element on the page</span>' : '<span></span>'}${errBadge}</div>`
+    : '';
+  const openExt = url ? `<a class="v5-qbtn v5-br-ibtn" href="${esc(url)}" target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">${RP_IC.ext}</a>` : '';
+  const toolbar = `<div class="v5-br-bar"><div class="v5-br-nav"><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-back="1" ${canBack ? '' : 'disabled'} aria-label="Back" title="Back">${RP_IC.back}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-fwd="1" ${canFwd ? '' : 'disabled'} aria-label="Forward" title="Forward">${RP_IC.fwd}</button><button type="button" class="v5-qbtn v5-br-ibtn" data-v5-browser-reload="1" ${url ? '' : 'disabled'} aria-label="Reload" title="Reload">${RP_IC.reload}</button><form id="v5-browser-form" class="v5-br-form"><input id="v5-browser-url" class="v5-in v5-br-url" type="text" value="${esc(inputVal)}" placeholder="Enter URL (https://…)" aria-label="Browser URL" autocomplete="off" spellcheck="false"></form><button type="button" class="v5-qbtn v5-br-ibtn${isSaved ? ' on' : ''}" data-v5-browser-save="1" ${url ? '' : 'disabled'} aria-label="Bookmark link" title="Bookmark link">${RP_IC.bookmark}</button><button type="button" class="v5-qbtn v5-br-ibtn${pickMode ? ' on' : ''}" data-v5-browser-pick="1" aria-pressed="${pickMode}" ${url ? '' : 'disabled'} aria-label="Pick element" title="${pickMode ? 'Cancel element picker' : 'Pick an element to attach to composer'}">${RP_IC.crosshair}</button>${openExt}</div>${statusRow}</div>`;
 
   const savedChips = (links.saved || []).map(l => `<span class="v5-br-chip on"><button type="button" data-v5-browser-open-url="${esc(l.url)}" title="${esc(l.url)}">${esc(l.title)}</button><button type="button" class="v5-br-chip-x" data-v5-browser-rm-link="${esc(l.url)}" data-v5-browser-rm-id="${esc(l.id)}" aria-label="Remove bookmark">×</button></span>`).join('');
   const discChips = (links.discovered || []).map(l => `<span class="v5-br-chip"><button type="button" data-v5-browser-open-url="${esc(l.url)}" title="${esc(l.url)}">${esc(l.title)}</button><button type="button" class="v5-br-chip-pin" data-v5-browser-pin-link="${esc(l.url)}" data-v5-browser-pin-title="${esc(l.title)}" title="Pin link">Pin</button></span>`).join('');
@@ -425,68 +519,60 @@ function renderBrowserPane({ browserState = {}, esc }) {
   let viewHtml = '';
   if (!url) {
     viewHtml = '<div class="v5-rp-empty">Enter a URL above or open a saved project link.</div>';
-  } else if (mode === 'machine') {
-    if (machineLoading && !machine) {
-      viewHtml = '<div class="v5-rp-empty">Rendering in Machine Browser…</div>';
-    } else if (machineError) {
-      viewHtml = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(machineError)}</div><button type="button" class="v5-qbtn" data-v5-browser-reload="1">Retry render</button></div></div>`;
-    } else if (machine) {
-      const imgSrc = machine.image_url || machine.screenshot_url || machine.image_data_url
-        || (machine.png_base64 ? `data:image/png;base64,${machine.png_base64}` : '')
-        || (machine.image_base64 ? `data:image/png;base64,${machine.image_base64}` : '')
-        || (machine.framebuffer_base64 ? `data:image/png;base64,${machine.framebuffer_base64}` : '');
-      const layoutTxt = String(machine.layout_text || machine.layout || machine.dom_text || machine.text || '').trim();
-      viewHtml = `<div class="v5-rp-scroll"><div class="v5-rp-pad v5-col" style="gap:12px">${imgSrc ? `<button type="button" class="ev-shot" data-v5-machine-img="${esc(imgSrc)}" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(imgSrc)}" alt="Machine Browser framebuffer" style="width:auto;height:auto;max-width:100%;display:block;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>Framebuffer preview</span></button>` : ''}${layoutTxt ? `<pre class="fv-code v5-br-layout"><code>${esc(layoutTxt)}</code></pre>` : (!imgSrc ? '<div class="v5-muted">No framebuffer or layout output returned.</div>' : '')}</div></div>`;
-    } else {
-      viewHtml = '<div class="v5-rp-empty">Rendering in Machine Browser…</div>';
-    }
   } else {
     const isInternal = /^\/(?:app|api)\//i.test(url);
     const frameSrc = isInternal
       ? `${url}${reloadSeq ? `${url.includes('?') ? '&' : '?'}_r=${reloadSeq}` : ''}`
       : `/api/browser/proxy?url=${encodeURIComponent(url)}${reloadSeq ? `&_r=${reloadSeq}` : ''}`;
-    viewHtml = `<div class="v5-br-stage"><iframe id="v5-browser-frame" class="v5-br-frame" src="${esc(frameSrc)}" sandbox="allow-scripts allow-forms allow-same-origin allow-popups" title="Machine Browser"></iframe></div>`;
+    viewHtml = `<div class="v5-br-stage"><iframe id="v5-browser-frame" class="v5-br-frame" src="${esc(frameSrc)}" sandbox="allow-scripts allow-forms allow-same-origin allow-popups" allow="fullscreen; autoplay" allowfullscreen title="Browser"></iframe></div>`;
   }
   return `${toolbar}${linksBar}${viewHtml}`;
 }
 
 export function renderRightPanelHtml({
-  open = false, tab = 'subagents', subagents = [], openSubId = '', openSubTranscript = null,
-  fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', expandedDirs = null,
-  browserState = {}, projectSlug = '', now = Date.now(), renderMd = null, esc,
+  open = false, tab = 'subagents', fullscreen = false, subagents = [], openSubId = '', openSubTranscript = null,
+  fileState = {}, projectFiles = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null,
+  changesState = {}, browserState = {}, projectSlug = '', now = Date.now(), renderMd = null, esc,
 }) {
   if (!open) return '';
-  const activeTab = ['subagents', 'files', 'browser'].includes(tab) ? tab : 'subagents';
+  const activeTab = ['subagents', 'files', 'changes', 'browser'].includes(tab) ? tab : 'subagents';
   const ownerWaitCount = subagents.filter(isSubOwnerWaiting).length;
   const tabs = [
     ['subagents', ownerWaitCount > 0 ? `Subagents (${ownerWaitCount} waiting)` : (subagents.length ? `Subagents (${subagents.length})` : 'Subagents')],
     ['files', 'Files'],
+    ['changes', 'Changes'],
     ['browser', 'Browser'],
   ];
   const tabsHtml = `<div class="v5-tabs" role="tablist">${tabs.map(([id, lbl]) => `<button type="button" class="v5-tbtn${activeTab === id ? ' on' : ''}" data-v5-rptab="${id}" role="tab" aria-selected="${activeTab === id}">${esc(lbl)}</button>`).join('')}</div>`;
   let body = '';
   if (activeTab === 'subagents') body = renderSubagentsPane({ subagents, openSubId, openSubTranscript, now, esc });
-  else if (activeTab === 'files') body = renderFilesPane({ fileState, projectFiles, filesLoading, filesError, fileFilter, expandedDirs, projectSlug, renderMd, esc });
+  else if (activeTab === 'files') body = renderFilesPane({ fileState, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+  else if (activeTab === 'changes') body = renderChangesPane({ changesState, projectSlug, now, esc });
   else body = renderBrowserPane({ browserState, esc });
-  return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="v5-rpanel" aria-label="Inspector panel"><header class="v5-rp-head">${tabsHtml}<button type="button" class="v5-qbtn v5-rp-x" data-v5-rpanel-close="btn" aria-label="Close panel" title="Close panel">${RP_IC.close}</button></header><div class="v5-rp-body">${body}</div></aside>`;
+  const fullBtn = `<button type="button" class="v5-qbtn v5-rp-x${fullscreen ? ' on' : ''}" data-v5-rpanel-full="1" aria-pressed="${Boolean(fullscreen)}" aria-label="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}" title="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}">${fullscreen ? RP_IC.collapse : RP_IC.expand}</button>`;
+  const panelCls = `v5-rpanel${fullscreen ? ' is-fullscreen v5-rp-full' : ''}`;
+  return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="${panelCls}" aria-label="Inspector panel"><div class="v5-rp-resizer" data-v5-rp-resizer="1" aria-hidden="true"></div><header class="v5-rp-head">${tabsHtml}<div class="v5-rp-hacts">${fullBtn}<button type="button" class="v5-qbtn v5-rp-x" data-v5-rpanel-close="btn" aria-label="Close panel" title="Close panel">${RP_IC.close}</button></div></header><div class="v5-rp-body">${body}</div></aside>`;
 }
 
 export function createRightPanelController({
-  api, getProjectSlug, getBaseDir, openLightbox, onElementPicked, onOpenInteractive, onRender, onToast,
+  api, getProjectSlug, getBaseDir, getSessionTasks, openLightbox, onElementPicked, onQuote, onOpenInteractive, onRender, onToast,
 }) {
-  let open = false, tab = 'subagents';
+  let open = false, tab = 'subagents', fullscreen = false, width = readStoredRpWidth();
   let fileSeq = 0, copyTimer = 0;
-  let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '';
+  let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '';
   const filesCache = new Map(), dirStateBySlug = new Map();
   const fileState = { path: '', project: '', loading: false, error: '', data: null, mode: 'rendered', copied: false };
 
-  let lastLinksSlug = '', linksLoading = false, machineSeq = 0;
+  let lastChangesSlug = '';
+  const changesState = { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false };
+
+  let lastLinksSlug = '', linksLoading = false;
   const linksCache = new Map();
   const browserState = {
-    url: '', draftUrl: '', mode: 'interactive', pickMode: false,
+    url: '', draftUrl: '', pickMode: false,
     history: [], historyIdx: -1, reloadSeq: 0,
     links: { saved: [], discovered: [] }, linksLoading: false,
-    machine: null, machineLoading: false, machineError: '',
+    consoleErrors: [],
   };
 
   const currentSlug = () => String(getProjectSlug?.() || '').trim();
@@ -516,13 +602,55 @@ export function createRightPanelController({
     });
   };
 
+  const loadChanges = (force = false) => {
+    const slug = currentSlug();
+    if (!slug) { lastChangesSlug = ''; Object.assign(changesState, { loading: false, error: '', files: [], isGit: false, branch: '', selectedFile: '', diff: '' }); return; }
+    if (!force && lastChangesSlug === slug && (changesState.files.length || changesState.loading)) return;
+    lastChangesSlug = slug;
+    changesState.loading = true; changesState.error = '';
+    onRender?.(true);
+    api(`/api/projects/${encodeURIComponent(slug)}/changes`).then(r => {
+      if (currentSlug() !== slug) return;
+      changesState.loading = false;
+      changesState.isGit = Boolean(r?.is_git);
+      changesState.branch = String(r?.branch || '');
+      changesState.files = Array.isArray(r?.files) ? r.files : [];
+      onRender?.(true);
+    }).catch(() => {
+      if (currentSlug() !== slug) return;
+      changesState.loading = false;
+      changesState.error = 'Changes view unavailable right now.';
+      onRender?.(true);
+    });
+  };
+
+  const openChangeDiff = filePath => {
+    const slug = currentSlug();
+    if (!slug || !filePath) return;
+    changesState.selectedFile = filePath;
+    changesState.diff = '';
+    changesState.diffLoading = true;
+    onRender?.(true);
+    api(`/api/projects/${encodeURIComponent(slug)}/changes?file=${encodeURIComponent(filePath)}`).then(r => {
+      if (changesState.selectedFile !== filePath) return;
+      changesState.diffLoading = false;
+      changesState.diff = String(r?.diff || '');
+      onRender?.(true);
+    }).catch(() => {
+      if (changesState.selectedFile !== filePath) return;
+      changesState.diffLoading = false;
+      changesState.diff = '';
+      onRender?.(true);
+    });
+  };
+
   const openFile = (rawPath, opts = {}) => {
     const clean = String(rawPath || '').trim();
     if (!clean) return;
     const seq = ++fileSeq;
     const project = String(opts?.project || currentSlug() || '').trim();
     const baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
-    open = true; tab = 'files';
+    open = true; tab = 'files'; fileFindOpen = false; fileFindQuery = '';
     Object.assign(fileState, { path: clean, project, loading: true, error: '', data: null, mode: 'rendered', copied: false });
     onRender?.(true);
     const qs = new URLSearchParams({ path: clean });
@@ -564,47 +692,27 @@ export function createRightPanelController({
     });
   };
 
-  const renderMachineCode = targetUrl => {
-    const u = String(targetUrl || browserState.url || '').trim();
-    if (!u) return;
-    const seq = ++machineSeq;
-    browserState.machineLoading = true; browserState.machineError = '';
-    onRender?.(true);
-    api('/api/browser/machine-render', { url: u }).then(r => {
-      if (seq !== machineSeq) return;
-      browserState.machineLoading = false;
-      if (r && r.ok === false && r.error) { browserState.machineError = String(r.error); browserState.machine = null; }
-      else browserState.machine = r || {};
-      onRender?.(true);
-    }).catch(err => {
-      if (seq !== machineSeq) return;
-      browserState.machineLoading = false;
-      browserState.machineError = err?.message || 'Machine render failed.';
-      onRender?.(true);
-    });
-  };
-
   const navigateBrowser = (rawUrl, { pushHistory = true } = {}) => {
     const u = normalizeBrowserUrl(rawUrl);
     if (!u) return;
     browserState.url = u;
     browserState.draftUrl = u;
     browserState.pickMode = false;
-    browserState.machine = null;
-    browserState.machineError = '';
+    browserState.consoleErrors = [];
     if (pushHistory) {
       const trimmed = browserState.history.slice(0, browserState.historyIdx + 1);
       if (trimmed.at(-1) !== u) { trimmed.push(u); browserState.history = trimmed; browserState.historyIdx = trimmed.length - 1; }
     }
-    if (browserState.mode === 'machine') renderMachineCode(u);
-    else onRender?.(true);
+    onRender?.(true);
   };
 
   const setOpen = (nextOpen, nextTab = '') => {
     open = Boolean(nextOpen);
-    if (nextTab && ['subagents', 'files', 'browser'].includes(nextTab)) tab = nextTab;
+    if (!open) fullscreen = false;
+    if (nextTab && ['subagents', 'files', 'changes', 'browser'].includes(nextTab)) tab = nextTab;
     if (open) {
       if (tab === 'files' && !fileState.path) loadProjectFiles(false);
+      if (tab === 'changes') loadChanges(false);
       if (tab === 'browser') loadBrowserLinks(false);
     } else if (browserState.pickMode) {
       browserState.pickMode = false;
@@ -613,9 +721,46 @@ export function createRightPanelController({
     onRender?.(true);
   };
 
+  const setFullscreen = next => {
+    const val = Boolean(next);
+    if (val && !open) return;
+    if (fullscreen !== val) { fullscreen = val; onRender?.(true); }
+  };
+
+  const startResize = e => {
+    if (!open || fullscreen || typeof window === 'undefined') return;
+    e.preventDefault?.();
+    const startX = Number(e.clientX || 0), startW = width;
+    const onMove = mv => {
+      const next = clampRpWidth(startW + (startX - Number(mv.clientX || 0)));
+      if (next === width) return;
+      width = next;
+      const shell = globalThis.document?.querySelector?.('.v5-shell');
+      if (shell?.style) shell.style.setProperty('--v5-rp-w', `${width}px`);
+    };
+    const onUp = () => {
+      window.removeEventListener?.('pointermove', onMove);
+      window.removeEventListener?.('pointerup', onUp);
+      try { globalThis.localStorage?.setItem?.(RP_W_KEY, String(width)); } catch {}
+    };
+    window.addEventListener?.('pointermove', onMove);
+    window.addEventListener?.('pointerup', onUp);
+  };
+
+  const recordConsoleError = msg => {
+    const clean = String(msg || '').trim().slice(0, 240);
+    if (!clean || browserState.consoleErrors.at(-1) === clean) return;
+    browserState.consoleErrors = [...browserState.consoleErrors.slice(-29), clean];
+    onRender?.(true);
+  };
+
   const handleMessage = e => {
     const d = e?.data;
     if (!d || typeof d !== 'object') return;
+    if (d.type === 'hive-console-error' || d.type === 'hive-browser-error') {
+      recordConsoleError(d.message || d.error || '');
+      return;
+    }
     if (d.type === 'hive-element-picked') {
       const el = d.element && typeof d.element === 'object' ? d.element : d;
       const chip = formatPickedElementChip(el);
@@ -633,11 +778,12 @@ export function createRightPanelController({
     }
   };
 
-  const handleClick = async (e, ctx = {}) => {
-    const b = e.target?.closest?.('[data-v5-rpanel-toggle],[data-v5-rpanel-close],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-mode],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link],[data-v5-machine-img]');
+  const handleClick = async e => {
+    const b = e.target?.closest?.('[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
     if (!b) return false;
     const d = b.dataset;
     if (d.v5RpanelToggle) { setOpen(!open); return true; }
+    if (d.v5RpanelFull) { setFullscreen(!fullscreen); return true; }
     if (d.v5RpanelClose) {
       if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true;
       setOpen(false); return true;
@@ -652,8 +798,9 @@ export function createRightPanelController({
       onRender?.(true);
       return true;
     }
-    if (d.v5FileBrowse) { fileState.path = ''; fileState.data = null; fileState.error = ''; loadProjectFiles(false); onRender?.(true); return true; }
+    if (d.v5FileBrowse) { fileState.path = ''; fileState.data = null; fileState.error = ''; fileFindOpen = false; fileFindQuery = ''; loadProjectFiles(false); onRender?.(true); return true; }
     if (d.v5FileMode) { fileState.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
+    if (d.v5FileFindToggle) { fileFindOpen = !fileFindOpen; if (!fileFindOpen) fileFindQuery = ''; onRender?.(true); return true; }
     if (d.v5FileCopy) {
       const val = fileState.data?.path || fileState.path;
       if (val) globalThis.navigator?.clipboard?.writeText?.(val)?.catch?.(() => {});
@@ -665,26 +812,41 @@ export function createRightPanelController({
     if (d.v5FileLightbox && fileState.data?.raw_url) { openLightbox?.(fileState.data.raw_url, fileState.data.name || 'Image'); return true; }
     if (d.v5OpenFile) { onOpenInteractive?.(); openFile(d.v5OpenFile); return true; }
     if (d.v5FilesRefresh) { loadProjectFiles(true); return true; }
-    if (d.v5BrowserBack && browserState.historyIdx > 0) { browserState.historyIdx -= 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
-    if (d.v5BrowserFwd && browserState.historyIdx < browserState.history.length - 1) { browserState.historyIdx += 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
-    if (d.v5BrowserReload && browserState.url) {
-      if (browserState.mode === 'machine') renderMachineCode(browserState.url);
-      else { browserState.reloadSeq += 1; onRender?.(true); }
+    if (d.v5ChangesRefresh) { loadChanges(true); return true; }
+    if (d.v5ChangesBack) { changesState.selectedFile = ''; changesState.diff = ''; onRender?.(true); return true; }
+    if (d.v5ChangeFile) {
+      if (d.v5ChangeGit === '1') openChangeDiff(d.v5ChangeFile);
+      else openFile(d.v5ChangeFile);
       return true;
     }
-    if (d.v5BrowserPick && browserState.url && browserState.mode !== 'machine') {
-      browserState.pickMode = !browserState.pickMode;
-      sendPickMessage(browserState.pickMode);
+    if (d.v5QuotePath) {
+      const ln = Number(d.v5QuoteLine || 0), txt = String(d.v5QuoteText || '').trim();
+      const snippet = ln > 0 ? `> \`${d.v5QuotePath}:${ln}\`${txt ? ` ${txt}` : ''}` : `> \`${d.v5QuotePath}\``;
+      if (!onQuote?.(snippet)) globalThis.navigator?.clipboard?.writeText?.(snippet)?.catch?.(() => {});
+      return true;
+    }
+    if (d.v5SendConsoleErrors) {
+      const errs = browserState.consoleErrors;
+      if (!errs.length) return true;
+      const src = browserState.url || 'browser preview';
+      const snippet = `> Console errors from \`${src}\`\n${errs.slice(0, 12).map(x => `- ${x}`).join('\n')}`;
+      browserState.consoleErrors = [];
+      if (!onQuote?.(snippet)) globalThis.navigator?.clipboard?.writeText?.(snippet)?.catch?.(() => {});
       onRender?.(true);
       return true;
     }
-    if (d.v5BrowserMode) {
-      const next = d.v5BrowserMode === 'machine' ? 'machine' : 'interactive';
-      if (next !== browserState.mode) {
-        browserState.mode = next;
-        if (next === 'machine') { browserState.pickMode = false; sendPickMessage(false); if (browserState.url) renderMachineCode(browserState.url); else onRender?.(true); }
-        else onRender?.(true);
-      }
+    if (d.v5BrowserBack && browserState.historyIdx > 0) { browserState.historyIdx -= 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
+    if (d.v5BrowserFwd && browserState.historyIdx < browserState.history.length - 1) { browserState.historyIdx += 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
+    if (d.v5BrowserReload && browserState.url) {
+      browserState.consoleErrors = [];
+      browserState.reloadSeq += 1;
+      onRender?.(true);
+      return true;
+    }
+    if (d.v5BrowserPick && browserState.url) {
+      browserState.pickMode = !browserState.pickMode;
+      sendPickMessage(browserState.pickMode);
+      onRender?.(true);
       return true;
     }
     if (d.v5BrowserOpenUrl) { onOpenInteractive?.(); setOpen(true, 'browser'); navigateBrowser(d.v5BrowserOpenUrl); return true; }
@@ -707,12 +869,12 @@ export function createRightPanelController({
       } catch (err) { onToast?.({ title: 'Could not remove link', detail: err?.message || 'Request failed' }); }
       return true;
     }
-    if (d.v5MachineImg) { openLightbox?.(d.v5MachineImg, 'Machine Browser preview'); return true; }
     return false;
   };
 
   const handleInput = e => {
     if (e.target?.id === 'v5-files-q') { fileFilter = e.target.value; onRender?.(true); return true; }
+    if (e.target?.id === 'v5-file-find-inp') { fileFindQuery = e.target.value; onRender?.(true); return true; }
     if (e.target?.id === 'v5-browser-url') { browserState.draftUrl = e.target.value; return true; }
     return false;
   };
@@ -731,13 +893,18 @@ export function createRightPanelController({
     const s = String(slug || '').trim();
     if (!open || !s) return;
     if (tab === 'files' && !fileState.path && lastFilesSlug !== s) loadProjectFiles(false);
+    if (tab === 'changes' && lastChangesSlug !== s) { changesState.selectedFile = ''; changesState.diff = ''; loadChanges(true); }
     if (tab === 'browser' && lastLinksSlug !== s) loadBrowserLinks(false);
   };
 
   return {
     isOpen: () => open,
+    isFullscreen: () => fullscreen,
     getTab: () => tab,
+    getWidth: () => width,
     setOpen,
+    setFullscreen,
+    startResize,
     openFile,
     navigateBrowser,
     syncProject,
@@ -750,12 +917,18 @@ export function createRightPanelController({
       return {
         open,
         tab,
+        fullscreen,
+        width,
         fileState: { ...fileState },
         projectFiles: filesCache.get(slug) || [],
+        mentionedFiles: extractSessionMentionedFiles(getSessionTasks?.() || []),
         filesLoading,
         filesError,
         fileFilter,
+        fileFindOpen,
+        fileFindQuery,
         expandedDirs: dirStateBySlug.get(slug) || new Map(),
+        changesState: { ...changesState },
         browserState: { ...browserState, links: linksCache.get(slug) || browserState.links },
         projectSlug: slug,
       };

@@ -202,11 +202,12 @@ pub mod http {
         ct.starts_with("application/json") || ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.contains("svg")
     }
 
-    fn write(stream: &mut impl Write, res: &Res, keep_alive: bool, accept_gzip: bool) -> std::io::Result<()> {
+    fn write(stream: &mut impl Write, res: &Res, keep_alive: bool, accept_gzip: bool, is_head: bool) -> std::io::Result<()> {
         let reason = match res.status {
             200 => "OK",
             202 => "Accepted",
             204 => "No Content",
+            206 => "Partial Content",
             302 => "Found",
             304 => "Not Modified",
             400 => "Bad Request",
@@ -216,21 +217,24 @@ pub mod http {
             409 => "Conflict",
             410 => "Gone",
             413 => "Too Large",
+            416 => "Range Not Satisfiable",
             500 => "Internal Server Error",
             _ => "Status",
         };
-        let gz_body = if should_gzip(res, accept_gzip) {
+        let gz_body = if !is_head && should_gzip(res, accept_gzip) {
             let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(res.body.len() / 4), flate2::Compression::fast());
             (enc.write_all(&res.body).is_ok()).then(|| enc.finish().ok()).flatten().filter(|b| b.len() + 32 < res.body.len())
         } else { None };
         let body: &[u8] = gz_body.as_deref().unwrap_or(&res.body);
         let has_cc = res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+        let has_cl = res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
         let mut head = if res.status == 101 {
             "HTTP/1.1 101 Switching Protocols\r\n".into()
         } else {
             format!(
-                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n{}{}{}",
-                res.status, res.ctype, body.len(),
+                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\n{}Connection: {}\r\n{}{}{}",
+                res.status, res.ctype,
+                if has_cl { String::new() } else { format!("Content-Length: {}\r\n", body.len()) },
                 if keep_alive { "keep-alive" } else { "close" },
                 if keep_alive { "Keep-Alive: timeout=30, max=200\r\n" } else { "" },
                 if has_cc { "" } else { "Cache-Control: no-store\r\n" },
@@ -242,7 +246,9 @@ pub mod http {
         }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes())?;
-        stream.write_all(body)?;
+        if !is_head {
+            stream.write_all(body)?;
+        }
         stream.flush()
     }
 
@@ -256,21 +262,51 @@ pub mod http {
                 Ok(_) => {}
             }
             let Some(mut req) = parse_from_line(line, &mut reader, 512 << 20) else {
-                let _ = write(reader.get_mut(), &Res::err(400, "bad request"), false, false);
+                let _ = write(reader.get_mut(), &Res::err(400, "bad request"), false, false, false);
                 break;
             };
+            let is_head = req.method == "HEAD";
             let wants_close = req.headers.get("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
             let accept_gzip = req.headers.get("accept-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
             req.peer = peer.clone();
             let mut res = handler(req);
             let keep = !wants_close && res.upgrade.is_none() && res.status != 101;
-            if write(reader.get_mut(), &res, keep, accept_gzip).is_err() { break; }
+            if write(reader.get_mut(), &res, keep, accept_gzip, is_head).is_err() { break; }
             if let Some(up) = res.upgrade.take() {
                 up(reader.into_inner());
                 break;
             }
             if !keep { break; }
             let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(30)));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn head_avoids_duplicate_content_length_and_omits_body() {
+            let res = Res::new(206, "video/mp4", Vec::new())
+                .header("Content-Length", "4096")
+                .header("Content-Range", "bytes 0-4095/8192");
+            let mut out = Vec::new();
+            write(&mut out, &res, true, true, true).unwrap();
+            let raw = String::from_utf8(out).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 206 Partial Content\r\n"), "raw={raw}");
+            assert_eq!(raw.to_ascii_lowercase().matches("content-length:").count(), 1, "raw={raw}");
+            assert!(raw.contains("Content-Length: 4096\r\n"), "raw={raw}");
+            assert!(raw.ends_with("\r\n\r\n"), "HEAD must emit empty body: {raw}");
+
+            let mut res_non_empty = Res::new(200, "video/mp4", vec![1, 2, 3, 4]);
+            let mut out2 = Vec::new();
+            write(&mut out2, &res_non_empty, false, false, true).unwrap();
+            let raw2 = String::from_utf8(out2).unwrap();
+            assert!(raw2.contains("Content-Length: 4\r\n") && raw2.ends_with("\r\n\r\n"), "raw2={raw2}");
+            res_non_empty.status = 416;
+            let mut out3 = Vec::new();
+            write(&mut out3, &res_non_empty, false, false, true).unwrap();
+            assert!(String::from_utf8(out3).unwrap().starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n"));
         }
     }
 

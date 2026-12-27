@@ -152,7 +152,7 @@ pub(super) fn is_bg_service_task(task: &Value, ctx: &Value) -> bool {
 }
 
 impl Hive {
-    pub(super) fn instructions(&self, task: &Value) -> String {
+    pub(crate) fn instructions(&self, task: &Value) -> String {
         let nodes = self.task_kinds(task);
         let req =
             self.db.get("select * from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
@@ -208,14 +208,18 @@ impl Hive {
         let aid_for_tasks = task["agent_id"].as_i64().unwrap_or(0);
         let tid_for_subs = task["id"].as_i64().unwrap_or(0);
         if aid_for_tasks > 0 {
-            let open_items = self.db.all(
-                "select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by id",
-                args!(aid_for_tasks),
-            );
+            let open_items = self.db.all("select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
             if !open_items.is_empty() {
                 t += "\nOpen tracked tasks for this session (close each via `end_tasks` once verified):\n";
-                for it in &open_items {
-                    t += &format!("- #{} [{}] {}\n", it["id"], s(&it["status"]), s(&it["title"]));
+                for it in &open_items { t += &format!("- #{} [{}] {}\n", it["id"], s(&it["status"]), s(&it["title"])); }
+            }
+            let waiting = self.db.all("select id, title, coalesce(depends_on,0) as depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='waiting_on' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
+            if !waiting.is_empty() {
+                t += "\nBlocked / waiting_on tasks (auto-unblock once prerequisites finish):\n";
+                for wt in &waiting {
+                    let mut ds: Vec<i64> = serde_json::from_str(&s(&wt["depends_on_json"])).unwrap_or_default();
+                    let d0 = wt["depends_on"].as_i64().unwrap_or(0); if d0 > 0 && !ds.contains(&d0) { ds.push(d0); }
+                    t += &format!("- #{} [waiting_on] {}{}\n", wt["id"], s(&wt["title"]), if ds.is_empty() { String::new() } else { format!(" (waiting on {})", ds.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ")) });
                 }
             }
             let active_subs = self.session_active_subagents(aid_for_tasks, tid_for_subs);
@@ -304,6 +308,8 @@ impl Hive {
             if !mids.is_empty() { crate::memory::record_exposures(&self.db, &mids); }
             t += &format!("\n{brief_txt}\n");
         }
+        if !brief_txt.contains("Learned playbooks:") { let pb = crate::db::brief::format_scoped_playbooks_block(self, &nodes, &site, &app, &target_path, &proj, 4); if !pb.is_empty() { t += &format!("\n{pb}\n"); } }
+        if !is_subagent { if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(&prompt_low, !target_path.is_empty()) { t += &format!("\n{pf}\n"); } }
         let (ss_count, ss_text) = active_session_state(self, &nodes, &site, &app, &folder, &proj);
         if ss_count > 0 { t += &format!("\nActive session constraints (`session_state`):\n{ss_text}"); }
         let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
@@ -398,11 +404,13 @@ impl Hive {
         };
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
         let (_, matched_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "on_prompt", &target_path, &prompt_low, false, 900);
+        let edited_paths: Vec<String> = { let aid = task["agent_id"].as_i64().unwrap_or(0); if aid > 0 { self.current_evidence(aid).edited_files.into_iter().collect() } else { Vec::new() } };
+        let jit_extra = if !edited_paths.is_empty() { let mut st = std::collections::HashSet::new(); hive_protocol::rules::match_native_jit_rules(&scoped_rules, &edited_paths, "edit_file", "", true, &mut st) } else { Vec::new() };
         let mut add_lines: Vec<String> = Vec::new();
         let mut add_ids: Vec<i64> = Vec::new();
-        for r in &scoped_rules {
+        for r in scoped_rules.iter().chain(jit_extra.iter()) {
             let id = r["id"].as_i64().unwrap_or(0);
-            if id <= 0 || add_ids.contains(&id) || !matched_ids.contains(&id) { continue; }
+            if id <= 0 || add_ids.contains(&id) || (!matched_ids.contains(&id) && !jit_extra.iter().any(|j| j["id"].as_i64() == Some(id))) { continue; }
             if sys.contains(&format!("- R{id} ")) { continue; }
             let sc = s(&r["scope"]);
             let line = if sc.trim().is_empty() {
@@ -412,7 +420,7 @@ impl Hive {
             };
             add_ids.push(id);
             add_lines.push(line);
-            if add_lines.len() >= 3 { break; }
+            if add_lines.len() >= 4 { break; }
         }
         if add_lines.is_empty() { return text.to_string(); }
         ops::record_rule_exposures(self, &add_ids);
@@ -428,6 +436,7 @@ impl Hive {
         if failed.as_deref().is_some_and(Self::is_policy_gate_error) {
             return;
         }
+        let ok = failed.is_none();
         self.with_evidence_mut(agent, |ev| {
             if edited {
                 ev.edited = true;
@@ -452,6 +461,22 @@ impl Hive {
                 }
             }
         });
+        if ok && (edited || !cmd.trim().is_empty()) { self.observe_worker_jit(agent, edited, cmd); }
+    }
+    pub(crate) fn observe_worker_jit(&self, agent: i64, edited: bool, cmd_or_paths: &str) -> Vec<i64> {
+        let Some(tid) = self.db.get("select task_id from agents where id=?", args!(agent)).and_then(|r| r["task_id"].as_i64()).filter(|&n| n > 0) else { return vec![]; };
+        let Some(tr) = self.db.get("select * from tasks where id=?", args!(tid)) else { return vec![]; };
+        let ctx: Value = self.db.get("select context from requests where id=?", args!(tr["request_id"].clone())).and_then(|r| serde_json::from_str(&s(&r["context"])).ok()).unwrap_or(json!({}));
+        let scoped = ops::rules_for(self, &self.task_kinds(&tr), &s(&ctx["site"]), &s(&ctx["app"]), &s(&ctx["folder"]), &s(&tr["project"]));
+        let paths = if edited { Self::extract_edited_paths(cmd_or_paths) } else { vec![] };
+        let hits = if scoped.is_empty() { vec![] } else { self.with_evidence_mut(agent, |ev| hive_protocol::rules::match_native_jit_rules(&scoped, &paths, if edited { "edit_file" } else { "run_command" }, if edited { "" } else { cmd_or_paths }, edited, &mut ev.seen_jit_rules)) };
+        let ids: Vec<i64> = hits.iter().filter_map(|r| r["id"].as_i64()).filter(|&i| i > 0).collect();
+        if !ids.is_empty() {
+            ops::record_rule_exposures(self, &ids);
+            ops::record_telemetry_event(self, tid, agent, "before_edit", "shown", &ids, &[], &short(cmd_or_paths.trim(), 120));
+            self.log(agent, tid, 0, "jit", &hits.iter().map(|r| format!("- R{} {}", r["id"], s(&r["text"]))).collect::<Vec<_>>().join("\n"));
+        }
+        ids
     }
 
     pub(crate) fn record_evidence_for_epoch(&self, agent: i64, expected_epoch: u64, edited: bool, cmd: &str, failed: Option<String>) {
@@ -639,7 +664,7 @@ impl Hive {
         snap
     }
 
-    pub(super) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
+    pub(crate) fn check_completion_gates(&self, agent: i64, task: i64, end: &Value) -> Result<String, (&'static str, String)> {
         let (edited, ever_edited, edited_files, base_head, protected_baseline) = {
             let ev = self.current_evidence(agent);
             if let Some(hit) = gate_completion(end, &ev) { return Err(hit); }
@@ -647,7 +672,7 @@ impl Hive {
         };
         if agent > 0 {
             let open_sub = self.db.all(
-                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by id",
+                "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id",
                 args!(agent, task),
             );
             if !open_sub.is_empty() {
@@ -682,13 +707,14 @@ impl Hive {
                 return Err(("protected path modified", format!("Blocked: protected file `{prot}` was modified (`SPECS.md` and `AGENTS.md` are human-owned). Revert changes to `{prot}` and verify again.")));
             }
         }
-        if !remote_external_folder {
+        let scoped_rules = if !remote_external_folder {
             let (nodes, site, app, folder, proj) = (self.task_kinds(&task_row), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]), s(&task_row["project"]));
             let prompt_low = format!("{} {} {}", s(&task_row["title"]), s(&task_row["quote"]), proj).to_lowercase();
-            for r in ops::rules_for(self, &nodes, &site, &app, &folder, &proj) {
+            let rules_list = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
+            for r in &rules_list {
                 let cmd = s(&r["check_cmd"]);
                 if cmd.trim().is_empty() { continue; }
-                if !hive_protocol::rules::when_matches(&r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(&r, "Stop", f, &prompt_low)) { continue; }
+                if !hive_protocol::rules::when_matches(r, "Stop", &cwd_str, &prompt_low) && !diff_files.iter().any(|f| hive_protocol::rules::when_matches(r, "Stop", f, &prompt_low)) { continue; }
                 let rid = r["id"].as_i64().unwrap_or(0);
                 match hive_protocol::rules::run_check_cmd(&cmd, &cwd, 30) {
                     Ok(()) => { self.log(agent, task, 0, "check", &format!("pass: R{rid} `{}`", short(cmd.trim(), 80))); ops::record_rule_acks(self, &[rid], true); ops::record_telemetry_event(self, task, agent, "check_cmd", "check", &[rid], &[], cmd.trim()); }
@@ -700,7 +726,8 @@ impl Hive {
                     }
                 }
             }
-        }
+            rules_list
+        } else { vec![] };
         let (mut diff_stat, mut needs_review) = (String::new(), false);
         // Skip bloat/diff/verifier checks for internal workers that made zero edits/commits in the repo
         // (prevents unrelated concurrent commits or dirty edits in a shared checkout from blocking read-only or non-code tasks).
@@ -723,6 +750,8 @@ impl Hive {
                     let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
                     return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
                 }
+                let comp_viols = if !bloat_scope.is_empty() || !is_subagent { hive_protocol::rules::evaluate_diff_checks(&hive_protocol::rules::compile_rule_checks(&scoped_rules), &cwd, base_ref, &bloat_scope) } else { vec![] };
+                if !comp_viols.is_empty() { return Err(("compiled rule verifier failed", format!("Compiled Hive rule checks failed:\n{}\nFix these issues, verify, and end again.", comp_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n")))); }
             }
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
                 hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
@@ -1071,7 +1100,11 @@ impl Hive {
         });
     }
 
-    pub(super) fn after_turn(self: &Arc<Self>, agent: i64, task: i64, status: &str, err: Option<&str>) {
+    pub(crate) fn is_structured_clarification(e: &Value) -> bool {
+        e["human_required"] == true || e["handled_by_ask_owner"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty()) || e["fields"].as_array().is_some_and(|a| !a.is_empty()) || e["clarify"].is_object()
+    }
+
+    pub(crate) fn after_turn(self: &Arc<Self>, agent: i64, task: i64, status: &str, err: Option<&str>) {
         if status == "interrupted" { return; }
         let task_row = self.db.get("select status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(provider,'') as provider from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (t, mode) = (s(&task_row["status"]), s(&task_row["mode"]));
@@ -1081,15 +1114,15 @@ impl Hive {
             let active_tokens = self.db.active_thread_tokens(agent);
             if t == "done" && matches!(mode.as_str(), "checklist" | "direct" | "worker") {
                 let open_sub = self.db.all(
-                    "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by case status when 'working' then 0 when 'open' then 1 else 2 end, id asc",
+                    "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by case status when 'working' then 0 when 'open' then 1 when 'idle' then 2 else 3 end, id asc",
                     args!(agent, task),
                 );
-                let paused_explicitly = end.as_ref().is_some_and(|e| e["done"] != true) || ops::has_pending_approval(self, agent, task);
+                let paused_explicitly = end.as_ref().is_some_and(|e| e["done"] != true) || ops::has_pending_approval(self, agent, task) || self.recently_paused_checklist_in_turn(agent).is_some() || !ops::open_clarify_for(self, task).is_null();
                 if !open_sub.is_empty() && !paused_explicitly {
                     let next_tid = open_sub[0]["id"].as_i64().unwrap_or(0);
                     let ts = now();
                     if next_tid > 0 {
-                        self.db.run("update tasks set status='working', updated=? where id=? and status in ('open','queued')", args!(ts, next_tid));
+                        self.db.run("update tasks set status='working', updated=? where id=? and status in ('open','queued','idle')", args!(ts, next_tid));
                         self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_tid, ts, agent));
                     }
                     let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
@@ -1161,7 +1194,7 @@ impl Hive {
         if end_not_done && err.is_none_or(|e| e.trim().is_empty()) {
             let paused_tid = end.as_ref().and_then(|e| {
                 if e["handled_by_ask_owner"] == true {
-                    e["task"].as_i64().filter(|&n| n > 0)
+                    e["task"].as_i64().filter(|&n| n > 0).or(Some(task))
                 } else if e["already_paused_checklist"].as_i64().is_some_and(|n| n > 0) {
                     e["already_paused_checklist"].as_i64()
                 } else if e["is_error"] != true && e["task"].as_i64().unwrap_or(0) <= 0 {
@@ -1169,7 +1202,7 @@ impl Hive {
                 } else {
                     None
                 }
-            });
+            }).or_else(|| if end.is_none() { self.recently_paused_checklist_in_turn(agent).or_else(|| (!ops::open_clarify_for(self, task).is_null()).then_some(task)) } else { None });
             if let Some(pid) = paused_tid {
                 if let Some(e) = &end {
                     let reply_txt = s(&e["reply"]);
@@ -1260,11 +1293,13 @@ impl Hive {
                     self.spawn_turn(agent, msg);
                 }
             }
+            (Some(e), None) if e["done"] != true && Self::is_structured_clarification(&e) && err.is_none_or(|x| x.trim().is_empty()) => {
+                if let Err(ambig) = finish_pause(&e) { self.log(agent, task, 0, "gate", "ambiguous pause target"); self.spawn_turn(agent, ambig); }
+            }
             (Some(e), None) if e["done"] != true && (is_goal || active_tokens <= 600_000) && (self.rechecked.lock().unwrap().insert(agent) || is_goal) => {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
-                let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty()) || e["fields"].as_array().is_some_and(|a| !a.is_empty());
                 let cap = self.goal_nudge_cap(task) as u32;
-                if human_only || (is_goal && goal_n > cap) {
+                if is_goal && goal_n > cap {
                     if let Err(ambig) = finish_pause(&e) {
                         self.log(agent, task, 0, "gate", "ambiguous pause target");
                         self.spawn_turn(agent, ambig);

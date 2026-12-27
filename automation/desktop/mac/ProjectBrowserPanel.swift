@@ -27,6 +27,7 @@ struct ProjectLinkItem: Identifiable, Equatable {
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var isLoading: Bool = false
+    @Published var consoleErrors: [String] = []
     @Published var pickMode: Bool = false {
         didSet { syncPickModeToPage() }
     }
@@ -52,6 +53,7 @@ struct ProjectLinkItem: Identifiable, Equatable {
         let norm = Self.normalizedURLString(raw)
         guard !norm.isEmpty, let url = URL(string: norm) else { return }
         currentURL = norm
+        consoleErrors.removeAll()
         var req = URLRequest(url: url)
         if let n = IdeStore.shared.node, !n.token.isEmpty,
            let baseHost = URL(string: n.base)?.host?.lowercased(), url.host?.lowercased() == baseHost {
@@ -63,8 +65,26 @@ struct ProjectLinkItem: Identifiable, Equatable {
     func goBack() { webView?.goBack() }
     func goForward() { webView?.goForward() }
     func reload() {
+        consoleErrors.removeAll()
         if let wv = webView, wv.url != nil { wv.reload() }
         else if !currentURL.isEmpty { navigate(to: currentURL) }
+    }
+
+    func recordConsoleError(_ raw: String) {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let clipped = String(clean.prefix(240))
+        if consoleErrors.last == clipped { return }
+        consoleErrors.append(clipped)
+        if consoleErrors.count > 30 { consoleErrors.removeFirst(consoleErrors.count - 30) }
+    }
+
+    func clearConsoleErrors() { consoleErrors.removeAll() }
+
+    func formatConsoleErrorsQuote() -> String {
+        let src = currentURL.isEmpty ? "browser preview" : currentURL
+        let lines = consoleErrors.prefix(12).map { "- \($0)" }.joined(separator: "\n")
+        return "> Console errors from `\(src)`\n\(lines)"
     }
 
     func syncPickModeToPage() {
@@ -76,6 +96,42 @@ struct ProjectLinkItem: Identifiable, Equatable {
 private struct ProjectBrowserWebView: NSViewRepresentable {
     @ObservedObject var controller: ProjectBrowserController
     let onPickElement: (WorkspaceElementRef) -> Void
+
+    static let consoleCaptureScript: String = #"""
+    (() => {
+      if (window.__hiveConsoleInstalled) return;
+      window.__hiveConsoleInstalled = true;
+      function emit(msg) {
+        try {
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hiveConsoleError) {
+            window.webkit.messageHandlers.hiveConsoleError.postMessage({ message: String(msg || '').slice(0, 240) });
+          }
+        } catch {}
+      }
+      function fmt(args) {
+        return Array.prototype.slice.call(args).map(function(a) {
+          if (a && typeof a === 'object') {
+            if (a.stack || a.message) return a.stack || a.message;
+            try { return JSON.stringify(a); } catch { return String(a); }
+          }
+          return String(a);
+        }).join(' ');
+      }
+      const origErr = console.error;
+      console.error = function() {
+        emit(fmt(arguments));
+        return origErr ? origErr.apply(console, arguments) : undefined;
+      };
+      window.addEventListener('error', function(e) {
+        const loc = e.filename ? (' (' + e.filename.split('/').pop() + (e.lineno ? ':' + e.lineno : '') + ')') : '';
+        emit((e.message || 'Script error') + loc);
+      }, true);
+      window.addEventListener('unhandledrejection', function(e) {
+        const r = e.reason;
+        emit('Unhandled rejection: ' + (r && (r.message || String(r)) || 'unknown'));
+      });
+    })();
+    """#
 
     static let pickerScript: String = #"""
     (() => {
@@ -179,8 +235,11 @@ private struct ProjectBrowserWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
         let ucc = WKUserContentController()
         ucc.add(context.coordinator, name: "hiveElementPick")
+        ucc.add(context.coordinator, name: "hiveConsoleError")
+        ucc.addUserScript(WKUserScript(source: Self.consoleCaptureScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         ucc.addUserScript(WKUserScript(source: Self.pickerScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         cfg.userContentController = ucc
         let wv = WKWebView(frame: .zero, configuration: cfg)
@@ -200,7 +259,9 @@ private struct ProjectBrowserWebView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ wv: WKWebView, coordinator: Coordinator) {
-        wv.configuration.userContentController.removeScriptMessageHandler(forName: "hiveElementPick")
+        let ucc = wv.configuration.userContentController
+        ucc.removeScriptMessageHandler(forName: "hiveElementPick")
+        ucc.removeScriptMessageHandler(forName: "hiveConsoleError")
         wv.navigationDelegate = nil
     }
 
@@ -214,7 +275,13 @@ private struct ProjectBrowserWebView: NSViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "hiveElementPick", let body = message.body as? [String: Any] else { return }
+            guard let body = message.body as? [String: Any] else { return }
+            if message.name == "hiveConsoleError" {
+                let msg = body["message"] as? String ?? ""
+                Task { @MainActor in controller.recordConsoleError(msg) }
+                return
+            }
+            guard message.name == "hiveElementPick" else { return }
             let ref = WorkspaceElementRef(
                 label: body["label"] as? String ?? "",
                 selector: body["selector"] as? String ?? "",
@@ -232,6 +299,7 @@ private struct ProjectBrowserWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             Task { @MainActor in
                 controller.isLoading = true
+                controller.clearConsoleErrors()
                 if let s = webView.url?.absoluteString, !s.isEmpty { controller.currentURL = s }
             }
         }
@@ -270,32 +338,14 @@ struct ProjectBrowserPanel: View {
     let projectSlug: String
     let sessionTasks: [TaskItem]
     let onPickElement: (WorkspaceElementRef) -> Void
-
-    enum BrowserMode: Equatable { case interactive, machineCode }
+    var onSendConsoleErrors: ((String) -> Void)? = nil
 
     @StateObject private var browser = ProjectBrowserController()
     @State private var urlDraft = ""
-    @State private var mode: BrowserMode = .interactive
     @State private var savedLinks: [ProjectLinkItem] = []
     @State private var serverDiscovered: [ProjectLinkItem] = []
     @State private var loadingLinks = false
-    @State private var machineImage: NSImage? = nil
-    @State private var machineSummary = ""
-    @State private var machineLoading = false
-    @State private var machineError = ""
     @State private var loadedSlug = ""
-
-    private var machineBrowserAppURL: URL? {
-        let cands = [
-            "/Applications/MachineBrowser.app",
-            NSHomeDirectory() + "/Applications/MachineBrowser.app",
-            NSHomeDirectory() + "/machine-browser/browser-macos",
-        ]
-        for p in cands where FileManager.default.fileExists(atPath: p) {
-            return URL(fileURLWithPath: p)
-        }
-        return nil
-    }
 
     private var discoveredLinks: [ProjectLinkItem] {
         var seen = Set(savedLinks.map { $0.url.lowercased() })
@@ -354,7 +404,6 @@ struct ProjectBrowserPanel: View {
             if !next.isEmpty {
                 urlDraft = next
                 s.rightPanelBrowserURL = next
-                if mode == .machineCode { runMachineRender() }
             }
         }
         .onChange(of: s.rightPanelBrowserURL) { _, next in
@@ -370,9 +419,7 @@ struct ProjectBrowserPanel: View {
             HStack(spacing: 5) {
                 navIcon("chevron.left", help: "Back", disabled: !browser.canGoBack) { browser.goBack() }
                 navIcon("chevron.right", help: "Forward", disabled: !browser.canGoForward) { browser.goForward() }
-                navIcon("arrow.clockwise", help: "Reload", disabled: false) {
-                    if mode == .machineCode { runMachineRender() } else { browser.reload() }
-                }
+                navIcon("arrow.clockwise", help: "Reload", disabled: false) { browser.reload() }
                 TextField("Enter URL…", text: $urlDraft)
                     .textFieldStyle(.plain)
                     .font(Ink.metaFont)
@@ -381,6 +428,7 @@ struct ProjectBrowserPanel: View {
                     .padding(.horizontal, 8).frame(height: 26)
                     .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                if browser.isLoading { Spinner() }
                 Button {
                     let target = ProjectBrowserController.normalizedURLString(urlDraft.isEmpty ? browser.currentURL : urlDraft)
                     guard !target.isEmpty else { return }
@@ -394,7 +442,6 @@ struct ProjectBrowserPanel: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Bookmark link to project")
                 Button {
-                    if mode != .interactive { mode = .interactive }
                     browser.pickMode.toggle()
                 } label: {
                     Image(systemName: "scope")
@@ -416,33 +463,36 @@ struct ProjectBrowserPanel: View {
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().disabled(browser.currentURL.isEmpty).help("Open in default browser")
             }
-            HStack(spacing: 6) {
-                HStack(spacing: 2) {
-                    modePill("Interactive", on: mode == .interactive) { mode = .interactive }
-                    modePill("Machine Code", on: mode == .machineCode) {
-                        mode = .machineCode
-                        runMachineRender()
+            if browser.pickMode || !browser.consoleErrors.isEmpty {
+                HStack(spacing: 8) {
+                    if browser.pickMode {
+                        Text("Click an element on the page").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).lineLimit(1)
                     }
-                }.padding(2).background(Ink.bg, in: Capsule())
-                Spacer(minLength: 4)
-                if browser.pickMode {
-                    Text("Click an element on the page").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).lineLimit(1)
-                } else if browser.isLoading || machineLoading {
-                    Spinner()
-                }
-                if let appURL = machineBrowserAppURL {
-                    Button {
-                        NSWorkspace.shared.open(appURL)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.forward.app").font(.system(size: 10.5))
-                            Text("Open MachineBrowser").font(Ink.metaFont(.medium))
+                    Spacer(minLength: 4)
+                    if !browser.consoleErrors.isEmpty {
+                        let count = browser.consoleErrors.count
+                        Button {
+                            let quote = browser.formatConsoleErrorsQuote()
+                            if let onSendConsoleErrors { onSendConsoleErrors(quote) }
+                            else {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(quote, forType: .string)
+                                s.flash("Copied console errors")
+                            }
+                            browser.clearConsoleErrors()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle").font(.system(size: 10.5, weight: .medium))
+                                Text("Send \(count) \(count == 1 ? "error" : "errors")").font(Ink.metaFont(.medium).monospacedDigit())
+                            }
+                            .foregroundStyle(Ink.alert)
+                            .padding(.horizontal, 8).frame(height: 22)
+                            .background(Ink.alertBg, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Ink.alertLine))
                         }
-                        .foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 8).frame(height: 24)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                    }.buttonStyle(HandPlain()).handCursor().help("Open native MachineBrowser")
+                        .buttonStyle(HandPlain()).handCursor()
+                        .help("Send captured browser console errors to composer and clear")
+                    }
                 }
             }
         }
@@ -488,55 +538,10 @@ struct ProjectBrowserPanel: View {
     }
 
     @ViewBuilder private var contentArea: some View {
-        if mode == .machineCode {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if machineLoading {
-                        HStack(spacing: 8) {
-                            Spinner()
-                            Text("Rendering via Machine Code…").font(Ink.metaFont).foregroundStyle(Ink.muted)
-                        }.padding(.top, 24).frame(maxWidth: .infinity)
-                    } else if !machineError.isEmpty {
-                        VStack(spacing: 10) {
-                            Text(machineError).font(Ink.bodyFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center)
-                            Button("Retry") { runMachineRender() }.buttonStyle(Pill(primary: true))
-                        }.padding(24).frame(maxWidth: .infinity)
-                    } else if machineImage == nil && machineSummary.isEmpty {
-                        VStack(spacing: 10) {
-                            Text(urlDraft.isEmpty ? "Enter a URL above to render in Machine Code mode." : "Click Render to fetch a Machine Code snapshot.")
-                                .font(Ink.bodyFont).foregroundStyle(Ink.faint).multilineTextAlignment(.center)
-                            if !urlDraft.isEmpty {
-                                Button("Render page") { runMachineRender() }.buttonStyle(Pill(primary: true))
-                            }
-                        }.padding(28).frame(maxWidth: .infinity)
-                    } else {
-                        if let img = machineImage {
-                            Image(nsImage: img)
-                                .resizable()
-                                .scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                        }
-                        if !machineSummary.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Layout summary").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                Text(machineSummary)
-                                    .font(mono(11.5))
-                                    .foregroundStyle(Ink.text)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
-                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                            }
-                        }
-                    }
-                }.padding(12)
-            }.scrollIndicators(.never)
-        } else if browser.currentURL.isEmpty {
+        if browser.currentURL.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "globe").font(.system(size: 24)).foregroundStyle(Ink.faint)
-                Text("Project Browser").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                Text("Browser").font(Ink.subheadFont).foregroundStyle(Ink.text)
                 Text("Enter a URL above or pick a project link to browse and pick elements into your composer.")
                     .font(Ink.metaFont).foregroundStyle(Ink.faint).multilineTextAlignment(.center).frame(maxWidth: 280)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -556,27 +561,12 @@ struct ProjectBrowserPanel: View {
         }.buttonStyle(HandPlain()).handCursor().disabled(disabled).help(help)
     }
 
-    private func modePill(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(on ? Ink.text : Ink.muted)
-                .padding(.horizontal, 9).frame(height: 22)
-                .background(on ? Ink.on : Color.clear, in: Capsule())
-        }.buttonStyle(HandPlain()).handCursor()
-    }
-
     private func openURL(_ raw: String) {
         let norm = ProjectBrowserController.normalizedURLString(raw)
         guard !norm.isEmpty else { return }
         urlDraft = norm
         s.rightPanelBrowserURL = norm
-        if mode == .machineCode {
-            browser.currentURL = norm
-            runMachineRender()
-        } else {
-            browser.navigate(to: norm)
-        }
+        browser.navigate(to: norm)
     }
 
     private func syncProject() {
@@ -662,44 +652,6 @@ struct ProjectBrowserPanel: View {
                 if res == nil {
                     _ = await s.api("DELETE", "/api/projects/\(enc)/links", body: ["url": item.url], timeout: 10, silent: true)
                 }
-            }
-        }
-    }
-
-    private func runMachineRender() {
-        let target = ProjectBrowserController.normalizedURLString(urlDraft.isEmpty ? browser.currentURL : urlDraft)
-        guard !target.isEmpty else { machineError = "Enter a URL to render."; return }
-        machineLoading = true
-        machineError = ""
-        Task {
-            defer { machineLoading = false }
-            guard let res = await s.api("POST", "/api/browser/machine-render", body: ["url": target], timeout: 30, silent: true) as? [String: Any] else {
-                machineError = s.lastFailure.isEmpty ? "Machine Code renderer unavailable for this URL." : s.lastFailure
-                return
-            }
-            if res["ok"] as? Bool == false {
-                machineError = (res["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Machine Code renderer unavailable for this URL."
-                return
-            }
-            if let b64 = (res["image_data_url"] as? String) ?? (res["image_base64"] as? String) ?? (res["png_base64"] as? String) ?? (res["image"] as? String) {
-                let cleaned = b64.components(separatedBy: ",").last ?? b64
-                if let d = Data(base64Encoded: cleaned), let img = NSImage(data: d) {
-                    machineImage = img
-                }
-            } else if let imgUrl = (res["image_url"] as? String) ?? (res["url"] as? String),
-                      imgUrl.hasPrefix("/api/"),
-                      let d = await s.apiData("GET", imgUrl, silent: true),
-                      let img = NSImage(data: d) {
-                machineImage = img
-            }
-            if let sum = (res["layout_summary"] as? String) ?? (res["summary"] as? String) ?? (res["layout"] as? String) ?? (res["text"] as? String) {
-                machineSummary = sum
-            } else if let els = res["elements"] as? [[String: Any]], !els.isEmpty {
-                machineSummary = els.prefix(30).compactMap { el in
-                    let tag = el["tag"] as? String ?? "node"
-                    let txt = (el["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    return txt.isEmpty ? tag : "\(tag): \(txt.prefix(80))"
-                }.joined(separator: "\n")
             }
         }
     }

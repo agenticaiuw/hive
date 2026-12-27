@@ -86,6 +86,7 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
         let slug = s(&r["project"]).trim().to_string();
         let low = slug.to_ascii_lowercase();
         if !slug.is_empty()
+            && crate::hive::project_lead::is_named_project(&slug)
             && !known.contains(&low)
             && !archived.contains(&low)
             && !archived.contains(&norm_p(&slug))
@@ -117,10 +118,10 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
     let mut out = Vec::with_capacity(rows.len());
     for mut row in rows {
         let slug = s(&row["slug"]).trim().to_string();
+        if !crate::hive::project_lead::is_named_project(&slug) || hive_protocol::is_ephemeral_workspace_dir(&slug) {
+            continue;
+        }
         if slug.contains('/') || slug.contains('\\') {
-            if hive_protocol::is_ephemeral_workspace_dir(&slug) {
-                continue;
-            }
             let np = norm_p(&slug);
             let base = crate::db::infer_project_from_folder(&slug).to_ascii_lowercase();
             if path_to_slug.contains_key(&np) || (!base.is_empty() && named_slugs.contains(&base)) || archived.contains(&np) {
@@ -244,7 +245,7 @@ pub fn upsert_project_full(
 
 pub fn touch_project(hive: &Hive, slug: &str, nodes: &Value) {
     let slug = slug.trim();
-    if slug.is_empty() { return; }
+    if !crate::hive::project_lead::is_named_project(slug) || hive_protocol::is_ephemeral_workspace_dir(slug) { return; }
     let ns = if nodes.is_array() { nodes.to_string() } else { "[]".into() };
     hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,'',?,'active',?) on conflict(slug) do update set updated=excluded.updated", args!(slug, slug, ns, now()));
 }
@@ -262,7 +263,7 @@ pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &
 
 pub fn resolve_project(hive: &Hive, folder: &str, project: &str) -> String {
     let p = project.trim();
-    if !(p.is_empty() || (p.eq_ignore_ascii_case("scratch") && hive_protocol::is_ephemeral_workspace_dir(folder))) { return p.to_string(); }
+    if crate::hive::project_lead::is_named_project(p) && !hive_protocol::is_ephemeral_workspace_dir(p) { return p.to_string(); }
     if folder.trim().is_empty() || hive_protocol::is_ephemeral_workspace_dir(folder) { return String::new(); }
     for row in hive.db.all("select slug, path from projects where path!=''", &[]) {
         if crate::db::folder_matches(folder, &s(&row["path"])) { return s(&row["slug"]); }

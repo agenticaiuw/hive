@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const DEFAULT_PERSONAL_TOKENS: usize = 1500;
 const DEFAULT_WORKSPACE_TOKENS: usize = 600;
 const CPT: usize = 4;
-const BRIEF_KINDS: &str = "'action_default','life_goal','life_signal','knowledge_node','opportunity','person_profile','behavioral_model','relationships','life_timeline'";
+const BRIEF_KINDS: &str = "'action_default','life_goal','life_signal','knowledge_node','opportunity','person_profile','behavioral_model','relationships','life_timeline','playbook'";
 
 pub fn config(hive: &Hive) -> Value {
     let cur = hive.db.get("select data_json from objects where kind='hive_config' and scope='context_brief' and status!='deleted' order by id desc limit 1", &[])
@@ -109,6 +109,34 @@ fn pack(items: &[(i64, i64, i64, String)], max_chars: usize) -> (Vec<String>, Ve
     (out, ids, used)
 }
 
+fn collect_workflow_playbooks(hive: &Hive, ctx: (&[String], &str, &str, &str, &str), in_ws: bool, wterms: &[String], ts: i64) -> (Vec<(i64, i64, i64, String)>, usize) {
+    let (nodes, site, app, folder, eff_proj) = ctx;
+    let rows = hive.db.all("select id, scope, title, data_json, updated from objects where kind='playbook' and status not in ('deleted','archived','done','dismissed') order by updated desc, id desc limit 60", &[]);
+    let (total, mut out) = (rows.len(), Vec::new());
+    for r in rows {
+        let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or_else(|_| json!({}));
+        let (id, scope, title, upd) = (r["id"].as_i64().unwrap_or(0), s(&r["scope"]).trim().to_string(), ws_clean(&s(&r["title"])), r["updated"].as_i64().unwrap_or(0));
+        if !visible(&d, ts) || title.is_empty() { continue; }
+        let (sc_low, sc_empty, sc_match) = (scope.to_ascii_lowercase(), scope.is_empty(), !scope.is_empty() && crate::db::scope_applies(&scope, nodes, site, app, folder, eff_proj));
+        if !sc_empty && !sc_match && (sc_low.starts_with("folder:") || sc_low.starts_with("project:")) { continue; }
+        let (trig, pat) = (ws_clean(&s(&d["trigger"])), ws_clean(&s(&d["friction_pattern"])));
+        let steps: Vec<String> = d["prevention_steps"].as_array().map(|a| a.iter().map(|x| ws_clean(&s(x))).filter(|x| !x.is_empty()).take(3).collect()).unwrap_or_else(|| { let o = ws_clean(&s(&d["prevention_steps"])); if o.is_empty() { vec![] } else { vec![o] } });
+        let detail = if !steps.is_empty() { steps.join("; ") } else if !pat.is_empty() { pat.clone() } else { ws_clean(&s(&d["summary"])) };
+        let kw_hit = in_ws && hit_terms(&format!("{title} {scope} {trig} {pat}"), wterms);
+        if (in_ws && !sc_match && !sc_empty && !kw_hit) || (!in_ws && !sc_empty) { continue; }
+        let sc_val = (if sc_match { 700 } else if sc_empty { 250 } else { 0 }) + if kw_hit { 350 } else { 0 } + if d["_pinned"] == true { 500 } else { 0 } + d["source_task_ids"].as_array().map(Vec::len).unwrap_or(0).min(6) as i64 * 25;
+        out.push((0, sc_val, upd, format!("- [PB{id}] {}{}{}", short(&title, 72), if trig.is_empty() { String::new() } else { format!(" (when: {})", short(&trig, 64)) }, if detail.is_empty() { String::new() } else { format!(": {}", short(&detail, 150)) })));
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
+    (out, total)
+}
+pub fn format_scoped_playbooks_block(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &str, project: &str, max_items: usize) -> String {
+    let eff = ops::resolve_project(hive, folder, project);
+    let in_ws = !folder.trim().is_empty() || !eff.trim().is_empty();
+    let (items, _) = collect_workflow_playbooks(hive, (nodes, site, app, folder, &eff), in_ws, &if in_ws { ws_terms(folder, &eff) } else { vec![] }, now());
+    if items.is_empty() { String::new() } else { format!("Learned playbooks:\n{}", items.into_iter().take(max_items.max(1)).map(|x| x.3).collect::<Vec<_>>().join("\n")) }
+}
+
 pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_tokens_override: Option<usize>) -> Value {
     let cfg = config(hive);
     let eff_proj = ops::resolve_project(hive, folder, project);
@@ -186,11 +214,12 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
         defaults.push((0, score(&format!("{title} {scope} {sum}"), d["evidence_count"].as_i64().unwrap_or(0).min(8), 0, d["_pinned"] == true, &gterms, ws_hit), upd, format!("- [{}] {title}: {sum}", if scope.is_empty() { "general" } else { scope.as_str() })));
     }
     domains.sort();
+    let (mut wf_playbooks, wf_playbooks_total) = collect_workflow_playbooks(hive, (&[], "", "", folder, &eff_proj), in_ws, &wterms, ts);
     let kn_n = cnt("select count(*) as n from objects where kind='knowledge_node' and status not in ('deleted','archived')");
     let sig_n = cnt("select count(*) as n from objects where kind='life_signal' and status not in ('deleted','archived')");
-    let manifest = json!({"profiles":total_profiles,"contacts":total_contacts,"defaults":def_rows.len(),"playbooks":playbooks_n,"goals":goal_rows.len(),"opportunities":opp_rows.len(),"knowledge_nodes":kn_n,"signals":sig_n,"default_domains":domains});
+    let manifest = json!({"profiles":total_profiles,"contacts":total_contacts,"defaults":def_rows.len(),"playbooks":playbooks_n,"workflow_playbooks":wf_playbooks_total,"goals":goal_rows.len(),"opportunities":opp_rows.len(),"knowledge_nodes":kn_n,"signals":sig_n,"default_domains":domains});
     let atlas = {
-        let parts: Vec<String> = [(total_profiles, "profile facts"), (total_contacts, "contacts"), (def_rows.len(), "action defaults"), (playbooks_n, "site playbooks"), (goal_rows.len(), "goals"), (kn_n, "knowledge nodes"), (opp_rows.len(), "opportunities")].into_iter().filter(|(n, _)| *n > 0).map(|(n, l)| format!("{n} {l}")).collect();
+        let parts: Vec<String> = [(total_profiles, "profile facts"), (total_contacts, "contacts"), (def_rows.len(), "action defaults"), (playbooks_n + wf_playbooks_total, "playbooks"), (goal_rows.len(), "goals"), (kn_n, "knowledge nodes"), (opp_rows.len(), "opportunities")].into_iter().filter(|(n, _)| *n > 0).map(|(n, l)| format!("{n} {l}")).collect();
         if parts.is_empty() { String::new() } else { format!("Hive Knowledge Atlas ({}; raw ~{raw_tokens} tok): pull full records or receipts on demand via `memory(action=\"search\", query=...)` or `objects(action=\"list\", kind=...)`.", parts.join(", ")) }
     };
     if cfg["enabled"] != true {
@@ -210,7 +239,7 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
     }
 
     let sort_det = |v: &mut Vec<(i64, i64, i64, String)>| v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.0.cmp(&a.0)).then_with(|| a.3.cmp(&b.3)));
-    for v in [&mut profiles, &mut goals, &mut opps, &mut defaults, &mut contacts] { sort_det(v); }
+    for v in [&mut profiles, &mut goals, &mut opps, &mut defaults, &mut contacts, &mut wf_playbooks] { sort_det(v); }
     let header = if in_ws {
         format!("Background owner working brief{} (compiled snapshot — ignore anything unrelated to the task; cite `[M<id>]` only when a fact actually shapes your work):", if eff_proj.is_empty() { String::new() } else { format!(" for workspace `{eff_proj}`") })
     } else {
@@ -219,20 +248,22 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
     let mut rem = max_chars.saturating_sub(header.chars().count() + atlas.chars().count() + 180).max(400);
     let (mut mem_ids, mut sections) = (Vec::new(), Vec::new());
     if in_ws {
-        let (pl, pi, pu) = pack(&profiles, (rem * 55 / 100).max(260)); rem = rem.saturating_sub(pu); mem_ids.extend(pi);
+        let (pbl, _, pbu) = pack(&wf_playbooks, (rem * 28 / 100).max(240)); rem = rem.saturating_sub(pbu);
+        let (pl, pi, pu) = pack(&profiles, (rem * 50 / 100).max(240)); rem = rem.saturating_sub(pu); mem_ids.extend(pi);
         let (dl, _, du) = pack(&defaults, rem / 2); rem = rem.saturating_sub(du);
         let (gl, _, gu) = pack(&goals, rem / 2); rem = rem.saturating_sub(gu);
         let (cl, ci, _) = pack(&contacts, rem); mem_ids.extend(ci);
-        for (h, l) in [("Working context", pl), ("Workspace defaults", dl), ("Related goals", gl), ("Related people", cl)] {
+        for (h, l) in [("Learned playbooks", pbl), ("Working context", pl), ("Workspace defaults", dl), ("Related goals", gl), ("Related people", cl)] {
             if !l.is_empty() { sections.push(format!("{h}:\n{}", l.join("\n"))); }
         }
     } else {
+        let (pbl, _, pbu) = pack(&wf_playbooks, rem * 12 / 100); rem = rem.saturating_sub(pbu);
         let mut go = goals; go.extend(opps.into_iter().take(6));
         let (gl, _, gu) = pack(&go, rem * 20 / 100); rem = rem.saturating_sub(gu);
-        let (dl, _, du) = pack(&defaults, rem * 32 / 100); rem = rem.saturating_sub(du);
-        let (cl, ci, cu) = pack(&contacts, rem * 30 / 100); rem = rem.saturating_sub(cu); mem_ids.extend(ci);
+        let (dl, _, du) = pack(&defaults, rem * 30 / 100); rem = rem.saturating_sub(du);
+        let (cl, ci, cu) = pack(&contacts, rem * 28 / 100); rem = rem.saturating_sub(cu); mem_ids.extend(ci);
         let (pl, pi, _) = pack(&profiles, rem); mem_ids.extend(pi);
-        for (h, l) in [("Profile & background", pl), ("Active goals & focus", gl), ("Actionable usuals & defaults", dl), ("Key people", cl)] {
+        for (h, l) in [("Profile & background", pl), ("Learned playbooks", pbl), ("Active goals & focus", gl), ("Actionable usuals & defaults", dl), ("Key people", cl)] {
             if !l.is_empty() { sections.push(format!("{h}:\n{}", l.join("\n"))); }
         }
     }
@@ -285,6 +316,35 @@ mod tests {
         assert_eq!(compile_context_brief(&hive, "", "", None)["source"], "compiled");
         assert_eq!(save_config_or_override(&hive, &json!({"mode":"personal","brief_text":"Owner pinned."})).unwrap()["source"], "owner_edited");
         assert_eq!(save_config_or_override(&hive, &json!({"mode":"personal","reset":true})).unwrap()["source"], "compiled");
+    }
+
+    #[test]
+    fn brief_injects_sleep_time_playbooks_and_gates_cover_idle_waiting_recheck_and_worker_jit() {
+        let (hive, ts) = (test_hive(), now());
+        let rev0 = kb_revision(&hive);
+        for p in [json!({"kind":"playbook","scope":"project:hive","status":"open","title":"Verify UI on dark canvas","data":{"trigger":"editing UI","prevention_steps":["Capture dark screenshot"],"source_task_ids":[1,2]}}), json!({"kind":"playbook","scope":"project:other-app","status":"open","title":"Other app release","data":{"prevention_steps":["Unrelated"]}}), json!({"kind":"playbook","scope":"","status":"open","title":"Global verification checklist","data":{"prevention_steps":["Run unit tests"]}})] { ops::put_object(&hive, &p).unwrap(); }
+        let (ws_txt, pers_txt) = (s(&compile_context_brief(&hive, "/Users/you/hive", "hive", None)["brief_text"]), s(&compile_context_brief(&hive, "", "", None)["brief_text"]));
+        assert!(rev0 != kb_revision(&hive) && ws_txt.contains("Learned playbooks:") && ws_txt.contains("Verify UI on dark canvas") && ws_txt.contains("Global verification checklist") && !ws_txt.contains("Other app release") && pers_txt.contains("Global verification checklist") && !pers_txt.contains("Verify UI on dark canvas"));
+        let req = hive.db.run("insert into requests(text,node,context,status,at) values('Build a new dashboard page','mac','{\"folder\":\"/Users/you/hive\"}','done',?)", args!(ts));
+        let root_tid = hive.add_task(req, &json!({"title":"Build a new dashboard page","quote":"Build a new dashboard page","project":"hive","nodes":["vm"],"mode":"direct"}));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Dashboard','working',?,?)", args!(root_tid, ts, ts));
+        hive.db.run("update tasks set agent_id=?, project='hive' where id=?", args!(aid, root_tid));
+        let t_idle = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Finish idle step','q','idle',?,'checklist',?,?)", args!(req, aid, ts, ts));
+        hive.db.run("insert into tasks(request_id,project,title,quote,status,progress,agent_id,mode,at,updated) values(?,'hive','Owner paused step','q','idle','Paused by owner.',?,'checklist',?,?)", args!(req, aid, ts, ts));
+        hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(?,'hive','Already done idle step','q','idle',?,'checklist','Shipped',?,?,?)", args!(req, aid, ts, ts, ts));
+        let t_wait = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(?,'hive','Downstream deploy','q','waiting_on',?,'checklist',?,?,?)", args!(req, aid, t_idle, ts, ts));
+        let instr = hive.instructions(&hive.db.get("select * from tasks where id=?", args!(root_tid)).unwrap());
+        assert!(instr.contains("Finish idle step") && !instr.contains("Owner paused step") && !instr.contains("Already done idle step") && instr.contains("Blocked / waiting_on tasks") && instr.contains(&format!("#{t_wait} [waiting_on] Downstream deploy (waiting on #{t_idle})")) && instr.contains("Learned playbooks:") && instr.contains("Pre-flight alignment:") && hive.check_completion_gates(aid, root_tid, &json!({"done":true,"outcome":"Done."})).unwrap_err().0 == "unfinished session tasks");
+        let t_first = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(?,'hive','First step','q','done',?,'checklist','Finished first',?,?,?)", args!(req, aid, ts, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(t_first, aid)); hive.last.lock().unwrap().insert(aid, json!({"done":true,"outcome":"Closed first step."}).to_string()); hive.after_turn(aid, t_first, "completed", None);
+        assert!(s(&hive.db.get("select status from tasks where id=?", args!(t_idle)).unwrap()["status"]) == "working" && Hive::is_structured_clarification(&json!({"done":false,"options":[{"label":"A"}]})) && Hive::is_structured_clarification(&json!({"done":false,"fields":[{"id":"x","label":"X","kind":"text"}]})) && !Hive::is_structured_clarification(&json!({"done":false,"why":"stuck"})));
+        let greq = hive.db.run("insert into requests(text,node,context,status,at) values('/goal Pick stack','mac','{\"goal\":true}','done',?)", args!(ts));
+        let gtid = hive.add_task(greq, &json!({"title":"/goal Pick stack","quote":"/goal Pick stack","nodes":["vm"],"mode":"direct"}));
+        let gaid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'antigravity','worker','Arch','working',?,?)", args!(gtid, ts, ts));
+        hive.db.run("update tasks set agent_id=?, status='working' where id=?", args!(gaid, gtid)); hive.last.lock().unwrap().insert(gaid, json!({"done":false,"why":"Need stack","need":"Pick DB","options":[{"label":"SQLite","recommended":true},{"label":"Postgres"}]}).to_string()); hive.after_turn(gaid, gtid, "completed", None);
+        let jrid = hive.db.run("insert into rules(text,quote,scope,when_json,active,at) values('Use dark popover','popover','','{\"path_glob\":\"**/*.html\"}',1,?)", args!(ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(root_tid, aid)); hive.record_evidence(aid, true, r#"{"path":"/Users/you/hive/web/index.html"}"#, None);
+        assert!(s(&hive.db.get("select status from tasks where id=?", args!(gtid)).unwrap()["status"]) == "needs" && hive.db.get("select 1 from log where task_id=? and who='gate' and text in ('done:false recheck','goal continue')", args!(gtid)).is_none() && hive.db.get("select text from log where task_id=? and who='jit' order by id desc limit 1", args!(root_tid)).is_some_and(|r| s(&r["text"]).contains(&format!("R{jrid}"))) && hive.observe_worker_jit(aid, true, r#"{"path":"/Users/you/hive/web/index.html"}"#).is_empty());
     }
 
     proptest::proptest! {

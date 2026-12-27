@@ -314,11 +314,36 @@ impl Hive {
         crate::api::hash(&format!("{name}:{clean}"))
     }
     pub(crate) fn exec_direct_approval(self: &Arc<Self>, id: &str, task: i64, agent: i64, tool: &str, args: &Value, summary: &str, silent: bool, comment: &str) {
+        // The owner explicitly approved this exact tool call; bypass the prompt-recording `add_tasks`
+        // pre-gate while keeping `agent`/`task` intact for locks, node attribution, and logging.
+        struct RestoreNeedsAddTask<'a> {
+            hive: &'a Hive,
+            agent: i64,
+            saved: Option<String>,
+        }
+        impl Drop for RestoreNeedsAddTask<'_> {
+            fn drop(&mut self) {
+                if let Some(prev) = self.saved.take() {
+                    self.hive.with_evidence_mut(self.agent, |ev| {
+                        if ev.needs_add_task.is_none() {
+                            ev.needs_add_task = Some(prev);
+                        }
+                    });
+                }
+            }
+        }
+        let saved_needs_add_task = if agent > 0 {
+            self.with_evidence_mut(agent, |ev| ev.needs_add_task.take())
+        } else {
+            None
+        };
+        let restore = RestoreNeedsAddTask { hive: self, agent, saved: saved_needs_add_task };
         let (ok, output) = match self.tool_dispatch(tool, args, agent, task, false) {
             Ok(v) if !v["error"].is_null() => (false, s(&v["error"])),
             Ok(v) => (true, if v.is_string() { s(&v) } else if !s(&v["text"]).is_empty() { s(&v["text"]) } else { v.to_string() }),
             Err(e) => (false, e),
         };
+        drop(restore);
         let snippet = short(output.trim(), 1200);
         let line = if ok {
             if snippet.is_empty() { format!("Direct approval completed [{id}]: {summary}") } else { format!("Direct approval completed [{id}]: {summary}\n{snippet}") }
@@ -332,5 +357,44 @@ impl Hive {
             else { format!("Owner APPROVED approval {id} ({tool}) and Hive ran it directly, but it failed: {}.{}", short(&snippet, 600), extra) };
             self.notify_agent_event(agent, task, "approval", &note);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn exec_direct_approval_bypasses_add_tasks_gate_and_restores_evidence() {
+        let state = std::env::temp_dir().join(format!("hive-oneway-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let hive = Hive::new(
+            crate::db::Db::open(":memory:"),
+            state.clone(),
+            None,
+            crate::hive::Engine::Codex { cmd: String::new(), env: vec![] },
+            "test".into(),
+            "http://127.0.0.1:8790".into(),
+        );
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','w1','working',1,1)", &[]);
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated) values(0,'','T1','q','working',?,1,1)", args!(aid));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        hive.with_evidence_mut(aid, |ev| ev.needs_add_task = Some("pending owner ask".into()));
+
+        // Without the bypass, tool_dispatch rejects non-meta tools with `call add_tasks FIRST`.
+        let blocked = hive.tool_dispatch("mac_shell", &json!({"command": "echo hi"}), aid, tid, false).unwrap_err();
+        assert!(blocked.contains("add_tasks"), "expected add_tasks gate error, got: {blocked}");
+
+        // Direct approval execution bypasses the pre-gate (fails only because no Mac node is registered)
+        // and leaves the agent's pending `needs_add_task` intact for its next normal turn.
+        hive.exec_direct_approval("apr-1", tid, aid, "mac_shell", &json!({"command": "echo hi"}), "Run echo", false, "");
+        let logged = hive.db.get("select text from log where task_id=? and who='hive' order by id desc limit 1", args!(tid)).unwrap();
+        let log_text = s(&logged["text"]);
+        assert!(!log_text.contains("add_tasks"), "direct approval must not trip add_tasks gate: {log_text}");
+        assert!(log_text.contains("Hive has no tool called mac_shell"), "expected dispatch past gate, got: {log_text}");
+        assert_eq!(hive.current_evidence(aid).needs_add_task.as_deref(), Some("pending owner ask"));
+
+        std::fs::remove_dir_all(state).ok();
     }
 }

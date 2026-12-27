@@ -617,7 +617,7 @@ pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: b
         s.insert("stop_blocks".into(), json!({"sig": sig, "count": attempt, "at": now}));
     });
     if attempt > 2 { return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     if attempt >= 2 { parts.push("SECOND STOP ATTEMPT BLOCKED — actionable unfinished tasks are STILL open with zero active subagents running. Do NOT output a text-only reply; immediately call `invoke_subagent` / work tools / `end_tasks` in this turn.".into()); }
     if let Some(preview) = pending_untracked { parts.push(format!("Hive task tracker: you haven't recorded the owner's latest prompt via `add_tasks` yet (\"{preview}\"). Record it with `add_tasks` immediately.")); }
     if !list.is_empty() {
@@ -810,6 +810,15 @@ pub(crate) fn cache_antigravity_desktop_title_at(path: &Path, sid: &str, addr: &
         .set("Content-Type", "application/json").set("Connect-Protocol-Version", "1").set("x-antigravity-csrf-token", tok)
         .send_string(&json!({"conversationId": sid}).to_string()) else { return };
     if let Some(title) = resp.into_string().ok().and_then(|b| serde_json::from_str::<Value>(&b).ok()).and_then(|v| extract_agy_title(&v)) { write_agy_title(path, sid, &title); }
+}
+pub(super) fn extract_added_edit_text(e: &Value, tname: &str) -> String {
+    if tname == "apply_patch" { return e["tool_input"]["command"].as_str().unwrap_or("").lines().filter_map(|l| l.strip_prefix('+').filter(|_| !l.starts_with("+++"))).collect::<Vec<_>>().join("\n"); }
+    let mut parts: Vec<String> = Vec::new();
+    for root in [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"], e] {
+        for ed in root["Edits"].as_array().or_else(|| root["edits"].as_array()).into_iter().flatten() { if let Some(r) = ed["Replacement"].as_str().or(ed["replacement"].as_str()) { parts.push(r.into()); } }
+        for k in ["Content", "content", "Replacement", "ReplacementContent", "CodeContent", "new_string", "file_text"] { if let Some(s) = root[k].as_str() { parts.push(s.into()); } }
+    }
+    parts.join("\n")
 }
 #[cfg(test)]
 mod tests {

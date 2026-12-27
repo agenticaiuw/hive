@@ -65,7 +65,7 @@ pub fn hex_is_banned_yellow(hex: &str) -> bool {
     (36.0..=68.0).contains(&h) && s >= 0.35 && l >= 0.25
 }
 
-fn scan_hex_tokens(s: &str) -> Vec<&str> {
+pub(super) fn scan_hex_tokens(s: &str) -> Vec<&str> {
     let (mut out, bytes, mut i) = (Vec::new(), s.as_bytes(), 0);
     while i < bytes.len() {
         if bytes[i] == b'#' {
@@ -612,7 +612,7 @@ pub fn compile_verifier_for_rule(text: &str) -> Option<(&'static str, Value)> {
     if low.contains("<select") || low.contains("nspopupbutton") || (low.contains("dropdown") && low.contains("default os")) { return Some(("no_native_dropdown", json!({"patterns": ["<select", "NSPopUpButton", ".sheet("]}))); }
     if low.contains("n-layer") || (low.contains("3-layer") && low.contains("4-layer")) { return Some(("no_n_layer_prose", json!({"nouns": ["layer", "tier", "pillar"]}))); }
     if low.contains("screenshot") && (low.contains("390") || low.contains("visual proof")) { return Some(("require_ui_screenshot", json!({"viewports": [[390, 844], [768, 1024], [1440, 900]]}))); }
-    None
+    super::compiler::compile_verifier_metadata(text)
 }
 
 /// Loads repo-level `rules.json` (falling back to `.hive-rules.json` wrapped as `{"rules": [...]}`).
@@ -626,7 +626,7 @@ pub fn load_rules_json(repo_dir: &Path) -> Option<Value> {
     None
 }
 
-fn git_added_lines(repo_dir: &Path, base_ref: &str) -> Vec<(String, usize, String)> {
+pub(super) fn git_added_lines(repo_dir: &Path, base_ref: &str) -> Vec<(String, usize, String)> {
     let out = Command::new("git").args(["-C", &repo_dir.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let (mut file, mut line_no, mut rows) = (String::new(), 0usize, Vec::new());
     for l in out.lines() {
