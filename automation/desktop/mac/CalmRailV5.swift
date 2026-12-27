@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 enum CalmRailRoute: Equatable {
-    case home, newSession, project(String), agent(String, Int), task(Int), view(String), addons, alwaysOn, alwaysOnAgent(String), orchestrator
+    case home, project(String), agent(String, Int), task(Int), view(String), addons, alwaysOn, alwaysOnAgent(String), orchestrator
 }
 
 enum CalmRailAgentTab: Equatable {
@@ -193,9 +193,6 @@ struct CalmRailV5RootView: View {
     @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
     @State var activeViewId = "goals"
-    @State var newSessionDraft = ""
-    @State var newSessionFolder = ""
-    @State var newSessionSending = false
     @State var projFilter = "active"
     @State var projQuery = ""
     @State var viewQuery = ""
@@ -600,11 +597,6 @@ struct CalmRailV5RootView: View {
                 railNav("Add-ons", icon: "square.grid.2x2", active: route == .addons, meta: "\(s.apps.count)") {
                     route = .addons; s.activeAppSlug = nil; if s.market == nil { s.searchMarket("") }
                 }
-                railNav("New Session", icon: "plus.message", active: route == .newSession, meta: "") {
-                    closeTaskOverlay(restoreSession: false)
-                    s.inspectedSubagent = nil
-                    route = .newSession
-                }
             }
             Hair()
 
@@ -643,7 +635,7 @@ struct CalmRailV5RootView: View {
                                 helpText: tipParts.isEmpty ? p.label : "\(p.label) (\(tipParts.joined(separator: ", ")))"
                             ) { openProject(p.slug) }
                             .contextMenu {
-                                sessionContextMenu(item: p.focusTask, title: p.label, isStandaloneSession: false)
+                                sessionContextMenu(item: p.focusTask, title: p.label, isStandaloneSession: false, projectSlug: p.slug, unreadDoneCount: p.unreadDoneCount)
                             }
                         }
                         if projs.count > 10 {
@@ -738,7 +730,11 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor()
     }
 
-    @ViewBuilder func sessionContextMenu(item: TaskItem?, title: String, isStandaloneSession: Bool) -> some View {
+    @ViewBuilder func sessionContextMenu(item: TaskItem?, title: String, isStandaloneSession: Bool, projectSlug: String = "", unreadDoneCount: Int = 0) -> some View {
+        if unreadDoneCount > 0 && !projectSlug.isEmpty {
+            Button { s.markAllDoneTasksRead(projectSlug: projectSlug) } label: { Label("Mark all read (\(unreadDoneCount))", systemImage: "checkmark.circle") }
+            Divider()
+        }
         if let item {
             if item.status == "working" || item.status == "open" {
                 Button { s.pauseTask(item.id) } label: { Label("Pause", systemImage: "pause") }
@@ -860,7 +856,6 @@ struct CalmRailV5RootView: View {
     @ViewBuilder var mainCanvas: some View {
         switch route {
         case .home: homeCanvas
-        case .newSession: newSessionCanvas
         case .project(let sl): projectCanvas(slug: sl)
         case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
         case .task(let tid): taskCanvas(tid: tid)

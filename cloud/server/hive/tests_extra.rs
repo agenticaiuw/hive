@@ -230,11 +230,11 @@ fn direct_exec_approval_runs_bound_script_without_waking_agent() {
     let waid = hive.db.get("select agent_id from tasks where id=?", args!(wt)).unwrap()["agent_id"].as_i64().unwrap_or(0);
     let wres = hive.tool_inner("set_project_workspace", &json!({"path":"/Users/you/demo-app","title":"Demo App","node":"mac","summary":"Desktop utility"}), waid, wt).unwrap();
     let wj: Value = serde_json::from_str(wres.as_str().unwrap()).unwrap();
-    assert_eq!((wj["ok"].clone(), wj["project"].clone(), wj["title"].clone(), wj["path"].clone()), (json!(true), json!("demo-app"), json!("Demo App"), json!("/Users/you/demo-app")));
+    assert_eq!((wj["ok"].clone(), wj["project"].clone(), wj["title"].clone(), wj["path"].clone()), (json!(true), json!("demo-app"), json!("demo-app"), json!("/Users/you/demo-app")));
     let trow = hive.db.get("select project from tasks where id=?", args!(wt)).unwrap();
     assert_eq!(trow["project"], "demo-app");
     let prow = hive.db.get("select slug, title, path, node from projects where slug='demo-app'", &[]).unwrap();
-    assert_eq!((prow["title"].clone(), prow["path"].clone(), prow["node"].clone()), (json!("Demo App"), json!("/Users/you/demo-app"), json!("mac")));
+    assert_eq!((prow["title"].clone(), prow["path"].clone(), prow["node"].clone()), (json!("demo-app"), json!("/Users/you/demo-app"), json!("mac")));
 }
 
 #[test]

@@ -103,14 +103,14 @@ fn agent_session_naming_separates_sessions_from_tasks_and_disambiguates_project_
     let tasks = st["tasks"].as_array().unwrap();
     let row_of = |id: i64| tasks.iter().find(|t| t["id"].as_i64() == Some(id)).unwrap();
     let st_of = |id: i64| row_of(id)["session_title"].as_str().unwrap().to_string();
-    // Named projects have a single Lead Agent (clean project name), with secondary agents folded as subagents under the lead.
-    assert_eq!(st_of(t_ext), "Glyph Studio");
+    // Named folder-backed projects have a single Lead Agent named by exact folder basename, with secondary agents folded as subagents under the lead.
+    assert_eq!(st_of(t_ext), "glyph");
     assert_eq!(row_of(t_wrk)["parent_task_id"].as_i64(), Some(t_ext));
     assert_eq!(row_of(t_wrk)["is_subagent"].as_bool(), Some(true));
     assert_eq!(st_of(t_g1), "Release Prep (Antigravity)");
     assert_eq!(st_of(t_g2), "Release Prep (Hive)");
-    assert_eq!(st_of(t_h1), "Hive");
-    assert_eq!(st_of(t_h2), "Hive");
+    assert_eq!(st_of(t_h1), "hive");
+    assert_eq!(st_of(t_h2), "hive");
     // Imperative task sentence is rejected by refine_initial_session_title, while clean noun phrase is saved on agents.session_title.
     assert!(!ops::refine_initial_session_title(&hive, t_h2, "Fix the unread green dot bug"));
     assert!(ops::refine_initial_session_title(&hive, t_h2, "Hive Core"));

@@ -24,6 +24,17 @@ impl Actor {
     pub fn is_control_plane(self) -> bool { matches!(self.role, Role::Owner | Role::Orchestrator) }
 }
 
+fn folder_basename(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 pub fn list_projects(hive: &Hive) -> Vec<Value> {
     let mut rows = hive.db.all("select * from projects order by updated desc, slug asc limit 50", &[]);
     let known: HashSet<String> = rows.iter().map(|r| s(&r["slug"]).to_ascii_lowercase()).collect();
@@ -80,14 +91,13 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let has_folder = !path.trim().is_empty() || !vm_path.is_empty();
-        let cur_title = s(&row["title"]).trim().to_string();
-        if cur_title.is_empty() || cur_title.contains('/') || cur_title.contains('\\') {
-            let folder_base = if !path.is_empty() {
-                std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or("").trim().to_string()
-            } else if !vm_path.is_empty() {
-                std::path::Path::new(&vm_path).file_name().and_then(|n| n.to_str()).unwrap_or("").trim().to_string()
-            } else { String::new() };
-            if !folder_base.is_empty() { row["title"] = json!(folder_base); }
+        let folder_base = if !path.is_empty() {
+            folder_basename(&path)
+        } else if !vm_path.is_empty() {
+            folder_basename(&vm_path)
+        } else { String::new() };
+        if !folder_base.is_empty() {
+            row["title"] = json!(folder_base);
         }
         row["vm_path"] = json!(vm_path);
         row["has_folder"] = json!(has_folder);
@@ -158,17 +168,22 @@ pub fn upsert_project_full(
     if slug.is_empty() { return Err("Give a project slug.".into()); }
     let ex = hive.db.get("select * from projects where slug=?", args!(slug));
     let get = |k: &str| ex.as_ref().map(|r| s(&r[k])).unwrap_or_default();
-    let title = if !title.trim().is_empty() { title.trim().to_string() } else {
+    let (path, node) = (
+        path.map(|p| p.trim().to_string()).unwrap_or_else(|| get("path")),
+        node.map(|n| n.trim().to_string()).unwrap_or_else(|| get("node")),
+    );
+    let folder_base = folder_basename(&path);
+    let title = if !folder_base.is_empty() {
+        folder_base
+    } else if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
         let t = get("title");
         if t.is_empty() { slug.into() } else { t }
     };
     let summary = if !summary.trim().is_empty() { short(summary.trim(), 500) } else { get("summary") };
     let nodes = default_nodes.filter(|v| v.is_array()).cloned()
         .unwrap_or_else(|| serde_json::from_str(&get("default_nodes")).unwrap_or(json!([])));
-    let (path, node) = (
-        path.map(|p| p.trim().to_string()).unwrap_or_else(|| get("path")),
-        node.map(|n| n.trim().to_string()).unwrap_or_else(|| get("node")),
-    );
     hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,updated=excluded.updated",
         args!(slug, title, summary, nodes.to_string(), path, node, now()));
     hive.bump();

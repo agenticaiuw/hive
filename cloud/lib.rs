@@ -165,7 +165,8 @@ pub fn is_ephemeral_workspace_dir(folder: &str) -> bool {
         || (segs.len() == 2 && matches!(segs[0], "users" | "home"))
         || (segs.len() == 3 && matches!(segs[0], "users" | "home") && matches!(last, "desktop" | "downloads"))
         || low.contains("/.gemini/antigravity/brain/") || low.contains("/.gemini/antigravity-cli/brain/")
-        || (last == "scratch" && (segs.iter().any(|s| matches!(*s, ".gemini" | ".claude" | ".codex" | ".cursor" | "brain" | "tmp" | "temp")) || low.starts_with("/tmp/") || low.starts_with("/private/tmp/") || low.starts_with("/var/tmp/")))
+        || low.contains("/.t3/scratch/") || low.contains("/scratch-workspaces/") || low.contains("/scratchpad/") || low.contains("/documents/codex/")
+        || (last == "scratch" && (segs.iter().any(|s| matches!(*s, ".gemini" | ".claude" | ".codex" | ".cursor" | ".t3" | "brain" | "tmp" | "temp")) || low.starts_with("/tmp/") || low.starts_with("/private/tmp/") || low.starts_with("/var/tmp/")))
 }
 
 pub fn infer_project(folder: &str) -> String {
@@ -1476,7 +1477,7 @@ mod ephemeral_project_tests {
     use super::{infer_project, is_ephemeral_workspace_dir};
     #[test]
     fn ephemeral_scratch_dirs_never_infer_project() {
-        for p in ["/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
+        for p in ["/Users/you/.gemini/antigravity/brain/abc-123/scratch", "/Users/you/.gemini/antigravity-cli/brain/def-456/scratch", "/Users/you/.gemini/antigravity/brain/abc-123", "/Users/you/.t3/scratch/2026-11-24-fetch-abc", "/Users/you/Library/Application Support/Claude/scratch-workspaces/a/b/scratch-2026-11-11", "/private/tmp/claude-501/x/scratchpad/cxprobe", "/Users/you/Documents/Codex/2026-11-24/task-1", "/tmp", "/private/tmp", "/var/tmp/scratch", "/Users/you", "/Users/you/Downloads", "/Users/you/Desktop"] {
             assert!(is_ephemeral_workspace_dir(p) && infer_project(p).is_empty(), "expected ephemeral: {p}");
         }
         assert_eq!((infer_project("/Users/you/my-app"), infer_project("/tmp/demo-app")), ("my-app".into(), "demo-app".into()));

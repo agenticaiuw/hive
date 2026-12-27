@@ -458,22 +458,25 @@ extension CalmRailModel {
     static func projectDisplayLabel(slug: String, project: ProjectItem?) -> String {
         if slug.isEmpty { return "General" }
         if let p = project {
+            let rawPath = !p.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.path : p.vmPath
+            let trimmedPath = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedPath.isEmpty,
+               let base = trimmedPath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !base.isEmpty {
+                return base
+            }
             let t = p.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty && !t.contains("/") && !t.contains("\\") { return t }
             if !t.isEmpty {
                 let leaf = t.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? t
                 if !leaf.isEmpty { return leaf }
             }
-            let rawPath = !p.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.path : p.vmPath
-            if let base = rawPath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !base.isEmpty {
-                return base
-            }
             return p.slug
         }
-        let leaf = (slug.contains("/") || slug.contains("\\"))
-            ? (slug.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? slug)
-            : slug
-        return leaf.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+        if slug.contains("/") || slug.contains("\\"),
+           let leaf = slug.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !leaf.isEmpty {
+            return leaf
+        }
+        return slug.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
     }
 
     static func projectLabel(for slug: String, projects: [ProjectItem]) -> String {

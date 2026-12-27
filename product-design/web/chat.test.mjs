@@ -779,12 +779,13 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.deepEqual(sessionRuntimeStatus(null, [], { defaultNodes: ['vm'] }), { label: 'Idle in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
   assert.deepEqual(sessionRuntimeStatus(null, [], { defaultNodes: ['mac'] }), { label: 'Idle on Mac', location: 'Mac', isCloud: false, isRunning: false, icon: 'device', tone: 'neutral' });
 
-  // 3. Left sidebar nav order: Home -> Add-ons -> New Session, Projects | Sessions toggle, NO Views in rail, Knowledge in footer, Cloud/Local icons
+  // 3. Left sidebar nav order: Home -> Add-ons (NO New Session button), Projects | Sessions toggle, NO Views in rail, Knowledge in footer, Cloud/Local icons
   const views = deriveViews(st);
   const projRailHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'hive', agentTab: 'tasks', railTab: 'projects' }, projects: allProjs, views, market: [], esc });
   const railSlice = projRailHtml.slice(projRailHtml.indexOf('id="v5-rail"'), projRailHtml.indexOf('</aside>'));
-  assert.ok(railSlice.indexOf('data-v5-route="home"') < railSlice.indexOf('data-v5-route="addons"') && railSlice.indexOf('data-v5-route="addons"') < railSlice.indexOf('data-v5-route="new_session"'));
+  assert.ok(railSlice.indexOf('data-v5-route="home"') < railSlice.indexOf('data-v5-route="addons"') && !railSlice.includes('data-v5-route="new_session"') && !railSlice.includes('New Session'));
   assert.ok(railSlice.includes('Projects (2)') && railSlice.includes('Sessions (2)') && railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-proj="local-tool"'));
+  assert.ok(railSlice.includes('>hive<') && railSlice.includes('>local-tool<'), 'folder-backed projects must display exact folder basename only');
   assert.ok(railSlice.includes('data-v5-loc="cloud"') && railSlice.includes('data-v5-loc="local"'));
   assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && railSlice.includes('data-v5-route="view"') && railSlice.includes('Knowledge'));
 
@@ -819,9 +820,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   const viewHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'view', viewId: 'goals' }, projects: allProjs, views, market: [], esc });
   assert.ok(viewHtml.includes('v5-view-tabs') && viewHtml.includes('data-v5-view="goals"') && viewHtml.includes('data-v5-view="notes"'));
 
-  // 6. New Session route + right-click context menu (both project and standalone session with Assign folder -> Project)
-  const nsHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'new_session' }, projects: allProjs, views, market: [], newSessionFolder: '/Users/you/new-proj', esc });
-  assert.ok(nsHtml.includes('id="v5-new-session-form"') && nsHtml.includes('Dedicated folder path (makes this a Project)') && nsHtml.includes('Create project and start'));
+  // 6. Right-click context menu (both project and standalone session with Assign folder -> Project)
   const ctxHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', ctxMenu: { x: 100, y: 120, kind: 'session', taskId: 201, rootTaskId: 201, title: 'Brainstorm', status: 'needs', pinned: false, hasFolder: false } }, projects: allProjs, views, market: [], esc });
   assert.ok(ctxHtml.includes('id="v5-ctx-menu"') && ctxHtml.includes('data-v5-ctx-close="backdrop"') && ctxHtml.includes('Resume session') && ctxHtml.includes('Pin to Home') && ctxHtml.includes('Rename session') && !ctxHtml.includes('Stage in Life Coach') && ctxHtml.includes('Assign folder → Project…') && ctxHtml.includes('Run Local on Mac') && ctxHtml.includes('Hand off to Cloud VM') && ctxHtml.includes('Retire session') && !ctxHtml.includes('Open Folder'));
 
@@ -905,21 +904,7 @@ test('#3462/#3475/#3476 Interactive controller: New Session folder-to-project, s
       renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
     });
 
-    // 1. New Session with folder creates Project + Session; without folder creates standalone Session
-    ctl.openRoute('new_session');
-    for (const fn of rootListeners.get('submit') || []) {
-      await fn({ preventDefault() {}, target: { id: 'v5-new-session-form', querySelector: sel => sel === '#v5-new-session-prompt' ? { value: 'Build CLI' } : sel === '#v5-new-session-folder' ? { value: '/Users/you/new-app' } : null } });
-    }
-    assert.ok(apiCalls.some(c => c.url === '/api/projects' && c.body.path === '/Users/you/new-app'));
-    assert.ok(apiCalls.some(c => c.url === '/api/sessions' && c.body.project === 'new-app' && c.body.folder === '/Users/you/new-app'));
-    apiCalls.length = 0;
-    ctl.openRoute('new_session');
-    for (const fn of rootListeners.get('submit') || []) {
-      await fn({ preventDefault() {}, target: { id: 'v5-new-session-form', querySelector: sel => sel === '#v5-new-session-prompt' ? { value: 'Just a quick question' } : sel === '#v5-new-session-folder' ? { value: '' } : null } });
-    }
-    assert.ok(!apiCalls.some(c => c.url === '/api/projects') && apiCalls.some(c => c.url === '/api/sessions' && c.body.prompt === 'Just a quick question'));
-
-    // 2. Right-click standalone session opens context menu and triggers assign-folder
+    // 1. Right-click standalone session opens context menu and triggers assign-folder
     for (const fn of rootListeners.get('contextmenu') || []) {
       fn({ preventDefault() {}, clientX: 60, clientY: 80, target: { closest: () => ({ dataset: { v5Session: 'a:20', v5SessionTask: '201' } }) } });
     }
@@ -983,8 +968,8 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
   assert.deepEqual(sidebarRowMeta(pCapped), { text: '383', dotCls: '', metaCls: '' });
   const railHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'projects' }, projects: allProjs, views: [], market: [], esc });
   const railSlice = railHtml.slice(railHtml.indexOf('id="v5-rail"'), railHtml.indexOf('</aside>'));
-  assert.ok(railSlice.includes('v5-meta v5-good">7 done</span>') && railSlice.includes('Hive (7 unread completed, 412 done, 5 running)'));
-  assert.ok(railSlice.includes('v5-meta">383</span>') && railSlice.includes('Capped Read (383 done)'));
+  assert.ok(railSlice.includes('v5-meta v5-good">7 done</span>') && railSlice.includes('hive (7 unread completed, 412 done, 5 running)'));
+  assert.ok(railSlice.includes('v5-meta">383</span>') && railSlice.includes('capped (383 done)'));
 
   // 2. Task list windowing (60 rows + Show N more), filter/route reset, and no-op DOM skip on identical 4s polls
   const rootListeners = new Map();
@@ -1123,7 +1108,7 @@ test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist ses
   const mainSlice = html.slice(html.indexOf('id="v5-main"'));
   assert.ok(railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-loc="local"') && !railSlice.includes('data-v5-loc="cloud"'), 'sidebar project icon must match local Mac lead and never show Cloud');
   assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('Running on Mac'), 'header runtime pill must match sidebar');
-  assert.ok(mainSlice.includes('<span class="v5-crumb-cur" title="Hive">Hive</span>') && mainSlice.includes('<h1 class="v5-h1">Hive</h1>') && !mainSlice.includes('<h1 class="v5-h1">Divergent Agent Title</h1>'), 'folder-backed named project must unify sidebar, breadcrumb, and header H1');
+  assert.ok(mainSlice.includes('<span class="v5-crumb-cur" title="hive">hive</span>') && mainSlice.includes('<h1 class="v5-h1">hive</h1>') && !mainSlice.includes('<h1 class="v5-h1">Divergent Agent Title</h1>'), 'folder-backed named project must unify sidebar, breadcrumb, and header H1 with exact folder basename');
   const soloHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', agentKey: 'a:99', agentTab: 'tasks' }, projects: derived, views: [], market: [], esc });
   assert.ok(soloHtml.includes('<h1 class="v5-h1">Solo Brainstorm</h1>'), 'standalone sessions must keep agent.title as header H1');
 });

@@ -5,6 +5,33 @@ import { isNeedsError, isPanelTaskUnread } from './chat.js';
 export const cleanLabel = s => String(s ?? '').replace(/\s*\[(?:R|M)\d+\]/g, '').replace(/\s*\([0-9a-f]{7,10}\)/g, '').replace(/\s*#\d{3,5}\b/g, '').replace(/\s*[·|¶§]\s*/g, ' — ').replace(/\s+/g, ' ').trim();
 export const prettySlug = s => !s ? 'General' : String(s).replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
+export function projectDisplayLabel(slug, projMeta = null) {
+  const sl = String(slug || '').trim();
+  if (!sl) return 'General';
+  for (const cand of [projMeta?.path, projMeta?.vm_path, projMeta?.vmPath]) {
+    const pp = normFsPath(cand);
+    if (pp) {
+      const base = pp.split('/').filter(Boolean).pop();
+      if (base) return base;
+    }
+  }
+  const normSl = normFsPath(sl);
+  if (isPathLike(normSl)) {
+    const base = normSl.split('/').filter(Boolean).pop();
+    if (base) return base;
+  }
+  const nm = String(projMeta?.name || projMeta?.title || projMeta?.label || '').trim();
+  if (nm) {
+    const normNm = normFsPath(nm);
+    if (isPathLike(normNm)) {
+      const base = normNm.split('/').filter(Boolean).pop();
+      if (base) return base;
+    }
+    return nm;
+  }
+  return prettySlug(sl);
+}
+
 export const isNamedProject = slug => { const s = String(slug || '').trim().toLowerCase(); return Boolean(s) && s !== 'general' && s !== '_general' && s !== 'scratch'; };
 const isHealthyExternalProjectTask = t => Boolean(t && t.mode === 'external' && !(t.status === 'needs' && isNeedsError(t)));
 export function isSecondaryProjectSubagent(t, projects = []) {
@@ -98,7 +125,7 @@ export function deriveProjects(state) {
   const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
   const hasFolderOf = p => Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
   const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
-  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: p?.name || p?.title || prettySlug(sl), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
+  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
   const namedReg = reg.filter(p => { const s = String(p?.slug || '').trim(); return s && !isPathLike(normFsPath(s)); });
   for (const p of reg) {
     const rawSlug = String(p?.slug || '').trim();
@@ -108,6 +135,7 @@ export function deriveProjects(state) {
     if (!g.path && p?.path) g.path = p.path;
     if (!g.vmPath && (p?.vm_path || p?.vmPath)) g.vmPath = p.vm_path || p.vmPath;
     if (hasFolderOf(p)) g.hasFolder = true;
+    g.label = projectDisplayLabel(sl, { ...(meta.get(sl.toLowerCase()) || p), path: g.path, vm_path: g.vmPath });
   }
   for (const t of state?.tasks || []) {
     if (!t || t.status === 'dropped' || isSub(t, reg) || (isBg(t) && t.status !== 'needs')) continue;
@@ -224,7 +252,7 @@ export function mergeProjectSubagents(live = [], secondary = []) {
 export function deriveProjectLead(slug, state, liveSubagents = []) {
   const reg = state?.projects || [], canon = canonicalProjectSlug(slug, reg);
   const projMeta = reg.find(p => String(p?.slug || '').toLowerCase() === canon.toLowerCase());
-  const label = projMeta?.name || projMeta?.title || prettySlug(canon);
+  const label = projectDisplayLabel(canon, projMeta);
   const projTasks = (state?.tasks || []).filter(t => t && t.status !== 'dropped' && (!isBg(t) || t.status === 'needs') && canonicalProjectSlug(t.project, reg) === canon);
   const ownerTasks = sortSessionTasks(projTasks.filter(t => t.assignee === 'owner'));
   const topAgentRows = projTasks.filter(t => t.assignee !== 'owner' && !isExplicitSub(t));

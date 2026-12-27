@@ -40,8 +40,7 @@ pub(super) fn handle_assign_folder(hive: &Hive, tid: i64, b: &Value) -> Res {
     let base = folder_basename(&folder);
     let raw_slug = s(&b["slug"]);
     let slug = clean_slug_from(if raw_slug.trim().is_empty() { &base } else { raw_slug.trim() }, &format!("project-{tid}"));
-    let raw_title = s(&b["title"]);
-    let title = if raw_title.trim().is_empty() { base } else { hive_protocol::short(raw_title.trim(), 80) };
+    let title = base;
 
     if let Err(e) = ops::upsert_project_full(hive, Actor::owner(), &slug, &title, "", None, (Some(&folder), None)) {
         return Res::err(400, &e);
