@@ -430,12 +430,15 @@ try {
   if (lbRes?.closed?.open) failures.push('interactive: clicking lightbox backdrop did not close #img-lightbox');
 
   await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('x:claude:demo')}` });
-  await waitReady('[data-v5-sub-id="sub-run-1"]');
+  await waitReady('[data-v5-rpanel-toggle]');
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
-    const hasSubTab = Boolean(document.querySelector('[data-v5-atab-sess="subagents"]'));
-    document.querySelector('[data-v5-sub-id="sub-run-1"]')?.click();
+    const noLegacyTopSub = !document.querySelector('[data-v5-atab-sess="subagents"]') && !document.querySelector('[data-v5-atab-sess="live"]');
+    document.querySelector('[data-v5-rpanel-toggle]')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    const hasSubTab = Boolean(document.querySelector('#v5-rpanel [data-v5-rptab="subagents"]'));
+    document.querySelector('#v5-rpanel [data-v5-sub-id="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 250));
-    const subText = document.querySelector('#v5-main')?.innerText || '';
+    const subText = document.querySelector('#v5-rpanel')?.innerText || '';
     document.querySelector('[data-v5-atab-sess="logs"]')?.click();
     await new Promise(r => setTimeout(r, 250));
     const imgChip = document.querySelector('.v5-logs-wrap .attachment-img');
@@ -444,9 +447,9 @@ try {
     await new Promise(r => setTimeout(r, 120));
     const chipOpened = Boolean(window.__hiveLightboxState?.()?.open);
     document.querySelector('#lb-stage')?.click();
-    return { hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified'), chipLabel, chipOpened };
+    return { noLegacyTopSub, hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified'), chipLabel, chipOpened };
   })()` })).result?.value;
-  if (!agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent subagent transcript failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent right-panel subagent transcript failed (${JSON.stringify(agRes)})`);
   if (agRes?.chipLabel !== 'Image 1' || !agRes?.chipOpened) failures.push(`interactive: agent Logs Image 1 chip lightbox failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);

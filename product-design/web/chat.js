@@ -929,8 +929,22 @@ function maskInlineMath(text, tokens, esc) {
   return out;
 }
 
-export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
+const AUTO_FILE_EXT = 'md|markdown|mdx|txt|pdf|html|htm|sh|bash|zsh|rs|swift|py|js|mjs|cjs|ts|tsx|jsx|svelte|json|toml|yaml|yml|css|scss|sql|lean|c|h|cpp|go|java|kt|csv|tsv|xml|png|jpg|jpeg|webp|svg|tex';
+const CODE_FILE_RE = new RegExp(`^(?:~\\/|\\.\\.?\\/|\\/)?(?:(?:[A-Z][A-Za-z0-9_-]*\\s+\\d+|[A-Za-z0-9_.-]+)\\/)*[A-Za-z0-9_.-]+\\.(?:${AUTO_FILE_EXT})(?::\\d+(?:-\\d+)?)?$`, 'i');
+const PROSE_FILE_RE = new RegExp(`https?:\\/\\/[^\\s<>"')]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|(?<![A-Za-z0-9_@/.:-])((?:~\\/|\\.\\.?\\/|\\/)?(?:(?:[A-Z][A-Za-z0-9_-]*\\s+\\d+|[A-Za-z0-9_.-]+)\\/)*[A-Za-z0-9_.-]+\\.(?:${AUTO_FILE_EXT})(?::\\d+(?:-\\d+)?)?)(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`, 'gi');
+const CODE_HIVE_ROUTE_RE = /^(?:(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})|\/api\/tasks\/(\d+)\/view)$/i;
+const PROSE_HIVE_ROUTE_RE = /(?<![A-Za-z0-9_@:/-])(?:(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})|\/api\/tasks\/(\d+)\/view)(?![A-Za-z0-9_/-])/gi;
+
+export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } = {}) {
   const jsAttr = s => String(s || '').replace(/\\/g, '\\\\').replace(/'/g, '&#39;');
+  const fileJumpLink = (rawPath, innerHtml) => {
+    const lm = String(rawPath || '').match(/^(.*):(\d+(?:-\d+)?)$/);
+    const cleanP = (lm ? lm[1] : String(rawPath || '')).replace(/^\.\//, '');
+    const anchor = lm ? `#L${lm[2].replace('-', '-L')}` : '';
+    const href = `hive://file?path=${encodeURIComponent(cleanP)}${project ? `&project=${encodeURIComponent(project)}` : ''}${anchor}`;
+    const t = esc(href);
+    return `<a href="${t}" class="hive-jump hive-file-link" title="${esc(rawPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${innerHtml}</a>`;
+  };
   const shotBtn = (srcEsc, capEsc, compact = false) => {
     const alt = capEsc || 'Evidence screenshot';
     const st = compact ? ' style="margin:0;max-width:240px;text-align:left;color:var(--fg)"' : '';
@@ -939,7 +953,9 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
   };
   let gallery = [], gallerySeen = new Set();
   const inline = s => {
-    const htmlImgs = [], codeSpans = [], mathSpans = [];
+    const htmlImgs = [], codeSpans = [], mathSpans = [], linkSpans = [];
+    const stashLink = html => { const idx = linkSpans.length; linkSpans.push(html); return `\uE002LNK${idx}\uE003`; };
+    const expandCodePlain = str => str.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => `<code>${esc(codeSpans[Number(idx)])}</code>`);
     let masked = String(s || '').replace(/`([^`]+)`/g, (_, c) => {
       const idx = codeSpans.length; codeSpans.push(c); return `\uE002CODE${idx}\uE003`;
     });
@@ -954,10 +970,9 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
       masked = maskInlineMath(masked, mathSpans, esc);
     }
     let out = esc(masked);
-    if (codeSpans.length) out = out.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => `<code>${esc(codeSpans[Number(idx)])}</code>`);
     out = out.replace(/\*\*((?:(?!\*\*).)+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, lbl, href) => {
-      const f = decodeHiveFileHref(href);
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:hive:\/\/|file:\/\/|\/(?:var|Users|opt|home|tmp)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, rawLbl, href) => {
+      const lbl = expandCodePlain(rawLbl), f = decodeHiveFileHref(href);
       const plain = lbl.replace(/<[^>]+>/g, '').trim();
       if (f && (OUTCOME_IMG_EXT.test(f.localPath) || (bang && OUTCOME_IMG_EXT.test(plain)))) {
         const rawSrc = esc(`/api/file-preview?path=${encodeURIComponent(f.localPath)}&raw=1`);
@@ -965,33 +980,48 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
         if (!gallerySeen.has(rawSrc)) { gallerySeen.add(rawSrc); gallery.push({ srcEsc: rawSrc, capEsc: cap }); }
       }
       const t = f ? esc(f.target) : href, title = f ? ` title="${esc(f.localPath)}"` : '';
-      return `<a href="${t}" class="hive-jump"${title} onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
+      return stashLink(`<a href="${t}" class="hive-jump"${title} onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`);
     });
-    out = out.replace(/(!?)\[([^\]]+)\]\(((?:https?:\/\/|\/(?:api|app)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, lbl, href) => {
-      const plain = lbl.replace(/<[^>]+>/g, '').trim();
+    out = out.replace(/(!?)\[([^\]]+)\]\(((?:https?:\/\/|\/(?:api|app)\/)(?:[^()\s]|\([^()\s]*\))+)\)/g, (_, bang, rawLbl, href) => {
+      const lbl = expandCodePlain(rawLbl), plain = lbl.replace(/<[^>]+>/g, '').trim();
       if (isWebOutcomeImage(href, plain, !!bang)) {
         if (!gallerySeen.has(href)) { gallerySeen.add(href); gallery.push({ srcEsc: href, capEsc: plain }); }
-        return `<a href="${href}" target="_blank" rel="noopener" onclick="event.preventDefault();openLightbox('${jsAttr(href)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`;
+        return stashLink(`<a href="${href}" target="_blank" rel="noopener" onclick="event.preventDefault();openLightbox('${jsAttr(href)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`);
       }
       if (!bang && isViewableApiFile(href, plain)) {
-        return `<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${jsAttr(href)}')">${lbl} ›</a>`;
+        return stashLink(`<a href="${href}" class="hive-jump" onclick="event.preventDefault();openHiveTarget('${jsAttr(href)}')">${lbl} ›</a>`);
       }
-      return `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`;
+      return stashLink(`<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`);
     });
     if (baseDir) {
-      out = out.replace(/(!?)\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (m, bang, lbl, href) => {
+      out = out.replace(/(!?)\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (m, bang, rawLbl, href) => {
         const rel = resolveRelativeFileHref(baseDir, href);
         if (!rel) return m;
-        const plain = lbl.replace(/<[^>]+>/g, '').trim();
+        const lbl = expandCodePlain(rawLbl), plain = lbl.replace(/<[^>]+>/g, '').trim();
         if (bang && OUTCOME_IMG_EXT.test(rel.localPath)) {
           const rawSrc = esc(`/api/file-preview?path=${encodeURIComponent(rel.localPath)}&raw=1`);
           if (!gallerySeen.has(rawSrc)) { gallerySeen.add(rawSrc); gallery.push({ srcEsc: rawSrc, capEsc: plain }); }
-          return `<a href="${rawSrc}" onclick="event.preventDefault();openLightbox('${jsAttr(rawSrc)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`;
+          return stashLink(`<a href="${rawSrc}" onclick="event.preventDefault();openLightbox('${jsAttr(rawSrc)}','${jsAttr(plain || 'Image')}')">${lbl}</a>`);
         }
         const t = esc(rel.target);
-        return `<a href="${t}" class="hive-jump" title="${esc(rel.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`;
+        return stashLink(`<a href="${t}" class="hive-jump" title="${esc(rel.localPath)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${lbl} ›</a>`);
       });
     }
+    if (codeSpans.length) {
+      out = out.replace(/\uE002CODE(\d+)\uE003/g, (_, idx) => {
+        const rawCode = codeSpans[Number(idx)], trim = rawCode.trim();
+        const rm = trim.match(CODE_HIVE_ROUTE_RE);
+        if (rm) {
+          const href = rm[1] ? `hive://app/${rm[1].replace(/\.+$/, '')}` : `hive://task-view/${rm[2]}`;
+          const t = esc(href);
+          return stashLink(`<a href="${t}" class="hive-jump hive-file-link" title="${esc(trim)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')"><code>${esc(rawCode)}</code></a>`);
+        }
+        if (CODE_FILE_RE.test(trim) && !/:\/\//.test(trim) && !trim.includes('@')) return stashLink(fileJumpLink(trim, `<code>${esc(rawCode)}</code>`));
+        return stashLink(`<code>${esc(rawCode)}</code>`);
+      });
+    }
+    out = out.split(/(<[^>]+>|\uE002[A-Z]+\d+\uE003)/g).map(seg => (!seg || seg.startsWith('<') || seg.startsWith('\uE002')) ? seg : seg.replace(PROSE_FILE_RE, (m, fp) => fp ? fileJumpLink(fp, esc(fp)) : m).replace(PROSE_HIVE_ROUTE_RE, (m, slug, tid) => { const h = slug ? `hive://app/${slug.replace(/\.+$/, '')}` : `hive://task-view/${tid}`; const t = esc(h); return `<a href="${t}" class="hive-jump hive-file-link" title="${esc(m)}" onclick="event.preventDefault();openHiveTarget('${jsAttr(t)}')">${esc(m)}</a>`; })).join('');
+    if (linkSpans.length) out = out.replace(/\uE002LNK(\d+)\uE003/g, (_, idx) => linkSpans[Number(idx)] || '');
     if (htmlImgs.length) {
       out = out.replace(/\uE002HIMG(\d+)\uE003/g, (_, idx) => {
         const im = htmlImgs[Number(idx)];
@@ -1069,7 +1099,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '' } = {}) {
       let body = inner.join('\n').trim(), sum = 'Details';
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
       if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
-      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc, { baseDir })}</div></details>`);
+      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc, { baseDir, project })}</div></details>`);
       flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }

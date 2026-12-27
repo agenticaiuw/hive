@@ -29,8 +29,19 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
     for r in hive.db.all("select project, max(updated) as updated from tasks where trim(project)!='' group by project order by updated desc limit 30", &[]) {
         let slug = s(&r["project"]).trim().to_string();
         if !slug.is_empty() && !known.contains(&slug.to_ascii_lowercase()) {
-            rows.push(json!({"slug":slug,"title":slug,"summary":"","default_nodes":"[]","status":"active","updated":r["updated"]}));
+            rows.push(json!({"slug":slug,"title":slug,"summary":"","default_nodes":"[]","path":"","status":"active","updated":r["updated"]}));
         }
+    }
+    for row in &mut rows {
+        let slug = s(&row["slug"]);
+        let path = s(&row["path"]);
+        let vm_path = hive.project_dir(&slug).ok().filter(|p| p.is_dir())
+            .or_else(|| slug.eq_ignore_ascii_case("hive").then(|| hive.repo.clone()).flatten().filter(|p| p.is_dir()))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let has_folder = !path.trim().is_empty() || !vm_path.is_empty();
+        row["vm_path"] = json!(vm_path);
+        row["has_folder"] = json!(has_folder);
     }
     rows
 }
@@ -103,17 +114,12 @@ pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
         .unwrap_or(Value::Null);
     let elapsed_s = ((aid["updated"].as_i64().unwrap_or(0) - aid["at"].as_i64().unwrap_or(0)).max(0)) / 1000;
     json!({
-        "task_id": task_id,
-        "status": s(&aid["status"]),
+        "task_id": task_id, "status": s(&aid["status"]),
         "tool_calls": calls["total"].as_i64().unwrap_or(0) + tool_logs["total"].as_i64().unwrap_or(0),
         "tool_errors": calls["errors"].as_i64().unwrap_or(0),
-        "approvals_used": aprs["used"].as_i64().unwrap_or(0),
-        "approvals_pending": aprs["pending"].as_i64().unwrap_or(0),
-        "checks_passed": checks["passed"].as_i64().unwrap_or(0),
-        "checks_failed": checks["failed"].as_i64().unwrap_or(0),
-        "diff_stat": diff_stat,
-        "context_inject": context_inject,
-        "elapsed_sec": elapsed_s,
+        "approvals_used": aprs["used"].as_i64().unwrap_or(0), "approvals_pending": aprs["pending"].as_i64().unwrap_or(0),
+        "checks_passed": checks["passed"].as_i64().unwrap_or(0), "checks_failed": checks["failed"].as_i64().unwrap_or(0),
+        "diff_stat": diff_stat, "context_inject": context_inject, "elapsed_sec": elapsed_s,
     })
 }
 
@@ -181,31 +187,20 @@ pub fn inspect(hive: &Hive, kind: &str, id: i64, name: &str) -> Result<Value, St
             let last_at =
                 log.first().and_then(|r| r["at"].as_i64()).or_else(|| task["updated"].as_i64()).unwrap_or(0);
             let started_at = task["at"].as_i64().unwrap_or(last_at);
-            Ok(
-                json!({"task":task,"worker":worker,"elapsed_sec":(t_now-started_at).max(0)/1000,"idle_sec":(t_now-last_at).max(0)/1000,"recent_log":log,"messages":messages,"locks":hive.locks()}),
-            )
+    Ok(json!({"task":task,"worker":worker,"elapsed_sec":(t_now-started_at).max(0)/1000,"idle_sec":(t_now-last_at).max(0)/1000,"recent_log":log,"messages":messages,"locks":hive.locks()}))
         }
         "request" => Ok(json!({
             "request": hive.db.get("select * from requests where id=?", args!(id)).ok_or(format!("no request #{id}"))?,
             "tasks": hive.db.all("select id,title,project,status,nodes,progress,outcome,why,need from tasks where request_id=? order by id", args!(id)),
         })),
-        "rules" => Ok(
-            json!({"rules": if name.trim().is_empty() { hive.db.all("select id,text,scope,quote from rules where active=1 order by id", &[]) }
-            else { hive.db.all("select id,text,scope,quote from rules where active=1 and lower(scope) like lower(?) order by id", args!(format!("{}%", name.trim()))) }}),
-        ),
+        "rules" => Ok(json!({"rules": if name.trim().is_empty() { hive.db.all("select id,text,scope,quote from rules where active=1 order by id", &[]) } else { hive.db.all("select id,text,scope,quote from rules where active=1 and lower(scope) like lower(?) order by id", args!(format!("{}%", name.trim()))) }})),
         "worker" if id <= 0 => {
             let mut workers = hive.db.all("select a.id,a.role,a.kind,a.name,a.status,a.task_id,a.model,a.effort,t.title,t.project,t.status as task_status,t.progress,t.why,t.need,t.updated as task_updated,l.at as last_at,l.who as last_who,substr(l.text,1,200) as last_text from agents a left join tasks t on t.id=a.task_id left join log l on l.id=(select id from log where task_id=a.task_id and who in ('progress','agent','command','tool-item','needs you','done') order by id desc limit 1) where a.status in ('working','idle') order by a.id desc limit 20", &[]);
             for w in &mut workers {
                 let last_at = w["last_at"].as_i64().or_else(|| w["task_updated"].as_i64()).unwrap_or(0);
                 w["idle_sec"] = json!((t_now - last_at).max(0) / 1000);
-                if !s(&w["last_who"]).is_empty() {
-                    w["last_event"] = json!(format!("[{}] {}", s(&w["last_who"]), short(summary_text(&s(&w["last_text"])), 160)));
-                }
-                if let Some(m) = w.as_object_mut() {
-                    m.remove("last_at");
-                    m.remove("last_who");
-                    m.remove("last_text");
-                }
+                if !s(&w["last_who"]).is_empty() { w["last_event"] = json!(format!("[{}] {}", s(&w["last_who"]), short(summary_text(&s(&w["last_text"])), 160))); }
+                if let Some(m) = w.as_object_mut() { m.remove("last_at"); m.remove("last_who"); m.remove("last_text"); }
             }
             Ok(json!({"workers": workers, "locks": hive.locks()}))
         }
@@ -399,24 +394,11 @@ Media & Controls: <img>/<video>/<audio> from /api/files/<id>, inline <svg>/<canv
 /// emitted by some MCP tool serializers so live Workspace state maps never lose key lookup.
 pub fn sanitize_quoted_numeric_keys(v: &Value) -> Value {
     match v {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, val) in map {
-                let unwrapped = k
-                    .strip_prefix('"')
-                    .and_then(|r| r.strip_suffix('"'))
-                    .filter(|inner| !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()));
-                if let Some(clean_k) = unwrapped {
-                    if map.contains_key(clean_k) {
-                        continue;
-                    }
-                    out.insert(clean_k.to_string(), sanitize_quoted_numeric_keys(val));
-                } else {
-                    out.insert(k.clone(), sanitize_quoted_numeric_keys(val));
-                }
-            }
-            Value::Object(out)
-        }
+        Value::Object(map) => Value::Object(map.iter().filter_map(|(k, val)| {
+            let unwrapped = k.strip_prefix('"').and_then(|r| r.strip_suffix('"')).filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()));
+            if let Some(ck) = unwrapped { (!map.contains_key(ck)).then(|| (ck.to_string(), sanitize_quoted_numeric_keys(val))) }
+            else { Some((k.clone(), sanitize_quoted_numeric_keys(val))) }
+        }).collect()),
         Value::Array(arr) => Value::Array(arr.iter().map(sanitize_quoted_numeric_keys).collect()),
         _ => v.clone(),
     }
@@ -424,20 +406,13 @@ pub fn sanitize_quoted_numeric_keys(v: &Value) -> Value {
 
 /// RFC 7396 merge-patch in memory so owner edits (`owner_view_state`) always win over stale agent defaults.
 fn merge_json_patch(base: &mut Value, overlay: &Value) {
-    let Some(ov) = overlay.as_object() else { return; };
-    if ov.is_empty() { return; }
+    let Some(ov) = overlay.as_object().filter(|m| !m.is_empty()) else { return; };
     if !base.is_object() { *base = json!({}); }
     let bm = base.as_object_mut().unwrap();
     for (k, v) in ov {
-        if v.is_null() {
-            bm.remove(k);
-        } else if v.is_object() {
-            let entry = bm.entry(k.clone()).or_insert_with(|| json!({}));
-            if !entry.is_object() { *entry = json!({}); }
-            merge_json_patch(entry, v);
-        } else {
-            bm.insert(k.clone(), v.clone());
-        }
+        if v.is_null() { bm.remove(k); }
+        else if v.is_object() { let e = bm.entry(k.clone()).or_insert_with(|| json!({})); if !e.is_object() { *e = json!({}); } merge_json_patch(e, v); }
+        else { bm.insert(k.clone(), v.clone()); }
     }
 }
 
@@ -607,21 +582,16 @@ const META: [&str; 10] = ["kind", "category", "tags", "oss_engines", "votes", "a
 /// Marketplace metadata of an interface or add-on: what `item` states wins over what is already `known`;
 /// anything unstated is an add-on the owner's agent may tweak.
 fn addon_meta(item: &Value, known: &Value) -> serde_json::Map<String, Value> {
-    META.iter()
-        .filter_map(|&k| {
-            let default = match k { "kind" => Some(json!("addon")), "tweakable" => Some(json!(true)), _ => None };
-            Some((k.to_string(), [&item[k], &known[k]].into_iter().find(|v| !v.is_null()).cloned().or(default)?))
-        })
-        .collect()
+    META.iter().filter_map(|&k| {
+        let default = match k { "kind" => Some(json!("addon")), "tweakable" => Some(json!(true)), _ => None };
+        Some((k.to_string(), [&item[k], &known[k]].into_iter().find(|v| !v.is_null()).cloned().or(default)?))
+    }).collect()
 }
 
 /// A stored app as clients and bundles see it: its metadata sits beside its title, like a marketplace entry's.
 fn app_row(mut row: Value) -> Value {
     let known = serde_json::from_str(&s(&row["meta"])).unwrap_or(Value::Null);
-    if let Some(r) = row.as_object_mut() {
-        r.remove("meta");
-        r.extend(addon_meta(&Value::Null, &known));
-    }
+    if let Some(r) = row.as_object_mut() { r.remove("meta"); r.extend(addon_meta(&Value::Null, &known)); }
     row
 }
 
@@ -630,25 +600,13 @@ fn app_row(mut row: Value) -> Value {
 pub fn save_app(hive: &Hive, app: &Value) -> Result<Value, String> {
     let slug = clean_slug(&s(&app["slug"]))?;
     let existing = hive.db.get("select title,description,html,meta from apps where slug=?", args!(slug.clone()));
-    let html = match app.get("html") {
-        None | Some(Value::Null) => existing.as_ref().map(|r| s(&r["html"])).unwrap_or_default(),
-        Some(_) => s(&app["html"]),
-    };
-    if html.trim().is_empty() || html.len() > 1024 * 1024 {
-        return Err("Give non-empty app HTML under 1 MB.".into());
-    }
+    let html = match app.get("html") { None | Some(Value::Null) => existing.as_ref().map(|r| s(&r["html"])).unwrap_or_default(), Some(_) => s(&app["html"]) };
+    if html.trim().is_empty() || html.len() > 1024 * 1024 { return Err("Give non-empty app HTML under 1 MB.".into()); }
     let title = Some(s(&app["title"])).filter(|t| !t.trim().is_empty())
-        .or_else(|| existing.as_ref().map(|r| s(&r["title"])).filter(|t| !t.trim().is_empty()))
-        .unwrap_or_else(|| slug.clone());
-    let desc = match app.get("description") {
-        Some(Value::String(d)) => d.trim().to_string(),
-        _ => existing.as_ref().map(|r| s(&r["description"])).unwrap_or_default(),
-    };
+        .or_else(|| existing.as_ref().map(|r| s(&r["title"])).filter(|t| !t.trim().is_empty())).unwrap_or_else(|| slug.clone());
+    let desc = match app.get("description") { Some(Value::String(d)) => d.trim().to_string(), _ => existing.as_ref().map(|r| s(&r["description"])).unwrap_or_default() };
     let known = existing.as_ref().and_then(|r| serde_json::from_str(&s(&r["meta"])).ok()).unwrap_or(Value::Null);
-    hive.db.run(
-        "insert into apps(slug,title,description,html,meta,updated) values(?,?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,meta=excluded.meta,updated=excluded.updated",
-        args!(slug.clone(), title.trim(), desc, html, Value::Object(addon_meta(app, &known)).to_string(), now()),
-    );
+    hive.db.run("insert into apps(slug,title,description,html,meta,updated) values(?,?,?,?,?,?) on conflict(slug) do update set title=excluded.title,description=excluded.description,html=excluded.html,meta=excluded.meta,updated=excluded.updated", args!(slug.clone(), title.trim(), desc, html, Value::Object(addon_meta(app, &known)).to_string(), now()));
     hive.bump();
     Ok(hive.db.get("select slug,title,description,version,updated,meta from apps where slug=?", args!(slug)).map(app_row).unwrap_or(json!({})))
 }
@@ -656,20 +614,11 @@ pub fn save_app(hive: &Hive, app: &Value) -> Result<Value, String> {
 /// Update only title, description, and marketplace metadata of an existing local app without touching its HTML or state.
 pub fn update_app_meta(hive: &Hive, slug_raw: &str, patch: &Value) -> Result<Value, String> {
     let slug = clean_slug(slug_raw)?;
-    let existing = hive.db.get("select title,description,meta from apps where slug=?", args!(slug.clone()))
-        .ok_or_else(|| format!("no app '{slug}'"))?;
-    let title = Some(s(&patch["title"])).filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| s(&existing["title"]));
-    let desc = match patch.get("description") {
-        Some(Value::String(d)) => d.trim().to_string(),
-        _ => s(&existing["description"]),
-    };
+    let existing = hive.db.get("select title,description,meta from apps where slug=?", args!(slug.clone())).ok_or_else(|| format!("no app '{slug}'"))?;
+    let title = Some(s(&patch["title"])).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| s(&existing["title"]));
+    let desc = match patch.get("description") { Some(Value::String(d)) => d.trim().to_string(), _ => s(&existing["description"]) };
     let known = serde_json::from_str(&s(&existing["meta"])).unwrap_or(Value::Null);
-    let meta = Value::Object(addon_meta(patch, &known)).to_string();
-    hive.db.run(
-        "update apps set title=?, description=?, meta=?, updated=? where slug=?",
-        args!(title.trim(), desc, meta, now(), slug.clone()),
-    );
+    hive.db.run("update apps set title=?, description=?, meta=?, updated=? where slug=?", args!(title.trim(), desc, Value::Object(addon_meta(patch, &known)).to_string(), now(), slug.clone()));
     hive.bump();
     Ok(hive.db.get("select slug,title,description,version,updated,meta from apps where slug=?", args!(slug)).map(app_row).unwrap_or(json!({})))
 }
@@ -699,12 +648,8 @@ pub fn export_addon(hive: &Hive, slug: &str) -> Result<Value, String> {
     redacted += nt + nd;
     let raw_st = serde_json::from_str::<Value>(&s(&app["state_json"])).unwrap_or(json!({}));
     let demo_state = sanitize_demo_value("", &raw_st, &mut redacted);
-    if let Some(m) = app.as_object_mut() {
-        m.remove("state_json");
-        m.insert("html".into(), json!(html.clone()));
-        m.insert("title".into(), json!(title));
-        m.insert("description".into(), json!(desc));
-    }
+    let Some(m) = app.as_object_mut() else { return Ok(json!({"format": "hive-addon-v1"})); };
+    m.remove("state_json"); m.insert("html".into(), json!(html.clone())); m.insert("title".into(), json!(title)); m.insert("description".into(), json!(desc));
     let rules = hive.db.all("select text,scope,code,coalesce(check_cmd,'') as check_cmd from rules where active=1 and lower(scope)=lower(?)", args!(format!("project:{slug}")));
     Ok(json!({"format": "hive-addon-v1", "permissions": [], "sha256": crate::api::hash(&html), "redacted_count": redacted, "demo_state": demo_state, "app": app, "rules": rules}))
 }
@@ -775,22 +720,14 @@ pub fn publish_addon_preview(hive: &Hive, slug_raw: &str) -> Result<(String, Str
     let cfg = crate::edge::load_config(&hive.db);
     let endpoint = if cfg.worker_url.is_empty() { "(Cloudflare Edge Worker URL not configured)".into() } else { format!("{}/api/marketplace/publish", cfg.worker_url) };
     let target_url = if cfg.worker_url.is_empty() { String::new() } else { format!("{}/api/marketplace/bundles/{slug}", cfg.worker_url) };
-    let mut lines = vec![
-        format!("Registry: {endpoint}"),
-        format!("Slug: {slug}"),
-        format!("Title: {}", s(&app["title"])),
-        format!("Kind: {} · Category: {}", s(&app["kind"]), s(&app["category"])),
-    ];
+    let mut lines = vec![format!("Registry: {endpoint}"), format!("Slug: {slug}"), format!("Title: {}", s(&app["title"])), format!("Kind: {} · Category: {}", s(&app["kind"]), s(&app["category"]))];
     for (lbl, k) in [("Author", "author"), ("Repo URL", "repo_url"), ("Preview URL", "preview_url"), ("Description", "description")] {
         let v = s(&app[k]);
         if !v.trim().is_empty() { lines.push(format!("{lbl}: {}", v.trim())); }
     }
     let tags: Vec<&str> = app["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     if !tags.is_empty() { lines.push(format!("Tags: {}", tags.join(", "))); }
-    let html_len = s(&app["html"]).len();
-    let sha = s(&bundle["sha256"]);
-    let redacted = bundle["redacted_count"].as_u64().unwrap_or(0);
-    lines.push(format!("Bundle: {html_len} bytes HTML · SHA-256 {} · {redacted} PII item(s) scrubbed (private app state & personal project rules excluded)", short(&sha, 16)));
+    lines.push(format!("Bundle: {} bytes HTML · SHA-256 {} · {} PII item(s) scrubbed (private app state & personal project rules excluded)", s(&app["html"]).len(), short(&s(&bundle["sha256"]), 16), bundle["redacted_count"].as_u64().unwrap_or(0)));
     Ok((lines.join("\n"), "Hive Marketplace".into(), target_url))
 }
 

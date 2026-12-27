@@ -40,6 +40,15 @@ final class IdeStore: ObservableObject {
                           "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel])
         })
     }
+    enum RightPanelTab: String, Equatable { case subagents, files, browser }
+    @Published var rightPanelOpen = false
+    @Published var rightPanelTab: RightPanelTab = .subagents
+    @Published var rightPanelShowFilesList = false
+    @Published var rightPanelProjectFiles: [ProjectFileEntry] = []
+    @Published var rightPanelLoadingFiles = false
+    @Published var rightPanelFilesSlug = ""
+    @Published var rightPanelBrowserURL = ""
+    let rightPanelFileModel = FileViewerModel()
     @Published var inspectedSubagent: SubagentItem? = nil
     var inspectedSubagentParentTaskId: Int = 0
     @Published var subagentLog: [ChatEntry] = []
@@ -609,170 +618,50 @@ final class IdeStore: ObservableObject {
                     lastNowPublish = Date()
                 }
             }
-            let state: [String: Any]? = (cond.status == 200 ? cond.data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil)
+            let parsed: ParsedDashboardState?
+            if cond.status == 200, let rawData = cond.data {
+                let prevTok = Dictionary(tasks.map { ($0.id, $0.tokens) }, uniquingKeysWith: max)
+                parsed = await Task.detached(priority: .userInitiated) {
+                    IdeStore.parseDashboardState(data: rawData, prevTok: prevTok)
+                }.value
+            } else {
+                parsed = nil
+            }
             let applyRules: ([[String: Any]]) -> Void = { [self] rs in
                 let next = rs.filter { ($0["active"] as? Int ?? 1) != 0 }.map(RuleItem.parse)
                 if next != rules { rules = next }
             }
-            if let v = state {
-                if let rs = v["rules"] as? [[String: Any]] { applyRules(rs) }
-                if let ps = v["projects"] as? [[String: Any]] {
-                    let next = ps.map { ProjectItem(slug: $0["slug"] as? String ?? "", title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""), path: $0["path"] as? String ?? "", leadAgentId: ($0["lead_agent_id"] as? NSNumber)?.intValue ?? 0, leadTaskId: ($0["lead_task_id"] as? NSNumber)?.intValue ?? 0) }
-                    if next != projects { projects = next }
-                }
-                var agentMeta: [Int: (kind: String, model: String, effort: String)] = [:]
-                let usageMap = (v["agents"] as? [[String: Any]] ?? []).reduce(into: [Int: Int]()) { acc, a in
-                    guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0 else { return }
-                    agentMeta[aid] = (a["kind"] as? String ?? "", a["model"] as? String ?? "", a["effort"] as? String ?? "")
-                    guard let raw = a["usage"] as? String, let d = raw.data(using: .utf8),
-                          let obj = try? JSONSerialization.jsonObject(with: d) as? [String: [String: Any]] else { return }
-                    let sum = obj.values.reduce(0) { $0 + (($1["total"] as? NSNumber)?.intValue ?? 0) }
-                    if sum > 0 { acc[aid] = sum }
-                }
-                if let ts = v["tasks"] as? [[String: Any]] {
-                    let prevTok = Dictionary(tasks.map { ($0.id, $0.tokens) }, uniquingKeysWith: max)
-                    var next = ts.map { r in
-                        func summary(_ key: String) -> String { Self.summary(r[key] as? String ?? "") }
-                        let ci = (r["context_inject"] as? [String: Any])
-                            ?? ((r["context_inject"] as? String).flatMap { $0.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-                            ?? [:]
-                        let ciRules = ((ci["rule_ids"] ?? ci["rules"]) as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue }.filter { $0 > 0 } ?? []
-                        let tid = r["id"] as? Int ?? 0, aid = (r["agent_id"] as? NSNumber)?.intValue ?? 0
-                        let rawTok = (r["tokens"] as? NSNumber)?.intValue
-                            ?? (r["total_tokens"] as? NSNumber)?.intValue
-                            ?? ((r["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue
-                            ?? usageMap[aid] ?? 0
-                        let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
-                        var depIds: [Int] = []
-                        if let rawDep = r["depends_on_json"] as? String, let dData = rawDep.data(using: .utf8),
-                           let arr = try? JSONSerialization.jsonObject(with: dData) as? [Any] {
-                            for el in arr { if let n = (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) } }
-                        }
-                        if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !depIds.contains(d0) { depIds.insert(d0, at: 0) }
-                        let cl = ClarifyPrompt.parse(r["clarify"])
-                        return TaskItem(
-                            id: tid, title: r["title"] as? String ?? "",
-                            status: r["status"] as? String ?? "", project: r["project"] as? String ?? "",
-                            need: summary("need"), updated: ((r["updated"] ?? r["at"]) as? NSNumber)?.int64Value ?? 0,
-                            sessionTitle: r["session_title"] as? String ?? "",
-                            why: summary("why"), quote: summary("quote"), outcome: summary("outcome"),
-                            progress: summary("progress"), lastLog: ["tool-item", "command"].contains(r["last_log_who"] as? String ?? "") ? "" : summary("last_log"),
-                            lastLogWho: r["last_log_who"] as? String ?? "", mode: r["mode"] as? String ?? "", device: r["device"] as? String ?? "",
-                            sourceNode: r["source_node"] as? String ?? "", origin: r["origin"] as? String ?? "",
-                            hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
-                            workspaceDecision: r["workspace_decision"] as? Bool ?? false,
-                            question: cl?.question ?? "",
-                            viewRev: (r["view_rev"] as? NSNumber)?.int64Value ?? 0,
-                            parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
-                            handoffFrom: r["handoff_from"] as? String ?? "",
-                            agentId: aid, agentRole: r["agent_role"] as? String ?? "",
-                            agentKind: r["agent_kind"] as? String ?? "", agentName: r["agent_name"] as? String ?? "",
-                            provider: (r["provider"] as? String) ?? "",
-                            agentModel: (r["agent_model"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.model ?? ""),
-                            agentEffort: (r["agent_effort"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (agentMeta[aid]?.effort ?? ""),
-                            toolCalls: (r["tool_calls"] as? NSNumber)?.intValue ?? 0, toolErrors: (r["tool_errors"] as? NSNumber)?.intValue ?? 0, tokens: tok,
-                            checksPassed: (r["checks_passed"] as? NSNumber)?.intValue ?? 0, checksFailed: (r["checks_failed"] as? NSNumber)?.intValue ?? 0,
-                            diffStat: (r["diff_stat"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                            contextInjectTrigger: ci["trigger"] as? String ?? "", contextInjectNote: ci["note"] as? String ?? "",
-                            contextInjectRules: ciRules, contextInjectCount: (ci["count"] as? NSNumber)?.intValue ?? 0,
-                            clarifyOptions: cl?.options ?? [], clarifyTaskId: cl?.taskId ?? 0,
-                            needsIsError: r["needs_is_error"] as? Bool,
-                            hasPendingApproval: (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1),
-                            isSystemService: (r["is_system_service"] as? Bool) ?? false,
-                            reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
-                            checkedAt: (r["checked_at"] as? NSNumber)?.int64Value ?? 0,
-                            checkedLogId: (r["checked_log_id"] as? NSNumber)?.intValue ?? 0,
-                            unreadUpdates: (r["unread_updates"] as? NSNumber)?.intValue ?? 0,
-                            pendingInboxCount: (r["pending_inbox_count"] as? NSNumber)?.intValue ?? 0,
-                            pinned: ((r["pinned"] as? NSNumber)?.intValue ?? 0) != 0 || (r["pinned"] as? Bool) == true,
-                            outcomeComplete: (r["outcome_complete"] as? Bool) == true,
-                            hasOutcomeHtml: ((r["has_outcome_html"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_html"] as? Bool) == true,
-                            hasOutcomeDiff: ((r["has_outcome_diff"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_diff"] as? Bool) == true,
-                            dependsOn: depIds,
-                            followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
-                            threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
-                            estimatedMins: (r["estimated_mins"] as? NSNumber)?.intValue ?? 0,
-                            startedAt: (r["started_at"] as? NSNumber)?.int64Value ?? 0,
-                            completedAt: (r["completed_at"] as? NSNumber)?.int64Value ?? 0,
-                            assignee: (r["assignee"] as? String ?? "agent").lowercased(),
-                            dueAt: (r["due_at"] as? NSNumber)?.int64Value ?? 0,
-                            activeMins: (r["active_mins"] as? NSNumber)?.doubleValue ?? 0,
-                            humanWaitMins: (r["human_wait_mins"] as? NSNumber)?.doubleValue ?? 0,
-                            timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1),
-                            clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? ""
-                        )
-                    }
-                    if next.contains(where: { $0.codexThreadID != nil }) {
-                        let names = Self.codexTitles()
-                        for i in next.indices { next[i].applyChatName(from: names) }
-                    }
-                    applyOptimisticReadState(to: &next); if next != tasks { tasks = next; pruneStaleDraftAliases() }
+            if let p = parsed {
+                if let next = p.rules, next != rules { rules = next }
+                if let next = p.projects, next != projects { projects = next }
+                if var next = p.tasks {
+                    applyOptimisticReadState(to: &next)
+                    if next != tasks { tasks = next; pruneStaleDraftAliases() }
                     MacControlIndicator.shared.refreshDialogue()
                 }
-                if let rows = v["approvals"] as? [[String: Any]] {
-                    let text = { (r: [String: Any], k: String) -> String in r[k] as? String ?? "" }
-                    let flag = { (r: [String: Any], k: String) -> Bool in (r[k] as? Bool) ?? ((r[k] as? NSNumber)?.intValue == 1) }
-                    let next = rows.map { r in
-                        let canAlways = (r["can_always_allow"] as? Bool) ?? (r["can_always_allow"] as? NSNumber).map { $0.intValue != 0 }
-                        return ApprovalItem(id: text(r, "id"), taskId: (r["task_id"] as? NSNumber)?.intValue ?? 0, agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, tool: text(r, "tool"), action: text(r, "action"),
-                                            summary: text(r, "summary"), targetApp: text(r, "target_app"), targetUrl: text(r, "target_url"), status: text(r, "status"),
-                                            taskTitle: text(r, "task_title"), detail: r["detail"] as? String, previewHtml: text(r, "preview_html"), canAlwaysAllow: canAlways,
-                                            directExec: flag(r, "direct_exec"), directExecSilent: flag(r, "direct_exec_silent"))
-                    }.filter { $0.status == "pending" }
-                    if next != approvals { approvals = next }
+                if let next = p.approvals, next != approvals { approvals = next }
+                if let next = p.approvalPolicies, next != approvalPolicies { approvalPolicies = next }
+                if let am = p.autonomyMode, am != autonomyMode { autonomyMode = am }
+                if let next = p.objects, next != objects { objects = next }
+                if let next = p.lifePlanner, next != lifePlanner {
+                    let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running || next.lastAt != lifePlanner.lastAt || next.lastReply != lifePlanner.lastReply)
+                    lifePlanner = next
+                    if page == .coach && coachTab == .activity { markCoachReplySeen() }
+                    if refreshPlan { lifeViewRev += 1 }
                 }
-                if let rows = v["approval_policies"] as? [[String: Any]] {
-                    let next = rows.map(ApprovalPolicyItem.init)
-                    if next != approvalPolicies { approvalPolicies = next }
-                }
-                if let am = v["autonomy_mode"] as? String, !am.isEmpty, am != autonomyMode {
-                    autonomyMode = am
-                }
-                if let rows = v["objects"] as? [[String: Any]] {
-                    let next = rows.map(ObjectItem.init)
-                    if next != objects { objects = next }
-                }
-                if let lp = v["life_planner"] as? [String: Any] {
-                    let next = LifePlannerState(lp)
-                    if next != lifePlanner {
-                        let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running || next.lastAt != lifePlanner.lastAt || next.lastReply != lifePlanner.lastReply)
-                        lifePlanner = next
-                        if page == .coach && coachTab == .activity { markCoachReplySeen() }
-                        if refreshPlan { lifeViewRev += 1 }
-                    }
-                }
-                let nextPrompt = CoachNextPrompt(v["coach_prompt"] as? [String: Any])
-                if nextPrompt != coachPrompt { coachPrompt = nextPrompt }
-                if let rows = v["apps"] as? [[String: Any]] {
-                    let next = rows.map(AppItem.init)
-                    if next != apps { apps = next }
-                }
-                if let ns = v["nodes"] as? [[String: Any]] {
-                    let next = ns.map { d -> NodeItem in
-                        let meta = (d["meta"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-                        return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: meta?["engine"] as? String ?? "")
-                    }
-                    if next != nodes { nodes = next }
-                }
-                if let ao = v["always_on_agents"] as? [[String: Any]] {
-                    let next = ao.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty }
-                    if next != alwaysOnAgents { alwaysOnAgents = next }
-                }
-                if let sp = v["specialists"] as? [[String: Any]] {
-                    let next = sp.map(SpecialistItem.init).filter { !$0.title.isEmpty }
-                    if next != specialists { specialists = next }
-                }
-                let nextPlanning = (v["planning"] as? Bool) ?? false
-                if nextPlanning != planning { planning = nextPlanning }
-                let nextPlanningFolders = Set((v["planning_folders"] as? [String]) ?? [])
-                if nextPlanningFolders != planningFolders { planningFolders = nextPlanningFolders }
-                let nextNow = (v["now"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
-                if abs(nextNow - now) >= 30_000 || now == 0 {
-                    now = nextNow
+                if p.coachPrompt != coachPrompt { coachPrompt = p.coachPrompt }
+                if let next = p.apps, next != apps { apps = next }
+                if let next = p.nodes, next != nodes { nodes = next }
+                if let next = p.alwaysOnAgents, next != alwaysOnAgents { alwaysOnAgents = next }
+                if let next = p.specialists, next != specialists { specialists = next }
+                if p.planning != planning { planning = p.planning }
+                if p.planningFolders != planningFolders { planningFolders = p.planningFolders }
+                if abs(p.now - now) >= 30_000 || now == 0 {
+                    now = p.now
                     lastNowPublish = Date()
                 }
             }
-            if (page == .rules || searching), (state?["rules"] as? [[String: Any]]) == nil, let rs = await api("GET", "/api/rules") as? [[String: Any]] { applyRules(rs) }
+            if (page == .rules || searching), parsed?.rules == nil, let rs = await api("GET", "/api/rules") as? [[String: Any]] { applyRules(rs) }
             if page == .knowledge || searching, let m = await api("GET", "/api/memory") as? [String: Any] {
                 var next: [Fact] = []
                 for (sec, title) in [("profile", "Facts"), ("contacts", "Contacts"), ("playbooks", "Playbooks")] {
@@ -1173,7 +1062,16 @@ final class IdeStore: ObservableObject {
     }
 
     nonisolated static func summary(_ text: String) -> String {
-        if text.range(of: "\\{\\s*\"", options: .regularExpression) != nil { return "" }
+        var sawOpenBrace = false
+        for b in text.utf8 {
+            if sawOpenBrace {
+                if b == 0x22 { return "" }
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C { continue }
+                sawOpenBrace = (b == 0x7B)
+            } else if b == 0x7B {
+                sawOpenBrace = true
+            }
+        }
         return text.hasPrefix("[working] ") ? String(text.dropFirst(10)) : text
     }
 

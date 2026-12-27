@@ -702,8 +702,7 @@ struct HiveIDEApp: App {
                     Button("Close to Menu Bar") { delegate.hideToMenuBar() }.keyboardShortcut("q")
                 }
                 CommandGroup(replacing: .newItem) {
-                    Button("New Task") { IdeStore.shared.show(.agents); NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }.keyboardShortcut("n")
-                    Button("Open Folder…") { IdeStore.shared.addProjectFolder() }.keyboardShortcut("o")
+                    Button("New Session") { IdeStore.shared.show(.agents); NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }.keyboardShortcut("n")
                 }
                 CommandGroup(after: .toolbar) {
                     Button("Hive") { IdeStore.shared.show(.agents) }.keyboardShortcut("1")

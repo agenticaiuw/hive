@@ -184,7 +184,7 @@ extension IdeStore {
             if taskId > 0 { fetchTaskOutcome(taskId, force: true) }
         }
     }
-    func openHiveTarget(_ target: String) {
+    func openHiveTarget(_ target: String, projectSlug: String? = nil, baseDir: String? = nil) {
         if target == "hive://catchup-close" { refreshState(); return }
         if target == "hive://orchestrator" { openOrchestrator(); return }
         if target == "hive://apps" { show(.apps); return }
@@ -226,12 +226,30 @@ extension IdeStore {
         }
         if RichOutcomeParser.isImageLink(isBang: false, label: "", href: target) { ImageLightboxPanel.shared.openSource(target); return }
         if let url = URL(string: target), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url); return }
-        if target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("/app/"),
-           let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) {
-            NSWorkspace.shared.open(srvURL); return
+        let trimmedTarget = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowTarget = trimmedTarget.lowercased()
+        let interactivePath: String? = {
+            if lowTarget.hasPrefix("hive://app/") {
+                let slug = String(trimmedTarget.dropFirst("hive://app/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                return slug.isEmpty ? nil : "/app/\(slug)"
+            }
+            if lowTarget.hasPrefix("/app/") { return trimmedTarget }
+            if lowTarget.hasPrefix("hive://task-view/") {
+                let tid = String(trimmedTarget.dropFirst("hive://task-view/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                return Int(tid).map { "/api/tasks/\($0)/view" }
+            }
+            if lowTarget.hasPrefix("/api/tasks/") && lowTarget.hasSuffix("/view") { return trimmedTarget }
+            return nil
+        }()
+        if let ipath = interactivePath, let n = node, let srvURL = Self.serverFileURL(for: ipath, base: n.base, token: n.token) {
+            rightPanelOpen = true
+            rightPanelTab = .browser
+            rightPanelBrowserURL = srvURL.absoluteString
+            NotificationCenter.default.post(name: FileMentionLinker.dismissOverlayNotification, object: nil)
+            return
         }
-        if FileViewerTarget.parse(target) != nil {
-            FileViewerPanel.shared.open(target: target)
+        if FileViewerTarget.parse(target, baseDir: baseDir, projectSlug: projectSlug) != nil {
+            FileViewerPanel.shared.open(target: target, baseDir: baseDir, projectSlug: projectSlug)
             return
         }
         if let n = node, let srvURL = Self.serverFileURL(for: target, base: n.base, token: n.token) { NSWorkspace.shared.open(srvURL); return }

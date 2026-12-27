@@ -3,9 +3,11 @@ import SwiftUI
 struct CalmRailProjectSummary: Identifiable, Equatable {
     var id: String { slug.isEmpty ? "_general" : slug }
     let slug, label: String
-    let totalCount, waitingCount, activeCount: Int
+    let totalCount, waitingCount, activeCount, doneCount, unreadDoneCount: Int
     let latestUpdated: Int64
     let focusTaskId: Int?
+    let focusTask: TaskItem?
+    let isCloud: Bool
 }
 
 struct CalmRailAgentSession: Identifiable, Equatable {
@@ -297,29 +299,128 @@ extension CalmRailModel {
             ?? c.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
     }
 
-    static func buildProjects(tasks: [TaskItem], projects: [ProjectItem]) -> [CalmRailProjectSummary] {
-        let live = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !isSecondaryProjectSubagent($0, projects: projects) && (!$0.isBackgroundService || $0.status == "needs") }
-        let grouped = Dictionary(grouping: live) { canonicalProjectSlug($0.project, projects: projects) }
+    static func buildProjects(tasks: [TaskItem], projects: [ProjectItem], vmConnected: Bool = false) -> [CalmRailProjectSummary] {
+        var projBySlug: [String: ProjectItem] = [:]
+        var projByTitle: [String: ProjectItem] = [:]
+        var projByPath: [String: ProjectItem] = [:]
+        for p in projects where !p.slug.isEmpty {
+            let lowSlug = p.slug.lowercased()
+            if projBySlug[lowSlug] == nil { projBySlug[lowSlug] = p }
+            let lowTitle = p.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !lowTitle.isEmpty, projByTitle[lowTitle] == nil { projByTitle[lowTitle] = p }
+            let pp = p.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pNorm = (pp.hasSuffix("/") && pp.count > 1 ? String(pp.dropLast()) : pp).lowercased()
+            if !pNorm.isEmpty, projByPath[pNorm] == nil { projByPath[pNorm] = p }
+        }
+        func resolveSlug(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            let low = trimmed.lowercased()
+            let norm = (trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed).lowercased()
+            if let hit = projBySlug[low] ?? projByTitle[low] ?? projByPath[norm] { return hit.slug }
+            return trimmed
+        }
+
+        var grouped: [String: [TaskItem]] = [:]
+        for t in tasks {
+            guard t.status != "dropped", !t.isSubagentTask, (!t.isBackgroundService || t.status == "needs") else { continue }
+            let canon = resolveSlug(t.project)
+            if !t.isOwnerTask && !isHealthyExternalProjectTask(t) && isNamedProject(canon),
+               let proj = projBySlug[canon.lowercased()] {
+                if proj.leadAgentId > 0, t.agentId > 0 {
+                    if t.agentId != proj.leadAgentId { continue }
+                } else if proj.leadTaskId > 0, t.agentId <= 0 {
+                    if t.id != proj.leadTaskId { continue }
+                }
+            }
+            grouped[canon, default: []].append(t)
+        }
+
         var slugs = Set(grouped.keys)
         for p in projects where !p.slug.isEmpty { slugs.insert(p.slug) }
         return slugs.compactMap { slug in
             let list = (grouped[slug] ?? []).sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
             if list.isEmpty && slug.isEmpty { return nil }
+            let projItem = projBySlug[slug.lowercased()]
             let agentOnly = list.filter { !$0.isOwnerTask }
             let w = agentOnly.filter { $0.status == "needs" }.count
             let a = agentOnly.filter { activeAgentStatuses.contains($0.status) }.count
+            let d = agentOnly.filter { $0.status == "done" }.count
+            let ud = agentOnly.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
+            let leadAid = projItem?.leadAgentId ?? 0
+            let leadPool = leadAid > 0 ? agentOnly.filter { $0.agentId == leadAid } : []
+            let repPool = leadPool.isEmpty ? agentOnly : leadPool
+            let focusTask = repPool.first { $0.status == "needs" }
+                ?? repPool.first { $0.status == "working" }
+                ?? repPool.first
+                ?? list.first
+            let isCloud = rowIsCloud(project: projItem, focusTask: focusTask, vmConnected: vmConnected)
+            let label = slug.isEmpty
+                ? "General"
+                : (projItem.map { $0.title.isEmpty ? $0.slug : $0.title }
+                    ?? slug.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized)
             return CalmRailProjectSummary(
                 slug: slug,
-                label: projectLabel(for: slug, projects: projects),
+                label: label,
                 totalCount: agentOnly.count,
                 waitingCount: w,
                 activeCount: a,
+                doneCount: max(d, projItem?.doneCount ?? 0),
+                unreadDoneCount: max(ud, projItem?.unreadDoneCount ?? 0),
                 latestUpdated: list.first?.updated ?? 0,
-                focusTaskId: (agentOnly.first { $0.status == "needs" } ?? agentOnly.first { $0.status == "working" } ?? agentOnly.first ?? list.first)?.id
+                focusTaskId: focusTask?.id,
+                focusTask: focusTask,
+                isCloud: isCloud
             )
         }.sorted {
             ($0.waitingCount > 0 ? 0 : 1, $0.activeCount > 0 ? 0 : 1, -$0.latestUpdated, $0.label.lowercased())
                 < ($1.waitingCount > 0 ? 0 : 1, $1.activeCount > 0 ? 0 : 1, -$1.latestUpdated, $1.label.lowercased())
         }
+    }
+
+    static func projectHasFolder(_ slug: String, projects: [ProjectItem]) -> Bool {
+        let canon = canonicalProjectSlug(slug, projects: projects)
+        guard isNamedProject(canon),
+              let p = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame }) else { return false }
+        return p.hasFolder
+    }
+
+    static func buildFolderProjects(tasks: [TaskItem], projects: [ProjectItem], vmConnected: Bool = false) -> [CalmRailProjectSummary] {
+        let all = buildProjects(tasks: tasks, projects: projects, vmConnected: vmConnected)
+        return all.filter { projectHasFolder($0.slug, projects: projects) }
+    }
+
+    static func buildStandaloneSessions(tasks: [TaskItem], projects: [ProjectItem]) -> [CalmRailAgentSession] {
+        let standaloneRows = tasks.filter { t in
+            guard t.status != "dropped", !t.isOwnerTask, !t.isSubagentTask else { return false }
+            guard !t.isBackgroundService || t.status == "needs" else { return false }
+            let canon = canonicalProjectSlug(t.project, projects: projects)
+            return !projectHasFolder(canon, projects: projects)
+        }
+        return buildProjectAgents(standaloneRows, projects: projects).agents
+    }
+
+    static func rowIsCloud(project: ProjectItem?, focusTask: TaskItem?, tasks: [TaskItem] = [], vmConnected: Bool) -> Bool {
+        sessionRuntimeStatus(for: focusTask, tasks: tasks, project: project, vmConnected: vmConnected).isCloud
+    }
+
+    static func sidebarCountMeta(
+        waiting: Int,
+        unreadDone: Int,
+        done: Int,
+        active: Int,
+        hasError: Bool = false,
+        fallback: String = ""
+    ) -> (text: String, dot: Color, isAccent: Bool, isGood: Bool) {
+        if waiting > 0 {
+            return ("\(waiting) waiting", hasError ? Ink.alert : Ink.honey, true, false)
+        }
+        if unreadDone > 0 {
+            return ("\(unreadDone) done", Ink.good, false, true)
+        }
+        if done > 0 {
+            return ("\(done)", active > 0 ? Ink.muted : Ink.strong, false, false)
+        }
+        return (fallback, active > 0 ? Ink.muted : Ink.strong, false, false)
     }
 }

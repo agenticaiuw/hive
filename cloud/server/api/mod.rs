@@ -14,6 +14,7 @@ pub use crate::tools;
 mod assets;
 mod devices;
 mod file_preview;
+mod project_browser;
 pub(crate) mod session_sync;
 mod state;
 pub(crate) use assets::wrap_live_dashboard_url;
@@ -382,7 +383,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     let file_pass = matches!((m, parts.as_slice()), ("GET", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
     // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
     // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
-    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..] | ["api", "file-preview"]) {
+    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..] | ["api", "file-preview"] | ["api", "browser", "proxy"]) {
         let loc = file_preview::location_without_key(&req);
         return Res::new(302, "text/plain", "").header("Location", &loc).header("Set-Cookie", &session_cookie(req.q("key")));
     }
@@ -451,6 +452,10 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), (b["path"].as_str(), b["node"].as_str())), 400),
         ("DELETE", ["api", "projects", slug]) => { hive.db.run("delete from projects where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
+        ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
+        ("GET", ["api", "projects", slug, "links"]) => project_browser::handle_get_project_links(hive, slug),
+        ("POST", ["api", "projects", slug, "links"]) => project_browser::handle_post_project_link(hive, slug, &b),
+        ("DELETE", ["api", "projects", slug, "links", _]) => project_browser::handle_delete_project_link(hive, slug, id(4)),
         ("POST", ["api", "projects", slug, "sync"]) => ok_or(hive.project_dir(slug).and_then(|dir| {
             let res = hive_protocol::sync::apply(&dir, &b)?;
             ops::touch_project(hive, slug, &json!(["vm"]));
@@ -753,6 +758,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "tasks", _, "rename"]) => ok_or(ops::rename_task_session(hive, id(2), &s(&b["title"]), &s(&b["reason"])), 400),
         ("POST", ["api", "tasks", _, "workspace"]) => ok_or(ops::attach_task_workspace(hive, id(2), &s(&b["path"]), &s(&b["title"]), &s(&b["slug"]), &s(&b["node"]), &s(&b["summary"])), 400),
+        ("POST", ["api", "tasks", _, "assign-folder"]) => project_browser::handle_assign_folder(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "review"]) => {
             let Some(reviewed) = b["reviewed"].as_bool() else { return Res::err(400, "Choose whether to mark reviewed."); };
             let tid = id(2);
@@ -1284,6 +1290,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             None => Res::err(404, "no such file"),
         },
         ("GET", ["api", "file-preview"]) => file_preview::handle(hive, &req),
+        ("GET", ["api", "browser", "proxy"]) => project_browser::handle_browser_proxy(hive, &req),
+        ("POST", ["api", "browser", "machine-render"]) => project_browser::handle_machine_render(&b),
         ("GET", ["api", "tools"]) => Res::json(&json!([json!({"node":"orchestrator (agent)","tools":crate::tools::orchestrator()}), json!({"node":"worker (cloud)","tools":crate::tools::worker(&["vm".into(),"browser".into(),"hive".into()])})].into_iter().chain(hive.db.all("select id,kind,coalesce(display_name,name) as name,tools from nodes order by kind", &[]).into_iter().map(|n| json!({"node":format!("{} ({})", s(&n["kind"]), s(&n["name"])),"tools":serde_json::from_str::<Value>(&s(&n["tools"])).unwrap_or(json!([]))}))).collect::<Vec<_>>())),
         ("GET", ["api", "vm", "screen"]) => match crate::vm::screen() { Some(png) => Res::new(200, "image/png", png), None => Res::err(404, "VM screen not running.") },
         ("POST", ["api", "node", "hello"]) => {

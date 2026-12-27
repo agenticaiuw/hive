@@ -34,7 +34,7 @@ enum UnifiedMarkdownBuilder {
         return t.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func resolveLinkDestination(_ rawHref: String, baseDir: String?) -> URL? {
+    private static func resolveLinkDestination(_ rawHref: String, baseDir: String?, projectSlug: String? = nil) -> URL? {
         var href = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
         if href.hasPrefix("<") && href.hasSuffix(">") && href.count > 2 {
             href = String(href.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -45,38 +45,50 @@ enum UnifiedMarkdownBuilder {
         let isAbsolute = href.hasPrefix("/api/files/") || href.hasPrefix("/app/") || href.hasPrefix("~/")
             || ["/Users/", "/home/", "/var/", "/tmp/", "/private/", "/opt/"].contains(where: { href.hasPrefix($0) })
         if !hasScheme && !isAbsolute {
-            guard let baseDir, !baseDir.isEmpty, !href.hasPrefix("#"), !href.contains("://") else { return nil }
-            let parts = href.split(separator: "#", maxSplits: 1)
-            let rel = String(parts[0]).removingPercentEncoding ?? String(parts[0])
-            let resolved = URL(fileURLWithPath: baseDir).appendingPathComponent(rel).standardized
-            if parts.count > 1 {
-                var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
-                comps?.fragment = String(parts[1])
-                return comps?.url ?? resolved
+            guard !href.hasPrefix("#"), !href.contains("://") else { return nil }
+            if let baseDir, !baseDir.isEmpty {
+                let parts = href.split(separator: "#", maxSplits: 1)
+                let rel = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+                let resolved = URL(fileURLWithPath: baseDir).appendingPathComponent(rel).standardized
+                if FileManager.default.fileExists(atPath: resolved.path) || (projectSlug ?? "").isEmpty {
+                    if parts.count > 1 {
+                        var comps = URLComponents(url: resolved, resolvingAgainstBaseURL: false)
+                        comps?.fragment = String(parts[1])
+                        return comps?.url ?? resolved
+                    }
+                    return resolved
+                }
             }
-            return resolved
+            if let slug = projectSlug, !slug.isEmpty {
+                return FileMentionLinker.fileURL(for: href, projectSlug: slug, baseDir: baseDir)
+            }
+            return nil
         }
         if let url = URL(string: href) { return url }
         return href.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
     }
 
-    private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any]) {
-        guard raw.contains("$") || raw.contains("\\(") || raw.contains("\\[") else {
-            out.append(NSAttributedString(string: raw, attributes: baseAttrs)); return
+    private static func appendTextWithMath(_ raw: String, to out: NSMutableAttributedString, baseFont: NSFont, color: NSColor, paraStyle: NSParagraphStyle?, baseAttrs: [NSAttributedString.Key: Any], baseDir: String? = nil, projectSlug: String? = nil, allowFileLinks: Bool = true) {
+        let appendPlain: (String) -> Void = { chunk in
+            guard !chunk.isEmpty else { return }
+            if allowFileLinks {
+                out.append(FileMentionLinker.linkifyProse(chunk, baseAttrs: baseAttrs, linkColor: linkColor, projectSlug: projectSlug, baseDir: baseDir))
+            } else {
+                out.append(NSAttributedString(string: chunk, attributes: baseAttrs))
+            }
         }
+        guard raw.contains("$") || raw.contains("\\(") || raw.contains("\\[") else { appendPlain(raw); return }
         let ns = raw as NSString
         var cur = 0
         while cur < ns.length, let hit = LatexMathRenderer.nextMathSpan(in: ns, from: cur) {
-            if hit.range.location > cur {
-                out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cur, length: hit.range.location - cur)), attributes: baseAttrs))
-            }
+            if hit.range.location > cur { appendPlain(ns.substring(with: NSRange(location: cur, length: hit.range.location - cur))) }
             out.append(LatexMathRenderer.render(hit.tex, baseFont: baseFont, color: color, paraStyle: paraStyle, display: hit.display))
             cur = hit.range.location + hit.range.length
         }
-        if cur < ns.length { out.append(NSAttributedString(string: ns.substring(from: cur), attributes: baseAttrs)) }
+        if cur < ns.length { appendPlain(ns.substring(from: cur)) }
     }
 
-    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, baseDir: String? = nil, depth: Int = 0) -> NSMutableAttributedString {
+    private static func inlineAttributed(_ raw: String, baseFont: NSFont = bodyFont, color: NSColor = fgColor, paraStyle: NSParagraphStyle? = nil, baseDir: String? = nil, projectSlug: String? = nil, allowFileLinks: Bool = true, depth: Int = 0) -> NSMutableAttributedString {
         let out = NSMutableAttributedString()
         var baseAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: color]
         if let paraStyle { baseAttrs[.paragraphStyle] = paraStyle }
@@ -84,7 +96,7 @@ enum UnifiedMarkdownBuilder {
         // Parse inline markdown recursively: [label](url), `code`, **bold**, *italic*, with math spans protected against *italic*
         let pattern = #"!?\[([^\]]+)\]\((?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))\)|`([^`]+)`|\*\*((?:(?!\*\*).)+)\*\*|\*([^*\n]+)\*"#
         guard let re = try? NSRegularExpression(pattern: pattern) else {
-            appendTextWithMath(raw, to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+            appendTextWithMath(raw, to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks)
             return out
         }
         let ns = raw as NSString
@@ -93,21 +105,21 @@ enum UnifiedMarkdownBuilder {
             if m.range.location < cursor { continue }
             if m.range(at: 6).location != NSNotFound, let mh = LatexMathRenderer.nextMathSpan(in: ns, from: cursor), mh.range.location < m.range.location + m.range.length && mh.range.location + mh.range.length > m.range.location {
                 if mh.range.location > cursor {
-                    appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: mh.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+                    appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: mh.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks)
                 }
                 out.append(LatexMathRenderer.render(mh.tex, baseFont: baseFont, color: color, paraStyle: paraStyle, display: mh.display))
                 cursor = mh.range.location + mh.range.length
                 continue
             }
             if m.range.location > cursor {
-                appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+                appendTextWithMath(ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks)
             }
             let hr = m.range(at: 2).location != NSNotFound ? m.range(at: 2) : m.range(at: 3)
             if m.range(at: 1).location != NSNotFound, hr.location != NSNotFound {
                 let lbl = ns.substring(with: m.range(at: 1))
                 let href = ns.substring(with: hr)
-                if let url = resolveLinkDestination(href, baseDir: baseDir) {
-                    let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1)
+                if let url = resolveLinkDestination(href, baseDir: baseDir, projectSlug: projectSlug) {
+                    let sub = inlineAttributed(lbl, baseFont: baseFont, color: linkColor, paraStyle: paraStyle, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: false, depth: depth + 1)
                     let fullR = NSRange(location: 0, length: sub.length)
                     sub.addAttribute(.foregroundColor, value: linkColor, range: fullR)
                     sub.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullR)
@@ -117,31 +129,34 @@ enum UnifiedMarkdownBuilder {
                     out.append(NSAttributedString(string: ns.substring(with: m.range), attributes: baseAttrs))
                 }
             } else if m.range(at: 4).location != NSNotFound {
+                let codeStr = ns.substring(with: m.range(at: 4))
                 var a = baseAttrs
                 a[.font] = monoFont
                 a[.backgroundColor] = codeBg
-                out.append(NSAttributedString(string: ns.substring(with: m.range(at: 4)), attributes: a))
+                if allowFileLinks, let url = FileMentionLinker.matchHiveRouteCodeSpan(codeStr) ?? FileMentionLinker.matchCodeSpan(codeStr).flatMap({ FileMentionLinker.fileURL(for: $0.path, line: $0.line, projectSlug: projectSlug, baseDir: baseDir) }) {
+                    a[.foregroundColor] = linkColor
+                    a[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    a[.link] = url
+                }
+                out.append(NSAttributedString(string: codeStr, attributes: a))
             } else if m.range(at: 5).location != NSNotFound {
                 let boldF = NSFontManager.shared.convert(baseFont, toHaveTrait: .boldFontMask)
-                out.append(inlineAttributed(ns.substring(with: m.range(at: 5)), baseFont: boldF, color: color, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1))
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 5)), baseFont: boldF, color: color, paraStyle: paraStyle, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks, depth: depth + 1))
             } else if m.range(at: 6).location != NSNotFound {
                 let italF = NSFontManager.shared.convert(baseFont, toHaveTrait: .italicFontMask)
-                out.append(inlineAttributed(ns.substring(with: m.range(at: 6)), baseFont: italF, color: color, paraStyle: paraStyle, baseDir: baseDir, depth: depth + 1))
+                out.append(inlineAttributed(ns.substring(with: m.range(at: 6)), baseFont: italF, color: color, paraStyle: paraStyle, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks, depth: depth + 1))
             }
             cursor = m.range.location + m.range.length
         }
         if cursor < ns.length {
-            appendTextWithMath(ns.substring(from: cursor), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs)
+            appendTextWithMath(ns.substring(from: cursor), to: out, baseFont: baseFont, color: color, paraStyle: paraStyle, baseAttrs: baseAttrs, baseDir: baseDir, projectSlug: projectSlug, allowFileLinks: allowFileLinks)
         }
         return out
     }
 
-    private static func appendTable(headers: [String], rows: [[String]], to doc: NSMutableAttributedString, baseDir: String? = nil) {
+    private static func appendTable(headers: [String], rows: [[String]], to doc: NSMutableAttributedString, baseDir: String? = nil, projectSlug: String? = nil) {
         let cols = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
-        let table = NSTextTable()
-        table.numberOfColumns = cols
-        table.collapsesBorders = true
-        table.hidesEmptyCells = false
+        let table = NSTextTable(); table.numberOfColumns = cols; table.collapsesBorders = true; table.hidesEmptyCells = false
         table.setContentWidth(100, type: .percentageValueType)
         let allRows: [(isHeader: Bool, cells: [String])] = [(true, headers)] + rows.map { (false, $0) }
         for (rIdx, row) in allRows.enumerated() {
@@ -151,57 +166,40 @@ enum UnifiedMarkdownBuilder {
                 for e: NSRectEdge in [.minX, .maxX] { block.setWidth(8, type: .absoluteValueType, for: .padding, edge: e) }
                 for e: NSRectEdge in [.minY, .maxY] { block.setWidth(6, type: .absoluteValueType, for: .padding, edge: e) }
                 block.backgroundColor = row.isHeader ? headBg : codeBg
-                let ps = NSMutableParagraphStyle()
-                ps.textBlocks = [block]
-                ps.lineSpacing = 3
+                let ps = NSMutableParagraphStyle(); ps.textBlocks = [block]; ps.lineSpacing = 3
                 let cellText = cIdx < row.cells.count ? row.cells[cIdx] : ""
                 let f = row.isHeader ? boldFont : bodyFont
-                let attr = inlineAttributed(cellText.isEmpty ? " " : cellText, baseFont: f, color: row.isHeader ? fgColor : mutedColor, paraStyle: ps, baseDir: baseDir)
+                let attr = inlineAttributed(cellText.isEmpty ? " " : cellText, baseFont: f, color: row.isHeader ? fgColor : mutedColor, paraStyle: ps, baseDir: baseDir, projectSlug: projectSlug)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: f, .paragraphStyle: ps]))
                 doc.append(attr)
             }
         }
     }
 
-    static func build(_ markdown: String, baseDir: String? = nil) -> NSAttributedString {
+    static func build(_ markdown: String, baseDir: String? = nil, projectSlug: String? = nil) -> NSAttributedString {
         let doc = NSMutableAttributedString()
         let lines = markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var i = 0
-        var inCode = false
-        var codeBuf: [String] = []
-        let appendBreakIfNeeded = {
-            if doc.length > 0 && !doc.string.hasSuffix("\n") {
-                doc.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont]))
-            }
-        }
+        var i = 0, inCode = false, codeBuf: [String] = []
+        let appendBreakIfNeeded = { if doc.length > 0 && !doc.string.hasSuffix("\n") { doc.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont])) } }
         while i < lines.count {
-            let line = lines[i]
-            let trim = line.trimmingCharacters(in: .whitespaces)
+            let line = lines[i], trim = line.trimmingCharacters(in: .whitespaces)
             if trim.hasPrefix("```") {
                 if inCode {
                     appendBreakIfNeeded()
                     let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3; ps.paragraphSpacing = 10; ps.firstLineHeadIndent = 10; ps.headIndent = 10
-                    let block = NSTextBlock()
-                    block.backgroundColor = codeBg
-                    block.setWidth(1, type: .absoluteValueType, for: .border)
-                    block.setBorderColor(borderColor)
-                    block.setWidth(10, type: .absoluteValueType, for: .padding)
+                    let block = NSTextBlock(); block.backgroundColor = codeBg; block.setWidth(1, type: .absoluteValueType, for: .border); block.setBorderColor(borderColor); block.setWidth(10, type: .absoluteValueType, for: .padding)
                     ps.textBlocks = [block]
                     doc.append(NSAttributedString(string: codeBuf.joined(separator: "\n") + "\n", attributes: [.font: monoFont, .foregroundColor: mutedColor, .paragraphStyle: ps]))
                     codeBuf.removeAll(); inCode = false
-                } else {
-                    inCode = true
-                }
-                i += 1
-                continue
+                } else { inCode = true }
+                i += 1; continue
             }
             if inCode { codeBuf.append(line); i += 1; continue }
             if trim.hasPrefix("$$") || trim.hasPrefix("\\[") {
                 let isBr = trim.hasPrefix("\\["), closeTok = isBr ? "\\]" : "$$"
                 var body = String(trim.dropFirst(2)), closed = false
                 if let r = body.range(of: closeTok) { body = String(body[..<r.lowerBound]); closed = true }
-                var j = i + 1
-                var mLines = [body]
+                var j = i + 1, mLines = [body]
                 while !closed && j < lines.count {
                     let lt = lines[j].trimmingCharacters(in: .whitespaces)
                     if let r = lt.range(of: closeTok) { mLines.append(String(lt[..<r.lowerBound])); closed = true; j += 1; break }
@@ -216,55 +214,40 @@ enum UnifiedMarkdownBuilder {
                         ps.textBlocks = [block]
                         let attr = NSMutableAttributedString(attributedString: LatexMathRenderer.render(expr, baseFont: bodyFont, color: fgColor, paraStyle: ps, display: true))
                         attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
-                        doc.append(attr)
-                        i = j; continue
+                        doc.append(attr); i = j; continue
                     }
                 }
             }
             if i + 1 < lines.count && isTableRow(line) && isTableSep(lines[i + 1]) {
                 appendBreakIfNeeded()
-                let headers = splitCells(line)
-                i += 2
+                let headers = splitCells(line); i += 2
                 var tRows: [[String]] = []
-                while i < lines.count && isTableRow(lines[i]) {
-                    tRows.append(splitCells(lines[i]))
-                    i += 1
-                }
-                appendTable(headers: headers, rows: tRows, to: doc, baseDir: baseDir)
+                while i < lines.count && isTableRow(lines[i]) { tRows.append(splitCells(lines[i])); i += 1 }
+                appendTable(headers: headers, rows: tRows, to: doc, baseDir: baseDir, projectSlug: projectSlug)
                 continue
             }
-            if trim.isEmpty { i += 1; continue }
-            if trim == "---" || trim == "***" { i += 1; continue }
+            if trim.isEmpty || trim == "---" || trim == "***" { i += 1; continue }
             if trim.hasPrefix("### ") || trim.hasPrefix("## ") || trim.hasPrefix("# ") {
                 appendBreakIfNeeded()
-                let lvl = trim.prefix(while: { $0 == "#" }).count
-                let txt = String(trim.dropFirst(lvl)).trimmingCharacters(in: .whitespaces)
+                let lvl = trim.prefix(while: { $0 == "#" }).count, txt = String(trim.dropFirst(lvl)).trimmingCharacters(in: .whitespaces)
                 let size: CGFloat = lvl == 1 ? 19 : (lvl == 2 ? 15 : 13.5)
                 let hf = NSFont(name: "Inter-SemiBold", size: size) ?? NSFont.systemFont(ofSize: size, weight: .semibold)
-                let ps = NSMutableParagraphStyle()
-                ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0
-                ps.paragraphSpacing = 6
-                let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps, baseDir: baseDir)
+                let ps = NSMutableParagraphStyle(); ps.paragraphSpacingBefore = doc.length > 0 ? 12 : 0; ps.paragraphSpacing = 6
+                let attr = inlineAttributed(txt, baseFont: hf, color: lvl == 3 ? linkColor : fgColor, paraStyle: ps, baseDir: baseDir, projectSlug: projectSlug)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: hf, .paragraphStyle: ps]))
-                doc.append(attr)
-                i += 1
-                continue
+                doc.append(attr); i += 1; continue
             }
             appendBreakIfNeeded()
             let isBullet = trim.hasPrefix("- ") || trim.hasPrefix("* ") || trim.hasPrefix("• ")
-            let ps = NSMutableParagraphStyle()
-            ps.lineSpacing = 4
-            ps.paragraphSpacing = isBullet ? 5 : 9
+            let ps = NSMutableParagraphStyle(); ps.lineSpacing = 4; ps.paragraphSpacing = isBullet ? 5 : 9
             if isBullet {
                 let indent = CGFloat(line.prefix(while: { $0 == " " }).count) * 4
-                ps.firstLineHeadIndent = 6 + indent
-                ps.headIndent = 18 + indent
-                let content = "• " + String(trim.dropFirst(2))
-                let attr = inlineAttributed(content, baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir)
+                ps.firstLineHeadIndent = 6 + indent; ps.headIndent = 18 + indent
+                let attr = inlineAttributed("• " + String(trim.dropFirst(2)), baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir, projectSlug: projectSlug)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
                 doc.append(attr)
             } else {
-                let attr = inlineAttributed(line, baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir)
+                let attr = inlineAttributed(line, baseFont: bodyFont, color: fgColor, paraStyle: ps, baseDir: baseDir, projectSlug: projectSlug)
                 attr.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont, .paragraphStyle: ps]))
                 doc.append(attr)
             }
@@ -274,10 +257,7 @@ enum UnifiedMarkdownBuilder {
             let ps = NSMutableParagraphStyle(); ps.lineSpacing = 3
             doc.append(NSAttributedString(string: codeBuf.joined(separator: "\n"), attributes: [.font: monoFont, .foregroundColor: mutedColor, .paragraphStyle: ps]))
         }
-        // Trim trailing newline cleanly
-        while doc.length > 0 && doc.string.hasSuffix("\n") {
-            doc.deleteCharacters(in: NSRange(location: doc.length - 1, length: 1))
-        }
+        while doc.length > 0 && doc.string.hasSuffix("\n") { doc.deleteCharacters(in: NSRange(location: doc.length - 1, length: 1)) }
         return doc
     }
 }
@@ -285,6 +265,7 @@ enum UnifiedMarkdownBuilder {
 struct UnifiedMarkdownView: NSViewRepresentable {
     let markdown: String
     var baseDir: String? = nil
+    var projectSlug: String? = nil
     let onQuote: (String) -> Void
     var onOpenLink: ((String) -> Void)? = nil
 
@@ -292,41 +273,25 @@ struct UnifiedMarkdownView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ReplyTextView {
         let view = ReplyTextView(frame: .zero)
-        view.isEditable = false
-        view.isSelectable = true
-        view.isAutomaticLinkDetectionEnabled = false
-        view.drawsBackground = false
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = true
-        view.isVerticallyResizable = false
-        view.isHorizontallyResizable = false
+        view.isEditable = false; view.isSelectable = true; view.isAutomaticLinkDetectionEnabled = false; view.drawsBackground = false
+        view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0; view.textContainer?.widthTracksTextView = true
+        view.isVerticallyResizable = false; view.isHorizontallyResizable = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        view.linkTextAttributes = [
-            .foregroundColor: NSColor(Ink.link),
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-            .cursor: NSCursor.pointingHand,
-        ]
+        view.linkTextAttributes = [.foregroundColor: NSColor(Ink.link), .underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
         view.delegate = context.coordinator
         apply(view)
         return view
     }
 
     func updateNSView(_ view: ReplyTextView, context: Context) {
-        view.onQuote = onQuote
-        view.wraps = true
-        context.coordinator.onOpenLink = onOpenLink
-        if view.sourceText != markdown {
-            apply(view)
-        }
+        view.onQuote = onQuote; view.wraps = true; context.coordinator.onOpenLink = onOpenLink
+        if view.sourceText != markdown { apply(view) }
     }
 
     private func apply(_ view: ReplyTextView) {
-        view.sourceText = markdown
-        view.isCode = false
-        view.wraps = true
-        view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown, baseDir: baseDir))
+        view.sourceText = markdown; view.isCode = false; view.wraps = true
+        view.textStorage?.setAttributedString(UnifiedMarkdownBuilder.build(markdown, baseDir: baseDir, projectSlug: projectSlug))
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
@@ -679,7 +644,7 @@ struct DiffOutcomeView: View {
 }
 
 private struct CollapsibleOutcomeSection: View {
-    let summary: String; let bodyMarkdown: String; var baseDir: String? = nil
+    let summary: String; let bodyMarkdown: String; var baseDir: String? = nil; var projectSlug: String? = nil
     let onQuote: (String) -> Void; let onOpenLink: (String) -> Void
     @State private var open = false
     var body: some View {
@@ -693,7 +658,7 @@ private struct CollapsibleOutcomeSection: View {
             }.buttonStyle(HandPlain()).handCursor()
             if open {
                 Hair()
-                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
+                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -786,6 +751,7 @@ private struct OutcomeImageCard: View {
 struct RichOutcomeView: View {
     let markdown: String
     var baseDir: String? = nil
+    var projectSlug: String? = nil
     let onQuote: (String) -> Void
     let onOpenLink: (String) -> Void
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
@@ -795,7 +761,7 @@ struct RichOutcomeView: View {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case let .document(doc):
-                    UnifiedMarkdownView(markdown: doc, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
+                    UnifiedMarkdownView(markdown: doc, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case let .diff(patch):
                     DiffOutcomeView(diff: patch)
@@ -810,7 +776,7 @@ struct RichOutcomeView: View {
                         }
                     }
                 case let .collapsible(summary, body):
-                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, onQuote: onQuote, onOpenLink: onOpenLink)
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
                 }
             }
         }
@@ -824,28 +790,17 @@ struct TaskSettingControl: Identifiable, Equatable {
 }
 
 private struct InlineDecisionSubmitBar: View {
-    let task: TaskItem
-    @Binding var selection: ClarifyOption?
-    @ObservedObject var s: IdeStore
-    @State private var draft = ""
-    @State private var sending = false
-    @State private var errMsg = ""
-
-    private var canSend: Bool {
-        !sending && (selection != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    }
-
+    let task: TaskItem; @Binding var selection: ClarifyOption?; @ObservedObject var s: IdeStore
+    @State private var draft = ""; @State private var sending = false; @State private var errMsg = ""
+    private var canSend: Bool { !sending && (selection != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
     private func submit() {
         guard canSend else { return }
-        sending = true; errMsg = ""
-        let picked = selection, note = draft
+        sending = true; errMsg = ""; let picked = selection, note = draft
         Task {
             let ok = await s.submitClarifyReply(task: task, option: picked, note: note)
-            sending = false
-            if ok { draft = "" } else { errMsg = s.lastFailure.isEmpty ? "Couldn’t send reply. Try again." : s.lastFailure }
+            sending = false; if ok { draft = "" } else { errMsg = s.lastFailure.isEmpty ? "Couldn’t send reply. Try again." : s.lastFailure }
         }
     }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -855,16 +810,12 @@ private struct InlineDecisionSubmitBar: View {
                         if sending { Spinner() }
                         Text(sending ? "Sending…" : (selection != nil ? "Send choice" : "Send reply")).font(Ink.bodyFont(.medium))
                     }
-                    .foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
-                    .padding(.horizontal, 14).frame(height: 34)
+                    .foregroundStyle(canSend ? Ink.onHoney : Ink.faint).padding(.horizontal, 14).frame(height: 34)
                     .background(canSend ? Ink.honey : Ink.card, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(canSend ? Color.clear : Ink.line))
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(canSend ? Color.clear : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 8))
                 }.buttonStyle(HandPlain()).handCursor().disabled(!canSend).fixedSize()
             }
-            if !errMsg.isEmpty {
-                Text(errMsg).font(Ink.metaFont).foregroundStyle(Ink.alert)
-            }
+            if !errMsg.isEmpty { Text(errMsg).font(Ink.metaFont).foregroundStyle(Ink.alert) }
         }
         .onChange(of: task.id) { _, _ in draft = ""; errMsg = ""; sending = false }
     }
@@ -955,8 +906,13 @@ struct TaskOutcomeWorkspaceView: View {
         let nonempty: (String) -> Bool = { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if detail.outcomeHistory.count > 1 || [latest.outcome, latest.outcomeHtml, latest.outcomeDiff, latest.why, latest.need].contains(where: nonempty) { pinnedRev = latest.rev }
     }
+    private var taskProjectSlug: String? {
+        let slug = CalmRailModel.canonicalProjectSlug(item.project, projects: s.projects)
+        return slug.isEmpty ? nil : slug
+    }
+    private var taskBaseDir: String? { s.resolvedProjectBaseDir(slug: taskProjectSlug ?? "") }
     @ViewBuilder private func outcomeLabeled(_ label: String, markdown: String) -> some View {
-        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) } }
+        if !markdown.isEmpty { VStack(alignment: .leading, spacing: 5) { Text(label).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey); RichOutcomeView(markdown: markdown, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) } }
     }
     @ViewBuilder private func outcomeEmbed(html: String, path: String, version: Int64, loading: Binding<Bool>) -> some View {
         if !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1126,7 +1082,7 @@ struct TaskOutcomeWorkspaceView: View {
                                     }.buttonStyle(HandPlain()).handCursor()
                                     if isOpen && !prev.outcome.isEmpty {
                                         Hair()
-                                        RichOutcomeView(markdown: prev.outcome, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) })
+                                        RichOutcomeView(markdown: prev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) })
                                     }
                                 }
                                 .padding(.horizontal, 12).padding(.vertical, 8)
@@ -1228,7 +1184,7 @@ struct TaskOutcomeWorkspaceView: View {
                                     outcomeLabeled("Context", markdown: (!rWhy.isEmpty && !Self.isDuplicateWaitingCopy(rWhy, of: [rev.outcome])) ? rWhy : "")
                                     outcomeLabeled("Waiting on", markdown: (!rNeed.isEmpty && !Self.isDuplicateWaitingCopy(rNeed, of: [rWhy, rev.outcome])) ? rNeed : "")
                                     outcomeEmbed(html: rev.outcomeHtml, path: rev.id > 0 ? "/api/tasks/\(item.id)/outcome/view?rev=\(rev.id)" : "/api/tasks/\(item.id)/outcome/view", version: rev.id > 0 ? Int64(rev.id) : max(rev.at, item.updated, 1), loading: .constant(false))
-                                    if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                                    if !rev.outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { RichOutcomeView(markdown: rev.outcome, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                                     outcomeDiffBlock(rev.outcomeDiff)
                                 }
                             }
@@ -1256,7 +1212,8 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
                             }.buttonStyle(HandPlain()).handCursor()
                         }
-                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) }) }
+                        InteractiveDeliverablesBar(task: item, outcomeText: bodyText, projectSlug: taskProjectSlug, baseDir: taskBaseDir, s: s)
+                        if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }
                         } else if (s.taskOutcomeErrors.contains(item.id) || timedOut) && stale {
@@ -1419,7 +1376,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
                             if showOriginalQuote {
-                                UnifiedMarkdownView(markdown: fullQuote, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0) })
+                                UnifiedMarkdownView(markdown: fullQuote, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) })
                             }
                         }
                     }

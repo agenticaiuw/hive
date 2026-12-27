@@ -66,26 +66,53 @@ export function canonicalProjectSlug(raw, projects = []) {
 export const ACTIVE_AGENT_STATUSES = new Set(['working', 'open', 'queued']);
 
 export function deriveProjects(state) {
-  const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p.slug || ''), p]));
-  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: p?.name || p?.title || prettySlug(sl), path: p?.path || '', leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, latest: 0 }), map.get(sl));
-  for (const p of reg) if (String(p.slug || '')) ensure(String(p.slug), p);
+  const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
+  const hasFolderOf = p => Boolean(p?.has_folder || String(p?.path || '').trim() || String(p?.vm_path || '').trim());
+  const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
+  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: p?.name || p?.title || prettySlug(sl), path: p?.path || '', vmPath: p?.vm_path || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
+  for (const p of reg) if (String(p?.slug || '').trim()) ensure(String(p.slug).trim(), p);
   for (const t of state?.tasks || []) {
     if (!t || t.status === 'dropped' || isSub(t, reg) || (isBg(t) && t.status !== 'needs')) continue;
-    const sl = canonicalProjectSlug(t.project, reg), g = ensure(sl, meta.get(sl));
+    const sl = canonicalProjectSlug(t.project, reg), g = ensure(sl, meta.get(sl.toLowerCase()));
     g.tasks.push(t);
     if (t.assignee !== 'owner') {
       g.agentTaskCount++;
       if (t.status === 'needs') g.waiting++;
       else if (ACTIVE_AGENT_STATUSES.has(t.status)) { g.active++; if (t.status === 'working') g.working++; }
-      else if (t.status === 'done') g.done++;
+      else if (t.status === 'done') { g.done++; if (isPanelTaskUnread(t)) g.unreadDone++; }
     }
     g.latest = Math.max(g.latest, +(t.updated || t.at || 0));
   }
-  return [...map.values()].filter(p => p.tasks.length || p.slug).map(p => {
-    p.tasks = sortSessionTasks(p.tasks);
-    p.rep = p.tasks.find(x => x.assignee !== 'owner' && (x.status === 'needs' || x.status === 'working')) || p.tasks.find(x => x.assignee !== 'owner') || p.tasks[0] || null;
-    return p;
+  return [...map.values()].filter(p => p.tasks.length || p.slug).map(g => {
+    const p = meta.get(String(g.slug || '').toLowerCase());
+    g.done = Math.max(g.done, Number(p?.done_count || 0) || 0);
+    g.unreadDone = Math.max(g.unreadDone, Number(p?.unread_done_count || 0) || 0);
+    g.tasks = sortSessionTasks(g.tasks);
+    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (x.status === 'needs' || x.status === 'working')) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
+    return g;
   }).sort((a, b) => (b.waiting - a.waiting) || (b.active - a.active) || (b.latest - a.latest));
+}
+
+export function sidebarRowMeta({ waiting = 0, unreadDone = 0, done = 0, active = 0, hasError = false, fallback = '' } = {}) {
+  if (waiting > 0) return { text: `${waiting} waiting`, dotCls: hasError ? ' alert' : ' cobalt', metaCls: ' v5-accent' };
+  if (unreadDone > 0) return { text: `${unreadDone} done`, dotCls: ' good', metaCls: ' v5-good' };
+  if (done > 0) return { text: String(done), dotCls: '', metaCls: '' };
+  return { text: fallback, dotCls: '', metaCls: '' };
+}
+
+export function deriveFolderProjects(state) {
+  return deriveProjects(state).filter(p => p.hasFolder === true);
+}
+
+export function deriveStandaloneSessions(state) {
+  const reg = state?.projects || [];
+  const folderSlugs = new Set(deriveFolderProjects(state).map(p => String(p.slug || '').toLowerCase()));
+  const standaloneTasks = (state?.tasks || []).filter(t => {
+    if (!t || t.status === 'dropped' || isSub(t, reg) || t.assignee === 'owner' || (isBg(t) && t.status !== 'needs')) return false;
+    const sl = canonicalProjectSlug(t.project, reg);
+    return !isNamedProject(sl) || !folderSlugs.has(sl.toLowerCase());
+  });
+  return deriveProjectAgents(standaloneTasks, reg);
 }
 
 export function deriveProjectAgents(tasks = [], projects = []) {
@@ -113,10 +140,9 @@ export function deriveProjectAgents(tasks = [], projects = []) {
     const done = raw.filter(t => t.status === 'done').length;
     const unreadDone = raw.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length;
     const latest = Math.max(0, ...raw.map(t => +(t.updated || t.at || 0)));
-    const liveTask = sorted.find(x => Boolean(x.has_custom_view ?? x.has_view)) || null;
     agents.push({
       key, id: key, title: stableSessionTitle(byCreated), harness: taskHarness(rep),
-      rep, rootTask, liveTask, projectSlug: canonicalProjectSlug(rep?.project || rootTask?.project || '', projects),
+      rep, rootTask, projectSlug: canonicalProjectSlug(rep?.project || rootTask?.project || '', projects),
       tasks: sorted, waiting, hasError, working, active, done, unreadDone, total: raw.length, latest,
     });
   }
@@ -188,7 +214,6 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
     done: sortedLead.filter(t => t.status === 'done').length,
     unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
     hasError: sortedLead.some(t => t.status === 'needs' && isNeedsError(t)),
-    liveTask: sortedLead.find(x => Boolean(x.has_custom_view ?? x.has_view)) || chosen.liveTask || null,
     latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
   };
   const secondary = candidates.filter(a => a.key !== chosen.key && a.tasks.some(t => !isHealthyExternalProjectTask(t))).map(a => {
@@ -227,3 +252,66 @@ export function deriveViews(state) {
   for (const k of new Set([...byK.keys(), ...(state?.object_kinds || []).map(x => String(x?.kind || x || ''))])) if (k && !V_SKIP.has(k) && (byK.get(k) || []).length) out.push({ id: `kind:${k}`, label: prettySlug(k), kinds: [k], items: byK.get(k) });
   return out.length ? out : [{ id: 'notes', label: 'Knowledge Base', kinds: ['note'], items: [] }];
 }
+
+export const sessionTransferMeta = t => { if (!(Number(t?.id) > 0)) return null; const ext = t.agent_role === 'external' || t.mode === 'external'; return ext ? { id: +t.id, agentId: +t.agent_id || 0, isExternal: true, target: 'hive', label: 'Transfer to Hive' } : null; };
+const parseTaskNodes = raw => {
+  if (Array.isArray(raw)) return raw.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
+  if (typeof raw === 'string' && raw.trim()) {
+    try { const p = JSON.parse(raw); if (Array.isArray(p)) return p.map(x => String(x || '').trim().toLowerCase()).filter(Boolean); } catch {}
+    return raw.split(/[\s,]+/).map(x => x.trim().toLowerCase()).filter(Boolean);
+  }
+  return [];
+};
+export function sessionRuntimeStatus(rep, tasks = [], opts = {}) {
+  const list = [...(tasks || [])].filter(Boolean);
+  const all = rep ? (list.some(t => Number(t.id) === Number(rep.id)) ? list : [rep, ...list]) : list;
+  const rawDev = String(all.map(t => String(t?.device || '').trim()).find(Boolean) || '').trim();
+  const low = rawDev.toLowerCase();
+  const isExt = Boolean(rep ? (rep.agent_role === 'external' || rep.mode === 'external') : all.some(t => t.agent_role === 'external' || t.mode === 'external'));
+  const taskNodes = [...new Set(all.flatMap(t => parseTaskNodes(t?.nodes)))];
+  const projNodes = parseTaskNodes(opts?.defaultNodes ?? opts?.project?.default_nodes ?? opts?.project?.defaultNodes);
+  const vmConnected = Boolean(opts?.vmConnected), activeSubsCount = Number(opts?.activeSubsCount || 0);
+  let location = '', isCloud = false, icon = 'device';
+  const locFromNodes = ns => {
+    if (ns.includes('vm')) { isCloud = true; icon = 'cloud'; location = ns.includes('mac') ? 'Cloud + Mac' : (ns.includes('windows') ? 'Cloud + Windows' : 'Cloud'); return true; }
+    if (ns.includes('mac')) { location = 'Mac'; return true; }
+    if (ns.includes('windows')) { location = 'Windows'; return true; }
+    return false;
+  };
+  if (isExt) {
+    isCloud = false;
+    location = (low.includes('mac') || low.includes('imac')) ? 'Mac' : (low.includes('win') || low.includes('this pc')) ? 'Windows' : (low.includes('phone') || low.includes('iphone') || low.includes('android') || low.includes('mobile')) ? 'Mobile' : 'Local';
+  } else if (low.includes('cloud') || low === 'vm' || low.startsWith('vm ')) {
+    isCloud = true; icon = 'cloud';
+    const hasArrow = rawDev.includes('→') || rawDev.includes('->');
+    location = (hasArrow && (low.includes('mac') || low.includes('imac'))) ? 'Cloud + Mac' : (hasArrow && (low.includes('win') || low.includes('this pc'))) ? 'Cloud + Windows' : 'Cloud';
+  } else if (low.includes('this mac') || low === 'mac' || low.includes('macbook') || low.includes('imac')) location = 'Mac';
+  else if (low.includes('this pc') || low.includes('windows')) location = 'Windows';
+  else if (low.includes('local') || rawDev) location = 'Local';
+  else if (!locFromNodes(taskNodes) && !locFromNodes(projNodes) && vmConnected) { isCloud = true; icon = 'cloud'; location = 'Cloud'; }
+  const hasWorking = all.some(t => t.status === 'working') || activeSubsCount > 0;
+  const hasError = all.some(t => t.status === 'needs' && isNeedsError(t));
+  const hasWaiting = all.some(t => t.status === 'needs');
+  const hasQueued = all.some(t => t.status === 'open' || t.status === 'queued' || t.status === 'waiting_on');
+  const [verb, tone] = hasWorking ? ['Running', 'running'] : hasError ? ['Needs attention', 'alert'] : hasWaiting ? ['Waiting', 'waiting'] : hasQueued ? ['Queued', 'neutral'] : ['Idle', 'neutral'];
+  const label = !location ? verb : (location === 'Local' ? `${verb} locally` : (isCloud ? `${verb} in ${location}` : `${verb} on ${location}`));
+  return { label, location, isCloud, isRunning: hasWorking, icon, tone };
+}
+
+const parseBool = (v, fb = false) => typeof v === 'boolean' ? v : (v == null || v === '' ? fb : /^(true|yes|on|1)$/i.test(String(v).trim()));
+export const hasStructuredReviewFields = c => Boolean(c && Array.isArray(c.fields) && c.fields.length > 0);
+export function normalizeReviewField(raw, idx = 0) {
+  const kr = String(raw?.kind || raw?.type || 'text').toLowerCase(), kind = ['choice', 'multi', 'text', 'textarea', 'toggle', 'confirm'].includes(kr) ? kr : 'text', id = String(raw?.id || `field_${idx + 1}`).trim() || `field_${idx + 1}`, label = String(raw?.label || raw?.title || id).trim();
+  const options = Array.isArray(raw?.options) ? raw.options.map(o => typeof o === 'string' ? { value: o, label: o, detail: '', recommended: false } : { value: String(o?.value ?? o?.label ?? ''), label: String(o?.label ?? o?.value ?? ''), detail: String(o?.detail || ''), recommended: Boolean(o?.recommended) }).filter(o => o.label) : [];
+  let def = raw?.default;
+  if (kind === 'choice') { const m = def != null && def !== '' ? options.find(o => o.value === String(def) || o.label === String(def)) : null; def = m ? m.value : (options.find(o => o.recommended)?.value ?? options[0]?.value ?? String(def ?? '')); }
+  else if (kind === 'multi') { const a = Array.isArray(def) ? def.map(String) : String(def || '').split(',').map(x => x.trim()).filter(Boolean); def = a.length ? a : options.filter(o => o.recommended).map(o => o.value); }
+  else def = kind === 'toggle' ? parseBool(def, false) : kind === 'confirm' ? parseBool(def, true) : (def != null ? String(def) : '');
+  return { id, label, kind, options, default: def, placeholder: String(raw?.placeholder || ''), hint: String(raw?.hint || ''), required: Boolean(raw?.required), multiline: kind === 'textarea' || Boolean(raw?.multiline) || (kind === 'text' && (String(def).length > 120 || String(def).includes('\n'))), mono: Boolean(raw?.mono), url: /^https?:\/\//i.test(String(raw?.url || '')) ? String(raw.url) : '', urlLabel: String(raw?.url_label || raw?.urlLabel || 'Open link') };
+}
+export const resolveReviewFields = (fields, vals = {}) => (fields || []).map((r, i) => { const f = normalizeReviewField(r, i), raw = vals[f.id] !== undefined ? vals[f.id] : f.default; return { f, val: (f.kind === 'toggle' || f.kind === 'confirm') ? parseBool(raw, Boolean(f.default)) : f.kind === 'multi' ? (Array.isArray(raw) ? [...raw] : []) : String(raw ?? '') }; });
+export const defaultStructuredAnswers = fields => Object.fromEntries(resolveReviewFields(fields).map(({ f }) => [f.id, Array.isArray(f.default) ? [...f.default] : f.default]));
+export const isStructuredReviewModified = (fields, vals = {}) => resolveReviewFields(fields, vals).some(({ f, val }) => f.kind === 'multi' ? JSON.stringify(val) !== JSON.stringify(f.default) : val !== f.default);
+export function validateStructuredReview(fields, vals = {}) { const missing = resolveReviewFields(fields, vals).filter(({ f, val }) => f.required && ((f.kind === 'confirm' && !val) || (f.kind === 'multi' && !val.length) || ((f.kind === 'text' || f.kind === 'textarea' || f.kind === 'choice') && !val.trim()))).map(({ f }) => ({ id: f.id, label: f.label })); return { valid: !missing.length, missing }; }
+export const formatStructuredReviewSummary = (fields, vals = {}) => resolveReviewFields(fields, vals).map(({ f, val }) => `- ${f.label}: ${f.kind === 'toggle' ? (val ? 'Yes' : 'No') : f.kind === 'confirm' ? (val ? 'Confirmed' : 'Not confirmed') : f.kind === 'multi' ? val.join(', ') : f.kind === 'choice' ? ((f.options.find(o => o.value === val || o.label === val)?.label) || val) : (val.trim() || '(blank)')}`).join('\n');
+export function buildStructuredReviewPayload(fields, vals = {}) { const answers = Object.fromEntries(resolveReviewFields(fields, vals).map(({ f, val }) => [f.id, val])); return { answers, answer: formatStructuredReviewSummary(fields, answers) }; }

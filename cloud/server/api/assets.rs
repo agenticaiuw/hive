@@ -28,6 +28,7 @@ pub(super) fn serve(req: &Req, method: &str, parts: &[&str]) -> Option<Res> {
         ["app.css"] => css(include_str!("../../../product-design/web/app.css")),
         ["calm-rail-v5.js"] => js(include_str!("../../../product-design/web/calm-rail-v5.js")),
         ["calm-rail-v5-model.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-model.js")),
+        ["calm-rail-v5-right-panel.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-right-panel.js")),
         ["calm-rail-v5.css"] => css(include_str!("../../../product-design/web/calm-rail-v5.css")),
         ["icon.png"] | ["favicon.ico"] => cached("image/png", ICON, "public, max-age=86400"),
         ["manifest.json"] => cached("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),

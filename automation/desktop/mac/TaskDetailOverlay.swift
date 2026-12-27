@@ -3,7 +3,6 @@ import SwiftUI
 struct TaskDetailOverlayCard: View {
     let tid: Int
     @ObservedObject var s: IdeStore
-    @Binding var showLiveApp: Bool
     @Binding var pendingQuote: (id: Int, text: String)?
     @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @Binding var pendingAttachments: [PendingAttachmentItem]
@@ -11,8 +10,6 @@ struct TaskDetailOverlayCard: View {
     let keptUnread: Bool
     let onClose: () -> Void
     let onQuote: (String) -> Void
-    let onPickElement: (WorkspaceElementRef) -> Void
-    let onDropFile: (URL) -> Void
     let onSelectTask: (Int) -> Void
     let onToggleKeepUnread: (TaskItem) -> Void
 
@@ -37,12 +34,6 @@ struct TaskDetailOverlayCard: View {
                         .truncationMode(.tail)
                         .help(title)
                     Spacer(minLength: 8)
-                    if let item, item.hasView {
-                        HStack(spacing: 2) {
-                            overlayTab("Task", on: !showLiveApp) { showLiveApp = false }
-                            overlayTab("Live App", on: showLiveApp) { showLiveApp = true }
-                        }.padding(3).background(Ink.bg, in: Capsule())
-                    }
                     Button("Esc", action: onClose)
                         .buttonStyle(HandPlain()).handCursor()
                         .font(mono(12)).foregroundStyle(Ink.muted)
@@ -55,27 +46,17 @@ struct TaskDetailOverlayCard: View {
                 .background(Ink.card)
                 Hair()
                 if let item {
-                    if item.hasView && showLiveApp {
-                        ObjectiveDashboardView(
-                            t: item,
-                            onQuote: onQuote,
-                            onPickElement: onPickElement,
-                            onDropFile: onDropFile,
-                            s: s
-                        ).id(item.id)
-                    } else {
-                        TaskOutcomeWorkspaceView(
-                            item: item,
-                            sessionTasks: sessTasks,
-                            keptUnread: keptUnread,
-                            centeredMaxWidth: CalmRailModel.readableColumnMaxWidth,
-                            showInlineDecisionSubmit: true,
-                            s: s,
-                            onQuote: onQuote,
-                            onSelectTask: onSelectTask,
-                            onToggleKeepUnread: { onToggleKeepUnread(item) }
-                        ).id(item.id)
-                    }
+                    TaskOutcomeWorkspaceView(
+                        item: item,
+                        sessionTasks: sessTasks,
+                        keptUnread: keptUnread,
+                        centeredMaxWidth: CalmRailModel.readableColumnMaxWidth,
+                        showInlineDecisionSubmit: true,
+                        s: s,
+                        onQuote: onQuote,
+                        onSelectTask: onSelectTask,
+                        onToggleKeepUnread: { onToggleKeepUnread(item) }
+                    ).id(item.id)
                     if !item.isOwnerTask {
                         Hair()
                         Composer(
@@ -101,17 +82,7 @@ struct TaskDetailOverlayCard: View {
             }
             .frame(minWidth: 560, idealWidth: 820, maxWidth: 860, minHeight: 460, idealHeight: 680, maxHeight: 760)
             .background(Ink.bg)
+            .onReceive(NotificationCenter.default.publisher(for: FileMentionLinker.dismissOverlayNotification)) { _ in onClose() }
         }
-    }
-
-    private func overlayTab(_ title: String, on: Bool, tap: @escaping () -> Void) -> some View {
-        Button(action: tap) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(on ? Ink.text : Ink.muted)
-                .padding(.horizontal, 10).frame(height: 24)
-                .background(on ? Ink.on : Color.clear, in: Capsule())
-                .contentShape(Capsule())
-        }.buttonStyle(HandPlain()).handCursor().fixedSize()
     }
 }

@@ -6,6 +6,7 @@ use crate::{
     http::{Req, Res},
 };
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -91,7 +92,42 @@ fn split_anchor(input: &str, existing: &mut Option<String>) -> String {
     }
 }
 
+fn is_absolute_target(clean: &str) -> bool {
+    clean.starts_with("/api/files/") || clean.starts_with('/') || clean.starts_with("~/") || is_windows_drive_path(clean)
+}
+
+fn split_line_suffix(input: &str, existing: &mut Option<String>) -> String {
+    let sep_idx = input.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+    let base = &input[sep_idx..];
+    if sep_idx == 0 && base.len() == 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':' {
+        return input.to_string();
+    }
+    let is_num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((head, last)) = base.rsplit_once(':') {
+        if is_num(last) && !head.is_empty() {
+            if let Some((head2, line)) = head.rsplit_once(':') {
+                if is_num(line) && !head2.is_empty() {
+                    if existing.is_none() {
+                        *existing = Some(format!("L{line}"));
+                    }
+                    return format!("{}{head2}", &input[..sep_idx]);
+                }
+            }
+            if existing.is_none() {
+                *existing = Some(format!("L{last}"));
+            }
+            return format!("{}{head}", &input[..sep_idx]);
+        }
+    }
+    input.to_string()
+}
+
+#[cfg(test)]
 fn parse_target(raw: &str) -> Result<ParsedTarget, String> {
+    parse_target_with_opts(raw, false)
+}
+
+fn parse_target_with_opts(raw: &str, allow_relative: bool) -> Result<ParsedTarget, String> {
     if raw.contains('\0') {
         return Err("Invalid path.".into());
     }
@@ -143,11 +179,21 @@ fn parse_target(raw: &str) -> Result<ParsedTarget, String> {
             clean = before.to_string();
         }
     }
+    clean = split_line_suffix(&clean, &mut anchor);
+    clean = clean.trim().to_string();
     if clean.is_empty() || clean.contains('\0') || clean.contains('\r') || clean.contains('\n') {
         return Err("Invalid path.".into());
     }
-    if !(clean.starts_with("/api/files/") || clean.starts_with('/') || clean.starts_with("~/") || is_windows_drive_path(&clean)) {
-        return Err("Path must be absolute, ~/..., or /api/files/...".into());
+    if !is_absolute_target(&clean) {
+        if !allow_relative {
+            return Err("Path must be absolute, ~/..., or /api/files/...".into());
+        }
+        while let Some(rest) = clean.strip_prefix("./").or_else(|| clean.strip_prefix(".\\")) {
+            clean = rest.to_string();
+        }
+        if clean.is_empty() {
+            return Err("Invalid path.".into());
+        }
     }
     Ok(ParsedTarget { path: clean, anchor })
 }
@@ -205,7 +251,7 @@ fn matches_blocked_rules(normalized: &str) -> bool {
     false
 }
 
-fn is_blocked_fs_path(path: &str) -> bool {
+pub(super) fn is_blocked_fs_path(path: &str) -> bool {
     let raw_slash = path.replace('\\', "/");
     let norm = lexically_normalize(&raw_slash);
     matches_blocked_rules(&raw_slash) || matches_blocked_rules(&norm)
@@ -274,6 +320,16 @@ fn classify_ext(ext: &str) -> Option<(&'static str, &'static str)> {
         "kt" => Some(("code", "kotlin")),
         "c" | "h" => Some(("code", "c")),
         "cpp" => Some(("code", "cpp")),
+        "lean" => Some(("code", "lean")),
+        "rb" => Some(("code", "ruby")),
+        "php" => Some(("code", "php")),
+        "lua" => Some(("code", "lua")),
+        "zig" => Some(("code", "zig")),
+        "nix" => Some(("code", "nix")),
+        "tex" => Some(("code", "latex")),
+        "bib" => Some(("code", "bibtex")),
+        "makefile" | "Makefile" => Some(("code", "makefile")),
+        "dockerfile" | "Dockerfile" => Some(("code", "dockerfile")),
         "xml" => Some(("code", "xml")),
         "graphql" => Some(("code", "graphql")),
         "csv" => Some(("code", "csv")),
@@ -306,7 +362,7 @@ fn preview_mime(name: &str, bytes: &[u8]) -> &'static str {
         "xml" => "application/xml; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
         "tsv" => "text/tab-separated-values; charset=utf-8",
-        ext if matches!(classify_ext(ext), Some(("code" | "text", _))) => "text/plain; charset=utf-8",
+        ext if matches!(classify_ext(ext).or_else(|| classify_ext(name)), Some(("code" | "text", _))) => "text/plain; charset=utf-8",
         _ => {
             let probe = &bytes[..bytes.len().min(4096)];
             if !probe.contains(&0) && std::str::from_utf8(probe).is_ok() {
@@ -374,6 +430,204 @@ fn err_with_path(status: u16, msg: &str, path: &str) -> Res {
     Res::new(status, "application/json", json!({ "error": msg, "path": path }).to_string())
 }
 
+fn try_remote_file(hive: &Hive, clean_path: &str) -> Option<ResolvedFile> {
+    let target_kind = if is_windows_drive_path(clean_path) { "windows" } else { "mac" };
+    let nodes = hive.db.all(
+        "select id, kind, coalesce(display_name, name) as name, seen, tools from nodes order by seen desc",
+        &[],
+    );
+    let node = nodes
+        .iter()
+        .find(|n| crate::hive::node_online(n) && s(&n["kind"]).eq_ignore_ascii_case(target_kind))?;
+    let kind = s(&node["kind"]).to_ascii_lowercase();
+    let tool = format!("{kind}_get_file");
+    let res = hive.call_node(node, &tool, &json!({ "path": clean_path }), 0, 8).ok()?;
+    if !res["error"].is_null() {
+        return None;
+    }
+    let bytes = res["data"].as_str().and_then(hive_protocol::b64::decode)?;
+    let name = res["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| file_name_of(clean_path));
+    Some(ResolvedFile::Remote { bytes, name, source: kind })
+}
+
+fn normalize_safe_relative(rel: &str) -> Result<String, (u16, &'static str)> {
+    let slash = rel.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slash.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err((403, "Path traversal outside root is blocked."));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err((400, "Invalid relative path."));
+    }
+    let norm = parts.join("/");
+    if is_blocked_fs_path(&norm) {
+        return Err((403, "Access to this sensitive or restricted path is blocked."));
+    }
+    Ok(norm)
+}
+
+fn join_root_rel(root: &str, norm_rel: &str) -> String {
+    if is_windows_drive_path(root) && root.contains('\\') {
+        format!("{}\\{}", root.trim_end_matches(['\\', '/']), norm_rel.replace('/', "\\"))
+    } else {
+        format!("{}/{}", root.trim_end_matches('/'), norm_rel)
+    }
+}
+
+fn try_local_under_root(root: &Path, norm_rel: &str) -> Result<Option<(ResolvedFile, String)>, Res> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let joined_str = join_root_rel(&root.to_string_lossy(), norm_rel);
+    if let Err((st, msg)) = check_security(&joined_str) {
+        return Err(err_with_path(st, msg, norm_rel));
+    }
+    let cand = root.join(norm_rel);
+    if cand.exists() {
+        let Ok(canon_root) = std::fs::canonicalize(root) else { return Ok(None); };
+        let Ok(canon_cand) = std::fs::canonicalize(&cand) else { return Ok(None); };
+        if !canon_cand.starts_with(&canon_root) || is_blocked_fs_path(&canon_cand.to_string_lossy()) {
+            return Err(err_with_path(403, "Access to this sensitive or restricted path is blocked.", norm_rel));
+        }
+        if canon_cand.is_file() {
+            let abs = canon_cand.to_string_lossy().into_owned();
+            return Ok(Some((
+                ResolvedFile::Local { disk_path: canon_cand, name: file_name_of(&abs), source: "server" },
+                abs,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn try_shallow_bare_lookup(root: &Path, filename: &str) -> Result<Option<(ResolvedFile, String)>, Res> {
+    if filename.contains('/') || !root.is_dir() {
+        return Ok(None);
+    }
+    let Ok(canon_root) = std::fs::canonicalize(root) else { return Ok(None); };
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut visited_dirs = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visited_dirs >= 400 {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let ename = entry.file_name();
+            let ename_s = ename.to_string_lossy();
+            let Ok(ft) = entry.file_type() else { continue; };
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth < 3 && !matches!(ename_s.as_ref(), ".git" | "target" | "node_modules" | ".build") {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if ename_s == filename {
+                let Ok(canon_cand) = std::fs::canonicalize(&path) else { continue; };
+                if !canon_cand.starts_with(&canon_root) || is_blocked_fs_path(&canon_cand.to_string_lossy()) {
+                    return Err(err_with_path(403, "Access to this sensitive or restricted path is blocked.", filename));
+                }
+                if canon_cand.is_file() {
+                    let abs = canon_cand.to_string_lossy().into_owned();
+                    return Ok(Some((
+                        ResolvedFile::Local { disk_path: canon_cand, name: filename.to_string(), source: "server" },
+                        abs,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_relative_file(hive: &Hive, rel: &str, base_dir: &str, project: &str) -> Result<(ResolvedFile, String), Res> {
+    let norm_rel = match normalize_safe_relative(rel) {
+        Ok(r) => r,
+        Err((st, msg)) => return Err(err_with_path(st, msg, rel)),
+    };
+
+    if !base_dir.is_empty() && (base_dir.starts_with('/') || base_dir.starts_with("~/") || is_windows_drive_path(base_dir)) {
+        if let Err((st, msg)) = check_security(base_dir) {
+            return Err(err_with_path(st, msg, base_dir));
+        }
+        let local_base = expand_local_path(base_dir);
+        if let Some(found) = try_local_under_root(&local_base, &norm_rel)? {
+            return Ok(found);
+        }
+        let remote_joined = join_root_rel(base_dir, &norm_rel);
+        if let Err((st, msg)) = check_security(&remote_joined) {
+            return Err(err_with_path(st, msg, rel));
+        }
+        if let Some(rf) = try_remote_file(hive, &remote_joined) {
+            return Ok((rf, remote_joined));
+        }
+    }
+
+    if !project.is_empty() {
+        let mut local_roots: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_local = |p: PathBuf| {
+            if p.is_dir() && seen.insert(p.clone()) {
+                local_roots.push(p);
+            }
+        };
+        if let Ok(d) = hive.project_dir(project) {
+            push_local(d);
+        }
+        if project.eq_ignore_ascii_case("hive") {
+            if let Some(repo) = hive.repo.clone() {
+                push_local(repo);
+            }
+        }
+        let db_path = hive
+            .db
+            .get("select path from projects where lower(slug)=lower(?)", args!(project))
+            .map(|r| s(&r["path"]).trim().to_string())
+            .unwrap_or_default();
+        if !db_path.is_empty() {
+            push_local(expand_local_path(&db_path));
+        }
+
+        let is_bare = !norm_rel.contains('/');
+        for root in &local_roots {
+            if let Some(found) = try_local_under_root(root, &norm_rel)? {
+                return Ok(found);
+            }
+            if is_bare {
+                if let Some(found) = try_shallow_bare_lookup(root, &norm_rel)? {
+                    return Ok(found);
+                }
+            }
+        }
+        if !db_path.is_empty() {
+            let remote_joined = join_root_rel(&db_path, &norm_rel);
+            if let Err((st, msg)) = check_security(&remote_joined) {
+                return Err(err_with_path(st, msg, rel));
+            }
+            if let Some(rf) = try_remote_file(hive, &remote_joined) {
+                return Ok((rf, remote_joined));
+            }
+        }
+    }
+
+    Err(err_with_path(404, "File not found on Hive server or connected devices.", rel))
+}
+
 fn resolve_file(hive: &Hive, clean_path: &str) -> Result<ResolvedFile, Res> {
     if let Some(rest) = clean_path.strip_prefix("/api/files/") {
         let fid = rest.rsplit('/').next().unwrap_or("");
@@ -424,50 +678,34 @@ fn resolve_file(hive: &Hive, clean_path: &str) -> Result<ResolvedFile, Res> {
         }
     }
 
-    let target_kind = if is_windows_drive_path(clean_path) {
-        "windows"
-    } else {
-        "mac"
-    };
-    let nodes = hive.db.all(
-        "select id, kind, coalesce(display_name, name) as name, seen, tools from nodes order by seen desc",
-        &[],
-    );
-    if let Some(node) = nodes
-        .iter()
-        .find(|n| crate::hive::node_online(n) && s(&n["kind"]).eq_ignore_ascii_case(target_kind))
-    {
-        let kind = s(&node["kind"]).to_ascii_lowercase();
-        let tool = format!("{kind}_get_file");
-        if let Ok(res) = hive.call_node(node, &tool, &json!({ "path": clean_path }), 0, 8) {
-            if res["error"].is_null() {
-                if let Some(bytes) = res["data"].as_str().and_then(hive_protocol::b64::decode) {
-                    let name = res["name"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(String::from)
-                        .unwrap_or_else(|| file_name_of(clean_path));
-                    return Ok(ResolvedFile::Remote { bytes, name, source: kind });
-                }
-            }
-        }
+    if let Some(rf) = try_remote_file(hive, clean_path) {
+        return Ok(rf);
     }
 
     Err(err_with_path(404, "File not found on Hive server or connected devices.", clean_path))
 }
 
 pub fn handle(hive: &Hive, req: &Req) -> Res {
-    let parsed = match parse_target(req.q("path")) {
+    let project = req.q("project").trim();
+    let base_dir = req.q("base_dir").trim();
+    let allow_relative = !project.is_empty() || !base_dir.is_empty();
+    let parsed = match parse_target_with_opts(req.q("path"), allow_relative) {
         Ok(p) => p,
         Err(e) => return Res::err(400, &e),
     };
-    if let Err((status, msg)) = check_security(&parsed.path) {
-        return err_with_path(status, msg, &parsed.path);
-    }
-    let resolved = match resolve_file(hive, &parsed.path) {
-        Ok(r) => r,
-        Err(res) => return res,
+    let (resolved, resolved_path) = if is_absolute_target(&parsed.path) {
+        if let Err((status, msg)) = check_security(&parsed.path) {
+            return err_with_path(status, msg, &parsed.path);
+        }
+        match resolve_file(hive, &parsed.path) {
+            Ok(r) => (r, parsed.path.clone()),
+            Err(res) => return res,
+        }
+    } else {
+        match resolve_relative_file(hive, &parsed.path, base_dir, project) {
+            Ok(pair) => pair,
+            Err(res) => return res,
+        }
     };
 
     let want_raw = matches!(req.q("raw"), "1" | "true");
@@ -478,19 +716,19 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
             ResolvedFile::Local { disk_path, name, .. } => {
                 let len = match std::fs::metadata(&disk_path) {
                     Ok(m) => m.len(),
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 };
                 if len > MAX_RAW_BYTES {
-                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &parsed.path);
+                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path);
                 }
                 match std::fs::read(&disk_path) {
                     Ok(b) => (b, name),
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 }
             }
             ResolvedFile::Remote { bytes, name, .. } => {
                 if bytes.len() as u64 > MAX_RAW_BYTES {
-                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &parsed.path);
+                    return err_with_path(413, "File exceeds 50 MB raw preview limit.", &resolved_path);
                 }
                 (bytes, name)
             }
@@ -508,14 +746,14 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         ResolvedFile::Remote { name, source, .. } => (name.clone(), source.clone()),
     };
     let ext = ext_of(&name);
-    let known = classify_ext(&ext);
+    let known = classify_ext(&ext).or_else(|| classify_ext(&name));
 
     let (byte_len, kind, language, content, truncated) = match known {
         Some((k @ ("image" | "pdf"), lang)) => {
             let len = match resolved {
                 ResolvedFile::Local { disk_path, .. } => match std::fs::metadata(&disk_path) {
                     Ok(m) => m.len(),
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 },
                 ResolvedFile::Remote { bytes, .. } => bytes.len() as u64,
             };
@@ -525,7 +763,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
             let (prefix_buf, total_len) = match resolved {
                 ResolvedFile::Local { disk_path, .. } => match read_prefix_and_size(&disk_path, MAX_TEXT_PREVIEW_BYTES) {
                     Ok(v) => v,
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 },
                 ResolvedFile::Remote { bytes, .. } => {
                     let len = bytes.len() as u64;
@@ -541,7 +779,7 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
             let (prefix_buf, total_len) = match resolved {
                 ResolvedFile::Local { disk_path, .. } => match read_prefix_and_size(&disk_path, MAX_TEXT_PREVIEW_BYTES) {
                     Ok(v) => v,
-                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &parsed.path),
+                    Err(_) => return err_with_path(404, "File not found on Hive server or connected devices.", &resolved_path),
                 },
                 ResolvedFile::Remote { bytes, .. } => {
                     let len = bytes.len() as u64;
@@ -562,10 +800,10 @@ pub fn handle(hive: &Hive, req: &Req) -> Res {
         }
     };
 
-    let raw_url = format!("/api/file-preview?path={}&raw=1", url_encode(&parsed.path));
+    let raw_url = format!("/api/file-preview?path={}&raw=1", url_encode(&resolved_path));
     Res::json(&json!({
         "ok": true,
-        "path": parsed.path,
+        "path": resolved_path,
         "name": name,
         "ext": ext,
         "size": byte_len,
@@ -861,6 +1099,82 @@ mod tests {
         assert_eq!(res.ctype, "image/png");
         assert!(res.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "inline; filename=\"render preview.png\""));
         assert_eq!(res.body, png_bytes);
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn parse_target_strips_line_col_suffixes_and_classifies_new_extensions() {
+        assert_eq!(
+            parse_target_with_opts("gates.rs:440", true).unwrap(),
+            ParsedTarget { path: "gates.rs".into(), anchor: Some("L440".into()) }
+        );
+        assert_eq!(
+            parse_target_with_opts("Exp 20/AUDIT.md:12:4", true).unwrap(),
+            ParsedTarget { path: "Exp 20/AUDIT.md".into(), anchor: Some("L12".into()) }
+        );
+        assert_eq!(
+            parse_target_with_opts("./verify_all.sh:9", true).unwrap(),
+            ParsedTarget { path: "verify_all.sh".into(), anchor: Some("L9".into()) }
+        );
+        assert_eq!(
+            parse_target_with_opts("C:\\repo\\main.rs:88:2", false).unwrap(),
+            ParsedTarget { path: "C:\\repo\\main.rs".into(), anchor: Some("L88".into()) }
+        );
+        for ext in ["lean", "rb", "php", "lua", "zig", "nix", "tex", "bib", "Makefile", "Dockerfile"] {
+            assert_eq!(classify_ext(ext).map(|(k, _)| k), Some("code"), "expected code for {ext}");
+        }
+    }
+
+    #[test]
+    fn preview_relative_project_base_dir_shallow_lookup_and_traversal_block() {
+        let (hive, state) = test_hive("rel-proj");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let proj_dir = state.join("work").join("physics");
+        let nested = proj_dir.join("Exp 20").join("AUDIT");
+        let ignored = proj_dir.join("target").join("debug");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(proj_dir.join("ARCHITECTURE_OVERVIEW.md"), "# Architecture\n").unwrap();
+        std::fs::write(proj_dir.join("Makefile"), "all:\n\techo hi\n").unwrap();
+        std::fs::write(nested.join("Proof.lean"), "theorem t : True := trivial\n").unwrap();
+        std::fs::write(ignored.join("hidden_build.rs"), "// skip target\n").unwrap();
+        std::fs::write(state.join("hive.db"), "secret-db").unwrap();
+
+        // Direct relative file via project + :line anchor
+        let r1 = api_handle(&hive, make_req("/api/file-preview", &[("path", "./ARCHITECTURE_OVERVIEW.md:1"), ("project", "physics")], &[("authorization", &auth)]));
+        assert_eq!(r1.status, 200);
+        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+        assert_eq!(j1["kind"], "markdown");
+        assert_eq!(j1["anchor"], "L1");
+        assert_eq!(j1["content"], "# Architecture\n");
+
+        // Extensionless Makefile classified as code
+        let r_mk = api_handle(&hive, make_req("/api/file-preview", &[("path", "Makefile"), ("project", "physics")], &[("authorization", &auth)]));
+        assert_eq!(r_mk.status, 200);
+        let j_mk: Value = serde_json::from_slice(&r_mk.body).unwrap();
+        assert_eq!((j_mk["kind"].as_str(), j_mk["language"].as_str()), (Some("code"), Some("makefile")));
+
+        // Bare filename shallow lookup finds nested Proof.lean:1:3
+        let r2 = api_handle(&hive, make_req("/api/file-preview", &[("path", "Proof.lean:1:3"), ("project", "physics")], &[("authorization", &auth)]));
+        assert_eq!(r2.status, 200);
+        let j2: Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!((j2["kind"].as_str(), j2["language"].as_str(), j2["anchor"].as_str()), (Some("code"), Some("lean"), Some("L1")));
+
+        // Skips target/ during shallow walk
+        let r_skip = api_handle(&hive, make_req("/api/file-preview", &[("path", "hidden_build.rs"), ("project", "physics")], &[("authorization", &auth)]));
+        assert_eq!(r_skip.status, 404);
+
+        // Relative resolution via base_dir
+        let base_s = nested.to_string_lossy().to_string();
+        let r3 = api_handle(&hive, make_req("/api/file-preview", &[("path", "Proof.lean"), ("base_dir", &base_s)], &[("authorization", &auth)]));
+        assert_eq!(r3.status, 200);
+
+        // Path traversal escaping root is rejected with 403
+        let r_trav = api_handle(&hive, make_req("/api/file-preview", &[("path", "../hive.db"), ("project", "physics")], &[("authorization", &auth)]));
+        assert!(matches!(r_trav.status, 400 | 403), "expected 400/403, got {}", r_trav.status);
+        let r_trav2 = api_handle(&hive, make_req("/api/file-preview", &[("path", "Exp 20/../../../hive.db"), ("project", "physics")], &[("authorization", &auth)]));
+        assert!(matches!(r_trav2.status, 400 | 403), "expected 400/403, got {}", r_trav2.status);
 
         std::fs::remove_dir_all(state).ok();
     }

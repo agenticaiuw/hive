@@ -56,7 +56,24 @@ struct ChatEntry: Identifiable, Equatable {
         return "/api/tasks/\(originTask)/inputs/\(id)"
     }
 }
-struct ProjectItem: Identifiable, Equatable { var id: String { slug }; let slug, title, path: String; var leadAgentId: Int = 0; var leadTaskId: Int = 0 }
+struct ProjectItem: Identifiable, Equatable {
+    var id: String { slug }
+    let slug, title, path: String
+    var leadAgentId: Int = 0
+    var leadTaskId: Int = 0
+    var hasFolder: Bool
+    var vmPath: String
+    var defaultNodes: [String]
+    var doneCount: Int = 0
+    var unreadDoneCount: Int = 0
+    init(slug: String, title: String, path: String, leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0) {
+        self.slug = slug; self.title = title; self.path = path
+        self.leadAgentId = leadAgentId; self.leadTaskId = leadTaskId
+        self.vmPath = vmPath; self.defaultNodes = defaultNodes
+        self.hasFolder = hasFolder ?? (!path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vmPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount
+    }
+}
 private func hiveTriggerLabel(_ raw: String) -> String {
     switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "pre_tool", "pretooluse", "before_edit": return "before edit"

@@ -7,6 +7,254 @@ enum FileViewerKind: String, Equatable {
     case markdown, code, text, pdf, html, image, binary
 }
 
+enum FileMentionLinker {
+    static let recognizedExtensions: Set<String> = [
+        "md", "markdown", "mdx", "txt", "pdf", "html", "htm", "sh", "bash", "zsh",
+        "rs", "swift", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "svelte",
+        "json", "toml", "yaml", "yml", "css", "scss", "sql", "lean", "c", "h",
+        "cpp", "go", "java", "kt", "csv", "tsv", "xml", "png", "jpg", "jpeg",
+        "webp", "svg", "tex",
+    ]
+    private static let blockedDomains: Set<String> = [
+        "com", "org", "net", "io", "ai", "dev", "app", "edu", "gov", "co", "uk", "me", "gg", "xyz",
+    ]
+    private static let proseRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_@:/])((?:\./|\.\./|~/|/)?(?:(?:[A-Za-z0-9_.\-]+(?: \d+[A-Za-z0-9_\-]*)?)/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?)?(?![A-Za-z0-9_/]|\.[A-Za-z0-9])"#
+    )
+    private static let codeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^((?:\./|\.\./|~/|/)?(?:[A-Za-z0-9_.\- ]+/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?)?(?:#L\d+(?:-L?\d+)?)?$"#
+    )
+    static let dismissOverlayNotification = Notification.Name("HiveDismissTaskOverlay")
+    private static let hiveRouteCodeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:(?:hive://app/|/app/)([A-Za-z0-9][A-Za-z0-9._-]{0,95})|/api/tasks/(\d+)/view)$"#,
+        options: [.caseInsensitive]
+    )
+    private static let hiveRouteProseRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_@:/-])(?:(?:hive://app/|/app/)([A-Za-z0-9][A-Za-z0-9._-]{0,95})|/api/tasks/(\d+)/view)(?![A-Za-z0-9_/-])"#,
+        options: [.caseInsensitive]
+    )
+
+    static func matchHiveRouteCodeSpan(_ rawCode: String) -> URL? {
+        let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 140, !trimmed.contains("\n"), let re = hiveRouteCodeRegex else { return nil }
+        let ns = trimmed as NSString
+        guard let m = re.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        if m.range(at: 1).location != NSNotFound {
+            let slug = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return slug.isEmpty ? nil : URL(string: "hive://app/\(slug)")
+        }
+        if m.range(at: 2).location != NSNotFound {
+            return URL(string: "hive://task-view/\(ns.substring(with: m.range(at: 2)))")
+        }
+        return nil
+    }
+
+    static func extractHiveAppSlugs(from text: String) -> [String] {
+        guard !text.isEmpty, let re = hiveRouteProseRegex else { return [] }
+        let ns = text as NSString
+        var seen: Set<String> = []
+        var out: [String] = []
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            if m.range(at: 1).location != NSNotFound {
+                let slug = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if !slug.isEmpty, seen.insert(slug.lowercased()).inserted { out.append(slug) }
+            }
+        }
+        return out
+    }
+
+    static func isValidExtension(_ ext: String) -> Bool {
+        let low = ext.lowercased()
+        return recognizedExtensions.contains(low) && !blockedDomains.contains(low)
+    }
+
+    static func matchCodeSpan(_ rawCode: String) -> (path: String, line: String?)? {
+        let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 260, !trimmed.contains("\n") else { return nil }
+        let low = trimmed.lowercased()
+        if low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("mailto:") || trimmed.contains("://") || trimmed.contains("@") {
+            return nil
+        }
+        if trimmed.contains("&&") || trimmed.contains("||") || trimmed.contains("|") || trimmed.contains(";") || trimmed.contains("=") || trimmed.contains("$") {
+            return nil
+        }
+        guard let re = codeRegex else { return nil }
+        let ns = trimmed as NSString
+        guard let m = re.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+              m.range(at: 1).location != NSNotFound,
+              m.range(at: 2).location != NSNotFound else { return nil }
+        let path = ns.substring(with: m.range(at: 1))
+        let ext = ns.substring(with: m.range(at: 2))
+        guard isValidExtension(ext) else { return nil }
+        // Reject version-like tokens such as v1.2.3
+        if path.range(of: #"^v?\d+(?:\.\d+)+$"#, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
+        let line = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : nil
+        return (path, line)
+    }
+
+    static func fileURL(for rawPath: String, line: String? = nil, projectSlug: String? = nil, baseDir: String? = nil) -> URL? {
+        var clean = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        var anchor = line.map { "L\($0)" } ?? ""
+        if let hashIdx = clean.firstIndex(of: "#") {
+            if anchor.isEmpty { anchor = String(clean[clean.index(after: hashIdx)...]) }
+            clean = String(clean[..<hashIdx])
+        }
+        if clean.hasPrefix("./") && clean.count > 2 {
+            clean = String(clean.dropFirst(2))
+        }
+        if let baseDir, !baseDir.isEmpty, !clean.hasPrefix("/"), !clean.hasPrefix("~") {
+            let localPath = URL(fileURLWithPath: baseDir).appendingPathComponent(clean).standardized.path
+            if FileManager.default.fileExists(atPath: localPath) {
+                var comps = URLComponents(url: URL(fileURLWithPath: localPath), resolvingAgainstBaseURL: false)
+                if !anchor.isEmpty { comps?.fragment = anchor }
+                return comps?.url ?? URL(fileURLWithPath: localPath)
+            }
+        }
+        var comps = URLComponents()
+        comps.scheme = "hive"
+        comps.host = "file"
+        var items = [URLQueryItem(name: "path", value: clean)]
+        if let slug = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+            items.append(URLQueryItem(name: "project", value: slug))
+        }
+        if let dir = baseDir?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+            items.append(URLQueryItem(name: "base_dir", value: dir))
+        }
+        comps.queryItems = items
+        if !anchor.isEmpty { comps.fragment = anchor }
+        return comps.url
+    }
+
+    static func linkifyProse(
+        _ text: String,
+        baseAttrs: [NSAttributedString.Key: Any],
+        linkColor: NSColor,
+        projectSlug: String? = nil,
+        baseDir: String? = nil
+    ) -> NSAttributedString {
+        guard text.contains("."), let re = proseRegex else {
+            return NSAttributedString(string: text, attributes: baseAttrs)
+        }
+        let ns = text as NSString
+        let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return NSAttributedString(string: text, attributes: baseAttrs) }
+        let out = NSMutableAttributedString()
+        var cursor = 0
+        for m in matches {
+            guard m.range.location >= cursor,
+                  m.range(at: 1).location != NSNotFound,
+                  m.range(at: 2).location != NSNotFound else { continue }
+            let path = ns.substring(with: m.range(at: 1))
+            let ext = ns.substring(with: m.range(at: 2))
+            guard isValidExtension(ext) else { continue }
+            // Inspect enclosing whitespace-delimited token to skip URLs, emails, and domain hosts
+            var tokStart = m.range.location
+            while tokStart > 0 {
+                let ch = ns.character(at: tokStart - 1)
+                if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 91 || ch == 60 || ch == 34 || ch == 39 { break }
+                tokStart -= 1
+            }
+            let prefixInToken = ns.substring(with: NSRange(location: tokStart, length: m.range.location - tokStart)).lowercased()
+            if prefixInToken.contains("://") || prefixInToken.contains("www.") || prefixInToken.contains("@") || prefixInToken.hasPrefix("mailto:") {
+                continue
+            }
+            if path.range(of: #"^v?\d+(?:\.\d+)+$"#, options: [.regularExpression, .caseInsensitive]) != nil { continue }
+            let line = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : nil
+            guard let url = fileURL(for: path, line: line, projectSlug: projectSlug, baseDir: baseDir) else { continue }
+            if m.range.location > cursor {
+                out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), attributes: baseAttrs))
+            }
+            var linkAttrs = baseAttrs
+            linkAttrs[.foregroundColor] = linkColor
+            linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            linkAttrs[.link] = url
+            out.append(NSAttributedString(string: ns.substring(with: m.range), attributes: linkAttrs))
+            cursor = m.range.location + m.range.length
+        }
+        let baseOut: NSMutableAttributedString
+        if cursor == 0 {
+            baseOut = NSMutableAttributedString(string: text, attributes: baseAttrs)
+        } else {
+            if cursor < ns.length {
+                out.append(NSAttributedString(string: ns.substring(from: cursor), attributes: baseAttrs))
+            }
+            baseOut = out
+        }
+        guard let rre = hiveRouteProseRegex else { return baseOut }
+        let bns = baseOut.string as NSString
+        for m in rre.matches(in: baseOut.string, range: NSRange(location: 0, length: bns.length)) {
+            if baseOut.attribute(.link, at: m.range.location, effectiveRange: nil) != nil { continue }
+            var routeURL: URL? = nil
+            if m.range(at: 1).location != NSNotFound {
+                let slug = bns.substring(with: m.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if !slug.isEmpty { routeURL = URL(string: "hive://app/\(slug)") }
+            } else if m.range(at: 2).location != NSNotFound {
+                routeURL = URL(string: "hive://task-view/\(bns.substring(with: m.range(at: 2)))")
+            }
+            if let routeURL {
+                baseOut.addAttribute(.foregroundColor, value: linkColor, range: m.range)
+                baseOut.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: m.range)
+                baseOut.addAttribute(.link, value: routeURL, range: m.range)
+            }
+        }
+        return baseOut
+    }
+
+    static func extractMentionedPaths(from texts: [String]) -> [String] {
+        var seen: Set<String> = []
+        var out: [String] = []
+        let inlineCodeRe = try? NSRegularExpression(pattern: #"`([^`\n]+)`"#)
+        let mdLinkRe = try? NSRegularExpression(pattern: #"\[[^\]]+\]\((?:<([^>\n]+)>|([^)\s]+))\)"#)
+        func add(_ raw: String) {
+            var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if p.hasPrefix("./") && p.count > 2 { p = String(p.dropFirst(2)) }
+            if let h = p.firstIndex(of: "#") { p = String(p[..<h]) }
+            guard !p.isEmpty, seen.insert(p.lowercased()).inserted else { return }
+            out.append(p)
+        }
+        for txt in texts where !txt.isEmpty {
+            let ns = txt as NSString
+            if let mdLinkRe {
+                for m in mdLinkRe.matches(in: txt, range: NSRange(location: 0, length: ns.length)) {
+                    let hr = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+                    guard hr.location != NSNotFound else { continue }
+                    let href = ns.substring(with: hr)
+                    if let t = FileViewerTarget.parse(href), !t.isServerApiFile, isValidExtension(t.ext) { add(t.path) }
+                }
+            }
+            if let inlineCodeRe {
+                for m in inlineCodeRe.matches(in: txt, range: NSRange(location: 0, length: ns.length)) {
+                    if let hit = matchCodeSpan(ns.substring(with: m.range(at: 1))) { add(hit.path) }
+                }
+            }
+            if let re = proseRegex {
+                for m in re.matches(in: txt, range: NSRange(location: 0, length: ns.length)) {
+                    guard m.range(at: 1).location != NSNotFound, m.range(at: 2).location != NSNotFound else { continue }
+                    let path = ns.substring(with: m.range(at: 1))
+                    let ext = ns.substring(with: m.range(at: 2))
+                    guard isValidExtension(ext) else { continue }
+                    var tokStart = m.range.location
+                    while tokStart > 0 {
+                        let ch = ns.character(at: tokStart - 1)
+                        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 40 || ch == 91 || ch == 60 || ch == 34 || ch == 39 { break }
+                        tokStart -= 1
+                    }
+                    let pre = ns.substring(with: NSRange(location: tokStart, length: m.range.location - tokStart)).lowercased()
+                    if pre.contains("://") || pre.contains("www.") || pre.contains("@") { continue }
+                    add(path)
+                }
+            }
+        }
+        return out.sorted { a, b in
+            let am = ["md", "markdown", "mdx"].contains((a as NSString).pathExtension.lowercased()) ? 0 : 1
+            let bm = ["md", "markdown", "mdx"].contains((b as NSString).pathExtension.lowercased()) ? 0 : 1
+            if am != bm { return am < bm }
+            return a.lowercased() < b.lowercased()
+        }
+    }
+}
+
 struct FileViewerTarget: Equatable {
     let raw: String
     let path: String
@@ -15,6 +263,14 @@ struct FileViewerTarget: Equatable {
     let anchor: String
     let isServerApiFile: Bool
     let kind: FileViewerKind
+    let projectSlug: String?
+    let baseDir: String?
+
+    init(raw: String, path: String, name: String, ext: String, anchor: String, isServerApiFile: Bool, kind: FileViewerKind, projectSlug: String? = nil, baseDir: String? = nil) {
+        self.raw = raw; self.path = path; self.name = name; self.ext = ext
+        self.anchor = anchor; self.isServerApiFile = isServerApiFile; self.kind = kind
+        self.projectSlug = projectSlug; self.baseDir = baseDir
+    }
 
     var parentDir: String? {
         guard !isServerApiFile else { return nil }
@@ -55,7 +311,7 @@ struct FileViewerTarget: Equatable {
         return String(format: "%.1f MB", mb)
     }
 
-    static func parse(_ rawInput: String, baseDir: String? = nil) -> FileViewerTarget? {
+    static func parse(_ rawInput: String, baseDir: String? = nil, projectSlug: String? = nil) -> FileViewerTarget? {
         var t = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.hasPrefix("<") && t.hasSuffix(">") && t.count > 2 {
             t = String(t.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,18 +335,27 @@ struct FileViewerTarget: Equatable {
 
         var isApiFile = false
         var cleanPath = ""
+        var parsedSlug = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parsedBaseDir = baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if low.hasPrefix("/api/files/") || low.hasPrefix("api/files/") {
             isApiFile = true
             let qFree = body.split(separator: "?", maxSplits: 1).first.map(String.init) ?? body
             cleanPath = qFree.hasPrefix("/") ? qFree : "/\(qFree)"
         } else if low.hasPrefix("hive://file?") {
-            let extracted = URLComponents(string: t)?.queryItems?.first(where: { $0.name == "path" })?.value
+            let comps = URLComponents(string: t)
+            let extracted = comps?.queryItems?.first(where: { $0.name == "path" })?.value
                 ?? body.split(separator: "?", maxSplits: 1).dropFirst().first
                     .flatMap { String($0).split(separator: "&").first(where: { $0.hasPrefix("path=") }) }
                     .map { let v = String($0.dropFirst(5)); return v.removingPercentEncoding ?? v }
+            if let qProj = comps?.queryItems?.first(where: { $0.name == "project" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines), !qProj.isEmpty {
+                parsedSlug = qProj
+            }
+            if let qDir = comps?.queryItems?.first(where: { $0.name == "base_dir" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines), !qDir.isEmpty {
+                parsedBaseDir = qDir
+            }
             guard let p = extracted?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
-            cleanPath = (p as NSString).expandingTildeInPath
+            cleanPath = p.hasPrefix("~") ? (p as NSString).expandingTildeInPath : p
         } else if low.hasPrefix("hive:///") {
             let rest = String(body.dropFirst("hive://".count))
             cleanPath = ((rest.removingPercentEncoding ?? rest) as NSString).expandingTildeInPath
@@ -108,6 +373,8 @@ struct FileViewerTarget: Equatable {
             let dec = body.removingPercentEncoding ?? body
             let joined = URL(fileURLWithPath: baseDir).appendingPathComponent(dec).standardized.path
             cleanPath = joined
+        } else if let slug = parsedSlug, !slug.isEmpty, !body.isEmpty, !body.contains("://"), !body.hasPrefix("/") {
+            cleanPath = body.removingPercentEncoding ?? body
         } else {
             return nil
         }
@@ -123,7 +390,9 @@ struct FileViewerTarget: Equatable {
             ext: ext,
             anchor: anchor,
             isServerApiFile: isApiFile,
-            kind: kind
+            kind: kind,
+            projectSlug: (parsedSlug?.isEmpty == false) ? parsedSlug : nil,
+            baseDir: (parsedBaseDir?.isEmpty == false) ? parsedBaseDir : nil
         )
     }
 }
@@ -229,7 +498,7 @@ struct FileViewerTarget: Equatable {
         }
     }
 
-    func load(target next: FileViewerTarget, pushHistory: Bool = true) {
+    func load(target next: FileViewerTarget, pushHistory: Bool = true, projectSlug: String? = nil, baseDir: String? = nil) {
         if pushHistory, let cur = target, cur != next {
             history.append(cur)
             if history.count > 24 { history.removeFirst() }
@@ -237,6 +506,9 @@ struct FileViewerTarget: Equatable {
         loadTask?.cancel()
         loadSeq += 1
         let seq = loadSeq
+
+        let effSlug = (projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? next.projectSlug
+        let effBaseDir = (baseDir?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? next.baseDir
 
         target = next
         displayName = next.name
@@ -256,9 +528,17 @@ struct FileViewerTarget: Equatable {
         loadTask = Task {
             // 1. Check local Mac disk first for immediate zero-latency preview
             if !next.isServerApiFile {
-                let locPath = next.path
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: locPath, isDirectory: &isDir), !isDir.boolValue {
+                let candidatePaths: [String] = {
+                    if next.path.hasPrefix("/") { return [next.path] }
+                    if let d = effBaseDir, !d.isEmpty {
+                        return [URL(fileURLWithPath: d).appendingPathComponent(next.path).standardized.path]
+                    }
+                    return []
+                }()
+                if let locPath = candidatePaths.first(where: { p in
+                    var isDir: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
+                }) {
                     let result: (Data?, Int, String?) = await Task.detached(priority: .userInitiated) {
                         do {
                             let attrs = try FileManager.default.attributesOfItem(atPath: locPath)
@@ -276,11 +556,12 @@ struct FileViewerTarget: Equatable {
                     if let data = result.0 {
                         let detectedKind = FileViewerTarget.classifyKind(ext: next.ext, bytes: data)
                         if detectedKind == .image {
-                            FileViewerPanel.shared.close()
-                            ImageLightboxPanel.shared.openSource(next.raw)
+                            ImageLightboxPanel.shared.openSource(URL(fileURLWithPath: locPath).absoluteString)
+                            self.loading = false
                             return
                         }
                         self.localURL = URL(fileURLWithPath: locPath)
+                        self.resolvedPath = locPath
                         self.sourceLabel = "This Mac"
                         self.fileSize = result.1
                         self.kind = detectedKind
@@ -298,7 +579,7 @@ struct FileViewerTarget: Equatable {
                 }
             }
 
-            // 2. Fallback to Hive Server /api/file-preview (resolves VM files, /api/files/*, and online devices)
+            // 2. Fallback to Hive Server /api/file-preview (resolves VM files, project-scoped paths, /api/files/*, and online devices)
             guard let node = IdeStore.shared.node, !node.base.isEmpty else {
                 guard !Task.isCancelled, seq == self.loadSeq else { return }
                 self.error = "File isn’t on this Mac and Hive Server isn’t connected."
@@ -307,7 +588,10 @@ struct FileViewerTarget: Equatable {
             }
             let cleanBase = node.base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             var comps = URLComponents(string: "\(cleanBase)/api/file-preview")
-            comps?.queryItems = [URLQueryItem(name: "path", value: next.path)]
+            var qItems = [URLQueryItem(name: "path", value: next.path)]
+            if let effSlug, !effSlug.isEmpty { qItems.append(URLQueryItem(name: "project", value: effSlug)) }
+            if let effBaseDir, !effBaseDir.isEmpty { qItems.append(URLQueryItem(name: "base_dir", value: effBaseDir)) }
+            comps?.queryItems = qItems
             guard let url = comps?.url else {
                 self.error = "Invalid file path."
                 self.loading = false
@@ -334,12 +618,12 @@ struct FileViewerTarget: Equatable {
                 let rawURL = rawUrlPath.isEmpty ? nil : IdeStore.serverFileURL(for: rawUrlPath, base: node.base, token: node.token)
                 let serverKind = FileViewerKind(rawValue: (obj["kind"] as? String ?? "").lowercased()) ?? next.kind
                 if serverKind == .image {
-                    FileViewerPanel.shared.close()
                     if let rawURL {
                         ImageLightboxPanel.shared.openSource(rawURL.absoluteString)
                     } else {
                         ImageLightboxPanel.shared.openSource(next.path)
                     }
+                    self.loading = false
                     return
                 }
                 self.displayName = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? next.name
@@ -458,10 +742,13 @@ private struct FileViewerWebView: NSViewRepresentable {
     }
 }
 
-private struct FileViewerContentView: View {
+struct FileViewerContentView: View {
     @ObservedObject var model: FileViewerModel
+    var embedded: Bool = false
+    var projectSlug: String? = nil
     let onClose: () -> Void
     let onOpenLink: (String) -> Void
+    var onShowFilesList: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -474,32 +761,46 @@ private struct FileViewerContentView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
-            // Space for macOS traffic lights when fullSizeContentView is active
-            Spacer().frame(width: 58)
+        HStack(spacing: embedded ? 6 : 10) {
+            if !embedded {
+                // Space for macOS traffic lights when fullSizeContentView is active
+                Spacer().frame(width: 58)
+            }
+            if let onShowFilesList, embedded {
+                Button(action: onShowFilesList) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder").font(.system(size: 11))
+                        Text("Files").font(Ink.metaFont(.medium))
+                    }
+                    .foregroundStyle(Ink.muted)
+                    .padding(.horizontal, 7).frame(height: 24)
+                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Browse project files")
+            }
             if !model.history.isEmpty {
                 Button { model.goBack() } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Ink.muted)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                         .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Back")
             }
             Image(systemName: iconName)
-                .font(.system(size: 13))
+                .font(.system(size: 12))
                 .foregroundStyle(Ink.honey)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.displayName.isEmpty ? "File" : model.displayName)
-                    .font(Ink.subheadFont)
+                    .font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont)
                     .foregroundStyle(Ink.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 let metaParts = [
                     model.fileSize > 0 ? FileViewerTarget.formatBytes(model.fileSize) : "",
                     model.sourceLabel,
-                    model.resolvedPath,
+                    embedded ? "" : model.resolvedPath,
                 ].filter { !$0.isEmpty }
                 if !metaParts.isEmpty {
                     Text(metaParts.joined(separator: ", "))
@@ -510,33 +811,35 @@ private struct FileViewerContentView: View {
                         .help(model.resolvedPath)
                 }
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
             if model.kind == .markdown && !model.loading && model.error == nil {
                 HStack(spacing: 2) {
                     segBtn("Rendered", on: !model.showRawMarkdown) { model.showRawMarkdown = false }
                     segBtn("Raw", on: model.showRawMarkdown) { model.showRawMarkdown = true }
-                }.padding(3).background(Ink.bg, in: Capsule())
+                }.padding(2).background(Ink.bg, in: Capsule())
             }
             if !model.content.isEmpty {
                 headerBtn(model.copied ? "Copied" : "Copy") { model.copyContent() }
             }
-            if model.localURL != nil {
+            if !embedded && model.localURL != nil {
                 headerBtn("Reveal") { model.revealInFinder() }
             }
             if model.localURL != nil || model.remoteRawURL != nil {
                 headerBtn(model.openingExternal ? "Opening…" : "Open") { model.openInExternalApp() }
                     .disabled(model.openingExternal)
             }
-            Button("Esc", action: onClose)
-                .buttonStyle(HandPlain()).handCursor()
-                .font(mono(12)).foregroundStyle(Ink.muted)
-                .padding(.horizontal, 8).frame(height: 26)
-                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                .help("Close file viewer (Esc)")
+            if !embedded {
+                Button("Esc", action: onClose)
+                    .buttonStyle(HandPlain()).handCursor()
+                    .font(mono(12)).foregroundStyle(Ink.muted)
+                    .padding(.horizontal, 8).frame(height: 26)
+                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    .help("Close file viewer (Esc)")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, embedded ? 12 : 16)
+        .padding(.vertical, embedded ? 8 : 10)
         .background(Ink.card)
     }
 
@@ -599,6 +902,7 @@ private struct FileViewerContentView: View {
                             RichOutcomeView(
                                 markdown: model.content,
                                 baseDir: model.parentDir,
+                                projectSlug: projectSlug ?? model.target?.projectSlug,
                                 onQuote: { snippet in
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(snippet, forType: .string)
@@ -607,10 +911,10 @@ private struct FileViewerContentView: View {
                                 onOpenLink: onOpenLink
                             )
                         }
-                        .padding(.horizontal, 32)
-                        .padding(.vertical, 24)
-                        .frame(maxWidth: 780, alignment: .leading)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.horizontal, embedded ? 16 : 32)
+                        .padding(.vertical, embedded ? 14 : 24)
+                        .frame(maxWidth: embedded ? .infinity : 780, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: embedded ? .leading : .center)
                     }
                     .scrollIndicators(.never)
                 case .markdown, .code, .text:
@@ -683,6 +987,7 @@ private struct FileViewerContentView: View {
 
     private let model = FileViewerModel()
     private var panel: ViewerWindow?
+    var openInRightPanelHandler: ((String, String?, String?) -> Bool)?
 
     private final class ViewerWindow: NSPanel {
         var onClose: () -> Void = {}
@@ -695,18 +1000,22 @@ private struct FileViewerContentView: View {
         }
     }
 
-    func open(target raw: String, baseDir: String? = nil) {
-        guard let parsed = FileViewerTarget.parse(raw, baseDir: baseDir) else {
-            IdeStore.shared.openHiveTarget(raw)
+    func open(target raw: String, baseDir: String? = nil, projectSlug: String? = nil) {
+        guard let parsed = FileViewerTarget.parse(raw, baseDir: baseDir, projectSlug: projectSlug) else {
+            IdeStore.shared.openHiveTarget(raw, projectSlug: projectSlug, baseDir: baseDir)
             return
         }
         if parsed.kind == .image {
             ImageLightboxPanel.shared.openSource(parsed.isServerApiFile ? parsed.path : parsed.raw)
             return
         }
+        if let handler = openInRightPanelHandler, handler(raw, projectSlug ?? parsed.projectSlug, baseDir ?? parsed.baseDir) {
+            NotificationCenter.default.post(name: FileMentionLinker.dismissOverlayNotification, object: nil)
+            return
+        }
         let win = ensurePanel()
         win.title = parsed.name
-        model.load(target: parsed, pushHistory: win.isVisible)
+        model.load(target: parsed, pushHistory: win.isVisible, projectSlug: projectSlug, baseDir: baseDir)
         if !win.isVisible {
             positionPanel(win)
         }
@@ -766,6 +1075,101 @@ private struct FileViewerContentView: View {
             win.setFrameOrigin(NSPoint(x: x, y: y))
         } else {
             win.center()
+        }
+    }
+}
+
+
+struct InteractiveDeliverable: Identifiable, Equatable {
+    enum Kind: Equatable { case taskView, app, htmlFile }
+    let id: String
+    let kind: Kind
+    let label: String
+    let target: String
+    let externalPath: String?
+}
+
+extension FileMentionLinker {
+    static func extractInteractiveDeliverables(task: TaskItem, outcomeText: String) -> [InteractiveDeliverable] {
+        var out: [InteractiveDeliverable] = []
+        var seen: Set<String> = []
+        let appSlugs = extractHiveAppSlugs(from: outcomeText)
+        for slug in appSlugs {
+            let path = "/app/\(slug)"
+            if seen.insert(path.lowercased()).inserted {
+                out.append(InteractiveDeliverable(id: "app:\(slug)", kind: .app, label: "Open /app/\(slug)", target: "hive://app/\(slug)", externalPath: path))
+            }
+        }
+        if task.hasView {
+            let path = "/api/tasks/\(task.id)/view"
+            if seen.insert(path.lowercased()).inserted {
+                out.append(InteractiveDeliverable(id: "view:\(task.id)", kind: .taskView, label: appSlugs.isEmpty ? "Open interactive dashboard" : "Open Workspace view", target: "hive://task-view/\(task.id)", externalPath: path))
+            }
+        }
+        for p in extractMentionedPaths(from: [outcomeText]) {
+            let ext = (p as NSString).pathExtension.lowercased()
+            if (ext == "html" || ext == "htm"), seen.insert("file:" + p.lowercased()).inserted {
+                let name = (p as NSString).lastPathComponent
+                out.append(InteractiveDeliverable(id: "html:\(p)", kind: .htmlFile, label: "View \(name.isEmpty ? p : name)", target: p, externalPath: nil))
+            }
+        }
+        return Array(out.prefix(4))
+    }
+}
+
+struct InteractiveDeliverablesBar: View {
+    let task: TaskItem
+    let outcomeText: String
+    var projectSlug: String? = nil
+    var baseDir: String? = nil
+    @ObservedObject var s: IdeStore
+
+    var body: some View {
+        let items = FileMentionLinker.extractInteractiveDeliverables(task: task, outcomeText: outcomeText)
+        if !items.isEmpty {
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(items) { item in
+                        HStack(spacing: 0) {
+                            Button {
+                                if item.kind == .htmlFile {
+                                    FileViewerPanel.shared.open(target: item.target, baseDir: baseDir, projectSlug: projectSlug)
+                                } else {
+                                    s.openHiveTarget(item.target, projectSlug: projectSlug, baseDir: baseDir)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.kind == .htmlFile ? "doc.richtext" : "globe")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Ink.honey)
+                                    Text(item.label)
+                                        .font(Ink.metaFont(.medium))
+                                        .foregroundStyle(Ink.text)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
+                            if let ext = item.externalPath, let n = s.node,
+                               let u = IdeStore.serverFileURL(for: ext, base: n.base, token: n.token) {
+                                Rectangle().fill(Ink.line).frame(width: 1, height: 14)
+                                Button {
+                                    NSWorkspace.shared.open(u)
+                                } label: {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Ink.muted)
+                                        .frame(width: 26, height: 28)
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor().help("Open in default browser")
+                            }
+                        }
+                        .background(Ink.honeyBg.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
+                    }
+                }
+            }.scrollIndicators(.never)
         }
     }
 }

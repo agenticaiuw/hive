@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 // MARK: - Look
 
@@ -37,14 +38,50 @@ struct Spinner: View {
     var body: some View { NativeSpinner().frame(width: 11, height: 11) }
 }
 
-private struct NativeSpinner: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSProgressIndicator {
-        let view = NSProgressIndicator()
-        view.style = .spinning; view.controlSize = .small; view.isIndeterminate = true
-        view.startAnimation(nil)
-        return view
+private final class LayerSpinnerView: NSView {
+    private let ring = CAShapeLayer()
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        setAccessibilityElement(false)
+        let size: CGFloat = 11, inset: CGFloat = 1.5
+        ring.frame = CGRect(x: 0, y: 0, width: size, height: size)
+        ring.path = CGPath(ellipseIn: CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2), transform: nil)
+        ring.fillColor = nil
+        ring.strokeColor = NSColor(srgbRed: 156.0 / 255.0, green: 163.0 / 255.0, blue: 175.0 / 255.0, alpha: 0.85).cgColor
+        ring.lineWidth = 1.5
+        ring.lineCap = .round
+        ring.strokeStart = 0
+        ring.strokeEnd = 0.72
+        ring.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.addSublayer(ring)
+        ensureSpinning()
     }
-    func updateNSView(_ view: NSProgressIndicator, context: Context) {}
+    required init?(coder: NSCoder) { nil }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let scale = window?.backingScaleFactor { ring.contentsScale = scale }
+        if window != nil { ensureSpinning() }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    private func ensureSpinning() {
+        guard ring.animation(forKey: "spin") == nil else { return }
+        let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+        anim.fromValue = 0.0
+        anim.toValue = -Double.pi * 2.0
+        anim.duration = 0.85
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        ring.add(anim, forKey: "spin")
+    }
+}
+
+private struct NativeSpinner: NSViewRepresentable {
+    func makeNSView(context: Context) -> LayerSpinnerView {
+        LayerSpinnerView(frame: NSRect(x: 0, y: 0, width: 11, height: 11))
+    }
+    func updateNSView(_ view: LayerSpinnerView, context: Context) {}
 }
 
 struct Tag: View {
@@ -178,6 +215,14 @@ struct Card<Content: View>: View {
     @ViewBuilder let content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: .infinity, alignment: .leading)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
+    }
+}
+
+struct LazyCard<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 0) { content }.frame(maxWidth: .infinity, alignment: .leading)
             .background(Ink.card, in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Ink.line))
     }
 }

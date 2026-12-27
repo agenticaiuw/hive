@@ -28,6 +28,8 @@ create table if not exists mdm_devices(udid text primary key, name text default 
 create table if not exists mdm_commands(id integer primary key, uuid text unique, udid text not null, command_type text not null, payload_json text default '{}', status text default 'queued', result text default '', created integer default 0, updated integer default 0);
 create table if not exists santa_rules(id integer primary key, identifier text not null, rule_type text not null, policy text not null, cel_expr text default '', custom_msg text default '', expires_at integer default 0, created integer default 0, unique(identifier, rule_type));
 create table if not exists santa_events(id integer primary key, machine_id text default '', kind text default '', detail text default '', at integer default 0);
+create table if not exists project_links(id integer primary key autoincrement, project_slug text not null, url text not null, title text not null default '', pinned integer not null default 1, created_at integer not null, updated_at integer not null, unique(project_slug, url));
+create index if not exists project_links_slug on project_links(project_slug, updated_at desc);
 create index if not exists log_agent on log(agent_id, id);
 create index if not exists log_task on log(task_id, id);
 create index if not exists log_task_who on log(task_id, who, id);
@@ -147,6 +149,7 @@ impl Db {
             "alter table nodes add column meta text default '{}'",
             "alter table agents add column session_title text default ''",
             "alter table projects add column lead_agent_id integer default 0",
+            "alter table projects add column lead_task_id integer default 0",
         ] { c.execute_batch(sql).ok(); }
         // Backfill active/human-wait phase anchors on existing rows and enforce automatic transition accounting via triggers.
         c.execute_batch(TASK_TIMING_TRIGGERS).expect("task timing triggers");

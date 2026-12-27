@@ -654,7 +654,7 @@ test('pending approval suppresses duplicate Web decision cards, clipped Waiting-
   assert.match(hHtml, /1 unread/, 'external unread tasks must not be hidden by merged checklist tasks');
   const idxHtml = fs.readFileSync(path.join(__dirname, '..', '..', 'product-design', 'web', 'index.html'), 'utf8');
   assert.ok(idxHtml.includes("x.mode === 'checklist' || x.mode === 'external'"), 'index.html panelTasksFor must preserve external tasks alongside checklist tasks');
-  assert.ok(!normHtml.includes('‹ Live App') && idxHtml.includes('data-pane="tasks"') && idxHtml.includes("splitLive ? 'Live App' : 'Workspace'"), 'Live App / Tasks / Logs top tabs must replace awkward ‹ Live App back button');
+  assert.ok(!normHtml.includes('‹ Live App') && idxHtml.includes('data-pane="tasks"') && !idxHtml.includes('Live App'), 'Live App feature must be removed across Web UI');
   assert.ok(idxHtml.includes('rendersDecisionInline') && idxHtml.includes('inlineDecisionCardHtml') && idxHtml.includes('selectedChoiceChipHtml') && idxHtml.includes('#inline-decision [data-option]'), 'Web UI must render ask_owner/needs decisions inline inside scrollable Task Outcomes instead of clipping the page above the composer');
   // #2883: viewing T_other never falls back to session T_waiting, never leaks mismatched clarify.task_id, and syncs renderTop() on auto-selected panel tasks.
   const tOther = { id: 2329, agent_id: 564, title: 'Inspect report', status: 'done', mode: 'checklist', outcome: 'Report verified.', updated: 600 };
@@ -786,8 +786,9 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, zoomable lightbo
   const taskHtml = v5.renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 78 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">Working</div>', esc });
   assert.ok((html.match(/<aside\b/g) || []).length === 1 && !html.includes('Classic layout') && !html.includes('Focus layout') && !html.includes('·'));
   assert.ok(projHtml.includes('1 agent, 2 tasks') && projHtml.includes('data-v5-agent="x:codex:77"') && projHtml.includes('Release session') && !projHtml.includes('·'));
-  assert.ok(agentHtml.includes('External review task') && agentHtml.includes('Verify staging build') && agentHtml.includes('id="v5-session-composer"') && agentHtml.includes('Transfer to Hive') && !agentHtml.includes('·'));
-  assert.ok(taskHtml.includes('data-v5-agent="x:codex:77"') && !taskHtml.includes('data-v5-sesstasks') && !taskHtml.includes('id="v5-task-reply"'));
+  assert.ok(agentHtml.includes('External review task') && agentHtml.includes('Verify staging build') && agentHtml.includes('id="v5-session-composer"') && agentHtml.includes('Transfer to Hive') && !agentHtml.includes('Live App') && !agentHtml.includes('class="ov-menu"') && !agentHtml.includes('·'));
+  assert.ok(taskHtml.includes('data-v5-agent="x:codex:77"') && !taskHtml.includes('data-v5-sesstasks') && !taskHtml.includes('id="v5-task-reply"') && !taskHtml.includes('Live App'));
+  assert.ok(html.includes('data-v5-route="new_session"') && html.includes('data-v5-railtab="projects"') && html.includes('data-v5-railtab="sessions"') && html.includes('data-v5-route="view"') && !indexSrc.includes('Open Folder'));
   const nz = lightboxNativeZoom({ naturalWidth: 2400, naturalHeight: 1600, viewportWidth: 1200, viewportHeight: 800 });
   assert.ok(nz.nativeZoom > 2 && clampLightboxPan({ zoom: 1, panX: 50, panY: 50, fitW: 800, fitH: 600, viewportWidth: 1200, viewportHeight: 800 }).panX === 0);
   assert.equal(zoomLightboxAt({ zoom: 1, panX: 0, panY: 0, nextZoom: 2, cursorX: 700, cursorY: 400, centerX: 600, centerY: 400, fitW: 1000, fitH: 600, viewportWidth: 1200, viewportHeight: 800, maxZoom: 6 }).panX, -100);

@@ -591,21 +591,12 @@ final class ReplyTextView: NSTextView {
     static let shared = QuoteFloatingPanel()
     private var panel: FloatingPanel?; private var panelSize = NSSize(width: 124, height: 34)
     private weak var ownerView: ReplyTextView?
-    private var scrollObs: NSObjectProtocol?
-    private var resignObs: NSObjectProtocol?
-    private var closeObs: NSObjectProtocol?
-    private var resizeObs: NSObjectProtocol?
-
-    private final class FloatingPanel: NSPanel {
-        override var canBecomeKey: Bool { false }
-        override var canBecomeMain: Bool { false }
-    }
-
+    private var scrollObs: NSObjectProtocol?; private var resignObs: NSObjectProtocol?; private var closeObs: NSObjectProtocol?; private var resizeObs: NSObjectProtocol?
+    private final class FloatingPanel: NSPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
     private final class PointerHostingView<Content: View>: NSHostingView<Content> {
         override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
         override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            for ta in trackingAreas { removeTrackingArea(ta) }
+            super.updateTrackingAreas(); for ta in trackingAreas { removeTrackingArea(ta) }
             addTrackingArea(NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
         }
         override func cursorUpdate(with event: NSEvent) { NSCursor.pointingHand.set() }
@@ -709,101 +700,55 @@ final class ReplyTextView: NSTextView {
 }
 
 private struct SelectableTextRepresentable: NSViewRepresentable {
-    let text: String
-    let code: Bool
-    let wraps: Bool
-    let onQuote: (String) -> Void
-
+    let text: String; let code: Bool; let wraps: Bool; let onQuote: (String) -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
-
     func makeNSView(context: Context) -> ReplyTextView {
         let view = ReplyTextView(frame: .zero)
-        view.isEditable = false
-        view.isSelectable = true
-        view.drawsBackground = false
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = wraps
-        view.isVerticallyResizable = false
-        view.isHorizontallyResizable = false
-        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        view.linkTextAttributes = [
-            .foregroundColor: NSColor(Ink.link),
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-            .cursor: NSCursor.pointingHand,
-        ]
-        view.delegate = context.coordinator
-        apply(view)
-        return view
+        view.isEditable = false; view.isSelectable = true; view.drawsBackground = false
+        view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0; view.textContainer?.widthTracksTextView = wraps
+        view.isVerticallyResizable = false; view.isHorizontallyResizable = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal); view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.linkTextAttributes = [.foregroundColor: NSColor(Ink.link), .underlineStyle: NSUnderlineStyle.single.rawValue, .cursor: NSCursor.pointingHand]
+        view.delegate = context.coordinator; apply(view); return view
     }
-
     func updateNSView(_ view: ReplyTextView, context: Context) {
-        view.onQuote = onQuote
-        view.wraps = wraps
-        view.textContainer?.widthTracksTextView = wraps
-        if view.sourceText != text || view.isCode != code {
-            apply(view)
-        }
+        view.onQuote = onQuote; view.wraps = wraps; view.textContainer?.widthTracksTextView = wraps
+        if view.sourceText != text || view.isCode != code { apply(view) }
     }
-
     private func apply(_ view: ReplyTextView) {
-        view.sourceText = text
-        view.isCode = code
-        view.wraps = wraps
+        view.sourceText = text; view.isCode = code; view.wraps = wraps
         view.textStorage?.setAttributedString(Prose.attributed(text, code: code))
     }
-
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReplyTextView, context: Context) -> CGSize? {
         guard let lm = nsView.layoutManager, let tc = nsView.textContainer else { return nil }
         if !wraps {
             tc.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            lm.ensureLayout(for: tc)
-            let used = lm.usedRect(for: tc)
+            lm.ensureLayout(for: tc); let used = lm.usedRect(for: tc)
             return CGSize(width: max(1, ceil(used.width)), height: max(18, ceil(used.height)))
         }
-        if let pw = proposal.width, pw <= 1 {
-            return CGSize(width: max(0, pw), height: 18)
-        }
+        if let pw = proposal.width, pw <= 1 { return CGSize(width: max(0, pw), height: 18) }
         let fallback: CGFloat = nsView.bounds.width > 1 ? nsView.bounds.width : 560
         let targetWidth: CGFloat = (proposal.width?.isFinite == true) ? max(40, proposal.width!) : fallback
         tc.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
-        lm.ensureLayout(for: tc)
-        let used = lm.usedRect(for: tc)
-        // Restore live wrap width so SwiftUI's wider probe passes never leave tc wider than bounds.width and clip text mid-word.
+        lm.ensureLayout(for: tc); let used = lm.usedRect(for: tc)
         if nsView.bounds.width > 1 && abs(targetWidth - nsView.bounds.width) > 0.5 {
-            tc.containerSize = NSSize(width: nsView.bounds.width, height: .greatestFiniteMagnitude)
-            lm.ensureLayout(for: tc)
+            tc.containerSize = NSSize(width: nsView.bounds.width, height: .greatestFiniteMagnitude); lm.ensureLayout(for: tc)
         }
         let outW = (proposal.width?.isFinite == true) ? targetWidth : min(targetWidth, max(1, ceil(used.width)))
         return CGSize(width: outW, height: max(18, ceil(used.height)))
     }
-
     final class Coordinator: NSObject, NSTextViewDelegate {
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let view = notification.object as? ReplyTextView else { return }
             let snippet = view.selectedSnippet
-            if snippet.isEmpty {
-                QuoteFloatingPanel.shared.hide(ifOwner: view)
-                if ReplyTextView.active === view { ReplyTextView.active = nil }
-            } else {
-                if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }
-                ReplyTextView.active = view
-                QuoteFloatingPanel.shared.show(for: view, snippet: snippet)
-            }
+            if snippet.isEmpty { QuoteFloatingPanel.shared.hide(ifOwner: view); if ReplyTextView.active === view { ReplyTextView.active = nil } }
+            else { if ReplyTextView.active !== view { ReplyTextView.active?.clearSelection() }; ReplyTextView.active = view; QuoteFloatingPanel.shared.show(for: view, snippet: snippet) }
         }
     }
 }
-
 struct SelectableText: View {
-    let text: String
-    var code = false
-    var wraps = true
-    let onQuote: (String) -> Void
-
-    var body: some View {
-        SelectableTextRepresentable(text: text, code: code, wraps: wraps, onQuote: onQuote)
-    }
+    let text: String; var code = false; var wraps = true; let onQuote: (String) -> Void
+    var body: some View { SelectableTextRepresentable(text: text, code: code, wraps: wraps, onQuote: onQuote) }
 }
 
 struct LogInputView: View {
@@ -954,10 +899,12 @@ struct OwnerInlineMessageView: NSViewRepresentable {
 struct MessageView: View, Equatable {
     let e: ChatEntry
     var source = "Orchestrator"   // the task's real source, so an outside harness's lines are never labelled Orchestrator
+    var projectSlug: String? = nil
+    var baseDir: String? = nil
     let openTask: (Int) -> Void
     let quoteText: (String) -> Void
     @State private var inputOpen = false
-    static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e && a.source == b.source }
+    static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e && a.source == b.source && a.projectSlug == b.projectSlug && a.baseDir == b.baseDir }
     var body: some View {
         if e.who == "influence" {
             InfluenceDisclosureView(raw: e.text)
@@ -1006,7 +953,7 @@ struct MessageView: View, Equatable {
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }
-                RichOutcomeView(markdown: e.text, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0) })
+                RichOutcomeView(markdown: e.text, baseDir: baseDir, projectSlug: projectSlug, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0, projectSlug: projectSlug, baseDir: baseDir) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1368,7 +1315,9 @@ struct ChatView: View {
                                 if isOpen { opened.insert(e.id); following = false } else { opened.remove(e.id) }
                             }))
                         } else {
-                            MessageView(e: e, source: s.sourceLabel(e.task), openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
+                            let pSlug = s.task.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { $0.isEmpty ? nil : $0 }
+                            let pDir = pSlug.flatMap { s.resolvedProjectBaseDir(slug: $0) }
+                            MessageView(e: e, source: s.sourceLabel(e.task), projectSlug: pSlug, baseDir: pDir, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
                         }
                     case .steps(let id, let steps):
                         StepsView(steps: steps, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))

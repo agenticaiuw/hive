@@ -357,7 +357,8 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
   return st;
 }
 
-export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null }) {
+export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null, baseDir = '', project = '' }) {
+  const mdOpts = { baseDir: baseDir || '', project: project || String(inspected?.project || '') };
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
   const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
@@ -404,7 +405,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
         const pt = pTasks.find(x => Number(x.id) === Number(pr.id)), un = pt ? isPanelTaskUnread(pt) : false;
         const mark = un ? '<i style="width:6px;height:6px;border-radius:50%;background:var(--honey);flex:none"></i>' : `<span style="color:var(--faint)">${pr.status === 'done' ? '✓' : '○'}</span>`;
         const onT = un ? ` ontoggle="if(this.open&&window.setPanelTaskReviewed)setPanelTaskReviewed(${pr.id},true)"` : '';
-        return `<details class="thread-prior"${onT}><summary>${mark}<strong style="flex:1;min-width:0;color:${un ? 'var(--fg)' : 'var(--faint)'};font-weight:${un ? 600 : 400}">${esc(pr.title || '')}</strong>${pr.updated ? `<small style="color:${un ? 'var(--honey)' : 'var(--faint)'};flex:none">${esc(ago(now, pr.updated))}</small>` : ''}</summary><div class="thread-prior-body">${pr.outcome ? renderRichOutcomeHtml(pr.outcome, esc) : '<small style="color:var(--faint)">No outcome recorded.</small>'}</div></details>`;
+        return `<details class="thread-prior"${onT}><summary>${mark}<strong style="flex:1;min-width:0;color:${un ? 'var(--fg)' : 'var(--faint)'};font-weight:${un ? 600 : 400}">${esc(pr.title || '')}</strong>${pr.updated ? `<small style="color:${un ? 'var(--honey)' : 'var(--faint)'};flex:none">${esc(ago(now, pr.updated))}</small>` : ''}</summary><div class="thread-prior-body">${pr.outcome ? renderRichOutcomeHtml(pr.outcome, esc, mdOpts) : '<small style="color:var(--faint)">No outcome recorded.</small>'}</div></details>`;
       }).join('')}</div>`
     : '';
   const followUps = Array.isArray(det?.follow_ups) ? det.follow_ups : [];
@@ -453,7 +454,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
       }).join('')}</div></details>`
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
-  const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc)}</div>` : '';
+  const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
   const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
   const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
@@ -469,8 +470,8 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
   const bodyHtml = revState.showAll
-    ? `<div class="rev-stack">${liveProgHtml}${activeSubsHtml}${revState.history.map(r => { const isL = r.is_current || r.rev === revState.latest?.rev, rOut = r.outcome.trim(), rW = stripB(r.why), rN = stripB(r.need); return `<section class="rev-entry"><div class="rev-entry-head${isL ? ' latest' : ''}">${esc(revHdr(r, isL))}</div>${lblSec('Context', rW && !isDupW(rW, [rOut]) ? rW : '')}${lblSec('Waiting on', rN && !isDupW(rN, [rW, rOut]) ? rN : '')}${frameSec(r.outcome_html.trim(), r, `${inspected.title} (${isL ? 'Latest' : `v${r.rev}`})`)}${rOut ? renderRichOutcomeHtml(rOut, esc) : ''}${diffSec(r.outcome_diff.trim())}</section>`; }).join('')}</div>`
-    : `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc) : ''}${loadNote}${diffSec(fullDiff)}`;
+    ? `<div class="rev-stack">${liveProgHtml}${activeSubsHtml}${revState.history.map(r => { const isL = r.is_current || r.rev === revState.latest?.rev, rOut = r.outcome.trim(), rW = stripB(r.why), rN = stripB(r.need); return `<section class="rev-entry"><div class="rev-entry-head${isL ? ' latest' : ''}">${esc(revHdr(r, isL))}</div>${lblSec('Context', rW && !isDupW(rW, [rOut]) ? rW : '')}${lblSec('Waiting on', rN && !isDupW(rN, [rW, rOut]) ? rN : '')}${frameSec(r.outcome_html.trim(), r, `${inspected.title} (${isL ? 'Latest' : `v${r.rev}`})`)}${rOut ? renderRichOutcomeHtml(rOut, esc, mdOpts) : ''}${diffSec(r.outcome_diff.trim())}</section>`; }).join('')}</div>`
+    : `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
   return `<div class="task-ws">
     <div class="task-ws-head">${statusEl}${timingHtml}${inspected.updated ? `<small style="font-size:var(--t-meta);color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
     ${priorHtml}
@@ -965,18 +966,21 @@ export function replyBannerHtml(replyTargets, esc) {
     + (replyTargets.length > 1 ? `<button type="button" class="reply-clear" onclick="clearReplyTarget()">Clear all</button>` : '');
 }
 
-function normalizeFileTargetPath(raw) {
+function parseFileTargetMeta(raw) {
   const t = String(raw || '').trim();
-  if (!t) return '';
+  if (!t) return { path: '', project: '' };
   if (/^hive:\/\/file\?/i.test(t)) {
     const hashIdx = t.indexOf('#');
     const outerHash = hashIdx >= 0 ? t.slice(hashIdx) : '';
     const qs = (hashIdx >= 0 ? t.slice(0, hashIdx) : t).slice(t.indexOf('?') + 1);
-    const m = qs.split('&').find(kv => kv.startsWith('path='));
-    if (!m) return '';
-    let p = m.slice(5); try { p = decodeURIComponent(p); } catch {}
-    if (!p) return '';
-    return p.includes('#') || !outerHash ? p : `${p}${outerHash}`;
+    const params = qs.split('&');
+    const pm = params.find(kv => kv.startsWith('path='));
+    if (!pm) return { path: '', project: '' };
+    let p = pm.slice(5); try { p = decodeURIComponent(p); } catch {}
+    if (!p) return { path: '', project: '' };
+    const projKv = params.find(kv => kv.startsWith('project='));
+    let project = projKv ? projKv.slice(8) : ''; try { project = decodeURIComponent(project); } catch {}
+    return { path: p.includes('#') || !outerHash ? p : `${p}${outerHash}`, project };
   }
   if (/^(?:hive:\/\/\/|file:\/\/)/i.test(t)) {
     let rawPath = t.slice(7).replace(/^localhost(?=\/)/i, '');
@@ -984,13 +988,14 @@ function normalizeFileTargetPath(raw) {
     const hash = hashIdx >= 0 ? rawPath.slice(hashIdx) : '';
     const body = hashIdx >= 0 ? rawPath.slice(0, hashIdx) : rawPath;
     let decoded = body; try { decoded = decodeURIComponent(body); } catch {}
-    return `${decoded}${hash}`;
+    return { path: `${decoded}${hash}`, project: '' };
   }
-  if (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) return t;
-  return '';
+  if (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) return { path: t, project: '' };
+  return { path: '', project: '' };
 }
+function normalizeFileTargetPath(raw) { return parseFileTargetMeta(raw).path; }
 
-export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer } = {}) {
+export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer, openBrowserUrl } = {}) {
   const t = String(target || '').trim(); if (!t) return;
   if (t === 'hive://catchup-close') return void go('agents');
   if (t === 'hive://orchestrator') return void openOrchestrator();
@@ -1010,9 +1015,13 @@ export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanne
   }
   const tm = t.match(/^hive:\/\/task\/(\d+)(?:\?log=(\d+))?$/);
   if (tm) return void go('chat', +tm[1], tm[2] ? 'chat' : 'dashboard');
-  const filePath = normalizeFileTargetPath(t);
+  const appM = t.match(/^(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})$/i);
+  if (appM) { const u = `/app/${appM[1]}`; return void (typeof openBrowserUrl === 'function' ? openBrowserUrl(u) : open(u, '_blank', 'noopener')); }
+  const tvM = t.match(/^(?:hive:\/\/task-view\/|\/api\/tasks\/)(\d+)(?:\/view)?$/i);
+  if (tvM && (t.startsWith('hive://task-view/') || t.endsWith('/view'))) { const u = `/api/tasks/${tvM[1]}/view`; return void (typeof openBrowserUrl === 'function' ? openBrowserUrl(u) : open(u, '_blank', 'noopener')); }
+  const { path: filePath, project } = parseFileTargetMeta(t);
   if (filePath) {
-    if (typeof openFileViewer === 'function') return void openFileViewer(filePath);
+    if (typeof openFileViewer === 'function') return void (project ? openFileViewer(filePath, { project }) : openFileViewer(filePath));
     if (t.startsWith('hive://file?') || t.startsWith('hive:///') || t.startsWith('file://')) {
       if (globalThis.window?.hive?.openNative) return void globalThis.window.hive.openNative(t);
       const fUrl = filePath.startsWith('file://') ? filePath : `file://${encodeURI(filePath).replace(/#/g, '%23')}`;
@@ -1031,7 +1040,7 @@ function fmtFileBytes(n) {
 }
 
 export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeEl, copyBtn, dlLink, closeBtn, api, renderMd, openLightbox, esc } = {}) {
-  let reqSeq = 0, currentPath = '', currentData = null, viewMode = 'rendered', copyTimer = 0;
+  let reqSeq = 0, currentPath = '', currentProject = '', currentData = null, viewMode = 'rendered', copyTimer = 0;
 
   const setCopyFeedback = btn => {
     if (!btn) return;
@@ -1067,7 +1076,7 @@ export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeE
     if (d.kind === 'markdown') {
       bodyEl.innerHTML = viewMode === 'raw'
         ? `<pre class="fv-code"><code>${esc(d.content || '')}</code></pre>`
-        : `<div class="fv-md">${renderMd(d.content || '', esc, { baseDir })}</div>`;
+        : `<div class="fv-md">${renderMd(d.content || '', esc, { baseDir, project: currentProject })}</div>`;
     } else if (d.kind === 'code' || d.kind === 'text') {
       const langCls = d.language ? ` class="language-${esc(d.language)}"` : '';
       bodyEl.innerHTML = `<pre class="fv-code"><code${langCls}>${esc(d.content || '')}</code></pre>`;
@@ -1135,14 +1144,16 @@ export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeE
     if (btn) copyCurrentPath(btn);
   });
 
-  const open = async rawTarget => {
+  const open = async (rawTarget, opts = {}) => {
     const cleanTarget = String(rawTarget || '').trim();
     if (!cleanTarget || !dlg) return;
     const seq = ++reqSeq;
-    const displayPath = normalizeFileTargetPath(cleanTarget) || cleanTarget;
+    const parsed = parseFileTargetMeta(cleanTarget);
+    const displayPath = parsed.path || cleanTarget;
     const pathNoHash = displayPath.split('#')[0];
     const fallbackName = pathNoHash.split(/[\\/]/).filter(Boolean).pop() || 'File';
     currentPath = pathNoHash;
+    currentProject = String(opts?.project || parsed.project || '').trim();
     currentData = null;
     viewMode = 'rendered';
     if (titleEl) titleEl.textContent = fallbackName;
@@ -1153,7 +1164,10 @@ export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeE
     if (bodyEl) bodyEl.innerHTML = '<div class="fv-state">Loading preview…</div>';
     if (!dlg.open) { dlg.showModal(); dlg.focus?.({ preventScroll: true }); }
     try {
-      const data = await api(`/api/file-preview?path=${encodeURIComponent(cleanTarget)}`);
+      const qs = new URLSearchParams({ path: cleanTarget });
+      if (currentProject) qs.set('project', currentProject);
+      if (opts?.baseDir) qs.set('base_dir', String(opts.baseDir));
+      const data = await api(`/api/file-preview?${qs.toString()}`);
       if (seq !== reqSeq || !dlg.open) return;
       if (data?.kind === 'image' && data.raw_url) {
         dlg.close();
