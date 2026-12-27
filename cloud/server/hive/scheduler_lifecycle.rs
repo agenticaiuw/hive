@@ -74,14 +74,12 @@ impl Hive {
         let t = self.db.get("select t.id, t.request_id, t.agent_id, t.status, t.nodes, t.project from tasks t where t.id=?", args!(tid)).ok_or("No such task.")?;
         let req_id = t["request_id"].as_i64().unwrap_or(0);
         let aid = t["agent_id"].as_i64().unwrap_or(0);
-        let proj = s(&t["project"]).trim().to_string();
+        let proj = crate::hive::project_lead::canonical_project_slug(self, &s(&t["project"]));
         let want_node = if tgt == "mac" { "mac" } else { "vm" };
         let edit_dev = if tgt == "mac" { "mac" } else { "" };
         let ts = now();
-        if !proj.is_empty() {
-            self.db.run("update projects set node=?, default_nodes=?, updated=? where lower(slug)=lower(?)", args!(want_node, json!([want_node]).to_string(), ts, proj));
-        }
-        let apply_one = |task_id: i64, rid: i64, nodes_val: &Value| {
+        let mut restored_local_folder = String::new();
+        let apply_one = |task_id: i64, rid: i64, nodes_val: &Value, restored_out: &mut String| {
             let mut nodes = list(nodes_val);
             if !nodes.iter().any(|n| n == want_node) { nodes.push(want_node.into()); }
             if rid > 0 {
@@ -92,6 +90,13 @@ impl Hive {
                         m.insert("execution_target".into(), json!(tgt));
                         m.insert("edit_on_device".into(), json!(edit_dev));
                         m.insert("auto_failover".into(), json!(true));
+                        if tgt == "mac" {
+                            let lf = s(m.get("local_folder").unwrap_or(&Value::Null)).trim().to_string();
+                            if !lf.is_empty() {
+                                m.insert("folder".into(), json!(lf.clone()));
+                                if restored_out.is_empty() { *restored_out = lf; }
+                            }
+                        }
                     }
                     self.db.run("update requests set context=? where id=?", args!(ctx.to_string(), rid));
                 }
@@ -102,10 +107,17 @@ impl Hive {
             for st_row in self.db.all("select id, request_id, nodes from tasks where agent_id=? and status!='dropped'", args!(aid)) {
                 let stid = st_row["id"].as_i64().unwrap_or(0);
                 let srid = st_row["request_id"].as_i64().unwrap_or(0);
-                if stid > 0 { apply_one(stid, srid, &st_row["nodes"]); }
+                if stid > 0 { apply_one(stid, srid, &st_row["nodes"], &mut restored_local_folder); }
             }
         } else {
-            apply_one(tid, req_id, &t["nodes"]);
+            apply_one(tid, req_id, &t["nodes"], &mut restored_local_folder);
+        }
+        if !proj.is_empty() {
+            if tgt == "mac" && !restored_local_folder.is_empty() {
+                self.db.run("update projects set node=?, default_nodes=?, path=?, updated=? where lower(slug)=lower(?)", args!(want_node, json!([want_node]).to_string(), restored_local_folder.clone(), ts, proj));
+            } else {
+                self.db.run("update projects set node=?, default_nodes=?, updated=? where lower(slug)=lower(?)", args!(want_node, json!([want_node]).to_string(), ts, proj));
+            }
         }
         let target_lbl = if tgt == "mac" { "Mac (Local-First)" } else { "24/7 Cloud VM" };
         let children = self.non_done_child_subagents(tid, aid, false);
@@ -115,7 +127,7 @@ impl Hive {
             let crid = ch["request_id"].as_i64().unwrap_or(0);
             let caid = ch["agent_id"].as_i64().unwrap_or(0);
             if ctid <= 0 { continue; }
-            apply_one(ctid, crid, &ch["nodes"]);
+            apply_one(ctid, crid, &ch["nodes"], &mut restored_local_folder);
             let cnote = if reason.trim().is_empty() {
                 format!("Execution target cascaded to {target_lbl} with parent session.")
             } else {
@@ -311,14 +323,35 @@ impl Hive {
         let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title, mode) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]), s(&info["mode"]));
         let reply_txt = s(&e["reply"]);
-        if !reply_txt.trim().is_empty() {
-            let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
-            if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
-        }
         if e["done"] == true {
-            let (out, out_html, out_diff, out_ctrl) = (!matches!(mode.as_str(), "checklist" | "external")).then(|| crate::db::catchup_view::resolve_direct_session_deliverable(self, task, agent, req_id, &s(&e["outcome"]), &s(&e["outcome_html"]), &s(&e["outcome_diff"]), &s(&info["controls_json"]))).flatten().unwrap_or_else(|| (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"])));
+            let (out, out_html, out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
             let ts = now();
-            let (preserve_existing, engaged_or_followup) = if e["manual"] != true && matches!(mode.as_str(), "checklist" | "external") {
+            let turn_start = self.current_evidence(agent).turn_started_at;
+            let delivered_in_checklist = e["manual"] != true && agent > 0 && !matches!(mode.as_str(), "checklist" | "external") && {
+                let closed_this_turn = turn_start > 0 && self.db.get(
+                    "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1",
+                    args!(agent, task, turn_start),
+                ).is_some();
+                let has_newer_ck = self.db.get(
+                    "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (id>?2 or coalesce(at,0)>coalesce(?3,0)) limit 1",
+                    args!(agent, task, info["at"].as_i64().unwrap_or(0)),
+                ).is_some();
+                let has_existing_out = !s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty();
+                closed_this_turn || (has_existing_out && has_newer_ck)
+            };
+            if !reply_txt.trim().is_empty() {
+                let dup_ck_reply = delivered_in_checklist && reply_txt.trim().chars().count() >= 80 && self.db.get(
+                    "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and status='done' and trim(coalesce(outcome,''))=?3 limit 1",
+                    args!(agent, task, reply_txt.trim()),
+                ).is_some();
+                if !dup_ck_reply {
+                    let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
+                    if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
+                }
+            }
+            let (preserve_existing, engaged_or_followup) = if delivered_in_checklist {
+                (true, true)
+            } else if e["manual"] != true {
                 self.should_preserve_existing_outcome(agent, task, &info, e, &out, &out_html, &out_diff, &out_ctrl)
             } else {
                 (false, false)
@@ -326,7 +359,7 @@ impl Hive {
             let eff_out = if preserve_existing { s(&info["outcome"]) } else { out.clone() };
             if preserve_existing {
                 let (old_out, old_diff) = (s(&info["outcome"]), s(&info["outcome_diff"]));
-                let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
+                let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else if delivered_in_checklist { "Completed in checklist task" } else { "Rich outcome attached" };
                 let prog = format!("[done] {}", short(summary_src, 240));
                 let (existing_updated, existing_reviewed) = (info["updated"].as_i64().unwrap_or(0), info["reviewed_at"].as_i64().unwrap_or(0));
                 let new_updated = if existing_updated > 0 { existing_updated } else { ts };
@@ -346,15 +379,22 @@ impl Hive {
             self.advance_or_set_agent_status(agent, "done");
             self.release_all(agent);
             self.close_agent_tabs(task);
-            self.log(agent, task, 0, "done", &eff_out);
-            ops::record_project_outcome(self, &proj, task, &title, &eff_out);
-            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&eff_out, 240)));
+            if !delivered_in_checklist {
+                self.log(agent, task, 0, "done", &eff_out);
+                ops::record_project_outcome(self, &proj, task, &title, &eff_out);
+                self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&eff_out, 240)));
+            }
             self.unblock_dependents(task);
             if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
+                let handoff_out = if delivered_in_checklist && !out.trim().is_empty() { out.as_str() } else { eff_out.as_str() };
                 self.promote_queued_subagents(pid);
-                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(&eff_out, 400)), "handoff");
+                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(handoff_out, 400)), "handoff");
             }
         } else {
+            if !reply_txt.trim().is_empty() {
+                let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
+                if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
+            }
             let unresolved = self.unresolved_deps(&self.task_deps(&info));
             if !unresolved.is_empty() {
                 let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");

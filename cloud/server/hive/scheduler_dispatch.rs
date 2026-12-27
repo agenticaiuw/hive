@@ -253,10 +253,11 @@ impl Hive {
         let mode = s(&task["mode"]);
         let has_completed_deliverable = s(&task["status"]) == "done"
             || (task["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&task["outcome"]).trim().is_empty());
-        let ext_has_other_task = mode == "external"
-            && (a["task_id"].as_i64().filter(|&n| n > 0).is_some_and(|n| n != task_id)
-                || self.db.get("select 1 from tasks where agent_id=? and id!=? and status!='dropped' and coalesce(assignee,'agent')!='owner' and (status in ('working','open','needs','waiting_on') or id>?) limit 1", args!(agent, task_id, task_id)).is_some());
-        let is_done_item = has_completed_deliverable && (mode == "checklist" || ext_has_other_task);
+        let has_other_task = a["task_id"].as_i64().filter(|&n| n > 0).is_some_and(|n| n != task_id)
+            || self.db.get("select 1 from tasks where agent_id=? and id!=? and status!='dropped' and coalesce(assignee,'agent')!='owner' and (status in ('working','open','needs','waiting_on') or id>?) limit 1", args!(agent, task_id, task_id)).is_some();
+        let explicit_target_reopen = (follows_up_task_id > 0 && follows_up_task_id == task_id) || text.starts_with("Clarification selected:");
+        let is_done_item = has_completed_deliverable
+            && (mode == "checklist" || (has_other_task && !explicit_target_reopen));
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
             let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
@@ -298,7 +299,7 @@ impl Hive {
         }
         let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
         if is_ck && root_tid > 0 && root_tid != task_id {
-            self.db.run("update tasks set status='working', needs_kind='', progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=? and status in ('idle','done','dropped','queued') and not (coalesce(mode,'worker') in ('checklist','external') and (status='done' or (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')))", args!(ts, root_tid));
+            self.db.run("update tasks set status='working', needs_kind='', progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=? and status in ('idle','done','dropped','queued') and not (status='done' or (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!=''))", args!(ts, root_tid));
         } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy && !is_done_item {

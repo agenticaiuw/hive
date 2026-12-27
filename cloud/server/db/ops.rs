@@ -588,12 +588,16 @@ fn merge_json_patch(base: &mut Value, overlay: &Value) {
 pub fn rename_task_session(hive: &Hive, task_id: i64, new_title: &str, reason: &str) -> Result<Value, String> {
     let title = short(new_title.trim(), 90);
     if task_id <= 0 || title.is_empty() { return Err("Give a non-empty new session title.".into()); }
-    let row = hive.db.get("select t.id, t.title, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.session_title,'') as session_title from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id)).ok_or(format!("no task #{task_id}"))?;
+    let row = hive.db.get("select t.id, t.title, coalesce(t.project,'') as project, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.session_title,'') as session_title from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(task_id)).ok_or(format!("no task #{task_id}"))?;
     let (aid, prev_st) = (row["agent_id"].as_i64().unwrap_or(0), s(&row["session_title"]));
     let old = if !prev_st.trim().is_empty() { prev_st } else { s(&row["title"]) };
     if aid > 0 { hive.db.run("update agents set session_title=? where id=?", args!(title.clone(), aid)); }
-    let single_task = aid == 0 || (s(&row["mode"]) != "checklist" && hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped' and coalesce(mode,'worker')!='checklist'", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) <= 1);
-    if single_task { hive.db.run("update tasks set title=?, title_refined=1 where id=?", args!(title.clone(), task_id)); }
+    let single_standalone = aid == 0 || (
+        s(&row["mode"]) != "checklist"
+        && s(&row["project"]).trim().is_empty()
+        && hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped' and coalesce(assignee,'agent')!='owner'", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) <= 1
+    );
+    if single_standalone { hive.db.run("update tasks set title=?, title_refined=1 where id=?", args!(title.clone(), task_id)); }
     let why = reason.trim();
     let msg = if why.is_empty() { format!("Renamed session: \"{old}\" → \"{title}\"") } else { format!("Renamed session: \"{old}\" → \"{title}\" ({})", short(why, 180)) };
     hive.log(aid, task_id, 0, "hive", &msg);
@@ -603,13 +607,20 @@ pub fn rename_task_session(hive: &Hive, task_id: i64, new_title: &str, reason: &
 
 pub fn refine_initial_session_title(hive: &Hive, task_id: i64, candidate: &str) -> bool {
     let Some(clean) = crate::hive::session_naming::validate_session_title(candidate, true) else { return false };
-    let Some(row) = hive.db.get("select title, coalesce(title_refined,0) as title_refined, coalesce(agent_id,0) as agent_id, coalesce(mode,'worker') as mode from tasks where id=?", args!(task_id)) else { return false };
+    let Some(row) = hive.db.get("select title, coalesce(project,'') as project, status, coalesce(title_refined,0) as title_refined, coalesce(agent_id,0) as agent_id, coalesce(mode,'worker') as mode from tasks where id=?", args!(task_id)) else { return false };
     let (aid, mut changed) = (row["agent_id"].as_i64().unwrap_or(0), false);
     if aid > 0 && hive.db.get("select coalesce(session_title,'') as st from agents where id=?", args!(aid)).is_some_and(|r| s(&r["st"]).trim().is_empty()) {
         hive.db.run("update agents set session_title=? where id=?", args!(clean.clone(), aid));
         changed = true;
     }
-    if s(&row["mode"]) != "checklist" && row["title_refined"].as_i64().unwrap_or(0) == 0 {
+    // Never overwrite a discrete task's `tasks.title` with a session/project noun phrase for named projects,
+    // completed tasks, or multi-task sessions — session names live in `agents.session_title`.
+    let single_standalone = aid == 0 || (
+        s(&row["project"]).trim().is_empty()
+        && s(&row["status"]) != "done"
+        && hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped' and coalesce(assignee,'agent')!='owner'", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0) <= 1
+    );
+    if single_standalone && s(&row["mode"]) != "checklist" && row["title_refined"].as_i64().unwrap_or(0) == 0 {
         if s(&row["title"]).eq_ignore_ascii_case(&clean) { hive.db.run("update tasks set title_refined=1 where id=?", args!(task_id)); }
         else { hive.db.run("update tasks set title=?, title_refined=1 where id=?", args!(clean, task_id)); changed = true; }
     }

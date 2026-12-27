@@ -747,7 +747,10 @@ export function createCalmRailV5Controller(deps) {
       }
       if (aid > 0) { ui.agentKey = `a:${aid}`; ui.agentRepId = Number(r?.task_id || numId); }
       render(true);
-      ui.toast = { title: 'Transferred to Cloud', detail: r?.message || r?.summary || 'Session is now running in Cloud.', taskId: Number(r?.task_id || r?.session_id || 0) };
+      const warnText = Array.isArray(r?.warnings) && r.warnings.length ? r.warnings.join(' ') : '';
+      const baseMsg = r?.message || r?.summary || 'Session is now running in Cloud.';
+      const detail = warnText && !baseMsg.includes(warnText) ? `${baseMsg} ${warnText}` : baseMsg;
+      ui.toast = { title: 'Transferred to Cloud', detail, taskId: Number(r?.task_id || r?.session_id || 0) };
       await deps.tick?.();
     } catch (e) { clearTimeout(stepTimer); ui.toast = { title: 'Transfer unavailable', detail: e.message || 'Could not transfer session.' }; }
     finally { ui.transferringTaskId = 0; ui.transferStatusText = ''; render(true); }
@@ -907,8 +910,11 @@ export function createCalmRailV5Controller(deps) {
             const t = deps.byId?.().get(ctx.taskId) || (deps.getState?.()?.tasks || []).find(x => +x.id === +ctx.taskId);
             if (d.v5CtxAct === 'handoff-vm' && isExtTask(t)) return doTransfer(ctx.taskId, 'hive');
             const target = d.v5CtxAct === 'handoff-mac' ? 'mac' : 'vm';
+            if (target === 'vm') { ui.toast = { title: 'Handing off to Cloud VM…', detail: 'Syncing workspace to Cloud VM.' }; render(true); }
             const r = await deps.api(`/api/tasks/${ctx.taskId}/handoff-node`, { target });
-            ui.toast = { title: target === 'mac' ? 'Switched to Local Mac' : 'Handed off to Cloud VM', detail: r?.note || 'Updated execution node.' };
+            const warnText = Array.isArray(r?.warnings) && r.warnings.length ? r.warnings.join(' ') : '';
+            const baseNote = r?.note || 'Updated execution node.';
+            ui.toast = { title: target === 'mac' ? 'Switched to Local Mac' : 'Handed off to Cloud VM', detail: warnText && !baseNote.includes(warnText) ? `${baseNote} ${warnText}` : baseNote };
             await deps.tick?.();
           }
           else if (d.v5CtxAct === 'retire') await deps.retireTask?.(ctx.taskId);

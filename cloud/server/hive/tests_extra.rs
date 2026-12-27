@@ -1333,3 +1333,47 @@ fn home_prompt_adopts_root_task_without_duplicates_and_closes_cleanly() {
     assert_eq!(done_cnt2, 2);
 }
 
+#[test]
+fn session_title_never_renames_task_and_checklist_end_turn_never_duplicates_root_outcome() {
+    let hive = make_test_hive();
+    let old_ts = 1_795_283_322_250i64;
+    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Add newsletter subscribe form','mac','{}','direct',?)", args!(old_ts));
+    let root = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,mode,outcome,at,updated,completed_at,reviewed_at) values(?,'agenticaiuw','Add newsletter subscribe form','Add newsletter subscribe form','[\"vm\"]','normal','done','direct','Newsletter form is live on the Hub.',?,?,?,?)",
+        args!(req, old_ts, old_ts, old_ts, old_ts),
+    );
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'agy','worker','claude:hub','done',?,?)", args!(root, old_ts, old_ts));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
+
+    // 1. Setting/renaming session_title updates agents.session_title ONLY — NEVER overwrites tasks.title ("Agentic AI Hub" must never replace a task's title).
+    assert!(crate::ops::refine_initial_session_title(&hive, root, "Agentic AI Hub"));
+    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(aid)).unwrap()["session_title"]), "Agentic AI Hub");
+    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(root)).unwrap()["title"]), "Add newsletter subscribe form");
+    crate::ops::rename_task_session(&hive, root, "Hub Platform", "").unwrap();
+    assert_eq!(s(&hive.db.get("select session_title from agents where id=?", args!(aid)).unwrap()["session_title"]), "Hub Platform");
+    assert_eq!(s(&hive.db.get("select title from tasks where id=?", args!(root)).unwrap()["title"]), "Add newsletter subscribe form");
+
+    // 2. Follow-up creates checklist task, closes it via end_tasks, then ends turn via end_turn:
+    //    root task must NEVER be overwritten, bumped to now, marked unread, or given a duplicate revision.
+    hive.log(aid, root, 0, "owner", "how many people did my two previous emails reach and also check second ask");
+    let ck1 = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check recipient count of two previous emails","quote":"how many people did my two previous emails reach","estimated_mins":5}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let ans = "**303 of 403** recipients were reached on each of the two Winter AI Chit Chat emails because two suppressed addresses failed batches 5 and 6.";
+    hive.tool_inner("end_tasks", &json!({"task": ck1, "done": true, "outcome": ans}), aid, root).unwrap();
+    // Simulate legacy root temporarily set to working during a follow-up turn; finish() must still preserve root untouched.
+    hive.db.run("update tasks set status='working' where id=?", args!(root));
+    assert!(hive.finish(aid, root, &json!({"done": true, "outcome": ans, "reply": ans})));
+    let r_after = hive.db.get("select status, outcome, updated, reviewed_at from tasks where id=?", args!(root)).unwrap();
+    let rev_cnt = hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(root)).unwrap()["c"].as_i64().unwrap();
+    assert_eq!((s(&r_after["status"]).as_str(), s(&r_after["outcome"]).as_str(), r_after["updated"].as_i64(), rev_cnt), ("done", "Newsletter form is live on the Hub.", Some(old_ts), 0));
+    assert!(r_after["reviewed_at"].as_i64().unwrap_or(0) >= old_ts, "root task must remain read");
+
+    // 3. Repeating the exact same substantive answer in a second sibling checklist task is rejected.
+    let ck2 = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":"Second task","quote":"check second ask","estimated_mins":5}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let dup_err = hive.tool_inner("end_tasks", &json!({"task": ck2, "done": true, "outcome": ans}), aid, root).unwrap_err();
+    assert!(dup_err.contains("Duplicate outcome rejected"), "got: {dup_err}");
+
+    // 4. end_schema() no longer tells workers to put the full answer in Workspace/reply.
+    let es = super::end_schema();
+    assert!(!s(&es["properties"]["reply"]["description"]).contains("Full answer shown in Workspace"));
+}
+

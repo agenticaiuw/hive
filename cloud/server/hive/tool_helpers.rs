@@ -329,6 +329,25 @@ impl Hive {
                     }
                 }
             }
+            let out_norm: String = out.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            if out_norm.chars().count() >= 100 {
+                let out_toks = Self::outcome_content_tokens(&out);
+                let out_len = out_norm.chars().count();
+                for sib in self.db.all("select id, title, outcome from tasks where agent_id=? and id!=? and mode='checklist' and status='done' and length(trim(coalesce(outcome,'')))>=100", args!(agent, tid)) {
+                    let sib_out = s(&sib["outcome"]);
+                    let sib_norm: String = sib_out.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                    let sib_len = sib_norm.chars().count();
+                    let near_same_len = out_len.min(sib_len) * 100 >= out_len.max(sib_len) * 80;
+                    let dup_text = sib_norm == out_norm || (near_same_len && !out_toks.is_empty() && {
+                        let sib_toks = Self::outcome_content_tokens(&sib_out);
+                        let denom = out_toks.len().max(sib_toks.len());
+                        denom > 0 && out_toks.intersection(&sib_toks).count() * 100 >= denom * 85
+                    });
+                    if dup_text {
+                        return Err(format!("Duplicate outcome rejected: task `{}` already holds this same answer. Put each verified answer in ONE task only — never repeat the same answer in two different places.", s(&sib["title"])));
+                    }
+                }
+            }
             let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
             let changed = i64::from(s(&row["status"]) != "done" || old_out.trim() != out.trim() || old_html.trim() != out_html.trim() || old_diff.trim() != out_diff.trim());

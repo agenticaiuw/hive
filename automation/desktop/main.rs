@@ -322,8 +322,18 @@ fn main() {
             None => fail("usage: hive join <https://...#code>".into()),
         },
         Some("sync") => {
-            let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            let slug = hive_protocol::infer_project(&dir.to_string_lossy());
+            let mut dir_arg: Option<String> = None;
+            let mut slug_arg = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                if (args[i] == "--slug" || args[i] == "-p") && i + 1 < args.len() {
+                    slug_arg = args[i + 1].clone(); i += 2;
+                } else if dir_arg.is_none() {
+                    dir_arg = Some(args[i].clone()); i += 1;
+                } else { i += 1; }
+            }
+            let dir = dir_arg.map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let slug = if !slug_arg.trim().is_empty() { slug_arg.trim().to_string() } else { hive_protocol::infer_project(&dir.to_string_lossy()) };
             if slug.is_empty() { fail("Give a project folder to sync.".into()); }
             match hive_protocol::sync::pack(&dir).and_then(|snap| mcp::call("POST", &format!("/api/projects/{}/sync", harness::urlencode(&slug)), Some(&snap), 120)) {
                 Ok(v) => println!("Synced `{slug}` to Hive Server ({}).", v["path"].as_str().unwrap_or("ok")),

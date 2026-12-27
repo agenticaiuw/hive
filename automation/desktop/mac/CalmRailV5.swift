@@ -164,8 +164,8 @@ enum CalmRailAgentTab: Equatable {
 extension IdeStore {
     @discardableResult func transferSession(_ task: TaskItem, onStage: ((String) -> Void)? = nil) async -> Bool {
         guard task.id > 0, task.isExternalSession, let dir = CalmRailModel.transferDirection(for: task) else { return false }
-        onStage?("Transferring to Cloud…")
-        guard let res = await api("POST", "/api/sessions/\(task.id)/transfer", body: ["direction": dir, "target": "hive", "session_id": task.id], timeout: 45) as? [String: Any] else {
+        onStage?("Syncing workspace & moving to Cloud…")
+        guard let res = await api("POST", "/api/sessions/\(task.id)/transfer", body: ["direction": dir, "target": "hive", "session_id": task.id], timeout: 90) as? [String: Any] else {
             flash("Transfer to Cloud failed — check connection and try again")
             return false
         }

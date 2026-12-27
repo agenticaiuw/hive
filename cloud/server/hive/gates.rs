@@ -1113,12 +1113,30 @@ impl Hive {
                         if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
                     }
                     if t == "done" && e["done"] == true {
+                        let ev = self.current_evidence(agent);
+                        if ev.edited || ev.last_failed.is_some() || ev.needs_add_task.is_some() {
+                            if let Err((tag, msg)) = self.check_completion_gates(agent, task, e) {
+                                let n = self.with_evidence_mut(agent, |e| { e.gate_rejections = e.gate_rejections.saturating_add(1); e.gate_rejections });
+                                self.log(agent, task, 0, "gate", tag);
+                                if n < 3 && (is_goal || active_tokens <= 600_000) {
+                                    self.spawn_turn(agent, msg);
+                                    self.bump();
+                                    return;
+                                }
+                            }
+                        }
                         let cur_p = { let p = s(&task_row["provider"]); if p.is_empty() { self.engine_name().into() } else { p } };
                         super::router::record_provider_healthy(self, &cur_p);
-                        let done_txt = [s(&e["outcome"]), reply_txt, s(&task_row["outcome"])].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_default();
-                        if !done_txt.trim().is_empty() {
-                            let prev_done = self.db.get("select text from log where task_id=? and who='done' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
-                            if prev_done.trim() != done_txt.trim() { self.log(agent, task, 0, "done", done_txt.trim()); }
+                        let delivered_in_sibling = !matches!(mode.as_str(), "checklist" | "external") && ev.turn_started_at > 0 && self.db.get(
+                            "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1",
+                            args!(agent, task, ev.turn_started_at),
+                        ).is_some();
+                        if !delivered_in_sibling {
+                            let done_txt = [s(&e["outcome"]), reply_txt, s(&task_row["outcome"])].into_iter().find(|x| !x.trim().is_empty()).unwrap_or_default();
+                            if !done_txt.trim().is_empty() {
+                                let prev_done = self.db.get("select text from log where task_id=? and who='done' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
+                                if prev_done.trim() != done_txt.trim() { self.log(agent, task, 0, "done", done_txt.trim()); }
+                            }
                         }
                     }
                 } else if t == "done" && matches!(mode.as_str(), "checklist" | "direct" | "worker") && err.is_none_or(|x| x.trim().is_empty()) {

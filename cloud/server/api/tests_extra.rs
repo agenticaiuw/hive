@@ -238,7 +238,8 @@ fn batch_subagent_resume_respects_concurrency_cap_and_dismiss_drops_paused() {
     let queued_cnt = sub_ids.iter().filter(|&&id| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]) == "queued").count();
     assert_eq!(queued_cnt, 2, "excess paused subagents must queue instead of bypassing concurrency cap");
 
-    // Put 3 subagents back into `needs` and test selective + bulk dismiss-paused.
+    // Stop resumed stub runners cleanly, then put 3 subagents back into `needs` and test selective + bulk dismiss-paused.
+    for &id in &sub_ids[0..4] { let _ = hive.pause_task(id); }
     for &id in &sub_ids[0..3] {
         hive.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error' where id=?", args!(id));
     }

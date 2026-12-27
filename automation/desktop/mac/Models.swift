@@ -1251,20 +1251,25 @@ extension ChatEntry {
     /// into local harness transcripts (`antigravity:`, `claude:`, `codex:`) without colliding IDs or duplicating turns.
     nonisolated static func mergeLocalAndServerLogs(local: [[String: Any]], server: [[String: Any]]) -> [[String: Any]] {
         guard !server.isEmpty else { return local }
+        if local.isEmpty { return server }
         let norm: (String) -> String = { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         let localOwners = local.compactMap { r -> String? in
             guard (r["who"] as? String) == "owner", let t = r["text"] as? String else { return nil }
             let n = norm(t); return n.isEmpty ? nil : n
         }
+        let localMaxAt = local.compactMap { ($0["at"] as? NSNumber)?.int64Value }.max() ?? 0
+        let stepOrAfterWho: Set<String> = ["tool-item", "tool", "command", "files", "subagent", "progress", "gate", "agent", "done", "needs you", "influence", "image"]
         var out = local
         var seenOverlay = Set<String>()
         for r in server {
             let who = (r["who"] as? String) ?? ""
-            guard who == "owner" || who == "hive" else { continue }
+            let rowAt = (r["at"] as? NSNumber)?.int64Value ?? 0
+            let allowNewStep = stepOrAfterWho.contains(who) && (localMaxAt == 0 || rowAt > localMaxAt)
+            guard who == "owner" || who == "hive" || allowNewStep else { continue }
             let rawText = (r["text"] as? String) ?? "", n = norm(rawText)
             guard !n.isEmpty else { continue }
             if who == "owner", localOwners.contains(where: { $0 == n || (n.count >= 24 && $0.contains(n)) || ($0.count >= 24 && n.contains($0)) }) { continue }
-            let key = "\(who):\(n)"
+            let key = "\(who):\(rowAt):\(n.prefix(160))"
             if !seenOverlay.insert(key).inserted { continue }
             var copy = r
             let sid = (r["id"] as? NSNumber)?.intValue ?? out.count

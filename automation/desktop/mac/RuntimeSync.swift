@@ -332,10 +332,13 @@ extension IdeStore {
 
     func handoffSession(taskId: Int, target: String) {
         guard taskId > 0 else { return }
+        if target == "vm" { statusNote = "Syncing workspace & moving to Cloud VM…" }
         Task {
-            if let r = await api("POST", "/api/tasks/\(taskId)/handoff-node", body: ["target": target], timeout: 15) as? [String: Any],
-               r["ok"] as? Bool == true {
-                flash(target == "vm" ? "Handed off to 24/7 Cloud VM" : "Switched to Local-First on Mac")
+            let r = await api("POST", "/api/tasks/\(taskId)/handoff-node", body: ["target": target], timeout: 90) as? [String: Any]
+            statusNote = ""
+            if let r, r["ok"] as? Bool == true {
+                let note = (r["note"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                flash(note.isEmpty ? (target == "vm" ? "Handed off to 24/7 Cloud VM" : "Switched to Local-First on Mac") : note)
                 refreshState()
             } else {
                 flash("Couldn’t switch execution node")

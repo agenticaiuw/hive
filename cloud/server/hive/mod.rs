@@ -167,8 +167,8 @@ pub(super) fn end_schema() -> Value {
         "type": "object", "additionalProperties": false, "required": ["done", "reply", "outcome", "why", "need"],
         "properties": {
             "done": { "type": "boolean", "description": "True ONLY after every requested observable deliverable has already happened, been delivered/rendered, and been verified." },
-            "reply": st("Full answer shown in Workspace. Put all suggestions, explanations and feedback here. Keep the outcome and progress updates to short status summaries."),
-            "outcome": st("Concrete verified deliverable that already happened (never pending or unrendered work)."), "why": st("Concise reason you stopped."), "need": st("Concise 1-sentence question/action needed from owner.")
+            "reply": st("Concise 1-line pointer or empty string — NEVER repeat answers already saved in end_tasks or end_turn.outcome."),
+            "outcome": st("Concrete verified deliverable for a single-task session, OR a <=12-word wrap-up when answers were already saved in checklist tasks via end_tasks (never copy checklist answers here)."), "why": st("Concise reason you stopped."), "need": st("Concise 1-sentence question/action needed from owner.")
         }
     })
 }
@@ -240,7 +240,6 @@ impl Hive {
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
-        crate::db::catchup_view::backfill_stub_direct_outcomes(&hive);
         hive
     }
 

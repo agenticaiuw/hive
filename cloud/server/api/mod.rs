@@ -476,6 +476,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "projects", slug, "sync"]) => ok_or(hive.project_dir(slug).and_then(|dir| {
             let res = hive_protocol::sync::apply(&dir, &b)?;
             ops::touch_project(hive, slug, &json!(["vm"]));
+            let vm_p = dir.to_string_lossy().into_owned();
+            hive.db.run("update projects set path=?, node=case when trim(coalesce(node,''))='' then 'vm' else node end, updated=? where lower(slug)=lower(?) and (trim(coalesce(path,''))='' or lower(coalesce(node,''))='vm')", args!(vm_p, now(), slug));
             hive.bump();
             Ok(res)
         }), 400),
@@ -569,7 +571,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
-            let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
+            let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 300 } else { 2000 });
             let is_ext_task = task.as_ref().is_some_and(|t| is_external_session_row(aid, &s(&t["agent_role"]), &s(&t["mode"])));
             let local_rows = if is_sess && is_ext_task && before == 0 && around == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
@@ -665,7 +667,27 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 } else { tid };
                 ok_or(session_sync::transfer_to_hive(hive, &active_tid.to_string(), &json!({"execution_target": "vm", "edit_on_device": "", "reason": s(&b["reason"])})), 400)
             } else {
-                ok_or(hive.handoff_task_node(tid, &s(&b["target"]), &s(&b["reason"])), 400)
+                ok_or(hive.handoff_task_node(tid, &s(&b["target"]), &s(&b["reason"])).map(|mut v| {
+                    if tgt == "vm" {
+                        let trow = hive.db.get("select coalesce(t.agent_id,0) as aid, coalesce(t.project,'') as proj, coalesce(json_extract(r.context,'$.folder'),'') as folder from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(tid)).unwrap_or(json!({}));
+                        let (aid, proj, mut folder) = (trow["aid"].as_i64().unwrap_or(0), s(&trow["proj"]), s(&trow["folder"]));
+                        if folder.trim().is_empty() && !proj.trim().is_empty() {
+                            let cp = crate::hive::project_lead::canonical_project_slug(hive, &proj);
+                            folder = hive.db.get("select path from projects where lower(slug)=lower(?)", args!(cp)).map(|r| s(&r["path"])).unwrap_or_default();
+                        }
+                        let ws = session_sync::sync_workspace_to_cloud_vm(hive, aid, tid, &proj, &folder);
+                        let warnings = ws["warnings"].as_array().cloned().unwrap_or_default();
+                        if let Some(vp) = ws["vm_path"].as_str().filter(|p| !p.is_empty()) { v["folder"] = json!(vp); }
+                        let mut note = s(&v["note"]);
+                        if s(&ws["status"]) == "synced" { note.push_str(&format!(" Workspace mirrored to `{}`.", s(&ws["vm_path"]))); }
+                        if let Some(w) = warnings.first().and_then(Value::as_str) { note.push(' '); note.push_str(w); }
+                        v["note"] = json!(note);
+                        v["workspace_sync"] = ws;
+                        v["warnings"] = json!(warnings);
+                        hive.bump();
+                    }
+                    v
+                }), 400)
             }
         }
         ("POST", ["api", "nodes", "power"]) => Res::json(&hive.handle_node_power(&s(&b["node"]), &s(&b["state"]))),
@@ -1255,7 +1277,7 @@ fn task_context(hive: &Hive, tid: i64, q: &str, limit: i64) -> Res {
     Res::json(&json!({"task_id":tid,"query":q,"contacts":contacts,"memory":memory,"rules":rules}))
 }
 
-const HIDDEN_LOG_WHO_SQL: &str = "who not in ('orchestrator input','session configuration','tool result','monitor')";
+const HIDDEN_LOG_WHO_SQL: &str = "who not in ('orchestrator input','session configuration','tool result','monitor','context')";
 const CONV_LOG_WHO_SQL: &str = "(who in ('owner','agent','progress','done','needs you','handoff','hive','orchestrator') or who like 'owner%')";
 
 fn is_conv_log_who(who: &str) -> bool {

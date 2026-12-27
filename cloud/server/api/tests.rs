@@ -532,10 +532,11 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     let bundle = json(&call("GET", "/api/apps/compare-decide/export", &[], Value::Null));
     assert_eq!((&bundle["app"]["kind"], &bundle["app"]["tags"], &bundle["app"]["author"]), (&json!("interface"), &json!(["mine"]), &json!("Hive")), "a re-publish keeps the metadata it doesn't restate");
 
-    // "Tweak with Agent" opens a session whose live view is the interface itself.
+    // "Tweak with Agent" opens a direct session targeting the standalone app route (no task Workspace view).
     let tweak = json(&call("POST", "/api/apps/video-clip-studio/tweak", &[], Value::Null));
     assert_eq!((s(&tweak["title"]).as_str(), s(&tweak["mode"]).as_str()), ("Tweak Video Clip Studio", "direct"));
-    assert!(text(&call("GET", &format!("/api/tasks/{}/view", tweak["id"]), &[], Value::Null)).contains("<title>Video Clip Studio</title>"));
+    let tweak_quote = s(&hive.db.get("select quote from tasks where id=?", args!(tweak["id"].as_i64().unwrap_or(0))).unwrap()["quote"]);
+    assert!(tweak_quote.contains("/app/video-clip-studio") && tweak_quote.contains("publish_app"));
     assert_eq!(call("POST", "/api/apps/nope/tweak", &[], Value::Null).status, 404);
 
     // Strict task_view gate blocks external CDNs and broken tags while allowing valid inline offline HTML without substring gaming.
