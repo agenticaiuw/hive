@@ -217,8 +217,32 @@ export function activeDecisionTask(sessionTask, selectedTask, byId, answeredKeys
   if (ctid > 0 && ctid !== Number(t.id)) return null;
   return answeredKeys?.get(Number(t.id)) === clarifyKey(t) ? null : t;
 }
+const normProjPath = s => String(s || '').trim().replace(/^folder:/i, '').replace(/\\/g, '/').replace(/\/+$/, '');
+export function findProjectMeta(rawProj, projects = []) {
+  const raw = String(rawProj || '').trim();
+  if (!raw || !Array.isArray(projects) || !projects.length) return null;
+  const low = raw.toLowerCase(), np = normProjPath(raw), npl = np.toLowerCase();
+  for (const p of projects) {
+    if (!p) continue;
+    const slug = String(p.slug || '').trim(), nm = String(p.title || p.name || '').trim();
+    if ((slug && slug.toLowerCase() === low) || (nm && nm.toLowerCase() === low)) return p;
+    for (const cand of [p.path, p.vm_path, p.vmPath]) { const pp = normProjPath(cand); if (pp && pp.toLowerCase() === npl) return p; }
+  }
+  if (/^(?:\/|~\/|[a-zA-Z]:\/)/.test(np) || np.includes('/')) {
+    let best = null, bestLen = 0;
+    for (const p of projects) if (p) for (const cand of [p.path, p.vm_path, p.vmPath]) { const pp = normProjPath(cand).toLowerCase(); if (pp && npl.startsWith(`${pp}/`) && pp.length > bestLen) { best = p; bestLen = pp.length; } }
+    if (best) return best;
+    const base = np.split('/').filter(Boolean).pop()?.toLowerCase() || '';
+    if (base) {
+      const baseSlug = base.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      const hits = projects.filter(p => p && ((String(p.slug || '').trim().toLowerCase() === base || String(p.slug || '').trim().toLowerCase() === baseSlug) || [p.path, p.vm_path, p.vmPath].some(x => (normProjPath(x).split('/').filter(Boolean).pop()?.toLowerCase() || '') === base)));
+      if (hits.length === 1) return hits[0];
+    }
+  }
+  return null;
+}
 export function createOptimisticReadGuard() {
-  const reads = new Map(), unreads = new Map();
+  const reads = new Map(), unreads = new Map(), projectClears = new Map();
   let seq = 0;
   return {
     markRead(item, now = Date.now(), serverNow = 0) {
@@ -233,10 +257,23 @@ export function createOptimisticReadGuard() {
       const rec = reads.get(Number(id)), rv = Number(reviewedAt) || 0;
       if (rec && rv > 0 && (tok == null || rec.tok === tok)) rec.ts = Math.max(rec.ts, rv);
     },
-    markUnread(item, now = Date.now()) {
+    markUnread(item, now = Date.now(), projects = null) {
       if (!item?.id) return 0;
       const id = Number(item.id), tok = ++seq;
       item.reviewed_at = 0; reads.delete(id); unreads.set(id, { at: Number(now) || Date.now(), tok });
+      projectClears.delete('*');
+      const pm = findProjectMeta(item.project, projects), key = String(pm?.slug || item.project || '').trim().toLowerCase();
+      if (key) projectClears.delete(key);
+      return tok;
+    },
+    markProjectCleared(projectKey, now = Date.now(), serverNow = 0, projects = null) {
+      const raw = String(projectKey || '').trim(), pm = raw && raw !== '*' ? findProjectMeta(raw, projects) : null;
+      const key = !raw || raw === '*' ? '*' : String(pm?.slug || raw).trim().toLowerCase();
+      const tok = ++seq;
+      projectClears.set(key, { ts: Math.max(Number(serverNow) || 0, 0), at: Number(now) || Date.now(), tok });
+      if (Array.isArray(projects)) {
+        for (const p of projects) if (p && typeof p.unread_done_count === 'number' && (key === '*' || String(p.slug || '').toLowerCase() === key)) p.unread_done_count = 0;
+      }
       return tok;
     },
     clear(id, tok) {
@@ -244,17 +281,38 @@ export function createOptimisticReadGuard() {
       if (r && (tok == null || r.tok === tok)) reads.delete(num);
       if (u && (tok == null || u.tok === tok)) unreads.delete(num);
     },
-    reconcile(tasks, now = Date.now()) {
-      if (!reads.size && !unreads.size) return;
+    reconcile(tasks, now = Date.now(), projects = null) {
+      if (!reads.size && !unreads.size && !projectClears.size) return;
       const wall = Number(now) || Date.now(), ids = new Set((tasks || []).map(t => Number(t.id)));
       for (const [id, rec] of reads) if (!ids.has(id) || wall - rec.at > 30000) reads.delete(id);
       for (const [id, rec] of unreads) if (!ids.has(id) || wall - rec.at > 30000) unreads.delete(id);
+      for (const [k, rec] of projectClears) if (wall - rec.at > 30000) projectClears.delete(k);
+      const deltas = new Map(), allowedUnread = new Map(), hasProjs = Array.isArray(projects) && projects.length > 0;
       for (const t of tasks || []) {
-        const id = Number(t.id), rec = reads.get(id);
+        const id = Number(t.id), rec = reads.get(id), countedDone = t.status === 'done' && t.assignee !== 'owner' && !t.is_subagent;
+        const serverUnread = isPanelTaskUnread(t), pm = countedDone && hasProjs ? findProjectMeta(t.project, projects) : null;
         if (rec) {
           if ((Number(t.reviewed_at) > 0 && Number(t.reviewed_at) >= Number(t.updated)) || Number(t.updated) > rec.ts) reads.delete(id);
-          else { t.reviewed_at = Math.max(Number(t.reviewed_at) || 0, rec.ts); t.checked_at = Math.max(Number(t.checked_at) || 0, rec.ts); t.unread_updates = 0; }
-        } else if (unreads.has(id)) { if (!Number(t.reviewed_at)) unreads.delete(id); else t.reviewed_at = 0; }
+          else {
+            t.reviewed_at = Math.max(Number(t.reviewed_at) || 0, rec.ts); t.checked_at = Math.max(Number(t.checked_at) || 0, rec.ts); t.unread_updates = 0;
+            if (pm && serverUnread) deltas.set(pm, (deltas.get(pm) || 0) - 1);
+          }
+        } else if (unreads.has(id)) {
+          if (!Number(t.reviewed_at)) unreads.delete(id);
+          else { t.reviewed_at = 0; if (pm && !serverUnread) deltas.set(pm, (deltas.get(pm) || 0) + 1); }
+          if (pm) allowedUnread.set(pm, (allowedUnread.get(pm) || 0) + 1);
+        } else if (pm && projectClears.size && serverUnread) {
+          const clr = projectClears.get(String(pm.slug || '').toLowerCase()) || projectClears.get('*');
+          if (clr && Number(t.updated) > clr.ts) allowedUnread.set(pm, (allowedUnread.get(pm) || 0) + 1);
+        }
+      }
+      if (!hasProjs) return;
+      for (const [pm, delta] of deltas) if (typeof pm.unread_done_count === 'number') pm.unread_done_count = Math.max(0, pm.unread_done_count + delta);
+      if (projectClears.size) {
+        for (const pm of projects) {
+          if (!pm || typeof pm.unread_done_count !== 'number' || pm.unread_done_count <= 0) continue;
+          if (projectClears.has(String(pm.slug || '').toLowerCase()) || projectClears.has('*')) pm.unread_done_count = Math.max(0, Math.min(pm.unread_done_count, allowedUnread.get(pm) || 0));
+        }
       }
     },
   };

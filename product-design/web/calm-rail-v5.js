@@ -643,7 +643,7 @@ export function createCalmRailV5Controller(deps) {
     leaveTaskId(prevId, 0);
     ui.overlayTaskId = 0;
     setHash(buildHash());
-    render(true, { overlayOnly: true });
+    render(true);
   };
 
   const openTask = id => {
@@ -794,7 +794,7 @@ export function createCalmRailV5Controller(deps) {
     }
     if (isGlobal) { for (const pm of regProjs) if (pm && pm.unread_done_count !== undefined) pm.unread_done_count = 0; }
     else if (isNamedProject(canonProj)) { const pm = regProjs.find(p => String(p?.slug || '').toLowerCase() === canonProj.toLowerCase()); if (pm && pm.unread_done_count !== undefined) pm.unread_done_count = 0; }
-    if (matchedIds.length) deps.onMarkAllReadLocal?.(matchedIds);
+    deps.onMarkAllReadLocal?.(matchedIds, isGlobal ? '*' : canonProj, isGlobal, aid);
     render(true);
     const payload = isGlobal ? {} : { ...(canonProj ? { project: canonProj } : {}), ...(aid > 0 ? { agent_id: aid } : {}) };
     try { await deps.api('/api/tasks/mark-all-read', payload, 'POST', { idempotent: true }); await deps.tick?.(); }

@@ -1405,7 +1405,7 @@ extension IdeStore {
         let aid = agentId ?? 0
         let idSet = taskIds.map { Set($0) }
         let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
-        var markedIds: [Int] = []
+        var markedIds: [Int] = [], maxTs = now
         for i in tasks.indices {
             let t = tasks[i]
             guard t.status == "done", Self.isPanelTaskUnread(t) else { continue }
@@ -1417,15 +1417,11 @@ extension IdeStore {
                 return true
             }()
             guard matched else { continue }
-            let base = max(t.updated, now)
-            let ts = base > 0 ? base : max(wall, 1)
-            tasks[i].reviewedAt = ts
-            tasks[i].checkedAt = max(tasks[i].checkedAt, ts)
-            tasks[i].unreadUpdates = 0
+            let ts = max(t.updated, now) > 0 ? max(t.updated, now) : max(wall, 1)
+            maxTs = max(maxTs, ts)
+            tasks[i].reviewedAt = ts; tasks[i].checkedAt = max(tasks[i].checkedAt, ts); tasks[i].unreadUpdates = 0
             if loadedTask?.id == t.id {
-                loadedTask?.reviewedAt = ts
-                loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts)
-                loadedTask?.unreadUpdates = 0
+                loadedTask?.reviewedAt = ts; loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts); loadedTask?.unreadUpdates = 0
             }
             optimisticUnreadAt.removeValue(forKey: t.id)
             optimisticReadAt[t.id] = (ts, wall)
@@ -1435,12 +1431,12 @@ extension IdeStore {
             for i in projects.indices where projects[i].slug.caseInsensitiveCompare(canonProj) == .orderedSame {
                 if aid <= 0 || projects[i].leadAgentId == aid {
                     projects[i].unreadDoneCount = 0
+                    optimisticProjectReadAllAt[canonProj.lowercased()] = (maxTs, wall)
                 }
             }
         } else if aid <= 0 && idSet == nil {
-            for i in projects.indices {
-                projects[i].unreadDoneCount = 0
-            }
+            optimisticProjectReadAllAt["*"] = (maxTs, wall)
+            for i in projects.indices { projects[i].unreadDoneCount = 0 }
         }
         guard syncSelection else { return }
         var body: [String: Any] = [:]

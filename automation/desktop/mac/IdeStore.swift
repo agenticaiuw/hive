@@ -66,7 +66,7 @@ final class IdeStore: ObservableObject {
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
-    var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
+    var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:], optimisticProjectReadAllAt: [String: (ts: Int64, at: Int64)] = [:]
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var taskOutcomeErrors: Set<Int> = []
     @Published var pendingRetire: (id: Int, title: String)? = nil
@@ -634,10 +634,14 @@ final class IdeStore: ObservableObject {
             }
             if let p = parsed {
                 if let next = p.rules, next != rules { rules = next }
-                if let next = p.projects, next != projects { projects = next }
-                if var next = p.tasks {
-                    applyOptimisticReadState(to: &next)
-                    if next != tasks { tasks = next; pruneStaleDraftAliases() }
+                var nextProjects = p.projects ?? projects
+                var nextTasks = p.tasks ?? tasks
+                if p.tasks != nil || p.projects != nil {
+                    applyOptimisticReadState(to: &nextTasks, projects: &nextProjects)
+                }
+                if p.projects != nil && nextProjects != projects { projects = nextProjects }
+                if p.tasks != nil {
+                    if nextTasks != tasks { tasks = nextTasks; pruneStaleDraftAliases() }
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let next = p.approvals, next != approvals { approvals = next }
@@ -782,6 +786,9 @@ final class IdeStore: ObservableObject {
         optimisticReadAt.removeValue(forKey: taskId); optimisticUnreadAt[taskId] = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
         if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
             let wasUnread = Self.isPanelTaskUnread(tasks[idx])
+            let canon = CalmRailModel.canonicalProjectSlug(tasks[idx].project, projects: projects).lowercased()
+            optimisticProjectReadAllAt.removeValue(forKey: "*")
+            if !canon.isEmpty { optimisticProjectReadAllAt.removeValue(forKey: canon) }
             tasks[idx].reviewedAt = 0
             if !wasUnread { adjustProjectUnreadDoneCount(for: tasks[idx], delta: 1) }
         }
@@ -805,17 +812,42 @@ final class IdeStore: ObservableObject {
         }
     }
     func applyOptimisticReadState(to next: inout [TaskItem], nowMs: Int64? = nil) {
-        guard !optimisticReadAt.isEmpty || !optimisticUnreadAt.isEmpty else { return }
+        var ignoredProjects = projects
+        applyOptimisticReadState(to: &next, projects: &ignoredProjects, nowMs: nowMs)
+    }
+    func applyOptimisticReadState(to next: inout [TaskItem], projects nextProjects: inout [ProjectItem], nowMs: Int64? = nil) {
+        guard !optimisticReadAt.isEmpty || !optimisticUnreadAt.isEmpty || !optimisticProjectReadAllAt.isEmpty else { return }
         let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000), ids = Set(next.map(\.id))
         optimisticReadAt = optimisticReadAt.filter { ids.contains($0.key) && (wall - $0.value.at) < 30_000 }
         optimisticUnreadAt = optimisticUnreadAt.filter { ids.contains($0.key) && (wall - $0.value) < 30_000 }
+        optimisticProjectReadAllAt = optimisticProjectReadAllAt.filter { (wall - $0.value.at) < 30_000 }
+        var projectDeltas: [String: Int] = [:], allowedUnreadByProject: [String: Int] = [:]
         for i in next.indices {
-            let tid = next[i].id
+            let tid = next[i].id, countedDone = next[i].status == "done" && !next[i].isOwnerTask && !next[i].isSubagentTask
+            let wasServerUnread = Self.isPanelTaskUnread(next[i])
+            let canon = countedDone ? CalmRailModel.canonicalProjectSlug(next[i].project, projects: nextProjects).lowercased() : ""
             if let rec = optimisticReadAt[tid] {
                 if (next[i].reviewedAt > 0 && next[i].reviewedAt >= next[i].updated) || next[i].updated > rec.ts { optimisticReadAt.removeValue(forKey: tid) }
-                else { next[i].reviewedAt = max(next[i].reviewedAt, rec.ts); next[i].checkedAt = max(next[i].checkedAt, rec.ts); next[i].unreadUpdates = 0 }
+                else {
+                    next[i].reviewedAt = max(next[i].reviewedAt, rec.ts); next[i].checkedAt = max(next[i].checkedAt, rec.ts); next[i].unreadUpdates = 0
+                    if countedDone && wasServerUnread && !canon.isEmpty { projectDeltas[canon, default: 0] -= 1 }
+                }
             } else if optimisticUnreadAt[tid] != nil {
-                if next[i].reviewedAt == 0 { optimisticUnreadAt.removeValue(forKey: tid) } else { next[i].reviewedAt = 0 }
+                if next[i].reviewedAt == 0 { optimisticUnreadAt.removeValue(forKey: tid) }
+                else { next[i].reviewedAt = 0; if countedDone && !wasServerUnread && !canon.isEmpty { projectDeltas[canon, default: 0] += 1 } }
+                if countedDone && !canon.isEmpty { allowedUnreadByProject[canon, default: 0] += 1 }
+            } else if countedDone && !canon.isEmpty && Self.isPanelTaskUnread(next[i]) {
+                if let cleared = optimisticProjectReadAllAt[canon] ?? optimisticProjectReadAllAt["*"], next[i].updated > cleared.ts {
+                    allowedUnreadByProject[canon, default: 0] += 1
+                }
+            }
+        }
+        guard !projectDeltas.isEmpty || !optimisticProjectReadAllAt.isEmpty else { return }
+        for i in nextProjects.indices {
+            let key = nextProjects[i].slug.lowercased()
+            if let delta = projectDeltas[key], delta != 0 { nextProjects[i].unreadDoneCount = max(0, nextProjects[i].unreadDoneCount + delta) }
+            if optimisticProjectReadAllAt[key] != nil || optimisticProjectReadAllAt["*"] != nil {
+                nextProjects[i].unreadDoneCount = max(0, min(nextProjects[i].unreadDoneCount, allowedUnreadByProject[key] ?? 0))
             }
         }
     }

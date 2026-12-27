@@ -1,7 +1,11 @@
 #!/bin/sh
-# Packages Hive Desktop: `package.sh mac [out] [bin] [server]` (Hive.app + Safari.appex) or `package.sh windows [out]`.
+# Packages Hive Desktop: `package.sh mac [out] [bin] [server]`, `package.sh mac-fast [out] [--notarize] [--install] [--no-stage]`, `package.sh mac-install [--if-closed] [src] [dest]`, or `package.sh windows [out]`.
 set -e
 cd "$(dirname "$0")/../.."
+inst_app="/Applications/Hive.app"
+inst_plist="$inst_app/Contents/Info.plist"
+plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true; }
+team_id() { codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1; }
 if [ "$1" = "windows" ]; then
   out="${2:-out}"
   mkdir -p "$out"
@@ -71,9 +75,12 @@ if [ "$1" = "mac-install" ]; then
   if [ "${1:-}" = "--if-closed" ]; then if_closed=1; shift; fi
   src=${1:-target/Hive.app}; dest=${2:-/Applications/Hive.app}
   [ -d "$src" ] || { echo "Missing bundle: $src" >&2; exit 1; }
-  if [ "${HIVE_ALLOW_UNNOTARIZED:-0}" != "1" ] && ! spctl -a -t exec -vv "$src" >/dev/null 2>&1; then
-    echo "Refusing to install unnotarized $src (Safari hides unnotarized extensions). Run package.sh mac first." >&2; exit 1
-  fi
+  is_trusted_local_fast_bundle() {
+    [ "$(plist_get "$1/Contents/Info.plist" HiveLocalFast)" = "true" ] && [ "$(plist_get "$1/Contents/Info.plist" CFBundleIdentifier)" = "app.hive.mac" ] && codesign --verify --deep --strict "$1" >/dev/null 2>&1 || return 1
+    it=$([ -d "$inst_app" ] && team_id "$inst_app" || true); [ -z "$it" ] || [ "$it" = "not set" ] || [ "$(team_id "$1")" = "$it" ]
+  }
+  install_kind="notarized"
+  spctl -a -t exec -vv "$src" >/dev/null 2>&1 || { is_trusted_local_fast_bundle "$src" && install_kind="local-fast"; } || { [ "${HIVE_ALLOW_UNNOTARIZED:-0}" = "1" ] && install_kind="unnotarized"; } || { echo "Refusing to install unnotarized $src (Safari hides unnotarized extensions). Run package.sh mac first." >&2; exit 1; }
   hive_pids() { pgrep -a -x HiveIDE 2>/dev/null || true; }
   hive_open=0
   if [ -n "$(hive_pids)" ]; then hive_open=1; fi
@@ -155,15 +162,59 @@ PY
   if [ -n "${ANTIGRAVITY_LS_ADDRESS:-}" ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ]; then
     curl -sf --max-time 3 -H "Content-Type: application/json" -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" -d '{"serverName":"hive_hive"}' "http://${ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1 || true
   fi
-  echo "Installed notarized $dest"
+  echo "Installed $install_kind $dest"
   exit 0
 fi
-[ "$1" = "mac" ] && shift
-out=${1:-target/Hive.app}; bin=${2:-target/release/hive}; server=${3:-target/release/hive-server}
+fast_mode=0; do_notarize=0; do_install=0; do_stage=1; bin=""; server=""
+if [ "$1" = "mac-fast" ]; then
+  fast_mode=1; shift; out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --notarize) do_notarize=1 ;; --install) do_install=1 ;; --no-stage) do_stage=0 ;;
+      --*) echo "Unknown mac-fast flag: $1" >&2; exit 1 ;;
+      *) [ -z "$out" ] && out="$1" || { echo "Unexpected mac-fast argument: $1" >&2; exit 1; } ;;
+    esac; shift
+  done; out="${out:-target/Hive.app}"
+else
+  [ "$1" = "mac" ] && shift; out=${1:-target/Hive.app}; bin=${2:-target/release/hive}; server=${3:-target/release/hive-server}
+  [ -z "$CI" ] && [ "${HIVE_SKIP_NOTARIZE:-0}" != "1" ] && do_notarize=1
+fi
+t_start=$(date +%s); host_arch=$(uname -m); inst_sha=$(plist_get "$inst_plist" HiveGitSha)
+has_changes_since() {
+  base_sha="$1"; shift
+  [ -n "$base_sha" ] && git cat-file -e "${base_sha}^{commit}" 2>/dev/null || return 0
+  ! git diff --quiet "$base_sha" -- "$@" 2>/dev/null || [ -n "$(git status --porcelain -- "$@" 2>/dev/null)" ]
+}
+bin_matches_arch() {
+  [ -f "$1" ] || return 1
+  if command -v lipo >/dev/null 2>&1; then lipo -archs "$1" 2>/dev/null | tr ' ' '\n' | grep -qx "$2"
+  else file "$1" 2>/dev/null | grep -q "$2"; fi
+}
+rust_status="provided"; safari_status="rebuilt"; reuse_safari=0
+if [ "$fast_mode" = "1" ]; then
+  if bin_matches_arch "$inst_app/Contents/MacOS/hive" "$host_arch" && bin_matches_arch "$inst_app/Contents/MacOS/hive-server" "$host_arch" \
+    && ! has_changes_since "$inst_sha" 'automation/desktop/*.rs' 'automation/desktop/Cargo.toml' 'automation/desktop/harness' 'cloud' 'Cargo.toml' 'Cargo.lock'; then
+    bin="$inst_app/Contents/MacOS/hive"; server="$inst_app/Contents/MacOS/hive-server"; rust_status="reused"
+  else
+    echo "Building native-arch Rust binaries (hive, hive-server)..."
+    cargo build --release -p hive -p hive-server
+    bin="target/release/hive"; server="target/release/hive-server"; rust_status="rebuilt"
+  fi
+  inst_safari="$inst_app/Contents/PlugIns/Safari.appex"
+  if [ -d "$inst_safari" ] && bin_matches_arch "$inst_safari/Contents/MacOS/HiveSafari" "$host_arch" \
+    && ! has_changes_since "$inst_sha" 'automation/browser' 'product-design/web/chat.js'; then
+    reuse_safari=1; safari_status="reused"
+  fi
+fi
 new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT INT TERM
-base_n=$(git rev-list --count HEAD 2>/dev/null || echo 0); inst_n=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Hive.app/Contents/Info.plist 2>/dev/null | sed 's/.*\.//' || echo 0); [ -n "$(git status --porcelain 2>/dev/null)" ] && [ "$base_n" -le "${inst_n:-0}" ] 2>/dev/null && base_n=$((inst_n + 1)); ver="${HIVE_VERSION:-1.0.$base_n}"
+base_n=$(git rev-list --count HEAD 2>/dev/null || echo 0)
+inst_n=$(plist_get "$inst_plist" CFBundleShortVersionString | sed 's/.*\.//')
+case "$inst_n" in ''|*[!0-9]*) inst_n=0 ;; esac
+if [ "$base_n" -le "$inst_n" ] 2>/dev/null && { [ "$fast_mode" = "1" ] || [ -n "$(git status --porcelain 2>/dev/null)" ]; }; then base_n=$((inst_n + 1)); fi
+ver="${HIVE_VERSION:-1.0.$base_n}"
 sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "")
-rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources" "$ext/Contents/MacOS" "$ext/Contents/Resources"
+rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources"
+[ "$reuse_safari" = "1" ] || mkdir -p "$ext/Contents/MacOS" "$ext/Contents/Resources"
 plist() {
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -176,37 +227,64 @@ plist() {
 EOF
 }
 cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-server"
-if [ -n "$CI" ]; then
+if [ -n "$CI" ] && [ "$fast_mode" != "1" ]; then
   for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 automation/desktop/mac/*.swift -o "$tmp/ide-$a"; done
   lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14" automation/desktop/mac/*.swift -o "$new/Contents/MacOS/HiveIDE"
+  swiftc -O -parse-as-library -target "$host_arch-apple-macos14" automation/desktop/mac/*.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
-plist app.hive.mac HiveIDE APPL "<key>HiveGitSha</key><string>$sha</string>"'<key>CFBundleIconFile</key><string>Hive</string><key>ATSApplicationFontsPath</key><string>Fonts</string><key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Hive</string><key>CFBundleURLSchemes</key><array><string>hive</string></array></dict></array><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSMicrophoneUsageDescription</key><string>Hive allows installed local voice add-ons to capture microphone input.</string><key>NSSpeechRecognitionUsageDescription</key><string>Hive listens on-device for the wake word "Hive" when hands-free Quick Bar is enabled.</string><key>NSAppleEventsUsageDescription</key><string>Hive focuses the exact browser tab or app window when you click a rescue alert.</string>' >"$new/Contents/Info.plist"
+local_fast_plist=""
+[ "$fast_mode" = "1" ] && [ "$do_notarize" != "1" ] && local_fast_plist='<key>HiveLocalFast</key><true/>'
+plist app.hive.mac HiveIDE APPL "<key>HiveGitSha</key><string>$sha</string>$local_fast_plist"'<key>CFBundleIconFile</key><string>Hive</string><key>ATSApplicationFontsPath</key><string>Fonts</string><key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Hive</string><key>CFBundleURLSchemes</key><array><string>hive</string></array></dict></array><key>NSCalendarsUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSCalendarsFullAccessUsageDescription</key><string>Hive reads and updates Apple Calendar directly.</string><key>NSRemindersUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSRemindersFullAccessUsageDescription</key><string>Hive reads and updates Apple Reminders directly.</string><key>NSMicrophoneUsageDescription</key><string>Hive allows installed local voice add-ons to capture microphone input.</string><key>NSSpeechRecognitionUsageDescription</key><string>Hive listens on-device for the wake word "Hive" when hands-free Quick Bar is enabled.</string><key>NSAppleEventsUsageDescription</key><string>Hive focuses the exact browser tab or app window when you click a rescue alert.</string>' >"$new/Contents/Info.plist"
 icon=product-design/icon.png
-mkdir "$tmp/Hive.iconset"
-for s in 16 32 128 256 512; do
-  sips -z $s $s "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}.png" >/dev/null
-  [ $s -lt 512 ] && sips -z $((s * 2)) $((s * 2)) "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}@2x.png" >/dev/null
-done
-iconutil -c icns "$tmp/Hive.iconset" -o "$new/Contents/Resources/Hive.icns"
+if [ "$fast_mode" = "1" ] && [ -f "$inst_app/Contents/Resources/Hive.icns" ] && ! has_changes_since "$inst_sha" "$icon"; then
+  cp "$inst_app/Contents/Resources/Hive.icns" "$new/Contents/Resources/Hive.icns"
+else
+  mkdir "$tmp/Hive.iconset"
+  for s in 16 32 128 256 512; do
+    sips -z $s $s "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}.png" >/dev/null
+    [ $s -lt 512 ] && sips -z $((s * 2)) $((s * 2)) "$icon" --out "$tmp/Hive.iconset/icon_${s}x${s}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$tmp/Hive.iconset" -o "$new/Contents/Resources/Hive.icns"
+fi
 cp product-design/inter.woff2 "$new/Contents/Resources/"
 mkdir -p "$new/Contents/Resources/Fonts"
 cp automation/desktop/windows/fonts/Inter-*.ttf "$new/Contents/Resources/Fonts/" 2>/dev/null || true
 mkdir -p "$new/Contents/Resources/browser-ext"
-cp -R automation/browser/. product-design/web/chat.js product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/SPECS.md"
-python3 -c 'import json,pathlib,re,sys; p=pathlib.Path(sys.argv[1]); m=re.search(r"^\d+\.\d+\.(\d+)",sys.argv[2]); n=max(3,int(m.group(1)) if m else int(sys.argv[3] or 0)); d=json.loads(p.read_text("utf-8")); d["version"]=f"2.0.{n}"; p.write_text(json.dumps(d,indent=2)+"\n","utf-8")' "$ext/Contents/Resources/manifest.json" "$ver" "$base_n"
-cp -R "$ext/Contents/Resources/." "$new/Contents/Resources/browser-ext/"
-plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"
-echo 'import Foundation' >"$tmp/Safari.swift"
-for a in arm64 x86_64; do swiftc -O -parse-as-library -application-extension -module-name HiveSafari -target $a-apple-macos13 "$tmp/Safari.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$tmp/$a"; done
-lipo -create -output "$ext/Contents/MacOS/HiveSafari" "$tmp/arm64" "$tmp/x86_64"
+if [ "$reuse_safari" = "1" ]; then
+  mkdir -p "$new/Contents/PlugIns"
+  ditto "$inst_safari" "$ext"
+  cp -R "$ext/Contents/Resources/." "$new/Contents/Resources/browser-ext/"
+else
+  cp -R automation/browser/. product-design/web/chat.js product-design/inter.woff2 "$ext/Contents/Resources/" && rm -f "$ext/Contents/Resources/browser.test.cjs" "$ext/Contents/Resources/chat.test.cjs" "$ext/Contents/Resources/SPECS.md"
+  python3 -c 'import json,pathlib,re,sys; p=pathlib.Path(sys.argv[1]); m=re.search(r"^\d+\.\d+\.(\d+)",sys.argv[2]); n=max(3,int(m.group(1)) if m else int(sys.argv[3] or 0)); d=json.loads(p.read_text("utf-8")); d["version"]=f"2.0.{n}"; p.write_text(json.dumps(d,indent=2)+"\n","utf-8")' "$ext/Contents/Resources/manifest.json" "$ver" "$base_n"
+  cp -R "$ext/Contents/Resources/." "$new/Contents/Resources/browser-ext/"
+  plist app.hive.mac.safari HiveSafari XPC! '<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string></dict>' >"$ext/Contents/Info.plist"
+  echo 'import Foundation' >"$tmp/Safari.swift"
+  if [ "$fast_mode" = "1" ]; then
+    swiftc -O -parse-as-library -application-extension -module-name HiveSafari -target "$host_arch-apple-macos13" "$tmp/Safari.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$ext/Contents/MacOS/HiveSafari"
+  else
+    for a in arm64 x86_64; do swiftc -O -parse-as-library -application-extension -module-name HiveSafari -target $a-apple-macos13 "$tmp/Safari.swift" -Xlinker -e -Xlinker _NSExtensionMain -o "$tmp/$a"; done
+    lipo -create -output "$ext/Contents/MacOS/HiveSafari" "$tmp/arm64" "$tmp/x86_64"
+  fi
+fi
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>' >"$tmp/sandbox.plist"
 printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/><key>com.apple.security.personal-information.calendars</key><true/><key>com.apple.security.automation.apple-events</key><true/></dict></plist>' >"$tmp/app.plist"
-id=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ { print $2; exit }')
+pick_signing_id() {
+  it=$([ -d "$inst_app" ] && team_id "$inst_app" || true)
+  if [ -n "$it" ] && [ "$it" != "not set" ]; then
+    m=$(security find-identity -v -p codesigning 2>/dev/null | awk -v t="($it)" '/Developer ID Application/ && index($0, t) { print $2; exit }')
+    [ -n "$m" ] && { printf '%s\n' "$m"; return; }
+  fi
+  security find-identity -v -p codesigning 2>/dev/null | awk '/Developer ID Application/ { print $2; exit }'
+}
+id=$(pick_signing_id)
 sign() { if [ -n "$id" ]; then codesign -f -s "$id" -o runtime --timestamp "$@" || { [ -z "$CI" ] && codesign -f -s "$id" -o runtime --timestamp=none "$@"; }; else codesign -f -s - "$@"; fi; }
-sign --entitlements "$tmp/app.plist" "$new/Contents/MacOS/hive"; sign "$new/Contents/MacOS/hive-server"; sign --entitlements "$tmp/sandbox.plist" "$ext"; sign --entitlements "$tmp/app.plist" "$new"
-if [ -z "$CI" ] && [ -n "$id" ] && [ "${HIVE_SKIP_NOTARIZE:-0}" != "1" ] && xcrun notarytool history --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" >/dev/null 2>&1; then
+sign --entitlements "$tmp/app.plist" "$new/Contents/MacOS/hive"; sign "$new/Contents/MacOS/hive-server"
+[ "$reuse_safari" = "1" ] && codesign --verify --strict "$ext" >/dev/null 2>&1 || sign --entitlements "$tmp/sandbox.plist" "$ext"
+sign --entitlements "$tmp/app.plist" "$new"
+notarize_status="skipped"
+if [ "$do_notarize" = "1" ] && [ -n "$id" ] && xcrun notarytool history --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" >/dev/null 2>&1; then
   ditto -c -k --keepParent "$new" "$tmp/app.zip"
   ok=0
   for try in 1 2 3; do
@@ -218,6 +296,20 @@ if [ -z "$CI" ] && [ -n "$id" ] && [ "${HIVE_SKIP_NOTARIZE:-0}" != "1" ] && xcru
   done
   if [ "$ok" != "1" ]; then rm -rf "$new" "$tmp"; echo "Notarization failed after 3 attempts; preserving existing $out" >&2; exit 1; fi
   xcrun stapler staple "$new" && xcrun stapler validate "$new" && spctl -a -t exec -vv "$new"
+  notarize_status="notarized"
 fi
 [ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
-echo "$out"
+xattr -dr com.apple.quarantine "$out" 2>/dev/null || true
+stage_status="no"; pending_app="$HOME/.config/hive/pending-update/Hive.app"
+if [ "$fast_mode" = "1" ] && [ "$do_stage" = "1" ]; then
+  pending_tmp="${pending_app%/*}/.Hive.app.tmp.$$"
+  mkdir -p "${pending_app%/*}"; rm -rf "$pending_tmp" "$pending_app"
+  ditto --noqtn "$out" "$pending_tmp" && mv "$pending_tmp" "$pending_app"
+  stage_status="yes"
+fi
+elapsed=$(( $(date +%s) - t_start ))
+[ "$fast_mode" = "1" ] && echo "Built $out in ${elapsed}s (ver=$ver, sha=$sha, rust=$rust_status, safari=$safari_status, staged=$stage_status, notarized=$notarize_status)" || echo "$out"
+if [ "$fast_mode" = "1" ] && [ "$do_install" = "1" ]; then
+  install_src="$out"; [ "$stage_status" = "yes" ] && install_src="$pending_app"
+  sh automation/desktop/package.sh mac-install "$install_src"
+fi

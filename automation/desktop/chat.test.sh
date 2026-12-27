@@ -1370,6 +1370,37 @@ struct ChatTests {
         precondition(!hiveWorker.isExternalSession && !hiveSub.isExternalSession && !hiveOrch.isExternalSession && !hiveBound.isExternalSession, "Hive-managed sessions must never report isExternalSession == true")
         precondition(CalmRailModel.transferButtonLabel(for: hiveWorker) == nil && CalmRailModel.transferButtonLabel(for: hiveBound) == nil, "Transfer to Hive must be hidden on Hive-managed sessions")
         precondition(trueExt.isExternalSession && unboundExt.isExternalSession && CalmRailModel.transferButtonLabel(for: trueExt) == "Transfer to Hive", "Genuine external sessions must keep Transfer to Hive")
+        // #3931 Optimistic read guard must reconcile BOTH tasks and projects[i].unreadDoneCount across stale polls
+        let readSyncStore = IdeStore(defaults: defaults, startPolling: false)
+        readSyncStore.now = 10_000
+        readSyncStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]
+        readSyncStore.tasks = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)]
+        readSyncStore.markPanelTaskReadImmediately(9301, persist: false, nowMs: 10_000)
+        precondition(readSyncStore.projects[0].unreadDoneCount == 0 && !IdeStore.isPanelTaskUnread(readSyncStore.tasks[0]), "markPanelTaskReadImmediately must clear project unreadDoneCount immediately")
+        var staleTasks1 = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)]
+        var staleProjs1 = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]
+        readSyncStore.applyOptimisticReadState(to: &staleTasks1, projects: &staleProjs1, nowMs: 13_000)
+        precondition(!IdeStore.isPanelTaskUnread(staleTasks1[0]) && staleProjs1[0].unreadDoneCount == 0, "Stale poll after markPanelTaskReadImmediately must keep task read and unreadDoneCount == 0")
+        let marSyncStore = IdeStore(defaults: defaults, startPolling: false)
+        marSyncStore.now = 20_000
+        marSyncStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 2)]
+        marSyncStore.tasks = [
+            TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 0),
+            TaskItem(id: 9303, title: "Done B", status: "done", project: "hive", need: "", updated: 16_000, reviewedAt: 0),
+        ]
+        marSyncStore.markAllDoneTasksRead(projectSlug: "hive", nowMs: 20_000)
+        var staleTasks2 = [
+            TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 0),
+            TaskItem(id: 9303, title: "Done B", status: "done", project: "hive", need: "", updated: 16_000, reviewedAt: 0),
+        ]
+        var staleProjs2 = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 2)]
+        marSyncStore.applyOptimisticReadState(to: &staleTasks2, projects: &staleProjs2, nowMs: 23_000)
+        precondition(staleTasks2.allSatisfy { !IdeStore.isPanelTaskUnread($0) } && staleProjs2[0].unreadDoneCount == 0, "Stale poll after markAllDoneTasksRead must keep tasks read and unreadDoneCount == 0")
+        marSyncStore.recordOptimisticUnread(9302, nowMs: 24_000)
+        var staleReadTasks = [TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 15_000)]
+        var staleReadProjs = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 0)]
+        marSyncStore.applyOptimisticReadState(to: &staleReadTasks, projects: &staleReadProjs, nowMs: 25_000)
+        precondition(IdeStore.isPanelTaskUnread(staleReadTasks[0]) && staleReadProjs[0].unreadDoneCount == 1, "recordOptimisticUnread must survive stale read snapshot and restore unreadDoneCount == 1")
         let _ = LazyCard { EmptyView() }
         let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2874 Structured Multi-Field Review, #2878 Calm Rail v5, #2880 fast-typing burst coalescing, #2883 per-task inline decision isolation, #2884 append-only outcome revision switcher + never-override-while-viewing, #3462/#3473-#3478 Right Panel + File Auto-Linking + Projects/Sessions + Machine Browser, #3596 Perf & Virtualization, #3670 Clean Logs Filtering, #3672 Live Transfer Progress, #3675 Collapsible File Tree, #3710 Mark All Read, #3711 Unified Project Naming, #3717/#3718 Life Coach Removal, #3741 Sidebar/Header Runtime Parity, #3874 Home Ready to Review, #3878 Empty Project Composer, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
@@ -1422,6 +1453,7 @@ grep -qF 'hive.taskFilterByScope' automation/desktop/mac/CalmRailLead.swift && g
 grep -qF 'func resumePausedSubagents(' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'subagents/resume-paused' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'func dismissPausedSubagents(' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'subagents/dismiss-paused' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'Resume paused (\(pausedSubs.count))' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Dismiss paused' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Text("Resume")' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Text("Dismiss")' automation/desktop/mac/CalmRailRightPanel.swift || { echo "FAIL: #3905 subagent resume/dismiss controls guard failed" >&2; exit 1; }
 grep -qF '["worker", "subagent", "orchestrator"].contains(agentRole)' automation/desktop/mac/Models.swift && grep -qF 'agentId > 0 && !sessionIsExternal' automation/desktop/mac/Models.swift || { echo "FAIL: #3906 isExternalSession Transfer to Hive guard failed" >&2; exit 1; }
 grep -qF 'if route == .home {' automation/desktop/mac/CalmRailV5.swift && grep -qF 'route = .agent("t:\(tid)", tid); agentTab = .tasks; agentTaskFilter = "in_progress"' automation/desktop/mac/CalmRailV5.swift && ! grep -qF '0xEAB354' automation/desktop/mac/DesignSystem.swift || { echo "FAIL: #3918 Home full-page nav or no-yellow DesignSystem guard failed" >&2; exit 1; }
+grep -qF 'optimisticProjectReadAllAt' automation/desktop/mac/IdeStore.swift && grep -qF 'applyOptimisticReadState(to: &nextTasks, projects: &nextProjects)' automation/desktop/mac/IdeStore.swift && grep -qF 'optimisticProjectReadAllAt' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'c.hasView = false' automation/desktop/mac/TaskOutcomes.swift && ! grep -qF 'Open Workspace view' product-design/web/calm-rail-v5-right-panel.js || { echo "FAIL: #3931 unread sync or #3927 Workspace UI cleanup guard failed" >&2; exit 1; }
 for f in automation/desktop/mac/CalmRailV5.swift automation/desktop/mac/CalmRailLead.swift automation/desktop/mac/CalmRailRightPanel.swift automation/desktop/mac/Models.swift automation/desktop/mac/IdeStoreActions.swift automation/desktop/mac/IdeStoreParse.swift automation/desktop/mac/IdeStore.swift; do
     lines=$(wc -l < "$f" | tr -d ' ')
     [ "$lines" -le 1500 ] || { echo "FAIL: $f exceeds 1500 LOC budget ($lines)" >&2; exit 1; }

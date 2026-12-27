@@ -115,20 +115,13 @@ export function normalizeBrowserUrl(raw) {
 export function extractInteractiveDeliverables(task, outcomeText = '') {
   const out = [], seen = new Set(), text = String(outcomeText || '');
   const appRe = /(?<![A-Za-z0-9_@:/-])(?:hive:\/\/app\/|\/app\/)([a-z0-9][a-z0-9._-]{0,95})(?![A-Za-z0-9_/-])/gi;
-  let m, hasApp = false;
+  let m;
   while ((m = appRe.exec(text))) {
     const slug = m[1].replace(/\.+$/, '');
     const target = `/app/${slug}`;
     if (slug && !seen.has(target.toLowerCase())) {
-      seen.add(target.toLowerCase()); hasApp = true;
-      out.push({ kind: 'app', label: `Open /app/${slug}`, target, externalUrl: target });
-    }
-  }
-  if (task && (task.has_view || task.has_custom_view) && Number(task.id) > 0) {
-    const target = `/api/tasks/${Number(task.id)}/view`;
-    if (!seen.has(target.toLowerCase())) {
       seen.add(target.toLowerCase());
-      out.push({ kind: 'task_view', label: hasApp ? 'Open Workspace view' : 'Open interactive dashboard', target, externalUrl: target });
+      out.push({ kind: 'app', label: `Open /app/${slug}`, target, externalUrl: target });
     }
   }
   const htmlRe = /(?<![A-Za-z0-9_@/.:-])((?:~\/|\.\.?\/|\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.html?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])/gi;

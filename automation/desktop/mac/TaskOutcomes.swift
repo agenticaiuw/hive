@@ -1152,7 +1152,8 @@ struct TaskOutcomeWorkspaceView: View {
                                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
                             }.buttonStyle(HandPlain()).handCursor()
                         }
-                        InteractiveDeliverablesBar(task: item, outcomeText: bodyText, projectSlug: taskProjectSlug, baseDir: taskBaseDir, s: s)
+                        let barTask: TaskItem = { var c = item; c.hasView = false; return c }()
+                        InteractiveDeliverablesBar(task: barTask, outcomeText: bodyText, projectSlug: taskProjectSlug, baseDir: taskBaseDir, s: s)
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
                             HStack(spacing: 8) { Spinner(); Text(bodyText.isEmpty ? "Loading full outcome…" : "Loading remaining details…").font(Ink.metaFont).foregroundStyle(Ink.muted) }

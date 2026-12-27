@@ -7,6 +7,7 @@ import {
   isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets,
   renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller,
 } from './calm-rail-v5.js';
+import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -334,4 +335,40 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   } finally {
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.localStorage = origLS;
   }
+});
+
+test('#3931 Optimistic read guard reconciles projects.unread_done_count across stale polls + #3927 no Choose in Workspace button', () => {
+  const now = 1_767_600_000_000;
+  const guard = createOptimisticReadGuard();
+  const task = { id: 701, status: 'done', assignee: 'agent', is_subagent: false, project: '/Users/you/hive', updated: 1000, reviewed_at: 0, checked_at: 0, unread_updates: 1 };
+  const projects = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', vm_path: '/opt/hive', unread_done_count: 1 }];
+  assert.equal(findProjectMeta('/Users/you/hive', projects)?.slug, 'hive');
+  assert.equal(findProjectMeta('/opt/hive/product-design/web', projects)?.slug, 'hive');
+
+  // 1. Single task markRead keeps both task read AND projects[0].unread_done_count === 0 on stale polls
+  guard.markRead(task, now, 1000);
+  const staleTasks1 = [{ id: 701, status: 'done', assignee: 'agent', is_subagent: false, project: '/Users/you/hive', updated: 1000, reviewed_at: 0, checked_at: 0, unread_updates: 1 }];
+  const staleProjs1 = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', vm_path: '/opt/hive', unread_done_count: 1 }];
+  guard.reconcile(staleTasks1, now + 3000, staleProjs1);
+  assert.equal(staleTasks1[0].reviewed_at, 1000);
+  assert.equal(staleProjs1[0].unread_done_count, 0, 'stale poll must not resurrect unread_done_count after reading a task');
+
+  // 2. markProjectCleared keeps unread_done_count === 0 even if server returns stale count without matching task row, while allowing brand-new tasks
+  const guard2 = createOptimisticReadGuard();
+  guard2.markProjectCleared('hive', now, 2000, [{ slug: 'hive', path: '/Users/you/hive', unread_done_count: 2 }]);
+  const staleProjs2 = [{ slug: 'hive', path: '/Users/you/hive', unread_done_count: 2 }];
+  guard2.reconcile([{ id: 702, status: 'done', assignee: 'agent', project: 'hive', updated: 1500, reviewed_at: 0 }], now + 3000, staleProjs2);
+  assert.equal(staleProjs2[0].unread_done_count, 0, 'stale poll after Mark all read must keep unread_done_count === 0');
+  const freshProjs2 = [{ slug: 'hive', path: '/Users/you/hive', unread_done_count: 1 }];
+  guard2.reconcile([{ id: 703, status: 'done', assignee: 'agent', project: 'hive', updated: 2500, reviewed_at: 0 }], now + 4000, freshProjs2);
+  assert.equal(freshProjs2[0].unread_done_count, 1, 'newly completed task after Mark all read must preserve unread_done_count === 1');
+
+  // 3. markUnread clears project clear guard and restores unread_done_count +1 on stale read snapshot
+  const readTask = { id: 704, status: 'done', assignee: 'agent', project: 'hive', updated: 3000, reviewed_at: 3000 };
+  guard2.markUnread(readTask, now + 5000, freshProjs2);
+  const staleReadProjs = [{ slug: 'hive', path: '/Users/you/hive', unread_done_count: 0 }];
+  const staleReadTasks = [{ id: 704, status: 'done', assignee: 'agent', project: 'hive', updated: 3000, reviewed_at: 3000 }];
+  guard2.reconcile(staleReadTasks, now + 6000, staleReadProjs);
+  assert.equal(staleReadTasks[0].reviewed_at, 0);
+  assert.equal(staleReadProjs[0].unread_done_count, 1);
 });

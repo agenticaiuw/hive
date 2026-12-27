@@ -135,10 +135,9 @@ test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/vie
 
   const task = { id: 3526, title: 'Build minimal Quantum-GR explainer dashboard', status: 'done', project: 'quantum-gr', agent_id: 628, has_view: true, outcome };
   const items = extractInteractiveDeliverables(task, outcome);
-  assert.deepEqual(items.map(i => i.kind), ['app', 'task_view', 'html_file']);
+  assert.deepEqual(items.map(i => i.kind), ['app', 'html_file']);
   assert.equal(items[0].target, '/app/quantum-gr-explainer');
-  assert.equal(items[1].target, '/api/tasks/3526/view');
-  assert.equal(items[2].target, 'explainer/index.html');
+  assert.equal(items[1].target, 'explainer/index.html');
 
   const shell = renderCalmRailShellHtml({
     state: { tasks: [task], projects: [{ slug: 'quantum-gr', name: 'Quantum GR', path: '/tmp/q', has_folder: true, lead_agent_id: 628, lead_task_id: 3526 }], approvals: [], apps: [], now: 10000 },
@@ -146,7 +145,8 @@ test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/vie
     taskOutcomeHtml: '<div class="task-ws"><h2 class="task-ws-title">Build minimal Quantum-GR explainer dashboard</h2><div class="md-rich">ok</div></div>',
     esc,
   });
-  assert.ok(shell.includes('v5-deliv-bar') && shell.includes('data-v5-browser-open-url="/app/quantum-gr-explainer"') && shell.includes('data-v5-browser-open-url="/api/tasks/3526/view"') && shell.includes('data-v5-open-file="explainer/index.html"'));
+  assert.ok(shell.includes('v5-deliv-bar') && shell.includes('data-v5-browser-open-url="/app/quantum-gr-explainer"') && shell.includes('data-v5-open-file="explainer/index.html"'));
+  assert.ok(!shell.includes('Open Workspace view') && !shell.includes('Open interactive dashboard') && !shell.includes('data-v5-browser-open-url="/api/tasks/3526/view"'), 'deliverable bar must not render removed task_view / Workspace view button');
 
   const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/quantum-gr-explainer', mode: 'interactive' }, esc });
   assert.ok(internalPanel.includes('src="/app/quantum-gr-explainer"') && !internalPanel.includes('/api/browser/proxy?url=%2Fapp%2F'), 'internal /app/ URLs must load directly without /api/browser/proxy');
