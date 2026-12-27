@@ -141,17 +141,23 @@ extension IdeStore {
         }
     }
     func isFollowUpQueued(_ taskId: Int) -> Bool {
-        Composer.extractFollowUpIds(input).contains(taskId) || replyTargets.contains { $0.id == taskId }
+        let txt = activeDraftKey.hasPrefix("task:") ? draft(for: activeDraftKey) : input
+        return Composer.extractFollowUpIds(txt).contains(taskId) || replyTargets.contains { $0.id == taskId }
     }
     func toggleFollowUp(task item: TaskItem) {
+        let key = activeDraftKey
+        let isTask = key.hasPrefix("task:")
+        let cur = isTask ? draft(for: key) : input
         let token = ChatTextView.followUpToken(id: item.id, title: item.title)
-        if input.contains(token) {
-            input = input.replacingOccurrences(of: "\(token) ", with: "").replacingOccurrences(of: token, with: "").trimmingCharacters(in: .whitespaces)
+        let next: String
+        if cur.contains(token) {
+            next = cur.replacingOccurrences(of: "\(token) ", with: "").replacingOccurrences(of: token, with: "").trimmingCharacters(in: .whitespaces)
         } else {
-            let trimmed = input.trimmingCharacters(in: .whitespaces)
-            input = trimmed.isEmpty ? "\(token) " : "\(trimmed) \(token) "
+            let trimmed = cur.trimmingCharacters(in: .whitespaces)
+            next = trimmed.isEmpty ? "\(token) " : "\(trimmed) \(token) "
             NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil)
         }
+        if isTask { saveDraft(key, next); objectWillChange.send() } else { input = next }
         replyTargets.removeAll { $0.id == item.id }
     }
     func clearFollowUp() {

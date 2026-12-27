@@ -1,5 +1,5 @@
 // Unified right-side inspector panel for Hive Web/Mobile: Subagents, Files/Docs, and Machine Browser.
-import { cleanLabel, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, statusIconHtml, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
+import { cleanLabel, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, matchSubagentRef, statusIconHtml, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
 
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 const srDrafts = new Map(), srSubmitted = new Map(), srErrShown = new Set(), srBusy = new Set(), srKey = (tid, cid) => `${+tid || 0}:${cid || ''}`;
@@ -260,7 +260,7 @@ export function formatPickedElementPrompt(el = {}) {
 
 function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript = null, now = Date.now(), esc }) {
   if (openSubId) {
-    const cur = subagents.find(s => String(s.id) === String(openSubId));
+    const cur = subagents.find(s => matchSubagentRef(s, openSubId));
     const trSub = openSubTranscript?.subagent || null;
     const mergedSub = cur || trSub ? {
       ...(cur || {}),

@@ -339,7 +339,8 @@ export function createCalmRailV5Controller(deps) {
     if (!root?.querySelector) return null;
     if (key === '__home__') return root.querySelector('#v5-compose-inp');
     if (key.startsWith('__lead__:')) return root.querySelector('#v5-lead-start-inp');
-    if (key.startsWith('task:') && ui.overlayTaskId) return root.querySelector('.v5-task-modal #v5-session-inp') || root.querySelector('#v5-session-inp');
+    if (key.startsWith('task:') && ui.overlayTaskId) return root.querySelector('.v5-task-modal #v5-session-inp');
+    if (ui.overlayTaskId) return root.querySelector('[data-v5-bg-comp="1"] .v5-comp-editor');
     return root.querySelector('#v5-session-inp');
   };
   const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'unread', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'unread', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', addingProjOwner: false, editingOwnerId: 0, addingObj: false, showQuiet: false, showAllReview: false, settingsOpen: false, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
@@ -786,13 +787,19 @@ export function createCalmRailV5Controller(deps) {
       sessDrafts.set(key, readInlineComposerText(ed));
       syncInlineEditorEmpty(ed);
     };
+    const editorDraftKey = ed => {
+      const assocTid = Number(ed?.closest?.('form')?.dataset?.v5AssocTask || 0);
+      if (assocTid > 0) return taskDraftKey(assocTid);
+      if (ed?.closest?.('[data-v5-bg-comp]')) return findAgent()?.key || '';
+      return composerDraftKey();
+    };
     const removeChipByInfo = (info, editorEl = null) => {
       if (!info) return;
       if (info.kind === 'att') {
         const k = attachKeyFor(info.target || 'session');
         if (k) { const arr = sessFiles.get(k) || []; if (arr[info.idx]?.preview) URL.revokeObjectURL?.(arr[info.idx].preview); arr.splice(info.idx, 1); sessFiles.set(k, arr); if (editorEl) syncDraftFromEditor(editorEl, k); }
       } else {
-        const dk = composerDraftKey();
+        const dk = editorDraftKey(editorEl);
         if (!dk) return;
         if (info.kind === 'fu') sessFollowUps.set(dk, (sessFollowUps.get(dk) || []).filter(x => x.id !== info.id));
         else if (info.kind === 'q') { const arr = [...(sessQuotes.get(dk) || [])]; arr.splice(info.idx, 1); sessQuotes.set(dk, arr); }
@@ -961,7 +968,7 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5OpenSubAgent) { openAgent(d.v5OpenSubAgent, +d.v5OpenSubTask || 0, 'tasks', d.v5OpenSubId || ''); if (!d.v5OpenSubId) rightPanel.setOpen(true, 'subagents'); return; }
       else if (d.v5SubId) return openSubagent(d.v5SubId);
       else if (d.v5SubBack) { ui.openSubId = ''; setHash(buildHash()); }
-      else if (d.v5SubRefresh) { const a = findAgent(); if (a && ui.openSubId) return loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId))); }
+      else if (d.v5SubRefresh) { const a = findAgent(); if (a && ui.openSubId) return loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => matchSub(x, ui.openSubId))); }
       else if (d.v5SubResumeAll || d.v5SubDismissAll) {
         e.stopPropagation();
         const isResume = Boolean(d.v5SubResumeAll), a = findAgent(), repId = Number(a?.rep?.id || 0);
@@ -991,7 +998,7 @@ export function createCalmRailV5Controller(deps) {
             if (!isRetry && ui.openSubId) { ui.openSubId = ''; setHash(buildHash()); }
             await deps.tick?.();
             const a = findAgent();
-            if (a) { loadSessionData(a.key, a.rep.id, true); if (isRetry && ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId))); }
+            if (a) { loadSessionData(a.key, a.rep.id, true); if (isRetry && ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => matchSub(x, ui.openSubId))); }
           } catch (err) { ui.toast = { title: isRetry ? 'Could not retry subagent' : 'Could not dismiss subagent', detail: err?.message || 'Request failed' }; }
           finally { if (b) b.disabled = false; }
         }
@@ -1035,7 +1042,7 @@ export function createCalmRailV5Controller(deps) {
       const ed = e.target?.closest?.('.v5-comp-editor');
       if (ed && cd?.getData) {
         const plain = cd.getData('text/plain');
-        if (plain) { e.preventDefault(); insertPlainTextIntoEditor(ed, plain); syncDraftFromEditor(ed, k); }
+        if (plain) { e.preventDefault(); insertPlainTextIntoEditor(ed, plain); syncDraftFromEditor(ed, ed.id === 'v5-compose-inp' ? '__home__' : (ed.id === 'v5-lead-start-inp' ? `__lead__:${ed.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''}` : editorDraftKey(ed))); }
       }
     });
     root.addEventListener('dragover', e => { if (currentDropKey() && Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
@@ -1049,9 +1056,7 @@ export function createCalmRailV5Controller(deps) {
       if (e.target.id === 'v5-proj-q') { ui.projQuery = e.target.value; render(true); }
       else if (e.target.id === 'v5-view-q') { ui.viewQuery = e.target.value; render(true); }
       else if (e.target.id === 'v5-session-inp') {
-        const assocTid = Number(e.target.closest?.('form')?.dataset?.v5AssocTask || 0);
-        const isBgComp = Boolean(e.target.closest?.('[data-v5-bg-comp]'));
-        const dk = assocTid > 0 ? taskDraftKey(assocTid) : (isBgComp ? (findAgent()?.key || '') : composerDraftKey());
+        const dk = editorDraftKey(e.target);
         if (dk) syncDraftFromEditor(e.target, dk);
       }
       else if (e.target.id === 'v5-compose-inp') { syncDraftFromEditor(e.target, '__home__'); }
@@ -1147,7 +1152,7 @@ export function createCalmRailV5Controller(deps) {
           const a = findAgent();
           if (a) {
             loadSessionData(a.key, a.rep.id, true);
-            if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId)));
+            if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => matchSub(x, ui.openSubId)));
           }
         }
         else if (fid === 'v5-decision-reply' && activeTaskId()) {
@@ -1202,7 +1207,7 @@ export function createCalmRailV5Controller(deps) {
       agentSubagents = sessionSubs.get(activeA.key) || [];
       if (rpProps.open && rpProps.tab === 'subagents' && ui.openSubId) {
         const rec = subTranscripts.get(`${activeA.key}:${ui.openSubId}`);
-        if (rec) openSubTranscript = { loading: rec.loading, name: rec.name, html: deps.renderSubagentLogs ? deps.renderSubagentLogs(rec.rows, rec.name, rec.subagent, activeA.rep) : '' };
+        if (rec) openSubTranscript = { loading: rec.loading, name: rec.name, subagent: rec.subagent || null, html: deps.renderSubagentLogs ? deps.renderSubagentLogs(rec.rows, rec.name, rec.subagent, activeA.rep) : '' };
       }
       sessFollowUpsList = sessFollowUps.get(activeA.key) || [];
       sessQuotesList = sessQuotes.get(activeA.key) || [];
@@ -1454,7 +1459,7 @@ export function createCalmRailV5Controller(deps) {
           if (!ui.agentKey) { ui.agentKey = a.key; ui.agentRepId = a.rep.id; }
           loadSessionData(a.key, a.rep.id, true);
           if (rightPanel.isOpen() && rightPanel.getTab() === 'subagents' && ui.openSubId) {
-            const curS = getMergedSubs(a).find(s => String(s.id) === String(ui.openSubId));
+            const curS = getMergedSubs(a).find(s => matchSub(s, ui.openSubId));
             if (curS && isSubWorking(curS)) loadSubTranscript(a.key, a.rep.id, ui.openSubId, curS);
           }
         }
@@ -1476,7 +1481,7 @@ export function createCalmRailV5Controller(deps) {
       if (nextTask) { markVisitReadIfNeeded(nextTask); loadTask(nextTask); }
       if (ui.route === 'agent') {
         const a = findAgent();
-        if (a) { loadSessionData(a.key, a.rep.id, true); if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(s => String(s.id) === String(ui.openSubId))); }
+        if (a) { loadSessionData(a.key, a.rep.id, true); if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(s => matchSub(s, ui.openSubId))); }
         else if (ui.agentRepId) loadSessionData(`t:${ui.agentRepId}`, ui.agentRepId, true);
       }
       render(true);

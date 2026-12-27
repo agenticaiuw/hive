@@ -110,6 +110,14 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(subDetailHtml.includes('Send reply') && subDetailHtml.includes('Retry subagent') && subDetailHtml.includes('Dismiss'));
   assert.ok(subDetailHtml.includes('data-v5-sub-retry="3789"') && subDetailHtml.includes('data-v5-sub-dismiss="3789"'));
 
+  // Even when opened by bare task id before subagents[] list arrives, transcript subagent metadata renders actions & pause summary
+  const subDetailHydratedHtml = renderRightPanelHtml({
+    open: true, tab: 'subagents', subagents: [], openSubId: '3789',
+    openSubTranscript: { loading: false, name: 'Needs Owner', html: '<div class="msg">Waiting for scope</div>', subagent: subOwner },
+    esc,
+  });
+  assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-task-id="3789"') && subDetailHydratedHtml.includes('Send reply'));
+
   // 6. #3815: Load earlier logs button renders when hasOlderLogs is true and controller paginates + wires subagent actions & transfer routing & document.title
   const logsHtml = renderCalmRailShellHtml({
     state: stWait,
@@ -433,4 +441,60 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   const ovHtml = html.slice(html.indexOf('id="v5-task-overlay"'));
   assert.ok(!ovHtml.includes('main project demo video prompt'), 'task overlay composer must NEVER copy main project draft');
   assert.ok(html.slice(0, html.indexOf('id="v5-task-overlay"')).includes('main project demo video prompt'), 'main project composer must retain its own draft');
+
+  // #3855: Reverse direction — typing/pasting plain text in task overlay composer must NEVER leak into main project composer
+  const listeners = new Map();
+  let curHtml = '';
+  const fakeOvEditor = {
+    id: 'v5-session-inp',
+    classList: { contains: c => c === 'v5-comp-editor' },
+    isContentEditable: true,
+    childNodes: [{ nodeType: 3, nodeValue: 'task 801 private reply', textContent: 'task 801 private reply' }],
+    dataset: { v5AssocTask: '801' },
+    getAttribute: a => (a === 'contenteditable' ? 'true' : null),
+    setAttribute() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: sel => (sel === 'form' ? { dataset: { v5AssocTask: '801' } } : null),
+  };
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return curHtml; },
+    set innerHTML(v) { curHtml = v; },
+    contains: () => false,
+    querySelector: sel => (sel === '.v5-task-modal #v5-session-inp' ? fakeOvEditor : null),
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn),
+  };
+  const oDoc = globalThis.document, oHist = globalThis.history, oLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(projSt.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async () => ({ ok: true, log: [], subagents: [] }),
+      esc, byId: () => byId, getState: () => projSt,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '<div>Outcome</div>', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('bopomo');
+    ctl.openTaskOverlay(801);
+    for (const fn of listeners.get('input') || []) fn({ target: fakeOvEditor });
+    // Also simulate paste targeting an editor inside the overlay form
+    for (const fn of listeners.get('paste') || []) {
+      fn({
+        target: fakeOvEditor,
+        clipboardData: { files: [], items: [], getData: () => ' pasted' },
+        preventDefault() {},
+      });
+    }
+    ctl.closeTaskOverlay();
+    assert.ok(!curHtml.includes('task 801 private reply'), 'closing task overlay must never leak task draft into main project composer');
+    assert.ok(!curHtml.includes('id="v5-task-overlay"'), 'task overlay must be closed');
+    ctl.openTaskOverlay(801);
+    const reopenedOv = curHtml.slice(curHtml.indexOf('id="v5-task-overlay"'));
+    assert.ok(reopenedOv.includes('task 801 private reply'), 'reopening task overlay must preserve its isolated task draft');
+  } finally {
+    globalThis.document = oDoc; globalThis.history = oHist; globalThis.location = oLoc;
+  }
 });

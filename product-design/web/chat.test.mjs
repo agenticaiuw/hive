@@ -257,7 +257,7 @@ test('renderRichOutcomeHtml routes file://, bare absolute paths, viewable /api/f
 test('resolveHiveTarget invokes openFileViewer for file://, hive:///, hive://file?path=, bare paths, and /api/files', () => {
   const opened = [];
   const deps = {
-    go() {}, openOrchestrator() {}, openLifePlanner() {}, toggleLearn() {},
+    go() {}, openOrchestrator() {}, toggleLearn() {},
     openSingleKbDialog() {}, setSettingsTab() {}, setVaultExpanded() {}, setKbTab() {},
     openFileViewer: p => opened.push(p),
   };
@@ -935,6 +935,16 @@ test('#3462/#3475/#3476 Interactive controller: New Session folder-to-project, s
     assert.ok(msgCall && msgCall.body.text.includes('<button#buy.cta>') && msgCall.body.text.includes('button#buy.cta') && msgCall.body.text.includes('Change button color'));
   } finally {
     globalThis.document = origDoc; globalThis.window = origWin; globalThis.history = origHist; globalThis.location = origLoc; globalThis.prompt = origPrompt;
+  }
+});
+
+test('#3723 Life Coach is completely removed from Web UI sources and obsolete HTML views do not exist', () => {
+  const webDir = import.meta.dirname;
+  assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')));
+  assert.ok(!fs.existsSync(path.join(webDir, 'life-os.html')));
+  for (const file of ['calm-rail-v5.js', 'panels.js', 'index.html', 'chat.js', 'knowledge.html']) {
+    const src = fs.readFileSync(path.join(webDir, file), 'utf8');
+    assert.ok(!/Life Coach|Stage in Life Coach|\/api\/life\/|life_planner|coach_sources/i.test(src), `${file} must not contain Life Coach references`);
   }
 });
 

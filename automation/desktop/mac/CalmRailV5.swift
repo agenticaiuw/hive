@@ -336,6 +336,7 @@ struct CalmRailV5RootView: View {
 
     func openTask(_ id: Int) {
         if let prevId = overlayTaskId, prevId != id {
+            overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
             if markedReadVisitTaskId == prevId { markedReadVisitTaskId = nil }
             if let prev = s.allTasks.first(where: { $0.id == prevId }), IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
                 s.markPanelTaskReadImmediately(prevId)
@@ -383,6 +384,7 @@ struct CalmRailV5RootView: View {
             s.markPanelTaskReadImmediately(prevId)
         }
         overlayTaskId = nil
+        overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
         s.activeOutcomeTaskId = nil
         if case .task(let tid) = route { s.setActiveTaskDraft(tid) } else { s.setActiveTaskDraft(nil) }
         if restoreSession && s.inspectedSubagent == nil {
