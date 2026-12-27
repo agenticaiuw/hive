@@ -1061,8 +1061,13 @@ struct StepsView: View {
         default: return "wrench"
         }
     }
+    private func displayOutput(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), low = t.lowercased()
+        if t.isEmpty || IdeStore.isRawJSONPayload(t) || low.hasPrefix("<!doctype html") || low.hasPrefix("<html") { return "" }
+        return IdeStore.stripTrailingEndTurn(t)
+    }
     private func hasBody(_ s: ChatEntry) -> Bool {
-        !s.stepInput.isEmpty || !s.stepOutput.isEmpty || !s.detail.isEmpty
+        !s.stepInput.isEmpty || !displayOutput(s.stepOutput).isEmpty || (!s.detail.isEmpty && !IdeStore.isRawJSONPayload(s.detail))
     }
     @ViewBuilder private func stepHeader(_ step: ChatEntry, expandable: Bool, expanded: Bool) -> some View {
         HStack(spacing: 6) {
@@ -1095,14 +1100,15 @@ struct StepsView: View {
                         .foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if !step.stepOutput.isEmpty {
+            let cleanOut = displayOutput(step.stepOutput)
+            if !cleanOut.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Output").font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
-                    Text(step.stepOutput).font(mono(11.5)).foregroundStyle(Ink.muted)
+                    Text(cleanOut).font(mono(11.5)).foregroundStyle(Ink.muted)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            if step.stepInput.isEmpty && step.stepOutput.isEmpty && !step.detail.isEmpty {
+            if step.stepInput.isEmpty && cleanOut.isEmpty && !step.detail.isEmpty && !IdeStore.isRawJSONPayload(step.detail) {
                 Text(step.detail).font(mono(11.5)).foregroundStyle(Ink.faint)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1216,13 +1222,13 @@ struct ChatView: View {
     @State private var showAgentChatReplies = false
     @State private var visibleCount = 35
 
-    private enum Row: Identifiable {
+    enum Row: Identifiable, Equatable {
         case message(ChatEntry), steps(Int, [ChatEntry])
         var id: Int { switch self { case .message(let e): return e.id; case .steps(let id, _): return id } }
     }
     private var hasChecklistTasks: Bool {
         guard let t = s.task, let sess = s.sessions.first(where: { $0.id == t.groupKey }) else { return false }
-        return sess.tasks.contains { $0.mode == "checklist" } && !sess.tasks.contains { $0.mode == "external" }
+        return sess.tasks.contains { $0.mode == "checklist" }
     }
     private var footerStatus: String {
         guard let t = s.task, t.status == "working" else { return "" }
@@ -1230,24 +1236,34 @@ struct ChatView: View {
         if !p.isEmpty && !p.hasPrefix("[done] ") && !p.hasPrefix("[blocked] ") && !p.hasPrefix("[needs] ") { return p }
         return s.sessions.first(where: { $0.id == t.groupKey })?.tasks.first(where: { $0.mode == "checklist" && $0.status == "working" }).map { "Working on \($0.title)" } ?? ""
     }
-    private var rows: [Row] {
-        var out: [Row] = [], lastMsg = ""
-        let log = s.executionLog, suppressAgentWalls = hasChecklistTasks && !showAgentChatReplies
+    static func visibleRows(from log: [ChatEntry], hasChecklist: Bool, showRawReplies: Bool, isWaiting: Bool) -> [Row] {
+        var out: [Row] = [], lastMsg = "", seenBanners = Set<String>()
+        let suppressAgentWalls = hasChecklist && !showRawReplies
         let lastTurn = log.lastIndex { $0.who.hasPrefix("owner") || $0.who == "agent" || $0.who == "done" } ?? -1
         for (i, raw) in log.enumerated() {
             if raw.who == "worker", raw.text.hasPrefix("Task #"), (raw.text.contains("blocker:") || raw.text.contains("needs owner:")) { continue }
             if suppressAgentWalls && raw.who == "agent" { continue }
             if raw.who == "tool" || raw.who == "progress" {
-                var e = raw; if e.stepBadge == "running" && (!s.waiting || i < lastTurn) { e.stepBadge = "" }
+                let t = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty || IdeStore.isRawJSONPayload(t) { continue }
+                var e = raw; if e.stepBadge == "running" && (!isWaiting || i < lastTurn) { e.stepBadge = "" }
                 if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) } else { out.append(.steps(e.id, [e])) }
                 continue
             }
-            let norm = raw.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !norm.isEmpty && norm == lastMsg && raw.who != "owner" && raw.inputLabel == nil { continue }
-            lastMsg = norm; out.append(.message(raw))
+            var entry = raw
+            if !entry.who.hasPrefix("owner") && entry.who != "influence" && entry.who != "image" && entry.inputLabel == nil {
+                let cleaned = IdeStore.stripTrailingEndTurn(entry.text)
+                if cleaned.isEmpty || IdeStore.isRawJSONPayload(cleaned) { continue }
+                entry.text = cleaned
+            }
+            let norm = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["hive", "system", "orchestrator"].contains(entry.who) && !norm.isEmpty && !seenBanners.insert("\(entry.who)|\(norm)").inserted { continue }
+            if !norm.isEmpty && norm == lastMsg && !entry.who.hasPrefix("owner") && entry.inputLabel == nil { continue }
+            lastMsg = norm; out.append(.message(entry))
         }
         return out
     }
+    private var rows: [Row] { Self.visibleRows(from: s.executionLog, hasChecklist: hasChecklistTasks, showRawReplies: showAgentChatReplies, isWaiting: s.waiting) }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
         guard s.focusLogId <= 0 else { return }

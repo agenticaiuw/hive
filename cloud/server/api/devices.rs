@@ -28,7 +28,20 @@ pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
             .map(|n| s(&n["name"])).filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| match kind { "mac" => "Mac", "windows" => "Windows", "phone" | "android" => "Phone", "browser" => "Browser", _ => kind }.into())
     };
-    let is_ext = s(&task["mode"]) == "external" || s(&task["agent_role"]) == "external";
+    let exec_tgt = s(&task["execution_target"]).trim().to_ascii_lowercase();
+    let edit_dev = s(&task["edit_on_device"]).trim().to_ascii_lowercase();
+    let srv = server_host_label();
+    if exec_tgt == "mac" { return dev_name("mac"); }
+    if exec_tgt == "windows" { return dev_name("windows"); }
+    if exec_tgt == "vm" {
+        if cfg!(target_os = "linux") && matches!(edit_dev.as_str(), "mac" | "windows") {
+            return format!("{srv} → {}", dev_name(&edit_dev));
+        }
+        return srv;
+    }
+    let is_ext = s(&task["mode"]) == "external"
+        || s(&task["agent_role"]) == "external"
+        || task["session_is_external"].as_bool() == Some(true);
     if is_ext {
         for k in ["mac", "windows", "phone", "android"] {
             if kinds.iter().any(|n| n == k) { return dev_name(k); }
@@ -36,10 +49,12 @@ pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
         return nodes.iter().find(|n| matches!(s(&n["kind"]).as_str(), "mac" | "windows"))
             .map(|n| s(&n["name"])).filter(|n| !n.is_empty()).unwrap_or_else(|| "Local device".into());
     }
-    let srv = server_host_label();
     if cfg!(target_os = "linux") {
+        let has_vm = kinds.iter().any(|n| n == "vm");
         for k in ["mac", "windows"] {
-            if kinds.iter().any(|n| n == k) { return format!("{srv} → {}", dev_name(k)); }
+            if kinds.iter().any(|n| n == k) {
+                return if has_vm { format!("{srv} → {}", dev_name(k)) } else { dev_name(k) };
+            }
         }
     }
     srv

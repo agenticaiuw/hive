@@ -846,8 +846,7 @@ struct Composer: View {
     @State private var sentPulse = false; @State private var imeMarked = false
     @FocusState private var focus: Bool
 
-    private var isCoach: Bool { s.page == .coach }
-    private var home: Bool { !isCoach && s.selectedChat == nil && s.runTarget == "all" && !s.direct }
+    private var home: Bool { s.selectedChat == nil && s.runTarget == "all" && !s.direct }
     @State private var expandDecisionOverCanvas = false
     static func clarifyKey(for t: TaskItem) -> String { "\(t.id)|\(t.decisionPrompt)|\(t.clarifyOptions.map(\.label).joined(separator: "\u{1F}"))" }
     static func hasMatchingApproval(_ t: TaskItem, in approvals: [ApprovalItem]) -> Bool {
@@ -872,14 +871,13 @@ struct Composer: View {
     private var decisionInline: Bool { Self.rendersDecisionInline(dashboard: s.dashboard, sessionHasView: s.task?.hasView ?? false, activeOutcomeTaskId: s.activeOutcomeTaskId, inFolder: s.inFolder) }
     private var selectedOutcomeTask: TaskItem? { sessionLevel ? nil : s.activeOutcomeTaskId.flatMap { oid in s.tasks.first(where: { $0.id == oid }) } }
     private var focusedTask: TaskItem? { sessionLevel ? nil : (s.sessionTab == .tasks ? selectedOutcomeTask : (selectedOutcomeTask ?? s.task)) }
-    private var decision: TaskItem? { (isCoach || sessionLevel) ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
+    private var decision: TaskItem? { sessionLevel ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
         guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
         return opt
     }
     private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
     private var prompt: String {
-        if isCoach { return "Message Life Coach — attach images, add tasks, or move any block…" }
         if let decision {
             if choice != nil { return "Add optional details or send your choice…" }
             return decision.clarifyOptions.isEmpty ? "Type your reply…" : "Choose above or type your own answer…"
@@ -1008,7 +1006,7 @@ struct Composer: View {
         }
         return true
     }
-    private var canQueueMessage: Bool { !isCoach && s.selectedChat != nil && s.task?.status == "working" && choice == nil }
+    private var canQueueMessage: Bool { s.selectedChat != nil && s.task?.status == "working" && choice == nil }
     private var queuedBanner: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("Queued for next turn (\(s.queuedMessages.count))").font(inter(11, .semibold)).foregroundStyle(Ink.honey)
@@ -1159,7 +1157,7 @@ struct Composer: View {
                     .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.38)))
             }
             VoiceStatus(target: .composer)
-            if !isCoach, let t = s.task, t.agentRole == "external", t.status != "working", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
+            if let t = s.task, t.agentRole == "external", t.status != "working", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
                 HStack(spacing: 10) {
                     Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
                     VStack(alignment: .leading, spacing: 2) {
@@ -1171,7 +1169,7 @@ struct Composer: View {
                     Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize().help("Bring \(t.harness) to the front")
                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
             }
-            if !s.queuedMessages.isEmpty && !isCoach { queuedBanner }
+            if !s.queuedMessages.isEmpty { queuedBanner }
             VStack(spacing: 4) {
                 if !files.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1186,8 +1184,8 @@ struct Composer: View {
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)
-                    if !isCoach { folderPill }
-                    if s.developerMode && !isCoach { modelMenu; effortMenu }
+                    folderPill
+                    if s.developerMode { modelMenu; effortMenu }
                     Spacer()
                     if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
                     else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }

@@ -584,17 +584,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
             }
         }
-        for (ev, tag) in [(NSWorkspace.didWakeNotification, "wake"), (NSWorkspace.willSleepNotification, "sleep"), (NSWorkspace.screensDidWakeNotification, "screen_wake"), (NSWorkspace.screensDidSleepNotification, "screen_sleep")] {
-            NSWorkspace.shared.notificationCenter.addObserver(forName: ev, object: nil, queue: .main) { _ in
-                Task { @MainActor in IdeStore.shared.recordLifePulse(tag); if tag == "wake" { IdeStore.shared.syncAppleCalendarOverlay() } }
-            }
-        }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] note in
             if note.object as? String != "\(ProcessInfo.processInfo.processIdentifier)" { self?.quitCompletely() }
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in self?.showDesktopWindow() }
         Task { @MainActor in
-            HiveInstance.registerSafariExtension(); IdeStore.shared.refreshTtsStatus(); IdeStore.shared.recordLifePulse("app_start"); IdeStore.shared.syncAppleCalendarOverlay()
+            HiveInstance.registerSafariExtension(); IdeStore.shared.refreshTtsStatus()
             MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.recoverPendingOnLaunch(); MacWakeWordListener.shared.startIfEnabled()
         }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in

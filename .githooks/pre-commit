@@ -1,2 +1,2 @@
 #!/usr/bin/env sh
-exec node scripts/verify-rules.mjs --staged
+exec node .hive/verify-rules.mjs --staged

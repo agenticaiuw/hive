@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency portable rules.json verifier for Hive and non-Hive contributors.
 // Usage:
-//   node scripts/verify-rules.mjs [--staged | --diff [base] | --ci [--base ref] | --ui | --install-hooks | --hook pre-tool | --hook stop]
+//   node .hive/verify-rules.mjs [--staged | --diff [base] | --ci [--base ref] | --ui | --install-hooks | --hook pre-tool | --hook stop]
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';

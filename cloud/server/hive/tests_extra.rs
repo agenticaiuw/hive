@@ -29,7 +29,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     assert!(hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-a.png)"}), nt_aid, nt_tid).unwrap_err().contains("Duplicate visual proof"));
     hive.tool_inner("end_tasks", &json!({"task":s2_id,"done":true,"outcome":"Done\n![B](/api/files/proof-b.png)"}), nt_aid, nt_tid).unwrap();
     let _ = std::fs::remove_file(fdir.join("proof-a.png")); let _ = std::fs::remove_file(fdir.join("proof-b.png"));
-    assert_eq!((hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "trash /tmp/foo"})), hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "rm -rf ~/Documents"})), crate::db::life_coach_ext::unuploaded_local_paths("notes. /Users/you/Library/Group Containers/shared/IMG_0018.jpeg\n/Users/you/Library/Group Containers/shared/IMG_0019.jpeg").len()), (hive_protocol::rules::EffectClass::ReversibleLocal, hive_protocol::rules::EffectClass::IrreversibleDestructive, 2));
+    assert_eq!((hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "trash /tmp/foo"})), hive_protocol::rules::classify_tool_effect("mac_shell", &json!({"command": "rm -rf ~/Documents"}))), (hive_protocol::rules::EffectClass::ReversibleLocal, hive_protocol::rules::EffectClass::IrreversibleDestructive));
     hive.drop_task(f1_id); assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"]), s(&hive.db.get("select status from tasks where id=?", args!(f2_id)).unwrap()["status"])), ("dropped".into(), "dropped".into()));
 }
 #[test]
@@ -64,7 +64,6 @@ fn conditional_prompt_composer_and_always_on_roi_guards() {
     let hive = make_test_hive();
     let (win, mac, vm) = (hive.prompt_for("worker", &["windows".into()]), hive.prompt_for("worker", &["mac".into()]), hive.prompt_for("worker", &["vm".into()]));
     assert!(win.contains("windows_shell") && win.contains("windows_input") && ["mac_shell", "mac_input", "macOS", "Touch ID", "mac_take_over"].iter().all(|t| !win.contains(t)) && mac.contains("mac_shell") && mac.contains("list_apps") && !mac.contains("windows_shell") && ["mac_shell", "windows_shell", "phone_*", "browser_*", "list_apps"].iter().all(|t| !vm.contains(t)));
-    assert!(hive.prompt_for("orchestrator", &["vm".into()]).contains("life_coach(")); hive.db.run("delete from apps where slug='life-coach'", &[]);
     assert!(!hive.prompt_for("orchestrator", &["vm".into()]).contains("life_coach(") && planner::WORKER.len() < 4500 && planner::PLANNER.len() < 3000 && STALL_MS == 25 * 60_000);
     let (t_wrk, ext_a) = (hive.add_task(0, &json!({"title":"Long build","project":"demo","nodes":["vm"]})), hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:s1','working',1,1)", &[]));
     let t_ext = hive.add_task(0, &json!({"title":"Ext session","mode":"external","agent":"claude:s1"})); hive.db.run("update tasks set agent_id=? where id=?", args!(ext_a, t_ext));

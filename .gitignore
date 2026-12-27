@@ -4,3 +4,5 @@
 .env
 .env.*
 .DS_Store
+.hive/ledger.json
+.hive/ledger.md

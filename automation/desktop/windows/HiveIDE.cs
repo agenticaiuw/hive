@@ -20,9 +20,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
-
 namespace HiveIDE;
-
 public static class Program {
     [STAThread]
     public static void Main(string[] args) {
@@ -32,7 +30,6 @@ public static class Program {
         if (bg) app.Run(); else app.Run(win);
     }
 }
-
 sealed record ProviderInfo(string Id, string Label, bool Installed, bool SignedIn, bool IsDefault, string Detail,
     string LoginUrl = "", string LoginCode = "", string LoginError = "", bool NeedsCode = false, bool Pending = false);
 sealed record ChatEntry(string Who, string Text, int Task = 0, string Tag = "", string Detail = "", int Origin = 0, long LogId = 0, bool Truncated = false);
@@ -112,10 +109,8 @@ sealed class LocalThread {
     public int Id { get; init; } public string Provider { get; init; } = ""; public string Cwd { get; init; } = ""; public string Title { get; set; } = "";
     public string? SessionId { get; set; } public bool Running { get; set; } public List<ChatEntry> Log { get; } = [];
 }
-
 public sealed partial class MainWindow : Window {
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-
     // Hive's look, shared by every surface: obsidian dark, crisp cool text, blue accent, Inter throughout. Dark only.
     private static readonly SolidColorBrush Bg = Hex("#0E0F12"), Side = Hex("#111318"), Card = Hex("#15171C"), HoverBg = Hex("#1D2027"),
         Sel = Hex("#242934"), Line = Hex("#23262F"), Strong = Hex("#353A47"), Fg = Hex("#F3F4F6"), Muted = Hex("#9CA3AF"), Faint = Hex("#6B7280"),
@@ -128,7 +123,6 @@ public sealed partial class MainWindow : Window {
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
     private const string ExtensionUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip";
-
     // Icons are drawn, not typed, so they look the same on every PC.
     private const string IcoSearch = "M2.5,7 A4.5,4.5 0 1 1 11.5,7 A4.5,4.5 0 1 1 2.5,7 Z M10.4,10.4 L13.5,13.5",
         IcoBook = "M8,3.6 C6.6,2.7 4.7,2.4 2.5,2.6 V12.2 C4.7,12 6.6,12.3 8,13.2 C9.4,12.3 11.3,12 13.5,12.2 V2.6 C11.3,2.4 9.4,2.7 8,3.6 Z M8,3.6 V13.2",
@@ -139,7 +133,6 @@ public sealed partial class MainWindow : Window {
         IcoOptions = "M2,5 H9 M12,5 H14 M2,11 H4 M7,11 H14 M9,5 A1.5,1.5 0 1 1 12,5 A1.5,1.5 0 1 1 9,5 Z M4,11 A1.5,1.5 0 1 1 7,11 A1.5,1.5 0 1 1 4,11 Z",
         IcoRight = "M6,3.5 L10.5,8 L6,12.5", IcoDown = "M3.5,6 L8,10.5 L12.5,6", IcoCheck = "M3,8.5 L6.5,12 L13,4.5",
         IcoCamera = "M2.2,5.2 H5 L6.2,3.4 H9.8 L11,5.2 H13.8 A1.2,1.2 0 0 1 15,6.4 V12.4 A1.2,1.2 0 0 1 13.8,13.6 H2.2 A1.2,1.2 0 0 1 1,12.4 V6.4 A1.2,1.2 0 0 1 2.2,5.2 Z M8,7 A2.2,2.2 0 1 1 8,11.4 A2.2,2.2 0 1 1 8,7 Z";
-
     private readonly TextBlock _note = Lbl("", Muted, 12.5), _termHdr = Lbl("", Faint, 11.5), _hint = Lbl("Ask or delegate anything…", Faint, 14.5), _optSummary = Lbl("", Muted, 12.5, m: new(6, 0, 0, 0));
     private readonly StackPanel _chatStack = new() { MaxWidth = 760, Margin = new(28, 18, 28, 12) },
         _pageStack = new() { MaxWidth = 720, Margin = new(28, 0, 28, 30) }, _needsStack = new(), _headTools = Row(0, 0, 0, 0),
@@ -153,7 +146,6 @@ public sealed partial class MainWindow : Window {
     private readonly Popup _menu = new() { StaysOpen = false, AllowsTransparency = true, Placement = PlacementMode.Top, VerticalOffset = -6 };
     private Button _send = null!, _optionsBtn = null!, _folderBtn = null!;
     private readonly StackPanel _ruleAdd = new() { MaxWidth = 720, Margin = new(28, 6, 28, 0) };
-
     private readonly List<ProjectItem> _projects = [];
     private readonly List<TaskItem> _tasks = [];
     private readonly List<RuleItem> _rules = [];
@@ -179,7 +171,6 @@ public sealed partial class MainWindow : Window {
     private List<string> EffortsFor(string prov, string model = "") =>
         _modelEfforts.TryGetValue(prov, out var m) ? (m.TryGetValue(model, out var l) && l.Count > 0 ? l : m.TryGetValue("*", out var d) && d.Count > 0 ? d : ["low", "medium", "high"]) : ["low", "medium", "high"];
     private List<ChatEntry> _log = [];
-
     private string _page = "agents", _selectedProject = "", _runTarget = "all", _provider = "codex", _mode = "build", _effort = "default", _statusNote = "", _boardSig = "", _pageSig = "", _lastChatSig = "",
         _dataTab = "all", _confirmApp = "", _buildNote = "", _serverError = "", _lastFailure = "", _bannerSig = "", _voiceRunOn = "auto", _voiceModel = "";
     private int? _selectedChat, _rawTarget;
@@ -192,7 +183,6 @@ public sealed partial class MainWindow : Window {
     private Process? _daemon;
     private System.Windows.Forms.NotifyIcon? _tray;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(3) }, _noteTimer = new() { Interval = TimeSpan.FromSeconds(6) };
-
     public MainWindow(bool startInBackground = false) {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
         SourceInitialized += (_, _) => DarkTitle(this);
@@ -205,7 +195,6 @@ public sealed partial class MainWindow : Window {
         };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
         BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon(); StartIdleUpdateWatcher();
-        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _noteTimer.Tick += (_, _) => SetStatus("");
         _timer.Tick += async (_, _) => {
             if (!CanPoll || _pollingState || _pollingChat) return;
@@ -218,7 +207,6 @@ public sealed partial class MainWindow : Window {
             await RefreshAllAsync();
         };
     }
-
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private string ActiveCwd => _projects.FirstOrDefault(x => x.Slug == _selectedProject && !string.IsNullOrWhiteSpace(x.Path) && Directory.Exists(x.Path))?.Path ?? (Directory.Exists(Path.Combine(HomeDir, "hive")) ? Path.Combine(HomeDir, "hive") : HomeDir);
     private bool InFolder => _page == "chat" && (_runTarget == "local" || _selectedChat is < 0);
@@ -240,26 +228,22 @@ public sealed partial class MainWindow : Window {
     private int ActiveAgentsCount => BoardTasks.Where(t => t.Status is "needs" or "working").Select(t => t.SessionKey).Union(_approvals.Select(ApprovalKey)).Count();
     private string HeaderTitle() => _selectedChat is { } id ? (id < 0 ? _localThreads.FirstOrDefault(x => x.Id == id)?.Title ?? "" : _tasks.FirstOrDefault(x => x.Id == id)?.DisplayTitle ?? $"Objective #{id}")
             : _runTarget == "local" ? _projects.FirstOrDefault(x => x.Slug == _selectedProject)?.Title ?? "This PC" : _direct ? "New agent" : "Hive";
-
     private void BuildUi() {
         var root = new DockPanel { AllowDrop = true };
         root.PreviewDragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
         root.PreviewDrop += (_, e) => { if (e.Data.GetData(DataFormats.FileDrop) is string[] paths) AttachFiles(paths); e.Handled = true; };
-
         var head = new DockPanel { Height = 56, Margin = new(16, 0, 16, 0) };
         AddDock(head, Dock.Right, _headTools); head.Children.Add(_headLeft);
         AddDock(root, Dock.Top, head); AddDock(root, Dock.Top, Hair());
         _note.Visibility = Visibility.Collapsed; _note.HorizontalAlignment = HorizontalAlignment.Center; AddDock(root, Dock.Top, _note);
         var center = new DockPanel { Background = Bg };
         var notices = Scroller(); notices.MaxHeight = 300; notices.Content = _banners; AddDock(center, Dock.Top, notices);
-
         var term = new StackPanel { Margin = new(14, 10, 14, 12) };
         _termIn.FontFamily = Mono;
         _termIn.KeyDown += async (_, a) => { if (a.Key == Key.Enter) await RunTerminalCommandAsync(); };
         var termField = Field(_termIn, "Command", 32); termField.Margin = new(0, 8, 0, 0);
         AddChildren(term, _termHdr, _termOut, termField);
         _termPanel.Child = term; AddDock(center, Dock.Bottom, _termPanel);
-
         // The message box: one calm frame, one options menu, and a send button that turns honey only when there is something to send.
         _composer.MinHeight = 24; _composer.MaxHeight = 190;
         _composer.TextChanged += (_, _) => { UpdateSend(); if (!_suppressDraft) SaveDraft(ActiveDraftKey, _composer.Text); };
@@ -291,7 +275,6 @@ public sealed partial class MainWindow : Window {
         box.MouseLeftButtonDown += (_, _) => _composer.Focus();
         AddChildren(_composerHost, _needsStack, box);
         AddDock(center, Dock.Bottom, _composerHost);
-
         _checkIn.FontFamily = Mono;
         foreach (var input in new[] { _ruleIn, _checkIn }) input.KeyDown += async (_, a) => { if (a.Key == Key.Enter) await AddRuleAsync(); };
         var add = Pill("Add", AddRuleAsync, true); add.Margin = new(8, 0, 0, 0);
@@ -301,7 +284,6 @@ public sealed partial class MainWindow : Window {
         AddChildren(_ruleAdd, DockPair(add, Dock.Right, Field(_ruleIn, "Something Hive should always do")), check);
         AddDock(_pageHost, Dock.Top, _ruleAdd);
         _pageScroll.Content = _pageStack; _pageHost.Children.Add(_pageScroll);
-
         _chatScroll.ScrollChanged += async (_, e) => {
             if (_page == "chat" && e.VerticalChange < 0 && _chatScroll.VerticalOffset <= 160)
                 await LoadOlderAsync();
@@ -312,7 +294,6 @@ public sealed partial class MainWindow : Window {
         center.Children.Add(stage); root.Children.Add(center);
         Content = root; UpdateSend(); Render();
     }
-
     // Where you are.
     private void ResetRemoteChat() { _rawRows.Clear(); _rawActive = false; _rawTarget = null; _hasOlder = false; _loadingOlder = false; _lastChatSig = ""; _log = []; _openSteps.Clear(); _subagents.Clear(); _openSubs.Clear(); _subSig = ""; _openSubId = null; _openSubLog = []; _direct = false; _auditPlan = null; }
     private Task OpenHiveAsync() => ShowPageAsync("agents");
@@ -342,7 +323,6 @@ public sealed partial class MainWindow : Window {
         if (page == "devices") await Task.WhenAll(DetectHarnessesAsync(), LoadChangelogAsync(), LoadVoiceStatusAsync());
     }
     private Task ToggleTerminal() { _showTerm = !_showTerm; _termHdr.Text = ActiveCwd; Render(false); if (_showTerm) _termIn.Focus(); return Task.CompletedTask; }
-
     private void SetupShortcuts() => PreviewKeyDown += async (_, a) => {
         if (Keyboard.Modifiers != ModifierKeys.Control) return;
         switch (a.Key) {
@@ -353,7 +333,6 @@ public sealed partial class MainWindow : Window {
             case Key.R: a.Handled = true; await RefreshAllAsync(); break;
         }
     };
-
     private void SetupTray() {
         var menu = new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add("Open Hive", null, (_, _) => Dispatcher.Invoke(ShowHive));
@@ -363,10 +342,8 @@ public sealed partial class MainWindow : Window {
         _tray = new System.Windows.Forms.NotifyIcon { Text = "Hive", Icon = own ?? System.Drawing.SystemIcons.Application, ContextMenuStrip = menu, Visible = true };
         _tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowHive);
     }
-
     private bool CanPoll => IsVisible && !_quitting;
     private bool _refreshOnReopen;
-
     private void ShowHive() {
         if (_quitting) return;
         bool wasHidden = !IsVisible;
@@ -378,34 +355,24 @@ public sealed partial class MainWindow : Window {
         _refreshOnReopen = true;
         RefreshAfterReopen();
     }
-
     // If the old window's refresh is still in flight, coalesce repeated opens into one fresh read.
     private void RefreshAfterReopen() {
         if (!_refreshOnReopen || !CanPoll || _pollingState || _pollingChat) return;
         _refreshOnReopen = false;
         _ = RefreshAllAsync();
     }
-
     private void StartDaemon() {
         var exe = new[] { Path.Combine(AppContext.BaseDirectory, "hive.exe"), Path.Combine(AppContext.BaseDirectory, "hive-windows.exe") }.FirstOrDefault(File.Exists);
         if (exe != null) try { _daemon = Process.Start(new ProcessStartInfo(exe, "daemon") { UseShellExecute = false, CreateNoWindow = true }); } catch { }
     }
-
     private void QuitApp() {
         _quitting = true; _timer.Stop();
-        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         try { if (_daemon is { HasExited: false }) _daemon.Kill(true); } catch { }
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
         Application.Current.Shutdown();
     }
-    private void OnPowerModeChanged(object? s, PowerModeChangedEventArgs e) {
-        if (e.Mode is PowerModes.Suspend or PowerModes.Resume)
-            _ = Dispatcher.InvokeAsync(() => ApiAsync("POST", "/api/life/sync", new { kind = "life_pulse", @event = e.Mode == PowerModes.Suspend ? "sleep" : "wake", at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }));
-    }
-
     private static readonly object NodeConfLock = new();
     private static (DateTime Mtime, long Len, (string BaseUrl, string Token)? Conf)? _nodeConfCache;
-
     private static (string BaseUrl, string Token)? LoadNodeConf() {
         try {
             var path = Path.Combine(HomeDir, ".config", "hive", "node.json");
@@ -422,7 +389,6 @@ public sealed partial class MainWindow : Window {
             return conf;
         } catch { return null; }
     }
-
     // Cached by node.json mtime, so a server started or paired meanwhile is used at once; why a call failed feeds the offline banner.
     private async Task<JsonNode?> ApiAsync(string method, string path, object? body = null, int timeoutSec = 20) {
         var conf = LoadNodeConf(); if (conf == null) { _lastFailure = "This PC isn't connected to a Hive Server yet."; return null; }
@@ -442,15 +408,12 @@ public sealed partial class MainWindow : Window {
             return null;
         }
     }
-
     private static string Str(JsonNode? n, string key) { try { return n?[key]?.GetValue<string>() ?? ""; } catch { return ""; } }
     private static long Val(JsonNode? v) {
         try { return v is JsonValue jv ? (jv.TryGetValue<long>(out var l) ? l : jv.TryGetValue<double>(out var d) ? (long)d : 0) : 0; } catch { return 0; }
     }
     private static long Num(JsonNode? n, string key) => Val(n?[key]);
-
     private Task RefreshAllAsync() => Task.WhenAll(RefreshProvidersAsync(), RefreshStateAsync(), RefreshChatAsync());
-
     private void ApplyAccounts(JsonNode? node) {
         if (node is not JsonObject || node["accounts"] is not JsonArray arr) return;
         var next = arr.Select(a => {
@@ -472,30 +435,24 @@ public sealed partial class MainWindow : Window {
         if (changed && _page == "accounts") RenderPage();
     }
     private static bool Flag(JsonNode? n, string key) { try { return n?[key]?.GetValue<bool>() ?? false; } catch { return false; } }
-
     private async Task RefreshProvidersAsync() => ApplyAccounts(await ApiAsync("GET", "/api/accounts"));
-
     private async Task LoginProviderAsync(string id) {
         SetStatus("Starting sign-in…");
         var res = await ApiAsync("POST", "/api/accounts/login", new { provider = id }, 25);
         if (res != null) { SetStatus(""); ApplyAccounts(res); }
         OpenUrl(_providers.FirstOrDefault(x => x.Id == id)?.LoginUrl ?? "");
     }
-
     private async Task SubmitAccountCodeAsync(string id, string code) {
         if (string.IsNullOrWhiteSpace(code)) return;
         SetStatus("Completing sign-in…");
         var res = await ApiAsync("POST", "/api/accounts/code", new { provider = id, code = code.Trim() }, 25);
         if (res != null) { SetStatus(""); _authCodes.Remove(id); ApplyAccounts(res); }
     }
-
     private async Task SetDefaultProviderAsync(string id) {
         var v = await ApiAsync("POST", "/api/accounts/default", new { provider = id });
         if (v != null) { ApplyAccounts(v); _provider = id; UpdateOptions(); }
     }
-
     private static string Summary(string text) => Regex.IsMatch(text, "\\{\\s*\"") ? "" : Regex.Replace(text.Trim(), @"^\[working\]\s*", "");
-
     private static TaskItem ParseTask(JsonNode? n, Dictionary<int, long> usageMap, Dictionary<int, long> prevTok) {
         var tid = (int)Num(n, "id"); var aid = (int)Num(n, "agent_id"); var at = Num(n, "updated");
         var tc = (int)Num(n, "tool_calls");
@@ -580,7 +537,6 @@ public sealed partial class MainWindow : Window {
                 _apps.Clear();
                 if (obj["apps"] is JsonArray aps) foreach (var n in aps) _apps.Add(new(Str(n, "slug"), Str(n, "title"), Str(n, "description")));
                 _planning = Flag(obj, "planning"); _devMode = Flag(obj, "developer_mode");
-                _lifePlanner = obj["life_planner"] as JsonObject; _lifePlannerJson = _lifePlanner?.ToJsonString() ?? "";
                 _now = Num(obj, "now");
             }
             if (_now <= 0) _now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -612,12 +568,12 @@ public sealed partial class MainWindow : Window {
                 }
                 if (CanPoll && !_refreshOnReopen) await LoadCredentialsAsync();
             }
-            var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}|{_lifePlannerJson}";
+            var boardSig = $"{_planning}|{_now / 60_000}|{_bannerSig}|{string.Join("|", _tasks)}";
             if (boardSig != _boardSig) {
                 _boardSig = boardSig; RenderHeader(); RenderNeeds();
                 if (_page == "chat" && (_dashboard || Waiting != _wasWaiting)) RenderChat(false);
             }
-            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|{_lifePlannerJson}|" + string.Join("|", _page switch {
+            var pageSig = $"{_page}|{_rulesTab}|{_dataTab}|{VmConnected}|{_pairTicket}|{string.Join(",", _openRefs.Order())}|{_showManager}|{_managerSec}|{_managerBusy}|{_usageKey}|{_usageLoading}|{_kbHealth?.ToJsonString().Length ?? 0}|{_voiceLoaded}|{_voiceVmInstalled}|{_voiceSaving}|{_voiceRunOn}|{_voiceModel}|{_devMode}|" + string.Join("|", _page switch {
                 "rules" => _rules.Select(x => $"{x.Id}{x.Text}{x.Scope}{x.IsExtension}{x.CheckCmd}{x.WhenJson}{x.Hits}{x.Fails}{x.Overrides}{x.Noisy}{x.Acks}{x.Exposures}{x.EnforcementMode}{x.UnusedNoise}{x.RefsKey}"),
                 "knowledge" => _facts.Select(x => $"{x.Key}{x.Value}{x.Category}{x.Exposures}{x.Acks}{x.Origin?.Label}").Concat(_objects.Select(o => $"{o.Id}{o.Kind}{o.Title}{o.Status}{o.Summary}{o.Text}{o.Origin?.Label}")).Concat(_creds.Select(c => $"{c.Kind}{c.Site}{c.User}{c.Label}")).Append($"{_showLearn}{_showAddLogin}{_kbOpenId}"),
                 "devices" => _nodes.Select(x => $"{x.Name}{x.Kind}{(_now - x.Seen) / 60_000}"),

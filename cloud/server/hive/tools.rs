@@ -164,7 +164,6 @@ impl Hive {
             "reinstall" => ops::reinstall(self, Actor::orchestrator(), a["pull"].as_bool().unwrap_or(false)).map(|r| r.message),
             "launch_agent" => self.launch_agent_tool(a, 0),
             "schedule_task" => self.schedule_task_tool(a, 0),
-            "life_coach" => crate::db::life_coach_ext::run_life_coach_tool(self, a),
             "ui" => {
                 let tid = a["task"].as_i64().unwrap_or(0);
                 if matches!(s(&a["action"]).trim(), "install_addon" | "publish_addon") {
@@ -479,7 +478,7 @@ impl Hive {
 
     pub(super) fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
-        let is_meta_tool = matches!(name, "add_tasks" | "start_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "life_coach" | "launch_agent");
+        let is_meta_tool = matches!(name, "add_tasks" | "start_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "launch_agent");
         if !is_meta_tool && agent > 0 && task > 0 {
             if let Some(preview) = self.current_evidence(agent).needs_add_task {
                 return Err(format!("Hive task tracker: call `add_tasks` FIRST to record the owner's latest request (\"{preview}\") in this session's Tasks ledger before running `{name}`."));
@@ -538,7 +537,6 @@ impl Hive {
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
-            "life_coach" => return crate::db::life_coach_ext::run_life_coach_tool(self, a).map(|m| json!(m)),
             "handoff" => {
                 let act = s(&a["action"]).trim().to_string();
                 if act == "list" {

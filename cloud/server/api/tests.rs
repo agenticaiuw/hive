@@ -1094,12 +1094,11 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let call = |m: &str, p: &str, q: &[(&str, &str)], b: &[u8]| handle(&hive, req(m, p, q, &[("authorization", &auth)], b, "127.0.0.1"));
     let call_j = |m: &str, p: &str, q: &[(&str, &str)], b: &[u8]| -> Value { let r = call(m, p, q, b); assert_eq!(r.status, 200, "{m} {p}: {}", String::from_utf8_lossy(&r.body)); serde_json::from_slice(&r.body).unwrap() };
 
-    // 1-2. Built-in core OSS Hive Apps + Hive Call WebRTC signaling.
+    // 1-2. Retired core add-ons are gone; Kokoro TTS is built-in system capability (hidden from /api/apps).
     let apps = call_j("GET", "/api/apps", &[], b"");
     let apps_arr = apps.as_array().unwrap();
-    for slug in ["life-coach", "index-my-life", "hive-call", "media-studio", "kokoro-tts"] { assert!(apps_arr.iter().any(|a| a["slug"].as_str() == Some(slug)), "missing builtin app {slug}"); }
-    assert_eq!((apps_arr.len(), call("POST", "/api/call/demo-room/signal", &[], br#"{"peer_id":"p1","name":"Alice","type":"join"}"#).status, call("POST", "/api/call/demo-room/signal", &[], br#"{"peer_id":"p2","name":"Bob","type":"offer","to":"p1","sdp":{"type":"offer","sdp":"v=0"}}"#).status), (5, 200, 200));
-    assert!(call_j("GET", "/api/call/demo-room/events", &[("after", "0"), ("peer_id", "p1")], b"")["events"].as_array().unwrap().iter().any(|e| e["type"] == "offer" && e["peer_id"] == "p2"));
+    for slug in ["life-coach", "index-my-life", "hive-call", "media-studio", "kokoro-tts"] { assert!(apps_arr.iter().all(|a| a["slug"].as_str() != Some(slug)), "retired/system app {slug} must not clutter /api/apps"); }
+    assert_eq!((apps_arr.len(), call("POST", "/api/call/demo-room/signal", &[], br#"{"peer_id":"p1","type":"join"}"#).status, call("GET", "/api/life/state", &[], b"").status), (0, 404, 404));
     // 3-3b. Rich task outcomes (outcome_html + outcome_diff) store and render via /outcome & /outcome/view (MCP + external POST /end).
     let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','test','{}','direct','')", &[]);
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','w','working',1,1)", &[]);
@@ -1133,10 +1132,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     let res_v = call_j("POST", "/api/approvals/resolve-event", &[], br#"{"event":"restart_hive","detail":"Owner clicked Install Update in Hive for Mac"}"#);
     assert_eq!((res_v["resolved_count"].as_u64(), res_v["resolved_ids"].as_array().unwrap().iter().any(|x| x == &apr["id"]), ops::list_approvals(&hive, "pending").len()), (Some(1), true, 0));
     assert!(crate::db::builtin_apps::marketplace_urls_from(&hive, None).is_empty() && crate::db::builtin_apps::marketplace_urls_from(&hive, Some("https://a.example/index.json, https://b.example/api/marketplace/index.json, https://a.example/index.json")) == vec!["https://a.example/index.json", "https://b.example/api/marketplace/index.json"]);
-    for b in crate::db::builtin_apps::core_bundles(None) { let html = s(&b["app"]["html"]); assert_eq!((b["format"].as_str(), hash(&html), ops::scrub_pii_counted(&html).1), (Some("hive-addon-v1"), s(&b["sha256"]), 0)); }
-    assert!(ops::search_addons(&hive, "life-coach")["addons"].as_array().unwrap().iter().any(|a| a["slug"] == "life-coach"));
-    hive.db.run("delete from apps where slug='media-studio'", &[]);
-    assert_eq!(ops::install_addon(&hive, "media-studio").unwrap()["app"]["slug"], "media-studio");
+    assert!(crate::db::builtin_apps::core_bundles(None).is_empty());
     {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1175,30 +1171,36 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
         assert!(crate::db::builtin_apps::download_addon_bundle(&json!({"url": format!("http://127.0.0.1:{port}/api/marketplace/bundles/clip-kit"), "sha256": bsha}), "").is_err());
         srv.join().unwrap();
     }
-    // 9-11. TTS status, health map, tiny GET /api/autonomy, and slim /api/state (outcome/why/need/objects/life_planner) with full lazy detail endpoints.
-    assert!(call("GET", "/api/tts/status", &[], b"").status == 200 && call_j("GET", "/api/tts/unread", &[], b"")["items"].is_array() && ops::search_addons(&hive, "kokoro-tts")["addons"].as_array().unwrap().iter().any(|a| a["slug"] == "kokoro-tts") && call_j("GET", "/api/accounts", &[], b"")["health"].is_object());
+    // 9-11. Built-in Kokoro TTS settings, mark-all-read, external-checklist device propagation (#3741), and slim /api/state.
+    assert!(call("GET", "/api/tts/status", &[], b"").status == 200 && call_j("POST", "/api/tts/settings", &[], br#"{"speed":1.15}"#)["settings"]["speed"] == 1.15 && call_j("GET", "/api/tts/unread", &[], b"")["items"].is_array() && call_j("GET", "/api/apps", &[], b"").as_array().unwrap().iter().all(|a| a["slug"] != "kokoro-tts") && call_j("GET", "/api/accounts", &[], b"")["health"].is_object());
     let au = call_j("GET", "/api/autonomy", &[], b"");
     assert!(au["autonomy_mode"].is_string() && au["approval_policies"].is_array() && call("POST", "/api/autonomy", &[], br#"{"mode":"full"}"#).status == 200 && call_j("GET", "/api/autonomy", &[], b"")["autonomy_mode"] == "autopilot");
     let (big_out, big_why, big_need) = ("Detailed outcome paragraph. ".repeat(30), "Long reason context. ".repeat(30), "Long need detail. ".repeat(40));
     let long_tid = hive.add_task(rid, &json!({"title":"Huge Outcome Task","quote":"q","agent":0,"status":"done","mode":"direct"}));
     hive.db.run("update tasks set status='done', outcome=?, why=?, need=? where id=?", args!(big_out.clone(), big_why.clone(), big_need.clone(), long_tid));
     let short_tid = hive.add_task(rid, &json!({"title":"Short Outcome Task","quote":"q","agent":aid,"status":"done","mode":"direct"}));
-    hive.db.run("update tasks set status='done', outcome='Concise verified result.' where id=?", args!(short_tid));
+    hive.db.run("update tasks set status='done', outcome='Concise verified result.', reviewed_at=0 where id=?", args!(short_tid));
+    // External Mac session checklist task must inherit Mac device (never Cloud VM), and mark-all-read clears unread done tasks.
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m-dev','mac','Owner Mac','','[]',?,'1')", args!(crate::db::now()));
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','antigravity:mac-sess-1','working',1,1)", &[]);
+    let ext_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-proj','Mac Session','q','[]','normal','queued',?,'external',1,1)", args!(ext_aid));
+    let ext_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-proj','Checklist Step','q','[]','normal','working',?,'checklist',2,2)", args!(ext_aid));
     let huge_obj = ops::put_object(&hive, &json!({"kind":"note","title":"Huge Note","data":{"text":"Long note body. ".repeat(60)}})).unwrap()["id"].as_i64().unwrap();
-    crate::db::life_os::save_plan_object(&hive, "proposed", &json!({"generated_at":99,"items":[{"id":"c1","kind":"calendar","title":"Deep work","status":"pending","notes":"Long notes"}],"existing_events":[{"title":"Standup","start":"2026-12-22T09:00:00Z","end":"2026-12-22T09:30:00Z"}]})).unwrap();
     let st_slim = call_j("GET", "/api/state", &[("view", "dashboard")], b"");
+    assert!(st_slim.get("life_planner").is_none() && st_slim.get("coach_prompt").is_none());
     let st_tasks = st_slim["tasks"].as_array().unwrap();
     let (lt, st_short) = (st_tasks.iter().find(|t| t["id"] == long_tid).unwrap(), st_tasks.iter().find(|t| t["id"] == short_tid).unwrap());
+    let ck_row = st_tasks.iter().find(|t| t["id"] == ext_ck).unwrap();
+    let root_row = st_tasks.iter().find(|t| t["id"] == ext_root).unwrap();
+    assert_eq!((ck_row["session_is_external"].as_bool(), ck_row["device"].as_str(), root_row["device"].as_str()), (Some(true), Some("Owner Mac"), Some("Owner Mac")));
     assert!(lt["outcome_complete"] == false && s(&lt["outcome"]).chars().count() <= 241 && s(&lt["why"]).chars().count() <= 321 && s(&lt["need"]).chars().count() <= 501, "got: {lt}");
     assert_eq!((st_short["outcome_complete"].as_bool(), st_short["outcome"].as_str()), (Some(true), Some("Concise verified result.")));
     let full_lt = call_j("GET", &format!("/api/tasks/{long_tid}/outcome"), &[], b"");
     assert_eq!((s(&full_lt["outcome"]), s(&full_lt["why"]), s(&full_lt["need"])), (big_out, big_why, big_need));
     let slim_obj = st_slim["objects"].as_array().unwrap().iter().find(|o| o["id"] == huge_obj).unwrap();
     assert!(slim_obj.get("data_json").is_none() && s(&slim_obj["data"]["text"]).chars().count() <= 301 && s(&call_j("GET", &format!("/api/objects/{huge_obj}"), &[], b"")["data_json"]).len() > 600);
-    let (lu, lc) = (format!("Owner:\n\n{}\nEU", "Priority context. ".repeat(100)), format!("Coach:\n\n{}\nEC", "Multi-paragraph advice. ".repeat(100)));
-    let mut cm = crate::db::life_os::coach_model(&hive); crate::db::life_os::append_coach_thread(&mut cm, 9_000_000, &lu, &lc, &[], json!([]), Value::Null, json!([]), 0); crate::db::life_os::upsert_singleton(&hive, "life_coach_model", "", "open", "Life Coach Model", &cm).unwrap();
-    let (lst, fst) = (call_j("GET", "/api/life/state", &[], b""), call_j("GET", "/api/state", &[("view", "dashboard")], b""));
-    assert!(st_slim["life_planner"].get("prefs").is_none() && st_slim["life_planner"]["plan"].get("existing_events").is_none() && call_j("GET", "/api/life/view", &[("tab", "plan"), ("raw", "1")], b"")["lp"]["plan"]["existing_events"].as_array().unwrap().len() == 1 && s(&lst["coach"]["thread"][0]["user"]) == lu && s(&lst["coach"]["last_reply"]) == lc && s(&fst["life_planner"]["coach"]["thread"][0]["user"]) == lu && s(&fst["life_planner"]["coach"]["thread"][0]["coach"]) == lc && s(&fst["life_planner"]["coach"]["last_reply"]) == lc);
+    let mar = call_j("POST", "/api/tasks/mark-all-read", &[], br#"{}"#);
+    assert!(mar["ok"] == true && mar["updated"].as_u64().unwrap_or(0) >= 1 && hive.db.get("select reviewed_at from tasks where id=?", args!(short_tid)).unwrap()["reviewed_at"].as_i64().unwrap_or(0) >= 1);
     std::fs::remove_dir_all(state).ok();
 }
 
@@ -1463,7 +1465,6 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let ot0 = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().clone();
     let ot0_b = ot0.iter().find(|t| t["id"] == tid_b).unwrap();
     assert_eq!((&ot0_b["unblocked"], &ot0_b["estimated_mins"], &ot0_b["depends_on"], &ot0_b["project"], &ot0_b["has_view"]), (&json!(false), &json!(20), &json!([tid_a]), &json!("demo-graph"), &json!(false)));
-    assert!(crate::db::life_os::planner_state(&hive)["owner_tasks"].as_array().unwrap().iter().all(|t| t["task_id"] != tid_b));
     assert_eq!(call("POST", &format!("/api/tasks/{tid_a}/end"), json!({"done":true,"outcome":"Draft complete"})).0, 200);
     let a_done = hive.db.get("select status, started_at, completed_at from tasks where id=?", args!(tid_a)).unwrap();
     assert!(s(&a_done["status"]) == "done" && a_done["started_at"].as_i64().unwrap_or(0) > 0 && a_done["completed_at"].as_i64().unwrap_or(0) > 0);
@@ -1472,7 +1473,6 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     assert_eq!((s(&b1["status"]), b1["agent_id"].is_null()), ("open".into(), true));
     let ot1_b = call("GET", "/api/owner-tasks", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
     assert_eq!((&ot1_b["status"], &ot1_b["unblocked"], &ot1_b["estimated_mins"]), (&json!("open"), &json!(true), &json!(20)));
-    assert!(crate::db::life_os::planner_state(&hive)["owner_tasks"].as_array().unwrap().iter().any(|t| t["task_id"] == tid_b && t["estimated_mins"] == 20));
     let st_b = call("GET", "/api/state", Value::Null).1["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid_b).unwrap().clone();
     let out_b = call("GET", &format!("/api/tasks/{tid_b}/outcome"), Value::Null).1;
     assert_eq!((&st_b["assignee"], st_b["due_at"].as_i64().unwrap_or(0) > 0, &out_b["assignee"], out_b["due_at"].as_i64().unwrap_or(0) > 0), (&json!("owner"), true, &json!("owner"), true));
@@ -1493,6 +1493,7 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified by owner"}), aid, root).unwrap();
     let ck_done = hive.db.get("select started_at, completed_at from tasks where id=?", args!(ck_o)).unwrap();
     assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "working");
-    let ((_, mkt_res), (_, rust_res)) = (call("POST", "/api/tasks", json!({"title":"Trim video clips in media studio","quote":"trim video and edit audio clips"})), call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"})));
-    assert!(s(&mkt_res["marketplace_hint"]).contains("media-studio") && rust_res.get("marketplace_hint").is_none()); std::fs::remove_dir_all(state).ok();
+    ops::save_app(&hive, &json!({"slug":"clip-editor","title":"Clip Editor","description":"Trim video and edit audio clips","tags":["video","audio","trim"],"html":"<main>Clip</main>"})).unwrap();
+    let ((_, mkt_res), (_, rust_res)) = (call("POST", "/api/tasks", json!({"title":"Trim video clips in clip editor","quote":"trim video and edit audio clips"})), call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"})));
+    assert!(s(&mkt_res["marketplace_hint"]).contains("clip-editor") && rust_res.get("marketplace_hint").is_none()); std::fs::remove_dir_all(state).ok();
 }

@@ -12,6 +12,9 @@ const RP_IC = {
   crosshair: ico('<circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>', 14, 1.8),
   file: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>', 14, 1.6),
   md: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>', 14, 1.6),
+  folder: ico('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', 14, 1.6),
+  chevRight: ico('<polyline points="9 18 15 12 9 6"/>', 13, 1.8),
+  chevDown: ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8),
 };
 
 const agoShort = (now, at) => {
@@ -92,7 +95,7 @@ export function sortProjectFiles(rawList = []) {
       if (!item || typeof item !== 'object' || item.is_dir || item.type === 'dir') return null;
       const p = String(item.path || item.full_path || item.rel_path || item.name || '').trim();
       if (!p) return null;
-      const rel = String(item.rel_path || item.relative_path || item.name || p).trim();
+      const rel = String(item.relPath || item.rel_path || item.relative_path || item.name || p).trim();
       const name = String(item.name || rel.split(/[\\/]/).pop() || p).trim();
       return { path: p, relPath: rel, name, size: Number(item.size || 0) };
     })
@@ -103,6 +106,39 @@ export function sortProjectFiles(rawList = []) {
     if (am !== bm) return am - bm;
     return a.relPath.localeCompare(b.relPath);
   });
+}
+
+export function buildProjectFileTree(files = []) {
+  const sorted = sortProjectFiles(files);
+  const mkNode = (name, dirPath) => ({ name, path: dirPath, dirs: [], files: [], fileCount: 0, _dirMap: new Map() });
+  const root = mkNode('', '');
+  for (const f of sorted) {
+    const norm = String(f.relPath || f.name || f.path || '').replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+    const parts = norm.split('/').filter(Boolean);
+    if (!parts.length) continue;
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i], nextPath = cur.path ? `${cur.path}/${seg}` : seg;
+      let child = cur._dirMap.get(seg);
+      if (!child) { child = mkNode(seg, nextPath); cur._dirMap.set(seg, child); cur.dirs.push(child); }
+      cur = child;
+    }
+    cur.files.push({ ...f, name: parts[parts.length - 1] || f.name, relPath: norm });
+  }
+  const finalize = node => {
+    delete node._dirMap;
+    node.dirs.sort((a, b) => a.name.localeCompare(b.name));
+    node.files.sort((a, b) => {
+      const am = isMarkdownPath(a.name) ? 0 : 1, bm = isMarkdownPath(b.name) ? 0 : 1;
+      return am !== bm ? am - bm : a.name.localeCompare(b.name);
+    });
+    let count = node.files.length;
+    for (const d of node.dirs) count += finalize(d);
+    node.fileCount = count;
+    return count;
+  };
+  finalize(root);
+  return root;
 }
 
 export function normalizeProjectLinks(raw) {
@@ -182,7 +218,7 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
   return `<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
 
-function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', projectSlug = '', renderMd, esc }) {
+function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
   const { path = '', loading = false, error = '', data = null, mode = 'rendered', copied = false } = fileState;
   if (path) {
     const cleanPath = String(data?.path || path).split('#')[0];
@@ -233,10 +269,36 @@ function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = fal
   const sorted = sortProjectFiles(projectFiles);
   const q = String(fileFilter || '').trim().toLowerCase();
   const filtered = q ? sorted.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : sorted;
-  const rows = filtered.slice(0, 120).map(f => `<button type="button" class="v5-srow" data-v5-open-file="${esc(f.path)}" title="${esc(f.relPath)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.relPath)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`).join('');
+  const tree = buildProjectFileTree(filtered);
+  const forceExpand = Boolean(q), smartExpand = filtered.length <= 12, hasAnyDirs = tree.dirs.length > 0;
+  const isDirOpen = dirPath => {
+    if (forceExpand) return true;
+    if (expandedDirs instanceof Map) return expandedDirs.has(dirPath) ? Boolean(expandedDirs.get(dirPath)) : smartExpand;
+    if (expandedDirs instanceof Set) return expandedDirs.has(dirPath);
+    if (Array.isArray(expandedDirs)) return expandedDirs.includes(dirPath);
+    if (expandedDirs && typeof expandedDirs === 'object' && Object.prototype.hasOwnProperty.call(expandedDirs, dirPath)) return Boolean(expandedDirs[dirPath]);
+    return smartExpand;
+  };
+  const MAX_ROWS = 300;
+  const rowsArr = [];
+  const walkTree = (node, depth) => {
+    for (const dir of node.dirs) {
+      if (rowsArr.length >= MAX_ROWS) return;
+      const openDir = isDirOpen(dir.path), pad = 12 + depth * 14;
+      rowsArr.push(`<button type="button" class="v5-srow v5-tree-dir${openDir ? ' is-open' : ''}" data-v5-dir-toggle="${esc(dir.path)}" aria-expanded="${openDir}" style="padding-left:${pad}px" title="${esc(dir.path)}"><span class="v5-tree-chev">${openDir ? RP_IC.chevDown : RP_IC.chevRight}</span>${RP_IC.folder}<span class="v5-trunc">${esc(dir.name)}</span><span class="v5-meta">${dir.fileCount}</span></button>`);
+      if (openDir) walkTree(dir, depth + 1);
+    }
+    for (const f of node.files) {
+      if (rowsArr.length >= MAX_ROWS) return;
+      const fPad = 12 + depth * 14 + (hasAnyDirs ? 14 : 0);
+      rowsArr.push(`<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" style="padding-left:${fPad}px" title="${esc(f.relPath)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`);
+    }
+  };
+  walkTree(tree, 0);
+  const rows = rowsArr.join('');
   const listBody = filesLoading && !sorted.length
     ? '<div class="v5-rp-empty">Loading project files…</div>'
-    : (filesError && !sorted.length ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : (rows ? `<div class="v5-rp-list">${rows}</div>` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
+    : (filesError && !sorted.length ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : (rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
   return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
 }
 
@@ -288,7 +350,7 @@ function renderBrowserPane({ browserState = {}, esc }) {
 
 export function renderRightPanelHtml({
   open = false, tab = 'subagents', subagents = [], openSubId = '', openSubTranscript = null,
-  fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '',
+  fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', expandedDirs = null,
   browserState = {}, projectSlug = '', now = Date.now(), renderMd = null, esc,
 }) {
   if (!open) return '';
@@ -301,7 +363,7 @@ export function renderRightPanelHtml({
   const tabsHtml = `<div class="v5-tabs" role="tablist">${tabs.map(([id, lbl]) => `<button type="button" class="v5-tbtn${activeTab === id ? ' on' : ''}" data-v5-rptab="${id}" role="tab" aria-selected="${activeTab === id}">${esc(lbl)}</button>`).join('')}</div>`;
   let body = '';
   if (activeTab === 'subagents') body = renderSubagentsPane({ subagents, openSubId, openSubTranscript, now, esc });
-  else if (activeTab === 'files') body = renderFilesPane({ fileState, projectFiles, filesLoading, filesError, fileFilter, projectSlug, renderMd, esc });
+  else if (activeTab === 'files') body = renderFilesPane({ fileState, projectFiles, filesLoading, filesError, fileFilter, expandedDirs, projectSlug, renderMd, esc });
   else body = renderBrowserPane({ browserState, esc });
   return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="v5-rpanel" aria-label="Inspector panel"><header class="v5-rp-head">${tabsHtml}<button type="button" class="v5-qbtn v5-rp-x" data-v5-rpanel-close="btn" aria-label="Close panel" title="Close panel">${RP_IC.close}</button></header><div class="v5-rp-body">${body}</div></aside>`;
 }
@@ -312,7 +374,7 @@ export function createRightPanelController({
   let open = false, tab = 'subagents';
   let fileSeq = 0, copyTimer = 0;
   let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '';
-  const filesCache = new Map();
+  const filesCache = new Map(), dirStateBySlug = new Map();
   const fileState = { path: '', project: '', loading: false, error: '', data: null, mode: 'rendered', copied: false };
 
   let lastLinksSlug = '', linksLoading = false, machineSeq = 0;
@@ -469,7 +531,7 @@ export function createRightPanelController({
   };
 
   const handleClick = async (e, ctx = {}) => {
-    const b = e.target?.closest?.('[data-v5-rpanel-toggle],[data-v5-rpanel-close],[data-v5-rptab],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-mode],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link],[data-v5-machine-img]');
+    const b = e.target?.closest?.('[data-v5-rpanel-toggle],[data-v5-rpanel-close],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-mode],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link],[data-v5-machine-img]');
     if (!b) return false;
     const d = b.dataset;
     if (d.v5RpanelToggle) { setOpen(!open); return true; }
@@ -478,6 +540,15 @@ export function createRightPanelController({
       setOpen(false); return true;
     }
     if (d.v5Rptab) { setOpen(true, d.v5Rptab); return true; }
+    if (d.v5DirToggle !== undefined) {
+      const slug = currentSlug(), dirPath = d.v5DirToggle;
+      if (!dirStateBySlug.has(slug)) dirStateBySlug.set(slug, new Map());
+      const dm = dirStateBySlug.get(slug), total = (filesCache.get(slug) || []).length;
+      const cur = dm.has(dirPath) ? dm.get(dirPath) : (total <= 12);
+      dm.set(dirPath, !cur);
+      onRender?.(true);
+      return true;
+    }
     if (d.v5FileBrowse) { fileState.path = ''; fileState.data = null; fileState.error = ''; loadProjectFiles(false); onRender?.(true); return true; }
     if (d.v5FileMode) { fileState.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
     if (d.v5FileCopy) {
@@ -581,6 +652,7 @@ export function createRightPanelController({
         filesLoading,
         filesError,
         fileFilter,
+        expandedDirs: dirStateBySlug.get(slug) || new Map(),
         browserState: { ...browserState, links: linksCache.get(slug) || browserState.links },
         projectSlug: slug,
       };

@@ -126,6 +126,17 @@ fn best_spare_quota(quota: &Value, now_ms: i64) -> Option<(i64, f64, String)> {
 fn latest_quota_snapshot(hive: &Hive) -> Value {
     hive.db.get("select data_json from objects where kind='quota_snapshot' and status!='deleted' order by updated desc, id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).filter(Value::is_object).unwrap_or_else(|| manager_status_row(hive).1["quota"].clone())
 }
+fn title_overlap(a: &str, b: &str) -> f64 {
+    let words = |t: &str| -> std::collections::HashSet<String> {
+        hive_protocol::strip_hive_apple_prefix(t)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wb.is_empty() { 0.0 } else { wa.intersection(&wb).count() as f64 / (wa.len().min(wb.len()) as f64) }
+}
 /// Suggests calm, everyday maintenance refreshes when significant unused quota will reset soon.
 pub fn spare_quota_suggestions(hive: &Hive, quota: &Value) -> Vec<Value> {
     let Some((rem_pct, hrs, label)) = best_spare_quota(quota, now()) else { return Vec::new() };
@@ -137,7 +148,6 @@ pub fn spare_quota_suggestions(hive: &Hive, quota: &Value) -> Vec<Value> {
     let mk = |id, title, summary: String, agent, action, optional| json!({"id":id,"title":title,"summary":summary,"agent":agent,"action":action,"category":"everyday_refresh","optional":optional,"remaining_pct":rem_pct,"hours_to_reset":hrs,"quota_label":label});
     vec![
         mk("tidy_knowledge_base", "Tidy Knowledge Base & duplicates", tidy, "Consolidation Manager", "consolidate", false),
-        mk("review_upcoming_week", "Review upcoming week with Life Coach", "Look over your upcoming week, rebalance calendar blocks, and tidy reminders before things get busy.".into(), "Life Coach", "life_coach_weekly_review", false),
         mk("reflect_recent_tasks", "Reflect on recent tasks that needed extra steering", reflect, "Consolidation Manager", "offline_reflection", false),
         mk("personal_digital_cleanup", "Clean up saved bookmarks, playlists, or inbox clutter", "Optional personal refresh: sort saved bookmarks, trim playlists, or clear everyday inbox clutter.".into(), "Personal Assistant", "personal_cleanup", true),
     ]
@@ -215,7 +225,7 @@ pub fn run_hygiene(hive: &Hive) -> Value {
     let mut kept_opps: Vec<String> = Vec::new();
     for o in hive.db.all("select id, title from objects where kind='opportunity' and status='open' order by updated desc, id desc limit 120", &[]) {
         let (oid, title) = (o["id"].as_i64().unwrap_or(0), s(&o["title"]));
-        if kept_opps.iter().any(|k| crate::db::life_os::title_overlap(k, &title) >= 0.50) { hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid)); opp_deduped += 1; } else { kept_opps.push(title); }
+        if kept_opps.iter().any(|k| title_overlap(k, &title) >= 0.50) { hive.db.run("update objects set status='archived', updated=? where id=?", args!(now(), oid)); opp_deduped += 1; } else { kept_opps.push(title); }
     }
     let (pruned, scope_flagged, spec_proposed, (ov_q, fr_q), b) = (prune_stale_decisions(hive), audit_global_rule_scopes(hive), crate::db::specialists::propose_specializations(hive), crate::db::manager_autopsy::queue_autopsy_decisions(hive), crate::db::brief::compile_context_brief(hive, "", "", None));
     if mem_deduped + contacts_merged + orgs_unified + opp_deduped + pruned + scope_flagged + spec_proposed + ov_q + fr_q > 0 { hive.bump(); }
@@ -235,7 +245,7 @@ pub(crate) fn upsert_decision(hive: &Hive, d: &Value) -> bool {
         if dk == "proposed_rule" || odk == "proposed_rule" { return dk == odk && s(&od["proposed_scope"]).eq_ignore_ascii_case(&s(&d["proposed_scope"])) && ops::is_duplicate_rule(&s(&od["proposed_text"]), &s(&d["proposed_text"])); }
         (oitype == itype && a > 0 && b > 0 && ((oa == a && ob == b) || (oa == b && ob == a)))
             || (st == "open" && oitype == itype && ((a > 0 && (oa == a || ob == a)) || (b > 0 && (oa == b || ob == b))))
-            || (!nt.is_empty() && norm_decision_title(&ot) == nt) || ot.eq_ignore_ascii_case(title) || (st == "open" && crate::db::life_os::title_overlap(&ot, title) >= 0.55)
+            || (!nt.is_empty() && norm_decision_title(&ot) == nt) || ot.eq_ignore_ascii_case(title) || (st == "open" && title_overlap(&ot, title) >= 0.55)
     });
     if dup { return false; }
     let mut payload = json!({"item_type": itype, "item_a_id": a, "item_b_id": b, "summary": short(&s(&d["summary"]), 360), "recommendation": short(&s(&d["recommendation"]), 160), "urgent": d["urgent"] == true});
@@ -315,7 +325,7 @@ pub(crate) fn apply_retrospective_adaptations(hive: &Hive, plan: &Value) -> Valu
         let mut tids: BTreeSet<i64> = pb["source_task_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0).collect();
         let scope = { let sc = resolve_project_scope(&s(&pb["scope"]), &projects); if sc.is_empty() { task_scope(&tids.iter().copied().collect::<Vec<_>>()) } else { sc } };
         let nk = norm_text_key(&title, 12);
-        let existing = hive.db.all("select id, title, data_json from objects where kind='playbook' and status!='deleted' and lower(scope)=lower(?) order by updated desc limit 60", args!(&scope)).into_iter().find(|r| { let rt = s(&r["title"]); (!nk.is_empty() && norm_text_key(&rt, 12) == nk) || rt.eq_ignore_ascii_case(&title) || crate::db::life_os::title_overlap(&rt, &title) >= 0.75 });
+        let existing = hive.db.all("select id, title, data_json from objects where kind='playbook' and status!='deleted' and lower(scope)=lower(?) order by updated desc limit 60", args!(&scope)).into_iter().find(|r| { let rt = s(&r["title"]); (!nk.is_empty() && norm_text_key(&rt, 12) == nk) || rt.eq_ignore_ascii_case(&title) || title_overlap(&rt, &title) >= 0.75 });
         let (eid, prev) = existing.map(|r| (r["id"].as_i64(), serde_json::from_str::<Value>(&s(&r["data_json"])).unwrap_or_else(|_| json!({})))).unwrap_or((None, json!({})));
         for id in prev["source_task_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).filter(|&i| i > 0) { tids.insert(id); }
         let (eff_trig, eff_pat, eff_steps) = (if trig.is_empty() { s(&prev["trigger"]) } else { trig }, if pat.is_empty() { s(&prev["friction_pattern"]) } else { pat }, if steps.is_empty() { prev["prevention_steps"].clone() } else { json!(steps) });
@@ -676,14 +686,14 @@ mod tests {
             assert!(spare_quota_suggestions(&hive, &blocked).is_empty(), "expected empty for {blocked}");
         }
         let boundary = spare_quota_suggestions(&hive, &json!({"remaining_pct": 35, "hours_to_reset": 48}));
-        assert_eq!(boundary.iter().map(|x| s(&x["id"])).collect::<Vec<_>>(), vec!["tidy_knowledge_base", "review_upcoming_week", "reflect_recent_tasks", "personal_digital_cleanup"]);
+        assert_eq!(boundary.iter().map(|x| s(&x["id"])).collect::<Vec<_>>(), vec!["tidy_knowledge_base", "reflect_recent_tasks", "personal_digital_cleanup"]);
         let copy = boundary.iter().map(|x| format!("{} {}", s(&x["title"]), s(&x["summary"]))).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         for jargon in ["slop audit", "unit test", "pr triage", "eval harness", "pull request", "linter", " ci "] { assert!(!copy.contains(jargon), "jargon `{jargon}` in: {copy}"); }
         let nested = json!({"providers":{"codex":{"buckets":[{"label":"Codex Primary","remaining_pct":72,"resets_at":(now()/1000)+12*3600}]}}});
         let live = spare_quota_suggestions(&hive, &nested);
-        assert_eq!((live.len(), live[0]["remaining_pct"].as_i64(), s(&live[0]["quota_label"]), parse_iso_utc_ms("1970-01-01T00:00:00Z")), (4, Some(72), "Codex Primary".into(), Some(0)));
+        assert_eq!((live.len(), live[0]["remaining_pct"].as_i64(), s(&live[0]["quota_label"]), parse_iso_utc_ms("1970-01-01T00:00:00Z")), (3, Some(72), "Codex Primary".into(), Some(0)));
         let _ = ops::put_object(&hive, &json!({"kind": "quota_snapshot", "title": "Quota", "data": nested}));
         let rep = health_report(&hive);
-        assert_eq!((rep["spare_quota_suggestions"].as_array().unwrap().len(), rep["always_on_agents"][0]["spare_quota_suggestions"].as_array().unwrap().len()), (4, 4));
+        assert_eq!((rep["spare_quota_suggestions"].as_array().unwrap().len(), rep["always_on_agents"][0]["spare_quota_suggestions"].as_array().unwrap().len()), (3, 3));
     }
 }

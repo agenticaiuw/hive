@@ -189,7 +189,6 @@ fn snapshot_inner(hive: &Hive, light_tab: Option<&str>) -> Value {
     let health = manager::health_report(hive);
     let brief = if !is_light || tab == "brief" { brief_bundle(hive) } else { json!({}) };
     let tools = if !is_light || tab == "agents" || tab == "diagnostics" { tool_telemetry(hive, "") } else { json!({"tools": []}) };
-    let coach_sources = crate::db::life_os::coach_model(hive)["sources"].clone();
     json!({
         "summary": {
             "total_contacts": contacts.len(), "total_defaults": defaults.len(),
@@ -200,7 +199,7 @@ fn snapshot_inner(hive: &Hive, light_tab: Option<&str>) -> Value {
         },
         "contacts": contacts, "defaults": defaults, "profiles": profiles, "playbooks": playbooks,
         "rules": rules, "transcripts": transcripts,
-        "objects": objects, "object_kinds": object_kinds, "coach_sources": coach_sources,
+        "objects": objects, "object_kinds": object_kinds,
         "always_on": health["always_on_agents"], "decisions": health["open_decisions"], "archived": health["archived"], "brief": brief,
         "tools": tools,
         "_deferred": {

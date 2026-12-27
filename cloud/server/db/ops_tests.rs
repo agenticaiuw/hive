@@ -66,5 +66,14 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     let t2 = h2.add_task(r2, &json!({"title":"New","project":"sensor-app","mode":"external","agent":"antigravity:s-hw"}));
     sync_external_folder(&h2, t2, r2);
     h2.db.run("insert into apps(slug,title,description,html,meta,updated) values('bad-meta','Bad','d','<p>x</p>','{malformed',9999999999999)", &[]);
-    assert_eq!((h2.db.get("select project from tasks where id=?", args!(t1)).unwrap()["project"].as_str(), h2.db.get("select path from projects where slug='sensor-app'", &[]).unwrap()["path"].as_str(), list_apps(&h2).iter().any(|a| a["slug"] == "bad-meta"), list_apps(&h2).iter().any(|a| a["slug"] == "life-coach")), (Some("sensor-app"), Some("/Users/you/sensor-app"), true, true)); let _ = std::fs::remove_dir_all(&state);
+    assert_eq!((h2.db.get("select project from tasks where id=?", args!(t1)).unwrap()["project"].as_str(), h2.db.get("select path from projects where slug='sensor-app'", &[]).unwrap()["path"].as_str(), list_apps(&h2).iter().any(|a| a["slug"] == "bad-meta"), list_apps(&h2).iter().any(|a| a["slug"] == "life-coach")), (Some("sensor-app"), Some("/Users/you/sensor-app"), true, false));
+    // Project folder discovery from request context + raw-path deduplication + folder basename title (#3711)
+    h2.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','Hive','','[]','active','/Users/you/hive',10),('/Users/you/hive','/Users/you/hive','','[]','active','/Users/you/hive',5),('machine-browser','','','[]','active','',8)", &[]);
+    let rm = h2.db.run("insert into requests(at,node,agent,text,context) values(8,'mac','','build browser','{\"folder\":\"/Users/you/machine-browser\",\"project\":\"machine-browser\"}')", &[]);
+    let _tm = h2.add_task(rm, &json!({"title":"Browser","project":"machine-browser","mode":"direct"}));
+    let projs = list_projects(&h2);
+    assert!(!projs.iter().any(|p| p["slug"] == "/Users/you/hive"), "raw path duplicate must fold into canonical project");
+    let mb = projs.iter().find(|p| p["slug"] == "machine-browser").expect("machine-browser project");
+    assert_eq!((mb["has_folder"].as_bool(), mb["path"].as_str(), mb["title"].as_str()), (Some(true), Some("/Users/you/machine-browser"), Some("machine-browser")));
+    let _ = std::fs::remove_dir_all(&state);
 }

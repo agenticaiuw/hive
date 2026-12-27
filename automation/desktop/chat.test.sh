@@ -100,10 +100,7 @@ struct ChatTests {
         precondition(secondChat.displayTitle == secondChat.title)
         secondChat.agentName = "codex:\(threadB)"; secondChat.agentRole = "worker"; secondChat.mode = "direct"
         secondChat.applyChatName(from: names)
-        precondition(secondChat.localChatName == nil)
-        let lookup = TaskItem(id: 46, title: "Life Coach Lookup: owner_clarification", status: "needs", project: "", need: "What time?", updated: 4)
-        precondition(display.sessionTag(for: lookup) == SessionTag(name: "Life Coach", isFolder: false, detail: "Life Coach"))
-        precondition(lookup.homeHeading == "What time?" && lookup.homeDetail.isEmpty && display.sessionTag(for: blocked) == nil)
+        precondition(secondChat.localChatName == nil && display.sessionTag(for: blocked) == nil)
         first.provider = "claude"
         first.model = "chosen-claude"
         let reopened = IdeStore(defaults: defaults, startPolling: false)
@@ -373,10 +370,6 @@ struct ChatTests {
         first.open(task: doneTask.id)
         precondition(!first.isDoneReviewed(doneTask), "Simply opening a finished session to read it must NEVER silently bury it in Finished")
         precondition(first.catchupQueue.contains { $0.id == doneTask.id })
-        first.openCoach("schedule")
-        precondition(first.page == .coach && first.coachSection == "schedule")
-        first.openCoach()
-        precondition(first.coachSection == "coach")
         first.show(.agents)
         let syncedDone = TaskItem(id: 903, title: "Reviewed on web", status: "done", project: "", need: "", updated: 5000, reviewedAt: 5000)
         precondition(first.isDoneReviewed(syncedDone), "Server-synced reviewedAt >= updated must mark done task reviewed across devices")
@@ -595,7 +588,7 @@ struct ChatTests {
         precondition(abs((wrapReplyView.textContainer?.containerSize.width ?? 0) - 420) < 1.0, "ReplyTextView layout must lock wrap width to bounds.width")
         // ChatTextView dark-mode foregroundColor guard: text typed next to @Quote/Image/File chips must NEVER lose light color.
         let darkEd = ChatTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 74))
-        darkEd.insertQuote("5. Life Coach & Add-ons: Built-in vs. Add-on, and what Add-on categories actually exist?")
+        darkEd.insertQuote("5. Core Apps & Add-ons: Built-in vs. Add-on, and what Add-on categories actually exist?")
         darkEd.insertText("Not try to group things into categories", replacementRange: darkEd.selectedRange())
         let typingColor = (darkEd.typingAttributes[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB)
         precondition(typingColor != nil && (typingColor!.redComponent * 0.299 + typingColor!.greenComponent * 0.587 + typingColor!.blueComponent * 0.114) > 0.7, "typingAttributes after inline chip must stay bright light text")
@@ -609,8 +602,8 @@ struct ChatTests {
         }
         precondition(!foundDarkRun, "ChatTextView must never contain dark or uncolored text runs on dark background")
         // Middle-ellipsis quote formatting shows both start and end, and insertQuote stays inline without forcing a newline.
-        let mid = QuotePreviewFormat.middleEllipsis("5. Life Coach & Add-ons: Built-in vs. Add-on, and what Add-on categories actually exist?")
-        precondition(mid.hasPrefix("5. Life Coach") && mid.contains(" … ") && mid.hasSuffix("actually exist?"), "Quote preview must use middle ellipsis showing start and end: \(mid)")
+        let mid = QuotePreviewFormat.middleEllipsis("5. Core Apps & Add-ons: Built-in vs. Add-on, and what Add-on categories actually exist?")
+        precondition(mid.hasPrefix("5. Core Apps") && mid.contains(" … ") && mid.hasSuffix("actually exist?"), "Quote preview must use middle ellipsis showing start and end: \(mid)")
         darkEd.insertQuote("Second quoted block")
         precondition(darkEd.encodedText.contains("\(ChatTextView.quoteStart)Second quoted block\(ChatTextView.quoteEnd)") && !darkEd.encodedText.contains("\n\(ChatTextView.quoteStart)Second quoted block"), "Inserting a quote into non-empty composer must stay inline without forcing a newline")
         // Copy & paste of inline quote/image chips preserves chip properties inside Hive and exports clean plain text for external apps.
@@ -676,17 +669,12 @@ struct ChatTests {
         var queued = [1, 2, 3].map { PendingAttachmentItem(id: $0, url: URL(fileURLWithPath: "/tmp/\($0).png")) }; var lastId = 0, inserted: [String] = []
         for pa in queued where pa.id > lastId { lastId = max(lastId, pa.id); inserted.append(pa.url.lastPathComponent) }
         queued.removeAll { $0.id <= lastId }; precondition(inserted == ["1.png", "2.png", "3.png"] && queued.isEmpty)
-        precondition(AppsPage.appIcon(for: "life-coach") == "calendar" && AppsPage.appIcon(for: "media-studio") == "photo.on.rectangle.angled" && AppsPage.appIcon(for: "custom-app") == "macwindow" && safeJSONData(42) == nil && safeJSONData(NSNull()) == nil && safeJSONString(["bad": Double.nan, "ok": true])?.contains("\"ok\":true") == true)
+        precondition(AppsPage.appIcon(for: "custom-app") == "macwindow" && safeJSONData(42) == nil && safeJSONData(NSNull()) == nil && safeJSONString(["bad": Double.nan, "ok": true])?.contains("\"ok\":true") == true)
         let numArgsEntries = IdeStore.entries([["id": 77, "who": "tool-item", "text": #"{"tool":"task_status","arguments":{"task":1570,"done":true,"limit":20,"empty":null,"tags":["a","b"]},"output":"ok"}"#]], inTask: true)
         precondition(numArgsEntries.count == 1 && numArgsEntries[0].stepInput.contains("done: true") && numArgsEntries[0].stepInput.contains("task: 1570") && !numArgsEntries[0].stepInput.contains("empty:"))
         precondition(IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: false) == .upToDate && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: true) == .available && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: false) == .readyToRestart && IdeStore.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: true) == .available && IdeStore.macUpdatePhase(staleOnDisk: true, stagedPending: false, newerSourceAvailable: false) == .readyToRestart && !IdeStore.shouldOfferRunLocally(nodeServer: "https://hive-edge.example.workers.dev") && IdeStore.shouldOfferRunLocally(nodeServer: "") && IdeStore.shouldOfferRunLocally(nodeServer: "http://127.0.0.1:8790") && IdeStore.savedVmBackupServer(nodeServer: "http://127.0.0.1:8790", backupServer: "https://hive-edge.example.workers.dev") == "https://hive-edge.example.workers.dev" && IdeStore.savedVmBackupServer(nodeServer: "https://hive-edge.example.workers.dev", backupServer: "https://hive-edge.example.workers.dev") == nil)
         let longQCell = QuoteAttachment(quotedText: "Prep ASM Operating Grant (Tue, Dec 22, 4:15p–4:55p)").attachmentCell as! InlinePillAttachmentCell
         precondition(longQCell.cellSize().width <= 230, "Quote chip must stay trimmer (<=230px) to flow inline: \(longQCell.cellSize().width)")
-        ds.input = "reschedule later???"; ds.viewMessage(0, "action", ["kind": "coach_focus_composer", "quote": true, "quote_text": "Prep ASM Operating Grant (Tue, Dec 22, 4:15p–4:55p)"])
-        precondition(ds.coachPendingQuote?.text == "Prep ASM Operating Grant (Tue, Dec 22, 4:15p–4:55p)" && !ds.input.contains("\n"))
-        ds.viewMessage(0, "action", ["kind": "coach_focus_composer", "text": "check dec 28th"]); precondition(ds.input == "reschedule later??? check dec 28th" && !ds.input.contains("\n"))
-        let coachEntries = CoachPage.coachLogEntries([CoachTurnEntry(["at": 2000, "user": "[Image 1: a.png]\nlater???\n> Prep ASM (4:15p)\ncheck dec 28", "coach": "- Moved block"]), CoachTurnEntry(["at": 1000, "user": "First ask", "coach": "First reply"])])
-        precondition(coachEntries.map(\.who) == ["owner", "agent", "owner", "agent"] && coachEntries[0].text == "First ask" && coachEntries[2].text.contains("\n\n> Prep ASM (4:15p)\n\n") && coachEntries[3].text == "- Moved block")
         // #1814/#1817/#1819/#1820 + instant click-in sidebar read:
         precondition(TaskItem(id: 1, title: "D", status: "done", project: "", need: "", updated: 1).canRetire && TaskItem(id: 2, title: "I", status: "idle", project: "", need: "", updated: 1).canRetire && TaskItem(id: 3, title: "W", status: "waiting_on", project: "", need: "", updated: 1).canRetire && !TaskItem(id: 4, title: "X", status: "dropped", project: "", need: "", updated: 1).canRetire)
         let agyExt = TaskItem(id: 1817, title: "Agy", status: "working", project: "", need: "", updated: 1, mode: "external", agentRole: "external", agentKind: "claude", agentName: "antigravity:conv-1", provider: "", agentModel: "", agentEffort: ""), codexExt = TaskItem(id: 1818, title: "Codex", status: "working", project: "", need: "", updated: 1, mode: "external", agentRole: "external", agentKind: "claude", agentName: "codex:t1", provider: "")
@@ -710,28 +698,6 @@ struct ChatTests {
         var freshUpdate = [TaskItem(id: 502, title: "Skewed clock task", status: "done", project: "", need: "", updated: 5050, mode: "checklist", reviewedAt: 0)]
         rStore.applyOptimisticReadState(to: &freshUpdate, nowMs: 67_000)
         precondition(IdeStore.isPanelTaskUnread(freshUpdate[0]), "Genuine newer server update must immediately mark unread even when client wall clock is +60s skewed")
-        // Life Coach (id == 0) instant-load HTML cache, cross-section fallback, shell/BOOT extraction, BOOT splicing, and 400ms cold reveal fallback:
-        let lifeCoachPath = "/api/life/view?tab=plan&section=coach&composer=host"
-        let lifeSchedPath = "/api/life/view?tab=plan&section=schedule&composer=host"
-        let lifeGoalsPath = "/api/life/view?tab=goals&section=coach&composer=host"
-        let srvA = "http://127.0.0.1:8790", srvB = "https://hive-edge.example.workers.dev"
-        let sampleV1 = Data(#"<!doctype html><script>const about = {"drafts":{"a":"1"}}, native = 1;</script><div id="lp-body"></div><script>const BOOT={"lp":{"running":false,"plan":{"items":[{"id":"1","title":"Block A"}]}},"goals":[]},PILLARS={};</script>"#.utf8)
-        let sampleV2 = Data(#"<!doctype html><script>const about = {"drafts":{"a":"2"}}, native = 1;</script><div id="lp-body"></div><script>const BOOT={"lp":{"running":false,"plan":{"items":[{"id":"2","title":"Block B \"quoted\" {brace}"}]}},"goals":[{"id":1}]},PILLARS={};</script>"#.utf8)
-        let sampleDeploy = Data(#"<!doctype html><script>const about = {"drafts":{"a":"2"}}, native = 1;</script><div id="lp-body" class="v2"></div><script>const BOOT={"lp":{"running":false,"plan":{"items":[]}},"goals":[]},PILLARS={};</script>"#.utf8)
-        TaskDashboard.evictCachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA)
-        precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == nil)
-        TaskDashboard.storeCachedHTML(sampleV1, for: lifeCoachPath, id: 0, serverBase: srvA)
-        precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == sampleV1, "Life Coach HTML must cache for id == 0")
-        precondition(TaskDashboard.cachedHTML(for: lifeSchedPath, id: 0, serverBase: srvA) == sampleV1, "Life Coach plan cache must warm across section=coach and section=schedule")
-        precondition(TaskDashboard.cachedHTML(for: lifeGoalsPath, id: 0, serverBase: srvA) == nil, "Life Coach cache fallback must stay isolated per tab")
-        precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvB) == nil, "Life Coach cache must stay isolated per server")
-        let p1 = TaskDashboard.extractPlannerShellAndPayload(sampleV1), p2 = TaskDashboard.extractPlannerShellAndPayload(sampleV2), p3 = TaskDashboard.extractPlannerShellAndPayload(sampleDeploy)
-        precondition(p1 != nil && p2 != nil && p3 != nil && p1!.shell == p2!.shell && p1!.shell != p3!.shell, "Shell diff must match when only BOOT/about JSON changed and mismatch on HTML deploy")
-        let patched = TaskDashboard.replacingPlannerBoot(in: sampleV1, with: ["lp": ["running": false, "note": "</script>safe"], "goals": []])
-        precondition(patched != nil && String(data: patched!, encoding: .utf8)!.contains("<\\/script>safe") && TaskDashboard.extractPlannerShellAndPayload(patched!)?.shell == p1!.shell, "replacingPlannerBoot must escape </ safely and preserve shell")
-        precondition(TaskDashboard.revealFallbackMs(for: 0) == 400 && TaskDashboard.revealFallbackMs(for: 42) == 300, "Cold Life Coach reveal fallback must be 400ms (not 1200ms)")
-        TaskDashboard.evictCachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA)
-        precondition(TaskDashboard.cachedHTML(for: lifeCoachPath, id: 0, serverBase: srvA) == nil && TaskDashboard.cachedHTML(for: lifeSchedPath, id: 0, serverBase: srvA) == nil)
         // Consolidated Home grouping: ONE unified Agents list sorted strictly by most recently updated activity descending (R381), never hiding sessions with unread checklist tasks in Digest -> Finished/Paused.
         let extIdle = TaskItem(id: 2101, title: "Verify turn", status: "idle", project: "demo", need: "", updated: 6000, sessionTitle: "External Session", progress: "Finished turn and verified tests", mode: "external", agentRole: "external", agentName: "antigravity:conv-idle", reviewedAt: 0)
         let extOpen = TaskItem(id: 2102, title: "Open task", status: "open", project: "demo", need: "", updated: 5900, sessionTitle: "Open Session", progress: "Awaiting follow-up", reviewedAt: 0)
@@ -879,11 +845,6 @@ struct ChatTests {
         precondition(agWait.honestTiming(nowMs: 3_000_000) == ("5m active", "Waiting on you") && agWait.timingBadge(nowMs: 3_000_000) == "5m active — Waiting on you")
         fStore.tasks = [own1, own2, agWait, agWork]
         precondition(fStore.openOwnerTasks.map(\.id) == [26171, 26172])
-        let (lcU, lcR, lcP) = ("Owner:\n\n" + String(repeating: "Balancing priorities and creative work. ", count: 48) + "END_U", "### Tiers\n\n" + String(repeating: "1. Protect focus blocks and key deadlines. ", count: 55) + "END_C", "**Check-In**\n\n" + String(repeating: "Proactive coach update. ", count: 75) + "END_P")
-        let lpSt = LifePlannerState(["mode": "propose", "running": true, "queued_count": 1, "pending_messages": [["at": Int64(3000), "user": "In-flight question", "coach": ""]], "coach": ["last_reply": lcP, "last_at": Int64(2500), "thread": [["at": Int64(2500), "user": "", "coach": lcP], ["at": Int64(2000), "user": lcU, "coach": lcR]]]])
-        let cLogs = CoachPage.coachLogEntries(lpSt.thread, pending: lpSt.pendingMessages)
-        precondition(lcU.count > 1800 && lcR.count > 2200 && lpSt.lastReply == lcP && cLogs.count == 4 && cLogs[0].text == lcU && cLogs[1].text == lcR && cLogs[2].text == lcP && cLogs[3].delivery == "sending")
-        fStore.lifePlanner = lpSt; precondition(fStore.hasUnreadCoachReply); fStore.markCoachReplySeen(); precondition(!fStore.hasUnreadCoachReply)
         // Resumed working task must preserve full existing outcome while surfacing progress separately; subagent steps deduplicate & surface active card.
         let resItem = TaskItem(id: 26840, title: "Diagnose plateau", status: "working", project: "demo-app", need: "", updated: 5000, outcome: "Summary diagnosis", progress: "Running follow-up check")
         let resDet = TaskOutcomeDetail(id: 26840, title: "Diagnose plateau", status: "working", quote: "", outcome: "Full root-cause diagnosis with metrics and verified fix.", outcomeHtml: "", outcomeDiff: "", why: "", need: "", updated: 5000, reviewedAt: 0, steps: [
@@ -1136,9 +1097,83 @@ struct ChatTests {
         let perfSums = CalmRailModel.buildProjects(tasks: parsedDash?.tasks ?? [], projects: parsedDash?.projects ?? [], vmConnected: true)
         let perfSum = perfSums.first { $0.slug == "perf-proj" }
         precondition(perfSum?.doneCount == 142 && perfSum?.unreadDoneCount == 3 && perfSum?.focusTask?.id == 5001 && perfSum?.isCloud == true, "buildProjects must propagate server doneCount/unreadDoneCount and precompute focusTask/isCloud: \(String(describing: perfSum))")
+        // #3741 Sidebar vs Header isCloud parity for external Mac sessions whose focus task is mode == "checklist"
+        let extStateJSON = Data("""
+        {
+          "projects": [{"slug": "hive", "title": "Hive", "path": "/Users/you/hive", "lead_agent_id": 266, "default_nodes": []}],
+          "tasks": [
+            {"id": 6001, "title": "Root external Mac session", "status": "done", "project": "hive", "agent_id": 266, "agent_role": "external", "agent_name": "antigravity:sess-mac", "mode": "external", "device": "Evan MacBook", "session_is_external": true, "execution_target": "mac", "updated": 10000, "reviewed_at": 10000},
+            {"id": 6002, "title": "Checklist working step", "status": "working", "project": "hive", "agent_id": 266, "mode": "checklist", "device": "", "session_is_external": true, "updated": 11000}
+          ],
+          "now": 12000
+        }
+        """.utf8)
+        let extParsed = IdeStore.parseDashboardState(data: extStateJSON, prevTok: [:])
+        precondition(extParsed?.tasks?.count == 2 && extParsed?.tasks?[0].executionTarget == "mac" && extParsed?.tasks?[1].sessionIsExternal == true && extParsed?.tasks?[1].isExternalSession == true, "parseDashboardState must parse session_is_external and execution_target")
+        let extProjList = extParsed?.projects ?? [], extTaskList = extParsed?.tasks ?? []
+        let extSide = CalmRailModel.buildProjects(tasks: extTaskList, projects: extProjList, vmConnected: true).first { $0.slug == "hive" }
+        let extLead = CalmRailModel.buildProjectLead(slug: "hive", allTasks: extTaskList, projects: extProjList)
+        let extHdr = CalmRailModel.sessionRuntimeStatus(for: extLead.leadAgent?.representative, tasks: extLead.leadAgent?.tasks ?? [], project: extProjList.first, vmConnected: true)
+        precondition(extSide != nil && !extSide!.isCloud && !extHdr.isCloud && extHdr.location == "Mac" && extHdr.iconName == "laptopcomputer", "External Mac session with working checklist focus task must resolve to Mac/local on BOTH sidebar and header: side=\(String(describing: extSide?.isCloud)) hdr=\(extHdr)")
+        // Even if checklist task lacks session_is_external, sibling external task in the same session must still prevent false Cloud fallback on BOTH sidebar and header.
+        let ckNoFlag = TaskItem(id: 6003, title: "Checklist without flag", status: "working", project: "hive", need: "", updated: 12000, mode: "checklist", device: "", agentId: 266)
+        let extSib = TaskItem(id: 6004, title: "External sibling", status: "done", project: "hive", need: "", updated: 11000, mode: "external", device: "This Mac", agentId: 266, agentRole: "external")
+        let sideParity = CalmRailModel.buildProjects(tasks: [ckNoFlag, extSib], projects: extProjList, vmConnected: true).first { $0.slug == "hive" }
+        let leadParity = CalmRailModel.buildProjectLead(slug: "hive", allTasks: [ckNoFlag, extSib], projects: extProjList)
+        let hdrParity = CalmRailModel.sessionRuntimeStatus(for: leadParity.leadAgent?.representative, tasks: leadParity.leadAgent?.tasks ?? [], project: extProjList.first, vmConnected: true)
+        precondition(sideParity?.isCloud == false && hdrParity.isCloud == false && hdrParity.location == "Mac", "Sidebar and header must never disagree when focus task is checklist on an external Mac session: side=\(String(describing: sideParity?.isCloud)) hdr=\(hdrParity)")
+        let rtExpWin = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 6005, title: "Win", status: "working", project: "", need: "", updated: 1, executionTarget: "windows"), vmConnected: true)
+        let rtExpVm = CalmRailModel.sessionRuntimeStatus(for: TaskItem(id: 6006, title: "Transferred VM", status: "working", project: "hive", need: "", updated: 2, executionTarget: "vm"), tasks: [extSib], vmConnected: false)
+        precondition(!rtExpWin.isCloud && rtExpWin.location == "Windows" && rtExpWin.iconName == "desktopcomputer" && rtExpVm.isCloud && rtExpVm.location == "Cloud" && rtExpVm.iconName == "cloud", "Explicit executionTarget must take precedence: \(rtExpWin) | \(rtExpVm)")
+        // #3711 Unified project naming across sidebar, breadcrumb, and header + raw path basename normalization
+        precondition(CalmRailModel.canonicalProjectSlug("/Users/you/hive", projects: []) == "hive" && CalmRailModel.projectLabel(for: "/Users/you/hive", projects: []) == "Hive", "Raw folder paths must normalize cleanly via basename fallback")
+        let namedDivergent = TaskItem(id: 6101, title: "Fix auth edge case", status: "working", project: "demo-app", need: "", updated: 13000, sessionTitle: "Divergent Session Name", agentId: 50)
+        let namedLead = CalmRailModel.buildProjectLead(slug: "demo-app", allTasks: [namedDivergent], projects: demoProj)
+        let namedSide = CalmRailModel.buildProjects(tasks: [namedDivergent], projects: demoProj).first { $0.slug == "demo-app" }
+        precondition(namedLead.label == "Demo App" && namedLead.leadAgent?.title == "Demo App" && namedSide?.label == "Demo App", "Named projects must display canonical project name consistently in sidebar, breadcrumb, and header")
+        // #3710 One-click markAllDoneTasksRead clears unread done dots optimistically per project
+        let mStore = IdeStore(defaults: defaults, startPolling: false)
+        mStore.now = 20_000
+        mStore.projects = [ProjectItem(slug: "demo-app", title: "Demo App", path: "/Users/you/demo-app", doneCount: 2, unreadDoneCount: 2)]
+        mStore.tasks = [
+            TaskItem(id: 6201, title: "Done 1", status: "done", project: "demo-app", need: "", updated: 15_000, reviewedAt: 0, unreadUpdates: 1),
+            TaskItem(id: 6202, title: "Done 2", status: "done", project: "demo-app", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 2),
+            TaskItem(id: 6203, title: "Other done", status: "done", project: "other-proj", need: "", updated: 16_000, reviewedAt: 0, unreadUpdates: 1),
+        ]
+        mStore.markAllDoneTasksRead(projectSlug: "demo-app", nowMs: 21_000)
+        precondition(!IdeStore.isPanelTaskUnread(mStore.tasks[0]) && !IdeStore.isPanelTaskUnread(mStore.tasks[1]) && IdeStore.isPanelTaskUnread(mStore.tasks[2]) && mStore.projects[0].unreadDoneCount == 0, "markAllDoneTasksRead must clear all unread done tasks for the target project only")
+        // #3675 Collapsible right-panel Files folder tree
+        let treeEntries = [
+            ProjectFileEntry(path: "README.md", size: 120),
+            ProjectFileEntry(path: "src/ui/App.swift", size: 800),
+            ProjectFileEntry(path: "src/core.swift", size: 400),
+            ProjectFileEntry(path: "docs/guide.md", size: 300),
+        ]
+        let fileTree = ProjectFileTreeBuilder.buildTree(from: treeEntries)
+        precondition(fileTree.count == 3 && fileTree[0].isFolder && fileTree[0].name == "docs" && fileTree[1].isFolder && fileTree[1].name == "src" && fileTree[1].fileCount == 2 && !fileTree[2].isFolder && fileTree[2].name == "README.md", "File tree must group nested folders and sort folders before files: \(fileTree.map(\.name))")
+        let collapsedRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: [], forceExpandAll: false)
+        let expandedSrcRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: ["src"], forceExpandAll: false)
+        let filteredAllRows = ProjectFileTreeBuilder.flatten(nodes: fileTree, expanded: [], forceExpandAll: true)
+        precondition(collapsedRows.count == 3 && expandedSrcRows.count == 5 && filteredAllRows.count == 7, "Folder tree flatten must respect expand/collapse and auto-expand matching branches when filtering: \(collapsedRows.count) / \(expandedSrcRows.count) / \(filteredAllRows.count)")
+        // #3670 Clean Logs view filtering (raw JSON, end_turn tails, duplicate system banners, checklist agent prose walls)
+        let noisyLog: [ChatEntry] = [
+            ChatEntry(id: 1, who: "owner", text: "Check the build"),
+            ChatEntry(id: 2, who: "hive", text: "Transferred session to Cloud"),
+            ChatEntry(id: 3, who: "hive", text: "Transferred session to Cloud"),
+            ChatEntry(id: 4, who: "worker", text: "{\"tool\":\"read_file\",\"arguments\":{\"path\":\"a.swift\"}}"),
+            ChatEntry(id: 5, who: "tool", text: "Edited App.swift", stepKind: "edit"),
+            ChatEntry(id: 6, who: "agent", text: "Long raw agent prose wall\n{\"done\":true,\"outcome\":\"ok\",\"reply\":\"done\"}"),
+            ChatEntry(id: 7, who: "done", text: "Build green\n{\"done\":true,\"outcome\":\"Build green\"}"),
+        ]
+        let cleanChecklistRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: false, isWaiting: false)
+        let rawEnabledRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: true, isWaiting: false)
+        precondition(cleanChecklistRows.count == 4 && rawEnabledRows.count == 5, "Logs view must drop raw JSON, dedup banners, and hide checklist raw agent prose walls unless toggled: \(cleanChecklistRows.count) / \(rawEnabledRows.count)")
+        if case .message(let lastDone) = cleanChecklistRows.last {
+            precondition(lastDone.text == "Build green", "Trailing end_turn JSON must be stripped from done messages: \(lastDone.text)")
+        } else { preconditionFailure("Expected cleaned done message at end of logs") }
         let _ = LazyCard { EmptyView() }
         let _ = Spinner()
-        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2676 untruncated Life Coach messages & proactive coach reply path, #2874 Structured Multi-Field Review, #2878 Calm Rail v5, #2880 fast-typing burst coalescing, #2883 per-task inline decision isolation, #2884 append-only outcome revision switcher + never-override-while-viewing, #3462/#3473-#3478 Right Panel + File Auto-Linking + Projects/Sessions + Machine Browser, #3596 Perf & Virtualization, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, Life Coach instant-load cache, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
+        print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2874 Structured Multi-Field Review, #2878 Calm Rail v5, #2880 fast-typing burst coalescing, #2883 per-task inline decision isolation, #2884 append-only outcome revision switcher + never-override-while-viewing, #3462/#3473-#3478 Right Panel + File Auto-Linking + Projects/Sessions + Machine Browser, #3596 Perf & Virtualization, #3670 Clean Logs Filtering, #3672 Live Transfer Progress, #3675 Collapsible File Tree, #3710 Mark All Read, #3711 Unified Project Naming, #3717/#3718 Life Coach Removal, #3741 Sidebar/Header Runtime Parity, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
     }
 }
 SWIFT
@@ -1149,7 +1184,7 @@ grep -q 'Index My Life' automation/desktop/mac/Pages.swift && grep -q 'Start ind
 ! grep -q '\.scrollPosition(' automation/desktop/mac/Chat.swift || { echo "FAIL: ChatView must not use .scrollPosition(anchor: .top) which causes scroll bounce on macOS 15+" >&2; exit 1; }
 ! grep -q 'loadHTMLString(' automation/desktop/mac/Workspace.swift || { echo "FAIL: TaskDashboard must serve HTML via WKURLSchemeHandler (__doc/) instead of loadHTMLString which hangs >2MB on macOS WebKit" >&2; exit 1; }
 ! awk '/struct SubagentHistoryBody:/,/struct SubagentHistorySheet:/' automation/desktop/mac/Workspace.swift | grep -q 'LazyVStack' || { echo "FAIL: SubagentHistoryBody must use eager VStack (never LazyVStack + scrollTo which renders blank on macOS SwiftUI)" >&2; exit 1; }
-grep -q 'TaskDashboard.cachedHTML(' automation/desktop/mac/Workspace.swift && grep -q 'TaskDashboard.storeCachedHTML(' automation/desktop/mac/Workspace.swift && grep -q 'coordinator.cancel()' automation/desktop/mac/Workspace.swift && ! grep -q 'id != 0, isFirst, let cached' automation/desktop/mac/Workspace.swift && ! grep -q 'if id != 0 { TaskDashboard.htmlCache.setObject' automation/desktop/mac/Workspace.swift && ! grep -q 'id == 0 ? 1200' automation/desktop/mac/Workspace.swift || { echo "FAIL: Life Coach (id == 0) must use TaskDashboard.htmlCache with 400ms cold reveal fallback and clean dismantle cancellation" >&2; exit 1; }
+grep -q 'TaskDashboard.cachedHTML(' automation/desktop/mac/Workspace.swift && grep -q 'TaskDashboard.storeCachedHTML(' automation/desktop/mac/Workspace.swift && grep -q 'coordinator.cancel()' automation/desktop/mac/Workspace.swift || { echo "FAIL: TaskDashboard HTML cache or clean dismantle cancellation guard failed" >&2; exit 1; }
 ! grep -q 'tabButton("Rules"' automation/desktop/mac/HiveIDE.swift || { echo "FAIL: TopBar must not duplicate top-level Rules tab alongside Knowledge Base" >&2; exit 1; }
 grep -q 'Text("⌘E")' automation/desktop/mac/Chat.swift && grep -q 'class QuoteFloatingPanel' automation/desktop/mac/Chat.swift && ! grep -rnE '\.keyboardShortcut\("[^"]+",\s*modifiers:\s*\[\]\)' automation/desktop/mac/*.swift && grep -q 'Text("⌘L")' automation/desktop/mac/TaskOutcomes.swift && grep -q '\.keyboardShortcut("l", modifiers: \.command)' automation/desktop/mac/TaskOutcomes.swift && ! grep -q 'Text("⌘R")' automation/desktop/mac/TaskOutcomes.swift && grep -q 'associatedTask: item' automation/desktop/mac/TaskDetailOverlay.swift || { echo "FAIL: Mac shortcuts (⌘E Quote, ⌘L Listen, zero bare shortcuts) or task-composer auto-association (#3361) guard failed" >&2; exit 1; }
 grep -q 'unreadCount + activeCount' automation/desktop/mac/Workspace.swift && grep -q 'markPanelTaskReadImmediately' automation/desktop/mac/CalmRailV5.swift || { echo "FAIL: Tasks tab badge or instant-read lock missing" >&2; exit 1; }
@@ -1161,11 +1196,11 @@ grep -q 'Draft saved' automation/desktop/mac/Composer.swift && grep -q 'flushAll
 grep -q 'exportHiveSetup' automation/desktop/mac/Pages.swift && grep -q 'handoffSession' automation/desktop/mac/CalmRailV5.swift || { echo "FAIL: Setup Export/Import and Mac/VM handoff controls must be wired in Mac UI" >&2; exit 1; }
 grep -q 'seg("Your Apps"' automation/desktop/mac/Pages.swift && ! grep -q 'Button("Tweak with Agent")' automation/desktop/mac/Pages.swift && ! grep -q 'seg("Meta Extensions"' automation/desktop/mac/Pages.swift || { echo "FAIL: AppsPage must unify into Your Apps + Discover without first-layer Tweak with Agent or Meta Extensions tabs" >&2; exit 1; }
 grep -q 'pendingAttachments: \[PendingAttachmentItem\]' automation/desktop/mac/Composer.swift && grep -q 'resolve-event' automation/desktop/mac/RuntimeSync.swift || { echo "FAIL: Multi-image FIFO attachment queue and generalized approval resolve-event must be wired in Mac app" >&2; exit 1; }
-! grep -q 'Text("← Hive")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'readUnreadAloud()' automation/desktop/mac/Workspace.swift && grep -q 'coachPendingQuote' automation/desktop/mac/Pages.swift && grep -q 'coachPendingQuote' automation/desktop/mac/IdeStoreActions.swift || { echo "FAIL: Single back-arrow nav, single Listen button, or Coach inline quote wiring missing in Mac app" >&2; exit 1; }
+! grep -q 'Text("← Hive")' automation/desktop/mac/HiveIDE.swift && ! grep -q 'readUnreadAloud()' automation/desktop/mac/Workspace.swift || { echo "FAIL: Single back-arrow nav, single Listen button, missing in Mac app" >&2; exit 1; }
 grep -q 'class MacTtsPlaybackDelegate' automation/desktop/mac/RuntimeSync.swift && grep -q 'stopReadAloud()' automation/desktop/mac/CalmRailV5.swift && grep -q 'Read aloud voice (Kokoro TTS)' automation/desktop/mac/Pages.swift && grep -q 'pendingTtsDownload' automation/desktop/mac/HiveIDE.swift && grep -q 'queueSubmit' automation/desktop/mac/Composer.swift && grep -q 'queuedMessages' automation/desktop/mac/IdeStore.swift && grep -q 'Reconnect to Cloud VM' automation/desktop/mac/HiveIDE.swift && grep -q 'retryConnection()' automation/desktop/mac/HiveIDE.swift && grep -q 'Reconnect to Cloud VM' automation/desktop/windows/HiveIDE.Pages.cs && grep -q 'if item.status != "dropped"' automation/desktop/mac/CalmRailV5.swift && ! grep -q 'Keep unread' automation/desktop/mac/TaskOutcomes.swift && grep -q 'Mark unread' automation/desktop/mac/TaskOutcomes.swift && grep -q 'inferredProvider' automation/desktop/mac/Composer.swift && grep -q '"waiting_on"' automation/desktop/mac/IdeStore.swift || { echo "FAIL: Mac UI/TTS/retire/provider/waiting_on/instant-read guards missing" >&2; exit 1; }
 ! grep -q 'ForEach(s\.approvals)' automation/desktop/mac/Pages.swift && ! grep -q 'struct WorkspaceDecision:' automation/desktop/mac/Workspace.swift && grep -q 'of \\(items.count) approvals' automation/desktop/mac/ApprovalsHUD.swift || { echo "FAIL: Mac must render approvals only in floating ApprovalHUD (never duplicated on Home or dead WorkspaceDecision)" >&2; exit 1; }
 ! grep -q 'Text("Live App")' automation/desktop/mac/TaskOutcomes.swift && ! grep -q 'Live App' automation/desktop/mac/CalmRailV5.swift && ! grep -q 'Live App' automation/desktop/mac/TaskDetailOverlay.swift && ! grep -q 'OverflowMenuButton' automation/desktop/mac/CalmRailV5.swift && ! grep -q 'Open Folder' automation/desktop/mac/CalmRailV5.swift && ! grep -q 'Tasks (\\(sessTasks.count))' automation/desktop/mac/CalmRailV5.swift && grep -q 'case .agent(' automation/desktop/mac/CalmRailV5.swift && grep -q 'sessionLevel: true' automation/desktop/mac/CalmRailV5.swift && grep -q 'CalmRailRightPanel' automation/desktop/mac/CalmRailV5.swift && grep -q 'SubagentHistoryBody' automation/desktop/mac/CalmRailRightPanel.swift && grep -q 'ProjectBrowserPanel' automation/desktop/mac/ProjectBrowserPanel.swift && grep -q 'New Session' automation/desktop/mac/CalmRailV5.swift && grep -q 'Projects (' automation/desktop/mac/CalmRailV5.swift && grep -q 'Sessions (' automation/desktop/mac/CalmRailV5.swift && grep -q '\.contextMenu' automation/desktop/mac/CalmRailV5.swift && grep -q 'sessionComposerTask' automation/desktop/mac/CalmRailV5.swift && grep -q 'taskRowDotColor' automation/desktop/mac/CalmRailV5.swift && grep -q 'shouldAutoMarkReadOnLeave' automation/desktop/mac/CalmRailV5.swift && grep -q 't.status != "working", t.pendingInboxCount > 0' automation/desktop/mac/Composer.swift && grep -q 'FileViewerPanel.shared.open' automation/desktop/mac/IdeStoreActions.swift && grep -q 'final class FileViewerPanel' automation/desktop/mac/FileViewer.swift && grep -q 'url.path.hasPrefix("/api/files/")' automation/desktop/mac/Workspace.swift || { echo "FAIL: Mac Project->Agent->Task hierarchy, Right Panel, removed Live App/Open Folder/OverflowMenu, New Session, Projects|Sessions toggle, contextMenu, or /api/files/ iframe support guard failed" >&2; exit 1; }
-[ ! -f automation/desktop/mac/FocusViews.swift ] && [ ! -f product-design/web/focus.js ] && ! grep -qE 'Classic layout|Switch to Classic|FocusLayoutToggle|FocusHomeView|CalmRailLayoutSettingRow|hive\.ui\.calmRailV5|hive\.focusLayout|toggleCalmRailV5|layout-toggle' automation/desktop/mac/*.swift product-design/web/index.html product-design/web/panels.js product-design/web/calm-rail-v5.js && grep -q 'hasUnreadCoachReply' automation/desktop/mac/CalmRailV5.swift && grep -q 'coach_open_logs' automation/desktop/mac/IdeStoreActions.swift && grep -q 'lp-reply-host' product-design/web/planner.html || { echo "FAIL: Single unified interface guard (R462 — zero Classic/Focus toggles) or Life Coach reply surface guard failed" >&2; exit 1; }
+[ ! -f automation/desktop/mac/FocusViews.swift ] && [ ! -f product-design/web/focus.js ] && ! grep -qE 'Classic layout|Switch to Classic|FocusLayoutToggle|FocusHomeView|CalmRailLayoutSettingRow|hive\.ui\.calmRailV5|hive\.focusLayout|toggleCalmRailV5|layout-toggle' automation/desktop/mac/*.swift product-design/web/index.html product-design/web/panels.js product-design/web/calm-rail-v5.js || { echo "FAIL: Single unified interface guard (R462 — zero Classic/Focus toggles) guard failed" >&2; exit 1; }
 grep -q 'rendersDecisionInline' automation/desktop/mac/Composer.swift && grep -q 'ComposerDecisionCard(task: dec, selection: \$s.selectedClarifyOption, inline: true)' automation/desktop/mac/TaskOutcomes.swift && grep -q 'ComposerDecisionCard(task: dec, selection: \$s.selectedClarifyOption, inline: true)' automation/desktop/mac/Workspace.swift && grep -q 'scrollProxy.scrollTo("inline-decision"' automation/desktop/mac/TaskOutcomes.swift && grep -q 'Self.inlineDecision(for: item' automation/desktop/mac/TaskOutcomes.swift || { echo "FAIL: Inline scroll-integrated decision card or per-task outcome isolation guard failed" >&2; exit 1; }
 ! grep -qE '"(sparkles|wand\.and\.stars)"' automation/desktop/mac/*.swift automation/phone/ios/ui/App.swift || { echo "FAIL: Mac/iOS UI must use literal SF Symbols, never sparkles or wand.and.stars (R445)" >&2; exit 1; }
 ! grep -qE '(active|on|selected) \? \.semibold : \.(medium|regular)' automation/desktop/mac/DesignSystem.swift || { echo "FAIL: Selectable tabs, pills, and rows must keep constant font weight on selection (R446)" >&2; exit 1; }
@@ -1173,9 +1208,15 @@ grep -q 'rendersDecisionInline' automation/desktop/mac/Composer.swift && grep -q
 grep -q 'resolveDisplayedRevision' automation/desktop/mac/TaskOutcomes.swift && grep -q 'New update available' automation/desktop/mac/TaskOutcomes.swift && grep -q 'View latest' automation/desktop/mac/TaskOutcomes.swift && grep -q 'outcome/view?rev=' automation/desktop/mac/TaskOutcomes.swift && ! grep -qE 'isOn \? \.semibold : \.(medium|regular)' automation/desktop/mac/TaskOutcomes.swift || { echo "FAIL: #2884 outcome revision switcher or constant-weight pill guard failed" >&2; exit 1; }
 grep -q 'CalmRailV5RootView' automation/desktop/mac/HiveIDE.swift && grep -q 'buildProjectAgents' automation/desktop/mac/CalmRailV5.swift && grep -q 'stableSessionTitle' automation/desktop/mac/CalmRailV5.swift && grep -q 'Transfer to Hive' automation/desktop/mac/CalmRailV5.swift && ! grep -q 'Resume in External' automation/desktop/mac/CalmRailV5.swift && grep -q 'sessionRuntimeStatus' automation/desktop/mac/CalmRailV5.swift && grep -q '/api/sessions/' automation/desktop/mac/CalmRailV5.swift && grep -q 'StructuredReviewCard' automation/desktop/mac/TaskOutcomes.swift && grep -q 'Approve defaults' automation/desktop/mac/StructuredReview.swift && grep -q 'Submit choices' automation/desktop/mac/StructuredReview.swift && grep -q '/api/tasks/' automation/desktop/mac/StructuredReview.swift && grep -q 'ImageLightboxMath' automation/desktop/mac/ImageLightbox.swift && grep -q 'RichOutcomeView(markdown: e.text' automation/desktop/mac/Chat.swift && ! grep -q '·' automation/desktop/mac/CalmRailV5.swift && ! grep -q '·' automation/desktop/mac/CalmRailRightPanel.swift && ! grep -q '·' automation/desktop/mac/ProjectBrowserPanel.swift && ! grep -q '·' automation/desktop/mac/StructuredReview.swift && ! grep -q '·' automation/desktop/mac/ImageLightbox.swift && ! grep -qE 'repeatForever|scaleEffect|(active|on|selected|isOn) \? \.semibold : \.(medium|regular)' automation/desktop/mac/CalmRailV5.swift automation/desktop/mac/CalmRailRightPanel.swift automation/desktop/mac/ProjectBrowserPanel.swift automation/desktop/mac/StructuredReview.swift automation/desktop/mac/ImageLightbox.swift || { echo "FAIL: Unified Calm Rail, ImageLightbox, or Structured Review deslop/wiring guard failed" >&2; exit 1; }
 grep -q 'struct LazyCard' automation/desktop/mac/DesignSystem.swift && grep -q 'CAShapeLayer' automation/desktop/mac/DesignSystem.swift && ! grep -q 'NSProgressIndicator' automation/desktop/mac/DesignSystem.swift && grep -q 'taskVisibleLimit' automation/desktop/mac/CalmRailV5.swift && grep -q 'LazyCard' automation/desktop/mac/CalmRailV5.swift && grep -q 'LazyVStack' automation/desktop/mac/CalmRailV5.swift && grep -q 'parseDashboardState' automation/desktop/mac/IdeStore.swift && ! awk '/var leftRail:/,/func sidebarSegment/' automation/desktop/mac/CalmRailV5.swift | grep -q 'buildProjectLead' || { echo "FAIL: #3596 Perf & Virtualization guards (LazyCard, CAShapeLayer spinner, taskVisibleLimit, LazyVStack, background parseDashboardState, zero sidebar buildProjectLead) failed" >&2; exit 1; }
+grep -q 'session_is_external' automation/desktop/mac/IdeStoreParse.swift && grep -q 'execution_target' automation/desktop/mac/IdeStoreParse.swift && grep -q 'tasks: repPool' automation/desktop/mac/CalmRailLead.swift && grep -q 'markAllDoneTasksRead' automation/desktop/mac/IdeStoreActions.swift && grep -q '/api/tasks/mark-all-read' automation/desktop/mac/IdeStoreActions.swift && grep -q 'Mark all read' automation/desktop/mac/CalmRailV5.swift && grep -q 'ProjectFileTreeBuilder' automation/desktop/mac/CalmRailRightPanel.swift && grep -q 'transferStageText' automation/desktop/mac/CalmRailV5.swift && grep -q 'Transferring to Cloud…' automation/desktop/mac/CalmRailV5.swift && grep -q 'visibleRows(' automation/desktop/mac/Chat.swift && grep -q 'Text("Your tasks")' automation/desktop/mac/CalmRailPages.swift && grep -q 'Read aloud voice (Kokoro TTS)' automation/desktop/mac/Pages.swift || { echo "FAIL: #3670/#3672/#3675/#3710/#3711/#3717/#3741 static guards failed" >&2; exit 1; }
 if [ "$(uname -s)" = "Darwin" ]; then
     swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
     "$testdir/chat-tests"
 else
     echo "PASS: static Mac HiveIDE guards (skipped Darwin-only swiftc harness on $(uname -s))"
+fi
+
+if grep -rn -iE 'lifePlanner|LifePlanner|CoachPage|LifeCoach|Life Coach|life-coach|coachTab|coach_turn|life_os|life_planner|stageInLifeCoach|Stage in Life Coach|coach_workspace|CoachNextHUD|/api/life/' automation/desktop/mac/*.swift; then
+  echo "FAIL: Life Coach references remain in Mac desktop source" >&2
+  exit 1
 fi

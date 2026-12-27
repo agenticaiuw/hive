@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/verify-rules.mjs --hook pre-tool"
+            "command": "node .hive/verify-rules.mjs --hook pre-tool"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/verify-rules.mjs --hook stop"
+            "command": "node .hive/verify-rules.mjs --hook stop"
           }
         ]
       }

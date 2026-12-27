@@ -47,17 +47,46 @@ export function stableSessionTitle(tasks = []) {
   return 'Agent session';
 }
 
+const normFsPath = s => String(s || '').trim().replace(/^folder:/i, '').replace(/\\/g, '/').replace(/\/+$/, '');
+const isPathLike = s => /^(?:\/|~\/|[a-zA-Z]:\/)/.test(s) || s.includes('/');
+
 export function canonicalProjectSlug(raw, projects = []) {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
-  const low = trimmed.toLowerCase(), normPath = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
-  for (const p of projects || []) {
+  const low = trimmed.toLowerCase(), normPath = normFsPath(trimmed), normLow = normPath.toLowerCase(), list = projects || [];
+  for (const p of list) {
     const slug = String(p?.slug || '').trim(); if (!slug) continue;
     if (slug.toLowerCase() === low) return slug;
     const nm = String(p?.name || p?.title || '').trim();
     if (nm && nm.toLowerCase() === low) return slug;
-    const pp = String(p?.path || '').trim().replace(/\/+$/, '');
-    if (pp && pp.toLowerCase() === normPath.toLowerCase()) return slug;
+    for (const cand of [p?.path, p?.vm_path, p?.vmPath]) {
+      const pp = normFsPath(cand);
+      if (pp && pp.toLowerCase() === normLow) return slug;
+    }
+  }
+  if (isPathLike(normPath)) {
+    let bestSub = null, bestLen = 0;
+    for (const p of list) {
+      const slug = String(p?.slug || '').trim(); if (!slug) continue;
+      for (const cand of [p?.path, p?.vm_path, p?.vmPath]) {
+        const pp = normFsPath(cand).toLowerCase();
+        if (pp && normLow.startsWith(`${pp}/`) && pp.length > bestLen) { bestSub = slug; bestLen = pp.length; }
+      }
+    }
+    if (bestSub) return bestSub;
+    const base = normPath.split('/').filter(Boolean).pop()?.toLowerCase() || '';
+    if (base) {
+      const baseSlug = base.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      const matches = [];
+      for (const p of list) {
+        const slug = String(p?.slug || '').trim();
+        const hasFolder = Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
+        if (!slug || !hasFolder) continue;
+        const pBases = [p?.path, p?.vm_path, p?.vmPath].map(x => normFsPath(x).split('/').filter(Boolean).pop()?.toLowerCase()).filter(Boolean);
+        if (slug.toLowerCase() === base || slug.toLowerCase() === baseSlug || pBases.includes(base)) matches.push(slug);
+      }
+      if (matches.length === 1) return matches[0];
+    }
   }
   return trimmed;
 }
@@ -67,10 +96,19 @@ export const ACTIVE_AGENT_STATUSES = new Set(['working', 'open', 'queued']);
 
 export function deriveProjects(state) {
   const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
-  const hasFolderOf = p => Boolean(p?.has_folder || String(p?.path || '').trim() || String(p?.vm_path || '').trim());
+  const hasFolderOf = p => Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
   const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
-  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: p?.name || p?.title || prettySlug(sl), path: p?.path || '', vmPath: p?.vm_path || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
-  for (const p of reg) if (String(p?.slug || '').trim()) ensure(String(p.slug).trim(), p);
+  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: p?.name || p?.title || prettySlug(sl), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
+  const namedReg = reg.filter(p => { const s = String(p?.slug || '').trim(); return s && !isPathLike(normFsPath(s)); });
+  for (const p of reg) {
+    const rawSlug = String(p?.slug || '').trim();
+    if (!rawSlug) continue;
+    const sl = isPathLike(normFsPath(rawSlug)) ? canonicalProjectSlug(rawSlug, namedReg) : rawSlug;
+    const g = ensure(sl, meta.get(sl.toLowerCase()) || p);
+    if (!g.path && p?.path) g.path = p.path;
+    if (!g.vmPath && (p?.vm_path || p?.vmPath)) g.vmPath = p.vm_path || p.vmPath;
+    if (hasFolderOf(p)) g.hasFolder = true;
+  }
   for (const t of state?.tasks || []) {
     if (!t || t.status === 'dropped' || isSub(t, reg) || (isBg(t) && t.status !== 'needs')) continue;
     const sl = canonicalProjectSlug(t.project, reg), g = ensure(sl, meta.get(sl.toLowerCase()));
@@ -253,7 +291,16 @@ export function deriveViews(state) {
   return out.length ? out : [{ id: 'notes', label: 'Knowledge Base', kinds: ['note'], items: [] }];
 }
 
-export const sessionTransferMeta = t => { if (!(Number(t?.id) > 0)) return null; const ext = t.agent_role === 'external' || t.mode === 'external'; return ext ? { id: +t.id, agentId: +t.agent_id || 0, isExternal: true, target: 'hive', label: 'Transfer to Hive' } : null; };
+const isExtTask = t => Boolean(t && (t.session_is_external === true || t.agent_role === 'external' || t.mode === 'external'));
+const normExecTarget = t => {
+  const et = String(t?.execution_target || '').trim().toLowerCase();
+  return (et === 'mac' || et === 'windows' || et === 'vm') ? et : '';
+};
+export const sessionTransferMeta = t => {
+  if (!(Number(t?.id) > 0)) return null;
+  if (normExecTarget(t) === 'vm') return null;
+  return isExtTask(t) ? { id: +t.id, agentId: +t.agent_id || 0, isExternal: true, target: 'hive', label: 'Transfer to Hive' } : null;
+};
 const parseTaskNodes = raw => {
   if (Array.isArray(raw)) return raw.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
   if (typeof raw === 'string' && raw.trim()) {
@@ -267,7 +314,11 @@ export function sessionRuntimeStatus(rep, tasks = [], opts = {}) {
   const all = rep ? (list.some(t => Number(t.id) === Number(rep.id)) ? list : [rep, ...list]) : list;
   const rawDev = String(all.map(t => String(t?.device || '').trim()).find(Boolean) || '').trim();
   const low = rawDev.toLowerCase();
-  const isExt = Boolean(rep ? (rep.agent_role === 'external' || rep.mode === 'external') : all.some(t => t.agent_role === 'external' || t.mode === 'external'));
+  const isActive = t => Boolean(t && (t.status === 'working' || t.status === 'needs' || t.status === 'open' || t.status === 'queued' || t.status === 'waiting_on'));
+  const activeList = [rep, ...all].filter((t, i, a) => isActive(t) && a.indexOf(t) === i);
+  const explicitTarget = activeList.map(normExecTarget).find(Boolean) || normExecTarget(rep) || all.map(normExecTarget).find(Boolean) || '';
+  const activeTargetsVm = activeList.some(t => normExecTarget(t) === 'vm');
+  const isExt = !activeTargetsVm && Boolean(isExtTask(rep) || all.some(isExtTask));
   const taskNodes = [...new Set(all.flatMap(t => parseTaskNodes(t?.nodes)))];
   const projNodes = parseTaskNodes(opts?.defaultNodes ?? opts?.project?.default_nodes ?? opts?.project?.defaultNodes);
   const vmConnected = Boolean(opts?.vmConnected), activeSubsCount = Number(opts?.activeSubsCount || 0);
@@ -278,8 +329,14 @@ export function sessionRuntimeStatus(rep, tasks = [], opts = {}) {
     if (ns.includes('windows')) { location = 'Windows'; return true; }
     return false;
   };
-  if (isExt) {
-    isCloud = false;
+  if (explicitTarget === 'mac') {
+    isCloud = false; icon = 'device'; location = 'Mac';
+  } else if (explicitTarget === 'windows') {
+    isCloud = false; icon = 'device'; location = 'Windows';
+  } else if (explicitTarget === 'vm') {
+    isCloud = true; icon = 'cloud'; location = 'Cloud';
+  } else if (isExt) {
+    isCloud = false; icon = 'device';
     location = (low.includes('mac') || low.includes('imac')) ? 'Mac' : (low.includes('win') || low.includes('this pc')) ? 'Windows' : (low.includes('phone') || low.includes('iphone') || low.includes('android') || low.includes('mobile')) ? 'Mobile' : 'Local';
   } else if (low.includes('cloud') || low === 'vm' || low.startsWith('vm ')) {
     isCloud = true; icon = 'cloud';

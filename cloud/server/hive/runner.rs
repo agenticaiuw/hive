@@ -1277,10 +1277,17 @@ impl Hive {
         });
         if !superseded {
             if let Some(e) = &turn_err {
-                self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
+                if !e.trim().eq_ignore_ascii_case("interrupted") {
+                    self.log(agent, tid, 0, "hive", &format!("Turn failed: {e}"));
+                }
             }
         }
-        self.after_turn(agent, tid, if superseded { "interrupted" } else { "completed" }, turn_err.as_deref());
+        let eff_status = if superseded || turn_err.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case("interrupted")) {
+            "interrupted"
+        } else {
+            "completed"
+        };
+        self.after_turn(agent, tid, eff_status, turn_err.as_deref());
         Ok(())
     }
 

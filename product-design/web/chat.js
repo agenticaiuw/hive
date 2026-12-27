@@ -1,14 +1,20 @@
 // Shared web/mobile/extension attachment composer. Keep drafts until sending succeeds.
 export const MAX_ATTACHMENT = 25 * 1024 * 1024;
+const isEndTurnObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v) && (typeof v.done === 'boolean' || v.tool === 'end_turn' || v.name === 'end_turn'));
 export function stripTrailingEndTurn(raw) {
-  const s = String(raw || '').trim();
-  if (!s.endsWith('}')) return s;
-  for (let i = s.lastIndexOf('{'); i >= 0; i = i ? s.lastIndexOf('{', i - 1) : -1) {
-    const tail = s.slice(i);
-    if (!tail.includes('"done"')) continue;
-    try { const v = JSON.parse(tail); if (v && typeof v.done === 'boolean') return s.slice(0, i).trim(); } catch {}
+  let s = String(raw || '').trim();
+  for (;;) {
+    const fenced = s.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```$/i);
+    if (fenced) { try { if (isEndTurnObj(JSON.parse(fenced[1]))) { s = s.slice(0, fenced.index).trim(); continue; } } catch {} }
+    if (!s.endsWith('}')) return s;
+    let stripped = false;
+    for (let i = s.lastIndexOf('{'); i >= 0; i = i ? s.lastIndexOf('{', i - 1) : -1) {
+      const tail = s.slice(i);
+      if (!tail.includes('"done"') && !tail.includes('"end_turn"')) continue;
+      try { if (isEndTurnObj(JSON.parse(tail))) { s = s.slice(0, i).trim(); stripped = true; break; } } catch {}
+    }
+    if (!stripped) return s;
   }
-  return s;
 }
 function markStaleRunning(task, logs) {
   const working = task?.status === 'working';
@@ -77,25 +83,20 @@ export function voiceWav(blocks, rate) {
 }
 export function attachments({ root, picker, list, upload, changed = () => {}, error, onPreview }) {
   const buckets = new Map();
-  let curKey = 'default';
-  let items = [];
+  let curKey = 'default', items = [];
   buckets.set(curKey, items);
   const render = () => {
     let imgIdx = 0;
     list.replaceChildren(...items.map(item => {
-      const isImg = Boolean(item.preview);
-      const row = document.createElement('span'); row.className = isImg ? 'attachment attachment-img' : 'attachment';
-      if (isImg) {
+      const row = document.createElement('span'); row.className = item.preview ? 'attachment attachment-img' : 'attachment';
+      if (item.preview) {
         imgIdx += 1;
-        const label = `Image ${imgIdx}`;
-        const open = document.createElement('button');
+        const label = `Image ${imgIdx}`, open = document.createElement('button');
         open.type = 'button'; open.className = 'att-open'; open.textContent = label;
         open.title = `${label} — ${item.file.name || 'Photo'} (Click to view)`;
         if (onPreview) open.onclick = () => onPreview(item.preview, item.file.name || 'Photo');
         row.append(open);
-      } else {
-        row.append(document.createTextNode(item.file.name));
-      }
+      } else row.append(document.createTextNode(item.file.name));
       const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'att-x'; remove.textContent = '×'; remove.ariaLabel = `Remove ${item.file.name}`;
       remove.onclick = e => { e?.stopPropagation?.(); items = items.filter(x => x !== item); buckets.set(curKey, items); if (item.preview) URL.revokeObjectURL(item.preview); render(); };
       row.append(remove); return row;
@@ -114,19 +115,10 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
   picker.onchange = () => { add(picker.files); picker.value = ''; };
   root.addEventListener('dragover', e => { if (Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
   root.addEventListener('drop', e => { if (e.dataTransfer?.files.length) { e.preventDefault(); add(e.dataTransfer.files); } });
-  root.addEventListener('paste', e => {
-    const cd = e.clipboardData;
-    const files = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean);
-    if (files.length) { e.preventDefault(); add(files); }
-  });
+  root.addEventListener('paste', e => { const cd = e.clipboardData, files = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean); if (files.length) { e.preventDefault(); add(files); } });
   return {
     get count() { return items.length; },
-    switchKey(key) {
-      curKey = String(key || 'default');
-      items = buckets.get(curKey) || [];
-      buckets.set(curKey, items);
-      render();
-    },
+    switchKey(key) { curKey = String(key || 'default'); items = buckets.get(curKey) || []; buckets.set(curKey, items); render(); },
     snapshot: () => [...items],
     async text(batch) {
       const paths = [];
@@ -139,13 +131,7 @@ export function attachments({ root, picker, list, upload, changed = () => {}, er
       }
       return paths.join('\n');
     },
-    clear(batch, key = curKey) {
-      const target = buckets.get(key) || [];
-      for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview);
-      const next = target.filter(x => !batch.includes(x));
-      buckets.set(key, next);
-      if (key === curKey) { items = next; render(); }
-    },
+    clear(batch, key = curKey) { const target = buckets.get(key) || []; for (const item of batch) if (item.preview) URL.revokeObjectURL(item.preview); const next = target.filter(x => !batch.includes(x)); buckets.set(key, next); if (key === curKey) { items = next; render(); } },
     restore(batch, key = curKey) { addTo(key, batch.map(x => x.file)); },
   };
 }
@@ -291,22 +277,14 @@ export const isNeedsError = task => task?.status === 'waiting_on' ? false : (tas
 
 export function reconcileLogDelivery(rows, deliveryState) {
   if (!Array.isArray(rows) || !deliveryState || typeof deliveryState !== 'object') return false;
-  const queuedFromAt = Number(deliveryState.queued_from_at || 0);
-  const deliveredThroughId = Number(deliveryState.delivered_through_id || 0);
-  const settled = String(deliveryState.settled_delivery || '');
-  const isExternal = settled.length > 0;
+  const queuedFromAt = Number(deliveryState.queued_from_at || 0), deliveredThroughId = Number(deliveryState.delivered_through_id || 0);
+  const settled = String(deliveryState.settled_delivery || ''), isExternal = settled.length > 0;
   let changed = false;
   for (const r of rows) {
     if (!r || r.who !== 'owner') continue;
-    const rowAt = Number(r.at || 0), rowId = Number(r.id || 0);
-    const stillQueued = queuedFromAt > 0 && rowAt >= Math.max(0, queuedFromAt - 500) && (isExternal || rowId > deliveredThroughId);
+    const stillQueued = queuedFromAt > 0 && Number(r.at || 0) >= Math.max(0, queuedFromAt - 500) && (isExternal || Number(r.id || 0) > deliveredThroughId);
     const want = stillQueued ? 'queued' : settled;
-    const cur = String(r.delivery || '');
-    if (cur !== want) {
-      if (want) r.delivery = want;
-      else delete r.delivery;
-      changed = true;
-    }
+    if (String(r.delivery || '') !== want) { if (want) r.delivery = want; else delete r.delivery; changed = true; }
   }
   return changed;
 }
@@ -486,10 +464,10 @@ export function normalizeMemoryFacts(mem) {
 }
 
 export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, query, openId, learnOpen, learnSteps, learnFocus, learnAi, addCredOpen, credQuery, health, managerOpen, managerSec, managerBusy, usageKey, usageCache, usageLoading, now, ago, scopeName, esc }) {
-  const facts = normalizeMemoryFacts(mem), q = String(query || '').trim().toLowerCase(), isCoach = ['coach', 'planner', 'life_os'].includes(tab);
+  const facts = normalizeMemoryFacts(mem), q = String(query || '').trim().toLowerCase();
   const learnCard = personalAuditCardHtml(learnOpen, learnSteps, learnFocus, esc, { ...(learnAi || {}), continuous: health?.index_life?.enabled ?? true });
   const backBar = `<div class="rules-bar" style="margin-bottom:10px"><button type="button" class="btn" onclick="setDataTab('kb_view')">← Back to Knowledge Base</button><span class="end" style="display:flex;gap:6px"><button type="button" class="btn" onclick="toggleLearn()">Index My Life</button></span></div>${learnCard}`;
-  const topBar = tab === 'kb_view' ? learnCard : (isCoach ? '' : backBar);
+  const topBar = tab === 'kb_view' ? learnCard : backBar;
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} / ${f.exposures} shown` : `${f.exposures} shown`;
@@ -521,7 +499,6 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
     return topBar + `<div class="label">Personal Knowledge Base</div><div class="rules-grid">${domCards}</div>` + (kindCards ? `<div class="label">Captured Data</div><div class="rules-grid">${kindCards}</div>` : '');
   }
   if (tab === 'kb_view') return topBar + `<iframe id="kb-frame" class="dash ready" src="/api/knowledge/view?tab=${encodeURIComponent(kbSubTab || 'overview')}" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
-  if (isCoach) return `<iframe id="life-frame" class="dash ready" src="/api/life/view?tab=plan" style="width:100%;height:calc(100vh - 96px);min-height:660px;border:0;border-radius:12px;background:var(--bg)"></iframe>`;
   if (tab === 'vault') return topBar + vaultSectionHtml(creds, addCredOpen, true, credQuery, esc);
   if (tab.startsWith('obj:')) {
     const kind = tab.slice(4), list = objects.filter(o => o.kind === kind);
@@ -1251,15 +1228,12 @@ export function stepInfo(r) {
 export function quoteMiddleEllipsis(raw, maxChars = 34) {
   const one = String(raw || '').replace(/\s+/g, ' ').trim();
   if (one.length <= maxChars || maxChars < 10) return one;
-  const headLen = Math.max(4, Math.floor((maxChars - 3) / 2) + 1);
-  const tailLen = Math.max(4, maxChars - 3 - headLen);
-  return `${one.slice(0, headLen).trimEnd()} … ${one.slice(-tailLen).trimStart()}`;
+  const h = Math.max(4, Math.floor((maxChars - 3) / 2) + 1), t = Math.max(4, maxChars - 3 - h);
+  return `${one.slice(0, h).trimEnd()} … ${one.slice(-t).trimStart()}`;
 }
-
 export function extractOwnerQuote(part) {
   const lines = String(part || '').split('\n');
-  if (!lines.length || !lines.every(l => l === '>' || l.startsWith('> '))) return null;
-  return lines.map(l => l.startsWith('> ') ? l.slice(2) : '').join('\n').trim();
+  return (lines.length && lines.every(l => l === '>' || l.startsWith('> '))) ? lines.map(l => l.startsWith('> ') ? l.slice(2) : '').join('\n').trim() : null;
 }
 
 const TRIG_MAP = { pre_tool: 'before edit', pretooluse: 'before edit', before_edit: 'before edit', on_prompt: 'on prompt', userpromptsubmit: 'on prompt', prompt: 'on prompt', before_commit: 'before commit', pre_commit: 'before commit', after_compact: 'after compact', precompact: 'after compact', session_start: 'session start', sessionstart: 'session start' };
@@ -1289,21 +1263,35 @@ export function taskProof(t, agents) {
   return { line: parts.join('  '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
 }
 
-export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSub = false } = {}) {
+const LOG_HIDDEN_WHO = new Set(['ui', 'view', 'view_html', 'view_state', 'dashboard', 'html', 'state', 'status', 'heartbeat', 'telemetry', 'debug', 'internal', 'tool_result', 'tool result', 'orchestrator input', 'session configuration', 'model input', 'monitor', 'context']);
+const LOG_SKIP_TOOLS = new Set(['end_turn', 'ui', 'set_view_state']);
+const isRawJsonBlob = raw => { const s = String(raw || '').trim(); if (!s || (s[0] !== '{' && s[0] !== '[')) return false; if (/^\{\s*"/.test(s)) return true; try { const v = JSON.parse(s); return Boolean(v && typeof v === 'object'); } catch { return false; } };
+const isInternalUiHtml = raw => /^(?:<!doctype\b|<html\b|<head\b|<body\b|<style\b|<script\b|<div\s+class="v5-|<aside\s+id="v5-)/i.test(String(raw || '').trim());
+const normLogKey = s => String(s || '').replace(/\s+/g, ' ').trim();
+export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSub = false, stepInfoFn = stepInfo } = {}) {
   const out = [], calls = new Map();
+  let lastNonOwnerNorm = '';
   for (const r of list || []) {
-    if (!r || hidden?.has(r.who) || !String(r.text || '').trim()) continue;
+    const who = String(r?.who || ''), rawTxt = String(r?.text || '').trim();
+    if (!r || hidden?.has(who) || (!rawSub && LOG_HIDDEN_WHO.has(who)) || !rawTxt) continue;
     let row = r;
-    if (!rawSub) {
-      const tx = r.who === 'agent' ? stripTrailingEndTurn(r.text) : r.text;
-      if (!String(tx || '').trim() || (['progress', 'agent', 'needs you', 'done'].includes(r.who) && tx.trim().startsWith('{') && !clean?.(tx))) continue;
-      row = r.who === 'agent' ? { ...r, text: tx } : r;
-      if (row.who === 'worker' && /^Task #\d+\b.*(?:blocker:|needs owner:)/.test(String(row.text || ''))) continue;
-      if (out.at(-1)?.text === row.text && row.who !== 'owner') continue;
+    const isStep = Boolean(steps?.has(who)), isStructured = who === 'image' || who === 'influence' || who === 'session input';
+    if (!rawSub && !isStep && !isStructured) {
+      const tx = who.startsWith('owner') ? rawTxt : stripTrailingEndTurn(rawTxt.replace(/<!--[\s\S]*?-->/g, '').trim());
+      if (!tx) continue;
+      if (!who.startsWith('owner')) {
+        if (isRawJsonBlob(tx) || isInternalUiHtml(tx) || (tx.startsWith('{') && clean && !clean(tx))) continue;
+        if (who === 'worker' && /^Task #\d+\b.*(?:blocker:|needs owner:)/.test(tx)) continue;
+        const norm = normLogKey(tx);
+        if (norm && (norm === lastNonOwnerNorm || normLogKey(out.at(-1)?.text) === norm)) continue;
+        lastNonOwnerNorm = norm;
+      } else lastNonOwnerNorm = '';
+      row = tx === r.text ? r : { ...r, text: tx };
     }
-    if (!steps?.has(row.who)) { out.push(repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row); continue; }
-    const st = stepInfo(row);
-    if (!rawSub && st.label.startsWith('{') && !clean?.(st.label)) continue;
+    if (!isStep) { out.push(repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row); continue; }
+    if (!rawSub && (who === 'tool-item' || who === 'tool') && rawTxt.startsWith('{')) { try { const v = JSON.parse(rawTxt); if (LOG_SKIP_TOOLS.has(String(v.tool || v.command || v.type || '').toLowerCase())) continue; } catch {} }
+    const st = stepInfoFn(row);
+    if (!rawSub && (!st.label || isRawJsonBlob(st.label) || (st.label.startsWith('{') && clean && !clean(st.label)))) continue;
     if (st.key && calls.has(st.key)) { Object.assign(calls.get(st.key), st); continue; }
     const step = { ...st }; if (st.key) calls.set(st.key, step);
     if (!out.at(-1)?.steps) out.push({ id: row.id || out.length + 1, steps: [] });
@@ -1350,34 +1338,22 @@ export function renderOwnerMessagePartsHtml(text, esc, opts = {}) {
 
 export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, delegateRoot = '#v5-root, #view' } = {}) {
   const lb = { zoom: 1, panX: 0, panY: 0, fitW: 0, fitH: 0, nativeZoom: 2, maxZoom: 6, dragging: false, moved: false, justDragged: false, startX: 0, startY: 0, basePanX: 0, basePanY: 0, pointers: new Map(), pinchDist: 0, pinchZoom: 1 };
-  const measure = () => {
-    if (!img) return;
-    const m = lightboxNativeZoom({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800 });
-    lb.fitW = img.offsetWidth > 0 ? img.offsetWidth : m.fitW;
-    lb.fitH = img.offsetHeight > 0 ? img.offsetHeight : m.fitH;
-    lb.nativeZoom = m.nativeZoom;
-    lb.maxZoom = m.maxZoom;
-  };
+  const vp = () => [globalThis.innerWidth || 1280, globalThis.innerHeight || 800];
+  const measure = () => { if (!img) return; const [vw, vh] = vp(), m = lightboxNativeZoom({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, viewportWidth: vw, viewportHeight: vh }); lb.fitW = img.offsetWidth > 0 ? img.offsetWidth : m.fitW; lb.fitH = img.offsetHeight > 0 ? img.offsetHeight : m.fitH; lb.nativeZoom = m.nativeZoom; lb.maxZoom = m.maxZoom; };
   const apply = (instant = false) => {
     if (!img) return;
-    const c = clampLightboxPan({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800 });
+    const [vw, vh] = vp(), c = clampLightboxPan({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh });
     lb.panX = c.panX; lb.panY = c.panY;
     if (lb.zoom <= 1.001) { lb.zoom = 1; lb.panX = 0; lb.panY = 0; }
-    img.classList.toggle('zoomed', lb.zoom > 1.01);
-    img.classList.toggle('dragging', lb.dragging);
-    img.classList.toggle('pinching', instant && !lb.dragging);
+    img.classList.toggle('zoomed', lb.zoom > 1.01); img.classList.toggle('dragging', lb.dragging); img.classList.toggle('pinching', instant && !lb.dragging);
     img.style.transform = `translate3d(${lb.panX.toFixed(2)}px,${lb.panY.toFixed(2)}px,0) scale(${lb.zoom.toFixed(4)})`;
     if (pctBtn) pctBtn.textContent = lb.zoom <= 1.01 ? 'Fit' : `${Math.round(lb.zoom * 100)}%`;
-    if (nativeBtn) {
-      const scaledDown = img.naturalWidth > 0 && lb.fitW > 0 && (img.naturalWidth / lb.fitW) > 1.05;
-      nativeBtn.textContent = scaledDown ? '1:1' : '2×';
-      nativeBtn.classList.toggle('on', lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08);
-    }
+    if (nativeBtn) { nativeBtn.textContent = (img.naturalWidth > 0 && lb.fitW > 0 && (img.naturalWidth / lb.fitW) > 1.05) ? '1:1' : '2×'; nativeBtn.classList.toggle('on', lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08); }
   };
   const reset = () => { lb.zoom = 1; lb.panX = 0; lb.panY = 0; lb.dragging = false; apply(false); };
-  const zoomTo = (nextZoom, cx = (globalThis.innerWidth || 1280) / 2, cy = (globalThis.innerHeight || 800) / 2, instant = false) => {
+  const zoomTo = (nextZoom, cx = vp()[0] / 2, cy = vp()[1] / 2, instant = false) => {
     if (!lb.fitW) measure();
-    const r = zoomLightboxAt({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nextZoom, cursorX: cx, cursorY: cy, centerX: (globalThis.innerWidth || 1280) / 2, centerY: (globalThis.innerHeight || 800) / 2, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: globalThis.innerWidth || 1280, viewportHeight: globalThis.innerHeight || 800, maxZoom: lb.maxZoom });
+    const [vw, vh] = vp(), r = zoomLightboxAt({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nextZoom, cursorX: cx, cursorY: cy, centerX: vw / 2, centerY: vh / 2, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh, maxZoom: lb.maxZoom });
     lb.zoom = r.zoom; lb.panX = r.panX; lb.panY = r.panY; apply(instant);
   };
   const open = (src, title = 'Photo') => {
@@ -1423,12 +1399,7 @@ export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn,
       else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomTo(lb.zoom / 1.35); }
       else if (e.key === '0') { e.preventDefault(); reset(); }
       else if (e.key === '1') { e.preventDefault(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); }
-      else if (lb.zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
-        e.preventDefault();
-        if (e.key === 'ArrowLeft') lb.panX += 80; else if (e.key === 'ArrowRight') lb.panX -= 80;
-        else if (e.key === 'ArrowUp') lb.panY += 80; else lb.panY -= 80;
-        apply(false);
-      }
+      else if (lb.zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); lb.panX += e.key === 'ArrowLeft' ? 80 : e.key === 'ArrowRight' ? -80 : 0; lb.panY += e.key === 'ArrowUp' ? 80 : e.key === 'ArrowDown' ? -80 : 0; apply(false); }
     }, true);
     if (typeof globalThis !== 'undefined') globalThis.__hiveLightboxState = () => ({ open: dlg.open, zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nativeZoom: lb.nativeZoom });
   }

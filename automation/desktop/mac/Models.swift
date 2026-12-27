@@ -153,7 +153,6 @@ struct TaskItem: Identifiable, Equatable {
     }
 
     var topic: String? {
-        if title.hasPrefix("Life Coach Lookup:") { return "Life Coach" }
         if title.hasPrefix("Index My Life (Incremental") { return "Index My Life" }
         return nil
     }
@@ -187,6 +186,7 @@ struct TaskItem: Identifiable, Equatable {
     var estimatedMins = 0; var startedAt: Int64 = 0; var completedAt: Int64 = 0
     var assignee = "agent"; var dueAt: Int64 = 0; var activeMins: Double = 0; var humanWaitMins: Double = 0; var timingPaused = false
     var clarifyId = 0; var clarifyFields: [ClarifyField] = []; var clarifySubmitLabel = ""
+    var sessionIsExternal = false; var executionTarget = ""
     var clarifyPrompt: ClarifyPrompt? {
         guard !clarifyFields.isEmpty || !clarifyOptions.isEmpty || !question.isEmpty else { return nil }
         return ClarifyPrompt(id: clarifyId, taskId: clarifyTaskId > 0 ? clarifyTaskId : id, question: question, why: why, options: clarifyOptions, fields: clarifyFields, submitLabel: clarifySubmitLabel)
@@ -223,7 +223,7 @@ struct TaskItem: Identifiable, Equatable {
         if !est.isEmpty && !actual.isEmpty { return "\(est) / \(actual)" }
         return !actual.isEmpty ? actual : est
     }
-    var isExternalSession: Bool { agentRole == "external" || mode == "external" }
+    var isExternalSession: Bool { agentRole == "external" || mode == "external" || sessionIsExternal }
     var canRetire: Bool { status != "dropped" }
     var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }
     var effectiveNeedsIsError: Bool {
@@ -275,7 +275,7 @@ struct TaskItem: Identifiable, Equatable {
         return mode == "direct" ? "Direct" : "Orchestrator"
     }
     var harness: String { ["Orchestrator", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
-    var showsRepliesInWorkspace: Bool { id > 0 && agentRole != "external" && mode != "external" && harness == "Hive" }
+    var showsRepliesInWorkspace: Bool { id > 0 && !isExternalSession && harness == "Hive" }
     // The conversation it belongs to: tasks sharing an agent (or an outside harness session) are one session.
     var sessionKey: String? {
         if agentRole == "external" && !agentName.isEmpty { return "x:\(agentName)" }
@@ -883,7 +883,7 @@ struct AppItem: Identifiable, Equatable {
     var tags: [String] { (kind == "interface" ? ["Interface"] : []) + engines }
 }
 struct HarnessItem: Identifiable, Equatable { let id, name: String; let installed, mcp, hooks: Bool }
-enum Page { case chat, agents, coach, rules, knowledge, apps, devices, accounts }
+enum Page { case chat, agents, rules, knowledge, apps, devices, accounts }
 struct BoardSession: Identifiable {
     let tasks: [TaskItem]
     let focus: TaskItem
@@ -933,72 +933,6 @@ struct VoiceSettings {
         if runOn != "vm", local { return .local }
         if runOn != "local", server, vmInstalled != false { return .vm }
         return nil
-    }
-}
-struct LifePlanItem: Identifiable, Equatable {
-    let id, kind, title, start, end, due, list, category, rationale, status, externalId: String
-    init(_ r: [String: Any]) {
-        let s = { (k: String) -> String in r[k] as? String ?? "" }
-        id = s("id"); kind = s("kind"); title = s("title"); start = s("start"); end = s("end")
-        due = s("due"); list = s("list"); category = s("category"); rationale = s("rationale")
-        status = s("status"); externalId = s("external_id")
-    }
-
-}
-struct CoachTurnEntry: Identifiable, Equatable {
-    var id: String { "\(at)-\(user.prefix(24))-\(coach.prefix(24))" }
-    let at: Int64
-    let user, coach: String
-    init(_ r: [String: Any]) {
-        at = (r["at"] as? NSNumber)?.int64Value ?? 0
-        user = r["user"] as? String ?? ""
-        coach = r["coach"] as? String ?? ""
-    }
-}
-struct LifePlannerState: Equatable {
-    let mode, lastError, planStatus, horizon, summary, lastReply: String
-    let intervalHours, queuedCount: Int
-    let lastRunAt, generatedAt, appliedAt, lastAt: Int64
-    let running: Bool
-    let items: [LifePlanItem]
-    let thread, pendingMessages: [CoachTurnEntry]
-    init(_ r: [String: Any] = [:]) {
-        mode = r["mode"] as? String ?? "propose"
-        intervalHours = (r["interval_hours"] as? NSNumber)?.intValue ?? 12
-        queuedCount = (r["queued_count"] as? NSNumber)?.intValue ?? 0
-        lastRunAt = (r["last_run_at"] as? NSNumber)?.int64Value ?? 0
-        lastError = r["last_error"] as? String ?? ""
-        running = r["running"] as? Bool ?? false
-        let p = r["plan"] as? [String: Any] ?? [:]
-        planStatus = p["status"] as? String ?? ""
-        horizon = p["horizon"] as? String ?? "day"
-        summary = p["summary"] as? String ?? ""
-        generatedAt = (p["generated_at"] as? NSNumber)?.int64Value ?? 0
-        appliedAt = (p["applied_at"] as? NSNumber)?.int64Value ?? 0
-        items = (p["items"] as? [[String: Any]] ?? []).map(LifePlanItem.init)
-        let c = r["coach"] as? [String: Any] ?? [:]
-        thread = (c["thread"] as? [[String: Any]] ?? []).map(CoachTurnEntry.init)
-        pendingMessages = (r["pending_messages"] as? [[String: Any]] ?? []).map(CoachTurnEntry.init)
-        let topReply = thread.first { !$0.coach.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let rawLast = c["last_reply"] as? String ?? ""
-        lastReply = rawLast.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (topReply?.coach ?? "") : rawLast
-        let rawAt = (c["last_at"] as? NSNumber)?.int64Value ?? 0
-        lastAt = rawAt > 0 ? rawAt : (topReply?.at ?? 0)
-    }
-    var pendingItems: [LifePlanItem] { items.filter { $0.status == "pending" } }
-    var appliedItems: [LifePlanItem] { items.filter { $0.status == "applied" && !$0.externalId.isEmpty } }
-}
-struct CoachNextPrompt: Equatable {
-    let id: Int
-    let completedTitle, goalNote, nextId, nextTitle: String
-    init?(_ r: [String: Any]?) {
-        guard let r, let c = r["completed_title"] as? String, !c.isEmpty else { return nil }
-        id = (r["id"] as? NSNumber)?.intValue ?? 0
-        completedTitle = c
-        goalNote = r["goal_note"] as? String ?? ""
-        let nb = r["next_block"] as? [String: Any]
-        nextId = nb?["id"] as? String ?? ""
-        nextTitle = nb?["title"] as? String ?? ""
     }
 }
 struct QuickTask: Identifiable { let id: Int; let title, status: String }

@@ -205,82 +205,6 @@ struct HomeComposer: View {
         return (heading, detail)
     }
 }
-struct CoachPage: View {
-    @ObservedObject var s: IdeStore
-    @State private var loading = true; @State private var failed = false; @State private var attempt = 0
-    @State private var pendingElement: (id: Int, ref: WorkspaceElementRef)?
-    @State private var pendingAttachments: [PendingAttachmentItem] = []; @State private var attachSeq = 0
-    private static let dropTypes: [UTType] = [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item]
-    private func addAttachment(_ url: URL) { attachSeq += 1; pendingAttachments.append(PendingAttachmentItem(id: attachSeq, url: url)); s.coachComposerFocusToken += 1 }
-    private func quoteCoach(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; s.coachComposerFocusToken += 1; s.coachPendingQuote = (id: s.coachComposerFocusToken, text: t) }
-    static func normalizeCoachUserMessage(_ raw: String) -> String {
-        let isTok: (String) -> Bool = { $0.hasPrefix("[Image ") || $0.hasPrefix("[File: ") || $0.hasPrefix("Attachment: ") }
-        var out: [String] = [], prevQ = false, prevTok = false
-        for line in raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.isEmpty { if out.last != "" { out.append("") }; prevQ = false; prevTok = false; continue }
-            let q = t == ">" || t.hasPrefix("> "), tok = isTok(t)
-            if !out.isEmpty && out.last != "" && ((q != prevQ) || tok || prevTok) { out.append("") }
-            out.append(line); prevQ = q; prevTok = tok
-        }
-        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    static func coachLogEntries(_ thread: [CoachTurnEntry], pending: [CoachTurnEntry] = []) -> [ChatEntry] {
-        let ordered = thread.enumerated().sorted { $0.element.at != $1.element.at ? $0.element.at < $1.element.at : $0.offset > $1.offset }.map(\.element)
-        var out: [ChatEntry] = []
-        for (i, turn) in ordered.enumerated() {
-            if !turn.user.isEmpty { out.append(ChatEntry(id: i * 2 + 1, who: "owner", text: normalizeCoachUserMessage(turn.user), at: turn.at)) }
-            if !turn.coach.isEmpty { out.append(ChatEntry(id: i * 2 + 2, who: "agent", text: turn.coach, at: turn.at)) }
-        }
-        let base = ordered.count * 2 + 10
-        let lastSavedUser = ordered.last?.user.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        for (j, p) in pending.enumerated() {
-            let u = p.user.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !u.isEmpty && u != lastSavedUser {
-                out.append(ChatEntry(id: base + j, who: "owner", text: normalizeCoachUserMessage(u), at: p.at, delivery: j == 0 ? "sending" : "queued"))
-            }
-        }
-        return out
-    }
-    var body: some View {
-        VStack(spacing: 0) {
-            if s.coachTab == .activity {
-                let entries = Self.coachLogEntries(s.lifePlanner.thread, pending: s.lifePlanner.running ? s.lifePlanner.pendingMessages : [])
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            ForEach(entries) { e in MessageView(e: e, source: "Life Coach", openTask: { s.open(task: $0) }, quoteText: quoteCoach).equatable().id(e.id) }
-                            if s.lifePlanner.running {
-                                let q = s.lifePlanner.queuedCount
-                                HStack(spacing: 8) { Spinner(); Text(q > 0 ? "Life Coach is replying (\(q) queued)…" : "Life Coach is replying…").font(Ink.metaFont).foregroundStyle(Ink.muted) }.padding(.vertical, 3)
-                            } else if !s.lifePlanner.lastError.isEmpty {
-                                HStack(spacing: 8) {
-                                    Text(s.lifePlanner.lastError).font(Ink.metaFont).foregroundStyle(Ink.alert).textSelection(.enabled)
-                                    Spacer(minLength: 8)
-                                    Button("Retry") { Task { _ = await s.api("POST", "/api/life/action", body: ["kind": "planner_run", "horizon": "horizon"]); s.refreshState() } }.buttonStyle(Pill())
-                                }.padding(10).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
-                            }
-                            Color.clear.frame(height: 1).id("end")
-                        }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 14).frame(maxWidth: .infinity)
-                    }.scrollIndicators(.never).defaultScrollAnchor(.bottom)
-                    .onAppear { s.markCoachReplySeen(); DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-                    .onChange(of: entries.last?.id) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-                    .onChange(of: s.lifePlanner.lastAt) { _, _ in s.markCoachReplySeen() }
-                    .onChange(of: s.lifePlanner.running) { _, _ in DispatchQueue.main.async { proxy.scrollTo("end", anchor: .bottom) } }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-                .overlay { if entries.isEmpty && !s.lifePlanner.running { VStack(spacing: 10) { Logo(size: 52); Text("No Life Coach messages yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint) } } }
-            } else {
-                ZStack {
-                    TaskDashboard(id: 0, version: s.lifeViewRev, loading: $loading, plannerFailed: { failed = true }).id(attempt)
-                    if failed { VStack(spacing: 10) { Text("Schedule unavailable").foregroundStyle(Ink.muted); Button("Retry") { failed = false; loading = true; attempt += 1 }.buttonStyle(Pill()) }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg) }
-                    else if loading { Spinner() }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Composer(s: s, files: s.filesBinding(for: "coach:main"), pendingQuote: $s.coachPendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: s.coachComposerFocusToken, fullWidth: s.coachTab != .activity)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onDrop(of: Self.dropTypes, isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: addAttachment, failed: { s.statusNote = "Couldn't read dropped file" }) }
-    }
-}
 struct EmbeddedSingleKBView: View {
     let tab: String
     var focus: String = ""
@@ -324,7 +248,7 @@ struct KnowledgePage: View {
     private static let learnExclusions: [(id: String, title: String)] = [
         ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
     ]
-    @State private var lifeLoading = false
+    @State private var kbLoading = false
     @State private var kbFailed = ""
     @State private var kbAttempt = 0
     var body: some View {
@@ -401,14 +325,14 @@ struct KnowledgePage: View {
                 }.padding(.horizontal, 18).padding(.top, 10)
             }
             ZStack {
-                TaskDashboard(id: -1, version: s.lifeViewRev, loading: $lifeLoading, onFailed: { kbFailed = $0 }).id(kbAttempt)
+                TaskDashboard(id: -1, version: s.kbViewRev, loading: $kbLoading, onFailed: { kbFailed = $0 }).id(kbAttempt)
                 if !kbFailed.isEmpty {
                     VStack(spacing: 12) {
                         Text("Couldn’t load Knowledge Base").font(Ink.subheadFont).foregroundStyle(Ink.text)
                         Text(kbFailed).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
-                        Button("Retry") { kbFailed = ""; lifeLoading = true; kbAttempt += 1 }.buttonStyle(Pill(primary: true))
+                        Button("Retry") { kbFailed = ""; kbLoading = true; kbAttempt += 1 }.buttonStyle(Pill(primary: true))
                     }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-                } else if lifeLoading { Spinner() }
+                } else if kbLoading { Spinner() }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -424,10 +348,6 @@ struct AppsPage: View {
     private func note(_ text: String) -> some View { Text(text).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.horizontal, 14).frame(height: 52) }
     static func appIcon(for slug: String) -> String {
         switch slug.lowercased() {
-        case "life-coach": return "calendar"
-        case "index-my-life": return "clock.arrow.circlepath"
-        case "hive-call": return "video"
-        case "media-studio": return "photo.on.rectangle.angled"
         case "mac-screen-recorder-audio": return "record.circle"
         case "media-trim-studio": return "scissors"
         case "web-highlighter": return "highlighter"
@@ -721,7 +641,6 @@ struct DevicesPage: View {
         ("devices", "Devices & Pairing", "laptopcomputer.and.iphone"),
         ("ai", "AI & Harnesses", "cpu"),
         ("voice", "Voice & Transcriptions", "mic"),
-        ("coach", "Life Coach", "calendar.badge.clock"),
         ("rules", "Rules & Vault", "checklist"),
         ("advanced", "Advanced", "wrench.and.screwdriver"),
     ]
@@ -926,7 +845,7 @@ struct DevicesPage: View {
                         let voiceInfo = HStack(spacing: 12) {
                             Image(systemName: "mic").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) { Text("On-device voice dictation").font(Ink.bodyFont(.medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
+                                HStack(spacing: 6) { Text("On-device voice dictation (NVIDIA Parakeet)").font(Ink.bodyFont(.medium)); Tag(text: ready ? "Ready" : "Not installed", color: ready ? Ink.good : Ink.faint, fill: ready ? Ink.goodBg : Ink.hover) }
                                 Text(statusText).font(Ink.metaFont).foregroundStyle(Ink.faint)
                             }
                         }
@@ -970,32 +889,8 @@ struct DevicesPage: View {
                     }
                     SectionLabel(text: "Voice Transcriptions").padding(.leading, -6)
                     Card {
-                        EmbeddedSingleKBView(tab: "transcripts", version: s.lifeViewRev)
+                        EmbeddedSingleKBView(tab: "transcripts", version: s.kbViewRev)
                             .frame(height: 440)
-                    }
-                } else if s.settingsTab == "coach" {
-                    SectionLabel(text: "Life Coach").padding(.leading, -6)
-                    Card {
-                        let lp = s.lifePlanner
-                        let sub = lp.lastError.isEmpty ? (lp.lastRunAt > 0 ? "Last plan \(IdeStore.ago(s.now, lp.lastRunAt))" : "Apple Calendar & Reminders") : lp.lastError
-                        let info = HStack(spacing: 12) {
-                            Image(systemName: "calendar.badge.clock").font(.system(size: 15)).foregroundStyle(lp.mode == "off" ? Ink.muted : Ink.honey).frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Calendar & Reminders sync").font(Ink.bodyFont(.medium))
-                                Text(sub).font(Ink.metaFont).foregroundStyle(lp.lastError.isEmpty ? Ink.faint : Ink.alert).lineLimit(2)
-                            }
-                        }
-                        let ctls = HStack(spacing: 6) {
-                            filterPill("Off", active: lp.mode == "off") { s.setLifePlannerMode("off") }
-                            filterPill("Propose", active: lp.mode == "propose") { s.setLifePlannerMode("propose") }
-                            filterPill("Auto-sync", active: lp.mode == "auto") { s.setLifePlannerMode("auto") }
-                            Button("Open Coach ›") { s.openCoach() }.buttonStyle(Pill())
-                            if !lp.appliedItems.isEmpty { Button("Undo") { s.undoLifePlan() }.buttonStyle(Pill()) }
-                        }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 12) { info; Spacer(minLength: 8); ctls }
-                            VStack(alignment: .leading, spacing: 10) { info; ctls.padding(.leading, 36) }
-                        }.padding(.horizontal, 14).padding(.vertical, 12)
                     }
                 } else if s.settingsTab == "rules" {
                     SectionLabel(text: "Agent Rules, Context & Playbooks").padding(.leading, -6)
@@ -1115,7 +1010,7 @@ struct DevicesPage: View {
                         if ov == .autopilot {
                             AutopilotOverlayContent(s: s)
                         } else {
-                            EmbeddedSingleKBView(tab: ov.rawValue, version: s.lifeViewRev)
+                            EmbeddedSingleKBView(tab: ov.rawValue, version: s.kbViewRev)
                         }
                     }.frame(width: 860, height: 600).background(Ink.bg)
                 }

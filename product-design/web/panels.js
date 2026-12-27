@@ -197,7 +197,7 @@ const COMPUTER = '<rect x="2.6" y="3.4" width="12.8" height="8.6" rx="1.6"/><pat
 
 export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources, vaultHtml = '', ago, esc }) {
   const now = state.now || Date.now();
-  const tab = ['general', 'devices', 'ai', 'voice', 'coach', 'rules', 'advanced'].includes(settingsTab) ? settingsTab : 'general';
+  const tab = ['general', 'devices', 'ai', 'voice', 'rules', 'advanced'].includes(settingsTab) ? settingsTab : 'general';
   const mode = state.autonomy_mode || 'standard';
   const pols = state.approval_policies || [];
   const modeDesc = mode === 'autopilot' ? 'Auto-allows Mac auth, Calendar/Reminders delete, rename, non-force git push & Hive.app relaunch. Outbound sends, payments & destructive deletes always ask.' : mode === 'high' ? 'Auto-allows Mac auth, Calendar/Reminders delete, session rename & non-force git push. Outbound sends, payments, destructive deletes & Hive.app restart ask first.' : 'Safe default — asks before Mac auth, deletes, renames, git push, Hive.app restarts, and all outbound/destructive actions.';
@@ -239,9 +239,6 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
   const devs = `<div class="label">Connected Devices</div><div class="card">` + (state.nodes.length ? state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') : '<div class="row"><span style="color:var(--faint)">No connected devices yet.</span></div>') + `</div>`;
   const log = build?.changes.length ? `<div class="label">Version &amp; Changelog</div><div class="card"><details style="padding:10px 16px"><summary style="cursor:pointer;font-size:var(--t-body);color:var(--muted)">${esc(build.head)} (${build.changes.length})</summary><ul class="changes" style="padding:8px 0 4px 20px">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></div>` : '';
   const harnesses = `<div class="label">Coding Harnesses (MCP &amp; Hooks)</div><div class="card"><div class="row"><span>${sources.map(([, name]) => name).join(', ')}<small><code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
-  const lp = state.life_planner || {}, lpMode = lp.mode || 'propose', lpApplied = (lp.plan?.items || []).filter(i => i.status === 'applied' && i.external_id);
-  const lpSub = lp.last_error ? `<small style="color:var(--alert)">${esc(lp.last_error)}</small>` : lp.last_run_at > 0 ? `<small>Last plan ${ago(now, lp.last_run_at)}</small>` : '';
-  const planner = `<div class="label">Life Coach</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/></svg><span>Apple Calendar &amp; Reminders${lpSub}</span><div class="voice-ctl"><button type="button" class="tab${lpMode === 'off' ? ' on' : ''}" onclick="setPlannerMode('off')">Off</button><button type="button" class="tab${lpMode === 'propose' ? ' on' : ''}" onclick="setPlannerMode('propose')">Propose</button><button type="button" class="tab${lpMode === 'auto' ? ' on' : ''}" onclick="setPlannerMode('auto')">Auto-sync</button><button type="button" class="btn" onclick="openLifePlanner()">Open Coach ›</button>${lpApplied.length ? '<button type="button" class="btn" onclick="undoPlan()">Undo</button>' : ''}</div></div></div>`;
   const quotaHtml = pid => {
     const bs = quotaInfo?.providers?.[pid]?.buckets || [];
     if (!bs.length) return '';
@@ -261,7 +258,6 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     ['devices', 'Devices & Pairing'],
     ['ai', 'AI & Harnesses'],
     ['voice', 'Voice & Transcriptions'],
-    ['coach', 'Life Coach'],
     ['rules', 'Rules & Vault'],
     ['advanced', 'Advanced'],
   ];
@@ -270,7 +266,6 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     devices: pair + devs + ext,
     ai: accts + harnesses,
     voice,
-    coach: planner,
     rules: agentBehavior + vaultHtml,
     advanced: devAdv,
   };
@@ -278,10 +273,6 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
 }
 
 const APP_ICONS = {
-  'life-coach': '<rect x="2.5" y="3.5" width="13" height="12" rx="2"/><path d="M2.5 7.5h13M6 2v3M12 2v3"/>',
-  'index-my-life': '<path d="M9 2l1.6 4.4L15 8l-4.4 1.6L9 14l-1.6-4.4L3 8l4.4-1.6z"/>',
-  'hive-call': '<rect x="2" y="4.5" width="9.5" height="9" rx="2"/><path d="M11.5 8l4.5-2.5v7L11.5 10"/>',
-  'media-studio': '<rect x="2.5" y="3.5" width="13" height="11" rx="2"/><circle cx="6.5" cy="7.2" r="1.2"/><path d="M3 13l3.5-3.5 2.5 2.5 2.5-2.5L15 13"/>',
   'mac-screen-recorder-audio': '<circle cx="9" cy="9" r="6.5"/><circle cx="9" cy="9" r="2.6" fill="currentColor" stroke="none"/>',
   'media-trim-studio': '<circle cx="5.2" cy="5.5" r="2"/><circle cx="5.2" cy="12.5" r="2"/><path d="M7 6.8L15 12.5M7 11.2L15 5.5"/>',
   'web-highlighter': '<path d="M11.5 3.5l3 3-7 7H4.5v-3z"/><path d="M3 15.5h12"/>',
@@ -614,21 +605,6 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
     const stEl = a.status === 'paused' ? `<i class="pill">${esc(a.status_label || a.status)}</i>` : `<small style="color:var(--good);flex:none">${esc(a.status_label || a.status)}</small>`;
     return `<div class="row session" style="padding:10px 16px"><button type="button" onclick="${click}"><span class="session-head"><strong>${esc(a.name)}</strong>${stEl}${sug}</span><small>${esc(meta)}</small></button><small style="color:var(--faint)">›</small></div>`;
   }).join('');
-  const lp = state.life_planner || {}, lpItems = lp.plan?.items || [], lpPend = lpItems.filter(i => i.status === 'pending'), lpApp = lpItems.filter(i => i.status === 'applied' && i.external_id);
-  const lpShowApp = lpApp.length && (lp.plan?.applied_at || 0) > planHidAt && (now - (lp.plan?.applied_at || 0)) < 86400000;
-  const lpReply = String(lp.coach?.last_reply || lp.coach?.thread?.find(x => x?.coach)?.coach || '').replace(/\s+/g, ' ').trim();
-  const lpReplySub = lpReply ? `<small style="color:var(--muted);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lpReply.slice(0, 140))}${lpReply.length > 140 ? '…' : ''}</small>` : '';
-  let planCard = '';
-  if (lp.mode !== 'off' && (lp.running || lp.last_error || lpPend.length || lpShowApp || lpReply)) {
-    const calN = lpPend.filter(i => i.kind === 'calendar').length, remN = lpPend.filter(i => i.kind !== 'calendar').length;
-    const appCal = lpApp.filter(i => i.kind === 'calendar').length, appRem = lpApp.filter(i => i.kind !== 'calendar').length;
-    const body = lp.running ? '<div class="row"><i class="spin"></i><span>Life Coach is replying…</span><button class="btn" onclick="openLifePlanner()">Open</button></div>'
-      : lp.last_error ? '<div class="row"><span>Schedule update failed. Open Life Coach to retry.</span><button class="btn" onclick="openLifePlanner()">Open</button></div>'
-      : lpPend.length ? `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Schedule ready — ${plural(calN, 'block')}, ${plural(remN, 'reminder')}</span>${lpReplySub}</button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" class="danger" onclick="dismissPlan()">Dismiss drafts</button></div></details></div>`
-      : lpShowApp ? `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Synced ${plural(appCal, 'block')} &amp; ${plural(appRem, 'reminder')}</span>${lpReplySub}</button><details class="ov-menu"><summary aria-label="Life Coach options">•••</summary><div class="ov-pop"><button type="button" onclick="openLifePlanner('calendar')">Open Life Coach</button><button type="button" onclick="undoPlan()">Undo sync</button><button type="button" onclick="hidePlanReceipt(${lp.plan?.applied_at || 0})">Hide notice</button></div></details></div>`
-      : `<div class="row session"><button type="button" onclick="openLifePlanner('calendar')"><span>Latest message from Life Coach</span>${lpReplySub}</button></div>`;
-    planCard = `<div class="label">Life Coach</div><div class="card">${body}</div>`;
-  }
   const specs = Array.isArray(state.specialists) ? state.specialists.filter(x => x && x.title) : [];
   if (typeof globalThis !== 'undefined' && api && openChat && tick) {
     globalThis.__hiveSpecs = specs;
@@ -652,7 +628,6 @@ export function homePageHtml({ state, sessions, auditPlan, digestOpen, planHidAt
   const specialistsBox = !specs.length ? '' : `<details class="digest"${globalThis.__hiveSpecOpen ? ' open' : ''}><summary onclick="window.__hiveSpecOpen=!this.parentNode.open"><span>${esc(specSum)}</span><span class="end" style="display:inline-flex;align-items:center;gap:5px">Specialists <i style="display:inline-flex"><svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></i></span></summary><div class="card">${specRows}</div></details>`;
   return (auditPlan ? auditPlanHtml(auditPlan, esc) : '')
     + (aps.length ? approvals(aps, true) : '')
-    + planCard
     + (agents.length ? `<div class="label">Agents</div>${agents.map(agent).join('')}` : '')
     + (ao ? `<div class="label">Always-On Agents</div><div class="card">${ao}</div>` : '')
     + (aps.length || agents.length || ao || specs.length || auditPlan ? '' : '<p class="empty-note">No active tasks</p>') + specialistsBox + digest;
@@ -772,11 +747,6 @@ export const fmtSchedule = (t, now) => {
   }
   return p || 'Scheduled';
 };
-
-export function coachLogsHtml(thread, now, ago, esc) {
-  if (!thread?.length) return '<div class="empty">No Life Coach messages yet.</div>';
-  return thread.map(x => `<div class="card" style="padding:14px;margin-bottom:10px">${x.user ? `<div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">You${x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div style="white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px">${esc(x.user)}</div>` : ''}${x.coach ? `<div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:4px">Life Coach${!x.user && x.at ? ` <span style="color:var(--faint);font-weight:400;margin-left:8px">${ago(now, x.at)}</span>` : ''}</div><div class="rich-outcome" style="color:var(--fg)">${renderRichOutcomeHtml(x.coach, esc)}</div>` : ''}</div>`).join('');
-}
 
 export function showQuoteDialog(text, esc) {
   const clean = String(text || '').trim(); if (!clean) return;
@@ -995,7 +965,7 @@ function parseFileTargetMeta(raw) {
 }
 function normalizeFileTargetPath(raw) { return parseFileTargetMeta(raw).path; }
 
-export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanner, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer, openBrowserUrl } = {}) {
+export function resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer, openBrowserUrl } = {}) {
   const t = String(target || '').trim(); if (!t) return;
   if (t === 'hive://catchup-close') return void go('agents');
   if (t === 'hive://orchestrator') return void openOrchestrator();
@@ -1004,7 +974,6 @@ export function resolveHiveTarget(target, { go, openOrchestrator, openLifePlanne
     const m = t.match(/[?&]tab=([^&]+)/); if (m) setSettingsTab(decodeURIComponent(m[1]));
     return void go('devices');
   }
-  if (t === 'hive://coach') return void openLifePlanner();
   if (t === 'hive://memory/vault') { setVaultExpanded(true); setSettingsTab('rules'); return void go('devices'); }
   if (t === 'hive://memory/index') return void toggleLearn();
   if (t.startsWith('hive://knowledge')) {

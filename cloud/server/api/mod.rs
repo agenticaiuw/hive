@@ -645,8 +645,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "tasks", _, "handoff-node"]) => ok_or(hive.handoff_task_node(id(2), &s(&b["target"]), &s(&b["reason"])), 400),
         ("POST", ["api", "nodes", "power"]) => Res::json(&hive.handle_node_power(&s(&b["node"]), &s(&b["state"]))),
-        ("POST", ["api", "call", room, "signal"]) => ok_or(crate::db::builtin_apps::call_signal(room, &b), 400),
-        ("GET", ["api", "call", room, "events"]) => ok_or(crate::db::builtin_apps::call_events(room, req.q("after").parse().unwrap_or(0), req.q("peer_id")), 400),
         ("GET", ["api", "setup", "export"]) => Res::json(&crate::db::setup::export_setup(hive))
             .header("Content-Disposition", "attachment; filename=\"my-hive.hive-setup.json\""),
         ("POST", ["api", "setup", "import"]) => ok_or(crate::db::setup::import_setup(hive, &b), 400),
@@ -759,6 +757,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("POST", ["api", "tasks", _, "rename"]) => ok_or(ops::rename_task_session(hive, id(2), &s(&b["title"]), &s(&b["reason"])), 400),
         ("POST", ["api", "tasks", _, "workspace"]) => ok_or(ops::attach_task_workspace(hive, id(2), &s(&b["path"]), &s(&b["title"]), &s(&b["slug"]), &s(&b["node"]), &s(&b["summary"])), 400),
         ("POST", ["api", "tasks", _, "assign-folder"]) => project_browser::handle_assign_folder(hive, id(2), &b),
+        ("POST", ["api", "tasks", "mark-all-read"]) => Res::json(&ops::mark_all_done_read(hive, &s(&b["project"]), b["agent_id"].as_i64().unwrap_or(0))),
         ("POST", ["api", "tasks", _, "review"]) => {
             let Some(reviewed) = b["reviewed"].as_bool() else { return Res::err(400, "Choose whether to mark reviewed."); };
             let tid = id(2);
@@ -821,7 +820,9 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         },
         ("PUT" | "POST", ["api", "tasks", _, "view"]) => {
             let tid = id(2);
-            if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
+            if m == "POST" {
+                if let Err(e) = hive.fence_external_task(tid) { return Res::err(409, &e); }
+            }
             let live_url = s(&b["url"]);
             let raw_html = s(&b["html"]);
             let (html_out, enforce) = if !live_url.trim().is_empty() {
@@ -1065,20 +1066,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "index-life", "config"]) => Res::json(&crate::db::manager::index_life_config(hive)),
         ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
-        ("GET", ["api", "life", "os"]) => Res::json(&crate::db::life_os::snapshot(hive)),
-        ("GET", ["api", "life", "view"]) => {
-            let tab = match req.q("tab") { "tree" => "tree", "act" => "act", "plan" => "plan", _ => "goals" };
-            if tab == "plan" && req.q("raw") == "1" { return Res::json(&crate::db::planner_view::snapshot(hive)); }
-            let html = if tab == "plan" { crate::db::planner_view::render_html(hive, req.q("section")) } else { crate::db::life_os::render_workspace_html(&crate::db::life_os::snapshot(hive)) };
-            let embed_composer = req.q("composer") == "host" || req.q("embed_composer") == "1";
-            Res::new(200, "text/html; charset=utf-8", with_kit(hive, &html, json!({"home":"/api/life","state":{"tab":tab,"embed_composer":embed_composer}})))
-                .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'")
-        }
-        ("POST", ["api", "life", "action"]) => ok_or(crate::db::life_os::handle_action(hive, &b), 400),
-        ("GET", ["api", "life", "state"]) => Res::json(&crate::db::life_os::planner_state(hive)),
-        ("POST", ["api", "life", "state"]) => Res::json(&json!({"ok": true})),
-        ("POST", ["api", "life", "quiz"]) => ok_or(crate::db::life_os::record_quiz_attempt(hive, &b), 400),
-        ("POST", ["api", "life", "opportunity"]) => ok_or(crate::db::life_os::execute_opportunity(hive, &b), 400),
         ("POST", ["api", "life", "sync"]) => {
             let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
             if kind == "calendar_sync" {
@@ -1224,12 +1211,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"ok": true, "summary": "Undid last action."}))
         }
         ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
-        ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b).inspect(|v| {
-            if s(&b["kind"]) == "note" && !matches!(s(&b["status"]).as_str(), "done" | "dismissed" | "archived" | "deleted") && b["data"]["merged_from"].is_null() {
-                let text = { let t = s(&b["data"]["text"]); if t.trim().is_empty() { s(&b["title"]) } else { t } };
-                let _ = crate::db::life_os::stage_note_object(hive, v["id"].as_i64().unwrap_or(0), &s(&b["title"]), &text);
-            }
-        }), 400),
+        ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b), 400),
         ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) {
             Some(r) => Res::json(&r),
             None => Res::err(404, "No such object."),
@@ -1239,12 +1221,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:"),
             _ => Res::err(404, "No HTML view for this object."),
         },
-        ("PATCH" | "PUT", ["api", "objects", _]) => ok_or(ops::update_object(hive, id(2), &b).inspect(|v| {
-            if s(&v["kind"]) == "note" && !matches!(s(&v["status"]).as_str(), "done" | "dismissed" | "archived" | "deleted") && (b.get("title").is_some() || b.get("data").is_some()) {
-                let text = { let t = s(&b["data"]["text"]); if t.trim().is_empty() { s(&v["title"]) } else { t } };
-                let _ = crate::db::life_os::stage_note_object(hive, id(2), &s(&v["title"]), &text);
-            }
-        }), 400),
+        ("PATCH" | "PUT", ["api", "objects", _]) => ok_or(ops::update_object(hive, id(2), &b), 400),
         ("DELETE", ["api", "objects", _]) => ok_or(ops::delete_object(hive, id(2)).map(|()| json!({"ok":true})), 404),
         ("GET", ["api", "feedback"]) => Res::json(&json!(ops::list_objects(hive, "feedback", "", req.q("status"), req.q("q"), 100))),
         ("POST", ["api", "feedback"]) => ok_or(ops::report_feedback(hive, &s(&b["category"]), &s(&b["summary"]), &s(&b["detail"]), &s(&b["component"])), 400),

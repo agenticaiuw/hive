@@ -195,7 +195,6 @@ extension IdeStore {
             }
             show(.devices); return
         }
-        if target == "hive://coach" { openCoach(); return }
         if target == "hive://memory/vault" { expandSavedLogins = true; show(.devices); return }
         if target == "hive://memory/index" { showIndexLife.toggle(); return }
         if target.hasPrefix("hive://knowledge") {
@@ -208,7 +207,7 @@ extension IdeStore {
                 case "playbooks": settingsOverlay = .playbooks; show(.devices); return
                 case "diagnostics": settingsOverlay = .diagnostics; show(.devices); return
                 case "agents": showAlwaysOnInspector = true; show(.agents); return
-                default: kbViewTab = t; lifeViewRev += 1
+                default: kbViewTab = t; kbViewRev += 1
                 }
             }
             show(.knowledge); return
@@ -529,9 +528,6 @@ extension IdeStore {
         return ok
     }
     func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil) async -> Bool {
-        if page == .coach {
-            return await sendToCoach(draft, files: files)
-        }
         let uiChat = selectedChat, tid = targetTaskId ?? selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = tid == nil && (direct || !folder.isEmpty)
         let draftKey = tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)")
         let clientMsgId = UUID().uuidString
@@ -645,63 +641,6 @@ extension IdeStore {
         }
         sendQueue = Task { _ = await task.value }
         return await task.value
-    }
-
-    func sendToCoach(_ draft: String, files: [URL]) async -> Bool {
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        var extraFiles: [URL] = [], keptLines: [String] = []
-        let pathRe = try? NSRegularExpression(pattern: #"(/(?:Users|Volumes|tmp|var|private)/[^\r\n]+?\.(?:png|jpe?g|heic|webp|gif|pdf))"#, options: [.caseInsensitive])
-        for line in trimmed.components(separatedBy: .newlines) {
-            let p = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if p.isEmpty { if keptLines.last != "" { keptLines.append("") }; continue }
-            if p.hasPrefix("/"), FileManager.default.fileExists(atPath: p) {
-                let u = URL(fileURLWithPath: p); if !files.contains(u) && !extraFiles.contains(u) { extraFiles.append(u) }; continue
-            }
-            var remainder = line
-            if let pathRe {
-                let ns = line as NSString
-                for m in pathRe.matches(in: line, range: NSRange(location: 0, length: ns.length)).reversed() {
-                    let cand = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if FileManager.default.fileExists(atPath: cand) {
-                        let u = URL(fileURLWithPath: cand); if !files.contains(u) && !extraFiles.contains(u) { extraFiles.insert(u, at: 0) }
-                        if let r = Range(m.range(at: 1), in: remainder) { remainder.removeSubrange(r) }
-                    }
-                }
-            }
-            let cleanedLine = remainder.trimmingCharacters(in: .whitespaces)
-            if !cleanedLine.isEmpty { keptLines.append(cleanedLine) }
-        }
-        let cleanText = keptLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), allFiles = files + extraFiles
-        guard !cleanText.isEmpty || !allFiles.isEmpty else { return false }
-        var parts = cleanText.isEmpty ? [] : [cleanText]
-        var uploaded: [String] = []
-        for url in allFiles {
-            guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
-                let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
-                      let data = try? Data(contentsOf: url) else { return nil }
-                return data.base64EncodedString()
-            }).value,
-                  let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-                  let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 120) as? [String: Any],
-                  let path = result["path"] as? String else {
-                flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller.")
-                return false
-            }
-            uploaded.append(path)
-            parts.append("Attachment: \(path)")
-        }
-        let text = parts.joined(separator: "\n\n")
-        guard let r = await api("POST", "/api/life/action", body: ["kind": "coach_turn", "instruction": text, "attachments": uploaded, "horizon": "horizon"], timeout: 45) as? [String: Any],
-              r["ok"] as? Bool == true else {
-            if statusNote.isEmpty { flash("Can’t reach Life Coach; your draft is saved") }
-            return false
-        }
-        clearDraftNow("coach:main")
-        if let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-        lifeViewRev += 1
-        refreshState()
-        return true
     }
 
     nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?, model: String = "") -> [String] {
@@ -989,7 +928,7 @@ extension IdeStore {
     }
     // What the person did inside a task's live view goes to that task's agent. A link opens here, and so does a
     // file or folder this Mac has (shown in Finder, never launched); any other target is the agent's to open.
-    func viewMessage(_ task: Int, _ type: String, _ body: [String: Any], coachReceipt: ((Bool, Bool) -> Void)? = nil) {
+    func viewMessage(_ task: Int, _ type: String, _ body: [String: Any]) {
         if type == "draft", let key = body["key"] as? String {
             saveDraft(key, body["text"] as? String ?? "")
             return
@@ -1023,45 +962,17 @@ extension IdeStore {
             }
             return
         }
-        if task == -1 || task == 0 {
-            if task == 0, body["kind"] as? String == "open_task", let tid = (body["task_id"] as? NSNumber)?.intValue, tid > 0 {
-                open(task: tid); refreshState(); return
-            }
-            if task == 0, body["kind"] as? String == "coach_open_logs" {
-                coachTab = .activity; markCoachReplySeen(); return
-            }
-            if task == 0, body["kind"] as? String == "coach_focus_composer" {
-                let rawText = body["text"] as? String ?? ""
-                let isQuote = (body["quote"] as? Bool == true) || ((body["quote"] as? NSNumber)?.boolValue == true) || rawText.contains(ChatTextView.quoteStart)
-                if isQuote {
-                    let raw = (body["quote_text"] as? String ?? rawText).replacingOccurrences(of: String(ChatTextView.quoteStart), with: "").replacingOccurrences(of: String(ChatTextView.quoteEnd), with: "")
-                        .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-                    if !raw.isEmpty { coachComposerFocusToken += 1; coachPendingQuote = (id: coachComposerFocusToken, text: raw); return }
-                }
-                let prefix = rawText.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-                if !prefix.isEmpty && !input.contains(prefix) {
-                    let cur = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    input = cur.isEmpty ? prefix : "\(cur) \(prefix)"
-                }
-                coachComposerFocusToken += 1; return
-            }
-            let ep = task == -1 ? "/api/knowledge/action" : "/api/life/action"
-            if task == 0 {
-                if let st = body["state"] as? [String: Any], let t = st["tab"] as? String, !t.isEmpty { lifeViewTab = t }
-                else if type == "state", let t = body["tab"] as? String, !t.isEmpty { lifeViewTab = t; return }
-            } else if task == -1, type == "state" {
+        if task == -1 {
+            if type == "state" {
                 if let t = body["tab"] as? String, !t.isEmpty { kbViewTab = t }
                 return
-            } else if type == "state" { return }
+            }
             let silent = body["silent"] as? Bool == true
             Task {
-                let result = await api("POST", ep, body: body, timeout: 60) as? [String: Any]
-                if task == 0, body["receipt"] is String {
-                    coachReceipt?(result?["ok"] as? Bool == true, result?["queued"] as? Bool == true)
-                }
+                let result = await api("POST", "/api/knowledge/action", body: body, timeout: 60) as? [String: Any]
                 if let r = result, let tid = (r["task_id"] as? NSNumber)?.intValue, tid > 0 {
                     open(task: tid); refreshState()
-                } else { if !silent { lifeViewRev += 1 }; refreshState() }
+                } else { if !silent { kbViewRev += 1 }; refreshState() }
             }
             return
         }
@@ -1240,9 +1151,6 @@ extension IdeStore {
             }
         }
     }
-    func recordLifePulse(_ event: String) {
-        Task { _ = await api("POST", "/api/life/sync", body: ["kind": "life_pulse", "event": event, "at": Int64(Date().timeIntervalSince1970 * 1000)]) }
-    }
     func saveVoiceSettings(runOn: String? = nil, autoPaste: Bool? = nil) async -> VoiceSettings {
         var body: [String: Any] = [:]
         if let runOn { body["run_on"] = runOn }
@@ -1251,61 +1159,6 @@ extension IdeStore {
             voiceSettings = VoiceSettings(status)
         }
         return voiceSettings
-    }
-    func syncAppleCalendarOverlay() {
-        let evOk = EKEventStore.authorizationStatus(for: .event) == .fullAccess
-        let remOk = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
-        guard evOk || remOk else { return }
-        guard Date().timeIntervalSince(lastCalendarSync) > 300 else { return }
-        lastCalendarSync = Date()
-        Task.detached(priority: .utility) {
-            let store = EKEventStore(), iso = ISO8601DateFormatter(), now = Date()
-            var events: [[String: Any]] = [], reminders: [[String: Any]] = []
-            if evOk {
-                let end = now.addingTimeInterval(7 * 86400)
-                events = store.events(matching: store.predicateForEvents(withStart: now, end: end, calendars: nil)).prefix(60).map {
-                    ["title": $0.title ?? "", "start": iso.string(from: $0.startDate), "end": iso.string(from: $0.endDate), "calendar": $0.calendar.title, "all_day": $0.isAllDay]
-                }
-            }
-            if remOk {
-                let raw: [EKReminder] = await withCheckedContinuation { cont in
-                    store.fetchReminders(matching: store.predicateForReminders(in: nil)) { cont.resume(returning: ($0 ?? []).filter { !$0.isCompleted }) }
-                }
-                reminders = raw.prefix(40).map { r in
-                    let due = r.dueDateComponents.flatMap { Calendar.current.date(from: $0) }.map { iso.string(from: $0) } ?? ""
-                    return ["title": r.title ?? "", "list": r.calendar.title, "due": due]
-                }
-            }
-            let payload: [String: Any] = ["kind": "calendar_sync", "data": ["events": events, "reminders": reminders, "synced_at": Int64(Date().timeIntervalSince1970 * 1000)]]
-            let jsonData = safeJSONData(payload)
-            await MainActor.run {
-                guard let jsonData, let body = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
-                Task { _ = await IdeStore.shared.api("POST", "/api/life/sync", body: body) }
-            }
-        }
-    }
-    func setLifePlannerMode(_ mode: String) {
-        Task {
-            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_config", "mode": mode]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-            flash("Life Coach: \(mode == "auto" ? "Auto-sync" : mode == "off" ? "Off" : "Propose").")
-            refreshState()
-        }
-    }
-    func undoLifePlan() {
-        Task {
-            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_undo"], timeout: 60) as? [String: Any] {
-                if let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-                let n = (r["deleted"] as? NSNumber)?.intValue ?? 0
-                flash("Undid \(n) synced item\(n == 1 ? "" : "s") from Calendar & Reminders.")
-            }
-            refreshState()
-        }
-    }
-    func dismissLifePlan(_ itemId: String = "") {
-        Task {
-            if let r = await api("POST", "/api/life/action", body: ["kind": "planner_dismiss", "item_id": itemId]) as? [String: Any], let lp = r["life_planner"] as? [String: Any] { lifePlanner = LifePlannerState(lp) }
-            refreshState()
-        }
     }
     // + New Agent: clean blank agent conversation (never dumps the global Orchestrator activity feed).
     func newAgent() { openSession(nil, direct: true) }
@@ -1394,6 +1247,65 @@ extension IdeStore {
                 flash(status == "archived" ? "Archived \(sp.title)" : (status == "dormant" ? "Marked \(sp.title) dormant" : "Activated \(sp.title)"))
                 refreshState()
             }
+        }
+    }
+    func markAllDoneTasksRead(projectSlug: String? = nil, agentId: Int? = nil, taskIds: [Int]? = nil, nowMs: Int64? = nil) {
+        let cleanProj = (projectSlug ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonProj = cleanProj.isEmpty ? "" : CalmRailModel.canonicalProjectSlug(cleanProj, projects: projects)
+        let aid = agentId ?? 0
+        let idSet = taskIds.map { Set($0) }
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        var markedIds: [Int] = []
+        for i in tasks.indices {
+            let t = tasks[i]
+            guard t.status == "done", Self.isPanelTaskUnread(t) else { continue }
+            let matched: Bool = {
+                if let idSet, idSet.contains(t.id) { return true }
+                if idSet != nil && canonProj.isEmpty && aid <= 0 { return false }
+                if !canonProj.isEmpty && CalmRailModel.canonicalProjectSlug(t.project, projects: projects).caseInsensitiveCompare(canonProj) != .orderedSame { return false }
+                if aid > 0 && t.agentId != aid { return false }
+                return true
+            }()
+            guard matched else { continue }
+            let base = max(t.updated, now)
+            let ts = base > 0 ? base : max(wall, 1)
+            tasks[i].reviewedAt = ts
+            tasks[i].checkedAt = max(tasks[i].checkedAt, ts)
+            tasks[i].unreadUpdates = 0
+            if loadedTask?.id == t.id {
+                loadedTask?.reviewedAt = ts
+                loadedTask?.checkedAt = max(loadedTask?.checkedAt ?? 0, ts)
+                loadedTask?.unreadUpdates = 0
+            }
+            optimisticUnreadAt.removeValue(forKey: t.id)
+            optimisticReadAt[t.id] = (ts, wall)
+            markedIds.append(t.id)
+        }
+        if !canonProj.isEmpty {
+            for i in projects.indices where projects[i].slug.caseInsensitiveCompare(canonProj) == .orderedSame {
+                if aid <= 0 || projects[i].leadAgentId == aid {
+                    projects[i].unreadDoneCount = 0
+                }
+            }
+        }
+        guard syncSelection else { return }
+        var body: [String: Any] = [:]
+        if !canonProj.isEmpty { body["project"] = canonProj }
+        if aid > 0 { body["agent_id"] = aid }
+        if let idSet, !idSet.isEmpty { body["task_ids"] = Array(idSet).sorted() }
+        let localCount = markedIds.count
+        Task {
+            let res = await api("POST", "/api/tasks/mark-all-read", body: body, timeout: 15, idempotent: true) as? [String: Any]
+            if res?["ok"] as? Bool == true {
+                let count = (res?["marked"] as? NSNumber)?.intValue ?? localCount
+                if count > 0 { flash("Marked \(count) completed \(count == 1 ? "task" : "tasks") read") }
+            } else if !markedIds.isEmpty {
+                for tid in markedIds.prefix(60) {
+                    _ = await api("POST", "/api/tasks/\(tid)/review", body: ["reviewed": true], timeout: 10, idempotent: true, silent: true)
+                }
+                flash("Marked \(localCount) completed \(localCount == 1 ? "task" : "tasks") read")
+            }
+            refreshState()
         }
     }
 }

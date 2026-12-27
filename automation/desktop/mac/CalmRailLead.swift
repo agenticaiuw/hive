@@ -52,6 +52,178 @@ struct CalmRailProjectLead: Equatable {
 }
 
 extension CalmRailModel {
+    struct RuntimeStatus: Equatable {
+        enum Tone: Equatable { case running, waiting, alert, neutral }
+        let label: String
+        let location: String
+        let isCloud: Bool
+        let isRunning: Bool
+        let iconName: String
+        let tone: Tone
+    }
+
+    static func sessionRuntimeStatus(
+        for item: TaskItem?,
+        tasks: [TaskItem] = [],
+        activeSubsCount: Int = 0,
+        project: ProjectItem? = nil,
+        vmConnected: Bool = false
+    ) -> RuntimeStatus {
+        let all = item.map { t in tasks.contains(where: { $0.id == t.id }) ? tasks : [t] + tasks } ?? tasks
+        let itemDev = item?.device.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawDev = !itemDev.isEmpty ? itemDev : (all.lazy
+            .map { $0.device.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "")
+        let low = rawDev.lowercased()
+        let normTarget: (TaskItem) -> String = { $0.executionTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let activePool = all.filter { ["working", "needs", "open", "queued"].contains($0.status) }
+        let explicitTarget: String = {
+            if let item {
+                let t = normTarget(item)
+                if !t.isEmpty { return t }
+            }
+            if let act = activePool.map(normTarget).first(where: { !$0.isEmpty }) { return act }
+            return all.map(normTarget).first(where: { !$0.isEmpty }) ?? ""
+        }()
+        let activeTargetsVm = explicitTarget == "vm" || explicitTarget == "cloud"
+            || activePool.contains { let et = normTarget($0); return et == "vm" || et == "cloud" }
+        let isExt = !activeTargetsVm && (item?.isExternalSession == true || all.contains(\.isExternalSession))
+        let normNodes = (project?.defaultNodes ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let projHasVm = normNodes.contains("vm") || normNodes.contains("cloud")
+        let projHasMac = normNodes.contains("mac") || normNodes.contains("local")
+
+        let location: String
+        let isCloud: Bool
+        let iconName: String
+        if explicitTarget == "mac" {
+            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
+        } else if explicitTarget == "windows" || explicitTarget == "win" {
+            isCloud = false; location = "Windows"; iconName = "desktopcomputer"
+        } else if explicitTarget == "vm" || explicitTarget == "cloud" {
+            isCloud = true; iconName = "cloud"
+            let hasArrow = rawDev.contains("→") || rawDev.contains("->")
+            if hasArrow && (low.contains("mac") || low.contains("imac")) {
+                location = "Cloud + Mac"
+            } else if hasArrow && (low.contains("win") || low.contains("this pc")) {
+                location = "Cloud + Windows"
+            } else {
+                location = "Cloud"
+            }
+        } else if isExt {
+            isCloud = false
+            if low.contains("mac") || low.contains("imac") {
+                location = "Mac"; iconName = "laptopcomputer"
+            } else if low.contains("win") || low.contains("this pc") {
+                location = "Windows"; iconName = "desktopcomputer"
+            } else if low.contains("phone") || low.contains("iphone") || low.contains("android") || low.contains("mobile") {
+                location = "Mobile"; iconName = "iphone"
+            } else {
+                location = "Local"; iconName = "laptopcomputer"
+            }
+        } else if low.contains("cloud") || low == "vm" || low.hasPrefix("vm ") {
+            isCloud = true
+            iconName = "cloud"
+            let hasArrow = rawDev.contains("→") || rawDev.contains("->")
+            if hasArrow && (low.contains("mac") || low.contains("imac")) {
+                location = "Cloud + Mac"
+            } else if hasArrow && (low.contains("win") || low.contains("this pc")) {
+                location = "Cloud + Windows"
+            } else {
+                location = "Cloud"
+            }
+        } else if low.contains("this mac") || low == "mac" || low.contains("macbook") || low.contains("imac") {
+            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
+        } else if low.contains("this pc") || low.contains("windows") {
+            isCloud = false; location = "Windows"; iconName = "desktopcomputer"
+        } else if low.contains("local") {
+            isCloud = false; location = "Local"; iconName = "laptopcomputer"
+        } else if !rawDev.isEmpty {
+            isCloud = false; location = "Local"; iconName = "laptopcomputer"
+        } else if projHasVm && projHasMac {
+            isCloud = true; location = "Cloud + Mac"; iconName = "cloud"
+        } else if projHasVm {
+            isCloud = true; location = "Cloud"; iconName = "cloud"
+        } else if projHasMac {
+            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
+        } else if let p = project, !p.vmPath.isEmpty && p.path.isEmpty {
+            isCloud = true; location = "Cloud"; iconName = "cloud"
+        } else if let p = project, !p.path.isEmpty && !vmConnected {
+            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
+        } else if vmConnected {
+            isCloud = true; location = "Cloud"; iconName = "cloud"
+        } else {
+            isCloud = false; location = ""; iconName = "laptopcomputer"
+        }
+
+        let hasWorking = all.contains { $0.status == "working" } || activeSubsCount > 0
+        let hasError = all.contains { $0.status == "needs" && $0.effectiveNeedsIsError }
+        let hasWaiting = all.contains { $0.status == "needs" }
+        let hasQueued = all.contains { ["open", "queued", "waiting_on"].contains($0.status) }
+
+        let verb: String
+        let tone: RuntimeStatus.Tone
+        if hasWorking {
+            verb = "Running"; tone = .running
+        } else if hasError {
+            verb = "Needs attention"; tone = .alert
+        } else if hasWaiting {
+            verb = "Waiting"; tone = .waiting
+        } else if hasQueued {
+            verb = "Queued"; tone = .neutral
+        } else {
+            verb = "Idle"; tone = .neutral
+        }
+
+        let label: String
+        if location.isEmpty {
+            label = verb
+        } else if location == "Local" {
+            label = "\(verb) locally"
+        } else if isCloud {
+            label = "\(verb) in \(location)"
+        } else {
+            label = "\(verb) on \(location)"
+        }
+        return RuntimeStatus(
+            label: label,
+            location: location,
+            isCloud: isCloud,
+            isRunning: hasWorking,
+            iconName: iconName,
+            tone: tone
+        )
+    }
+
+    static func canonicalProjectSlug(_ raw: String, projects: [ProjectItem]) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let low = trimmed.lowercased()
+        let normPath = trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed
+        let normLow = normPath.lowercased()
+        let pathMatches: (String) -> Bool = { rawP in
+            let pp = rawP.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pNorm = pp.hasSuffix("/") && pp.count > 1 ? String(pp.dropLast()) : pp
+            return !pNorm.isEmpty && pNorm.lowercased() == normLow
+        }
+        if let hit = projects.first(where: { p in
+            if p.slug.isEmpty { return false }
+            if p.slug.lowercased() == low { return true }
+            if !p.title.isEmpty && p.title.lowercased() == low { return true }
+            return pathMatches(p.path) || pathMatches(p.vmPath)
+        }) {
+            return hit.slug
+        }
+        if trimmed.contains("/") || trimmed.contains("\\"),
+           let base = normPath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !base.isEmpty {
+            let baseLow = base.lowercased()
+            if let hit = projects.first(where: { !$0.slug.isEmpty && ($0.slug.lowercased() == baseLow || $0.title.lowercased() == baseLow) }) {
+                return hit.slug
+            }
+            return base
+        }
+        return trimmed
+    }
+
     /// Only truly running/queued agent work counts as Active (never waiting-for-owner `needs`, `idle`, or `waiting_on`).
     static let activeAgentStatuses: Set<String> = ["working", "open", "queued"]
 
@@ -105,16 +277,7 @@ extension CalmRailModel {
             }
             return agents[0]
         }()
-        let leadTitle: String = {
-            if isNamedProject(canon) {
-                let raw = chosen.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                if raw.isEmpty || raw.lowercased() == "\(label.lowercased()) workspace" || raw.lowercased().hasPrefix("\(label.lowercased()) (") {
-                    return label
-                }
-                return raw
-            }
-            return chosen.title
-        }()
+        let leadTitle = isNamedProject(canon) ? label : chosen.title
         var seenLeadIds = Set(chosen.tasks.filter { !$0.isOwnerTask }.map(\.id))
         var mergedLeadTasks = chosen.tasks.filter { !$0.isOwnerTask }
         for ag in agents where ag.id != chosen.id {
@@ -292,11 +455,32 @@ extension CalmRailModel {
         return .init(title: title, rightText: ago.isEmpty ? t.statusLabel : ago, isException: false, isAlert: false)
     }
 
+    static func projectDisplayLabel(slug: String, project: ProjectItem?) -> String {
+        if slug.isEmpty { return "General" }
+        if let p = project {
+            let t = p.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty && !t.contains("/") && !t.contains("\\") { return t }
+            if !t.isEmpty {
+                let leaf = t.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? t
+                if !leaf.isEmpty { return leaf }
+            }
+            let rawPath = !p.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? p.path : p.vmPath
+            if let base = rawPath.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !base.isEmpty {
+                return base
+            }
+            return p.slug
+        }
+        let leaf = (slug.contains("/") || slug.contains("\\"))
+            ? (slug.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? slug)
+            : slug
+        return leaf.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+    }
+
     static func projectLabel(for slug: String, projects: [ProjectItem]) -> String {
         let c = canonicalProjectSlug(slug, projects: projects)
         if c.isEmpty { return "General" }
-        return projects.first(where: { $0.slug == c }).map { $0.title.isEmpty ? $0.slug : $0.title }
-            ?? c.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized
+        let hit = projects.first(where: { $0.slug.caseInsensitiveCompare(c) == .orderedSame })
+        return projectDisplayLabel(slug: c, project: hit)
     }
 
     static func buildProjects(tasks: [TaskItem], projects: [ProjectItem], vmConnected: Bool = false) -> [CalmRailProjectSummary] {
@@ -308,9 +492,11 @@ extension CalmRailModel {
             if projBySlug[lowSlug] == nil { projBySlug[lowSlug] = p }
             let lowTitle = p.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !lowTitle.isEmpty, projByTitle[lowTitle] == nil { projByTitle[lowTitle] = p }
-            let pp = p.path.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pNorm = (pp.hasSuffix("/") && pp.count > 1 ? String(pp.dropLast()) : pp).lowercased()
-            if !pNorm.isEmpty, projByPath[pNorm] == nil { projByPath[pNorm] = p }
+            for rawP in [p.path, p.vmPath] {
+                let pp = rawP.trimmingCharacters(in: .whitespacesAndNewlines)
+                let pNorm = (pp.hasSuffix("/") && pp.count > 1 ? String(pp.dropLast()) : pp).lowercased()
+                if !pNorm.isEmpty, projByPath[pNorm] == nil { projByPath[pNorm] = p }
+            }
         }
         func resolveSlug(_ raw: String) -> String {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -318,6 +504,12 @@ extension CalmRailModel {
             let low = trimmed.lowercased()
             let norm = (trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed).lowercased()
             if let hit = projBySlug[low] ?? projByTitle[low] ?? projByPath[norm] { return hit.slug }
+            if trimmed.contains("/") || trimmed.contains("\\"),
+               let base = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init), !base.isEmpty {
+                let lowBase = base.lowercased()
+                if let hit = projBySlug[lowBase] ?? projByTitle[lowBase] { return hit.slug }
+                return base
+            }
             return trimmed
         }
 
@@ -348,17 +540,39 @@ extension CalmRailModel {
             let d = agentOnly.filter { $0.status == "done" }.count
             let ud = agentOnly.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
             let leadAid = projItem?.leadAgentId ?? 0
-            let leadPool = leadAid > 0 ? agentOnly.filter { $0.agentId == leadAid } : []
-            let repPool = leadPool.isEmpty ? agentOnly : leadPool
-            let focusTask = repPool.first { $0.status == "needs" }
-                ?? repPool.first { $0.status == "working" }
-                ?? repPool.first
-                ?? list.first
-            let isCloud = rowIsCloud(project: projItem, focusTask: focusTask, vmConnected: vmConnected)
-            let label = slug.isEmpty
-                ? "General"
-                : (projItem.map { $0.title.isEmpty ? $0.slug : $0.title }
-                    ?? slug.replacingOccurrences(of: "-", with: " ").replacingOccurrences(of: "_", with: " ").capitalized)
+            let primaryLead = leadAid > 0 ? IdeStore.sortPanelTasks(agentOnly.filter { $0.agentId == leadAid }) : []
+            let focusTask: TaskItem?
+            let repPool: [TaskItem]
+            if !primaryLead.isEmpty {
+                focusTask = primaryLead.first { $0.status == "needs" }
+                    ?? primaryLead.first { $0.status == "working" }
+                    ?? primaryLead.first
+                var seen = Set(primaryLead.map(\.id))
+                var merged = primaryLead
+                for t in agentOnly where isHealthyExternalProjectTask(t) && seen.insert(t.id).inserted {
+                    merged.append(t)
+                }
+                repPool = IdeStore.sortPanelTasks(merged)
+            } else {
+                let sortedAgents = IdeStore.sortPanelTasks(agentOnly)
+                focusTask = sortedAgents.first { $0.status == "needs" }
+                    ?? sortedAgents.first { $0.status == "working" }
+                    ?? sortedAgents.first
+                    ?? list.first
+                if let ft = focusTask, !ft.isOwnerTask {
+                    let chosenGroup = sortedAgents.filter { $0.groupKey == ft.groupKey }
+                    var seen = Set(chosenGroup.map(\.id))
+                    var merged = chosenGroup
+                    for t in sortedAgents where isHealthyExternalProjectTask(t) && seen.insert(t.id).inserted {
+                        merged.append(t)
+                    }
+                    repPool = IdeStore.sortPanelTasks(merged)
+                } else {
+                    repPool = sortedAgents
+                }
+            }
+            let isCloud = rowIsCloud(project: projItem, focusTask: focusTask, tasks: repPool, vmConnected: vmConnected)
+            let label = projectDisplayLabel(slug: slug, project: projItem)
             return CalmRailProjectSummary(
                 slug: slug,
                 label: label,

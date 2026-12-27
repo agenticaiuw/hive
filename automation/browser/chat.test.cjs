@@ -158,26 +158,6 @@ test('Decision buttons only select and leave one main reply field', async () => 
   assert.doesNotMatch(html,/<input|<textarea|onclick=/);
   assert.doesNotMatch(decisionHtml(task,null,String),/aria-pressed="true"/);
 });
-test('Life Coach accepts follow-ups and never clears a newer draft on acknowledgement', async () => {
-  const html = fs.readFileSync(path.join(__dirname,'../../product-design/web/planner.html'),'utf8');
-  const world = { calls: [], ta:{value:'First',style:{},focus(){}}, viewMode:'memory',
-    window:{hive:{clearDraft(){}},addEventListener(){}}, LP:{running:true}, renderBar(){}, setTimeout(){},clearTimeout(){} };
-  world.act = p => { world.calls.push(p); };
-  world.$ = name => name === 's-in' ? world.ta : null;
-  const vm = require('node:vm');
-  vm.runInNewContext(html.slice(html.indexOf('const receipts='),html.indexOf('function renderBar()')),world);
-  world.runCoach(world.ta.value);
-  assert.equal(world.ta.value,'');
-  world.viewMode='horizon';
-  world.ta.value='Second';
-  world.runCoach(world.ta.value);
-  assert.deepEqual(world.calls.map(x=>x.instruction),['First','Second']);
-  assert.equal(world.calls[1].horizon,'horizon');
-  world.ta.value='Editing';
-  world.coachReceipt({id:world.calls[1].receipt,ok:true,queued:true});
-  world.coachReceipt({id:world.calls[0].receipt,ok:false});
-  assert.equal(world.ta.value,'Editing');
-});
 test('A current question lives next to the Workspace composer, with past requests retained',async()=>{
   const {sessionContent,decisionHtml}=await load();
   const task={id:9,status:'needs',why:'Device unreachable',need:'Connect the device.'};
@@ -223,29 +203,6 @@ test('review is explicit, reversible and scoped to the result the owner saw', as
   assert.equal(isReviewed({...t, reviewed_at:120}),true);
   assert.equal(isReviewed({...t, reviewed_at:120,updated:121}),false);
   assert.equal(isReviewed({...t, updated:0}),false);
-});
-
-test('planner review retains week view, active edits, dashed flexible blocks, and only unchanged selections', () => {
-  const html = fs.readFileSync(path.join(__dirname,'../../product-design/web/planner.html'),'utf8');
-  const vm = require('node:vm');
-  const block = {kind:'calendar', id:'a', status:'pending',start:'2026-12-21T12:00:00',end:'2026-12-21T13:00:00',title:'Lunch',goal_ids:[1,88]};
-  const payload = {section:'calendar',goals:[{id:1,title:'Study'}],lp:{plan:{local_now:'2026-12-21T10:00:00-06:00',items:[block]}}};
-  const world = vm.createContext({window:{addEventListener(){}},render(){},structuredClone});
-  const run = code => vm.runInContext(code,world);
-  run(html.slice(html.indexOf('const BOOT='),html.indexOf('function renderBar()')).replace('/*planner*/{}',JSON.stringify(payload)));
-  assert.equal(run('dayCount'),7);
-  assert.equal(run('visibleDays().length'),7);
-  assert.equal(run('goalsFor(ITEMS[0]).length'),1);
-  assert.equal(run('chosen(ITEMS[0])'),false);
-  run("dayOffset=7;toggle(ITEMS[0]);updatePlanner(structuredClone(BOOT))");
-  assert.equal(run("dayOffset===7&&chosen(ITEMS[0])"),true);
-  run("editObj={id:'a'};const next=structuredClone(BOOT);next.lp.plan.items[0].title='Changed';updatePlanner(next)");
-  assert.equal(run('ITEMS[0].title'),'Lunch');
-  run('editObj=null;resumeUpdates()');
-  assert.equal(run('ITEMS[0].title'),'Changed');
-  assert.equal(run('chosen(ITEMS[0])'),false);
-  assert.ok(html.includes('border:1.5px dashed var(--pc)'), 'Life Coach flexible task blocks must render with dashed borders');
-  assert.ok(!html.includes('>Coach</button>') && !html.includes('>Check-In<') && !html.includes('>Notes${'), 'Life Coach must remove redundant Coach/Notes/Check-In tabs');
 });
 
 test('autoAllowsHtml renders toggleable approval permissions even when no auto-allow is saved yet', async () => {
@@ -333,34 +290,11 @@ test('splitWorkspaceReplies preserves pinned/unread reading text, sortPanelTasks
   const rich = renderRichOutcomeHtml('# Findings\n\n| Col A | Col B |\n|---|---|\n| 1 | 2 |\n\n![Proof](/api/files/77)\n\nSee [Rules](hive://knowledge?tab=rules).', esc);
   assert.ok(rich.includes('<h1>Findings</h1>') && rich.includes('<table>') && rich.includes('<th>Col A</th>') && rich.includes('openLightbox(\'/api/files/77\'') && rich.includes("openHiveTarget('hive://knowledge?tab=rules')"));
 
-  // Tasks tab badge must equal unread + in-progress count, and Life Coach schedule must dedup [Hive] duplicates & lay out overlapping events side-by-side without collisions.
+  // Tasks tab badge must equal unread + in-progress count.
   const indexHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
   const appCss = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
   assert.ok(indexHtml.includes('unreadTasks.length + activeTasks.length'), 'Web Tasks tab badge must equal unread + in-progress sum');
   assert.ok(appCss.includes('#sel-reply') && appCss.includes('z-index:9500'), 'Web Quote button must float at top z-index');
-
-  const plannerHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/planner.html'), 'utf8');
-  assert.ok(!plannerHtml.includes('Notes${memN?` · '), 'Life Coach Notes tab must not use middle-dot separator');
-  const pScript = plannerHtml.match(/<script>([\s\S]*)<\/script>/)[1];
-  const fnMatch = pScript.match(/(const normCalTitle=[\s\S]*?function layoutDayEvents[\s\S]*?return out;\n})/);
-  assert.ok(fnMatch, 'planner.html must define dedupExistingEvents and layoutDayEvents');
-  const { dedupExistingEvents, layoutDayEvents } = new Function('START_HR', 'H_PX', 'parseMin', `${fnMatch[1]};return {dedupExistingEvents,layoutDayEvents};`)(6, 68, iso => {
-    const m = String(iso || '').match(/T(\d{2}):(\d{2})/); return m ? +m[1] * 60 + +m[2] : null;
-  });
-  const rowsCal = [{ id: 'c1', title: 'Credit card payment', start: '2026-12-21T15:30:00-06:00', end: '2026-12-21T16:15:00-06:00', external_id: 'e1' }];
-  const deduped = dedupExistingEvents([
-    { title: '[Hive] Credit card payment', start: '2026-12-21T15:30:00-06:00', end: '2026-12-21T16:15:00-06:00' },
-    { title: 'Dentist', start: '2026-12-21T15:45:00-06:00', end: '2026-12-21T16:30:00-06:00' },
-  ], rowsCal);
-  assert.deepEqual(deduped.map(e => e.title), ['Dentist'], 'Duplicate [Hive] Apple Calendar events must be deduplicated against Hive blocks');
-  const placed = layoutDayEvents([
-    { kind: 'prop', a: 15 * 60 + 30, b: 16 * 60 + 15 },
-    { kind: 'real', a: 15 * 60 + 45, b: 16 * 60 + 30 },
-  ]);
-  assert.equal(placed.length, 2);
-  assert.equal(placed[0].cols, 2);
-  assert.equal(placed[1].cols, 2);
-  assert.notEqual(placed[0].col, placed[1].col, 'Overlapping timeline blocks must sit in separate side-by-side columns');
 });
 
 test('rich task outcomes render colored diffs, embedded outcome HTML, Install label, and Setup Export/Import', async () => {
@@ -385,15 +319,15 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   // Unified Your Apps + Discover, overflow menu instead of repeated buttons/X, zero ugly Discover screenshots, dependencies & timestamps, and Settings IA.
   const { appsPageHtml, marketCardsHtml, subRailInnerHtml } = await import('../../product-design/web/panels.js');
   const appsHtml = appsPageHtml({
-    state: { apps: [{ slug: 'life-coach', title: 'Life Coach', description: 'Calendar planner', tweakable: true }], rules: [{ id: 7, scope: 'site:youtube.com', text: 'Hide shorts', code: '.shorts{display:none}' }] },
-    appsTab: 'yours', market: [{ slug: 'life-coach', title: 'Life Coach', description: 'Calendar planner' }], marketQuery: '',
+    state: { apps: [{ slug: 'web-highlighter', title: 'Web Highlighter', description: 'Highlight notes', tweakable: true }], rules: [{ id: 7, scope: 'site:youtube.com', text: 'Hide shorts', code: '.shorts{display:none}' }] },
+    appsTab: 'yours', market: [{ slug: 'web-highlighter', title: 'Web Highlighter', description: 'Highlight notes' }], marketQuery: '',
     ruleTab: r => r.code ? 'tweaks' : 'agent', scopeName: s => s, esc,
   });
   const mktHtml = marketCardsHtml([{ slug: 'mac-screen-recorder-audio', title: 'Mac Screen Recorder', description: 'Record screen', preview_url: 'https://example.com/ugly.png' }], [], esc);
   assert.ok(!mktHtml.includes('<img'), 'Discover rows must use crisp icons and never render ugly preview screenshots');
   assert.ok(appsHtml.includes('Your Apps') && appsHtml.includes('Discover'), 'Apps page must unify into Your Apps + Discover tabs');
   assert.ok(!appsHtml.includes('Tweak with Agent') && !appsHtml.includes('>Custom<') && !appsHtml.includes('Meta Extensions'), 'Apps page must drop duplicate Custom/Meta tabs and Tweak with Agent button');
-  assert.ok(appsHtml.includes('class="ov-menu"') && appsHtml.includes('Life Coach') && appsHtml.includes('Site Extension'), 'Your Apps must unify apps + site extensions behind overflow menu');
+  assert.ok(appsHtml.includes('class="ov-menu"') && appsHtml.includes('Web Highlighter') && appsHtml.includes('Site Extension'), 'Your Apps must unify apps + site extensions behind overflow menu');
   assert.ok(rulesTabHtml.includes('Agent Rules') && rulesTabHtml.includes('Context Summary') && rulesTabHtml.includes('Site Playbooks'), 'Settings Rules tab must house Agent Rules, Context Summary, and Site Playbooks');
   const railHtml = subRailInnerHtml({
     openSub: null, pTasks: [{ id: 10, title: 'Step 1', status: 'working', updated: 100 }, { id: 11, title: 'Step 2', status: 'open', depends_on: 10, depends_on_json: '[10]', updated: 101 }, { id: 12, title: 'Step 3', status: 'done', updated: 102 }],
@@ -406,23 +340,7 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
   const appCss = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
   assert.ok(idxHtml.includes('class="tab back-arrow"') && !idxHtml.includes('← Hive'), 'Session top-left must show a single back arrow instead of redundant Hive logo/text');
   assert.ok(appCss.includes('.step-box { display:flex; flex-direction:column; gap:6px; padding:4px 0 4px 10px; margin-left:6px; border-left:2px solid var(--line); background:transparent; }'), 'Activity & logs expanded step details must sit flat on canvas without card boxes');
-  // Life Coach anchored popover placement & inline block quoting.
-  const plannerHtml = fs.readFileSync(path.join(__dirname, '../../product-design/web/planner.html'), 'utf8');
-  assert.ok(plannerHtml.includes('class="lp-popover') && plannerHtml.includes('id="m-quote"'), 'Life Coach block popover must anchor next to block with 1-click Quote action');
-  assert.ok(plannerHtml.includes('.lp-ev.prop.compact{padding:2px 6px 2px 24px}'), 'Compact calendar blocks must preserve 24px left padding so checkbox never collides with title');
   const vm = require('node:vm');
-  const actions = [];
-  const pWorld = vm.createContext({
-    window: { hive: { state: { embed_composer: true }, action: a => actions.push(a) }, webkit: { messageHandlers: { hive: {} } }, addEventListener() {} },
-    render() {}, renderPop() {}, setHi() {}, resumeUpdates() {}, structuredClone,
-  });
-  vm.runInContext(plannerHtml.slice(plannerHtml.indexOf('const BOOT='), plannerHtml.indexOf('function renderBar()')).replace('/*planner*/{}', JSON.stringify({ lp: { plan: { tz_offset: '-06:00', local_now: '2026-12-22T10:00:00-06:00', items: [] } } })), pWorld);
-  const rightPl = vm.runInContext('computePopoverPlacement({left:120,right:260,top:200,bottom:260,width:140,height:60}, 292, 160, 1440, 900, 1150)', pWorld), leftFlip = vm.runInContext('computePopoverPlacement({left:980,right:1130,top:200,bottom:260,width:150,height:60}, 292, 160, 1440, 900, 1146)', pWorld), narrowPl = vm.runInContext('computePopoverPlacement({left:40,right:350,top:180,bottom:240,width:310,height:60}, 292, 160, 390, 844, 385)', pWorld);
-  assert.ok(rightPl.side === 'right' && rightPl.left === 270 && leftFlip.side === 'left' && leftFlip.left === 678 && narrowPl.side === 'bottom');
-  const qStr = vm.runInContext('buildBlockQuote({kind:"calendar",title:"Email or visit Eric",start:"2026-12-22T13:00:00-06:00",end:"2026-12-22T14:00:00-06:00"})', pWorld);
-  assert.ok(qStr.includes('Email or visit Eric') && qStr.includes('1p–2p'), `unexpected block quote: ${qStr}`);
-  vm.runInContext('quoteItem({kind:"calendar",title:"Email or visit Eric",start:"2026-12-22T13:00:00-06:00",end:"2026-12-22T14:00:00-06:00"})', pWorld);
-  assert.ok(actions.length === 1 && actions[0].kind === 'coach_focus_composer' && actions[0].quote === true && actions[0].quote_text.includes('Email or visit Eric') && actions[0].text.startsWith('\uE000') && actions[0].text.includes('\uE001'));
   const { queuedStripHtml, createReadAloudController } = await import('../../product-design/web/panels.js');
   const stopWsHtml = taskOutcomeWorkspaceHtml({ inspected: { id: 99, title: 'Refactor', status: 'done', updated: 100 }, det: { outcome: 'Done', updated: 100 }, ttsSpeaking: true, hasCanvas: false, kept: false, now: 120, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc });
   const qHtml = queuedStripHtml([{ id: 7, text: 'Follow up after tests finish' }], esc);
@@ -675,120 +593,30 @@ test('pending approval suppresses duplicate Web decision cards, clipped Waiting-
   assert.ok(rvPin.displayed?.rev === 1 && rvPin.hasNewer && !rvPin.showAll && rvPinHtml.includes('Version one report') && !rvPinHtml.includes('Version two report') && rvPinHtml.includes('New update available') && rvPinHtml.includes('selectOutcomeRev(2884,2)') && rvPinHtml.includes('/api/tasks/2884/outcome/view?rev=701') && rvAllHtml.includes('v1 — 5m ago') && rvAllHtml.includes('Latest — now') && rvAllHtml.indexOf('Version one report') < rvAllHtml.indexOf('Version two report') && idxHtml.includes('viewedOutcomeRev') && idxHtml.includes('selectOutcomeRev') && webCss.includes('.rev-pill.on') && webCss.includes('font-weight:500'));
 });
 
-test('Life Coach Must complete toggle, UTC Z/offset timezone conversion, and Enter-to-confirm focus without Confirm buttons', async () => {
-  const html = fs.readFileSync(path.join(__dirname, '../../product-design/web/planner.html'), 'utf8'), vm = require('node:vm');
-  assert.ok(html.includes('lp-must-pill') && html.includes('data-must=') && html.includes('data-exmust=') && html.includes('id="m-must"') && html.includes('id="ws-must"'));
-  assert.ok(!html.includes('· Draft') && !html.includes('id="m-confirm"') && !html.includes('id="ws-confirm"') && html.includes('id="lp-body" tabindex="-1"') && html.includes('id="m-pop" tabindex="-1"') && html.includes('.lp-popover:focus,#lp-body:focus{outline:none}'));
-  // 1. Must complete toggle persists, sorts first, and rescheduleItems respects circadian active_window.
-  const writes = [], mcPay = { section: 'calendar', goals: [], lp: { active_window: { start_min: 760, end_min: 1530, label: '12:40–01:30' }, plan: { generated_at: 100, tz_offset: '-06:00', local_now: '2026-12-25T10:00:00-06:00', items: [
-    { id: 'c1', kind: 'calendar', title: 'Routine review', start: '2026-12-26T14:00:00-06:00', end: '2026-12-26T14:30:00-06:00', status: 'pending', priority: 5, must_complete: false, reminder_ids: ['r1'] },
-    { id: 'r1', kind: 'reminder', title: 'Routine review', block_id: 'c1', status: 'pending', priority: 5, must_complete: false },
-    { id: 'c2', kind: 'calendar', title: 'Submit grant', start: '2026-12-27T15:00:00-06:00', end: '2026-12-27T15:45:00-06:00', status: 'pending', priority: 5, must_complete: false, reminder_ids: ['r2'] },
-    { id: 'r2', kind: 'reminder', title: 'Submit grant', block_id: 'c2', status: 'pending', priority: 5, must_complete: false },
-  ], existing_reminders: [{ external_id: 'ar-1', title: 'Call bank', completed: false, must_complete: false }, { external_id: 'ar-2', title: 'Pay rent', completed: false, must_complete: false }] } } };
-  const w1 = vm.createContext({ window: { hive: { action: p => { writes.push(p); return Promise.resolve({ ok: true }); } }, addEventListener() {} }, render() {}, renderBar() {}, renderPop() {}, setHi() {}, resumeUpdates() {}, setTimeout() {}, clearTimeout() {}, structuredClone });
-  vm.runInContext(html.slice(html.indexOf('const BOOT='), html.indexOf('function renderBar()')).replace('/*planner*/{}', JSON.stringify(mcPay)), w1);
-  assert.equal(vm.runInContext("toggleMustComplete('r2', false)", w1), true);
-  assert.deepEqual([vm.runInContext("ITEMS.find(x=>x.id==='r2').must_complete", w1), vm.runInContext("ITEMS.find(x=>x.id==='c2').must_complete", w1), vm.runInContext("ITEMS.find(x=>x.id==='c2').priority", w1)], [true, true, 1]);
-  assert.equal(vm.runInContext("toggleMustComplete('ex:ar-2', true)", w1), true);
-  assert.ok(vm.runInContext("EX_REMS.find(x=>x.external_id==='ar-2').must_complete", w1) && writes.some(w => w.kind === 'planner_update_items' && Array.isArray(w.existing_reminders)));
-  assert.deepEqual(Array.from(vm.runInContext("ITEMS.filter(i=>i.kind==='reminder').sort((a,b)=>(isMust(b)?1:0)-(isMust(a)?1:0)).map(i=>i.id)", w1)), ['r2', 'r1']);
-  const placedMc = vm.runInContext("prioritizeAsap(['c1', 'c2'], '2026-12-25T10:00:00-06:00')", w1);
-  assert.ok(placedMc[0].id === 'c2' && placedMc[0].start === '2026-12-25T12:40:00-06:00' && placedMc[1].s >= 760);
-  // 2. UTC Z & mismatched-offset ISO conversion into PLAN.tz_offset while preserving matching/offsetless wall-clock times.
-  const tzPay = { section: 'calendar', goals: [], lp: { active_window: { start_min: 760, end_min: 1530 }, plan: { generated_at: 200, tz_offset: '-06:00', local_now: '2026-12-27T12:00:00-06:00',
-    items: [{ id: 'c1', kind: 'calendar', title: 'Prep slides', start: '2026-12-27T13:30:00-06:00', end: '2026-12-27T14:30:00-06:00', status: 'pending', priority: 5 }],
-    existing_events: [{ title: 'Weekly AI Chit Chat', start: '2026-12-27T19:30:00Z', end: '2026-12-27T21:00:00Z', all_day: false }, { title: 'Evening Sync', start: '2026-12-28T01:00:00Z', end: '2026-12-28T02:00:00Z', all_day: false }], existing_reminders: [] } } };
-  const w2 = vm.createContext({ window: { hive: { action: () => Promise.resolve({ ok: true }) }, addEventListener() {} }, render() {}, renderBar() {}, renderPop() {}, setHi() {}, resumeUpdates() {}, setTimeout() {}, clearTimeout() {}, structuredClone });
-  vm.runInContext(html.slice(html.indexOf('const BOOT='), html.indexOf('function renderBar()')).replace('/*planner*/{}', JSON.stringify(tzPay)), w2);
-  assert.deepEqual([vm.runInContext("parseDay('2026-12-27T19:30:00Z')", w2), vm.runInContext("parseMin('2026-12-27T19:30:00Z')", w2), vm.runInContext("parseMin('2026-12-27T21:00:00Z')", w2)], ['2026-12-27', 810, 900]);
-  assert.deepEqual(Array.from(vm.runInContext("blockSpan({start:'2026-12-27T19:30:00Z',end:'2026-12-27T21:00:00Z'},'2026-12-27')", w2)), [810, 900]);
-  assert.deepEqual([vm.runInContext("parseDay('2026-12-28T01:00:00Z')", w2), vm.runInContext("parseMin('2026-12-28T01:00:00Z')", w2), vm.runInContext("blockSpan({start:'2026-12-28T01:00:00Z',end:'2026-12-28T02:00:00Z'},'2026-12-28')", w2)], ['2026-12-27', 1140, null]);
-  assert.deepEqual(Array.from(vm.runInContext("blockSpan({start:'2026-12-28T01:00:00Z',end:'2026-12-28T02:00:00Z'},'2026-12-27')", w2)), [1140, 1200]);
-  assert.match(vm.runInContext("fmtDay('2026-12-28T01:00:00Z')", w2), /Dec 27/);
-  assert.deepEqual([vm.runInContext("parseDay('2026-12-27T15:00:00-05:00')", w2), vm.runInContext("parseMin('2026-12-27T15:00:00-05:00')", w2), vm.runInContext("parseMin('2026-12-27T13:30:00-06:00')", w2), vm.runInContext("parseMin('2026-12-27T13:30:00')", w2), vm.runInContext("parseDay('2026-12-27')", w2)], ['2026-12-27', 840, 810, 810, '2026-12-27']);
-  assert.equal(vm.runInContext("prioritizeAsap(['c1'], '2026-12-27T13:20:00-06:00')", w2)[0].start, '2026-12-27T15:15:00-06:00');
-  vm.runInContext("PLAN.tz_offset=''", w2); const expLoc = new Date('2026-12-27T19:30:00Z');
-  assert.equal(vm.runInContext("parseMin('2026-12-27T19:30:00Z')", w2), expLoc.getHours() * 60 + expLoc.getMinutes());
-  // 3. Enter-to-confirm works while LP.running, moves focus off buttons/composer, and flashes on already-synced items.
-  const scriptSrc = html.slice(html.indexOf('<script>') + 8, html.lastIndexOf('</script>')), actions = [], docListeners = {};
-  let winFocused = 0, activeEl = null;
-  const makeEl = (id, tag = 'DIV', opts = {}) => ({
-    id, tagName: tag, style: {}, dataset: opts.dataset || {}, value: opts.value || '', scrollTop: 0, scrollHeight: 32, blurred: 0, focused: 0, focusOpts: null, _html: '',
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    get innerHTML() { return this._html; },
-    set innerHTML(v) {
-      this._html = String(v);
-      const valOf = eid => (this._html.match(new RegExp(`id="${eid}"[^>]*value="([^"]*)"`)) || [])[1] || '';
-      if (id === 'lp-pop') {
-        if (this._html.includes('id="m-pop"')) {
-          Object.assign(els, { 'm-pop': makeEl('m-pop'), 'm-t': makeEl('m-t', 'INPUT', { value: valOf('m-t') }), 'm-p': makeEl('m-p', 'INPUT', { value: valOf('m-p') || 'projects' }), 'm-cal': makeEl('m-cal', 'INPUT', { value: valOf('m-cal') || 'Hive' }), 'm-d': makeEl('m-d', 'INPUT', { value: valOf('m-d') }), 'm-s': makeEl('m-s', 'INPUT', { value: valOf('m-s') }), 'm-e': makeEl('m-e', 'INPUT', { value: valOf('m-e') }), 'm-n': makeEl('m-n', 'TEXTAREA') });
-          for (const bid of ['m-ws', 'm-quote', 'm-must', 'm-asap', 'm-later', 'm-done-hd']) els[bid] = makeEl(bid, 'BUTTON');
-        } else delete els['m-pop'];
-      }
-      if (id === 'lp-body' && this._html.includes('id="ws-wrap"')) {
-        Object.assign(els, { 'ws-wrap': makeEl('ws-wrap'), 'ws-title': makeEl('ws-title', 'INPUT', { value: 'Draft Block' }), 'ws-newstep': makeEl('ws-newstep', 'INPUT'), 'ws-newdoc': makeEl('ws-newdoc', 'INPUT') });
-        for (const bid of ['ws-quote', 'ws-del', 'ws-done', 'ws-must']) els[bid] = makeEl(bid, 'BUTTON');
-      }
-      if (id === 'lp-body' && this._html.includes('id="b-addrem"')) Object.assign(els, { 'b-addrem': makeEl('b-addrem', 'BUTTON'), 'lp-scroll': makeEl('lp-scroll'), 'lp-sbody': makeEl('lp-sbody') });
-      if (id === 'lp-bar' && this._html.includes('id="b-more"')) els['b-more'] = makeEl('b-more', 'BUTTON');
-    },
-    focus(o) { this.focused++; this.focusOpts = o || null; activeEl = this; }, blur() { this.blurred++; if (activeEl === this) activeEl = null; },
-    select() {}, click() {}, getBoundingClientRect: () => ({ left: 100, right: 240, top: 120, bottom: 180, width: 140, height: 60 }),
-    closest: sel => (opts.closest ? opts.closest(sel) : null), querySelector: () => null, querySelectorAll: () => [],
-  });
-  const els = Object.fromEntries(['lp-bar', 'lp-next-host', 'lp-reply-host', 'lp-custom', 'lp-body', 'lp-steer', 'lp-pop'].map(k => [k, makeEl(k)]));
-  const doc = { get activeElement() { return activeEl; }, body: { style: {} }, getElementById: id => els[id] || null, querySelector: () => null, querySelectorAll: () => [], addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); } };
-  const entPay = { section: 'calendar', goals: [], lp: { running: true, plan: { generated_at: 300, tz_offset: '-06:00', local_now: '2026-12-25T13:00:00-06:00', items: [
-    { id: 'cal-draft', kind: 'calendar', title: 'Draft Block', start: '2026-12-25T14:00:00-06:00', end: '2026-12-25T15:00:00-06:00', status: 'pending', external_id: '' },
-    { id: 'cal-draft-2', kind: 'calendar', title: 'Draft Block 2', start: '2026-12-25T15:30:00-06:00', end: '2026-12-25T16:30:00-06:00', status: 'proposed', external_id: '' },
-    { id: 'cal-synced', kind: 'calendar', title: 'Synced Block', start: '2026-12-25T17:00:00-06:00', end: '2026-12-25T18:00:00-06:00', status: 'applied', external_id: 'ek-1' },
-  ], existing_events: [], existing_reminders: [] } } };
-  const win = { innerWidth: 1280, innerHeight: 800, focus() { winFocused++; }, addEventListener() {}, hive: { state: { embed_composer: true }, action: p => { actions.push(p); return Promise.resolve({ ok: true }); } } };
-  const w3 = vm.createContext({ window: win, document: doc, innerWidth: 1280, innerHeight: 800, parent: null, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, structuredClone });
-  vm.runInContext(scriptSrc.replace('/*planner*/{}', JSON.stringify(entPay)), w3);
-  const pressEnter = () => { let prevented = false, stopped = false; const ev = { key: 'Enter', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } }; for (const fn of (docListeners.keydown || [])) fn(ev); return { prevented, stopped }; };
-  const composerTa = makeEl('s-in', 'TEXTAREA'); activeEl = composerTa;
-  win.__plannerTest.openItem('cal-draft', null, false);
-  assert.ok(!els['lp-pop'].innerHTML.includes('m-confirm') && composerTa.blurred === 1 && winFocused >= 1 && activeEl === els['m-pop'] && els['m-pop'].focusOpts?.preventScroll === true);
-  const e1 = pressEnter(); await new Promise(r => setImmediate(r));
-  assert.ok(e1.prevented && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft')));
-  actions.length = 0; const chkBtn = makeEl('chk-2', 'BUTTON', { dataset: { pick: 'cal-draft-2' }, closest: sel => sel.includes('.lp-ev') ? { dataset: { id: 'cal-draft-2' } } : null });
-  activeEl = chkBtn; vm.runInContext("toggle(ITEMS.find(i => i.id === 'cal-draft-2'))", w3);
-  assert.ok(chkBtn.blurred === 1 && activeEl === els['lp-body']);
-  const e2 = pressEnter(); await new Promise(r => setImmediate(r));
-  assert.ok(e2.prevented && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft-2')));
-  actions.length = 0; vm.runInContext("selected.clear();toggle(ITEMS.find(i => i.id === 'cal-draft-2'))", w3); activeEl = chkBtn; const pb = chkBtn.blurred;
-  const e3 = pressEnter(); await new Promise(r => setImmediate(r));
-  assert.ok(e3.prevented && e3.stopped && chkBtn.blurred === pb + 1 && actions.some(a => a.kind === 'planner_apply' && a.item_ids.includes('cal-draft-2')));
-  actions.length = 0; win.__plannerTest.openItem('cal-synced', null, false);
-  const e4 = pressEnter(); await new Promise(r => setImmediate(r));
-  assert.ok(e4.prevented && actions.filter(a => a.kind === 'planner_apply').length === 0 && win.__plannerTest.state.flashMsg === 'Already synced to Calendar');
-  win.__plannerTest.openTaskWorkspace('cal-draft');
-  assert.ok(!els['lp-body'].innerHTML.includes('ws-confirm') && activeEl === els['lp-body']);
-});
-
-test('Unified shell Project -> Agent Session -> Task hierarchy, zoomable lightbox, CSS invariants, and clarify payload', async () => {
+test('Unified shell Project -> Agent Session -> Task hierarchy, zoomable lightbox, CSS invariants, Life Coach removal, Logs filtering, and clarify payload', async () => {
   const webDir = path.join(__dirname, '../../product-design/web'), { pathToFileURL } = require('node:url'), indexSrc = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8'), chatSrc = fs.readFileSync(path.join(webDir, 'chat.js'), 'utf8'), panelsSrc = fs.readFileSync(path.join(webDir, 'panels.js'), 'utf8'), v5Css = fs.readFileSync(path.join(webDir, 'calm-rail-v5.css'), 'utf8'), mcpSrc = fs.readFileSync(path.join(webDir, 'mcp-tasks.html'), 'utf8');
-  assert.ok(!fs.existsSync(path.join(webDir, 'focus.js')));
-  assert.ok(indexSrc.includes('href="calm-rail-v5.css"') && indexSrc.includes("import('./calm-rail-v5.js')") && indexSrc.includes('createCalmRailV5Controller(') && indexSrc.includes('bindStructuredReviewHandlers(') && !indexSrc.includes('toggleCalmRailV5') && !indexSrc.includes('focus.js') && !indexSrc.includes('layout-toggle'));
+  assert.ok(!fs.existsSync(path.join(webDir, 'focus.js')) && !fs.existsSync(path.join(webDir, 'planner.html')) && !fs.existsSync(path.join(webDir, 'life-os.html')));
+  assert.ok(indexSrc.includes('href="calm-rail-v5.css"') && indexSrc.includes("import('./calm-rail-v5.js')") && indexSrc.includes('createCalmRailV5Controller(') && indexSrc.includes('bindStructuredReviewHandlers(') && !indexSrc.includes('toggleCalmRailV5') && !indexSrc.includes('focus.js') && !indexSrc.includes('layout-toggle') && !indexSrc.includes('Life Coach'));
   assert.ok(indexSrc.includes('class="lb-stage"') && indexSrc.includes('class="lb-controls"') && indexSrc.includes('id="lb-native"') && indexSrc.includes('createImageLightboxController') && indexSrc.includes('renderOwnerMessagePartsHtml') && chatSrc.includes('lightboxNativeZoom') && chatSrc.includes('zoomLightboxAt') && chatSrc.includes('class="attachment attachment-img"'));
   assert.ok(mcpSrc.includes('class="mcp-img"') && mcpSrc.includes('openMcpLightbox'));
-  assert.ok(panelsSrc.includes('structuredReviewHtml(') && !panelsSrc.includes('Interface Layout') && !panelsSrc.includes('Classic layout') && panelsSrc.includes('inlineDecisionCardHtml('));
+  assert.ok(panelsSrc.includes('structuredReviewHtml(') && !panelsSrc.includes('Interface Layout') && !panelsSrc.includes('Classic layout') && !panelsSrc.includes('Life Coach') && panelsSrc.includes('inlineDecisionCardHtml('));
   assert.ok(v5Css.includes('max-width:740px') && v5Css.includes('.v5-rbtn.on { background:var(--v5-act); color:var(--fg); font-weight:500; }') && v5Css.includes('.v5-tbtn.on { background:var(--v5-act); color:var(--fg); font-weight:500; }') && v5Css.includes('.sr-opt[aria-pressed="true"] { background:var(--honey-surface); border-color:rgba(91,155,248,.4); color:var(--fg); font-weight:500; }'));
   assert.ok(!/text-transform\s*:\s*uppercase|gradient\(|@keyframes\s+pulse/i.test(v5Css));
-  const v5 = await import(pathToFileURL(path.join(webDir, 'calm-rail-v5.js')).href), { lightboxNativeZoom, clampLightboxPan, zoomLightboxAt } = await load(), esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const state = { now: Date.now(), approvals: [], projects: [{ slug: 'hive', name: 'Hive', path: '/tmp/hive' }], apps: [{ slug: 'life-coach', title: 'Life Coach', kind: 'app', description: 'Daily planner' }], objects: [{ id: 1, kind: 'note', title: 'Release plan', summary: 'Ship calmly', updated: Date.now() }], tasks: [{ id: 77, project: 'hive', session_title: 'Release session', title: 'External review task', status: 'needs', agent_role: 'external', agent_name: 'codex:77', agent_id: 9, updated: Date.now() }, { id: 78, project: '/tmp/hive', session_title: 'Release session', title: 'Verify staging build', status: 'working', agent_role: 'external', agent_name: 'codex:77', agent_id: 9, updated: Date.now() - 1000 }] };
+  const v5 = await import(pathToFileURL(path.join(webDir, 'calm-rail-v5.js')).href), { lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, foldLogBlocks, stripTrailingEndTurn } = await load(), esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const state = { now: Date.now(), approvals: [], projects: [{ slug: 'hive', name: 'Hive', path: '/tmp/hive' }], apps: [{ slug: 'web-highlighter', title: 'Web Highlighter', kind: 'app', description: 'Highlight web pages' }], objects: [{ id: 1, kind: 'note', title: 'Release plan', summary: 'Ship calmly', updated: Date.now() }], tasks: [{ id: 77, project: 'hive', session_title: 'Release session', title: 'External review task', status: 'needs', agent_role: 'external', agent_name: 'codex:77', agent_id: 9, updated: Date.now() }, { id: 78, project: '/tmp/hive', session_title: 'Release session', title: 'Verify staging build', status: 'working', agent_role: 'external', agent_name: 'codex:77', agent_id: 9, updated: Date.now() - 1000 }] };
   const projects = v5.deriveProjects(state), views = v5.deriveViews(state);
-  const html = v5.renderCalmRailShellHtml({ state, ui: { route: 'home', doneSched: new Set() }, projects, views, market: [], esc });
+  const html = v5.renderCalmRailShellHtml({ state, ui: { route: 'home' }, projects, views, market: [], esc });
   const projHtml = v5.renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'hive' }, projects, views, market: [], esc });
   const agentHtml = v5.renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: 'x:codex:77', agentTab: 'tasks' }, projects, views, market: [], esc });
   const taskHtml = v5.renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 78 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">Working</div>', esc });
-  assert.ok((html.match(/<aside\b/g) || []).length === 1 && !html.includes('Classic layout') && !html.includes('Focus layout') && !html.includes('·'));
+  assert.ok((html.match(/<aside\b/g) || []).length === 1 && !html.includes('Classic layout') && !html.includes('Focus layout') && !html.includes('Life Coach') && !html.includes('·'));
   assert.ok(projHtml.includes('1 agent, 2 tasks') && projHtml.includes('data-v5-agent="x:codex:77"') && projHtml.includes('Release session') && !projHtml.includes('·'));
-  assert.ok(agentHtml.includes('External review task') && agentHtml.includes('Verify staging build') && agentHtml.includes('id="v5-session-composer"') && agentHtml.includes('Transfer to Hive') && !agentHtml.includes('Live App') && !agentHtml.includes('class="ov-menu"') && !agentHtml.includes('·'));
+  assert.ok(agentHtml.includes('External review task') && agentHtml.includes('Verify staging build') && agentHtml.includes('<h1 class="v5-h1">Hive</h1>') && agentHtml.includes('id="v5-session-composer"') && agentHtml.includes('Transfer to Hive') && !agentHtml.includes('Live App') && !agentHtml.includes('class="ov-menu"') && !agentHtml.includes('·'));
   assert.ok(taskHtml.includes('data-v5-agent="x:codex:77"') && !taskHtml.includes('data-v5-sesstasks') && !taskHtml.includes('id="v5-task-reply"') && !taskHtml.includes('Live App'));
   assert.ok(html.includes('data-v5-route="new_session"') && html.includes('data-v5-railtab="projects"') && html.includes('data-v5-railtab="sessions"') && html.includes('data-v5-route="view"') && !indexSrc.includes('Open Folder'));
+  assert.equal(stripTrailingEndTurn('Done\n```json\n{"done":true}\n```'), 'Done');
+  const cleanLogs = foldLogBlocks([{ id: 1, who: 'agent', text: '{"status":"ok"}' }, { id: 2, who: 'ui', text: '<div class="v5-shell">x</div>' }, { id: 3, who: 'agent', text: 'Real output\n{"done":true}' }], { steps: new Set(['tool-item']) });
+  assert.deepEqual(cleanLogs.map(r => r.text), ['Real output']);
   const nz = lightboxNativeZoom({ naturalWidth: 2400, naturalHeight: 1600, viewportWidth: 1200, viewportHeight: 800 });
   assert.ok(nz.nativeZoom > 2 && clampLightboxPan({ zoom: 1, panX: 50, panY: 50, fitW: 800, fitH: 600, viewportWidth: 1200, viewportHeight: 800 }).panX === 0);
   assert.equal(zoomLightboxAt({ zoom: 1, panX: 0, panY: 0, nextZoom: 2, cursorX: 700, cursorY: 400, centerX: 600, centerY: 400, fitW: 1000, fitH: 600, viewportWidth: 1200, viewportHeight: 800, maxZoom: 6 }).panX, -100);

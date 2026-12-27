@@ -213,7 +213,7 @@ private final class DropForwardingWebView: WKWebView {
 }
 
 struct TaskDashboard: NSViewRepresentable {
-    let id: Int; let version: Int64; var customPath: String? = nil; @Binding var loading: Bool; var bridge: WorkspaceBridge? = nil; var onDropFile: ((URL) -> Void)? = nil; var plannerFailed: (() -> Void)? = nil; var onEmpty: (() -> Void)? = nil; var onFailed: ((String) -> Void)? = nil
+    let id: Int; let version: Int64; var customPath: String? = nil; @Binding var loading: Bool; var bridge: WorkspaceBridge? = nil; var onDropFile: ((URL) -> Void)? = nil; var onEmpty: (() -> Void)? = nil; var onFailed: ((String) -> Void)? = nil
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
     static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
@@ -223,7 +223,7 @@ struct TaskDashboard: NSViewRepresentable {
     """#
     // .defaultClient world (.atDocumentEnd, all frames): isolated Shadow DOM ⌖ Point-to-Edit element highlighter that embeds the clicked element inline into the main composer textbox (like @Quote).
     static let pointScript = #"""
-    (()=>{if(window.__hivePtOn)return;window.__hivePtOn=1;let on=false,root=null,box=null,tag=null;const post=m=>{try{window.webkit?.messageHandlers?.hivePoint?.postMessage(m);}catch{}};window.__hiveFrameOffset=href=>{const fs=[...document.querySelectorAll('iframe')];const f=fs.find(x=>href&&x.src&&(x.src===href||href.startsWith(x.src)))||document.getElementById('lp-live')||fs.find(x=>x.getBoundingClientRect().width>40);if(!f)return[0,0];const r=f.getBoundingClientRect();return[Math.round(r.left),Math.round(r.top)];};const sel=el=>{if(!el||el.nodeType!==1)return'';if(el.id&&/^[A-Za-z_][\w-]*$/.test(el.id))return'#'+el.id;const out=[];for(let c=el;c&&c.nodeType===1&&c!==document.body&&c!==document.documentElement&&out.length<4;c=c.parentElement){if(c.id&&/^[A-Za-z_][\w-]*$/.test(c.id)){out.unshift('#'+c.id);break;}let s=c.tagName.toLowerCase();const cl=typeof c.className==='string'?c.className.trim().split(/\s+/).find(x=>/^[a-z][\w-]{1,22}$/i.test(x)):'';if(cl)s+='.'+cl;const sibs=c.parentElement?[...c.parentElement.children].filter(x=>x.tagName===c.tagName):[];if(sibs.length>1)s+=':nth-of-type('+(sibs.indexOf(c)+1)+')';out.unshift(s);}return out.join(' > ')||el.tagName.toLowerCase();};const lbl=el=>{const t=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||'').replace(/\s+/g,' ').trim();const tg=el.tagName.toLowerCase();if(t)return(t.length>26?t.slice(0,25)+'…':t);return el.id?'#'+el.id:tg;};const mount=()=>{if(root)return root;const host=document.createElement('div');host.id='hive-pt-host';host.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';root=host.attachShadow({mode:'closed'});root.innerHTML='<style>.b{position:fixed;pointer-events:none;border:2px solid #5b9bf8;background:rgba(91,155,248,.13);border-radius:6px;display:none}.t{position:fixed;pointer-events:none;background:#15171c;color:#f3f4f6;border:1px solid #353a47;border-radius:6px;padding:2px 7px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}</style><div class="b"></div><div class="t"></div>';box=root.querySelector('.b');tag=root.querySelector('.t');(document.documentElement||document.body).append(host);return root;};const hideAll=()=>{if(box)box.style.display='none';if(tag)tag.style.display='none';};const setMode=v=>{on=!!v;if(!on)hideAll();for(const f of document.querySelectorAll('iframe')){try{f.contentWindow?.postMessage({__hivePointMode:on},'*');}catch{}}};window.__hiveSetPoint=setMode;addEventListener('message',e=>{if(e.data&&typeof e.data.__hivePointMode==='boolean')setMode(e.data.__hivePointMode);});addEventListener('pointermove',e=>{if(!on)return;const el=document.elementFromPoint(e.clientX,e.clientY);if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME')return;mount();const r=el.getBoundingClientRect();Object.assign(box.style,{display:'block',left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});tag.textContent=lbl(el)+'  '+sel(el);Object.assign(tag.style,{display:'block',left:Math.max(6,Math.min(innerWidth-266,r.left))+'px',top:Math.max(6,r.top-24)+'px'});},true);addEventListener('click',e=>{const el=e.target&&e.target.nodeType===1?e.target:e.target?.parentElement;if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME'||(!on&&!e.altKey))return;e.preventDefault();e.stopImmediatePropagation();const r=el.getBoundingClientRect(),s=sel(el),tg=el.tagName.toLowerCase(),text=(el.innerText||el.getAttribute('aria-label')||el.value||'').trim().slice(0,200),label=lbl(el);const rect={x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)};setMode(false);requestAnimationFrame(()=>requestAnimationFrame(()=>post({kind:'pick',selector:s,tag:tg,text,label,rect,frameHref:location.href})));},true);addEventListener('keydown',e=>{if(e.key==='Escape'&&on){e.preventDefault();setMode(false);post({kind:'mode',active:false});}},true);})();
+    (()=>{if(window.__hivePtOn)return;window.__hivePtOn=1;let on=false,root=null,box=null,tag=null;const post=m=>{try{window.webkit?.messageHandlers?.hivePoint?.postMessage(m);}catch{}};window.__hiveFrameOffset=href=>{const fs=[...document.querySelectorAll('iframe')];const f=fs.find(x=>href&&x.src&&(x.src===href||href.startsWith(x.src)))||fs.find(x=>x.getBoundingClientRect().width>40);if(!f)return[0,0];const r=f.getBoundingClientRect();return[Math.round(r.left),Math.round(r.top)];};const sel=el=>{if(!el||el.nodeType!==1)return'';if(el.id&&/^[A-Za-z_][\w-]*$/.test(el.id))return'#'+el.id;const out=[];for(let c=el;c&&c.nodeType===1&&c!==document.body&&c!==document.documentElement&&out.length<4;c=c.parentElement){if(c.id&&/^[A-Za-z_][\w-]*$/.test(c.id)){out.unshift('#'+c.id);break;}let s=c.tagName.toLowerCase();const cl=typeof c.className==='string'?c.className.trim().split(/\s+/).find(x=>/^[a-z][\w-]{1,22}$/i.test(x)):'';if(cl)s+='.'+cl;const sibs=c.parentElement?[...c.parentElement.children].filter(x=>x.tagName===c.tagName):[];if(sibs.length>1)s+=':nth-of-type('+(sibs.indexOf(c)+1)+')';out.unshift(s);}return out.join(' > ')||el.tagName.toLowerCase();};const lbl=el=>{const t=(el.getAttribute('aria-label')||el.innerText||el.value||el.getAttribute('placeholder')||'').replace(/\s+/g,' ').trim();const tg=el.tagName.toLowerCase();if(t)return(t.length>26?t.slice(0,25)+'…':t);return el.id?'#'+el.id:tg;};const mount=()=>{if(root)return root;const host=document.createElement('div');host.id='hive-pt-host';host.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';root=host.attachShadow({mode:'closed'});root.innerHTML='<style>.b{position:fixed;pointer-events:none;border:2px solid #5b9bf8;background:rgba(91,155,248,.13);border-radius:6px;display:none}.t{position:fixed;pointer-events:none;background:#15171c;color:#f3f4f6;border:1px solid #353a47;border-radius:6px;padding:2px 7px;font:11px/1.4 ui-monospace,Menlo,monospace;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}</style><div class="b"></div><div class="t"></div>';box=root.querySelector('.b');tag=root.querySelector('.t');(document.documentElement||document.body).append(host);return root;};const hideAll=()=>{if(box)box.style.display='none';if(tag)tag.style.display='none';};const setMode=v=>{on=!!v;if(!on)hideAll();for(const f of document.querySelectorAll('iframe')){try{f.contentWindow?.postMessage({__hivePointMode:on},'*');}catch{}}};window.__hiveSetPoint=setMode;addEventListener('message',e=>{if(e.data&&typeof e.data.__hivePointMode==='boolean')setMode(e.data.__hivePointMode);});addEventListener('pointermove',e=>{if(!on)return;const el=document.elementFromPoint(e.clientX,e.clientY);if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME')return;mount();const r=el.getBoundingClientRect();Object.assign(box.style,{display:'block',left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});tag.textContent=lbl(el)+'  '+sel(el);Object.assign(tag.style,{display:'block',left:Math.max(6,Math.min(innerWidth-266,r.left))+'px',top:Math.max(6,r.top-24)+'px'});},true);addEventListener('click',e=>{const el=e.target&&e.target.nodeType===1?e.target:e.target?.parentElement;if(!el||el.id==='hive-pt-host'||el.tagName==='IFRAME'||(!on&&!e.altKey))return;e.preventDefault();e.stopImmediatePropagation();const r=el.getBoundingClientRect(),s=sel(el),tg=el.tagName.toLowerCase(),text=(el.innerText||el.getAttribute('aria-label')||el.value||'').trim().slice(0,200),label=lbl(el);const rect={x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),h:Math.round(r.height)};setMode(false);requestAnimationFrame(()=>requestAnimationFrame(()=>post({kind:'pick',selector:s,tag:tg,text,label,rect,frameHref:location.href})));},true);addEventListener('keydown',e=>{if(e.key==='Escape'&&on){e.preventDefault();setMode(false);post({kind:'mode',active:false});}},true);})();
     """#
     private static let mediaCache: NSCache<NSString, CachedSchemePayload> = { let c = NSCache<NSString, CachedSchemePayload>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
     private static let htmlCache: NSCache<NSString, NSData> = { let c = NSCache<NSString, NSData>(); c.totalCostLimit = 24 * 1024 * 1024; return c }()
@@ -231,66 +231,18 @@ struct TaskDashboard: NSViewRepresentable {
         let cfg = URLSessionConfiguration.ephemeral; cfg.httpMaximumConnectionsPerHost = 8; cfg.timeoutIntervalForRequest = 30
         return URLSession(configuration: cfg)
     }()
-    static func revealFallbackMs(for id: Int) -> Int { id == 0 ? 400 : 300 }
+    static func revealFallbackMs(for id: Int) -> Int { 300 }
     static func cacheKey(for path: String, serverBase: String) -> String { serverBase.isEmpty ? path : "\(serverBase)|\(path)" }
-    static func lifeFallbackCacheKey(for path: String, serverBase: String) -> String? {
-        guard path.hasPrefix("/api/life/view?"), let comps = URLComponents(string: path) else { return nil }
-        let items = comps.queryItems ?? [], filtered = items.filter { $0.name != "section" }
-        guard filtered.count != items.count else { return nil }
-        var base = comps; base.queryItems = filtered
-        return base.string.map { cacheKey(for: $0, serverBase: serverBase) }
-    }
     static func cachedHTML(for path: String, id: Int, serverBase: String = "") -> Data? {
-        if let hit = htmlCache.object(forKey: cacheKey(for: path, serverBase: serverBase) as NSString) as Data? { return hit }
-        return id == 0 ? lifeFallbackCacheKey(for: path, serverBase: serverBase).flatMap { htmlCache.object(forKey: $0 as NSString) as Data? } : nil
+        htmlCache.object(forKey: cacheKey(for: path, serverBase: serverBase) as NSString) as Data?
     }
     static func storeCachedHTML(_ data: Data, for path: String, id: Int, serverBase: String = "") {
         guard !data.isEmpty else { return }
         let nsData = data as NSData
         htmlCache.setObject(nsData, forKey: cacheKey(for: path, serverBase: serverBase) as NSString, cost: data.count)
-        if id == 0, let fallback = lifeFallbackCacheKey(for: path, serverBase: serverBase) { htmlCache.setObject(nsData, forKey: fallback as NSString, cost: data.count) }
     }
     static func evictCachedHTML(for path: String, id: Int, serverBase: String = "") {
         htmlCache.removeObject(forKey: cacheKey(for: path, serverBase: serverBase) as NSString)
-        if id == 0, let fallback = lifeFallbackCacheKey(for: path, serverBase: serverBase) { htmlCache.removeObject(forKey: fallback as NSString) }
-    }
-    static func jsonObjectRange(in data: Data, after marker: String) -> Range<Data.Index>? {
-        guard let found = data.range(of: Data(marker.utf8)) else { return nil }
-        var i = found.upperBound
-        while i < data.endIndex, data[i] == 0x20 || data[i] == 0x09 { i = data.index(after: i) }
-        guard i < data.endIndex, data[i] == 0x7B else { return nil }
-        let start = i; var depth = 0, inString = false, escaped = false
-        while i < data.endIndex {
-            let b = data[i]
-            if inString {
-                if escaped { escaped = false } else if b == 0x5C { escaped = true } else if b == 0x22 { inString = false }
-            } else if b == 0x22 { inString = true }
-            else if b == 0x7B { depth += 1 }
-            else if b == 0x7D { depth -= 1; if depth == 0 { return start..<data.index(after: i) } }
-            i = data.index(after: i)
-        }
-        return nil
-    }
-    static func extractPlannerShellAndPayload(_ html: Data) -> (shell: Data, payload: [String: Any])? {
-        guard let bootRange = jsonObjectRange(in: html, after: "const BOOT="),
-              let payload = (try? JSONSerialization.jsonObject(with: html[bootRange])) as? [String: Any],
-              payload["lp"] != nil else { return nil }
-        let placeholder = Data("{}".utf8)
-        var shell = Data(); shell.reserveCapacity(html.count - bootRange.count + 4)
-        if let aboutRange = jsonObjectRange(in: html, after: "const about = "), aboutRange.upperBound <= bootRange.lowerBound {
-            shell.append(html[html.startIndex..<aboutRange.lowerBound]); shell.append(placeholder)
-            shell.append(html[aboutRange.upperBound..<bootRange.lowerBound])
-        } else { shell.append(html[html.startIndex..<bootRange.lowerBound]) }
-        shell.append(placeholder); shell.append(html[bootRange.upperBound..<html.endIndex])
-        return (shell, payload)
-    }
-    static func replacingPlannerBoot(in html: Data, with payload: [String: Any]) -> Data? {
-        guard let bootRange = jsonObjectRange(in: html, after: "const BOOT="),
-              let rawJSON = safeJSONData(payload), let jsonText = String(data: rawJSON, encoding: .utf8) else { return nil }
-        let safeText = jsonText.replacingOccurrences(of: "</", with: "<\\/").replacingOccurrences(of: "\u{2028}", with: "\\u2028").replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        var updated = Data(); updated.reserveCapacity(html.count - bootRange.count + safeText.utf8.count)
-        updated.append(html[html.startIndex..<bootRange.lowerBound]); updated.append(Data(safeText.utf8)); updated.append(html[bootRange.upperBound..<html.endIndex])
-        return updated
     }
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading, bridge: bridge) }
     func makeNSView(context: Context) -> WKWebView {
@@ -316,7 +268,7 @@ struct TaskDashboard: NSViewRepresentable {
         view.alphaValue = 0; view.wantsLayer = true; view.layer?.cornerRadius = 16; view.layer?.masksToBounds = true
         return view
     }
-    func updateNSView(_ view: WKWebView, context: Context) { (view as? DropForwardingWebView)?.onDropFile = onDropFile; context.coordinator.plannerFailed = plannerFailed; context.coordinator.onEmpty = onEmpty; context.coordinator.onFailed = onFailed; context.coordinator.bridge = bridge; bridge?.webView = view; context.coordinator.show(id, version, customPath: customPath, in: view, inViewUpdate: true) }
+    func updateNSView(_ view: WKWebView, context: Context) { (view as? DropForwardingWebView)?.onDropFile = onDropFile; context.coordinator.onEmpty = onEmpty; context.coordinator.onFailed = onFailed; context.coordinator.bridge = bridge; bridge?.webView = view; context.coordinator.show(id, version, customPath: customPath, in: view, inViewUpdate: true) }
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.cancel()
         view.stopLoading()
@@ -333,16 +285,14 @@ struct TaskDashboard: NSViewRepresentable {
         private let loading: Binding<Bool>
         private var wantLoading = false
         var bridge: WorkspaceBridge?
-        var plannerFailed: (() -> Void)?
         var onEmpty: (() -> Void)?
         var onFailed: ((String) -> Void)?
-        private var plannerReady = false, docLoading = false
-        private var pendingPlannerUpdate: (key: String, data: Data, payload: [String: Any])?
+        private var docLoading = false
         init(loading: Binding<Bool>, bridge: WorkspaceBridge?) { self.loading = loading; self.bridge = bridge }
         func cancel() {
             shown = ""; navigation = nil; docLoading = false; fetchSeq += 1
             fetchTask?.cancel(); fetchTask = nil; revealTask?.cancel(); revealTask = nil
-            pendingPlannerUpdate = nil; fetching.removeAll()
+            fetching.removeAll()
         }
         private func setLoading(_ on: Bool, deferUpdate: Bool = false) {
             wantLoading = on
@@ -355,7 +305,7 @@ struct TaskDashboard: NSViewRepresentable {
         }
         /// Serve HTML via our WKURLSchemeHandler instead of WKWebView.loadHTMLString, avoiding WebKit's ~2 MB IPC drop/hang cliff.
         private func loadDoc(_ raw: Data, in view: WKWebView) {
-            docSeq += 1; plannerReady = false; docLoading = true; pendingPlannerUpdate = nil
+            docSeq += 1; docLoading = true
             let csp = (task == -3 || loadedPath.hasPrefix("/app/")) ? TaskDashboard.appLock : TaskDashboard.lock
             pendingDoc = Data(csp.utf8) + raw
             guard let url = URL(string: "hive-view://task/__doc/\(docSeq)") else { return }
@@ -386,17 +336,6 @@ struct TaskDashboard: NSViewRepresentable {
                 self.reveal(view)
             }
         }
-        private func applyPlannerPayload(_ payload: [String: Any], updatedHTML: Data, key: String, in view: WKWebView) {
-            view.callAsyncJavaScript("return window.updatePlanner(payload)", arguments: ["payload": payload], in: nil, in: .page) { [weak self, weak view] result in
-                guard let self, let view, key == self.shown else { return }
-                if case .failure = result {
-                    self.plannerReady = false; self.html = updatedHTML; self.loadedTask = 0
-                    self.loadDoc(updatedHTML, in: view); self.scheduleRevealFallback(id: 0, in: view)
-                } else {
-                    self.html = updatedHTML; self.loadedTask = 0; self.reveal(view)
-                }
-            }
-        }
         private func startFullFetch(id: Int, path: String, serverBase: String, key: String, in view: WKWebView) {
             fetchTask?.cancel(); fetchSeq += 1; let seq = fetchSeq
             fetchTask = Task { [weak self, weak view] in
@@ -407,20 +346,13 @@ struct TaskDashboard: NSViewRepresentable {
                 guard let data = result, !data.isEmpty else {
                     if self.html.isEmpty {
                         let msg = IdeStore.shared.lastFailure.isEmpty ? "The page took too long or couldn’t be reached." : IdeStore.shared.lastFailure
-                        if id == 0 { self.shown = ""; self.plannerFailed?() } else if id > 0 { self.onEmpty?(); self.onFailed?(msg) } else { self.onFailed?(msg) }
+                        if id > 0 { self.onEmpty?() }
+                        self.onFailed?(msg)
                     }
                     self.reveal(view); return
                 }
                 TaskDashboard.storeCachedHTML(data, for: path, id: id, serverBase: serverBase)
                 guard data != self.html || id != self.loadedTask else { self.reveal(view); return }
-                if id == 0, self.loadedTask == 0, !self.html.isEmpty,
-                   let oldParsed = TaskDashboard.extractPlannerShellAndPayload(self.html),
-                   let newParsed = TaskDashboard.extractPlannerShellAndPayload(data),
-                   oldParsed.shell == newParsed.shell {
-                    self.loadedPath = path; self.loadedServer = serverBase
-                    if self.plannerReady { self.applyPlannerPayload(newParsed.payload, updatedHTML: data, key: key, in: view); return }
-                    if self.docLoading { self.pendingPlannerUpdate = (key: key, data: data, payload: newParsed.payload); return }
-                }
                 let shouldBlank = self.html.isEmpty
                 self.html = data; self.loadedTask = id; self.loadedPath = path; self.loadedServer = serverBase
                 if shouldBlank { view.alphaValue = 0; self.setLoading(true) }
@@ -428,33 +360,10 @@ struct TaskDashboard: NSViewRepresentable {
             }
         }
         func show(_ id: Int, _ version: Int64, customPath: String? = nil, in view: WKWebView, inViewUpdate: Bool = false) {
-            let path = customPath ?? (id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : (id == 0 ? "/api/life/view?tab=\(IdeStore.shared.lifeViewTab)&section=\(IdeStore.shared.coachSection)&composer=host" : "/api/tasks/\(id)/view?composer=1")))
+            let path = customPath ?? (id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : "/api/tasks/\(id)/view?composer=1"))
             let serverBase = IdeStore.shared.node?.base ?? ""
             let key = "\(id).\(version).\(path)"; guard key != shown else { return }; shown = key; task = id
             let isFirst = html.isEmpty || id != loadedTask
-            if id == 0, loadedTask == 0, plannerReady, path == loadedPath, path.contains("tab=plan") {
-                fetchTask?.cancel(); fetchSeq += 1; let seq = fetchSeq
-                fetchTask = Task { [weak self, weak view] in
-                    defer { if let self, self.fetchSeq == seq { self.fetchTask = nil } }
-                    let result = await IdeStore.shared.api("GET", path + "&raw=1")
-                    guard !Task.isCancelled, let self, let view, key == self.shown else { return }
-                    guard let payload = result as? [String: Any], payload["lp"] != nil else { IdeStore.shared.flash("Couldn’t refresh schedule"); return }
-                    if let curPayload = TaskDashboard.extractPlannerShellAndPayload(self.html)?.payload,
-                       curPayload["coach_workspace"].flatMap({ safeJSONData($0, options: .sortedKeys) }) != payload["coach_workspace"].flatMap({ safeJSONData($0, options: .sortedKeys) }) {
-                        self.startFullFetch(id: id, path: path, serverBase: serverBase, key: key, in: view); return
-                    }
-                    view.callAsyncJavaScript("return window.updatePlanner(payload)", arguments: ["payload": payload], in: nil, in: .page) { [weak self, weak view] result in
-                        guard let self, let view, key == self.shown else { return }
-                        if case .failure = result {
-                            self.plannerReady = false
-                            self.startFullFetch(id: id, path: path, serverBase: serverBase, key: key, in: view)
-                        } else if let patched = TaskDashboard.replacingPlannerBoot(in: self.html, with: payload) {
-                            self.html = patched; TaskDashboard.storeCachedHTML(patched, for: path, id: 0, serverBase: serverBase)
-                        }
-                    }
-                }
-                return
-            }
             if isFirst, let cached = TaskDashboard.cachedHTML(for: path, id: id, serverBase: serverBase) {
                 html = cached; loadedTask = id; loadedPath = path; loadedServer = serverBase
                 view.alphaValue = 1; setLoading(false, deferUpdate: inViewUpdate); loadDoc(cached, in: view)
@@ -477,12 +386,7 @@ struct TaskDashboard: NSViewRepresentable {
             if type == "pointToggle" { bridge?.togglePoint((m["body"] as? [String: Any])?["on"] as? Bool); return }
             let src = (m["sourceTask"] as? NSNumber)?.intValue ?? 0
             let body = m["body"] as? [String: Any] ?? [:]
-            IdeStore.shared.viewMessage(src > 0 ? src : task, type, body) { [weak web = message.webView] ok, queued in
-                guard let id = body["receipt"] as? String else { return }
-                web?.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('hive-coach', { detail: receipt }))",
-                    arguments: ["receipt": ["id": id, "ok": ok, "queued": queued] as [String: Any]],
-                    in: nil, in: .page, completionHandler: nil)
-            }
+            IdeStore.shared.viewMessage(src > 0 ? src : task, type, body)
         }
         func webView(_ webView: WKWebView, start schemeTask: WKURLSchemeTask) {
             let isGet = (schemeTask.request.httpMethod ?? "GET").uppercased() == "GET"
@@ -519,48 +423,25 @@ struct TaskDashboard: NSViewRepresentable {
         }
         func webView(_ webView: WKWebView, stop schemeTask: WKURLSchemeTask) { fetching.remove(ObjectIdentifier(schemeTask)) }
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            if navigation === self.navigation, task != 0 { reveal(webView) }
+            if navigation === self.navigation { docLoading = false; reveal(webView) }
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             guard navigation === self.navigation else { return }
-            docLoading = false; shown = ""; pendingPlannerUpdate = nil
-            if task == 0 { plannerFailed?() } else { onFailed?(error.localizedDescription) }
+            docLoading = false; shown = ""
+            onFailed?(error.localizedDescription)
             reveal(webView)
         }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             self.webView(webView, didFail: navigation, withError: error)
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            docLoading = false; shown = ""; html = Data(); pendingPlannerUpdate = nil
-            if task == 0 { plannerReady = false; plannerFailed?() } else { onFailed?("Page renderer crashed. Click Retry to reload.") }
+            docLoading = false; shown = ""; html = Data()
+            onFailed?("Page renderer crashed. Click Retry to reload.")
             reveal(webView)
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard navigation === self.navigation else { return }
-            guard task == 0 else { docLoading = false; reveal(webView); return }
-            webView.evaluateJavaScript("({ready: !!(document.querySelector('#lp-body > *') && typeof window.updatePlanner === 'function'), rendered: !!(document.querySelector('#lp-body > *') || document.getElementById('lp-bar') || (document.body && document.body.innerText.trim().length > 12))})") { [weak self, weak webView] val, _ in
-                guard let self, let webView, navigation === self.navigation else { return }
-                self.docLoading = false
-                let dict = val as? [String: Any]
-                self.plannerReady = (dict?["ready"] as? Bool) == true
-                let rendered = (dict?["rendered"] as? Bool) == true
-                if !rendered {
-                    TaskDashboard.evictCachedHTML(for: self.loadedPath, id: 0, serverBase: self.loadedServer)
-                    self.html = Data()
-                    if self.fetchTask == nil && self.pendingPlannerUpdate == nil { self.plannerFailed?() }
-                }
-                self.reveal(webView)
-                if let pending = self.pendingPlannerUpdate, pending.key == self.shown {
-                    self.pendingPlannerUpdate = nil
-                    if self.plannerReady {
-                        self.applyPlannerPayload(pending.payload, updatedHTML: pending.data, key: pending.key, in: webView)
-                    } else {
-                        self.html = pending.data; self.loadedTask = 0
-                        self.loadDoc(pending.data, in: webView)
-                        self.scheduleRevealFallback(id: 0, in: webView)
-                    }
-                }
-            }
+            docLoading = false; reveal(webView)
         }
         private func openExternalWorkspaceURL(_ u: URL) {
             let sc = (u.scheme ?? "").lowercased()

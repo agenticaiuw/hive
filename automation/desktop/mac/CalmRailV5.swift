@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 enum CalmRailRoute: Equatable {
-    case home, newSession, project(String), agent(String, Int), task(Int), view(String), addons, alwaysOn, alwaysOnAgent(String), coach, orchestrator
+    case home, newSession, project(String), agent(String, Int), task(Int), view(String), addons, alwaysOn, alwaysOnAgent(String), orchestrator
 }
 
 enum CalmRailAgentTab: Equatable {
@@ -25,139 +25,6 @@ enum CalmRailAgentTab: Equatable {
 
     static func transferDirection(for t: TaskItem) -> String? {
         t.isExternalSession ? "to_hive" : nil
-    }
-
-    struct RuntimeStatus: Equatable {
-        enum Tone: Equatable { case running, waiting, alert, neutral }
-        let label: String
-        let location: String
-        let isCloud: Bool
-        let isRunning: Bool
-        let iconName: String
-        let tone: Tone
-    }
-
-    static func sessionRuntimeStatus(
-        for item: TaskItem?,
-        tasks: [TaskItem] = [],
-        activeSubsCount: Int = 0,
-        project: ProjectItem? = nil,
-        vmConnected: Bool = false
-    ) -> RuntimeStatus {
-        let all = item.map { t in tasks.contains(where: { $0.id == t.id }) ? tasks : [t] + tasks } ?? tasks
-        let rawDev = all.lazy
-            .map { $0.device.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
-        let low = rawDev.lowercased()
-        let isExt = item?.isExternalSession ?? all.first?.isExternalSession ?? false
-        let normNodes = (project?.defaultNodes ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        let projHasVm = normNodes.contains("vm") || normNodes.contains("cloud")
-        let projHasMac = normNodes.contains("mac") || normNodes.contains("local")
-
-        let location: String
-        let isCloud: Bool
-        let iconName: String
-        if isExt {
-            isCloud = false
-            if low.contains("mac") || low.contains("imac") {
-                location = "Mac"; iconName = "laptopcomputer"
-            } else if low.contains("win") || low.contains("this pc") {
-                location = "Windows"; iconName = "desktopcomputer"
-            } else if low.contains("phone") || low.contains("iphone") || low.contains("android") || low.contains("mobile") {
-                location = "Mobile"; iconName = "iphone"
-            } else {
-                location = "Local"; iconName = "laptopcomputer"
-            }
-        } else if low.contains("cloud") || low == "vm" || low.hasPrefix("vm ") {
-            isCloud = true
-            iconName = "cloud"
-            let hasArrow = rawDev.contains("→") || rawDev.contains("->")
-            if hasArrow && (low.contains("mac") || low.contains("imac")) {
-                location = "Cloud + Mac"
-            } else if hasArrow && (low.contains("win") || low.contains("this pc")) {
-                location = "Cloud + Windows"
-            } else {
-                location = "Cloud"
-            }
-        } else if low.contains("this mac") || low == "mac" || low.contains("macbook") || low.contains("imac") {
-            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
-        } else if low.contains("this pc") || low.contains("windows") {
-            isCloud = false; location = "Windows"; iconName = "desktopcomputer"
-        } else if low.contains("local") {
-            isCloud = false; location = "Local"; iconName = "laptopcomputer"
-        } else if !rawDev.isEmpty {
-            isCloud = false; location = "Local"; iconName = "laptopcomputer"
-        } else if projHasVm && projHasMac {
-            isCloud = true; location = "Cloud + Mac"; iconName = "cloud"
-        } else if projHasVm {
-            isCloud = true; location = "Cloud"; iconName = "cloud"
-        } else if projHasMac {
-            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
-        } else if let p = project, !p.vmPath.isEmpty && p.path.isEmpty {
-            isCloud = true; location = "Cloud"; iconName = "cloud"
-        } else if let p = project, !p.path.isEmpty && !vmConnected {
-            isCloud = false; location = "Mac"; iconName = "laptopcomputer"
-        } else if vmConnected {
-            isCloud = true; location = "Cloud"; iconName = "cloud"
-        } else {
-            isCloud = false; location = ""; iconName = "laptopcomputer"
-        }
-
-        let hasWorking = all.contains { $0.status == "working" } || activeSubsCount > 0
-        let hasError = all.contains { $0.status == "needs" && $0.effectiveNeedsIsError }
-        let hasWaiting = all.contains { $0.status == "needs" }
-        let hasQueued = all.contains { ["open", "queued", "waiting_on"].contains($0.status) }
-
-        let verb: String
-        let tone: RuntimeStatus.Tone
-        if hasWorking {
-            verb = "Running"; tone = .running
-        } else if hasError {
-            verb = "Needs attention"; tone = .alert
-        } else if hasWaiting {
-            verb = "Waiting"; tone = .waiting
-        } else if hasQueued {
-            verb = "Queued"; tone = .neutral
-        } else {
-            verb = "Idle"; tone = .neutral
-        }
-
-        let label: String
-        if location.isEmpty {
-            label = verb
-        } else if location == "Local" {
-            label = "\(verb) locally"
-        } else if isCloud {
-            label = "\(verb) in \(location)"
-        } else {
-            label = "\(verb) on \(location)"
-        }
-        return RuntimeStatus(
-            label: label,
-            location: location,
-            isCloud: isCloud,
-            isRunning: hasWorking,
-            iconName: iconName,
-            tone: tone
-        )
-    }
-
-    static func canonicalProjectSlug(_ raw: String, projects: [ProjectItem]) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let low = trimmed.lowercased()
-        let normPath = trimmed.hasSuffix("/") && trimmed.count > 1 ? String(trimmed.dropLast()) : trimmed
-        if let hit = projects.first(where: { p in
-            if p.slug.isEmpty { return false }
-            if p.slug.lowercased() == low { return true }
-            if !p.title.isEmpty && p.title.lowercased() == low { return true }
-            let pp = p.path.trimmingCharacters(in: .whitespacesAndNewlines)
-            let pNorm = pp.hasSuffix("/") && pp.count > 1 ? String(pp.dropLast()) : pp
-            return !pNorm.isEmpty && pNorm.lowercased() == normPath.lowercased()
-        }) {
-            return hit.slug
-        }
-        return trimmed
     }
 
     static func stableSessionTitle(for list: [TaskItem], fallback: TaskItem? = nil) -> String {
@@ -285,9 +152,32 @@ enum CalmRailAgentTab: Equatable {
 }
 
 extension IdeStore {
-    @discardableResult func transferSession(_ task: TaskItem) async -> Bool {
+    @discardableResult func transferSession(_ task: TaskItem, onStage: ((String) -> Void)? = nil) async -> Bool {
         guard task.id > 0, task.isExternalSession, let dir = CalmRailModel.transferDirection(for: task) else { return false }
-        guard let res = await api("POST", "/api/sessions/\(task.id)/transfer", body: ["direction": dir, "target": "hive", "session_id": task.id], timeout: 30) as? [String: Any] else { return false }
+        onStage?("Transferring to Cloud…")
+        guard let res = await api("POST", "/api/sessions/\(task.id)/transfer", body: ["direction": dir, "target": "hive", "session_id": task.id], timeout: 45) as? [String: Any] else {
+            flash("Transfer to Cloud failed — check connection and try again")
+            return false
+        }
+        if res["ok"] as? Bool == false || ((res["error"] as? String).map { !$0.isEmpty } ?? false) {
+            let err = (res["error"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Couldn’t transfer session to Cloud"
+            flash(err)
+            return false
+        }
+        onStage?("Syncing session…")
+        let targetAid = (res["agent_id"] as? NSNumber)?.intValue ?? task.agentId
+        for i in tasks.indices where tasks[i].id == task.id || (targetAid > 0 && tasks[i].agentId == targetAid) || tasks[i].groupKey == task.groupKey {
+            tasks[i].agentRole = "worker"
+            tasks[i].sessionIsExternal = false
+            tasks[i].executionTarget = "vm"
+            if tasks[i].mode == "external" { tasks[i].mode = tasks[i].id == task.id ? "direct" : "checklist" }
+        }
+        if loadedTask?.id == task.id {
+            loadedTask?.agentRole = "worker"
+            loadedTask?.sessionIsExternal = false
+            loadedTask?.executionTarget = "vm"
+            if loadedTask?.mode == "external" { loadedTask?.mode = "direct" }
+        }
         flash((res["message"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Transferred session to Hive")
         refreshState()
         refreshChat()
@@ -311,7 +201,6 @@ struct CalmRailV5RootView: View {
     @State var viewQuery = ""
     @State var showFullKB = false
     @State var addonsTab = 0
-    @State var homeDayTab = 0
     @State var showQuietProj = false
     @State var showAllActive = false
     @State var addingOwner = false
@@ -320,6 +209,7 @@ struct CalmRailV5RootView: View {
     @State var showSettingsModal = false
     @State var overlayTaskId: Int? = nil
     @State var transferringId: Int? = nil
+    @State var transferStageText = ""
     @State var keepUnreadIds: Set<Int> = []
     @State var markedReadVisitTaskId: Int? = nil
     @State var pendingQuote: (id: Int, text: String)?
@@ -329,7 +219,7 @@ struct CalmRailV5RootView: View {
 
     var folderProjectsList: [CalmRailProjectSummary] { CalmRailModel.buildFolderProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected) }
     var standaloneSessionsList: [CalmRailAgentSession] { CalmRailModel.buildStandaloneSessions(tasks: s.allTasks, projects: s.projects) }
-    var projectsList: [CalmRailProjectSummary] { CalmRailModel.buildProjects(tasks: s.allTasks, projects: s.projects) }
+    var projectsList: [CalmRailProjectSummary] { CalmRailModel.buildProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected) }
     var viewsList: [CalmRailViewCollection] { CalmRailModel.buildViews(objects: s.objects, facts: s.facts, now: s.now) }
     var activeProjectSlug: String? {
         switch route {
@@ -492,7 +382,16 @@ struct CalmRailV5RootView: View {
     func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; pendingQuote = (focusToken, t) }
     func addElement(_ r: WorkspaceElementRef) { focusToken += 1; pendingElement = (focusToken, r) }
     func addAttach(_ u: URL) { focusToken += 1; pendingAttachments.append(.init(id: focusToken, url: u)) }
-    func runTransfer(_ t: TaskItem) { guard transferringId == nil else { return }; transferringId = t.id; Task { _ = await s.transferSession(t); transferringId = nil } }
+    func runTransfer(_ t: TaskItem) {
+        guard transferringId == nil else { return }
+        transferringId = t.id
+        transferStageText = "Transferring to Cloud…"
+        Task {
+            _ = await s.transferSession(t) { stage in transferStageText = stage }
+            transferringId = nil
+            transferStageText = ""
+        }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -644,8 +543,6 @@ struct CalmRailV5RootView: View {
         case .apps:
             route = .addons
             if s.market == nil { s.searchMarket("") }
-        case .coach:
-            route = .coach
         case .knowledge:
             if case .view = route {} else { route = .view("knowledge") }
         case .chat:
@@ -672,7 +569,7 @@ struct CalmRailV5RootView: View {
         case .agents:
             if case .task = route { route = .home }
             else if case .agent = route { route = .home }
-            else if route == .coach || route == .orchestrator { route = .home }
+            else if route == .orchestrator { route = .home }
             else if case .alwaysOnAgent = route { route = .home }
         }
     }
@@ -817,11 +714,6 @@ struct CalmRailV5RootView: View {
                     viewQuery = ""; expandedKey = nil; showFullKB = false; route = .view(activeViewId)
                     if s.facts.isEmpty { s.show(.knowledge) }
                 }
-                if s.lifePlanner.mode != "off" {
-                    railNav("Life Coach", icon: "calendar", active: route == .coach, meta: s.hasUnreadCoachReply ? "New" : "", accent: s.hasUnreadCoachReply) {
-                        s.openCoach(); route = .coach
-                    }
-                }
                 let alwaysOnActive: Bool = {
                     if route == .alwaysOn || route == .orchestrator { return true }
                     if case .alwaysOnAgent = route { return true }
@@ -857,7 +749,6 @@ struct CalmRailV5RootView: View {
                 Label(item.pinned ? "Unpin from Home" : "Pin to Home", systemImage: item.pinned ? "pin.slash" : "pin")
             }
             Button { s.promptRenameTask(item, currentTitle: title) } label: { Label("Rename session…", systemImage: "pencil") }
-            Button { s.stageThoughtToCoach(item) } label: { Label("Stage in Life Coach", systemImage: "calendar.badge.plus") }
             if isStandaloneSession {
                 Button { s.assignFolderToSession(item) } label: { Label("Assign folder → Project…", systemImage: "folder.badge.plus") }
             }
@@ -940,17 +831,20 @@ struct CalmRailV5RootView: View {
     }
 
     @ViewBuilder func transferButton(for t: TaskItem) -> some View {
-        if let label = CalmRailModel.transferButtonLabel(for: t) {
-            let busy = transferringId == t.id
+        let busy = transferringId == t.id
+        if let label = CalmRailModel.transferButtonLabel(for: t) ?? (busy ? "Transferring to Cloud…" : nil) {
+            let shown = busy ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : label
             Button { runTransfer(t) } label: {
                 HStack(spacing: 5) {
                     if busy { Spinner() } else { Image(systemName: "arrow.down.left.circle").font(.system(size: 11.5, weight: .medium)) }
-                    Text(label).font(Ink.metaFont(.medium))
-                }.foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 28)
-                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.strong))
-                    .contentShape(RoundedRectangle(cornerRadius: 7))
-            }.buttonStyle(HandPlain()).handCursor().disabled(busy).fixedSize()
+                    Text(shown).font(Ink.metaFont(.medium)).lineLimit(1)
+                }
+                .foregroundStyle(busy ? Ink.honey : Ink.text)
+                .padding(.horizontal, 10).frame(height: 28)
+                .background(busy ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(busy ? Ink.honey.opacity(0.45) : Ink.strong))
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+            }.buttonStyle(HandPlain()).handCursor().disabled(transferringId != nil).fixedSize()
         }
     }
 
@@ -974,28 +868,6 @@ struct CalmRailV5RootView: View {
         case .addons: addonsCanvas
         case .alwaysOn: alwaysOnCanvas
         case .alwaysOnAgent(let aid): alwaysOnAgentCanvas(id: aid)
-        case .coach:
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Button("Home", action: openHome).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                    Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                    Text("Life Coach").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
-                    Spacer()
-                    HStack(spacing: 2) {
-                        tabButton("Workspace", on: s.coachTab == .workspace) { s.coachTab = .workspace }
-                        Button { s.coachTab = .activity; s.markCoachReplySeen() } label: {
-                            HStack(spacing: 5) {
-                                Text("Logs").font(Ink.bodyFont(.medium)).foregroundStyle(s.coachTab == .activity ? Ink.text : Ink.muted)
-                                if s.hasUnreadCoachReply && s.coachTab != .activity { Circle().fill(Ink.honey).frame(width: 6, height: 6) }
-                            }.padding(.horizontal, 10).frame(height: 28)
-                                .background(s.coachTab == .activity ? Ink.on : Color.clear, in: Capsule())
-                                .contentShape(Capsule())
-                        }.buttonStyle(HandPlain()).handCursor().fixedSize()
-                    }.padding(3).background(Ink.card, in: Capsule()).fixedSize()
-                }.padding(.horizontal, 24).frame(height: 48)
-                Hair()
-                CoachPage(s: s)
-            }
         case .orchestrator:
             alwaysOnAgentCanvas(id: "orchestrator")
         }
@@ -1015,7 +887,7 @@ struct CalmRailV5RootView: View {
         let lead = CalmRailModel.buildProjectLead(slug: slug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
         let rep = lead.leadAgent?.representative
         return agentSessionBody(
-            agentTitle: lead.leadAgent?.title ?? lead.label,
+            agentTitle: lead.label,
             projSlug: lead.slug,
             projLabel: lead.label,
             isNamedProjectLead: true,
@@ -1126,11 +998,14 @@ struct CalmRailV5RootView: View {
         let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects)
         let projLabel = CalmRailModel.projectLabel(for: slug, projects: s.projects)
         let agentTitle = CalmRailModel.stableSessionTitle(for: sessTasks, fallback: item)
+        let isFolderNamed = CalmRailModel.isNamedProject(slug)
+            && (CalmRailModel.projectHasFolder(slug, projects: s.projects)
+                || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         return agentSessionBody(
-            agentTitle: agentTitle,
+            agentTitle: isFolderNamed ? projLabel : agentTitle,
             projSlug: slug,
             projLabel: projLabel,
-            isNamedProjectLead: CalmRailModel.isNamedProject(slug),
+            isNamedProjectLead: isFolderNamed,
             item: item,
             sessTasks: sessTasks,
             ownerTasks: [],
@@ -1149,11 +1024,15 @@ struct CalmRailV5RootView: View {
         sortedSubs: [SubagentItem]
     ) -> some View {
         let activeSubs = sortedSubs.filter(\.isWorking)
-        let projItem = s.projects.first(where: { $0.slug == slug })
+        let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
+        let headerTitle = isNamedProjectLead ? projLabel : agentTitle
         let activeTasks = sessTasks.filter { CalmRailModel.activeAgentStatuses.contains($0.status) }
         let waitingTasks = sessTasks.filter { $0.status == "needs" }
         let doneTasks = sessTasks.filter { $0.status == "done" }
+        let unreadDoneTasks = doneTasks.filter { IdeStore.isPanelTaskUnread($0) }
+        let unreadDoneCount = max(unreadDoneTasks.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
+        let isTransferringThis = item != nil && transferringId == item?.id
         let visibleTasks = sessTasks.count <= 8 ? sessTasks : (agentTaskFilter == "waiting" ? waitingTasks : (agentTaskFilter == "active" ? activeTasks : (agentTaskFilter == "done" ? doneTasks : sessTasks)))
         let openOwners = ownerTasks.filter { $0.status != "done" }
         return VStack(spacing: 0) {
@@ -1167,7 +1046,19 @@ struct CalmRailV5RootView: View {
                     Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                     Text(agentTitle).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.tail).help(agentTitle)
                 }
-                runtimeStatusBadge(rt)
+                if isTransferringThis {
+                    HStack(spacing: 5) {
+                        Spinner()
+                        Text(transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText).font(Ink.metaFont(.medium)).lineLimit(1)
+                    }
+                    .foregroundStyle(Ink.honey)
+                    .padding(.horizontal, 8).frame(height: 22)
+                    .background(Ink.honeyBg, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Ink.honey.opacity(0.35)))
+                    .fixedSize()
+                } else {
+                    runtimeStatusBadge(rt)
+                }
                 Spacer(minLength: 8)
                 if let item {
                     HStack(spacing: 2) {
@@ -1203,7 +1094,7 @@ struct CalmRailV5RootView: View {
                 } else {
                     centeredCanvas {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(agentTitle).font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled)
+                            Text(headerTitle).font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled)
                             let parts = [
                                 item.harness,
                                 "\(sessTasks.count) \(sessTasks.count == 1 ? "task" : "tasks")",
@@ -1215,6 +1106,28 @@ struct CalmRailV5RootView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                                if unreadDoneCount > 0 {
+                                    Button {
+                                        let ids = unreadDoneTasks.map(\.id)
+                                        if isNamedProjectLead && !slug.isEmpty {
+                                            s.markAllDoneTasksRead(projectSlug: slug, taskIds: ids.isEmpty ? nil : ids)
+                                        } else if item.agentId > 0 {
+                                            s.markAllDoneTasksRead(projectSlug: slug.isEmpty ? nil : slug, agentId: item.agentId, taskIds: ids.isEmpty ? nil : ids)
+                                        } else {
+                                            s.markAllDoneTasksRead(taskIds: ids)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .medium))
+                                            Text("Mark all read").font(Ink.metaFont(.medium))
+                                        }
+                                        .foregroundStyle(Ink.muted)
+                                        .padding(.horizontal, 8).frame(height: 22)
+                                        .background(Ink.card, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(Ink.line))
+                                        .contentShape(Capsule())
+                                    }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
+                                }
                                 Spacer()
                                 if sessTasks.count > 8 {
                                     HStack(spacing: 4) {

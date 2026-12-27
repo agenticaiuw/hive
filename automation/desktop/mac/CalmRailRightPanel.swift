@@ -22,6 +22,104 @@ struct ProjectFileEntry: Identifiable, Equatable {
     }
 }
 
+struct ProjectFileTreeNode: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let isFolder: Bool
+    let folderPath: String
+    let file: ProjectFileEntry?
+    let fileCount: Int
+    let children: [ProjectFileTreeNode]
+}
+
+struct ProjectFileTreeRow: Identifiable, Equatable {
+    let id: String
+    let node: ProjectFileTreeNode
+    let depth: Int
+    let isExpanded: Bool
+}
+
+enum ProjectFileTreeBuilder {
+    private final class MutableFolder {
+        let name: String
+        let path: String
+        var folders: [String: MutableFolder] = [:]
+        var files: [ProjectFileEntry] = []
+        init(name: String, path: String) { self.name = name; self.path = path }
+        func buildChildren() -> ([ProjectFileTreeNode], Int) {
+            var out: [ProjectFileTreeNode] = []
+            var total = 0
+            for f in folders.values.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
+                let (kids, cnt) = f.buildChildren()
+                guard cnt > 0 else { continue }
+                total += cnt
+                out.append(ProjectFileTreeNode(id: "dir:\(f.path.lowercased())", name: f.name, isFolder: true, folderPath: f.path, file: nil, fileCount: cnt, children: kids))
+            }
+            for entry in files.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
+                total += 1
+                out.append(ProjectFileTreeNode(id: "file:\(entry.id)", name: entry.name, isFolder: false, folderPath: "", file: entry, fileCount: 1, children: []))
+            }
+            return (out, total)
+        }
+    }
+
+    static func relativePath(for raw: String, baseDir: String? = nil) -> String {
+        var p = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
+        if let bd = baseDir?.trimmingCharacters(in: .whitespacesAndNewlines), !bd.isEmpty {
+            let normBase = bd.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let trimmed = p.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if trimmed.lowercased().hasPrefix(normBase.lowercased() + "/") {
+                p = String(trimmed.dropFirst(normBase.count + 1))
+            }
+        }
+        while p.hasPrefix("./") { p.removeFirst(2) }
+        while p.hasPrefix("/") { p.removeFirst() }
+        return p
+    }
+
+    static func buildTree(from files: [ProjectFileEntry], baseDir: String? = nil) -> [ProjectFileTreeNode] {
+        let root = MutableFolder(name: "", path: "")
+        var seen: Set<String> = []
+        for entry in files {
+            guard seen.insert(entry.id).inserted else { continue }
+            let rel = relativePath(for: entry.path, baseDir: baseDir)
+            let comps = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." }
+            guard !comps.isEmpty else { continue }
+            var cur = root
+            for dir in comps.dropLast() {
+                let key = dir.lowercased()
+                let nextPath = cur.path.isEmpty ? dir : "\(cur.path)/\(dir)"
+                if let existing = cur.folders[key] {
+                    cur = existing
+                } else {
+                    let created = MutableFolder(name: dir, path: nextPath)
+                    cur.folders[key] = created
+                    cur = created
+                }
+            }
+            cur.files.append(entry)
+        }
+        return root.buildChildren().0
+    }
+
+    static func defaultExpandedFolders(for nodes: [ProjectFileTreeNode]) -> Set<String> {
+        if nodes.count == 1, nodes[0].isFolder { return [nodes[0].folderPath] }
+        return []
+    }
+
+    static func flatten(nodes: [ProjectFileTreeNode], expanded: Set<String>, forceExpandAll: Bool = false, depth: Int = 0) -> [ProjectFileTreeRow] {
+        var out: [ProjectFileTreeRow] = []
+        for n in nodes {
+            let isExp = n.isFolder && (forceExpandAll || expanded.contains(n.folderPath))
+            out.append(ProjectFileTreeRow(id: n.id, node: n, depth: depth, isExpanded: isExp))
+            if isExp {
+                out.append(contentsOf: flatten(nodes: n.children, expanded: expanded, forceExpandAll: forceExpandAll, depth: depth + 1))
+            }
+        }
+        return out
+    }
+}
+
 extension IdeStore {
     func resolvedProjectBaseDir(slug rawSlug: String) -> String? {
         let slug = CalmRailModel.canonicalProjectSlug(rawSlug, projects: projects)
@@ -149,6 +247,8 @@ struct CalmRailRightPanel: View {
 
     @State private var openedSubSteps: Set<Int> = []
     @State private var fileFilter = ""
+    @State private var expandedFolders: Set<String> = []
+    @State private var initializedTreeSlug = ""
 
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
 
@@ -174,18 +274,23 @@ struct CalmRailRightPanel: View {
         }
     }
 
-    private var combinedFiles: [ProjectFileEntry] {
+    private var filteredMentionedFiles: [ProjectFileEntry] {
+        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return mentionedFiles }
+        return mentionedFiles.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
+    }
+
+    private var filteredTreeFiles: [ProjectFileEntry] {
+        let mentionedIds = Set(mentionedFiles.map(\.id))
         var seen: Set<String> = []
         var out: [ProjectFileEntry] = []
-        for f in mentionedFiles where seen.insert(f.id).inserted { out.append(f) }
-        for f in s.rightPanelProjectFiles where seen.insert(f.id).inserted { out.append(f) }
-        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = q.isEmpty ? out : out.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
-        return filtered.sorted { a, b in
-            if a.isMarkdown != b.isMarkdown { return a.isMarkdown }
-            if a.isMentioned != b.isMentioned { return a.isMentioned }
-            return a.path.lowercased() < b.path.lowercased()
+        for f in s.rightPanelProjectFiles {
+            let entry = mentionedIds.contains(f.id) ? ProjectFileEntry(path: f.path, name: f.name, size: f.size, isMentioned: true) : f
+            if seen.insert(entry.id).inserted { out.append(entry) }
         }
+        for f in mentionedFiles where seen.insert(f.id).inserted { out.append(f) }
+        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return q.isEmpty ? out : out.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
     }
 
     var body: some View {
@@ -212,6 +317,8 @@ struct CalmRailRightPanel: View {
         }
         .onChange(of: projectSlug) { _, next in
             fileFilter = ""
+            expandedFolders = []
+            initializedTreeSlug = ""
             if !next.isEmpty { s.fetchProjectFiles(slug: next) }
             else { s.rightPanelProjectFiles = []; s.rightPanelFilesSlug = "" }
         }
@@ -438,55 +545,56 @@ struct CalmRailRightPanel: View {
                 Hair()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        let list = combinedFiles
-                        if s.rightPanelLoadingFiles && list.isEmpty {
+                        let mentioned = filteredMentionedFiles
+                        let treeFiles = filteredTreeFiles
+                        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let treeNodes = ProjectFileTreeBuilder.buildTree(from: treeFiles, baseDir: localBaseDir)
+                        let effectiveExpanded = initializedTreeSlug == projectSlug ? expandedFolders : ProjectFileTreeBuilder.defaultExpandedFolders(for: treeNodes)
+                        let treeRows = ProjectFileTreeBuilder.flatten(nodes: treeNodes, expanded: effectiveExpanded, forceExpandAll: !q.isEmpty)
+                        if s.rightPanelLoadingFiles && treeFiles.isEmpty && mentioned.isEmpty {
                             HStack(spacing: 8) {
                                 Spinner()
                                 Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint)
                             }.padding(16)
-                        } else if list.isEmpty {
+                        } else if treeRows.isEmpty && mentioned.isEmpty {
                             Text("No project or mentioned files found yet.")
                                 .font(Ink.bodyFont).foregroundStyle(Ink.faint)
                                 .padding(14)
                         } else {
-                            Card {
-                                ForEach(Array(list.prefix(120).enumerated()), id: \.element.id) { idx, file in
-                                    if idx > 0 { Hair() }
-                                    Button {
-                                        _ = s.openFileInRightPanel(
-                                            target: file.path,
-                                            projectSlug: projectSlug.isEmpty ? nil : projectSlug,
-                                            baseDir: localBaseDir
-                                        )
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: file.isMarkdown ? "doc.richtext" : "doc.text")
-                                                .font(.system(size: 12))
-                                                .foregroundStyle(file.isMarkdown ? Ink.honey : Ink.muted)
-                                                .frame(width: 16)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(file.name)
-                                                    .font(Ink.bodyFont(.medium))
-                                                    .foregroundStyle(Ink.text)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.middle)
-                                                if file.path != file.name {
-                                                    Text(file.path)
-                                                        .font(Ink.metaFont)
-                                                        .foregroundStyle(Ink.faint)
-                                                        .lineLimit(1)
-                                                        .truncationMode(.middle)
-                                                }
-                                            }.frame(maxWidth: .infinity, alignment: .leading)
-                                            if file.isMentioned {
-                                                Text("Session").font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize()
-                                            } else if file.size > 0 {
-                                                Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                            if !mentioned.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text("Mentioned in session").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                        Spacer()
+                                        Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                                    }.padding(.horizontal, 2)
+                                    Card {
+                                        ForEach(Array(mentioned.prefix(24).enumerated()), id: \.element.id) { idx, file in
+                                            if idx > 0 { Hair() }
+                                            fileRowButton(file, depth: 0, showSubtitle: file.path != file.name)
+                                        }
+                                    }
+                                }
+                            }
+                            if !treeRows.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if !mentioned.isEmpty {
+                                        HStack {
+                                            Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                            Spacer()
+                                            Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                                        }.padding(.horizontal, 2)
+                                    }
+                                    LazyCard {
+                                        ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
+                                            if idx > 0 { Hair() }
+                                            if row.node.isFolder {
+                                                folderRowButton(row, seedExpanded: effectiveExpanded)
+                                            } else if let file = row.node.file {
+                                                fileRowButton(file, depth: row.depth, showSubtitle: false)
                                             }
                                         }
-                                        .padding(.horizontal, 12).padding(.vertical, 8)
-                                        .contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor().help(file.path)
+                                    }
                                 }
                             }
                         }
@@ -494,5 +602,85 @@ struct CalmRailRightPanel: View {
                 }.scrollIndicators(.never)
             }
         }
+    }
+
+    private func folderRowButton(_ row: ProjectFileTreeRow, seedExpanded: Set<String>) -> some View {
+        Button {
+            if initializedTreeSlug != projectSlug {
+                expandedFolders = seedExpanded
+                initializedTreeSlug = projectSlug
+            }
+            if expandedFolders.contains(row.node.folderPath) {
+                expandedFolders.remove(row.node.folderPath)
+            } else {
+                expandedFolders.insert(row.node.folderPath)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Ink.faint)
+                    .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
+                    .frame(width: 10)
+                Image(systemName: row.isExpanded ? "folder.fill" : "folder")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Ink.muted)
+                    .frame(width: 15)
+                Text(row.node.name)
+                    .font(Ink.bodyFont(.medium))
+                    .foregroundStyle(Ink.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("\(row.node.fileCount)")
+                    .font(Ink.metaFont.monospacedDigit())
+                    .foregroundStyle(Ink.faint)
+                    .fixedSize()
+            }
+            .padding(.leading, 10 + CGFloat(row.depth) * 14)
+            .padding(.trailing, 12)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor().help(row.node.folderPath)
+    }
+
+    private func fileRowButton(_ file: ProjectFileEntry, depth: Int, showSubtitle: Bool) -> some View {
+        Button {
+            _ = s.openFileInRightPanel(
+                target: file.path,
+                projectSlug: projectSlug.isEmpty ? nil : projectSlug,
+                baseDir: localBaseDir
+            )
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: file.isMarkdown ? "doc.richtext" : "doc.text")
+                    .font(.system(size: 12))
+                    .foregroundStyle(file.isMarkdown ? Ink.honey : Ink.muted)
+                    .frame(width: 15)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(file.name)
+                        .font(Ink.bodyFont(.medium))
+                        .foregroundStyle(Ink.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if showSubtitle {
+                        Text(file.path)
+                            .font(Ink.metaFont)
+                            .foregroundStyle(Ink.faint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if file.isMentioned && !showSubtitle {
+                    Text("Session").font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize()
+                } else if file.size > 0 {
+                    Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                }
+            }
+            .padding(.leading, (showSubtitle ? 12 : 24) + CGFloat(depth) * 14)
+            .padding(.trailing, 12)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor().help(file.path)
     }
 }

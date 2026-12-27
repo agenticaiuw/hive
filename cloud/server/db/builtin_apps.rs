@@ -1,54 +1,9 @@
-//! Core & consumer OSS Hive Apps loaded from portable `addons/*.hive-addon.json` bundles (zero personal data),
-//! lightweight WebRTC signaling for Hive Call, and federated Cloudflare Edge Marketplace client helpers.
+//! Optional external `*.hive-addon.json` loader and federated Cloudflare Edge Marketplace client helpers.
 use crate::{db::now, hive::Hive};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Mutex, OnceLock}};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 
-struct CallRoom { seq: u64, events: Vec<(u64, Value)>, peers: HashMap<String, (String, i64)> }
-fn rooms() -> &'static Mutex<HashMap<String, CallRoom>> { static R: OnceLock<Mutex<HashMap<String, CallRoom>>> = OnceLock::new(); R.get_or_init(|| Mutex::new(HashMap::new())) }
-fn clean_room(raw: &str) -> String { raw.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(48).collect() }
-
-pub fn call_signal(room_raw: &str, body: &Value) -> Result<Value, String> {
-    let (room, peer_id, kind) = (clean_room(room_raw), body["peer_id"].as_str().unwrap_or("").trim().to_string(), body["type"].as_str().unwrap_or("").trim().to_string());
-    if room.is_empty() { return Err("Give a valid room code.".into()); }
-    if peer_id.is_empty() || kind.is_empty() { return Err("Signal requires `peer_id` and `type`.".into()); }
-    let (ts, mut g) = (now(), rooms().lock().unwrap());
-    let r = g.entry(room).or_insert_with(|| CallRoom { seq: 0, events: Vec::new(), peers: HashMap::new() });
-    r.peers.retain(|_, (_, seen)| ts - *seen < 45_000);
-    if kind == "leave" { r.peers.remove(&peer_id); } else { let n = body["name"].as_str().unwrap_or("Guest").trim(); r.peers.insert(peer_id.clone(), (if n.is_empty() { "Guest" } else { n }.into(), ts)); }
-    r.seq += 1;
-    let (seq, mut ev) = (r.seq, body.clone());
-    if let Some(m) = ev.as_object_mut() { m.insert("seq".into(), json!(seq)); m.insert("at".into(), json!(ts)); }
-    r.events.push((seq, ev));
-    if r.events.len() > 240 { let n = r.events.len() - 240; r.events.drain(..n); }
-    let peers: Vec<Value> = r.peers.iter().map(|(id, (name, _))| json!({"peer_id": id, "name": name})).collect();
-    Ok(json!({"ok": true, "seq": seq, "peers": peers}))
-}
-
-pub fn call_events(room_raw: &str, after: u64, peer_id: &str) -> Result<Value, String> {
-    let room = clean_room(room_raw);
-    if room.is_empty() { return Err("Give a valid room code.".into()); }
-    let (ts, mut g) = (now(), rooms().lock().unwrap());
-    let r = g.entry(room).or_insert_with(|| CallRoom { seq: 0, events: Vec::new(), peers: HashMap::new() });
-    r.peers.retain(|_, (_, seen)| ts - *seen < 45_000);
-    if !peer_id.is_empty() { if let Some(entry) = r.peers.get_mut(peer_id) { entry.1 = ts; } }
-    let evs: Vec<Value> = r.events.iter().filter(|(seq, ev)| *seq > after && { let (to, from) = (ev["to"].as_str().unwrap_or(""), ev["peer_id"].as_str().unwrap_or("")); from != peer_id && (to.is_empty() || to == peer_id) }).map(|(_, ev)| ev.clone()).collect();
-    let peers: Vec<Value> = r.peers.iter().map(|(id, (name, _))| json!({"peer_id": id, "name": name})).collect();
-    Ok(json!({"seq": r.seq, "peers": peers, "events": evs}))
-}
-
-const EMBEDDED_CORE_ADDONS: &[&str] = &[
-    include_str!("../../../addons/life-coach.hive-addon.json"),
-    include_str!("../../../addons/index-my-life.hive-addon.json"),
-    include_str!("../../../addons/hive-call.hive-addon.json"),
-    include_str!("../../../addons/media-studio.hive-addon.json"),
-    include_str!("../../../addons/kokoro-tts.hive-addon.json"),
-];
-
-fn embedded_bundles() -> &'static [Value] {
-    static B: OnceLock<Vec<Value>> = OnceLock::new();
-    B.get_or_init(|| EMBEDDED_CORE_ADDONS.iter().filter_map(|raw| serde_json::from_str::<Value>(raw).ok()).filter(|b| b["app"].is_object()).collect())
-}
+const RETIRED_CORE_ADDON_SLUGS: &[&str] = &["life-coach", "index-my-life", "hive-call", "media-studio"];
 
 fn addon_dirs(repo: Option<&Path>) -> Vec<PathBuf> {
     let (mut dirs, mut seen) = (Vec::new(), HashSet::new());
@@ -60,8 +15,8 @@ fn addon_dirs(repo: Option<&Path>) -> Vec<PathBuf> {
 }
 
 pub fn core_bundles(repo: Option<&Path>) -> Vec<Value> {
-    let mut out: Vec<Value> = embedded_bundles().to_vec();
-    let mut idx: HashMap<String, usize> = out.iter().enumerate().filter_map(|(i, b)| b["app"]["slug"].as_str().map(|sl| (sl.to_ascii_lowercase(), i))).collect();
+    let mut out: Vec<Value> = Vec::new();
+    let mut idx: HashMap<String, usize> = HashMap::new();
     for dir in addon_dirs(repo) {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".hive-addon.json"))).collect();
@@ -105,6 +60,13 @@ pub fn install_builtin(hive: &Hive, slug: &str) -> Option<Result<Value, String>>
 }
 
 pub fn seed_builtin_apps(hive: &Hive) {
+    for slug in RETIRED_CORE_ADDON_SLUGS {
+        hive.db.run("delete from apps where lower(slug)=?", args!(*slug));
+    }
+    if hive.db.get("select slug from apps where slug='kokoro-tts'", &[]).is_some() {
+        let meta = json!({"kind":"system","category":"voice","author":"Hive","tweakable":false,"builtin":true}).to_string();
+        hive.db.run("update apps set meta=? where slug='kokoro-tts'", args!(meta));
+    }
     let ts = now();
     for bundle in core_bundles(hive.repo.as_deref()) {
         let app = &bundle["app"];

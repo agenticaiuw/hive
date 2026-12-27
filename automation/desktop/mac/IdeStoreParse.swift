@@ -8,8 +8,6 @@ struct ParsedDashboardState {
     let approvalPolicies: [ApprovalPolicyItem]?
     let autonomyMode: String?
     let objects: [ObjectItem]?
-    let lifePlanner: LifePlannerState?
-    let coachPrompt: CoachNextPrompt?
     let apps: [AppItem]?
     let nodes: [NodeItem]?
     let alwaysOnAgents: [AlwaysOnAgent]?
@@ -124,7 +122,9 @@ extension IdeStore {
                     activeMins: (r["active_mins"] as? NSNumber)?.doubleValue ?? 0,
                     humanWaitMins: (r["human_wait_mins"] as? NSNumber)?.doubleValue ?? 0,
                     timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1),
-                    clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? ""
+                    clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? "",
+                    sessionIsExternal: (r["session_is_external"] as? Bool) ?? (((r["session_is_external"] as? NSNumber)?.intValue ?? 0) != 0),
+                    executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 )
             }
             if next.contains(where: { $0.codexThreadID != nil }) {
@@ -147,8 +147,6 @@ extension IdeStore {
         let approvalPolicies: [ApprovalPolicyItem]? = (v["approval_policies"] as? [[String: Any]]).map { $0.map(ApprovalPolicyItem.init) }
         let autonomyMode = (v["autonomy_mode"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let objects: [ObjectItem]? = (v["objects"] as? [[String: Any]]).map { $0.map(ObjectItem.init) }
-        let lifePlanner: LifePlannerState? = (v["life_planner"] as? [String: Any]).map(LifePlannerState.init)
-        let coachPrompt = CoachNextPrompt(v["coach_prompt"] as? [String: Any])
         let apps: [AppItem]? = (v["apps"] as? [[String: Any]]).map { $0.map(AppItem.init) }
         let nodes: [NodeItem]? = (v["nodes"] as? [[String: Any]]).map { ns in
             ns.map { d -> NodeItem in
@@ -169,8 +167,6 @@ extension IdeStore {
             approvalPolicies: approvalPolicies,
             autonomyMode: autonomyMode,
             objects: objects,
-            lifePlanner: lifePlanner,
-            coachPrompt: coachPrompt,
             apps: apps,
             nodes: nodes,
             alwaysOnAgents: alwaysOnAgents,

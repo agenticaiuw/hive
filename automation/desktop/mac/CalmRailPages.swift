@@ -8,7 +8,6 @@ extension CalmRailV5RootView {
         let waiting = live.filter { $0.status == "needs" }.sorted { $0.updated > $1.updated }
         let working = live.filter { CalmRailModel.activeAgentStatuses.contains($0.status) }.sorted { $0.updated > $1.updated }
         let shownWorking = showAllActive ? working : Array(working.prefix(8))
-        let sched = s.lifePlanner.items.filter { $0.status != "dismissed" }
         let owner = s.openOwnerTasks
         let dateFmt: String = { let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f.string(from: Date()) }()
         return centeredCanvas {
@@ -57,11 +56,11 @@ extension CalmRailV5RootView {
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
-                    HStack(spacing: 4) {
-                        filterPill("Your day (\(sched.count))", active: homeDayTab == 0) { homeDayTab = 0 }
-                        filterPill("Owner tasks (\(owner.count))", active: homeDayTab == 1) { homeDayTab = 1 }
-                    }
+                    Text("Your tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
                     Spacer()
+                    if !owner.isEmpty {
+                        Text("\(owner.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                    }
                     Button(addingOwner ? "Cancel" : "+ Add") { addingOwner.toggle() }
                         .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
                 }
@@ -78,20 +77,10 @@ extension CalmRailV5RootView {
                     }
                 }
                 Card {
-                    if homeDayTab == 0 {
-                        if sched.isEmpty { Text("No scheduled blocks yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
-                        ForEach(Array(sched.prefix(8).enumerated()), id: \.element.id) { idx, item in
-                            if idx > 0 { Hair() }
-                            zeroSubtitleRow(dot: Ink.strong, title: CalmRailModel.cleanTitle(item.title), right: item.start.isEmpty ? item.due : String(item.start.prefix(16))) {
-                                s.openCoach("schedule"); route = .coach
-                            }
-                        }
-                    } else {
-                        if owner.isEmpty { Text("No open owner tasks.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
-                        ForEach(Array(owner.prefix(8).enumerated()), id: \.element.id) { idx, ot in
-                            if idx > 0 { Hair() }
-                            zeroSubtitleRow(dot: Ink.strong, title: CalmRailModel.cleanTitle(ot.title), right: CalmRailModel.projectLabel(for: ot.project, projects: s.projects)) { openTask(ot.id) }
-                        }
+                    if owner.isEmpty { Text("No open tasks.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
+                    ForEach(Array(owner.prefix(8).enumerated()), id: \.element.id) { idx, ot in
+                        if idx > 0 { Hair() }
+                        zeroSubtitleRow(dot: Ink.strong, title: CalmRailModel.cleanTitle(ot.title), right: CalmRailModel.projectLabel(for: ot.project, projects: s.projects)) { openTask(ot.id) }
                     }
                 }
             }
@@ -257,7 +246,7 @@ extension CalmRailV5RootView {
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
             if showFullKB {
-                EmbeddedSingleKBView(tab: col.kbTab, version: s.lifeViewRev)
+                EmbeddedSingleKBView(tab: col.kbTab, version: s.kbViewRev)
             } else {
                 centeredCanvas {
                     HStack(spacing: 10) {

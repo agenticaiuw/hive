@@ -20,23 +20,6 @@ fn set_dev_mode(hive: &Hive, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn life_coach_enabled(hive: &Hive) -> bool {
-    hive.db
-        .get("select json_extract(data_json,'$.enabled') as e from objects where kind='life_planner_config' and status!='deleted' order by id desc limit 1", &[])
-        .and_then(|r| r["e"].as_bool().or_else(|| r["e"].as_i64().map(|n| n != 0)))
-        .unwrap_or(true)
-}
-
-fn set_life_coach_enabled(hive: &Hive, on: bool) -> Result<(), String> {
-    let row = hive.db.get("select id, data_json from objects where kind='life_planner_config' and status!='deleted' order by id desc limit 1", &[]);
-    let mut data = row.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).unwrap_or_else(|| json!({}));
-    data["enabled"] = json!(on);
-    let pay = json!({"kind":"life_planner_config","scope":"","status":"open","title":"Life Coach Config","data":data});
-    if let Some(id) = row.and_then(|r| r["id"].as_i64()) { ops::update_object(hive, id, &pay)?; } else { ops::put_object(hive, &pay)?; }
-    hive.bump();
-    Ok(())
-}
-
 fn set_approval_policy(hive: &Hive, action: &str, allow: bool) -> Result<(), String> {
     if !matches!(action, "restart_hive" | "git_push" | "mac_authenticate" | "rename_session") {
         return Err(format!("Approval policy '{action}' cannot be toggled automatically."));
@@ -72,7 +55,6 @@ pub fn catalog(hive: &Hive) -> Value {
     let edge = crate::edge::load_config(&hive.db);
     let iml = crate::db::manager::index_life_config(hive);
     let dev = dev_mode_enabled(hive);
-    let lc = life_coach_enabled(hive);
     let pol = |a: &str, tool: &str| ops::is_always_allowed(hive, tool, a);
     json!({
         "settings": [
@@ -170,19 +152,10 @@ pub fn catalog(hive: &Hive) -> Value {
                 "consequence": "Enables single-path Cloudflare Edge connectivity and 1-click app publishing."
             },
             {
-                "key": "life_coach_enabled",
-                "title": "Life Coach Daily Briefings & Scheduling",
-                "summary": "Runs daily scheduling and time-block coaching grounded in your explicit notes, calendar, and reminders.",
-                "section": "coach",
-                "kind": "toggle",
-                "current": lc,
-                "consequence": "Turns Life Coach scheduling on or off."
-            },
-            {
                 "key": "index_my_life_enabled",
                 "title": "Index My Life Background Sync",
                 "summary": "Periodically indexes your explicit notes and calendars into Knowledge Base (default 12h cooldown, medium effort).",
-                "section": "coach",
+                "section": "general",
                 "kind": "toggle",
                 "current": iml["enabled"].as_bool().unwrap_or(true),
                 "consequence": "Turns periodic background knowledge indexing on or off."
@@ -261,11 +234,6 @@ pub fn apply_setting(hive: &Hive, body: &Value) -> Result<Value, String> {
             crate::edge::save_config(&hive.db, &patch)?;
             hive.bump();
             format!("Cloudflare Edge {}", if on { "enabled" } else { "disabled" })
-        }
-        "life_coach_enabled" => {
-            let on = as_bool(val).ok_or("Provide boolean value.")?;
-            set_life_coach_enabled(hive, on)?;
-            format!("Life Coach {}", if on { "enabled" } else { "paused" })
         }
         "index_my_life_enabled" => {
             let on = as_bool(val).ok_or("Provide boolean value.")?;

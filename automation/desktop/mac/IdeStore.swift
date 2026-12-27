@@ -6,7 +6,7 @@ final class IdeStore: ObservableObject {
     static let shared = IdeStore()
     nonisolated static let pending: Set<String> = ["open", "queued", "idle", "waiting_on"]
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle", "waiting_on"]
-    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"]
+    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context", "check", "diff", "handoff", "state", "lease", "heartbeat"]
     @Published var searching = false
     @Published var macUpdateAvailable = false; @Published var macUpdateStaged = false; @Published var macUpdateNeedsRestart = false; @Published var macUpdateInstalling = false
     @Published var macUpdateDetail = ""; var applyingUpdateRestart = false
@@ -58,12 +58,6 @@ final class IdeStore: ObservableObject {
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
     var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:]
     @Published var loadingTaskOutcomes: Set<Int> = []
-    @Published var coachTab: SessionTab = .workspace
-    @Published var coachSeenReplyAt: Int64 = 0
-    var hasUnreadCoachReply: Bool { !lifePlanner.lastReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && lifePlanner.lastAt > coachSeenReplyAt }
-    func markCoachReplySeen() { guard lifePlanner.lastAt > coachSeenReplyAt else { return }; coachSeenReplyAt = lifePlanner.lastAt; defaults.set(coachSeenReplyAt, forKey: "coach.seenReplyAt") }
-    @Published var coachComposerFocusToken = 0
-    @Published var coachPendingQuote: (id: Int, text: String)? = nil
     @Published var taskOutcomeErrors: Set<Int> = []
     @Published var pendingRetire: (id: Int, title: String)? = nil
     @Published var pendingRename: TaskItem? = nil
@@ -80,7 +74,7 @@ final class IdeStore: ObservableObject {
     var ttsWorkTask: Task<Void, Never>? = nil
     var ttsLocalProc: Process? = nil
     @Published var viewingOrchestrator = false
-    @Published var lifeViewRev: Int64 = 0
+    @Published var kbViewRev: Int64 = 0
     @Published var showIndexLife = false
     var uiDrafts: [String: String] = [:]
     var uiDraftTimestamps: [String: Int64] = [:]
@@ -94,10 +88,6 @@ final class IdeStore: ObservableObject {
     var suppressingDraftSave = false
     private var stateEtag = ""
     private var lastNowPublish: Date = .distantPast
-    var lifeViewTab = "goals", coachSection = "coach"
-    func openCoach(_ section: String = "coach") {
-        lifeViewTab = "plan"; coachSection = section; coachTab = .workspace; lifeViewRev += 1; show(.coach); loadActiveDraft()
-    }
     var kbViewTab = "people"
     @Published var settingsOverlay: SettingsOverlay? = nil
     @Published var showAlwaysOnInspector = false
@@ -110,7 +100,6 @@ final class IdeStore: ObservableObject {
     @Published var market: [AppItem]? = nil
     @Published var harnesses: [HarnessItem] = []
     @Published var approvals: [ApprovalItem] = [] { didSet { if approvals != oldValue { ApprovalHUD.shared.update(approvals) } } }
-    @Published var coachPrompt: CoachNextPrompt? { didSet { if coachPrompt != oldValue { CoachNextHUD.shared.update(coachPrompt) } } }
     @Published var approvalPolicies: [ApprovalPolicyItem] = []
     @Published var buildNote = ""
     @Published var buildChanges: [String] = []
@@ -150,7 +139,6 @@ final class IdeStore: ObservableObject {
         }
     }
     var draftDefaultsPersistWork: DispatchWorkItem?
-    @Published var lifePlanner = LifePlannerState()
     var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
@@ -298,7 +286,6 @@ final class IdeStore: ObservableObject {
     init(defaults: UserDefaults = .standard, startPolling: Bool = true) {
         self.defaults = defaults
         self.syncSelection = startPolling
-        self.coachSeenReplyAt = (defaults.object(forKey: "coach.seenReplyAt") as? NSNumber)?.int64Value ?? 0
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
@@ -643,13 +630,6 @@ final class IdeStore: ObservableObject {
                 if let next = p.approvalPolicies, next != approvalPolicies { approvalPolicies = next }
                 if let am = p.autonomyMode, am != autonomyMode { autonomyMode = am }
                 if let next = p.objects, next != objects { objects = next }
-                if let next = p.lifePlanner, next != lifePlanner {
-                    let refreshPlan = lifeViewTab == "plan" && !next.running && (next.generatedAt != lifePlanner.generatedAt || next.running != lifePlanner.running || next.lastAt != lifePlanner.lastAt || next.lastReply != lifePlanner.lastReply)
-                    lifePlanner = next
-                    if page == .coach && coachTab == .activity { markCoachReplySeen() }
-                    if refreshPlan { lifeViewRev += 1 }
-                }
-                if p.coachPrompt != coachPrompt { coachPrompt = p.coachPrompt }
                 if let next = p.apps, next != apps { apps = next }
                 if let next = p.nodes, next != nodes { nodes = next }
                 if let next = p.alwaysOnAgents, next != alwaysOnAgents { alwaysOnAgents = next }
@@ -922,11 +902,14 @@ final class IdeStore: ObservableObject {
                         sessionTitle: r["session_title"] as? String ?? "", why: r["why"] as? String ?? "",
                         quote: r["quote"] as? String ?? "", outcome: r["outcome"] as? String ?? "",
                         progress: r["progress"] as? String ?? "", mode: r["mode"] as? String ?? "",
+                        device: r["device"] as? String ?? "",
                         hasView: ((r["has_custom_view"] ?? r["has_view"]) as? NSNumber)?.boolValue ?? false,
                         parentTaskId: (r["parent_task_id"] as? NSNumber)?.intValue ?? 0,
                         handoffFrom: r["handoff_from"] as? String ?? "",
                         agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "", agentKind: r["agent_kind"] as? String ?? "",
-                        agentName: r["agent_name"] as? String ?? "", provider: r["provider"] as? String ?? "", agentModel: r["agent_model"] as? String ?? "", agentEffort: r["agent_effort"] as? String ?? ""
+                        agentName: r["agent_name"] as? String ?? "", provider: r["provider"] as? String ?? "", agentModel: r["agent_model"] as? String ?? "", agentEffort: r["agent_effort"] as? String ?? "",
+                        sessionIsExternal: (r["session_is_external"] as? Bool) ?? (((r["session_is_external"] as? NSNumber)?.intValue ?? 0) != 0),
+                        executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     )
                     if item.codexThreadID != nil { item.applyChatName(from: Self.codexTitles()) }
                     if selectedChat == tid { loadedTask = item }
@@ -1023,14 +1006,52 @@ final class IdeStore: ObservableObject {
         }
     }
 
+    nonisolated static func isRawJSONPayload(_ text: String) -> Bool {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        if s.hasPrefix("```"), s.hasSuffix("```"), s.count >= 6, let nl = s.firstIndex(of: "\n") {
+            let headStart = s.index(s.startIndex, offsetBy: 3)
+            let bodyStart = s.index(after: nl)
+            if headStart <= nl, let bodyEnd = s.index(s.endIndex, offsetBy: -3, limitedBy: bodyStart) {
+                let head = s[headStart..<nl].trimmingCharacters(in: .whitespaces).lowercased()
+                if head.isEmpty || head == "json" {
+                    let inner = s[bodyStart..<bodyEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !inner.isEmpty { s = inner }
+                }
+            }
+        }
+        guard (s.hasPrefix("{") && s.hasSuffix("}")) || (s.hasPrefix("[") && s.hasSuffix("]")),
+              let d = s.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: d) else { return false }
+        return obj is [String: Any] || obj is [[String: Any]]
+    }
+
     nonisolated static func stripTrailingEndTurn(_ text: String) -> String {
-        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip trailing fenced ```json { "done": ... } ``` end_turn block if present.
+        if s.hasSuffix("```"), s.count >= 6,
+           let endLimit = s.index(s.endIndex, offsetBy: -3, limitedBy: s.startIndex),
+           let fenceRange = s.range(of: "```", options: .backwards, range: s.startIndex..<endLimit) {
+            let candidate = String(s[fenceRange.lowerBound...])
+            if isRawJSONPayload(candidate), let nl = candidate.firstIndex(of: "\n") {
+                let bodyStart = candidate.index(after: nl)
+                if let bodyEnd = candidate.index(candidate.endIndex, offsetBy: -3, limitedBy: bodyStart) {
+                    let inner = String(candidate[bodyStart..<bodyEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let d = inner.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                       (o["done"] is Bool || (o["outcome"] is String && o["reply"] is String) || (o["tool"] is String && o["arguments"] != nil)) {
+                        s = String(s[..<fenceRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
         guard s.hasSuffix("}") else { return s }
         var idx = s.endIndex
         while let open = s[..<idx].lastIndex(of: "{") {
             let tail = String(s[open...])
-            if tail.contains("\"done\""), let d = tail.data(using: .utf8),
-               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any], o["done"] is Bool {
+            if (tail.contains("\"done\"") || tail.contains("\"outcome\"") || tail.contains("\"call_id\"") || tail.contains("\"arguments\"")),
+               let d = tail.data(using: .utf8),
+               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (o["done"] is Bool || (o["outcome"] is String && o["reply"] is String) || (o["tool"] is String && o["arguments"] != nil)) {
                 return String(s[..<open]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
             idx = open
@@ -1050,17 +1071,6 @@ final class IdeStore: ObservableObject {
             refreshState()
         }
     }
-    func stageThoughtToCoach(_ t: TaskItem) {
-        let raw = t.quote.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text = raw.isEmpty ? t.displayTitle : raw
-        Task {
-            let r = await api("POST", "/api/life/action", body: ["kind": "stage_thought", "task_id": t.id, "title": t.displayTitle, "text": text]) as? [String: Any]
-            if r?["ok"] as? Bool == true { flash("Sent to Life Coach for scheduling") }
-            else { flash((r?["error"] as? String) ?? "Couldn’t send to Life Coach") }
-            refreshState()
-        }
-    }
-
     nonisolated static func summary(_ text: String) -> String {
         var sawOpenBrace = false
         for b in text.utf8 {
@@ -1133,9 +1143,11 @@ final class IdeStore: ObservableObject {
         for row in rows {
             let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
             var text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-            if who == "agent" { text = stripTrailingEndTurn(text) }
+            if ["agent", "done", "needs you", "worker", "hive", "orchestrator"].contains(who) { text = stripTrailingEndTurn(text) }
             if hidden.contains(who) || text.isEmpty { continue }
-            if ["progress", "agent", "done", "needs you"].contains(who) && text.hasPrefix("{") && summary(text).isEmpty { continue }
+            if !who.hasPrefix("owner") && who != "influence" && who != "session input" && !["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) {
+                if isRawJSONPayload(text) || (text.hasPrefix("{") && summary(text).isEmpty) { continue }
+            }
             if who == "agent", let prev = out.last, prev.who == "agent", prev.text == text { continue }
             // These worker summaries repeat the detailed done/needs message in the task chat.
             // Older summaries may also contain the entire task brief as their title.
@@ -1145,10 +1157,10 @@ final class IdeStore: ObservableObject {
                 let v = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
                 if let url = v["url"] as? String, !url.isEmpty {
                     out.append(ChatEntry(id: rowId, who: "image", text: url, originTask: row["task_id"] as? Int ?? 0))
-                    continue
                 }
+                continue
             }
-            guard ["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) else {
+            guard ["tool-item", "tool", "gate", "command", "subagent", "files"].contains(who) else {
                 var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0, delivery: row["delivery"] as? String ?? "")
                 if e.inputLabel != nil { e.text = raw }
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
@@ -1161,7 +1173,7 @@ final class IdeStore: ObservableObject {
             }
             guard let parsed = ChatEntry.fromStepRow(id: rowId, who: who, text: text) else { continue }
             var step = parsed.entry
-            if step.text.hasPrefix("{") && summary(step.text).isEmpty { continue }
+            if isRawJSONPayload(step.text) || (step.text.hasPrefix("{") && summary(step.text).isEmpty) { continue }
             if let key = parsed.key {
                 if let at = calls[key] {
                     let prevId = out[at].id

@@ -108,7 +108,6 @@ extension IdeStore {
         }
     }
     var activeDraftKey: String {
-        if page == .coach { return "coach:main" }
         if let id = selectedChat { return draftKey(for: id) }
         if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
         return "chat:new"
