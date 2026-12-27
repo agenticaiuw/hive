@@ -28,7 +28,7 @@ fn mcp_tasks_html() -> &'static str {
     }).as_str()
 }
 
-const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; ask_owner(question, grounded_in, options?, fields?) to pause and present grounded clarification options or pre-filled structured fields (prefer fields whenever asking 2+ decisions/parameters) when high-impact ambiguity remains after checking repo/KB; add_tasks, start_tasks & end_tasks as the unified human+agent task graph tracker (supports assignee='owner'|'agent', due_at, estimated_mins, depends_on); ui(action='search_addons'|'install_addon'|'use_interface'|'task_view') — before hand-coding a common editor/viewer/tool Workspace, search Marketplace via ui(action='search_addons', query=...) and reuse/install any strong match via ui(action='install_addon') + ui(action='use_interface', slug=..., state=...), or build a custom visual Workspace via task_view (call ui(action='kit_guide') for primitives); handoff (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); get_rules and add_rule for durable owner preferences (default to folder:<cwd> project scope; confirm global via ask_owner + owner_confirmed_global=true); memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
+const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; ask_owner(question, grounded_in, options?, fields?) to pause and present grounded clarification options or pre-filled structured fields (prefer fields whenever asking 2+ decisions/parameters) when high-impact ambiguity remains after checking repo/KB; add_tasks, start_tasks & end_tasks as the unified human+agent task graph tracker (supports assignee='owner'|'agent', due_at, estimated_mins, depends_on); ui(action='list_apps'|'export_addon'|'search_addons'|'install_addon'|'publish_app'|'update_app_meta'|'publish_addon') for standalone Hive Apps & Marketplace Add-ons; handoff (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); get_rules and add_rule for durable owner preferences (default to folder:<cwd> project scope; confirm global via ask_owner + owner_confirmed_global=true); memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
 
 pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -63,7 +63,7 @@ fn tools() -> Vec<Value> {
         tool("end_tasks", &format!("Finish one or more Hive tasks (single {{task, done, outcome, outcome_html?, outcome_diff?, depends_on?, options?, fields?, influences?}} or batch tasks:[{{task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?}}, ...]). Put the COMPLETE rich deliverable directly in the task outcome: structured Markdown/tables/links `[Label](hive://...)` and screenshots `![caption](/abs/path/to/shot.png)` (Hive auto-uploads real local images to `/api/files/<id>` on `end_tasks` — never invent un-uploaded `/api/files/...` paths) in `outcome`, optional dark-mode interactive HTML widgets in `outcome_html`, and optional unified git diffs in `outcome_diff`; on `done=false` pauses for review/approval, include the complete reviewable drafts/details inline in `outcome` (never vague 'see prior report above' pointers—omit `outcome` to keep existing saved drafts intact) and prefer structured `fields` whenever asking 2+ decisions/parameters; never leave deferred/future roadmap items only as prose in a `done=true` outcome (always register them via `add_tasks(..., depends_on=[...])` in `waiting_on` and cite `#<id>`); cite [R<id>] or [M<id>] and pass `influences` whenever a rule or memory changed your action. {DONE_INVARIANT}"), json!({"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Concrete verified deliverable in rich Markdown (tables, clickable [Label](hive://...) links, rendered screenshots via real local paths ![caption](/abs/path/to/shot.png) auto-uploaded to /api/files/<id>, or verified /api/files/<id> URLs)"),"outcome_html":s("Optional self-contained dark-mode interactive HTML widget/visualization embedded directly inside this Task's outcome"),"outcome_diff":s("Optional unified git diff rendered with colored +/- file blocks directly inside this Task's outcome"),"why":s("Why stopped"),"need":s("Owner action or clarification question needed"),"depends_on":{"type":"array","description":"Optional prerequisite task IDs when done=false to move this task into waiting_on status until they finish","items":{"type":"integer"}},"options":{"type":"array","description":"Optional 1-4 structured clarification options when done=false [{label, detail?, recommended?, preference_key?, preference_value?}]","items":{"type":"object","properties":{"label":s("Concise option label"),"detail":s("Optional trade-off or detail"),"recommended":{"type":"boolean"},"preference_key":s("Optional durable Knowledge Base key if this reveals a stable preference"),"preference_value":s("Optional durable Knowledge Base value")},"required":["label"]}},"fields":clarify_fields.clone(),"influences":{"type":"array","description":"Optional contrastive deltas ONLY when an injected rule or memory changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object","properties":{"kind":s("rule|memory"),"id":n("Rule or memory id"),"title":s("Optional label"),"default_action":s("What you would have done without it"),"changed_to":s("What you did instead because of it")},"required":["id","default_action","changed_to"]}},"tasks":{"type":"array","description":"Optional batch list of {task, done, outcome, outcome_html?, outcome_diff?, why?, need?, depends_on?, options?, fields?, influences?} to close multiple completed tasks in one call","items":{"type":"object","properties":{"task":n("Task id"),"done":{"type":"boolean"},"outcome":s("Verified deliverable in Markdown"),"outcome_html":s("Optional dark-mode interactive HTML widget"),"outcome_diff":s("Optional unified git diff"),"why":s("Why stopped"),"need":s("Owner need"),"depends_on":{"type":"array","items":{"type":"integer"}},"options":{"type":"array","items":{"type":"object"}},"fields":clarify_fields,"influences":{"type":"array","items":{"type":"object"}}},"required":["task","done"]}},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool("task_status", "List this session's tasks, or inspect a specific task or request. Save new durable corrections with add_rule even when continuing a task.", json!({"task":n("Task id"),"request":n("Request id"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
         tool_with_meta("tasks_panel_action", "Side-panel UI actions (list, done, add, resume, clarify, view, view_action, view_state, open_app, ui_html) for this agent's Hive Tasks & live Workspace.", json!({"action":s("list|done|add|resume|clarify|view|view_action|view_state|open_app|ui_html"),"task":n("Task id"),"title":s("Task title"),"payload":{"type":"object","description":"Action or state patch payload"},"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[], Some(panel_meta)),
-        tool("ui", "Publish a visual direct-manipulation Workspace (SPECS.md), update local app metadata (update_app_meta), or search/install/republish a Marketplace Add-on (publish_addon is approval-gated). Before hand-coding a common editor, viewer, or tool Workspace (`task_view`), search Marketplace via `ui(action='search_addons', query=...)` and reuse/install any strong match via `ui(action='install_addon', slug=...)` + `ui(action='use_interface', slug=..., state=...)`. Publish `task_view` ONLY when the task produces a genuine visual/media/spatial artifact, visual decision comparison, or live localhost app (`url`). NEVER fabricate text status reports, architecture summary cards, or task checklists here (those belong in Tasks via `end_tasks` — omit `task_view` completely on backend/bugfix tasks with no visual artifact, or call `clear_view` to remove a stale one). Keep uncollapsed canvas text <=240 words (<=45 words per paragraph/bullet) and put specs/logs/rationale inside `<details>`. Keep view/tab/preview toggles local JS (or `hive.setState`), and call `hive.action({kind, label, ...})` ONLY on clearly labeled buttons that instruct the agent (Hive always confirms first).", json!({"action":s("task_view|clear_view|kit_guide|use_interface|list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon"),"task":n("Task id (defaults to this session's latest active task)"),"url":s("Optional live localhost project dashboard URL (http://127.0.0.1:PORT or http://localhost:PORT) to embed directly"),"html":s("Self-contained offline visual HTML (real images/audio/video, interactive SVG/Canvas/hive.viz, or direct-manipulation controls; <=240 uncollapsed words; optional on publish_app when updating an existing app)"),"state":{"type":"object","description":"Initial structured view state (task_view, use_interface)"},"slug":s("Interface/app slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"kind":s("interface|addon"),"category":s("category"),"tags":{"type":"array","items":{"type":"string"},"description":"tags"},"oss_engines":{"type":"array","items":{"type":"string"},"description":"CLI/OSS engines"},"author":s("author"),"repo_url":s("repo URL"),"preview_url":s("preview URL"),"how_to_use":s("usage instructions"),"tweakable":{"type":"boolean","description":"whether owner agents may tweak this app"},"approval_id":s("optional approval ID when retrying a gated action"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &[]),
+        tool("ui", "Manage standalone Hive Apps & Marketplace Add-ons: list installed apps (`list_apps`), publish/update an app (`publish_app`, `update_app_meta`), export/search/install/republish Marketplace Add-ons (`export_addon`, `search_addons`, `install_addon`, `publish_addon` [approval-gated]).", json!({"action":s("list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon"),"task":n("Optional task id for approval attribution"),"html":s("Self-contained dark-mode HTML for publish_app (optional when updating an existing app)"),"slug":s("App/add-on slug"),"query":s("Marketplace search query"),"title":s("App title"),"description":s("Summary"),"kind":s("interface|addon"),"category":s("category"),"tags":{"type":"array","items":{"type":"string"},"description":"tags"},"oss_engines":{"type":"array","items":{"type":"string"},"description":"CLI/OSS engines"},"author":s("author"),"repo_url":s("repo URL"),"preview_url":s("preview URL"),"how_to_use":s("usage instructions"),"tweakable":{"type":"boolean","description":"whether owner agents may tweak this app"},"approval_id":s("optional approval ID when retrying a gated action"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["action"]),
         tool("add_rule", super::RULE_CAPTURE, rule, &["scope", "rule", "quote"]),
         tool("get_rules", "Get applicable owner rules for a folder or project.", json!({"folder":s("Folder"),"project":s("Project"),"memory_review":s("Only to reconcile a local note. Give its existing rule ID or fact if it contains no standing instruction."),"session":s("Conversation id")}), &[]),
         tool("memory", "Use add_rule for preferences and confirm the ID before local memory. Proactively synthesize, upsert, search & actively acknowledge durable, high-signal facts about the owner (`save_profile` with clean topical snake_case keys and optional free-form topic `category` — NEVER spam micro-rows, secrets, or one-off trivia), people (`save_contact`), and verified site workflows (`save_playbook`). Call `ack` with `ids` ONLY when a memory genuinely shaped your decision (helpful=true|false). Always pass `source` and brief `context` when saving.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|restore|delete"),"kind":s("profile|contact|playbook"),"category":s("Optional free-form topic tag"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"ids":{"type":"array","items":{"type":"integer"},"description":"Memory IDs actively used/acknowledged"},"helpful":{"type":"boolean","description":"Whether the acknowledged memory helped (true) or misled/was stale (false)"},"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"source":s("Where this info came from"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"]),
@@ -498,47 +498,8 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             }
         }
         "ui" => {
-            let (folder, project, sess_id, agent_name) = resolve_ctx();
-            let resolve_tid = || -> Result<i64, String> {
-                if let Some(t) = a["task"].as_i64().filter(|&n| n > 0) { return Ok(t); }
-                let ps = panel_state(&folder, &project, &sess_id);
-                let ts = ps["tasks"].as_array().cloned().unwrap_or_default();
-                ts.iter().find(|t| !matches!(t["status"].as_str(), Some("done" | "dropped"))).or_else(|| ts.first())
-                    .and_then(|t| t["id"].as_i64()).ok_or_else(|| "Give `task` id (or call add_tasks first).".into())
-            };
+            let (_, _, _, agent_name) = resolve_ctx();
             match text("action").trim() {
-                "" | "task_view" | "use_interface" => {
-                    let act = text("action");
-                    let (mut p, msg) = (panel_state(&folder, &project, &sess_id), match act.trim() {
-                        "" => "Opened Hive Workspace panel.".into(),
-                        "task_view" => {
-                            let tid = resolve_tid()?;
-                            let mut body = json!({"html": text("html"), "enforce": true});
-                            if !text("url").trim().is_empty() { body["url"] = json!(text("url").trim()); }
-                            if a["state"].is_object() { body["state"] = a["state"].clone(); }
-                            let r = hive("POST", &format!("/api/tasks/{tid}/view"), Some(&body))?;
-                            format!("{} Open: hive://task/{tid}", r["message"].as_str().unwrap_or("Updated live Workspace."))
-                        }
-                        _ => {
-                            let tid = resolve_tid()?;
-                            let mut body = json!({"slug": text("slug")});
-                            if a["state"].is_object() { body["state"] = a["state"].clone(); }
-                            hive("POST", &format!("/api/tasks/{tid}/use_interface"), Some(&body))?["message"].as_str().unwrap_or("Attached interface to task Workspace.").into()
-                        }
-                    });
-                    p["defaultPane"] = json!("ws");
-                    if let Ok(tid) = resolve_tid() {
-                        if let Ok(v) = hive("GET", &format!("/api/tasks/{tid}/view?raw=1"), None) { p["view"] = v; }
-                    }
-                    ok_panel(msg, p)
-                }
-                "clear_view" => {
-                    let tid = resolve_tid()?;
-                    let r = hive("POST", &format!("/api/tasks/{tid}/view"), Some(&json!({"html": "", "enforce": false})))?;
-                    let p = panel_state(&folder, &project, &sess_id);
-                    ok_panel(r["message"].as_str().unwrap_or("Cleared Workspace.").into(), p)
-                }
-                "kit_guide" => ok(hive("GET", "/api/ui/kit-guide", None)?["guide"].as_str().unwrap_or("").into()),
                 "list_apps" => ok(serde_json::to_string(&hive("GET", "/api/apps", None)?).unwrap_or_default()),
                 "export_addon" => ok(serde_json::to_string(&hive("GET", &format!("/api/apps/{}/export", urlencode(text("slug").trim())), None)?).unwrap_or_default()),
                 "search_addons" => ok(serde_json::to_string(&hive("GET", &format!("/api/addons/marketplace?q={}", urlencode(&text("query"))), None)?).unwrap_or_default()),
@@ -558,7 +519,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
                     if !apr.trim().is_empty() { body["approval_id"] = json!(apr.trim()); }
                     ok(serde_json::to_string(&hive("POST", "/api/addons/publish", Some(&body))?).unwrap_or_default())
                 }
-                other => Err(format!("Unknown ui action '{other}' (use task_view|clear_view|kit_guide|use_interface|list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon).")),
+                other => Err(format!("Unknown ui action '{other}' (use list_apps|export_addon|search_addons|install_addon|publish_app|update_app_meta|publish_addon).")),
             }
         }
         "ask_owner" => {
@@ -1117,8 +1078,8 @@ mod tests {
             assert_eq!((msg["result"]["ttlMs"].clone(), msg["result"]["cacheScope"].clone()), (json!(0), json!("private")));
         }
         assert_eq!(tlist.iter().find(|t| t["name"] == "tasks_panel_action").unwrap()["_meta"]["ui"]["visibility"][0], "app");
-        let ui_open = send(json!({"id":26,"method":"tools/call","params":{"name":"ui","arguments":{}}}));
-        assert_eq!(ui_open["result"]["structuredContent"]["defaultPane"], "ws");
+        let ui_empty = send(json!({"id":26,"method":"tools/call","params":{"name":"ui","arguments":{}}}));
+        assert_eq!(ui_empty["result"]["isError"], true);
         assert_eq!(Session::new("antigravity", "/work/my app".into()).name, Session::new("antigravity", "/work/my app".into()).name);
         let rlist = send(json!({"id":20,"method":"resources/list"}));
         assert_eq!(rlist["result"]["resources"][0]["uri"], "ui://hive/tasks.html");
@@ -1144,8 +1105,7 @@ mod tests {
         for dead in ["add_task", "end_task", "hand_off"] { assert!(tool(dead, json!({})).0, "legacy alias {dead} must be deleted"); }
         assert!(tool("set_project_workspace", json!({"path":"/Users/you/my-game","title":"My Game","slug":"my-game"})).1.contains("my-game"));
         assert!(tool("add_tasks", json!({"title":"Prototype board","quote":"prototype","folder":"/Users/you/.gemini/antigravity/brain/conv-1/scratch"})).1.contains("set_project_workspace"));
-        assert!(tool("ui", json!({"action":"kit_guide"})).1.contains("hive.viz.graph"));
-        assert!(!tool("ui", json!({"action":"task_view","task":12,"html":"<svg></svg><button>Go</button>"})).0);
+        for removed in ["task_view", "clear_view", "kit_guide", "use_interface"] { assert!(tool("ui", json!({"action": removed, "task": 12})).0, "removed workspace action {removed} must be rejected"); }
         let batch_res = tool("add_tasks", json!({"tasks":[{"title":"A","quote":"do a"},{"title":"B","quote":"do b"}],
             "rules":[{"scope":"","rule":"Use layout","quote":"make the layout intuitive","when":{"pin_workspace":true}}]}));
         assert!(!batch_res.0 && batch_res.1.contains("#12 A") && batch_res.1.contains("#13 B") && !batch_res.1.contains("R3 Use tabs"));
@@ -1431,7 +1391,7 @@ mod tests {
                 "/api/tasks" => {
                     let is_email = b.is_some_and(|v| v["title"].as_str().unwrap_or("").to_ascii_lowercase().contains("email"));
                     if is_email {
-                        json!({"id": 71, "marketplace_hint": "Matching Marketplace Discover add-on: `rich-email-editor` (Rich Email & Newsletter Editor) — install via ui(action=\"install_addon\", slug=\"rich-email-editor\") then mount with ui(action=\"use_interface\", slug=\"rich-email-editor\", state=...) instead of hand-coding a custom UI."})
+                        json!({"id": 71, "marketplace_hint": "Matching Marketplace Discover add-on: `rich-email-editor` (Rich Email & Newsletter Editor) — install via ui(action=\"install_addon\", slug=\"rich-email-editor\") instead of rebuilding from scratch."})
                     } else {
                         json!({"id": 72})
                     }
@@ -1442,11 +1402,11 @@ mod tests {
         };
         let me = Session::claude(Some("sess-mkt".into()), "/repo/demo").unwrap();
         let email_msg = run("add_tasks", &json!({"title": "Build an email editor", "quote": "draft a newsletter email with bullets", "rules": []}), &me, &hive).unwrap().0;
-        assert!(email_msg.contains("Matching Marketplace Discover add-on: `rich-email-editor`") && email_msg.contains("ui(action=\"install_addon\", slug=\"rich-email-editor\")") && email_msg.contains("ui(action=\"use_interface\", slug=\"rich-email-editor\""), "got: {email_msg}");
+        assert!(email_msg.contains("Matching Marketplace Discover add-on: `rich-email-editor`") && email_msg.contains("ui(action=\"install_addon\", slug=\"rich-email-editor\")"), "got: {email_msg}");
         let rust_msg = run("add_tasks", &json!({"title": "Fix Rust compiler error in parser", "quote": "fix rust compiler error in parser", "rules": []}), &me, &hive).unwrap().0;
         assert!(!rust_msg.contains("Matching Marketplace") && !rust_msg.contains("Matching installed"), "unexpected false positive: {rust_msg}");
         let ui_desc = tools().into_iter().find(|t| t["name"] == "ui").unwrap()["description"].as_str().unwrap().to_string();
-        assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && ui_desc.contains("use_interface") && ui_desc.contains("update_app_meta") && ui_desc.contains("publish_addon"));
+        assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && !ui_desc.contains("use_interface") && !ui_desc.contains("task_view") && ui_desc.contains("update_app_meta") && ui_desc.contains("publish_addon"));
 
         let calls = RefCell::new(Vec::<(String, Value)>::new());
         let hive_meta = |m: &str, p: &str, b: Option<&Value>| -> Result<Value, String> {

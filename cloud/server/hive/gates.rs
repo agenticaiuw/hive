@@ -102,7 +102,6 @@ pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix:
         "You ended with done=true",
         "Last action failed",
         "Files were edited without",
-        "Your Workspace HTML is stale",
         "Blocked:",
         "<SYSTEM_MESSAGE>",
         "<CONTEXT_SUMMARY>",
@@ -274,7 +273,7 @@ impl Hive {
         if is_subagent {
             t += "\nSubagent tracking: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal implementation, testing, or verification steps. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
         } else {
-            t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding: every `add_tasks` item MUST correspond to a discrete ask in the owner's prompt with a required verbatim owner `quote` — NEVER invent subtasks for internal implementation, experiment, wave, or testing phases in `add_tasks`, use `spawn_subagent(title, prompt, provider, model, effort)` for parallel workstreams instead; declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; for 2+ independent workstreams delegate a balanced 2–4 cohesive parallel subagents via `spawn_subagent` instead of doing everything solo or launching 10–20 at once — max 4 run concurrently per session and extras auto-queue; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (live HTML workspace/apps), `request_help` on demand.\n";
+            t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding: every `add_tasks` item MUST correspond to a discrete ask in the owner's prompt with a required verbatim owner `quote` — NEVER invent subtasks for internal implementation, experiment, wave, or testing phases in `add_tasks`, use `spawn_subagent(title, prompt, provider, model, effort)` for parallel workstreams instead; declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; for 2+ independent workstreams delegate a balanced 2–4 cohesive parallel subagents via `spawn_subagent` instead of doing everything solo or launching 10–20 at once — max 4 run concurrently per session and extras auto-queue; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (settings/apps), `request_help` on demand.\n";
         }
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
@@ -783,31 +782,6 @@ impl Hive {
                 self.log(agent, task, 0, "cite", &format!("warn: sensitive diff cited no [R<id>] provenance for active injected rules ({})", injected.iter().map(|id| format!("R{id}")).collect::<Vec<_>>().join(", ")));
             }
         }
-        let raw_view = s(&task_row["view_html"]);
-        let view_missing = if crate::db::view_guard::is_clarify_only_view(&raw_view) {
-            let _ = crate::db::ops::set_task_view_checked(self, task, "", &Value::Null, false);
-            true
-        } else {
-            raw_view.trim().is_empty()
-        };
-        let edited_work = !diff_files.is_empty() || edited;
-        // Only nudge stale Workspace refreshes when a task already has a non-clarify Workspace view; never force fake HTML dashboards on browser/CLI/message tasks.
-        if !is_external && !is_bg_service && !self.is_stub() && !view_missing && edited_work {
-            let nudge = self.with_evidence_mut(agent, |ev| {
-                if !ev.workspace_updated && !ev.workspace_nudged {
-                    ev.workspace_nudged = true;
-                    true
-                } else {
-                    false
-                }
-            });
-            if nudge {
-                return Err((
-                    "stale workspace",
-                    "Your Workspace HTML is stale — refresh it via `ui(action=\"task_view\", html=...)` (or clear it with `ui(action=\"clear_view\")` if no longer relevant), then end again.".into(),
-                ));
-            }
-        }
         Ok(diff_stat)
     }
 
@@ -1105,7 +1079,7 @@ impl Hive {
         if t != "working" {
             let is_goal = self.is_goal_task(task);
             let active_tokens = self.db.active_thread_tokens(agent);
-            if t == "done" && mode == "checklist" {
+            if t == "done" && matches!(mode.as_str(), "checklist" | "direct" | "worker") {
                 let open_sub = self.db.all(
                     "select id, title from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by case status when 'working' then 0 when 'open' then 1 else 2 end, id asc",
                     args!(agent, task),
@@ -1147,7 +1121,7 @@ impl Hive {
                             if prev_done.trim() != done_txt.trim() { self.log(agent, task, 0, "done", done_txt.trim()); }
                         }
                     }
-                } else if t == "done" && mode == "checklist" && err.is_none_or(|x| x.trim().is_empty()) {
+                } else if t == "done" && matches!(mode.as_str(), "checklist" | "direct" | "worker") && err.is_none_or(|x| x.trim().is_empty()) {
                     let out_txt = s(&task_row["outcome"]);
                     let turn_start = self.current_evidence(agent).turn_started_at;
                     let already_logged = self.db.get("select 1 from log where agent_id=? and who='done' and at>=? limit 1", args!(agent, turn_start)).is_some();

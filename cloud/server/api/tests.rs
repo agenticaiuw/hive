@@ -520,9 +520,9 @@ fn live_views_carry_the_kit_keep_state_and_steer_the_agent_and_marketplace_inter
     }
     let installed = json(&call("GET", "/api/apps", &[], Value::Null));
     assert!(installed.as_array().unwrap().iter().all(|a| a["kind"] == "interface" && a["tweakable"] == true && a["author"] == "Hive" && a.get("meta").is_none()));
-    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"not-installed"}), 2, tid).unwrap_err().contains("isn't installed"));
+    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"not-installed"}), 2, tid).is_err());
     let clips = json!({"clips":[{"id":"b","name":"Beach","file":7,"duration":9,"start":0,"end":9}]});
-    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"video-clip-studio","state":clips}), 2, tid).unwrap().as_str().unwrap().contains("window.hive.action"));
+    assert!(ops::use_interface(&hive, tid, "video-clip-studio", &clips).unwrap().contains("window.hive.action"));
     let studio = text(&call("GET", &view, &[], Value::Null));
     assert!(studio.contains("<title>Video Clip Studio</title>") && studio.contains("\"name\":\"Beach\"") && !studio.contains("\"crop\":\"9:16\""), "the interface shows this task's state, replacing the old one");
     assert_eq!(call("POST", &format!("/api/tasks/{tid}/use_interface"), &[], json!({"slug":"compare-decide"})).status, 200);

@@ -1268,15 +1268,10 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     hive.db.run("update tasks set agent_id=? where id=?", args!(c_aid, c_tid));
     assert!(hive.finish(c_aid, c_tid, &json!({"done":true,"outcome":"Indexed 42 recurring defaults"})));
     assert!(hive.db.all("select text from log where task_id=? and who='handoff'", args!(p_tid)).iter().any(|r| s(&r["text"]).contains("Indexed 42 recurring defaults")));
-    // Mid-turn Workspace freshness reminder skips tasks with no Workspace, fires only when a live Workspace exists, and resets after task_view.
-    hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
-    let (_, msg_no_view, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
-    assert!(!msg_no_view.contains("25 tool calls since your last Workspace refresh"), "must not nag agents with no Workspace");
-    let _ = hive.tool_inner("ui", &json!({"action":"task_view","html":"<svg><rect width='20' height='20'/></svg><button>ok</button>"}), p_aid, p_tid);
-    assert_eq!(hive.evidence.lock().unwrap().get(&p_aid).unwrap().calls_since_view, 0);
-    hive.evidence.lock().unwrap().entry(p_aid).or_default().calls_since_view = 24;
-    let (_, msg25, _) = hive.run_tool("history", &json!({"query":"x","project":"","before":0}), p_aid, p_tid);
-    assert!(msg25.contains("25 tool calls since your last Workspace refresh"));
+    // Removed Workspace actions (task_view/clear_view/kit_guide/use_interface/publish_workspace_addon) are rejected cleanly by `ui`.
+    for removed in ["task_view", "clear_view", "kit_guide", "use_interface", "publish_workspace_addon"] {
+        assert!(hive.tool_inner("ui", &json!({"action": removed, "html": "<svg/>", "slug": "x"}), p_aid, p_tid).is_err(), "{removed} must be rejected");
+    }
     // Answering a one-shot clarify decision view auto-clears the ephemeral clarify HTML so dead decision cards never linger.
     let cl_tid = hive.add_task(p_req, &json!({"title":"Pick rollout","quote":"rollout","status":"needs","need":"Pick one"}));
     let _ = crate::db::ops::set_task_view_checked(&hive, cl_tid, r#"<svg><rect width="12" height="12"/></svg><button onclick="hive.action({kind:'clarify',choice:'A'})">A</button>"#, &Value::Null, true);

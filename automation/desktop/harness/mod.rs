@@ -403,16 +403,10 @@ pub mod hook {
             | "get_rules" | "task_status" | "sessions" | "ask_owner" | "add_tasks" | "end_tasks" | "history" | "inspect" | "report_progress" | "request_help" | "update_steps" | "update_focus" | "manage_subagents" | "manage_task" => true,
             "memory" => matches!(tool_action(e).as_str(), "search" | "get" | "list"),
             "objects" => matches!(tool_action(e).as_str(), "" | "list" | "get" | "search"),
-            "ui" => matches!(tool_action(e).as_str(), "kit_guide" | "list_apps" | "search_addons" | "settings_catalog"),
+            "ui" => matches!(tool_action(e).as_str(), "list_apps" | "search_addons" | "settings_catalog"),
             _ => hook_state::is_hive_wait_inbox_cmd(shell_cmd(e)),
         }
     }
-    fn is_ws_publish(e: &Value, tname: &str) -> bool {
-        let low = inner_mcp_tool(e, tname);
-        if low == "ui" || low.ends_with("__ui") { return tool_roots(e).into_iter().any(|o| matches!(o["action"].as_str().or(o["Arguments"]["action"].as_str()).or(o["arguments"]["action"].as_str()), Some("task_view" | "use_interface"))); }
-        shell_cmd(e).is_some_and(|c| c.contains("hive view ") || c.contains("/hive view "))
-    }
-    fn is_done_end(e: &Value, tname: &str) -> bool { let low = inner_mcp_tool(e, tname); (low == "end_tasks" || low.ends_with("__end_tasks")) && tool_roots(e).into_iter().any(|o| o["done"] == true || o["Arguments"]["done"] == true || o["arguments"]["done"] == true || o["tasks"].is_array() || o["Arguments"]["tasks"].is_array()) }
     fn is_work_tool(e: &Value, tname: &str, is_edit: bool) -> bool {
         if (is_edit && !tname.contains("todo")) || shell_cmd(e).is_some() { return true; }
         matches!(tname.rsplit("__").next().unwrap_or(tname), "run_command" | "bash" | "shell" | "exec_command" | "run_shell_command" | "apply_patch" | "notebookedit" | "strreplace" | "delete" | "invoke_subagent" | "run_workflow" | "agent")
@@ -600,9 +594,8 @@ pub mod hook {
                 }
             }
             if !delegated && norm_tool_base(e, &tname) == "end_tasks" { hook_state::invalidate_cache(&state_path, &format!("open_tasks:{session}")); hook_state::clear_stop_blocks(&state_path, session); }
-            if is_ws_publish(e, &tname) { hook_state::set_flag_val(&state_path, session, "ws_dirty", false); hook_state::set_flag(&state_path, session, "ws_nudged"); }
             if !delegated && is_ask_owner(e, &tname) { hook_state::mark_task_recorded(&state_path, prompt_sid, false); hook_state::set_flag(&state_path, session, "paused_needs"); }
-            if is_edit { hook_state::set_flag(&state_path, session, "edited"); hook_state::set_flag(&state_path, session, "ws_dirty"); hook_state::set_flag_val(&state_path, session, "ws_nudged", false); }
+            if is_edit { hook_state::set_flag(&state_path, session, "edited"); }
             if is_work_tool(e, &tname, is_edit) { hook_state::set_flag(&state_path, session, "acted"); hook_state::clear_stop_blocks(&state_path, session); }
             if is_edit {
                 if let Some((target, _)) = files.iter().find(|(p, _)| is_protected_path(p)) { return Some(deny_pretool(agy, format!("Blocked edit to protected file `{target}` (`SPECS.md` and `AGENTS.md` are read-only to agents)."))); }
@@ -620,28 +613,17 @@ pub mod hook {
                 hook_state::record_touched(&state_path, session, &files);
                 if let Some(msg) = bloat_report_scoped(&folder, &base_head, &files, &hook_state::touched_files(&state_path, session)) { return Some(deny_pretool(agy, msg)); } else { super::approvals::observe_pre_edit(&state_path, &[session, raw_sid, root_session_id(e)], &folder, &files); }
             }
-            let commit = shell_cmd(e).and_then(|cmd| git_commit_target(cmd, &folder));
             if let Some(cmd) = shell_cmd(e) {
                 if let Some(why) = hive_protocol::rules::verifiers::is_worktree_cmd(cmd) { return Some(deny_pretool(agy, format!("Blocked shell command: {why}."))); }
                 if let Some(deny) = super::approvals::gate_shell_command(&state_path, hive, agy, (harness, &[session, raw_sid, root_session_id(e)], &folder), cmd) { return Some(deny); }
-                if let Some((dir, commit_all)) = &commit {
-                    if !dir.is_empty() && Path::new(dir).is_dir() {
-                        let msg = bloat_report_staged(dir).or_else(|| {
+                if let Some((dir, commit_all)) = git_commit_target(cmd, &folder) {
+                    if !dir.is_empty() && Path::new(&dir).is_dir() {
+                        let msg = bloat_report_staged(&dir).or_else(|| {
                             if !commit_all { return None; }
-                            let bh = if dir == &folder { base_head.clone() } else { hook_state::session_base_head(&state_path, dir, session) };
-                            bloat_report_scoped(dir, &bh, &[], &hook_state::touched_files(&state_path, session))
+                            let bh = if dir == folder { base_head.clone() } else { hook_state::session_base_head(&state_path, &dir, session) };
+                            bloat_report_scoped(&dir, &bh, &[], &hook_state::touched_files(&state_path, session))
                         });
                         if let Some(msg) = msg { return Some(deny_pretool(agy, msg)); }
-                    }
-                }
-            }
-            if (is_done_end(e, &tname) || commit.is_some()) && hook_state::has_flag(&state_path, session, "ws_dirty") && !hook_state::has_flag(&state_path, session, "ws_nudged") {
-                if let Ok(tasks) = hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None) {
-                    let arr = tasks.as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    if arr.iter().any(|t| t["has_view"].as_i64().unwrap_or(0) > 0 || t["has_view"] == true) {
-                        let arg_tid = tool_roots(e).iter().find_map(|r| r["task"].as_i64().or_else(|| r["Arguments"]["task"].as_i64())).unwrap_or(0);
-                        let tid = if arg_tid > 0 { arg_tid } else { arr.first().and_then(|t| t["id"].as_i64()).unwrap_or(0) };
-                        if tid > 0 { hook_state::set_flag(&state_path, session, "ws_nudged"); return Some(deny_pretool(agy, format!("Hive Workspace is stale (you edited files since updating this session's visual Workspace): refresh it via `ui(action=\"task_view\", task={tid}, ...)` if visual/interactive state changed, call `ui(action=\"clear_view\", task={tid})` if no visual Workspace is needed, or retry to keep as-is."))); }
                     }
                 }
             }
@@ -783,8 +765,8 @@ pub mod hook {
             if delegated { return emit(agy, out_event, &out); }
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
-            if in_ws { out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner), execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click`/`browser_type` + blind vault `type_password`, Mac/iPhone apps) rather than handing manual dashboard checklists to the owner, write minimal code, delete replaced legacy code in the same commit, whenever fixing a bug shift left to find and fix or guard the entire bug class (including sibling occurrences) so it cannot recur, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n"); if !agy { out += "If this harness has a native checklist, mirror open Hive Tasks there.\n"; } }
-            else { out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n"; }
+            if in_ws { out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the entire vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click`/`browser_type` + blind vault `type_password`, Mac/iPhone apps) rather than handing manual dashboard checklists to the owner, write minimal code, delete replaced legacy code in the same commit, whenever fixing a bug shift left to find and fix or guard the entire bug class (including sibling occurrences) so it cannot recur, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n"); if !agy { out += "If this harness has a native checklist, mirror open Hive Tasks there.\n"; } }
+            else { out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the full vertical slice rather than only hiding the UI. Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n"; }
             append_open_tasks(&mut out, &tasks);
             let is_compact = e["source"].as_str() == Some("compact");
             let (prompts, constraints) = hook_state::session_state(&state_path, session);
@@ -848,11 +830,11 @@ pub mod hook {
                 if in_ws || !tasks.is_empty() {
                     if !prompt.trim().is_empty() && !prompt_tracked_in_session(hive, session, &tasks, prompt) { hook_state::set_pending_prompt(&state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(&state_path, prompt_sid, prompt); }
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
-                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click` + vault `type_password`) rather than handing manual dashboard checklists to the owner. Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; publish `ui(action=\"task_view\")` only when visual comparison/artifact helps; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
+                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the full vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click` + vault `type_password`) rather than handing manual dashboard checklists to the owner. Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
                     else { out += &format!("Hive: log asks via `add_tasks{scope_arg}` before mutating (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
                 } else {
                     hook_state::mark_task_recorded(&state_path, prompt_sid, false);
-                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). {RULE_CAPTURE} {MEMORY_INVARIANT}\n"); }
+                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards or mini-apps unless explicitly asked. {RULE_CAPTURE} {MEMORY_INVARIANT}\n"); }
                 }
             } else {
                 hook_state::record_offline(&state_path, session, prompt); hook_state::mark_task_recorded(&state_path, prompt_sid, false);
@@ -1183,7 +1165,7 @@ pub mod hook {
                 &edit_ev, &run,
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_rule","Arguments":{"scope":"","rule":"r","quote":"q"}}}}),
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"memory","Arguments":{"action":"save_profile","key":"k","value":"v"}}}}),
-                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"ui","Arguments":{"action":"task_view","html":"<svg/>"}}}}),
+                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"ui","Arguments":{"action":"publish_app","slug":"demo","html":"<svg/>"}}}}),
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"handoff","Arguments":{"request":"do it"}}}}),
             ] { let d = handle_with_seen(bad_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap(); assert_eq!(d["decision"], "deny"); assert!(d["reason"].as_str().unwrap().contains("add_tasks")); }
             // Stop is still blocked while pending_prompt has not been recorded via add_tasks or ask_owner.
@@ -1254,7 +1236,7 @@ pub mod hook {
             let end = json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"end_tasks","Arguments":{"task":77,"done":true,"outcome":"ok"}}}});
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.rs","Replacement":"fn a(){}"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none());
             let sh = |_m: &str, p: &str, _b: Option<&Value>| Ok(if p.starts_with("/api/tasks") { json!([{"id":78,"has_view":1}]) } else { json!([]) });
-            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).unwrap()["reason"].as_str().unwrap().contains("Hive Workspace is stale"));
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"ws1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"b.rs","Replacement":"fn b(){}"}}}), "antigravity", "PreToolUse", &sh, Some(&seen)).is_none() && handle_with_seen(&end, "antigravity", "PreToolUse", &sh, Some(&seen)).is_none());
             let subs_logged = std::cell::RefCell::new(Vec::<(String, Value)>::new());
             let mh = |m: &str, p: &str, b: Option<&Value>| {
                 if m == "POST" && p.starts_with("/api/tasks/") && p.ends_with("/progress") { if let Some(v) = b { if v["who"] == "subagent" { subs_logged.borrow_mut().push((p.to_string(), serde_json::from_str(v["text"].as_str().unwrap_or("{}")).unwrap_or(Value::Null))); } } }

@@ -17,7 +17,7 @@ fn batch_agent_task_counts(hive: &Hive) -> HashMap<i64, i64> {
 }
 
 fn batch_agent_session_titles(hive: &Hive) -> HashMap<i64, String> {
-    hive.db.all("SELECT agent_id, title FROM (SELECT agent_id, title, row_number() OVER (PARTITION BY agent_id ORDER BY CASE WHEN title NOT LIKE '%??%' AND substr(trim(title),-1)!='?' THEN 0 ELSE 1 END, id ASC) AS rn FROM tasks WHERE agent_id>0 AND coalesce(mode,'worker')!='checklist' AND coalesce(assignee,'agent')!='owner' AND coalesce(quote,'')!='Imported session' AND status!='dropped' AND title IS NOT NULL) WHERE rn=1", &[])
+    hive.db.all("SELECT agent_id, title FROM (SELECT agent_id, title, row_number() OVER (PARTITION BY agent_id ORDER BY CASE WHEN lower(trim(title)) NOT LIKE 'acknowledge server-restart%' AND lower(trim(title)) NOT LIKE 'acknowledge restart%' THEN 0 ELSE 1 END, CASE WHEN title NOT LIKE '%??%' AND substr(trim(title),-1)!='?' THEN 0 ELSE 1 END, coalesce(nullif(at,0), id) ASC, id ASC) AS rn FROM tasks WHERE agent_id>0 AND coalesce(assignee,'agent')!='owner' AND coalesce(quote,'')!='Imported session' AND status!='dropped' AND title IS NOT NULL AND trim(title)!='') WHERE rn=1", &[])
         .into_iter().filter_map(|r| Some((r["agent_id"].as_i64()?, s(&r["title"])))).collect()
 }
 

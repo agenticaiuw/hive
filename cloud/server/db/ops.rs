@@ -997,9 +997,9 @@ pub fn suggest_matching_addons(hive: &Hive, texts: &[String]) -> Vec<String> {
     }).collect();
     scored.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
     scored.into_iter().take(2).map(|(_, _, _, is_inst, slug, title)| if is_inst {
-        format!("Matching installed Hive interface: `{slug}` ({title}) — reuse via ui(action=\"use_interface\", slug=\"{slug}\", state=...) instead of hand-coding a custom UI.")
+        format!("Matching installed Hive add-on: `{slug}` ({title}) — inspect via ui(action=\"list_apps\") or ui(action=\"export_addon\", slug=\"{slug}\") instead of rebuilding from scratch.")
     } else {
-        format!("Matching Marketplace Discover add-on: `{slug}` ({title}) — install via ui(action=\"install_addon\", slug=\"{slug}\") then mount with ui(action=\"use_interface\", slug=\"{slug}\", state=...) instead of hand-coding a custom UI.")
+        format!("Matching Marketplace Discover add-on: `{slug}` ({title}) — install via ui(action=\"install_addon\", slug=\"{slug}\") instead of rebuilding from scratch.")
     }).collect()
 }
 

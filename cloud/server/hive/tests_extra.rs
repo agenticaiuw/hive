@@ -406,8 +406,8 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
     assert!(hive.db.get("select slug from apps where slug='rich-email-editor'", &[]).is_none(), "precondition: rich-email-editor must be Discover-only");
     let ui_schema = super::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "ui").unwrap();
     let ui_desc = s(&ui_schema["description"]);
-    assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && ui_desc.contains("use_interface"));
-    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
+    assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && !ui_desc.contains("task_view") && !ui_desc.contains("use_interface"));
+    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("Conversational default") && planner::WORKER.contains("Full-stack feature removal") && !planner::WORKER.contains("task_view") && !planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
 
     let editor_html = r#"<!doctype html><meta charset="utf-8"><title>Rich Email & Newsletter Editor</title><div id="toolbar"><button data-cmd="ul">Bullets</button><button data-cmd="ol">Numbered</button></div><div id="editor" contenteditable="true"></div><script>window.hive.setState({ready:true});window.hive.action;</script>"#;
     let bundle_json = json!({
@@ -470,7 +470,7 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
     // 1. Autonomous Discover suggestion on email editor / newsletter prompt.
     let email_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Build an email editor","quote":"draft a newsletter email with bullets"}), aid, tid).unwrap())).unwrap();
     let hint = s(&email_add["marketplace_hint"]);
-    assert!(hint.contains("Matching Marketplace Discover add-on: `rich-email-editor`") && hint.contains("ui(action=\"install_addon\", slug=\"rich-email-editor\")") && hint.contains("ui(action=\"use_interface\", slug=\"rich-email-editor\""), "expected Discover hint, got: {email_add}");
+    assert!(hint.contains("Matching Marketplace Discover add-on: `rich-email-editor`") && hint.contains("ui(action=\"install_addon\", slug=\"rich-email-editor\")") && !hint.contains("use_interface"), "expected Discover hint, got: {email_add}");
 
     // 2. Zero false-positive suggestions on routine unrelated coding tasks.
     let rust_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Fix Rust compiler error in parser","quote":"fix Rust compiler error in parser"}), aid, tid).unwrap())).unwrap();
@@ -491,18 +491,14 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
         "approved direct_exec install_addon must install rich-email-editor into apps with SHA-256 verification"
     );
 
-    // 5. use_interface mounts the installed rich editor with pre-filled state.
-    let init_state = json!({"subject":"Launch Update","to":"team@example.org","body_md":"- First bullet\n- Second bullet"});
-    let mount = s(&hive.tool_inner("ui", &json!({"action":"use_interface","slug":"rich-email-editor","state":init_state}), aid, tid).unwrap());
-    assert!(mount.contains("rich-email-editor") && mount.contains("window.hive.action"), "got: {mount}");
-    let view_row = hive.db.get("select view_html, view_state from tasks where id=?", args!(tid)).unwrap();
-    assert!(s(&view_row["view_html"]).contains("data-cmd=\"ul\"") && s(&view_row["view_html"]).contains("Rich Email & Newsletter Editor"));
-    let vst: Value = serde_json::from_str(&s(&view_row["view_state"])).unwrap();
-    assert_eq!((&vst["subject"], &vst["to"], &vst["body_md"]), (&json!("Launch Update"), &json!("team@example.org"), &json!("- First bullet\n- Second bullet")));
+    // 5. Removed Workspace action `use_interface` is rejected; `list_apps` and `export_addon` expose the installed add-on.
+    assert!(hive.tool_inner("ui", &json!({"action":"use_interface","slug":"rich-email-editor"}), aid, tid).is_err());
+    let exported: Value = serde_json::from_str(&s(&hive.tool_inner("ui", &json!({"action":"export_addon","slug":"rich-email-editor"}), aid, tid).unwrap())).unwrap();
+    assert!(s(&exported["app"]["html"]).contains("data-cmd=\"ul\"") && s(&exported["app"]["title"]).contains("Rich Email & Newsletter Editor"));
 
-    // 6. Now that it's installed, future add_tasks suggests reusing the installed interface directly.
+    // 6. Now that it's installed, future add_tasks suggests the installed add-on without mentioning use_interface.
     let reused_add: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Draft another newsletter email","quote":"compose newsletter email"}), aid, tid).unwrap())).unwrap();
-    assert!(s(&reused_add["marketplace_hint"]).contains("Matching installed Hive interface: `rich-email-editor`"), "expected installed hint, got: {reused_add}");
+    assert!(s(&reused_add["marketplace_hint"]).contains("Matching installed Hive add-on: `rich-email-editor`"), "expected installed hint, got: {reused_add}");
 
     done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv.join();
@@ -1290,5 +1286,50 @@ fn agy_wake_guards_and_single_coordinator_lease_prevent_dual_race() {
     assert_eq!(hive.try_resume_external_cli_detail("antigravity:desk-1", tid, m4, "From owner: inflight"), Err("busy"));
     hive.external_wake_inflight.lock().unwrap().remove(&aid);
     std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn home_prompt_adopts_root_task_without_duplicates_and_closes_cleanly() {
+    let hive = make_test_hive();
+
+    // 1. Single-ask Home prompt -> adopts root task in place (1 task total, never 2) and closes cleanly via end_tasks + end_turn.
+    let req1 = hive.db.run("insert into requests(text, node, context, status, at) values('Fix Home badge count','mac','{}','direct',?)", args!(now()));
+    let root1 = hive.add_task(req1, &json!({"title":"Fix Home badge count","quote":"Fix Home badge count","nodes":["vm"],"mode":"direct","status":"working"}));
+    let aid1 = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'codex','worker','Home badge','working',?,?)", args!(root1, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid1, root1));
+    let add1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Fix Home unread badge count","quote":"Fix Home badge count","estimated_mins":10}), aid1, root1).unwrap())).unwrap();
+    assert_eq!(add1["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!((add1["tasks"][0]["id"].as_i64(), add1["tasks"][0]["adopted_root"].as_bool(), add1["tasks"][0]["status"].as_str()), (Some(root1), Some(true), Some("working")));
+    let cnt1 = hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped'", args!(aid1)).unwrap()["n"].as_i64().unwrap();
+    assert_eq!(cnt1, 1, "1-ask Home prompt must produce exactly 1 task total");
+    let end1: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": root1, "done": true, "outcome": "Fixed unread badge count and added regression tests."}), aid1, root1).unwrap())).unwrap();
+    assert_eq!((end1["ok"].as_bool(), end1["updated"][0]["id"].as_i64(), end1["updated"][0]["status"].as_str()), (Some(true), Some(root1), Some("done")));
+    // Subsequent end_turn must NOT overwrite the rich end_tasks outcome on the already-closed adopted root.
+    hive.last.lock().unwrap().insert(aid1, json!({"done": true, "outcome": "Done.", "reply": "All set."}).to_string());
+    hive.after_turn(aid1, root1, "completed", None);
+    let r1 = hive.db.get("select status, outcome, title, title_refined from tasks where id=?", args!(root1)).unwrap();
+    assert_eq!((s(&r1["status"]).as_str(), s(&r1["outcome"]).as_str(), s(&r1["title"]).as_str(), r1["title_refined"].as_i64()), ("done", "Fixed unread badge count and added regression tests.", "Fix Home unread badge count", Some(1)));
+
+    // 2. Two-ask Home prompt -> adopts root for ask 1 and inserts 1 checklist row for ask 2 (2 tasks total, never 3).
+    let req2 = hive.db.run("insert into requests(text, node, context, status, at) values('Fix sidebar width and add dark theme toggle','mac','{}','direct',?)", args!(now()));
+    let root2 = hive.add_task(req2, &json!({"title":"Fix sidebar width and add dark theme toggle","quote":"Fix sidebar width and add dark theme toggle","nodes":["vm"],"mode":"direct","status":"working"}));
+    let aid2 = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'codex','worker','Sidebar & Theme','working',?,?)", args!(root2, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid2, root2));
+    let add2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[
+        {"title":"Fix sidebar width","quote":"Fix sidebar width","estimated_mins":10,"writes":["ui/sidebar.css"]},
+        {"title":"Add dark theme toggle","quote":"add dark theme toggle","estimated_mins":15,"after":0}
+    ]}), aid2, root2).unwrap())).unwrap();
+    let tasks2 = add2["tasks"].as_array().unwrap();
+    assert_eq!(tasks2.len(), 2);
+    assert_eq!((tasks2[0]["id"].as_i64(), tasks2[0]["adopted_root"].as_bool()), (Some(root2), Some(true)));
+    let ck2 = tasks2[1]["id"].as_i64().unwrap();
+    assert_ne!(ck2, root2);
+    assert_eq!(tasks2[1]["depends_on"], json!([root2]));
+    let cnt2 = hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped'", args!(aid2)).unwrap()["n"].as_i64().unwrap();
+    assert_eq!(cnt2, 2, "2-ask Home prompt must produce exactly 2 tasks total, never 3");
+    assert!(hive.tool_inner("end_tasks", &json!({"task": root2, "done": true, "outcome": "Fixed sidebar width."}), aid2, root2).is_ok());
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck2, "done": true, "outcome": "Added dark theme toggle."}), aid2, root2).is_ok());
+    let done_cnt2 = hive.db.get("select count(*) as n from tasks where agent_id=? and status='done'", args!(aid2)).unwrap()["n"].as_i64().unwrap();
+    assert_eq!(done_cnt2, 2);
 }
 

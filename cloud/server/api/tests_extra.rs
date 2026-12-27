@@ -306,3 +306,64 @@ fn outcome_at_stays_stable_on_mark_read_and_progress_and_projects_expose_last_ou
     assert_eq!((pb["last_outcome_at"].as_i64(), pb["created_at"].as_i64()), (Some(0), Some(1000)));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn transferred_external_session_preserves_founding_checklist_title_over_restart_notice_and_mark_all_read_bumps() {
+    let (hive, state) = test_hive("transfer-founding-title", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Option<Value>| -> (u16, Value) {
+        let b = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &b, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let sid = "cc595000-1111-4222-8333-444455556666";
+    let aid = hive.db.run(
+        "insert into agents(task_id,kind,role,name,session_title,status,at,updated) values(0,'claude','external',?,'','idle',1000,9000)",
+        args!(format!("antigravity:{sid}")),
+    );
+    let r1 = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1000,'mac',?,'Build Chinese Checkers','{}','external','')", args!(format!("antigravity:{sid}")));
+    let t_founding = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'','Build camera-tracked Chinese Checkers game recorder and replay UI','Build Chinese Checkers','[\"mac\"]','done',?,'checklist','Recorded board.',1000,1500,1500)",
+        args!(r1, aid),
+    );
+    let _t_mid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'','Improve marble occlusion tracking','Improve tracking','[\"mac\"]','done',?,'checklist','Improved.',2000,2500,2500)",
+        args!(r1, aid),
+    );
+    let t_restart = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'','Acknowledge server-restart notice and confirm session continuity','Acknowledge restart','[\"mac\"]','done',?,'external','Acknowledged.',9000,9500,9500)",
+        args!(r1, aid),
+    );
+    hive.db.run("update agents set task_id=? where id=?", args!(t_restart, aid));
+
+    // Transfer the late Stop-hook task to Hive (which converts t_restart to mode='direct').
+    let (st_tr, res_tr) = call("POST", &format!("/api/sessions/{t_restart}/transfer"), Some(json!({"target": "hive"})));
+    assert_eq!((st_tr, res_tr["ok"].as_bool()), (200, Some(true)));
+    let saved_st = s(&hive.db.get("select coalesce(session_title,'') as st from agents where id=?", args!(aid)).unwrap()["st"]);
+    assert!(saved_st.to_ascii_lowercase().contains("chinese checkers"), "transfer_to_hive must persist canonical founding title, got: {saved_st:?}");
+    assert!(!saved_st.to_ascii_lowercase().contains("acknowledge"));
+
+    // /api/state and /api/tasks/:id both report the founding Chinese Checkers title.
+    let (st1, state1) = call("GET", "/api/state", None);
+    assert_eq!(st1, 200);
+    let row_after = state1["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_restart)).unwrap();
+    assert!(s(&row_after["session_title"]).to_ascii_lowercase().contains("chinese checkers"), "got: {}", row_after["session_title"]);
+
+    // Even if agents.session_title is empty (already-transferred legacy DB rows), batch_agent_session_titles and GET /api/tasks/:id still prefer earliest real checklist task over late direct restart notice!
+    hive.db.run("update agents set session_title='' where id=?", args!(aid));
+    hive.bump();
+    let (st2, state2) = call("GET", "/api/state", None);
+    assert_eq!(st2, 200);
+    let row_legacy = state2["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(t_restart)).unwrap();
+    assert!(s(&row_legacy["session_title"]).to_ascii_lowercase().contains("chinese checkers"), "batch_agent_session_titles must pick founding checklist task #{t_founding}, got: {}", row_legacy["session_title"]);
+    let (st3, detail) = call("GET", &format!("/api/tasks/{t_restart}"), None);
+    assert_eq!(st3, 200);
+    assert!(s(&detail["task"]["session_title"]).to_ascii_lowercase().contains("chinese checkers"), "GET /api/tasks/:id must pick founding checklist task, got: {}", detail["task"]["session_title"]);
+
+    // Verify mark_all_done_read bumps state_ver for instant unread sync (#3931).
+    let ver_before = hive.state_ver();
+    let (st_mr, mr) = call("POST", "/api/tasks/mark-all-read", Some(json!({"agent_id": aid})));
+    assert_eq!((st_mr, mr["ok"].as_bool()), (200, Some(true)));
+    assert!(mr["updated"].as_i64().unwrap_or(0) >= 1 && hive.state_ver() > ver_before, "mark_all_done_read must bump state_ver");
+    std::fs::remove_dir_all(state).ok();
+}

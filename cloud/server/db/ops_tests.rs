@@ -57,8 +57,7 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     let pubbed = publish_sanitized_workspace(&hive, tid, "", "").unwrap();
     assert!(!s(&pubbed["sanitized_html"]).contains("100 Main St") && !s(&pubbed["sanitized_html"]).contains("555-0142") && pubbed["redacted_count"].as_u64().unwrap_or(0) >= 4 && pubbed["bundle"]["format"] == "hive-addon-v1" && list_apps(&hive).iter().any(|a| a["slug"] == pubbed["slug"]));
     assert_eq!((&pubbed["demo_state"]["owner"], &pubbed["demo_state"]["email"], &pubbed["demo_state"]["address"], pubbed["demo_state"]["items"].as_array().map(Vec::len)), (&json!("Demo User"), &json!("demo@example.com"), &json!("123 Demo St"), Some(3)));
-    let via_tool = Arc::new(hive).tool_inner("ui", &json!({"action":"publish_workspace_addon","title":"Quick Food Picker"}), 1, tid).unwrap();
-    assert!(s(&via_tool).contains("\"slug\":\"quick-food-picker\"") && s(&via_tool).contains("\"redacted_count\""));
+    assert!(Arc::new(hive).tool_inner("ui", &json!({"action":"publish_workspace_addon","title":"Quick Food Picker"}), 1, tid).is_err());
     let h2 = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
     let r1 = h2.db.run("insert into requests(at,node,agent,text,context) values(1,'mac','antigravity:s-hw','a','{\"folder\":\"/Users/you/hive/hardware\",\"project\":\"hardware\"}')", &[]);
     let t1 = h2.add_task(r1, &json!({"title":"Old","project":"hardware","mode":"external","agent":"antigravity:s-hw"}));

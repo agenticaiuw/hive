@@ -269,6 +269,27 @@ fn cascade_subagents_to_hive_cloud(
     moved
 }
 
+fn preserve_session_title(hive: &Hive, aid: i64, tid: i64, proj: &str, ts: i64) {
+    if aid <= 0 { return; }
+    let existing = hive.db.get("select coalesce(session_title,'') as st from agents where id=?", args!(aid)).map(|r| s(&r["st"])).unwrap_or_default();
+    if !existing.trim().is_empty() { return; }
+    let raw_title = hive.db.get(
+        "select title from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and coalesce(quote,'')!='Imported session' and status!='dropped' and title is not null and trim(title)!='' order by case when lower(trim(title)) not like 'acknowledge server-restart%' and lower(trim(title)) not like 'acknowledge restart%' then 0 else 1 end, case when title not like '%??%' and substr(trim(title),-1)!='?' then 0 else 1 end, coalesce(nullif(at,0), id) asc, id asc limit 1",
+        args!(aid),
+    ).or_else(|| (tid > 0).then(|| hive.db.get("select title from tasks where id=?", args!(tid))).flatten())
+        .map(|r| s(&r["title"])).unwrap_or_default();
+    if raw_title.trim().is_empty() { return; }
+    let task_count = hive.db.get("select count(*) as n from tasks where agent_id=? and status!='dropped' and coalesce(assignee,'agent')!='owner'", args!(aid))
+        .and_then(|r| r["n"].as_i64()).unwrap_or(1);
+    let p_lbl = if proj.trim().is_empty() { String::new() } else {
+        hive.db.get("select title from projects where lower(slug)=lower(?)", args!(proj)).map(|r| s(&r["title"])).unwrap_or_default()
+    };
+    let canon = crate::hive::session_naming::resolve_agent_session_title("", &raw_title, proj, &p_lbl, task_count);
+    if !canon.trim().is_empty() && canon != "Agent Session" {
+        hive.db.run("update agents set session_title=?, updated=? where id=? and trim(coalesce(session_title,''))=''", args!(canon, ts, aid));
+    }
+}
+
 pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, String> {
     let ((mut aid, mut tid), ts) = (resolve_target(hive, raw_id, b)?, now());
     let (folder, proj, orig_ext) = session_meta(hive, aid, tid, &s(&b["folder"]));
@@ -330,6 +351,7 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
         let summary = handoff_summary(hive, aid, tid, &format!("Transferred from {from_lbl} -> Hive ({prov}) | session={name} | project={proj} | folder={folder}"), &pending);
         let (up, want) = (s(&b["prompt"]).trim().to_string(), b["resume"] == true || !s(&b["prompt"]).trim().is_empty() || !pending.is_empty());
         let ag_st = if want { "working" } else if hive.db.get("select 1 from tasks where agent_id=? and status in ('open','working','idle','needs','queued','waiting_on') limit 1", args!(aid)).is_some() { "idle" } else { "done" };
+        preserve_session_title(hive, aid, tid, &proj, ts);
         hive.db.run("update agents set role='worker', kind=?, model=?, effort=?, thread=NULL, tools='', task_id=case when ?>0 then ? else task_id end, status=?, updated=? where id=?", args!(wk.clone(), mdl.clone(), eff.clone(), tid, tid, ag_st, ts, aid));
         let mut nodes = trow.as_ref().map(|t| crate::hive::list(&t["nodes"])).unwrap_or_default(); if !nodes.iter().any(|n| n == "vm") { nodes.insert(0, "vm".into()); }
         let edit_dev = explicit_edit_dev;
@@ -383,7 +405,7 @@ fn transfer_to_external(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Val
         let sid = extract_uuid(&cur.as_ref().map(|a| s(&a["name"])).unwrap_or_default(), &orig_ext).unwrap_or_else(new_uuid_v4);
         let ext_name = format!("{harness}:{sid}");
         if aid <= 0 { aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'idle',?,?)", args!(tid, ext_name.clone(), ts, ts)); if tid > 0 { hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid)); } }
-        else { if tid <= 0 { tid = hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by id desc limit 1", args!(aid)).and_then(|r| r["id"].as_i64()).unwrap_or(0); } hive.db.run("update agents set role='external', kind='claude', name=?, thread=NULL, status='idle', task_id=case when ?>0 then ? else task_id end, updated=? where id=?", args!(ext_name.clone(), tid, tid, ts, aid)); }
+        else { if tid <= 0 { tid = hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by id desc limit 1", args!(aid)).and_then(|r| r["id"].as_i64()).unwrap_or(0); } preserve_session_title(hive, aid, tid, &proj, ts); hive.db.run("update agents set role='external', kind='claude', name=?, thread=NULL, status='idle', task_id=case when ?>0 then ? else task_id end, updated=? where id=?", args!(ext_name.clone(), tid, tid, ts, aid)); }
         hive.db.run("update tasks set mode=case when coalesce(mode,'worker') in ('worker','direct','') then 'external' else mode end, provider=case when status!='done' then ? else provider end, status=case when status='working' then 'idle' else status end, updated=case when status='working' then ? else updated end where agent_id=?", args!(harness, ts, aid));
         patch_requests(hive, aid, tid, &ext_name, &[("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("mac")), ("transferred_to", json!("external")), ("transferred_harness", json!(harness)), ("transferred_at", json!(ts)), ("original_external_agent", json!(ext_name.clone()))]);
         if !proj.is_empty() {

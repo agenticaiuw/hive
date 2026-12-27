@@ -455,9 +455,8 @@ impl Hive {
         let title = s(&app["title"]);
         let task = self.start_direct_session(&json!({
             "title": format!("Tweak {title}"),
-            "prompt": format!("Customize my installed interface \"{title}\" (`{slug}`). It is this task's live view: I'll point at parts of it and say what to change. Read its HTML with ui(action=\"export_addon\", slug=\"{slug}\"), save each change with ui(action=\"publish_app\", slug=\"{slug}\"), then show it again with ui(action=\"use_interface\", slug=\"{slug}\")."),
+            "prompt": format!("Customize my installed Hive app \"{title}\" (`{slug}`, served at `/app/{slug}`). Read its HTML with ui(action=\"export_addon\", slug=\"{slug}\") and save each change with ui(action=\"publish_app\", slug=\"{slug}\")."),
         }))?;
-        ops::use_interface(self, task["id"].as_i64().unwrap_or(0), slug, &Value::Null)?;
         Ok(task)
     }
 }
