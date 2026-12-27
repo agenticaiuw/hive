@@ -87,7 +87,7 @@ extension CalmRailModel {
         }()
         let activeTargetsVm = explicitTarget == "vm" || explicitTarget == "cloud"
             || activePool.contains { let et = normTarget($0); return et == "vm" || et == "cloud" }
-        let isExt = !activeTargetsVm && (item?.isExternalSession == true || all.contains(\.isExternalSession))
+        let isExt = !activeTargetsVm && (item?.isExternalSession == true || all.contains(where: \.isExternalSession))
         let normNodes = (project?.defaultNodes ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         let projHasVm = normNodes.contains("vm") || normNodes.contains("cloud")
         let projHasMac = normNodes.contains("mac") || normNodes.contains("local")
