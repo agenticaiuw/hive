@@ -450,7 +450,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "state"]) => handle_state(hive, &req),
         ("GET", ["api", "projects"]) => Res::json(&json!(ops::list_projects(hive))),
         ("POST", ["api", "projects"]) => ok_or(ops::upsert_project_full(hive, Actor::owner(), &s(&b["slug"]), &s(&b["title"]), &s(&b["summary"]), b.get("default_nodes"), (b["path"].as_str(), b["node"].as_str())), 400),
-        ("DELETE", ["api", "projects", slug]) => { hive.db.run("delete from projects where slug=?", args!(slug)); hive.bump(); Res::json(&json!({"ok":true})) }
+        ("POST", ["api", "projects", slug, "archive"]) => {
+            let target = { let bs = s(&b["slug"]); if !bs.trim().is_empty() { bs } else { crate::http::decode(slug) } };
+            ok_or(ops::archive_project(hive, &target), 400)
+        }
+        ("DELETE", ["api", "projects", slug]) => {
+            let target = { let bs = s(&b["slug"]); if !bs.trim().is_empty() { bs } else { crate::http::decode(slug) } };
+            ok_or(ops::archive_project(hive, &target), 400)
+        }
         ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
         ("GET", ["api", "projects", slug, "links"]) => project_browser::handle_get_project_links(hive, slug),
         ("POST", ["api", "projects", slug, "links"]) => project_browser::handle_post_project_link(hive, slug, &b),
@@ -528,7 +535,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t["has_custom_view"] = json!(has_html);
                 t["origin"] = json!(hive_protocol::task_origin_label(&s(&t["source_node"])));
                 ops::enrich_task_deps(hive, t);
+                let is_sub_row = t["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&t["agent_role"]) == "subagent" || s(&t["mode"]) == "subagent";
+                let eff_nk = ops::row_needs_kind(t, is_sub_row);
                 t["needs_is_error"] = json!(ops::is_needs_error_row(t));
+                t["needs_kind"] = json!(eff_nk);
+                t["human_required"] = json!(s(&t["status"]) == "needs" && eff_nk == "owner");
                 if let Some(m) = t.as_object_mut() { m.remove("view_html"); }
                 let proj = s(&t["project"]);
                 let p_lbl = hive.db.get("select title from projects where lower(slug)=lower(?)", args!(proj.clone())).map(|r| s(&r["title"])).unwrap_or_default();
@@ -542,7 +553,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
             let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
             let mut has_older = false;
-            let local_rows = if is_sess && before == 0 && around == 0 {
+            let is_ext_task = task.as_ref().is_some_and(|t| s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
+            let local_rows = if is_sess && is_ext_task && before == 0 && around == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
                 let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
                 local_session_transcript(std::path::Path::new(&home), &aname, tid, after)
@@ -581,7 +593,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
             let subagents = task_subagents(hive, task.as_ref(), &sub_rows, &nodes);
-            let is_ext_task = task.as_ref().is_some_and(|t| s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
             let mut delivered_through_id: i64 = 0;
             let queued_from_at: i64 = if aid > 0 {
                 if is_ext_task {
@@ -642,7 +653,24 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 _ => Res::err(404, "No interactive HTML outcome for this task."),
             }
         }
-        ("POST", ["api", "tasks", _, "handoff-node"]) => ok_or(hive.handoff_task_node(id(2), &s(&b["target"]), &s(&b["reason"])), 400),
+        ("POST", ["api", "tasks", _, "handoff-node"]) => {
+            let tid = id(2);
+            let tgt = s(&b["target"]).trim().to_ascii_lowercase();
+            let ext_row = if tgt == "vm" {
+                hive.db.get("select t.agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as agent_role from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid))
+                    .filter(|r| s(&r["agent_role"]) == "external" || s(&r["mode"]) == "external")
+            } else { None };
+            if let Some(er) = ext_row {
+                let aid = er["agent_id"].as_i64().unwrap_or(0);
+                let active_tid = if aid > 0 {
+                    hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by case when status in ('working','needs','open','queued') then 0 else 1 end, updated desc, id desc limit 1", args!(aid))
+                        .and_then(|r| r["id"].as_i64()).filter(|&x| x > 0).unwrap_or(tid)
+                } else { tid };
+                ok_or(session_sync::transfer_to_hive(hive, &active_tid.to_string(), &json!({"execution_target": "vm", "edit_on_device": "", "reason": s(&b["reason"])})), 400)
+            } else {
+                ok_or(hive.handoff_task_node(tid, &s(&b["target"]), &s(&b["reason"])), 400)
+            }
+        }
         ("POST", ["api", "nodes", "power"]) => Res::json(&hive.handle_node_power(&s(&b["node"]), &s(&b["state"]))),
         ("GET", ["api", "setup", "export"]) => Res::json(&crate::db::setup::export_setup(hive))
             .header("Content-Disposition", "attachment; filename=\"my-hive.hive-setup.json\""),

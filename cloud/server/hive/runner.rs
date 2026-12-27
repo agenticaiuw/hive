@@ -1234,7 +1234,7 @@ impl Hive {
                     }
                     Ev::Log(who, t) => {
                         if who == "files" {
-                            self.record_evidence_for_epoch(agent, epoch, true, "", None);
+                            self.record_evidence_for_epoch(agent, epoch, true, &t, None);
                         }
                         if !t.is_empty() {
                             self.log(agent, tid, 0, who, &t);

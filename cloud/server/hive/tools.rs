@@ -418,13 +418,25 @@ impl Hive {
     }
 
     pub(super) fn active_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>, Vec<String>)> {
+        let stale_cutoff = now().saturating_sub(2 * 3_600_000);
         let rows = self.db.all(
-            "select t.id, t.agent_id, t.project, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
+            "select t.id, t.agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
             &[],
         );
         let mut out = Vec::new();
         for r in rows {
-            let (tid, row_aid, row_proj) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0), s(&r["project"]));
+            let (tid, row_aid, row_proj, st, upd, ag_st) = (
+                r["id"].as_i64().unwrap_or(0),
+                r["agent_id"].as_i64().unwrap_or(0),
+                s(&r["project"]),
+                s(&r["status"]),
+                r["updated"].as_i64().unwrap_or(0),
+                s(&r["agent_status"]),
+            );
+            // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
+            if matches!(st.as_str(), "waiting_on" | "needs") && (upd < stale_cutoff || (row_aid != agent && ag_st != "working")) {
+                continue;
+            }
             let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
             let row_folder = s(&data["folder"]);
             let same_scope = row_aid == agent
@@ -527,13 +539,30 @@ impl Hive {
                 super::model_routing::validate_subagent_runtime(self, task, a)?;
                 let grand_parent = self.db.get("select cast(coalesce(json_extract(pr.context,'$.parent_task_id'),0) as integer) as gp from tasks t join requests r on r.id=t.request_id left join tasks pt on pt.id=cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) left join requests pr on pr.id=pt.request_id where t.id=?", args!(task)).and_then(|r| r["gp"].as_i64()).unwrap_or(0);
                 if grand_parent > 0 { return Err("Subagent nesting limit reached (max depth 2).".into()); }
-                let active_kids = self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?", args!(task)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
-                if active_kids >= 6 { return Err("Max 6 concurrent active subagents per session; wait for one to finish first.".into()); }
-                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"]});
+                let (active_kids, queued_kids) = self.session_subagent_counts(task);
+                if active_kids + queued_kids >= super::scheduler::MAX_SESSION_SUBAGENTS {
+                    return Err(format!(
+                        "Subagent queue limit reached ({active_kids} active, {queued_kids} queued; max {} total per session). Group related work into existing subagents or wait for one to finish.",
+                        super::scheduler::MAX_SESSION_SUBAGENTS
+                    ));
+                }
+                let queue_for_balance = active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS && a["depends_on"].is_null();
+                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
                 for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 let started = self.start_direct_session(&req)?;
-                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "note": "Subagent launched under this session and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished."}).to_string()));
+                let st_str = s(&started["status"]);
+                let (new_active, new_queued) = if st_str == "queued" || st_str == "waiting_on" {
+                    (active_kids, queued_kids + 1)
+                } else {
+                    (active_kids + 1, queued_kids)
+                };
+                let note = if queue_for_balance && st_str == "queued" {
+                    format!("Subagent queued for balanced concurrency ({new_active}/{} active slots in use, {new_queued} queued) — it starts automatically as soon as a slot opens.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
+                } else {
+                    format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
+                };
+                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note}).to_string()));
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
@@ -816,7 +845,16 @@ impl Hive {
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
-                    resp["tip"] = json!(format!("You now have {open_indep} independent ready tasks — start ALL non-dependent tasks immediately in parallel via `spawn_subagent(title, prompt, provider, model, effort)` (disjoint edits, independent investigations, user questions, or parallel tracks; only serialize tasks sharing files, UI components, schemas, build/deploy outputs, or prerequisites via `depends_on`/`writes`/`reads`)."));
+                    let (active_subs, queued_subs) = self.session_subagent_counts(task);
+                    let cap = super::scheduler::MAX_CONCURRENT_SUBAGENTS;
+                    let tip = if active_subs == 0 {
+                        format!("You now have {open_indep} independent ready tasks and 0 active subagents — delegate a balanced batch of 2–{cap} cohesive non-overlapping workstreams via `spawn_subagent(title, prompt, provider, model, effort)` instead of running everything solo (group related small tasks rather than spawning 10–20 tiny subagents; max {cap} run concurrently and extras auto-queue).")
+                    } else if active_subs < cap {
+                        format!("You have {open_indep} independent ready tasks ({active_subs}/{cap} subagent slots active) — delegate remaining disjoint workstreams into balanced cohesive subagents up to {cap} concurrent (extras auto-queue cleanly).")
+                    } else {
+                        format!("You have {open_indep} independent ready tasks ({active_subs}/{cap} subagent slots active, {queued_subs} queued) — avoid spawning excess subagents; fold related fixes into active tracks or let extra spawns auto-queue.")
+                    };
+                    resp["tip"] = json!(tip);
                 }
                 return Ok(json!(resp.to_string()));
             }
@@ -890,7 +928,7 @@ impl Hive {
                         let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
                         let prog = format!("[done] {}", short(summary_src, 240));
                         let changed = i64::from(s(&row["status"]) != "done" || s(&row["outcome"]).trim() != out.trim() || s(&row["outcome_html"]).trim() != out_html.trim() || s(&row["outcome_diff"]).trim() != out_diff.trim());
-                        self.db.run("update tasks set status='done', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
+                        self.db.run("update tasks set status='done', needs_kind='', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
                         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
                         if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
                         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
@@ -909,7 +947,7 @@ impl Hive {
                             let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
                             let w = s(&item["why"]);
                             let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
-                            self.db.run("update tasks set status='waiting_on', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
+                            self.db.run("update tasks set status='waiting_on', needs_kind='', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
                             ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
                             closed.push(json!({"id": tid, "status": "waiting_on"}));
                             continue;
@@ -921,7 +959,7 @@ impl Hive {
                             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                             let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                             let changed = i64::from(s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
-                            self.db.run("update tasks set status='needs', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
+                            self.db.run("update tasks set status='needs', needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
                             ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
                             closed.push(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
                             continue;
@@ -939,7 +977,7 @@ impl Hive {
                         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
                         let changed = i64::from(s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
-                        self.db.run("update tasks set status='needs', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
+                        self.db.run("update tasks set status='needs', needs_kind='owner', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
                         ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
                         closed.push(json!({"id": tid, "status": "needs"}));
                     }

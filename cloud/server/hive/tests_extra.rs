@@ -17,7 +17,7 @@ fn threading_step_diffs_effects_retire_and_unique_screenshots() {
     hive.message_task_with_followup(nt_tid, 0, "> Follow up on \"Build multi-store release\"\n\nGo ahead and start", "owner", f1_id).unwrap();
     let (f2_id, s1_id, s2_id) = (add_t("Open store portals in Safari", "Open store portals"), add_t("UI task A", "UI A"), add_t("UI task B", "UI B"));
     let f2_row = hive.db.get("select follows_up_id, thread_root_id from tasks where id=?", args!(f2_id)).unwrap();
-    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 2));
+    assert_eq!((hive.db.get("select status from tasks where id=?", args!(f1_id)).unwrap()["status"].as_str(), f2_row["follows_up_id"].as_i64(), f2_row["thread_root_id"].as_i64(), crate::db::catchup_view::task_outcome_payload(&hive, f2_id).unwrap()["thread_chain"].as_array().unwrap().len()), (Some("working"), Some(f1_id), Some(f1_id), 0));
     let fdir = hive.state.join("files");
     std::fs::create_dir_all(&fdir).unwrap();
     std::fs::write(fdir.join("proof-a.png"), b"\x89PNG\r\n\x1a\na").unwrap();

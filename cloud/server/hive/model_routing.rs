@@ -316,7 +316,7 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
         "\nRuntime & subagent model routing:\n\
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — always pick a canonical slug from the live catalog above (never parenthesized display names like `Gemini Helium (Medium)`) and deliberate effort for the task instead of inheriting blindly. Choose a faster/lighter model + `low`/`medium` effort for web fetching, scraping, data collection, file/log search, and routine extraction; mid-tier + `medium`/`high` for standard coding & analysis; reserve flagship + `high`/`xhigh`/`max` for complex architecture, hard debugging, or subtle reasoning.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — always pick a canonical slug from the live catalog above (never parenthesized display names like `Gemini Helium (Medium)`) and deliberate effort for the task instead of inheriting blindly. Default to a fast cost-efficient workhorse model (e.g. `gemini-helium` + `low`/`medium`/`high` on `antigravity`, not flagship `gemini-4-neon`) for web fetching, scraping, search, routine coding, UI changes, investigation, and design subagents; reserve flagship + `high`/`xhigh`/`max` for complex architecture, hard debugging, or subtle reasoning.\n\
          - To switch an already-running subagent's model or effort live, call `handoff(action=\"reconfigure\", task=<id>, model=..., effort=...)`.\n"
     )
 }

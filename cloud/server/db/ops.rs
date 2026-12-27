@@ -35,12 +35,62 @@ fn folder_basename(raw: &str) -> String {
         .to_string()
 }
 
+pub fn archived_project_keys(hive: &Hive) -> HashSet<String> {
+    let norm_p = |raw: &str| crate::db::canonical_folder(raw).trim_end_matches('/').to_ascii_lowercase();
+    let mut keys = HashSet::new();
+    for r in hive.db.all("select slug, coalesce(path,'') as path from projects where coalesce(status,'active')='archived'", &[]) {
+        let slug = s(&r["slug"]).trim().to_ascii_lowercase();
+        if !slug.is_empty() { keys.insert(slug); }
+        let p = norm_p(&s(&r["path"]));
+        if !p.is_empty() { keys.insert(p); }
+    }
+    keys
+}
+
+pub fn archive_project(hive: &Hive, raw_slug: &str) -> Result<Value, String> {
+    let raw = raw_slug.trim();
+    if raw.is_empty() { return Err("Give a project slug.".into()); }
+    let norm_p = |p: &str| crate::db::canonical_folder(p).trim_end_matches('/').to_ascii_lowercase();
+    let raw_norm = norm_p(raw);
+    let existing = hive.db.get("select slug, title, path from projects where lower(slug)=lower(?)", args!(raw))
+        .or_else(|| {
+            (!raw_norm.is_empty()).then(|| {
+                hive.db.all("select slug, title, path from projects where trim(coalesce(path,''))!=''", &[])
+                    .into_iter()
+                    .find(|r| norm_p(&s(&r["path"])) == raw_norm)
+            }).flatten()
+        });
+    let slug = existing.as_ref().map(|r| s(&r["slug"])).filter(|x| !x.is_empty()).unwrap_or_else(|| raw.to_string());
+    let title = existing.as_ref().map(|r| s(&r["title"])).filter(|x| !x.is_empty()).unwrap_or_else(|| {
+        let b = folder_basename(&slug);
+        if !b.is_empty() { b } else { slug.clone() }
+    });
+    let path = existing.as_ref().map(|r| s(&r["path"])).unwrap_or_else(|| {
+        if slug.contains('/') || slug.contains('\\') { crate::db::canonical_folder(&slug) } else { String::new() }
+    });
+    let ts = now();
+    hive.db.run(
+        "insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,'','[]',?,'','archived',?) on conflict(slug) do update set status='archived', updated=excluded.updated",
+        args!(slug.clone(), title, path, ts),
+    );
+    hive.bump();
+    Ok(json!({"ok": true, "slug": slug, "status": "archived"}))
+}
+
 pub fn list_projects(hive: &Hive) -> Vec<Value> {
-    let mut rows = hive.db.all("select * from projects order by updated desc, slug asc limit 50", &[]);
+    let norm_p = |raw: &str| crate::db::canonical_folder(raw).trim_end_matches('/').to_ascii_lowercase();
+    let archived = archived_project_keys(hive);
+    let mut rows = hive.db.all("select * from projects where coalesce(status,'active')!='archived' order by updated desc, slug asc limit 50", &[]);
     let known: HashSet<String> = rows.iter().map(|r| s(&r["slug"]).to_ascii_lowercase()).collect();
-    for r in hive.db.all("select project, max(updated) as updated from tasks where trim(project)!='' group by project order by updated desc limit 30", &[]) {
+    for r in hive.db.all("select project, max(updated) as updated from tasks where trim(project)!='' and status!='dropped' group by project order by updated desc limit 30", &[]) {
         let slug = s(&r["project"]).trim().to_string();
-        if !slug.is_empty() && !known.contains(&slug.to_ascii_lowercase()) {
+        let low = slug.to_ascii_lowercase();
+        if !slug.is_empty()
+            && !known.contains(&low)
+            && !archived.contains(&low)
+            && !archived.contains(&norm_p(&slug))
+            && !hive_protocol::is_ephemeral_workspace_dir(&slug)
+        {
             rows.push(json!({"slug":slug,"title":slug,"summary":"","default_nodes":"[]","path":"","status":"active","updated":r["updated"]}));
         }
     }
@@ -54,7 +104,6 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
             task_folders.entry(proj).or_insert(folder);
         }
     }
-    let norm_p = |raw: &str| crate::db::canonical_folder(raw).trim_end_matches('/').to_ascii_lowercase();
     let mut path_to_slug: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut named_slugs: HashSet<String> = HashSet::new();
     for row in &rows {
@@ -69,9 +118,12 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
     for mut row in rows {
         let slug = s(&row["slug"]).trim().to_string();
         if slug.contains('/') || slug.contains('\\') {
+            if hive_protocol::is_ephemeral_workspace_dir(&slug) {
+                continue;
+            }
             let np = norm_p(&slug);
             let base = crate::db::infer_project_from_folder(&slug).to_ascii_lowercase();
-            if path_to_slug.contains_key(&np) || (!base.is_empty() && named_slugs.contains(&base)) {
+            if path_to_slug.contains_key(&np) || (!base.is_empty() && named_slugs.contains(&base)) || archived.contains(&np) {
                 continue;
             }
         }
@@ -184,7 +236,7 @@ pub fn upsert_project_full(
     let summary = if !summary.trim().is_empty() { short(summary.trim(), 500) } else { get("summary") };
     let nodes = default_nodes.filter(|v| v.is_array()).cloned()
         .unwrap_or_else(|| serde_json::from_str(&get("default_nodes")).unwrap_or(json!([])));
-    hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,updated=excluded.updated",
+    hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,status='active',updated=excluded.updated",
         args!(slug, title, summary, nodes.to_string(), path, node, now()));
     hive.bump();
     Ok(hive.db.get("select * from projects where slug=?", args!(slug)).unwrap_or(json!({"slug":slug})))

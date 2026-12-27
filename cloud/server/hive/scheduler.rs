@@ -21,7 +21,80 @@ fn auto_update_clis(state: &Path) {
     crate::setup::update_managed_clis(state);
 }
 
+pub(crate) const MAX_CONCURRENT_SUBAGENTS: i64 = 4;
+pub(crate) const MAX_SESSION_SUBAGENTS: i64 = 12;
+
 impl Hive {
+    pub(crate) fn session_subagent_counts(&self, parent_task_id: i64) -> (i64, i64) {
+        if parent_task_id <= 0 { return (0, 0); }
+        let parent_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id))
+            .and_then(|r| r["aid"].as_i64())
+            .unwrap_or(0);
+        let row = if parent_aid > 0 {
+            self.db.get(
+                "select coalesce(sum(case when t.status in ('open','working') then 1 else 0 end),0) as running, coalesce(sum(case when t.status in ('queued','waiting_on') then 1 else 0 end),0) as queued from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2)",
+                args!(parent_task_id, parent_aid),
+            )
+        } else {
+            self.db.get(
+                "select coalesce(sum(case when t.status in ('open','working') then 1 else 0 end),0) as running, coalesce(sum(case when t.status in ('queued','waiting_on') then 1 else 0 end),0) as queued from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?",
+                args!(parent_task_id),
+            )
+        };
+        row.map(|r| (r["running"].as_i64().unwrap_or(0), r["queued"].as_i64().unwrap_or(0))).unwrap_or((0, 0))
+    }
+
+    pub(crate) fn session_active_subagents(&self, parent_agent_id: i64, parent_task_id: i64) -> Vec<Value> {
+        if parent_agent_id <= 0 && parent_task_id <= 0 { return Vec::new(); }
+        if parent_agent_id > 0 {
+            self.db.all(
+                "select t.id, t.title, t.status, substr(coalesce(t.progress,''),1,140) as progress from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by case t.status when 'working' then 0 when 'open' then 1 when 'queued' then 2 else 3 end, t.id asc limit 12",
+                args!(parent_task_id, parent_agent_id),
+            )
+        } else {
+            self.db.all(
+                "select t.id, t.title, t.status, substr(coalesce(t.progress,''),1,140) as progress from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by case t.status when 'working' then 0 when 'open' then 1 when 'queued' then 2 else 3 end, t.id asc limit 12",
+                args!(parent_task_id),
+            )
+        }
+    }
+
+    pub(crate) fn promote_queued_subagents(self: &Arc<Self>, parent_task_id: i64) -> usize {
+        if parent_task_id <= 0 { return 0; }
+        let parent_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id))
+            .and_then(|r| r["aid"].as_i64())
+            .unwrap_or(0);
+        let (mut running, _) = self.session_subagent_counts(parent_task_id);
+        if running >= MAX_CONCURRENT_SUBAGENTS { return 0; }
+        let ts = now();
+        let queued = if parent_aid > 0 {
+            self.db.all(
+                "select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and t.agent_id is null and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by t.id asc",
+                args!(parent_task_id, parent_aid),
+            )
+        } else {
+            self.db.all(
+                "select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and t.agent_id is null and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by t.id asc",
+                args!(parent_task_id),
+            )
+        };
+        let mut promoted = 0usize;
+        for row in queued {
+            if running >= MAX_CONCURRENT_SUBAGENTS { break; }
+            let cid = row["id"].as_i64().unwrap_or(0);
+            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() {
+                continue;
+            }
+            self.db.run("update tasks set status='open', progress='', updated=? where id=? and status='queued'", args!(ts, cid));
+            self.log(0, cid, 0, "hive", "Subagent slot opened — starting queued subagent now.");
+            running += 1;
+            promoted += 1;
+            if self.is_stub() { self.start_agent(cid); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(cid)); }
+        }
+        if promoted > 0 { self.bump(); }
+        promoted
+    }
+
     pub fn run(self: &Arc<Self>) {
         self.db.run(
             "update requests set status='dropped', reply='Skipped stale check-in from before restart.' where status in ('new','planning') and node like 'monitor:#%'",
@@ -172,27 +245,55 @@ impl Hive {
         );
         // A stopped worker cannot leave its task claiming to be running. Keep the
         // activity timestamp so the watchdog can still supervise unfinished work.
+        for row in self.db.all(
+            "select t.id, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.needs_kind,'') as needs_kind, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(a.role,'') as agent_role, coalesce(t.mode,'worker') as mode, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id from tasks t left join agents a on a.id=t.agent_id where t.status='needs' and trim(coalesce(t.needs_kind,''))=''",
+            &[],
+        ) {
+            let tid = row["id"].as_i64().unwrap_or(0);
+            if tid <= 0 { continue; }
+            let is_sub = row["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&row["agent_role"]) == "subagent" || s(&row["mode"]) == "subagent";
+            let nk = ops::row_needs_kind(&row, is_sub);
+            if !nk.is_empty() {
+                self.db.run("update tasks set needs_kind=? where id=? and trim(coalesce(needs_kind,''))=''", args!(nk, tid));
+            }
+        }
         self.db.run(
             "update tasks set status='idle' where status='working' and coalesce(updated,at,0)<? and agent_id in (select id from agents where status='idle')",
             args!(now() - 120_000),
         );
+        let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
+        // Self-heal already-completed checklist tasks wrongly stuck in 'working' after a session follow-up
+        // or anchor wakeup, without disturbing genuinely active single-task sessions.
+        for row in self.db.all(
+            "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as anchor_tid, exists (select 1 from tasks n where n.agent_id=t.agent_id and coalesce(n.mode,'worker')='checklist' and coalesce(n.assignee,'agent')!='owner' and n.id>t.id and n.status in ('working','open','waiting_on','needs')) as has_newer from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''",
+            &[],
+        ) {
+            let (tid, aid) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
+            let has_newer = row["has_newer"].as_i64().unwrap_or(0) != 0;
+            let anchor_stuck = row["anchor_tid"].as_i64().unwrap_or(0) == tid;
+            let inactive = !live.contains(&aid) || matches!(s(&row["a_status"]).as_str(), "idle" | "done");
+            if tid > 0 && (has_newer || anchor_stuck || inactive) {
+                self.db.run("update tasks set status='done', needs_kind='', why=null, need=null where id=? and status='working'", args!(tid));
+            }
+        }
         self.db.run(
             "update agents set task_id=coalesce((select t.id from tasks t where t.agent_id=agents.id and t.status='working' and coalesce(t.assignee,'agent')!='owner' order by t.id desc limit 1), task_id) where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs','waiting_on'))",
             &[],
         );
-        self.db.run(
-            "update agents set status=case when (select status from tasks where id=agents.task_id)='done' then 'done' else 'idle' end where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs','waiting_on')) and not exists (select 1 from tasks where agent_id=agents.id and status='working' and coalesce(assignee,'agent')!='owner')",
-            &[],
-        );
-        self.db.run(
-            "update tasks set status='idle' where status='working' and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and agent_id in (select a.id from agents a left join tasks pt on pt.id=a.task_id where a.status='done' or pt.status in ('done','needs','dropped','idle'))",
-            &[],
-        );
+        for a in self.db.all("select a.id, (select status from tasks where id=a.task_id) as t_status from agents a where a.status='working' and exists (select 1 from tasks where id=a.task_id and status in ('done','dropped','needs','waiting_on')) and not exists (select 1 from tasks where agent_id=a.id and status='working' and coalesce(assignee,'agent')!='owner')", &[]) {
+            let aid = a["id"].as_i64().unwrap_or(0);
+            if aid <= 0 || live.contains(&aid) { continue; }
+            self.db.run("update agents set status=? where id=?", args!(if s(&a["t_status"]) == "done" { "done" } else { "idle" }, aid));
+        }
+        for row in self.db.all("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id left join tasks pt on pt.id=a.task_id where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.assignee,'agent')!='owner' and (a.status='done' or pt.status in ('done','needs','dropped','idle'))", &[]) {
+            let (tid, aid) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
+            if tid <= 0 || live.contains(&aid) { continue; }
+            self.db.run("update tasks set status='idle' where id=?", args!(tid));
+        }
         for t in self.db.all("select id, coalesce(agent_id,0) as agent_id from tasks where status in ('idle','queued') and trim(coalesce(outcome,''))!=''", &[]) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
             if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) { self.db.run("update tasks set status='done' where id=?", args!(tid)); }
         }
-        let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
         let ts = now();
         for t in self.db.all("select t.id, t.agent_id, coalesce(t.outcome,'') as outcome from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.status='done'", &[]) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
@@ -280,7 +381,7 @@ impl Hive {
     fn pause_orphaned_worker(&self, agent: i64, task: i64, why: &str, need: &str) {
         let ts = now();
         self.db.run(
-            "update tasks set status='needs', needs_is_error=1, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
             args!(why, need, format!("[needs] {}", short(why, 220)), ts, task),
         );
         self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
@@ -343,7 +444,7 @@ impl Hive {
                 self.planning.store(false, Ordering::SeqCst);
             }
         }
-        for t in self.db.all("select t.id, t.agent_id, t.status, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
+        for t in self.db.all("select t.id, t.agent_id, t.status, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
             let id = t["id"].as_i64().unwrap_or(0);
             let mut wait_dep = false;
             for dep in self.task_deps(&t) {
@@ -359,9 +460,20 @@ impl Hive {
                 if s(&t["status"]) == "waiting_on" { self.db.run("update tasks set status='open', updated=? where id=?", args!(now(), id)); self.bump(); }
                 continue;
             }
-            if matches!(s(&t["status"]).as_str(), "open" | "waiting_on") && t["agent_id"].is_null() {
-                if t["run_at"].as_i64().unwrap_or(0) > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
-                self.db.run("update tasks set status='working', updated=? where id=?", args!(now(), id));
+            let st_now = s(&t["status"]);
+            let parent_tid = t["parent_task_id"].as_i64().unwrap_or(0);
+            let run_at = t["run_at"].as_i64().unwrap_or(0);
+            let can_start_queued = st_now == "queued" && run_at <= now() && (parent_tid > 0 || run_at > 0);
+            if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && t["agent_id"].is_null() {
+                if run_at > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
+                if parent_tid > 0 && self.session_subagent_counts(parent_tid).0 >= MAX_CONCURRENT_SUBAGENTS {
+                    if st_now != "queued" {
+                        self.db.run("update tasks set status='queued', progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({MAX_CONCURRENT_SUBAGENTS}/{MAX_CONCURRENT_SUBAGENTS} active subagent slots in use) — starts automatically when a slot opens."), now(), id));
+                        self.bump();
+                    }
+                    continue;
+                }
+                self.db.run("update tasks set status='working', progress='', updated=? where id=?", args!(now(), id));
                 let me = self.clone();
                 std::thread::spawn(move || me.start_agent(id));
             }
@@ -788,10 +900,15 @@ impl Hive {
         let mut req_deps = Self::parse_depends_on(&b["depends_on"]);
         for d in Self::parse_depends_on(&b["depends_on_json"]) { if d > 0 && !req_deps.contains(&d) { req_deps.push(d); } }
         let blocked_by = self.unresolved_deps(&req_deps);
+        let concurrency_queued = b["concurrency_queued"].as_bool().unwrap_or(false);
         let delay_msg = if run_at > now_ms {
             Some(format!("[scheduled] Queued on always-on server (in {wait_mins}m{}{})", if repeat_mins > 0 { format!(", repeats every {repeat_mins}m") } else { String::new() }, if approved_draft { " · draft approved upfront" } else { "" }))
-        } else { self.dep_wait_label(&blocked_by) };
-        let init_st = if !blocked_by.is_empty() { "waiting_on" } else if run_at > now_ms { "queued" } else { "open" };
+        } else if !blocked_by.is_empty() {
+            self.dep_wait_label(&blocked_by)
+        } else if concurrency_queued {
+            Some(format!("Queued for balanced concurrency ({MAX_CONCURRENT_SUBAGENTS}/{MAX_CONCURRENT_SUBAGENTS} active subagent slots in use) — starts automatically when a slot opens."))
+        } else { None };
+        let init_st = if !blocked_by.is_empty() { "waiting_on" } else if run_at > now_ms || concurrency_queued { "queued" } else { "open" };
         let mut tspec = json!({"title": title, "title_refined": i64::from(has_explicit_title), "quote": prompt.trim(), "project": proj, "nodes": nodes, "provider": provider, "model": model, "effort": effort, "estimated_mins": b["estimated_mins"], "every": if repeat_mins > 0 { 0 } else { b["every"].as_i64().unwrap_or(0).max(0) }, "mode": "direct", "status": init_st, "progress": delay_msg.clone().unwrap_or_default()});
         if !req_deps.is_empty() { tspec["depends_on"] = json!(req_deps); }
         let tid = self.add_task(rid, &tspec);

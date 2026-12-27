@@ -663,6 +663,46 @@ pub fn is_needs_error_row(row: &Value) -> bool {
         || (s(&row["status"]) == "queued" && !s(&row["why"]).trim().is_empty())
 }
 
+pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &str, is_subagent: bool) -> &'static str {
+    match raw_kind.trim().to_ascii_lowercase().as_str() {
+        "owner" => return "owner",
+        "parent" => return "parent",
+        "harness" => return "harness",
+        "error" => return "error",
+        _ => {}
+    }
+    if needs_is_error { return "error"; }
+    let why_l = why.trim().to_ascii_lowercase();
+    let need_l = need.trim().to_ascii_lowercase();
+    let is_harness = why_l.starts_with("paused because ")
+        || why_l.contains("anti-bloat guard")
+        || why_l.contains("verification failed")
+        || need_l.contains("verification failed")
+        || need_l.contains("auto-retry paused")
+        || why_l.contains("verifier")
+        || need_l.contains("verifier")
+        || why_l.contains("usage limit")
+        || need_l.contains("usage limit");
+    if is_harness { return "harness"; }
+    if is_subagent {
+        let joined = format!("{why_l} {need_l}");
+        let is_human_only = [
+            "2fa", "duo", "netid", "sign in", "log in", "login", "captcha", "passkey",
+            "touch id", "kyc", "bank", "ssn", "approval", "choose ", "pick one",
+            "which option", "confirm ", "preference",
+        ].iter().any(|k| joined.contains(k));
+        return if is_human_only { "owner" } else { "parent" };
+    }
+    "owner"
+}
+
+pub fn row_needs_kind(row: &Value, is_subagent: bool) -> &'static str {
+    let st = s(&row["status"]);
+    let is_err = is_needs_error_row(row);
+    if st != "needs" && !is_err { return ""; }
+    infer_needs_kind(&s(&row["needs_kind"]), is_err, &s(&row["why"]), &s(&row["need"]), is_subagent)
+}
+
 fn parse_clarify_options(raw: &Value, _need: &str) -> Vec<Value> {
     raw.as_array().into_iter().flatten().filter_map(|o| {
         if let Some(txt) = o.as_str().map(str::trim).filter(|t| !t.is_empty()) { return Some(json!({"label": short(txt, 180), "detail": "", "recommended": false})); }

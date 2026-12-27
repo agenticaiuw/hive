@@ -239,7 +239,7 @@ fn cascade_subagents_to_hive_cloud(
     moved
 }
 
-fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, String> {
+pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, String> {
     let ((mut aid, mut tid), ts) = (resolve_target(hive, raw_id, b)?, now());
     let (folder, proj, orig_ext) = session_meta(hive, aid, tid, &s(&b["folder"]));
     let explicit_edit_dev = {
@@ -300,7 +300,7 @@ fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Value, 
         if tid > 0 {
             hive.db.run("update tasks set mode=case when coalesce(mode,'') in ('','external','worker') then 'direct' else mode end, provider=?, model=case when trim(coalesce(model,''))='' or status!='done' then ? else model end, effort=case when trim(coalesce(effort,''))='' or status!='done' then ? else effort end, nodes=? where id=?", args!(prov.clone(), mdl.clone(), eff.clone(), nj.clone(), tid));
             hive.db.run("update tasks set mode='checklist', provider=case when status!='done' then ? else provider end, nodes=? where agent_id=? and id!=? and coalesce(mode,'')='external'", args!(prov.clone(), nj, aid, tid));
-            if want { hive.db.run("update tasks set status='working', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped'", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working'", args!(ts, aid)); }
+            if want { hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped' and not (coalesce(mode,'worker')='checklist' and status='done')", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working' and not (coalesce(mode,'worker')='checklist' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, aid)); }
         }
         let orig = if !orig_ext.is_empty() { orig_ext } else if name.contains(':') { name.clone() } else { String::new() };
         let mut patch = vec![("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("vm")), ("edit_on_device", json!(edit_dev.clone())), ("transferred_to", json!("hive")), ("transferred_at", json!(ts))];

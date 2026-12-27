@@ -44,7 +44,7 @@ impl Hive {
             Ok(selection) => selection,
             Err(e) => {
                 self.db.run(
-                    "update tasks set status='needs', needs_is_error=1, why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
+                    "update tasks set status='needs', needs_is_error=1, needs_kind='error', why=?, need='Sign in on Accounts or choose another AI provider.', updated=? where id=?",
                     args!(e.clone(), now(), task_id),
                 );
                 self.log(0, task_id, 0, "hive", &e);
@@ -250,15 +250,21 @@ impl Hive {
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let (was_needs, ts) = (s(&task["status"]) == "needs", now());
+        let is_done_ck = s(&task["mode"]) == "checklist" && s(&task["status"]) == "done";
         if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
             let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
             self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
-            if !has_unmet {
-                let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
+            if !has_unmet && !is_done_ck {
+                let sql = if was_needs { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status in ('needs','done','dropped','idle')" } else { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', updated=? where id=? and status in ('needs','done','dropped','idle')" };
                 self.db.run(sql, args!(ts, task_id));
             }
-            if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
+            if from == "owner" {
+                if !is_done_ck {
+                    self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent));
+                }
+                ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
+            }
             if desktop_delivered { self.bump(); return Ok(()); }
             let msg_text = format!("From {from} about task #{task_id}: {text}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
@@ -274,22 +280,29 @@ impl Hive {
             self.bump();
             return Ok(());
         }
-        if matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on") {
-            let sql = if was_needs { "update tasks set status='working', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', why=null, need=null, progress='', updated=? where id=?" };
+        if !is_done_ck && matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on") {
+            let sql = if was_needs { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', updated=? where id=?" };
             self.db.run(sql, args!(ts, task_id));
         }
-        if from == "owner" { self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
+        if from == "owner" {
+            if !is_done_ck {
+                self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker')!='checklist' and status='working')", args!(task_id, ts, agent));
+            }
+            ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
+        }
         let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
         if is_ck && root_tid > 0 && root_tid != task_id {
-            self.db.run("update tasks set status='working', progress='', updated=? where id=? and status in ('idle','done','dropped','queued')", args!(ts, root_tid));
+            self.db.run("update tasks set status='working', needs_kind='', progress='', updated=? where id=? and status in ('idle','done','dropped','queued') and not (coalesce(mode,'worker')='checklist' and status='done')", args!(ts, root_tid));
         } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
-            if busy {
+            if busy && !is_done_ck {
                 self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id));
                 self.bump();
                 return Ok(());
             }
-            self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, ts, agent));
+            if !is_done_ck {
+                self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, ts, agent));
+            }
         }
         let _lock = self.assignments.lock().unwrap();
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));

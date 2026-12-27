@@ -377,6 +377,7 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
         hive.db.run(sql, args!(ts, est, est, ts, tid));
         if s(&row["mode"]) == "checklist" && aid > 0 && !title.trim().is_empty() {
             hive.db.run("update tasks set progress=?, updated=? where agent_id=? and coalesce(mode,'worker')!='checklist' and status='working'", args!(format!("Working on {}", short(title.trim(), 180)), ts, aid));
+            hive.db.run("update agents set task_id=?1, updated=?2 where id=?3 and exists (select 1 from tasks t where t.id=agents.task_id and coalesce(t.mode,'worker')='checklist' and t.status='done')", args!(tid, ts, aid));
         }
         if !is_owner_or_bound { let _ = hive.start_now(tid); }
         let eff_started = row["started_at"].as_i64().filter(|&v| v > 0).unwrap_or(ts);
@@ -533,18 +534,10 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     }
     steps.reverse();
     for st in &mut steps { hive_protocol::compact_log_row(st); }
-    // Email-style thread lineage (RFC 5322 In-Reply-To / References equivalent).
+    // Tasks stay flat on the first layer (no nested cross-task dropdown chains inside a Task detail view).
     let follows_up_id = row["follows_up_id"].as_i64().unwrap_or(0);
-    let thread_root_id = row["thread_root_id"].as_i64().unwrap_or(0);
-    let effective_root = if thread_root_id > 0 { thread_root_id } else if follows_up_id > 0 { follows_up_id } else { tid };
-    let thread_chain = hive.db.all(
-        "select id, title, status, updated, coalesce(outcome,'') as outcome, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id from tasks where status!='dropped' and (id=? or thread_root_id=? or follows_up_id=?) order by id asc limit 30",
-        args!(effective_root, effective_root, effective_root),
-    );
-    let follow_ups = hive.db.all(
-        "select id, title, status, updated from tasks where follows_up_id=? and status!='dropped' order by id asc limit 20",
-        args!(tid),
-    );
+    let thread_chain: Vec<Value> = Vec::new();
+    let follow_ups: Vec<Value> = Vec::new();
     let follows_up = if follows_up_id > 0 {
         hive.db.get("select id, title, status, updated, coalesce(outcome,'') as outcome from tasks where id=?", args!(follows_up_id))
     } else { None };

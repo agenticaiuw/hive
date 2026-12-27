@@ -49,6 +49,7 @@ pub(super) struct TurnEvidence {
     pub(super) last_failed: Option<String>,
     pub(super) edited: bool,
     pub(super) ever_edited: bool,
+    pub(super) edited_files: HashSet<String>,
     pub(super) had_baseline_diff: bool,
     pub(super) gate_rejections: u8,
     pub(super) last_gate_tag: String,
@@ -1106,7 +1107,7 @@ impl Hive {
             ),
         };
         let prog = format!("[blocked] {need}");
-        self.db.run("update tasks set status='needs', needs_is_error=1, why=?, need=?, progress=?, updated=? where id=? and status in ('working','open')", args!(why, need, prog, ts, task_id));
+        self.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error', why=?, need=?, progress=?, updated=? where id=? and status in ('working','open')", args!(why, need, prog, ts, task_id));
         if aid > 0 { self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid)); }
         self.log(aid, task_id, 0, "hive", &format!("Couldn’t deliver to {harness}: {why} {need}"));
         self.bump();
@@ -1209,7 +1210,7 @@ impl Hive {
         let marker = format!("[abandoned-tasks:{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         if self.db.get("select 1 from log where agent_id=? and who='hive-nudge' and at>=? and (at>=? or instr(text,?)>0) limit 1", args!(agent, ts - 1_800_000, ts - 120_000, &marker)).is_some() || self.db.get("select count(*) as n from log where agent_id=? and who='hive-nudge' and at>=?", args!(agent, ts - 1_800_000)).and_then(|r| r["n"].as_i64()).unwrap_or(0) >= 2 { return false; }
         let (first_tid, list) = (open[0]["id"].as_i64().unwrap_or(0), open.iter().take(6).map(|t| format!("- #{} [{}] {}", t["id"], s(&t["status"]), short(&s(&t["title"]), 100))).collect::<Vec<_>>().join("\n"));
-        let par = if open.len() >= 2 { format!("\nPARALLEL SUBAGENT COMMAND: {} independent actionable tasks remain — immediately launch parallel subagents via `invoke_subagent` RIGHT NOW (one per independent task/workstream) instead of stopping or working sequentially.", open.len()) } else { String::new() };
+        let par = if open.len() >= 2 { format!("\nPARALLEL SUBAGENT COMMAND: {} independent actionable tasks remain — delegate a balanced batch of 2–4 cohesive parallel subagents via `spawn_subagent` (group related items instead of working everything solo or launching 10+ at once; max 4 run concurrently and extras auto-queue).", open.len()) } else { String::new() };
         let msg = format!("From hive about task #{first_tid}: Session went idle with unfinished actionable tasks still open:\n{list}{par}\nResume now, finish remaining work, and close each verified task via `end_tasks` (or pause explicitly with `done=false, why, need`).");
         let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, first_tid, &msg));
         self.log(agent, first_tid, 0, "hive-nudge", &format!("{marker} Enqueued bounded resume nudge for {} open task(s).", open.len()));

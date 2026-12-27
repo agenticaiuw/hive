@@ -66,9 +66,13 @@ pub fn merge_duplicate_session_agents(hive: &Hive) -> usize {
             }
             let dup_upd = dup["updated"].as_i64().unwrap_or(0);
             let dup_tid = dup["task_id"].as_i64().unwrap_or(0);
+            let canon_transferred = hive.db.get(
+                "select 1 from tasks t join requests r on r.id=t.request_id where t.agent_id=? and coalesce(json_extract(r.context,'$.transferred_to'),'')='hive' limit 1",
+                args!(cid),
+            ).is_some();
             if dup_upd > best_upd {
                 best_upd = dup_upd;
-                if !canon_working && s(&dup["role"]) == "external" {
+                if !canon_working && !canon_transferred && s(&dup["role"]) == "external" {
                     hive.db.run(
                         "update agents set task_id=case when ?1>0 then ?1 else task_id end, role='external', kind='claude', status=case when ?!='' then ? else status end, updated=? where id=?",
                         args!(dup_tid, s(&dup["status"]), s(&dup["status"]), dup_upd, cid),
@@ -522,6 +526,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
         let dev = crate::api::task_device_label(&rep, nodes);
         let is_err = crate::db::ops::is_needs_error_row(&rep);
+        let nk = crate::db::ops::row_needs_kind(&rep, true);
         let raw_st = s(&rep["eff_status"]);
         let st = if is_err {
             "error".to_string()
@@ -530,6 +535,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         } else {
             raw_st
         };
+        let human_req = st == "needs" && nk == "owner";
         out.push(json!({
             "id": format!("agent-{aid}"),
             "kind": "project_subagent",
@@ -538,6 +544,10 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "name": if name.is_empty() { "Subagent".into() } else { name },
             "status": st,
             "needs_is_error": is_err,
+            "needs_kind": nk,
+            "human_required": human_req,
+            "why": short(why_s.trim(), 320),
+            "need": short(crate::db::ops::summary_text(&need_s), 500),
             "model": s(&r["model"]),
             "effort": s(&r["effort"]),
             "has_history": true,
@@ -588,11 +598,13 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         );
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
         let is_err = crate::db::ops::is_needs_error_row(&t);
+        let nk = crate::db::ops::row_needs_kind(&t, true);
         let st = if is_err {
             "error".to_string()
         } else {
             s(&t["status"])
         };
+        let human_req = st == "needs" && nk == "owner";
         out.push(json!({
             "id": format!("task-{tid}"),
             "kind": "project_subagent",
@@ -601,6 +613,10 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "name": if name.is_empty() { "Subagent".into() } else { name },
             "status": st,
             "needs_is_error": is_err,
+            "needs_kind": nk,
+            "human_required": human_req,
+            "why": short(why_s.trim(), 320),
+            "need": short(crate::db::ops::summary_text(&need_s), 500),
             "model": s(&t["model"]),
             "effort": s(&t["effort"]),
             "has_history": true,
