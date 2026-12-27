@@ -19,7 +19,6 @@ pub(crate) mod session_sync;
 mod state;
 pub(crate) use assets::wrap_live_dashboard_url;
 pub(crate) use devices::task_device_label;
-use assets::focus_page_code;
 #[cfg(test)] use state::subagent_tail_activity;
 use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
 
@@ -1066,150 +1065,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["api", "index-life", "config"]) => Res::json(&crate::db::manager::index_life_config(hive)),
         ("POST", ["api", "index-life", "config"]) => ok_or(crate::db::manager::save_index_life_config(hive, &b), 400),
-        ("POST", ["api", "life", "sync"]) => {
-            let kind = match s(&b["kind"]).as_str() { "life_pulse" => "life_pulse", _ => "calendar_sync" };
-            if kind == "calendar_sync" {
-                let existing = hive.db.get("select id from objects where kind='calendar_sync' order by updated desc limit 1", &[]).and_then(|r| r["id"].as_i64());
-                let payload = json!({"kind": "calendar_sync", "scope": "apple", "status": "open", "title": "Apple Calendar & Reminders", "data": b["data"]});
-                ok_or(match existing { Some(eid) => ops::update_object(hive, eid, &payload), None => ops::put_object(hive, &payload) }, 400)
-            } else {
-                let ev = s(&b["event"]);
-                if ev.is_empty() { return Res::err(400, "Missing life_pulse event."); }
-                let existing = hive.db.get("select id, data_json from objects where kind='life_pulse' order by updated desc limit 1", &[]);
-                let mut events = existing.as_ref().and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()).and_then(|v| v["events"].as_array().cloned()).unwrap_or_default();
-                events.push(json!({"event": ev, "at": b["at"].as_i64().unwrap_or_else(now)}));
-                if events.len() > 200 { let cut = events.len() - 200; events.drain(0..cut); }
-                let payload = json!({"kind": "life_pulse", "scope": "local", "status": "open", "title": "Passive Sleep & Wake Pulse", "data": {"events": events}});
-                ok_or(match existing.and_then(|r| r["id"].as_i64()) { Some(eid) => ops::update_object(hive, eid, &payload), None => ops::put_object(hive, &payload) }, 400)
-            }
-        }
-        ("POST", ["api", "life", "act"]) => {
-            let nid = b["id"].as_i64().unwrap_or(0);
-            let mode = s(&b["mode"]);
-            let Some(row) = hive.db.get("select * from objects where id=? and kind='nudge'", args!(nid)) else { return Res::err(404, "No such nudge."); };
-            if mode == "dismiss" || mode == "done" {
-                return ok_or(ops::update_object(hive, nid, &json!({"status": if mode == "dismiss" { "dismissed" } else { "done" }})), 400);
-            }
-            let data: Value = serde_json::from_str(&s(&row["data_json"])).unwrap_or(json!({}));
-            let act = s(&data["action"]);
-            let mut result = json!({"ok": true, "action": act});
-            match act.as_str() {
-                "focus_rule" => {
-                    let mut sites: Vec<String> = data["sites"].as_array().into_iter().flatten()
-                        .filter_map(Value::as_str).map(|x| x.trim().trim_start_matches("site:").to_string()).filter(|x| !x.is_empty()).collect();
-                    if sites.is_empty() {
-                        sites = s(&data["site"]).split(',').map(|x| x.trim().trim_start_matches("site:").to_string()).filter(|x| !x.is_empty()).collect();
-                    }
-                    if sites.is_empty() {
-                        sites = crate::memory::extract_hosts(&format!("{} {}", s(&row["title"]), s(&data["why"])));
-                    }
-                    let secs = data["pause_seconds"].as_i64().or_else(|| data["delay_seconds"].as_i64()).unwrap_or(10).clamp(3, 30);
-                    let custom_css = s(&data["css"]);
-                    let mut rids = Vec::new();
-                    if sites.is_empty() {
-                        let rtext = format!("Focus pause ({secs}s): {}", s(&row["title"]));
-                        let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), "") { Ok(id) => id, Err(e) => return Res::err(400, &e) };
-                        rids.push(rid);
-                    } else {
-                        for site in &sites {
-                            let (css, js) = focus_page_code(site, secs, &custom_css);
-                            let rtext = format!("Focus mode on {site}: {secs}s intentional pause");
-                            let rid = match ops::add_rule(hive, &rtext, &s(&row["title"]), &format!("site:{site}")) { Ok(id) => id, Err(e) => return Res::err(400, &e) };
-                            let _ = ops::set_page_code(hive, rid, &css, &js);
-                            rids.push(rid);
-                        }
-                    }
-                    result["rule_id"] = json!(rids[0]);
-                    result["rule_ids"] = json!(rids);
-                    result["undo"] = json!({"nudge_id": nid, "action": "focus_rule", "rule_ids": rids});
-                    result["summary"] = json!(format!("Added browser focus rule{} for {} (manage in Rules → Meta-extension)", if sites.len() == 1 { "" } else { "s" }, sites.join(", ")));
-                }
-                "task" => {
-                    let items: Vec<String> = data["items"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|x| format!("- {x}")).collect();
-                    let txt = { let t = s(&data["prompt"]); if !t.is_empty() { t } else if !items.is_empty() { format!("{}:\n{}", s(&row["title"]), items.join("\n")) } else { s(&row["title"]) } };
-                    let req_id = hive.owner_request(&s(&b["node"]), &txt, &json!({}));
-                    result["request_id"] = json!(req_id);
-                    result["undo"] = json!({"nudge_id": nid, "action": "task", "request_id": req_id});
-                    result["summary"] = json!("Started a Hive agent (view in Agents)");
-                }
-                "collapse_notes" => {
-                    let merged = s(&data["merged_text"]);
-                    let ids: Vec<i64> = data["note_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
-                    if merged.trim().is_empty() || ids.is_empty() { return Res::err(400, "collapse_notes needs merged_text and note_ids."); }
-                    let title = merged.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Merged note").chars().take(240).collect::<String>();
-                    if let Ok(created) = ops::put_object(hive, &json!({"kind": "note", "scope": "", "status": "open", "title": title, "data": {"text": merged, "merged_from": ids}})) {
-                        result["note_id"] = created["id"].clone();
-                        for old_id in &ids {
-                            hive.db.run("update objects set status='done', updated=? where id=? and kind='note'", args!(now(), old_id));
-                        }
-                        hive.bump();
-                        result["undo"] = json!({"nudge_id": nid, "action": "collapse_notes", "note_id": created["id"], "merged_from": ids});
-                        result["summary"] = json!("Merged notes into one");
-                    }
-                }
-                "calendar_block" | "reminder" => {
-                    let has_span = act == "calendar_block" && !s(&data["start"]).is_empty() && !s(&data["end"]).is_empty();
-                    let apple_act = if has_span { "create_event" } else { "create_reminder" };
-                    let raw_title = { let t = s(&data["title"]); if t.is_empty() { s(&row["title"]) } else { t } };
-                    let raw_notes = { let w = s(&data["why"]); if w.is_empty() { s(&data["suggestion"]) } else { w } };
-                    let (title, notes) = hive_protocol::tag_hive_apple_item(&raw_title, &raw_notes, "");
-                    let mut a_args = json!({"action": apple_act, "title": title, "notes": notes});
-                    if has_span {
-                        a_args["start"] = json!(s(&data["start"]));
-                        a_args["end"] = json!(s(&data["end"]));
-                        let cal = s(&data["calendar"]);
-                        a_args["calendar"] = json!(if cal.is_empty() { "Hive" } else { &cal });
-                    } else {
-                        let lst = s(&data["list"]);
-                        a_args["list"] = json!(if lst.is_empty() { "Hive" } else { &lst });
-                        if !s(&data["due"]).is_empty() {
-                            a_args["due"] = json!(s(&data["due"]));
-                        }
-                    }
-                    match hive.call_device_tool("mac_apple", &a_args, "life-nudge") {
-                        Ok((txt, _)) => { result["apple"] = json!(txt); result["summary"] = json!(if has_span { "Added to Hive calendar" } else { "Added to Apple Reminders" }); }
-                        Err(e) => {
-                            let _ = ops::put_object(hive, &json!({"kind": "calendar_pending", "scope": "", "status": "open", "title": title, "data": a_args}));
-                            result["queued_for_mac"] = json!(true);
-                            result["note"] = json!(e);
-                            result["summary"] = json!("Queued for Apple Calendar/Reminders when Mac connects");
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let _ = ops::update_object(hive, nid, &json!({"status": "done"}));
-            Res::json(&result)
-        }
-        ("POST", ["api", "life", "undo"]) => {
-            let act = s(&b["action"]);
-            let nid = b["nudge_id"].as_i64().unwrap_or(0);
-            match act.as_str() {
-                "collapse_notes" => {
-                    for old_id in b["merged_from"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-                        hive.db.run("update objects set status='open', updated=? where id=? and kind='note'", args!(now(), old_id));
-                    }
-                    if let Some(created) = b["note_id"].as_i64().filter(|&x| x > 0) { let _ = ops::delete_object(hive, created); }
-                }
-                "focus_rule" => {
-                    for rid in b["rule_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64) {
-                        let _ = ops::delete_rule(hive, Actor::owner(), rid);
-                    }
-                }
-                "task" => {
-                    if let Some(req_id) = b["request_id"].as_i64().filter(|&x| x > 0) {
-                        hive.db.run("update requests set status='dropped', reply='Undone by owner' where id=?", args!(req_id));
-                        for r in hive.db.all("select id from tasks where request_id=?", args!(req_id)) {
-                            if let Some(tid) = r["id"].as_i64() { hive.drop_task(tid); }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if nid > 0 { let _ = ops::update_object(hive, nid, &json!({"status": "open"})); }
-            hive.bump();
-            Res::json(&json!({"ok": true, "summary": "Undid last action."}))
-        }
         ("GET", ["api", "objects"]) => Res::json(&json!({"objects": ops::list_objects(hive, req.q("kind"), req.q("scope"), req.q("status"), req.q("q"), req.q("limit").parse::<i64>().unwrap_or(80)), "kinds": ops::object_kinds_summary(hive)})),
         ("POST", ["api", "objects"]) => ok_or(ops::put_object(hive, &b), 400),
         ("GET", ["api", "objects", _]) => match hive.db.get("select * from objects where id=?", args!(id(2))) {
@@ -1388,3 +1243,5 @@ pub(crate) use hive_protocol::local_session_transcript;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_extra;

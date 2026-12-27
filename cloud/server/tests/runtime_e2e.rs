@@ -197,11 +197,10 @@ proptest! {
         pan_seed in any::<[u8; 15]>(),
         tok_suffix in "[a-zA-Z0-9]{12,18}",
         bad_port in 65536u32..99999,
-        bad_site_tail in "[a-zA-Z0-9`$\"\\\\<>{};\\n]{1,24}",
         ts_a in 100i64..5000,
         ts_b in 100i64..5000,
     ) {
-        // 1. HTTP parser + Range overflow + Host/CSP injection fuzzing + focus_page_code escaping.
+        // 1. HTTP parser + Range overflow + Host/CSP injection fuzzing.
         let mut cursor = std::io::Cursor::new(&raw_http);
         let _ = http::parse(&mut cursor, 4096);
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), String::new());
@@ -236,20 +235,6 @@ proptest! {
         let rr = api::handle(&hive, http::Req { method: "GET".into(), path: format!("/api/files/{fid}"), query: Default::default(), headers: rh, body: vec![], peer: "127.0.0.1".into() });
         prop_assert!(rr.status == 200 || rr.status == 206);
         std::fs::remove_file(fp).ok();
-
-        // focus_page_code safely JSON-escapes adversarial site strings (including quotes, backslashes, `</script>`, backticks).
-        let bad_site = format!("evil.com`${{alert(1)}}</script>\\\"\n{bad_site_tail}x");
-        let nd = ops::put_object(&hive, &json!({"kind":"nudge","title":"Focus","data":{"action":"focus_rule","site":bad_site,"pause_seconds":5}})).unwrap();
-        let mut ah = std::collections::HashMap::new();
-        ah.insert("authorization".into(), "Bearer t1".into());
-        let act_res = api::handle(&hive, http::Req { method: "POST".into(), path: "/api/life/act".into(), query: Default::default(), headers: ah, body: json!({"id":nd["id"],"mode":"do"}).to_string().into_bytes(), peer: "127.0.0.1".into() });
-        prop_assert_eq!(act_res.status, 200);
-        let rid = parse_json_bytes(&act_res.body)["rule_id"].as_i64().unwrap();
-        let code_raw = hive.db.get("select code from rules where id=?", &[json!(rid)]).unwrap()["code"].as_str().unwrap().to_string();
-        let js = serde_json::from_str::<Value>(&code_raw).unwrap()["js"].as_str().unwrap().to_string();
-        let site_lit = js.split("const site=").nth(1).unwrap().split("; const d=").next().unwrap();
-        prop_assert!(!site_lit.contains("</"));
-        prop_assert_eq!(serde_json::from_str::<String>(site_lit).unwrap(), bad_site.trim());
 
         // 2. Secret/Luhn/Privacy scrubbing across delimiters, dotted PANs, year+PAN, URL creds, and paths.
         let pan = make_luhn_16(pan_seed);
@@ -398,7 +383,7 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     let td_row = hive.db.get("select status, depends_on, depends_on_json from tasks where id=?", &[json!(td)]).unwrap();
     assert_eq!((td_row["status"].as_str(), td_row["depends_on"].as_i64(), td_row["depends_on_json"].as_str()), (Some("open"), Some(0), Some("")));
 
-    // 3. File lock normalization + hand_back preserves file locks + usage_for token sum + collapse_notes kind scoping.
+    // 3. File lock normalization + hand_back preserves file locks + usage_for token sum.
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-1','mac','Mac','[{\"name\":\"mac_hand_back\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]',?)", &[json!(db::now())]);
     let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:lock-s','idle',0,0)", &[]);
     hive.lock_files(&["./cloud/server/../server/api.rs".into()], ext_aid).unwrap();
@@ -413,15 +398,6 @@ fn security_concurrency_dag_locks_tokens_notes_and_latency_benchmarks() {
     hive.db.save_usage("thr-a", 50, &json!({"totalTokens": 1200, "inputTokens": 900, "outputTokens": 300}));
     hive.db.save_usage("thr-b", 50, &json!({"totalTokens": 800, "inputTokens": 600, "outputTokens": 200}));
     assert!(hive.db.usage_for(50).unwrap()["total"].as_i64().unwrap() >= 2000);
-
-    let n1 = ops::put_object(&hive, &json!({"kind":"note","title":"N1","data":{"text":"a"}})).unwrap()["id"].as_i64().unwrap();
-    let ss = ops::put_object(&hive, &json!({"kind":"session_state","title":"Keep","data":{}})).unwrap()["id"].as_i64().unwrap();
-    let cn = ops::put_object(&hive, &json!({"kind":"nudge","title":"Collapse","data":{"action":"collapse_notes","merged_text":"ab","note_ids":[n1, ss]}})).unwrap()["id"].as_i64().unwrap();
-    let act_cn = ureq::post(&format!("{base}/api/life/act")).set("Authorization", &auth).set("Content-Type", "application/json")
-        .send_string(&json!({"id":cn,"mode":"do"}).to_string()).unwrap();
-    assert_eq!(act_cn.status(), 200);
-    assert_eq!(hive.db.get("select status from objects where id=?", &[json!(n1)]).unwrap()["status"], "done");
-    assert_eq!(hive.db.get("select status from objects where id=?", &[json!(ss)]).unwrap()["status"], "open");
 
     // 4. Latency benchmarks + include_refs=1 caching proof.
     let r_state = ureq::get(&format!("{base}/api/state")).set("Authorization", &auth).call().unwrap();

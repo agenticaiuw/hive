@@ -421,7 +421,6 @@ final class ApprovalHUD: ObservableObject {
     }
     func resize(_ size: CGSize) { position(size: size) }
 }
-// Nonactivating floating Next-Task prompt shown above all apps when the owner completes a scheduled block.
 // Nonactivating floating bar showing live work/thinking dialogue and a Take Back button + ⌃⌥⎋ hotkey.
 @MainActor
 final class MacControlIndicator {

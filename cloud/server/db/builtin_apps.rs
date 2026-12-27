@@ -5,19 +5,22 @@ use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 
 const RETIRED_CORE_ADDON_SLUGS: &[&str] = &["life-coach", "index-my-life", "hive-call", "media-studio"];
 
-fn addon_dirs(repo: Option<&Path>) -> Vec<PathBuf> {
-    let (mut dirs, mut seen) = (Vec::new(), HashSet::new());
-    let mut push = |p: PathBuf| { if p.is_dir() && seen.insert(std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone())) { dirs.push(p); } };
-    if let Some(r) = repo { push(r.join("addons")); }
-    push(PathBuf::from("addons"));
-    if let Ok(extra) = std::env::var("HIVE_ADDONS_DIR") { if !extra.trim().is_empty() { push(PathBuf::from(extra.trim())); } }
+fn addon_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(extra) = std::env::var("HIVE_ADDONS_DIR") {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() { dirs.push(p); }
+        }
+    }
     dirs
 }
 
-pub fn core_bundles(repo: Option<&Path>) -> Vec<Value> {
+pub fn core_bundles(_repo: Option<&Path>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut idx: HashMap<String, usize> = HashMap::new();
-    for dir in addon_dirs(repo) {
+    for dir in addon_dirs() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".hive-addon.json"))).collect();
         paths.sort();
@@ -61,11 +64,14 @@ pub fn install_builtin(hive: &Hive, slug: &str) -> Option<Result<Value, String>>
 
 pub fn seed_builtin_apps(hive: &Hive) {
     for slug in RETIRED_CORE_ADDON_SLUGS {
-        hive.db.run("delete from apps where lower(slug)=?", args!(*slug));
+        hive.db.run(
+            "delete from apps where lower(slug)=? and coalesce(case when json_valid(meta) then json_extract(meta,'$.builtin') else 0 end, 0) in (1, 'true')",
+            args!(*slug),
+        );
     }
-    if hive.db.get("select slug from apps where slug='kokoro-tts'", &[]).is_some() {
+    if hive.db.get("select slug from apps where lower(slug)='kokoro-tts'", &[]).is_some() {
         let meta = json!({"kind":"system","category":"voice","author":"Hive","tweakable":false,"builtin":true}).to_string();
-        hive.db.run("update apps set meta=? where slug='kokoro-tts'", args!(meta));
+        hive.db.run("update apps set meta=? where lower(slug)='kokoro-tts'", args!(meta));
     }
     let ts = now();
     for bundle in core_bundles(hive.repo.as_deref()) {

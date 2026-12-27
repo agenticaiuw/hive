@@ -77,3 +77,46 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     assert_eq!((mb["has_folder"].as_bool(), mb["path"].as_str(), mb["title"].as_str()), (Some(true), Some("/Users/you/machine-browser"), Some("machine-browser")));
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn retires_builtin_addons_preserves_custom_apps_and_migrates_kokoro_to_system() {
+    let state = std::env::temp_dir().join(format!("hive-retire-{}", now()));
+    let fake_repo = state.join("repo");
+    std::fs::create_dir_all(fake_repo.join("addons")).unwrap();
+    std::fs::write(
+        fake_repo.join("addons/ghost.hive-addon.json"),
+        json!({"format":"hive-addon-v1","app":{"slug":"ghost","title":"Ghost","html":"<p>x</p>"}}).to_string(),
+    ).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), Some(fake_repo.clone()), Engine::Codex { cmd: "true".into(), env: vec![] }, "t".into(), String::new());
+    // core_bundles ignores repo/addons/ completely (reads only HIVE_ADDONS_DIR if set).
+    assert!(crate::db::builtin_apps::core_bundles(Some(&fake_repo)).is_empty());
+    assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons").exists());
+
+    // Seed retired builtin apps, a custom user app reusing a retired slug (builtin=false), another custom app, and a legacy kokoro-tts addon with saved state_json.
+    for slug in ["life-coach", "hive-call", "index-my-life"] {
+        hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values(?,?,?,'<p>x</p>','{}',?,10)", args!(slug, slug, "", json!({"kind":"addon","builtin":true}).to_string()));
+    }
+    hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values('media-studio','My Custom Studio','custom','<p>mine</p>','{}',?,11)", args!(json!({"kind":"addon","builtin":false}).to_string()));
+    hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values('custom-notes','Custom Notes','custom','<p>n</p>','{}',?,12)", args!(json!({"kind":"interface"}).to_string()));
+    hive.db.run("insert into apps(slug,title,description,html,state_json,meta,updated) values('kokoro-tts','Read Aloud','tts','<p>old</p>',?,?,13)", args!(json!({"speed":1.35,"voice_id":3,"run_on":"vm"}).to_string(), json!({"kind":"addon","builtin":true}).to_string()));
+
+    crate::db::builtin_apps::seed_builtin_apps(&hive);
+
+    let apps = list_apps(&hive);
+    let slugs: Vec<&str> = apps.iter().filter_map(|a| a["slug"].as_str()).collect();
+    assert!(!slugs.contains(&"life-coach") && !slugs.contains(&"hive-call") && !slugs.contains(&"index-my-life"), "retired builtin apps must be removed: {slugs:?}");
+    assert!(slugs.contains(&"media-studio") && slugs.contains(&"custom-notes"), "custom user apps must never be deleted: {slugs:?}");
+    assert!(!slugs.contains(&"kokoro-tts") && !slugs.contains(&"parakeet-voice"), "system voice/TTS apps must be hidden from list_apps: {slugs:?}");
+
+    // Migrated kokoro-tts row must be kind=system and preserve state_json settings across migration and save_kokoro/install_addon.
+    let k_meta: Value = serde_json::from_str(&s(&hive.db.get("select meta from apps where slug='kokoro-tts'", &[]).unwrap()["meta"])).unwrap();
+    assert_eq!(k_meta["kind"].as_str(), Some("system"));
+    let st = tts_settings(&hive);
+    assert_eq!((st["speed"].as_f64(), st["voice_id"].as_i64(), st["run_on"].as_str()), (Some(1.35), Some(3), Some("vm")));
+    let inst = install_addon(&hive, "kokoro-tts").unwrap();
+    assert_eq!((inst["app"]["slug"].as_str(), inst["app"]["kind"].as_str()), (Some("kokoro-tts"), Some("system")));
+    let st_after = tts_settings(&hive);
+    assert_eq!((st_after["speed"].as_f64(), st_after["voice_id"].as_i64(), st_after["run_on"].as_str()), (Some(1.35), Some(3), Some("vm")));
+    assert!(list_apps(&hive).iter().all(|a| a["slug"] != "kokoro-tts"));
+    let _ = std::fs::remove_dir_all(&state);
+}

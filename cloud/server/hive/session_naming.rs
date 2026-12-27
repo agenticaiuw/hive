@@ -24,7 +24,7 @@ const IMPERATIVE_VERBS: &[&str] = &[
 const CONVERSATIONAL_PREFIXES: &[&str] = &[
     "[image", "[file", "attachment:", "can you ", "could you ", "please ", "i need ",
     "i want ", "just ", "also ", "why ", "how ", "what ", "is there ", "are there ",
-    "make sure ", "have our ", "life coach lookup:",
+    "make sure ", "have our ",
 ];
 
 const DANGLING_TAIL: &[&str] = &[
@@ -157,7 +157,7 @@ pub fn clean_agent_topic(raw: &str) -> String {
 /// Resolves the display title for an Agent Session.
 /// Priority:
 /// 1. Explicit `agents.session_title` (set by owner rename or agent self-naming)
-/// 2. Clean non-task founding title (preserves e.g. "Demo MDM", "Neural Network Codec", "Life Coach")
+/// 2. Clean non-task founding title (preserves e.g. "Demo MDM", "Neural Network Codec")
 /// 3. For named projects with task-like or sprawling multi-task founding titles: "<Project> Workspace"
 /// 4. For standalone/scratch sessions with task-like titles: concise noun-phrase topic via `clean_agent_topic`
 pub fn resolve_agent_session_title(

@@ -307,7 +307,7 @@ fn main() {
                 Err(e) => fail(e),
             },
             Some("status") => println!("{}", hive_protocol::addon::status_json(args.get(2).map(|s| s.as_str()).unwrap_or("parakeet-voice"))),
-            _ => fail("usage: hive addon <install|status> parakeet-voice".into()),
+            _ => fail("usage: hive addon <install|status> <parakeet-voice|kokoro-tts>".into()),
         },
         Some("join") => match args.get(1) {
             Some(ticket) => match connect_server(ticket, None) {

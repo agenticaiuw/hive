@@ -78,8 +78,12 @@ fn vm_tts_cmd(hive: &Hive) -> Option<std::path::PathBuf> {
     legacy.exists().then_some(legacy)
 }
 
+fn kokoro_html() -> &'static str {
+    "<!doctype html><meta charset=utf-8><body style=background:#0e0f12;color:#f3f4f6;font:14px/1.5 Inter,system-ui,sans-serif;padding:24px><h2>Read Aloud — Kokoro TTS</h2><p>Built into Hive Settings → Voice.</p></body>"
+}
+
 pub(crate) fn save_kokoro(hive: &Hive) -> Result<Value, String> {
-    save_app(hive, &json!({"slug": "kokoro-tts", "kind": "system", "title": "Kokoro-82M (Built-in Read Aloud)", "description": "Built-in local neural text-to-speech (~310 MB) for reading task summaries aloud across Mac and Web.", "html": "<!doctype html><meta charset=utf-8><body style=background:#0e0f12;color:#f3f4f6;font:14px/1.5 Inter,system-ui,sans-serif;padding:24px><h2>Read Aloud — Kokoro-82M</h2><p>Built into Hive Settings → Voice.</p></body>"}))
+    save_app(hive, &json!({"slug": "kokoro-tts", "kind": "system", "title": "Read Aloud (Kokoro TTS)", "description": "On-device ONNX neural text-to-speech (~310 MB) for reading task outcomes aloud.", "html": kokoro_html()}))
 }
 
 pub fn tts_settings(hive: &Hive) -> Value {
