@@ -25,7 +25,7 @@ struct TaskDetailOverlayCard: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     if let item {
-                        Circle().fill(CalmRailModel.taskRowDotColor(for: item)).frame(width: 7, height: 7)
+                        TaskStatusIcon(task: item)
                     }
                     Text(title)
                         .font(Ink.subheadFont)
@@ -61,7 +61,7 @@ struct TaskDetailOverlayCard: View {
                         Hair()
                         Composer(
                             s: s,
-                            files: s.filesBinding(for: s.activeDraftKey),
+                            files: s.filesBinding(for: IdeStore.taskDetailDraftKey(for: item.id)),
                             pendingQuote: $pendingQuote,
                             pendingElement: $pendingElement,
                             pendingAttachments: $pendingAttachments,

@@ -389,7 +389,7 @@ struct CalmRailRightPanel: View {
                         }.foregroundStyle(Ink.muted).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
-                    if sub.isWorking { Spinner() }
+                    if sub.isWorking { Spinner(accent: true) }
                     if isErr { Tag(text: "Stopped with error", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
                     else if isOwnerWait { Tag(text: "Waiting for your input", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
                     else if isParentWait { Tag(text: "Waiting on parent agent", color: Ink.muted, fill: Ink.hover).fixedSize() }
@@ -460,14 +460,13 @@ struct CalmRailRightPanel: View {
                : (isParentWait ? "Waiting on parent agent"
                   : (isHarnessPause ? "Paused by check"
                      : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
-        let dotColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.strong))
-        let textColor: Color = isErr ? Ink.alert : ((isOwnerWait || sub.isWorking) ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint))
+        let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause) ? .dependency : .readDone)))
+        let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint)))
         return Button {
             s.openSubagentHistory(sub, parentTaskId: sessionItem?.id)
         } label: {
             HStack(spacing: 8) {
-                if sub.isWorking { Spinner() }
-                else { Circle().fill(dotColor).frame(width: 6, height: 6) }
+                TaskStatusIcon(subGlyph)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sub.name.isEmpty ? "Subagent" : sub.name)
                         .font(Ink.bodyFont(.medium))

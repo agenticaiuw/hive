@@ -1,5 +1,5 @@
 // Unified right-side inspector panel for Hive Web/Mobile: Subagents, Files/Docs, and Machine Browser.
-import { cleanLabel, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
+import { cleanLabel, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, statusIconHtml, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
 
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 const srDrafts = new Map(), srSubmitted = new Map(), srErrShown = new Set(), srBusy = new Set(), srKey = (tid, cid) => `${+tid || 0}:${cid || ''}`;
@@ -311,7 +311,7 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
         : (isOwnerWait ? `<span class="v5-exc">${esc(needsLbl || 'Waiting on you')}</span>`
           : (isOtherPause ? `<span class="v5-meta">${esc(needsLbl || 'Waiting')}</span>`
             : `<span class="v5-meta">${esc(agoShort(now, s.updated) || 'Done')}</span>`)));
-    const lead = isWork ? '<i class="spin" aria-hidden="true"></i>' : `<span class="v5-dot${isErr ? ' alert' : (isOwnerWait ? ' cobalt' : '')}"></span>`;
+    const lead = statusIconHtml(isWork ? 'running' : (isErr ? 'error' : (isOwnerWait ? 'waiting' : (isOtherPause ? 'dependency' : 'readDone'))));
     const tip = [s.name || 'Subagent', s.activity || s.summary || s.prompt || ''].filter(Boolean).join(' — ');
     return `<button type="button" class="v5-srow" data-v5-sub-id="${esc(s.id)}" title="${esc(tip)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${meta ? `<span class="v5-meta">${esc(meta)}</span>` : ''}${stHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
   }).join('');

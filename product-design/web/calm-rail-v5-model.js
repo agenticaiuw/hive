@@ -489,3 +489,23 @@ export const isStructuredReviewModified = (fields, vals = {}) => resolveReviewFi
 export function validateStructuredReview(fields, vals = {}) { const missing = resolveReviewFields(fields, vals).filter(({ f, val }) => f.required && ((f.kind === 'confirm' && !val) || (f.kind === 'multi' && !val.length) || ((f.kind === 'text' || f.kind === 'textarea' || f.kind === 'choice') && !val.trim()))).map(({ f }) => ({ id: f.id, label: f.label })); return { valid: !missing.length, missing }; }
 export const formatStructuredReviewSummary = (fields, vals = {}) => resolveReviewFields(fields, vals).map(({ f, val }) => `- ${f.label}: ${f.kind === 'toggle' ? (val ? 'Yes' : 'No') : f.kind === 'confirm' ? (val ? 'Confirmed' : 'Not confirmed') : f.kind === 'multi' ? val.join(', ') : f.kind === 'choice' ? ((f.options.find(o => o.value === val || o.label === val)?.label) || val) : (val.trim() || '(blank)')}`).join('\n');
 export function buildStructuredReviewPayload(fields, vals = {}) { const answers = Object.fromEntries(resolveReviewFields(fields, vals).map(({ f, val }) => [f.id, val])); return { answers, answer: formatStructuredReviewSummary(fields, answers) }; }
+
+const chkSvg = (s, w) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
+const ST_ICONS = {
+  running: '<span class="v5-st" role="img" aria-label="Running"><span class="spin v5-st-spin" aria-hidden="true"></span></span>',
+  unreadDone: `<span class="v5-st v5-st-unread" role="img" aria-label="Completed, unread">${chkSvg(9, 3.2)}</span>`,
+  readDone: `<span class="v5-st v5-st-read" role="img" aria-label="Completed">${chkSvg(11, 2.3)}</span>`,
+  waiting: '<span class="v5-st v5-st-wait" role="img" aria-label="Waiting on you"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="10"/><rect x="11" y="6.8" width="2" height="6.4" rx="1" fill="#0e0f12"/><circle cx="12" cy="16.4" r="1.2" fill="#0e0f12"/></svg></span>',
+  error: '<span class="v5-st v5-st-err" role="img" aria-label="Needs attention"><svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5L1.8 20.5h20.4L12 2.5z"/><rect x="11" y="9" width="2" height="5.5" rx="1" fill="#0e0f12"/><circle cx="12" cy="17.2" r="1.2" fill="#0e0f12"/></svg></span>',
+  dependency: '<span class="v5-st v5-st-dep" role="img" aria-label="Waiting"><svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></span>',
+  idle: '<span class="v5-st" aria-hidden="true"><span class="v5-st-idle"></span></span>',
+};
+export const statusIconHtml = kind => ST_ICONS[kind] || ST_ICONS.idle;
+export const taskStatusIconHtml = t => statusIconHtml(t?.status === 'working' ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : t?.status === 'done' ? (isPanelTaskUnread(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
+export const agentStatusIconHtml = a => statusIconHtml(a?.hasError ? 'error' : (a?.waiting || 0) > 0 ? 'waiting' : (a?.working || 0) > 0 ? 'running' : (a?.unreadDone || 0) > 0 ? 'unreadDone' : (a?.done || 0) > 0 ? 'readDone' : 'idle');
+export function buildTaskFilterTabs({ total = 0, unread = 0, active = 0, waiting = 0 } = {}) {
+  if (!(total > 0)) return [];
+  const tabs = [['all', `All (${total})`], ...[['unread', 'Unread', unread], ['active', 'Active', active], ['waiting', 'Waiting', waiting]].filter(x => x[2] > 0).map(([id, lbl, n]) => [id, `${lbl} (${n})`])];
+  return tabs.length >= 2 ? tabs : [];
+}
+export const effectiveTaskFilter = (current, tabs = []) => (tabs || []).some(([id]) => id === current) ? current : 'all';

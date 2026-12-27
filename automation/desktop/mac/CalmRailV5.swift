@@ -131,22 +131,16 @@ enum CalmRailAgentTab: Equatable {
         return (ago.isEmpty ? countLbl : "\(countLbl), \(ago)", false, false)
     }
 
-    static func taskRowDotColor(for t: TaskItem) -> Color {
-        if t.status == "needs" { return t.effectiveNeedsIsError ? Ink.alert : Ink.honey }
-        if t.status == "working" { return Ink.muted }
-        if t.status == "done" { return IdeStore.isPanelTaskUnread(t) ? Ink.good : Ink.strong }
-        return Ink.strong
+    static func taskRowIsReadDone(_ t: TaskItem) -> Bool { t.status == "done" && !IdeStore.isPanelTaskUnread(t) }
+    static func agentStatusGlyph(for ag: CalmRailAgentSession) -> TaskStatusGlyph {
+        ag.hasError ? .error : (ag.waitingCount > 0 ? .waiting : (ag.workingCount > 0 ? .running : (ag.unreadDoneCount > 0 ? .unreadDone : (ag.doneCount > 0 ? .readDone : .idle))))
     }
-
-    static func taskRowIsReadDone(_ t: TaskItem) -> Bool {
-        t.status == "done" && !IdeStore.isPanelTaskUnread(t)
+    static func taskFilterTabs(total: Int, unread: Int = 0, active: Int = 0, waiting: Int = 0) -> [(id: String, label: String)] {
+        let tabs = [("all", "All (\(total))")] + [(unread, "unread", "Unread"), (active, "active", "Active"), (waiting, "waiting", "Waiting")].compactMap { $0.0 > 0 ? ($0.1, "\($0.2) (\($0.0))") : nil }
+        return total > 0 && tabs.count >= 2 ? tabs : []
     }
-
-    static func agentRowDotColor(for ag: CalmRailAgentSession) -> Color {
-        if ag.waitingCount > 0 { return ag.hasError ? Ink.alert : Ink.honey }
-        if ag.workingCount > 0 { return Ink.muted }
-        if ag.unreadDoneCount > 0 { return Ink.good }
-        return Ink.strong
+    static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {
+        tabs.contains(where: { $0.id == current }) ? current : "all"
     }
 
 }
@@ -327,6 +321,7 @@ struct CalmRailV5RootView: View {
         keepUnreadIds.remove(id)
         if markedReadVisitTaskId == id { markedReadVisitTaskId = nil }
         overlayTaskId = id
+        s.setActiveTaskDraft(id)
         s.inspectedSubagent = nil
         s.open(task: id)
         s.activeOutcomeTaskId = id
@@ -366,6 +361,7 @@ struct CalmRailV5RootView: View {
         }
         overlayTaskId = nil
         s.activeOutcomeTaskId = nil
+        if case .task(let tid) = route { s.setActiveTaskDraft(tid) } else { s.setActiveTaskDraft(nil) }
         if restoreSession && s.inspectedSubagent == nil {
             restoreUnderlyingSessionIfNeeded()
         }
@@ -425,7 +421,8 @@ struct CalmRailV5RootView: View {
                 mainCanvas.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if let composerTask = sessionComposerTask {
                     let assoc: TaskItem? = { if case .task = route { return composerTask }; return nil }()
-                    Composer(s: s, files: s.filesBinding(for: s.activeDraftKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: assoc)
+                    let composerFilesKey = assoc.map { IdeStore.taskDetailDraftKey(for: $0.id) } ?? s.activeDraftKey
+                    Composer(s: s, files: s.filesBinding(for: composerFilesKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: assoc)
                         .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
                 }
             }
@@ -519,10 +516,13 @@ struct CalmRailV5RootView: View {
             if case .task(let newId) = newRoute {
                 let same: Bool = { if case .task(let oid) = oldRoute { return oid == newId }; return false }()
                 if !same {
+                    s.setActiveTaskDraft(newId)
                     keepUnreadIds.remove(newId)
                     s.fetchTaskOutcome(newId)
                     markOpenedTaskReadIfNeeded(newId)
                 }
+            } else if overlayTaskId == nil {
+                s.setActiveTaskDraft(nil)
             }
         }
         .onChange(of: s.tasks.count) { _, _ in
@@ -873,10 +873,11 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor().help(helpText ?? title)
     }
 
-    func zeroSubtitleRow(dot: Color? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
+    func zeroSubtitleRow(dot: Color? = nil, statusIcon: TaskStatusGlyph? = nil, title: String, right: String, exception: Bool = false, alert: Bool = false, selected: Bool = false, dimmed: Bool = false, tap: @escaping () -> Void) -> some View {
         Button(action: tap) {
             HStack(spacing: 10) {
-                if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
+                if let statusIcon { TaskStatusIcon(statusIcon) }
+                else if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
                 Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(selected ? Ink.honey : (dimmed ? Ink.muted : Ink.text)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 if !right.isEmpty {
                     if exception {
@@ -987,15 +988,17 @@ struct CalmRailV5RootView: View {
         let builtAll = CalmRailModel.buildProjectAgents(all, projects: s.projects)
         let waitingAgents = builtAll.agents.filter { $0.waitingCount > 0 }
         let activeAgents = builtAll.agents.filter { $0.activeCount > 0 }
-        let doneAgents = builtAll.agents.filter { $0.activeCount == 0 && $0.waitingCount == 0 && $0.doneCount > 0 }
-        let baseAgents = projFilter == "waiting" ? waitingAgents : (projFilter == "active" ? activeAgents : (projFilter == "done" ? doneAgents : builtAll.agents))
+        let unreadAgents = builtAll.agents.filter { $0.unreadDoneCount > 0 }
+        let projTabs = CalmRailModel.taskFilterTabs(total: builtAll.agents.count, unread: unreadAgents.count, active: activeAgents.count, waiting: waitingAgents.count)
+        let effProjFilter = CalmRailModel.effectiveTaskFilter(current: projFilter, tabs: projTabs)
+        let baseAgents = effProjFilter == "waiting" ? waitingAgents : (effProjFilter == "active" ? activeAgents : (effProjFilter == "unread" ? unreadAgents : builtAll.agents))
         let q = projQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shownAgents = q.isEmpty ? baseAgents : baseAgents.filter { ag in
             ag.title.lowercased().contains(q) || ag.harness.lowercased().contains(q)
                 || ag.tasks.contains { "\($0.title) \($0.displayTitle) #\($0.id)".lowercased().contains(q) }
         }
         let filteredOwner = builtAll.ownerTasks.filter { ot in
-            let matchesFilter = projFilter == "all" || (projFilter == "done" ? ot.status == "done" : (projFilter == "waiting" ? ot.status == "needs" : ot.status != "done"))
+            let matchesFilter = effProjFilter == "all" || (effProjFilter == "unread" ? (ot.status == "done" && IdeStore.isPanelTaskUnread(ot)) : (effProjFilter == "waiting" ? ot.status == "needs" : ot.status != "done"))
             let matchesQ = q.isEmpty || "\(ot.title) #\(ot.id)".lowercased().contains(q)
             return matchesFilter && matchesQ
         }
@@ -1007,13 +1010,17 @@ struct CalmRailV5RootView: View {
                 Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                 Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                 Spacer(minLength: 8)
-                HStack(spacing: 4) {
-                    filterPill("Active (\(activeAgents.count))", active: projFilter == "active") { projFilter = "active" }
-                    filterPill("Waiting (\(waitingAgents.count))", active: projFilter == "waiting") { projFilter = "waiting" }
-                    filterPill("Completed (\(doneAgents.count))", active: projFilter == "done") { projFilter = "done" }
-                    filterPill("All (\(builtAll.agents.count))", active: projFilter == "all") { projFilter = "all" }
+                if !projTabs.isEmpty {
+                    HStack(spacing: 2) {
+                        ForEach(projTabs, id: \.id) { tab in
+                            quietFilterTab(tab.label, active: effProjFilter == tab.id) { projFilter = tab.id }
+                        }
+                    }
                 }
             }.padding(.horizontal, 24).frame(height: 48)
+            .onChange(of: projTabs.map(\.id)) { _, ids in
+                if projFilter != "all" && !ids.contains(projFilter) { projFilter = "all" }
+            }
             Hair()
             centeredCanvas {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -1039,7 +1046,7 @@ struct CalmRailV5RootView: View {
                                     if idx > 0 { Hair() }
                                     let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
                                     zeroSubtitleRow(
-                                        dot: CalmRailModel.agentRowDotColor(for: ag),
+                                        statusIcon: CalmRailModel.agentStatusGlyph(for: ag),
                                         title: ag.title,
                                         right: rm.text,
                                         exception: rm.isException,
@@ -1060,7 +1067,7 @@ struct CalmRailV5RootView: View {
                                 ForEach(Array(filteredOwner.enumerated()), id: \.element.id) { idx, ot in
                                     if idx > 0 { Hair() }
                                     let m = CalmRailModel.rowMeta(for: ot, now: s.now)
-                                    zeroSubtitleRow(dot: CalmRailModel.taskRowDotColor(for: ot), title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert, dimmed: CalmRailModel.taskRowIsReadDone(ot)) { openTask(ot.id) }
+                                    zeroSubtitleRow(statusIcon: TaskStatusIcon(task: ot).kind, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert, dimmed: CalmRailModel.taskRowIsReadDone(ot)) { openTask(ot.id) }
                                 }
                             }
                         }
@@ -1113,8 +1120,9 @@ struct CalmRailV5RootView: View {
         let unreadDoneTasks = doneTasks.filter { IdeStore.isPanelTaskUnread($0) }
         let unreadDoneCount = max(unreadDoneTasks.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
         let isTransferringThis = item != nil && transferringId == item?.id
-        let showFilterPills = sessTasks.count > 8 || !unreadDoneTasks.isEmpty
-        let visibleTasks = !showFilterPills ? sessTasks : (agentTaskFilter == "unread" ? unreadDoneTasks : (agentTaskFilter == "waiting" ? waitingTasks : (agentTaskFilter == "active" ? activeTasks : (agentTaskFilter == "done" ? doneTasks : sessTasks))))
+        let filterTabs = CalmRailModel.taskFilterTabs(total: sessTasks.count, unread: unreadDoneTasks.count, active: activeTasks.count, waiting: waitingTasks.count)
+        let effTaskFilter = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
+        let visibleTasks = filterTabs.isEmpty || effTaskFilter == "all" ? sessTasks : (effTaskFilter == "unread" ? unreadDoneTasks : (effTaskFilter == "waiting" ? waitingTasks : activeTasks))
         let openOwners = ownerTasks.filter { $0.status != "done" }
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1216,19 +1224,18 @@ struct CalmRailV5RootView: View {
                                     }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
                                 }
                                 Spacer()
-                                if showFilterPills {
-                                    HStack(spacing: 4) {
-                                        filterPill("All (\(sessTasks.count))", active: agentTaskFilter == "all") { agentTaskFilter = "all" }
-                                        if !unreadDoneTasks.isEmpty {
-                                            filterPill("Unread (\(unreadDoneTasks.count))", active: agentTaskFilter == "unread") { agentTaskFilter = "unread" }
+                                if !filterTabs.isEmpty {
+                                    HStack(spacing: 2) {
+                                        ForEach(filterTabs, id: \.id) { tab in
+                                            quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id }
                                         }
-                                        filterPill("Active (\(activeTasks.count))", active: agentTaskFilter == "active") { agentTaskFilter = "active" }
-                                        filterPill("Waiting (\(waitingTasks.count))", active: agentTaskFilter == "waiting") { agentTaskFilter = "waiting" }
-                                        filterPill("Done (\(doneTasks.count))", active: agentTaskFilter == "done") { agentTaskFilter = "done" }
                                     }
                                 } else {
                                     Text("\(sessTasks.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                                 }
+                            }
+                            .onChange(of: filterTabs.map(\.id)) { _, ids in
+                                if agentTaskFilter != "all" && !ids.contains(agentTaskFilter) { agentTaskFilter = "all" }
                             }
                             let shownTasks = Array(visibleTasks.prefix(taskVisibleLimit))
                             LazyCard {
@@ -1263,7 +1270,7 @@ struct CalmRailV5RootView: View {
                                     if idx > 0 { Hair() }
                                     let m = CalmRailModel.rowMeta(for: st, now: s.now)
                                     zeroSubtitleRow(
-                                        dot: CalmRailModel.taskRowDotColor(for: st),
+                                        statusIcon: TaskStatusIcon(task: st).kind,
                                         title: m.title,
                                         right: m.rightText,
                                         exception: m.isException,

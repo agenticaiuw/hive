@@ -26,7 +26,7 @@ extension CalmRailV5RootView {
                         ForEach(Array(waiting.enumerated()), id: \.element.id) { idx, t in
                             if idx > 0 { Hair() }
                             let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
-                            zeroSubtitleRow(dot: m.isAlert ? Ink.alert : Ink.honey, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
+                            zeroSubtitleRow(statusIcon: TaskStatusIcon(task: t).kind, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
                         }
                     }
                 }

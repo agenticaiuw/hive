@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController } from './panels.js';
-import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskRowDotClass, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
 import { formatPickedElementChip, formatPickedElementPrompt, sortProjectFiles, buildProjectFileTree, createRightPanelController, normalizeProjectLinks } from './calm-rail-v5-right-panel.js';
 
@@ -166,8 +166,11 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.ok(pExt.includes('1 agent, 3 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && pExt.includes('Owner tasks') && pExt.includes('Approve budget') && !pExt.includes('·'));
   assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('Transfer to Hive') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('Running in Cloud') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('·') && aExt.includes('Running locally'));
-  assert.deepEqual([taskRowDotClass(state.tasks[4]), taskRowDotClass(state.tasks[5]), taskRowDotClass(state.tasks[0]), taskRowDotClass({ status: 'needs', needs_is_error: true })], ['v5-dot good', 'v5-dot', 'v5-dot cobalt', 'v5-dot alert']);
-  assert.ok(aNat.includes('class="v5-srow" data-v5-task="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-dot good">') && aNat.includes('class="v5-srow is-read" data-v5-task="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-dot">'));
+  assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
+  assert.ok(aNat.includes('class="v5-srow" data-v5-task="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
+  assert.deepEqual(buildTaskFilterTabs({ total: 5, unread: 1, active: 1, waiting: 0 }), [['all', 'All (5)'], ['unread', 'Unread (1)'], ['active', 'Active (1)']]);
+  assert.deepEqual(buildTaskFilterTabs({ total: 4, unread: 0, active: 0, waiting: 0 }), []);
+  assert.equal(effectiveTaskFilter('unread', buildTaskFilterTabs({ total: 4, unread: 0, active: 0, waiting: 0 })), 'all');
   assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
   assert.ok(taskDoneHtml.includes('id="v5-session-composer"') && !taskDoneHtml.includes('id="v5-task-reply"') && !taskDoneHtml.includes('id="v5-decision-reply"') && !taskDoneHtml.includes('data-v5-sesstasks'));
   assert.ok(!taskOwnerHtml.includes('id="v5-session-composer"'));
@@ -1022,10 +1025,13 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
     assert.equal(countRows(), 145);
     assert.ok(!htmlNow.includes('data-v5-more-tasks="1"'));
 
-    // Switching task filter resets limit back to 60 (140 done tasks -> 60 shown + Show 80 more)
-    await clickAttr({ v5Atfilt: 'done' });
+    // Zero-count Waiting and redundant Done pills are omitted; switching task filter resets limit back to 60
+    assert.ok(!htmlNow.includes('data-v5-atfilt="done"') && !htmlNow.includes('data-v5-atfilt="waiting"'), 'filter bar must omit Done and 0-count Waiting tabs');
+    await clickAttr({ v5Atfilt: 'active' });
+    assert.equal(countRows(), 5);
+    await clickAttr({ v5Atfilt: 'all' });
     assert.equal(countRows(), 60);
-    assert.ok(htmlNow.includes('Show 80 more'));
+    assert.ok(htmlNow.includes('Show 85 more'));
 
     // Navigating to another project and back resets limit to 60
     ctl.openProject('capped-read');
@@ -1157,8 +1163,23 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
 
     ctl.openProject('hive');
     assert.ok(htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Mark all read'));
-    assert.ok(htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('Unread (2)'), 'project view with unread done tasks must expose Unread (N) filter pill');
-    assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-dot good">'));
+    assert.ok(htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('Unread (2)'), 'project view with unread done tasks must expose Unread (N) filter tab');
+    assert.ok(!htmlNow.includes('data-v5-atfilt="done"') && !htmlNow.includes('Waiting (0)'), 'filter bar must omit Done and 0-count Waiting tabs');
+    assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-st v5-st-unread"'));
+    // #3855 Task overlay composer draft must stay strictly isolated from main project page composer
+    for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Main project draft' } });
+    await clickAttr({ v5Task: '502' });
+    assert.ok(!htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('Main project draft'), 'opening task overlay must NOT copy project page draft into task textbox');
+    for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Task 502 reply draft' } });
+    await clickAttr({ v5CloseTaskOverlay: 'btn' });
+    assert.ok(htmlNow.includes('value="Main project draft"') && !htmlNow.includes('value="Task 502 reply draft"'), 'closing task overlay must preserve project page draft without leaking task draft');
+    await clickAttr({ v5Task: '502' });
+    assert.ok(htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('value="Task 502 reply draft"'), 'reopening task overlay must restore its own per-task draft');
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-session-composer', querySelector: () => ({ value: 'Task 502 reply draft' }) } });
+    }
+    await clickAttr({ v5CloseTaskOverlay: 'btn' });
+    assert.ok(htmlNow.includes('value="Main project draft"'), 'sending from task overlay must NOT clear the main project page draft');
     await clickAttr({ v5Atfilt: 'unread' });
     assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'Unread filter must isolate only unread done tasks');
     await clickAttr({ v5Atfilt: 'all' });

@@ -5,6 +5,7 @@ import SwiftUI
 // Draft persistence, alias-key clearing, and local-subagent/session hydration helpers.
 @MainActor
 extension IdeStore {
+    nonisolated static func taskDetailDraftKey(for taskId: Int) -> String { "task:\(taskId)" }
     func draftKey(for taskId: Int) -> String {
         if let t = allTasks.first(where: { $0.id == taskId }) ?? (loadedTask?.id == taskId ? loadedTask : nil) {
             if t.agentRole == "external" && !t.agentName.isEmpty { return String("session:x:\(t.agentName)".prefix(96)) }
@@ -15,6 +16,7 @@ extension IdeStore {
     func draftAliasKeys(for key: String, taskId: Int? = nil) -> [String] {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return [] }
+        if k.hasPrefix("task:") { return [k] }
         var out: [String] = []
         var seen = Set<String>()
         func add(_ s: String) {
@@ -108,9 +110,30 @@ extension IdeStore {
         }
     }
     var activeDraftKey: String {
+        if let tid = activeTaskDraftId, tid > 0 { return Self.taskDetailDraftKey(for: tid) }
         if let id = selectedChat { return draftKey(for: id) }
         if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
         return "chat:new"
+    }
+    func setActiveTaskDraft(_ taskId: Int?) {
+        let next: Int? = (taskId ?? 0) > 0 ? taskId : nil
+        if activeTaskDraftId != next { activeTaskDraftId = next }
+    }
+    func draftBinding(for key: String) -> Binding<String> {
+        Binding(
+            get: { self.draft(for: key) },
+            set: { next in
+                guard self.draft(for: key) != next else { return }
+                self.saveDraft(key, next)
+                if key.hasPrefix("task:") { self.objectWillChange.send() }
+            }
+        )
+    }
+    func appendDictatedText(_ words: String, forKey key: String? = nil) {
+        let targetKey = (key?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? activeDraftKey
+        if !targetKey.hasPrefix("task:") && targetKey == activeDraftKey { VoiceEngine.append(words, to: &input); return }
+        var cur = draft(for: targetKey); VoiceEngine.append(words, to: &cur); saveDraft(targetKey, cur)
+        if targetKey.hasPrefix("task:") { objectWillChange.send() }
     }
     func draft(for key: String) -> String { uiDrafts[key] ?? "" }
     func files(for key: String) -> [URL] { draftFiles[key] ?? [] }

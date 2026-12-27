@@ -527,9 +527,9 @@ extension IdeStore {
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil) async -> Bool {
         let uiChat = selectedChat, tid = targetTaskId ?? selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = tid == nil && (direct || !folder.isEmpty)
-        let draftKey = tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)")
+        let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
         let clientMsgId = UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var previewParts = trimmed.isEmpty ? [] : [trimmed]

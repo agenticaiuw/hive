@@ -876,7 +876,11 @@ struct Composer: View {
         guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
         return opt
     }
-    private var blank: Bool { s.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
+    private var isTaskDraft: Bool { associatedTask.map { $0.id > 0 && !$0.isOwnerTask } ?? false }
+    private var draftKey: String { isTaskDraft ? IdeStore.taskDetailDraftKey(for: associatedTask!.id) : s.activeDraftKey }
+    private var currentText: String { isTaskDraft ? s.draft(for: draftKey) : s.input }
+    private var textBinding: Binding<String> { isTaskDraft ? s.draftBinding(for: draftKey) : $s.input }
+    private var blank: Bool { currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
     private var prompt: String {
         if let decision {
             if choice != nil { return "Add optional details or send your choice…" }
@@ -975,7 +979,7 @@ struct Composer: View {
         return (out, ids, task.id)
     }
     @discardableResult private func send(_ overrideText: String? = nil, queue: Bool = false) -> Bool {
-        let raw = overrideText ?? editorRef.view?.encodedText ?? s.input, batch = files, parsed = Self.extractInlineAttachments(raw), parsedFuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = associatedTask?.id ?? s.selectedChat, dk = s.activeDraftKey
+        let raw = overrideText ?? editorRef.view?.encodedText ?? currentText, batch = files, parsed = Self.extractInlineAttachments(raw), parsedFuIds = Self.extractFollowUpIds(raw), option = choice, activeDec = decision, target = associatedTask?.id ?? s.selectedChat, dk = draftKey
         let uploadFiles = batch + parsed.files.filter { !batch.contains($0) }
         var composed = parsed.text
         if let dir = parsed.folder, !dir.isEmpty {
@@ -991,12 +995,14 @@ struct Composer: View {
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let prevAnswered = s.answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
         if let submittedKey { s.answeredClarifyKey = submittedKey }
-        s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
+        if !isTaskDraft {
+            s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
+        }
         if overrideText == nil { editorRef.view?.clearLiveText() }
         s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
         sentPulse = true
         Task {
-            let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId)
+            let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }
@@ -1180,7 +1186,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: $s.input, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)
@@ -1205,7 +1211,9 @@ struct Composer: View {
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
         .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.top, 8).padding(.bottom, 16).frame(maxWidth: .infinity)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = editorRef.view?.hasVisualText ?? !s.input.isEmpty }
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
+        .onChange(of: draftKey) { _, _ in imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
+        .onDisappear { if isTaskDraft, let live = editorRef.view?.encodedText { s.saveDraft(draftKey, live) } }
         .onChange(of: focusedTask?.id) { _, _ in s.selectedClarifyOption = nil; expandDecisionOverCanvas = false }
         .onChange(of: focusedTask?.status) { _, st in if st != "needs" { s.answeredClarifyKey = nil } }
         .onChange(of: focusedTask?.decisionPrompt) { _, _ in s.selectedClarifyOption = nil }

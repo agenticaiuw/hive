@@ -781,9 +781,7 @@ final class VoiceEngine: ObservableObject {
         let destDraftKey = composerDraftKey; composerDraftKey = nil
         switch destination {
         case .composer:
-            let store = IdeStore.shared
-            if let k = destDraftKey, k != store.activeDraftKey { var cur = store.draft(for: k); Self.append(words, to: &cur); store.saveDraft(k, cur) }
-            else { Self.append(words, to: &store.input) }
+            IdeStore.shared.appendDictatedText(words, forKey: destDraftKey)
         case .idea: Self.append(words, to: &IdeStore.shared.idea)
         case .quickBar: Self.append(words, to: &QuickBar.shared.text); resetToIdle(); if submitQB { QuickBar.shared.send() }; return
         case .superwhisper: deliver(words); return

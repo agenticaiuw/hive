@@ -9,7 +9,7 @@ enum Ink {
     static let bg = Color(hex: 0x0E0F12), side = Color(hex: 0x121418), card = Color(hex: 0x15171C), hover = Color(hex: 0x1D2027), on = Color(hex: 0x262A34)
     static let text = Color(hex: 0xF3F4F6), muted = Color(hex: 0x9CA3AF), faint = Color(hex: 0x6B7280), line = Color(hex: 0x23262F), strong = Color(hex: 0x353A47)
     static let honey = Color(hex: 0x5B9BF8), onHoney = Color(hex: 0x07101E), honeyBg = Color(hex: 0x132036), link = Color(hex: 0x8AB8FF)
-    static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B)
+    static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B), warn = Color(hex: 0xEAB354)
     // Shared 4-step Inter type scale (matches product-design/tokens.json): 12 / 13.5 / 15 / 19.
     static let metaFont = inter(12), bodyFont = inter(13.5), subheadFont = inter(15, .semibold), titleFont = inter(19, .semibold)
     static func metaFont(_ weight: Font.Weight = .regular) -> Font { inter(12, weight) }
@@ -35,53 +35,68 @@ struct Logo: View {
 struct Hair: View { var body: some View { Rectangle().fill(Ink.line).frame(height: 1) } }
 
 struct Spinner: View {
-    var body: some View { NativeSpinner().frame(width: 11, height: 11) }
+    var accent = false
+    var body: some View { NativeSpinner(accent: accent).frame(width: 12, height: 12) }
 }
 
 private final class LayerSpinnerView: NSView {
-    private let ring = CAShapeLayer()
-    override init(frame: NSRect) {
+    private let ring = CAShapeLayer(), track = CAShapeLayer()
+    init(frame: NSRect, accent: Bool = false) {
         super.init(frame: frame)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .never
-        setAccessibilityElement(false)
-        let size: CGFloat = 11, inset: CGFloat = 1.5
-        ring.frame = CGRect(x: 0, y: 0, width: size, height: size)
-        ring.path = CGPath(ellipseIn: CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2), transform: nil)
-        ring.fillColor = nil
-        ring.strokeColor = NSColor(srgbRed: 156.0 / 255.0, green: 163.0 / 255.0, blue: 175.0 / 255.0, alpha: 0.85).cgColor
-        ring.lineWidth = 1.5
-        ring.lineCap = .round
-        ring.strokeStart = 0
-        ring.strokeEnd = 0.72
-        ring.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
-        layer?.addSublayer(ring)
-        ensureSpinning()
+        wantsLayer = true; layerContentsRedrawPolicy = .never; setAccessibilityElement(false)
+        let size: CGFloat = 12, inset: CGFloat = 1.5, scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        let path = CGPath(ellipseIn: CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2), transform: nil)
+        for sub in [track, ring] { sub.frame = CGRect(x: 0, y: 0, width: size, height: size); sub.path = path; sub.fillColor = nil; sub.lineWidth = 1.6; sub.contentsScale = scale; layer?.addSublayer(sub) }
+        ring.lineCap = .round; ring.strokeStart = 0; ring.strokeEnd = 0.65
+        setAccent(accent); ensureSpinning()
     }
     required init?(coder: NSCoder) { nil }
+    func setAccent(_ accent: Bool) {
+        let base = accent ? NSColor(srgbRed: 91/255, green: 155/255, blue: 248/255, alpha: 1) : NSColor(srgbRed: 156/255, green: 163/255, blue: 175/255, alpha: 1)
+        track.strokeColor = base.withAlphaComponent(accent ? 0.24 : 0.22).cgColor
+        ring.strokeColor = base.withAlphaComponent(accent ? 0.98 : 0.85).cgColor
+    }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let scale = window?.backingScaleFactor { ring.contentsScale = scale }
+        if let scale = window?.backingScaleFactor { ring.contentsScale = scale; track.contentsScale = scale }
         if window != nil { ensureSpinning() }
     }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     private func ensureSpinning() {
         guard ring.animation(forKey: "spin") == nil else { return }
         let anim = CABasicAnimation(keyPath: "transform.rotation.z")
-        anim.fromValue = 0.0
-        anim.toValue = -Double.pi * 2.0
-        anim.duration = 0.85
-        anim.repeatCount = .infinity
-        anim.isRemovedOnCompletion = false
+        anim.fromValue = 0.0; anim.toValue = -Double.pi * 2.0; anim.duration = 0.85; anim.repeatCount = .infinity; anim.isRemovedOnCompletion = false
         ring.add(anim, forKey: "spin")
     }
 }
 
 private struct NativeSpinner: NSViewRepresentable {
-    func makeNSView(context: Context) -> LayerSpinnerView {
-        LayerSpinnerView(frame: NSRect(x: 0, y: 0, width: 11, height: 11))
+    var accent = false
+    func makeNSView(context: Context) -> LayerSpinnerView { LayerSpinnerView(frame: NSRect(x: 0, y: 0, width: 12, height: 12), accent: accent) }
+    func updateNSView(_ view: LayerSpinnerView, context: Context) { view.setAccent(accent) }
+}
+
+enum TaskStatusGlyph: Equatable { case running, unreadDone, readDone, waiting, error, dependency, idle }
+
+struct TaskStatusIcon: View {
+    let kind: TaskStatusGlyph
+    init(_ kind: TaskStatusGlyph) { self.kind = kind }
+    init(task t: TaskItem) {
+        kind = t.status == "working" ? .running : (t.status == "needs" ? (t.effectiveNeedsIsError ? .error : .waiting) : (t.status == "done" ? (IdeStore.isPanelTaskUnread(t) ? .unreadDone : .readDone) : (t.status == "waiting_on" ? .dependency : .idle)))
     }
-    func updateNSView(_ view: LayerSpinnerView, context: Context) {}
+    var body: some View {
+        Group {
+            switch kind {
+            case .running: Spinner(accent: true).accessibilityLabel("Running")
+            case .unreadDone: Image(systemName: "checkmark.circle.fill").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.good).accessibilityLabel("Completed, unread")
+            case .readDone: Image(systemName: "checkmark").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Ink.faint.opacity(0.62)).accessibilityLabel("Completed")
+            case .waiting: Image(systemName: "exclamationmark.circle.fill").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Ink.warn).accessibilityLabel("Waiting on you")
+            case .error: Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Ink.alert).accessibilityLabel("Needs attention")
+            case .dependency: Image(systemName: "clock").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.faint).accessibilityLabel("Waiting")
+            case .idle: Circle().strokeBorder(Ink.strong, lineWidth: 1.4).frame(width: 7.5, height: 7.5).accessibilityHidden(true)
+            }
+        }.frame(width: 14, height: 14)
+    }
 }
 
 struct Tag: View {
@@ -199,6 +214,19 @@ func filterPill(_ title: String, count: Int = 0, active: Bool, action: @escaping
         .overlay(Capsule().strokeBorder(active ? Ink.strong : Ink.line))
         .contentShape(Capsule())
     }.buttonStyle(HandPlain())
+}
+
+// Whisper-quiet borderless segmented switcher for task/agent filters (zero pill outlines, constant font weight).
+func quietFilterTab(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Text(title)
+            .font(Ink.metaFont(.medium).monospacedDigit())
+            .foregroundStyle(active ? Ink.text : Ink.muted)
+            .lineLimit(1)
+            .padding(.horizontal, 9).frame(height: 24)
+            .background(active ? Ink.on.opacity(0.9) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(RoundedRectangle(cornerRadius: 6))
+    }.buttonStyle(HandPlain()).handCursor()
 }
 
 // A top-bar tab; `count` is one quiet grey number (never an alert color) for what is waiting on you.

@@ -91,6 +91,7 @@ final class IdeStore: ObservableObject {
     @Published var showIndexLife = false
     var uiDrafts: [String: String] = [:]
     var uiDraftTimestamps: [String: Int64] = [:]
+    @Published var activeTaskDraftId: Int? = nil
     var dirtyDraftKeys: Set<String> = []
     var knownServerDraftKeys: Set<String> = []
     var pendingViewState: [String: [String: Any]] = [:]
