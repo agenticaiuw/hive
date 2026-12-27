@@ -9,8 +9,8 @@ on:
     paths: [automation/browser/*.js, automation/browser/*.html, automation/browser/manifest.json, automation/browser/*.png, cloud/p2p.rs, automation/phone/ios/**, automation/phone/provision.rs, product-design/web/chat.js, product-design/icon.png, .github/workflows/phone.yml]
   workflow_dispatch:
     inputs:
-      udid: { description: "iPhone UDID (empty only rebuilds)", required: false }
-      name: { description: "Device name", required: false, default: iPhone }
+      udid: { description: "iPhone or iPad UDID (empty only rebuilds)", required: false }
+      name: { description: "Device name (ASCII letters, digits, spaces)", required: false, default: "iOS device" }
       upload_testflight: { description: "Upload App Store edition to TestFlight (requires Apple Distribution secrets)", type: boolean, default: false }
 permissions:
   contents: write

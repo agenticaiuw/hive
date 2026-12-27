@@ -67,6 +67,29 @@ fn main() {
     }
 }
 
+fn device_name(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\''))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = cleaned.chars().take(50).collect();
+    let trimmed = clipped.trim();
+    if trimmed.is_empty() { "iOS device".into() } else { trimmed.into() }
+}
+
+fn normalize_udid(raw: &str) -> Result<String, String> {
+    let u = raw.trim().to_ascii_uppercase();
+    if hive_phone::bootstrap::valid(&u) {
+        Ok(u)
+    } else {
+        Err("Invalid iOS device UDID format.".into())
+    }
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (out, ids) =
@@ -78,9 +101,11 @@ fn run() -> Result<(), String> {
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null);
-    let udid = ev["inputs"]["udid"].as_str().unwrap_or("").trim();
+    let raw_udid = ev["inputs"]["udid"].as_str().unwrap_or("").trim();
+    let udid = if raw_udid.is_empty() { String::new() } else { normalize_udid(raw_udid)? };
     if !udid.is_empty() {
-        let name = ev["inputs"]["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or("iPhone");
+        let name = device_name(ev["inputs"]["name"].as_str());
+        // ASC API groups both iPhone and iPad devices under platform "IOS" (there is no "IPADOS" enum).
         match asc.call(
             "POST",
             "devices",
@@ -90,14 +115,15 @@ fn run() -> Result<(), String> {
             Err((s, c)) => return Err(format!("Register failed ({s} {c})")),
         }
     }
+    // Returns both enabled iPhone and iPad devices in the team.
     let devices = asc.list("devices?filter[platform]=IOS&filter[status]=ENABLED&limit=200")?;
     let listed: Vec<String> =
         devices.iter().map(|d| hive_phone::listing(d["attributes"]["udid"].as_str().unwrap_or(""))).collect();
-    if !udid.is_empty() && !listed.contains(&hive_phone::listing(udid)) {
-        return Err("iPhone not registered; check UDID.".into());
+    if !udid.is_empty() && !listed.contains(&hive_phone::listing(&udid)) {
+        return Err("iOS device not registered or disabled in ASC; check UDID.".into());
     }
     if devices.is_empty() {
-        return Err("No iPhones registered.".into());
+        return Err("No iOS devices registered.".into());
     }
     let identity = env("HIVE_IOS_IDENTITY")?.to_ascii_uppercase();
     let cert = asc
@@ -142,7 +168,7 @@ fn run() -> Result<(), String> {
         std::fs::write(out.join(format!("{id}.entitlements")), xml).map_err(|e| e.to_string())?;
     }
     std::fs::write(out.join("devices.json"), json!(listed).to_string()).map_err(|e| e.to_string())?;
-    println!("Profiles for {} bundle ids, listing {} iPhones.", ids.len(), devices.len());
+    println!("Profiles for {} bundle ids, listing {} iOS devices.", ids.len(), devices.len());
     Ok(())
 }
 
@@ -165,5 +191,28 @@ mod tests {
     #[test]
     fn base64url_has_no_padding_or_url_characters() {
         assert_eq!(super::b64url(&[0xfb, 0xff]), "-_8");
+    }
+    #[test]
+    fn sanitizes_device_name_and_validates_udid() {
+        assert_eq!(super::device_name(Some("Owner's  iPad Pro")), "Owner's iPad Pro");
+        assert_eq!(super::device_name(Some("示例的iPad")), "iPad");
+        assert_eq!(super::device_name(Some("示例")), "iOS device");
+        assert_eq!(super::device_name(None), "iOS device");
+        assert_eq!(super::device_name(Some(&"a".repeat(80))).len(), 50);
+        assert_eq!(super::normalize_udid(" 00008110-001a2b3c00000000 ").unwrap(), "00008110-001A2B3C00000000");
+        assert!(super::normalize_udid("not-a-udid!").is_err());
+        assert!(super::normalize_udid("1234").is_err());
+    }
+    #[test]
+    fn ios_bundle_targets_both_iphone_and_ipad() {
+        let pbx = include_str!("ios/HivePhone.xcodeproj/project.pbxproj");
+        assert!(pbx.contains("TARGETED_DEVICE_FAMILY = \"1,2\";"), "project.pbxproj must target iPhone and iPad");
+        let build = include_str!("ios/build.sh");
+        assert!(!build.contains("<key>UIDeviceFamily</key><array><integer>1</integer></array>"), "appex plist must include iPad (2)");
+        assert!(!build.contains("\"UIDeviceFamily\": [1]"), "appstore Info.plist must include iPad (2)");
+        assert!(build.matches("<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>").count() >= 2);
+        assert!(build.contains("--target-device iphone --target-device ipad"));
+        assert!(build.contains("\"UISupportedInterfaceOrientations~ipad\""));
+        assert!(build.contains("ensure_universal \"$app\""));
     }
 }
