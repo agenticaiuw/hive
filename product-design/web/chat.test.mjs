@@ -1366,3 +1366,96 @@ test('#3795 Empty project right-click context menu renders actionable items, arc
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
   }
 });
+
+test('#3878/#3874 Empty project composer (named + general) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
+  const now = 1_767_400_000_000;
+  const projects = [
+    { slug: 'empty-app', name: 'Empty App', path: '/Users/you/empty-app', has_folder: true, unread_done_count: 0 },
+    { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, done_count: 8, unread_done_count: 7 },
+  ];
+  // 1. Empty named project (route === 'agent' && !agent && namedSlug) AND general/empty project (route === 'project') both render working start composer
+  const emptySt = { now, projects, tasks: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const derivedEmpty = deriveProjects(emptySt);
+  const emptyNamedHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'agent', projectSlug: 'empty-app' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(emptyNamedHtml.includes('id="v5-lead-start-composer"') && emptyNamedHtml.includes('id="v5-lead-start-inp"') && emptyNamedHtml.includes('data-v5-proj-slug="empty-app"') && emptyNamedHtml.includes('Message empty-app lead agent…'), 'empty named project must render start composer');
+  const generalProjHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'project', projectSlug: '' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(generalProjHtml.includes('id="v5-lead-start-composer"') && generalProjHtml.includes('id="v5-lead-start-inp"') && generalProjHtml.includes('data-v5-proj-slug=""') && generalProjHtml.includes('Start a new session in General…'), 'general/empty route === project must render start composer');
+
+  // 2. Home Ready to review auto-hides completely when no unread completed agent tasks exist (zero 0-count chrome)
+  const emptyHomeHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'home' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(!emptyHomeHtml.includes('Ready to review') && !emptyHomeHtml.includes('data-v5-mark-all-read="all"') && !emptyHomeHtml.includes('Active tasks') && !emptyHomeHtml.includes('Your tasks'));
+
+  // 3. Home Ready to review shows unread done agent tasks below Waiting on you, caps at 6 with Show all N, excludes read/owner/bg/subagent, and Mark all read clears all in 1 click
+  const reviewTasks = Array.from({ length: 7 }, (_, i) => ({
+    id: 8741 + i, agent_id: 10, project: i === 0 ? '' : 'hive', title: `Completed result ${i + 1}`,
+    status: 'done', updated: now - (i + 1) * 60_000, reviewed_at: 0,
+  }));
+  const st = {
+    now, projects: projects.map(p => ({ ...p })), approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    tasks: [
+      { id: 8700, agent_id: 10, project: 'hive', title: 'Approve rollout', status: 'needs', updated: now - 30_000 },
+      ...reviewTasks,
+      { id: 8790, agent_id: 10, project: 'hive', title: 'Already read task', status: 'done', updated: now - 20_000, reviewed_at: now - 10_000 },
+      { id: 8791, agent_id: 10, project: 'hive', title: 'Owner completed', assignee: 'owner', status: 'done', updated: now - 15_000, reviewed_at: 0 },
+      { id: 8792, agent_id: 10, project: 'hive', title: 'Index My Life (Incremental Sync)', status: 'done', updated: now - 10_000, reviewed_at: 0 },
+      { id: 8793, agent_id: 11, project: 'hive', parent_task_id: 8700, is_subagent: true, title: 'Subagent done', status: 'done', updated: now - 5_000, reviewed_at: 0 },
+    ],
+  };
+  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
+  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Ready to review') && homeHtml.indexOf('Waiting on you') < homeHtml.indexOf('Ready to review'), 'Ready to review must appear directly below Waiting on you');
+  assert.ok(homeHtml.includes('v5-st-unread') && homeHtml.includes('Completed result 1') && homeHtml.includes('General, 1m') && homeHtml.includes('hive, 2m') && !homeHtml.includes('·'), 'Ready to review rows must show green unread icon, clean title, and project + relative time without middle dot');
+  assert.ok(!homeHtml.includes('Completed result 7') && homeHtml.includes('data-v5-more-review="1"') && homeHtml.includes('Show all 7'), 'Ready to review must cap at 6 visible rows with Show all 7 progressive disclosure');
+  assert.ok(!homeHtml.includes('Already read task') && !homeHtml.includes('Owner completed') && !homeHtml.includes('Index My Life (Incremental Sync)') && !homeHtml.includes('Subagent done'));
+  assert.ok(!homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'));
+
+  // 4. Controller interactions: Show all 7 toggle, 1-click Mark all read on Home, and submitting from both empty named project and General project
+  const rootListeners = new Map(), apiCalls = [];
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body, method) => { apiCalls.push({ url, body, method }); return { ok: true, id: 9901, log: [], subagents: [] }; },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const clickAttr = async dataset => {
+      for (const fn of rootListeners.get('click') || []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('data-v5-') ? { dataset } : null) } });
+      }
+    };
+    await clickAttr({ v5MoreReview: '1' });
+    assert.ok(htmlNow.includes('Completed result 7') && htmlNow.includes('Show fewer'), 'Show all 7 must expand remaining Ready to review rows');
+    await clickAttr({ v5MarkAllRead: 'all' });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/mark-all-read' && Object.keys(c.body || {}).length === 0), 'Home Mark all read must post {} to /api/tasks/mark-all-read');
+    assert.ok(st.projects.every(p => p.unread_done_count === 0) && !htmlNow.includes('Ready to review'), 'Home Mark all read must immediately clear all unread done counts and auto-hide Ready to review');
+
+    // Empty named project composer submit sends project slug
+    ctl.openProject('empty-app');
+    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug="empty-app"'));
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: 'empty-app' }, querySelector: () => ({ value: 'Kick off empty-app' }) } });
+    }
+    assert.ok(apiCalls.some(c => c.url === '/api/sessions' && c.body?.project === 'empty-app' && c.body?.prompt === 'Kick off empty-app'));
+
+    // General project (route === 'project') composer submit works with empty slug
+    ctl.openProject('');
+    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug=""'));
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: '' }, querySelector: () => ({ value: 'Start general session' }) } });
+    }
+    const genCall = apiCalls.find(c => c.url === '/api/sessions' && c.body?.prompt === 'Start general session');
+    assert.ok(genCall && !genCall.body.project, 'General project composer must start a session without requiring a named project slug');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});

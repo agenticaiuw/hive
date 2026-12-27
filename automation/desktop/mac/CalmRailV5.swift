@@ -142,6 +142,31 @@ enum CalmRailAgentTab: Equatable {
     static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {
         tabs.contains(where: { $0.id == current }) ? current : "all"
     }
+    static let homeReadyToReviewCap = 6
+    static func homeReadyToReviewTasks(from allTasks: [TaskItem], projects: [ProjectItem]) -> [TaskItem] {
+        allTasks.filter {
+            $0.status == "done" && IdeStore.isPanelTaskUnread($0) && !$0.isSubagentTask
+                && !isSecondaryProjectSubagent($0, projects: projects) && !$0.isBackgroundService && !$0.isOwnerTask
+        }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+    }
+    static func homeReadyToReviewRightText(for t: TaskItem, now: Int64, projects: [ProjectItem]) -> String {
+        let proj = projectLabel(for: t.project, projects: projects)
+        let ago = t.updated > 0 ? IdeStore.ago(now, t.updated) : ""
+        return [proj, ago].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+    static func projectDraftKey(for slug: String) -> String {
+        let clean = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "chat:new" : "project:\(clean)"
+    }
+    static func emptyProjectComposerTarget(route: CalmRailRoute, overlayTaskId: Int?, allTasks: [TaskItem], projects: [ProjectItem]) -> (slug: String, label: String, folder: String, draftKey: String)? {
+        guard overlayTaskId == nil, case .project(let rawSlug) = route else { return nil }
+        let canon = canonicalProjectSlug(rawSlug, projects: projects)
+        guard isNamedProject(canon) else { return nil }
+        let lead = buildProjectLead(slug: canon, allTasks: allTasks, projects: projects)
+        guard lead.leadAgent?.representative == nil else { return nil }
+        let folder = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.path.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (canon, lead.label, folder, projectDraftKey(for: canon))
+    }
 
 }
 
@@ -193,6 +218,7 @@ struct CalmRailV5RootView: View {
     @State var showFullKB = false
     @State var addonsTab = 0
     @State var showQuietProj = false
+    @State var showAllReview = false
     @State var expandedKey: String? = nil
     @State var showSettingsModal = false
     @State var overlayTaskId: Int? = nil
@@ -239,6 +265,10 @@ struct CalmRailV5RootView: View {
             return item
         default: return nil
         }
+    }
+
+    var emptyProjectComposerTarget: (slug: String, label: String, folder: String, draftKey: String)? {
+        CalmRailModel.emptyProjectComposerTarget(route: route, overlayTaskId: overlayTaskId, allTasks: s.allTasks, projects: s.projects)
     }
 
     func markOpenedTaskReadIfNeeded(_ tid: Int) {
@@ -423,6 +453,10 @@ struct CalmRailV5RootView: View {
                     let assoc: TaskItem? = { if case .task = route { return composerTask }; return nil }()
                     let composerFilesKey = assoc.map { IdeStore.taskDetailDraftKey(for: $0.id) } ?? s.activeDraftKey
                     Composer(s: s, files: s.filesBinding(for: composerFilesKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: assoc)
+                        .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
+                } else if let target = emptyProjectComposerTarget {
+                    EmptyProjectComposer(s: s, slug: target.slug, label: target.label, folder: target.folder, draftKey: target.draftKey, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken)
+                        .id(target.draftKey)
                         .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
                 }
             }

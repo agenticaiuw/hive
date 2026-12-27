@@ -527,8 +527,38 @@ extension IdeStore {
         else { AntigravityBridge.markInboxDirty(agentName: agent) }
         return ok
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil) async -> Bool {
-        let uiChat = selectedChat, tid = targetTaskId ?? selectedChat, proj = selectedProject, cwd = activeCwd, folder = chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = tid == nil && (direct || !folder.isEmpty)
+    nonisolated static func newSessionRequestBody(
+        prompt: String,
+        project: String,
+        folder: String,
+        provider: String,
+        model: String,
+        effort: String,
+        mode: String,
+        onMac: Bool,
+        workspaceTransferred: Bool,
+        clientMsgId: String,
+        auditPlan: [String: Any]? = nil
+    ) -> [String: Any] {
+        var sb: [String: Any] = [
+            "prompt": prompt,
+            "folder": folder,
+            "project": project,
+            "provider": provider,
+            "model": model,
+            "effort": effort,
+            "node": "mac",
+            "edit_on_device": onMac,
+            "workspace_transferred": workspaceTransferred,
+            "nodes": onMac ? ["vm", "mac"] : ["vm"],
+            "client_msg_id": clientMsgId,
+        ]
+        if mode == "plan" { sb["mode"] = "plan" }
+        if let auditPlan { sb["audit_plan"] = auditPlan }
+        return sb
+    }
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false) async -> Bool {
+        let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, cwd = activeCwd, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || (tid == nil && (direct || !folder.isEmpty))
         let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
         let clientMsgId = UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -537,15 +567,16 @@ extension IdeStore {
         for url in files { previewParts.append("Attachment: \(url.path)") }
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
-        let sendFingerprint = "api:\(tid ?? -999)|\(folder)|\(queue)|\(option?.label ?? "")|\(previewText)"
+        let sendFingerprint = "api:\(tid ?? -999)|\(proj)|\(folder)|\(queue)|\(option?.label ?? "")|\(previewText)"
         guard RecentSendDedup.begin(sendFingerprint) else { return true }
-        if (!vmConnected || local != nil), !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
-           let exe = localExecutable(local?.provider ?? prov) {
+        if (!vmConnected || (!forceNewSession && local != nil)), !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
+           let exe = localExecutable((forceNewSession ? nil : local?.provider) ?? prov) {
+            if forceNewSession { selectedChat = nil; selectedProject = proj }
             let localOk = runLocal(exe, previewText, folder: folder)
             RecentSendDedup.finish(sendFingerprint, ok: localOk)
             return localOk
         }
-        if local != nil { RecentSendDedup.finish(sendFingerprint, ok: false); flash("Local CLI or folder unavailable."); return false }
+        if !forceNewSession && local != nil { RecentSendDedup.finish(sendFingerprint, ok: false); flash("Local CLI or folder unavailable."); return false }
         let transferredPath = transferredWorkspaces[folder]
         let sessionFolder = transferredPath ?? folder
         let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
@@ -617,9 +648,8 @@ extension IdeStore {
                 }
                 if (ok as? [String: Any])?["queued"] as? Bool == true { flash("Queued for next turn") }
             } else if fresh {
-                var sb: [String: Any] = ["prompt": text, "folder": sessionFolder, "project": folder.isEmpty ? "" : proj, "provider": prov, "model": mod, "effort": reqEff, "node": "mac", "edit_on_device": onMac, "workspace_transferred": transferredPath != nil, "nodes": onMac ? ["vm", "mac"] : ["vm"], "client_msg_id": clientMsgId]
-                if m == "plan" { sb["mode"] = "plan" }
-                if let auditPlan { sb["audit_plan"] = auditPlan }
+                let reqProj = projectOverride != nil ? proj : (folder.isEmpty ? "" : proj)
+                let sb = Self.newSessionRequestBody(prompt: text, project: reqProj, folder: sessionFolder, provider: prov, model: mod, effort: reqEff, mode: m, onMac: onMac, workspaceTransferred: transferredPath != nil, clientMsgId: clientMsgId, auditPlan: auditPlan)
                 ok = await api("POST", "/api/sessions", body: sb, timeout: 30, idempotent: true)
             } else { ok = await api("POST", "/api/requests", body: ["text": text, "node": "mac", "client_msg_id": clientMsgId, "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30, idempotent: true) }
             if ok == nil {
@@ -629,7 +659,11 @@ extension IdeStore {
             } else if fresh {
                 clearDraftNow(draftKey)
                 pendingMessages.removeAll { $0.id == pid }
-                if selectedChat == nil, chatFolder == folder, let id = (ok as? [String: Any])?["id"] as? Int { open(task: id) }
+                let createdId = (ok as? [String: Any])?["id"] as? Int ?? ((ok as? [String: Any])?["id"] as? NSNumber)?.intValue
+                if let id = createdId, id > 0, (forceNewSession || (selectedChat == nil && chatFolder == folder)) {
+                    open(task: id)
+                    if forceNewSession { activeOutcomeTaskId = nil; sessionTab = .tasks }
+                }
             } else {
                 clearDraftNow(draftKey)
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
@@ -1359,6 +1393,10 @@ extension IdeStore {
                 if aid <= 0 || projects[i].leadAgentId == aid {
                     projects[i].unreadDoneCount = 0
                 }
+            }
+        } else if aid <= 0 && idSet == nil {
+            for i in projects.indices {
+                projects[i].unreadDoneCount = 0
             }
         }
         guard syncSelection else { return }

@@ -39,51 +39,8 @@ pub fn lookup_session_at(path: &std::path::Path, client_name: &str, folder: &str
     if !f.is_empty() && !lf.is_empty() && f != lf { return None; }
     Some((sid.into(), format!("{h}:{sid}"), if lf.is_empty() { f } else { lf }))
 }
-pub(super) fn parse_agy_transcript_model(tail: &str) -> Option<(String, String)> {
-    for line in tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        if v["type"].as_str() != Some("PLANNER_RESPONSE") { continue; }
-        let Some(raw) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
-        let low = raw.to_ascii_lowercase();
-        for eff in ["xhigh", "high", "medium", "low", "max", "minimal", "none"] {
-            if let Some(n) = low.strip_suffix(&format!("-{eff}")).map(str::len).filter(|&n| n > 0) { return Some((raw[..n].into(), eff.into())); }
-        }
-        return Some((raw.into(), String::new()));
-    }
-    None
-}
-fn agy_transcript_path(home: &std::path::Path, session: &str) -> Option<std::path::PathBuf> {
-    let sid = session.trim();
-    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return None; }
-    [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"].into_iter().map(|d| home.join(d).join(sid).join(".system_generated/logs/transcript.jsonl")).find(|p| p.is_file())
-}
-fn read_agy_transcript_slice(home: &std::path::Path, session: &str, from_end: bool, cap: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(agy_transcript_path(home, session)?).ok()?;
-    let start = if from_end { f.metadata().ok()?.len().saturating_sub(cap) } else { 0 };
-    if start > 0 { f.seek(SeekFrom::Start(start)).ok()?; }
-    let mut buf = Vec::new(); f.take(cap).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-pub(super) fn detect_agy_subagent_origin(session: &str) -> Option<(String, String)> {
-    let head = read_agy_transcript_slice(&agy_home()?, session, false, 8_192)?;
-    head.lines().filter(|l| l.contains("sender=") && l.contains(" content=")).find_map(|line| {
-        let c = serde_json::from_str::<serde_json::Value>(line).ok()?["content"].as_str()?.to_string();
-        let sender = c.split("sender=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("").trim();
-        let body = c.split(" content=").nth(1).map(|r| r.split("</SYSTEM_MESSAGE>").next().unwrap_or(r).trim()).unwrap_or("");
-        (!sender.is_empty() || !body.is_empty()).then(|| (sender.into(), hive_protocol::short(body, 4000)))
-    })
-}
-pub(super) fn parse_latest_agy_reply(tail: &str) -> Option<(i64, String)> {
-    tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")).find_map(|line| {
-        let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
-        (v["type"].as_str() == Some("PLANNER_RESPONSE")).then(|| v["content"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|t| (v["step_index"].as_i64().unwrap_or(0), t.into()))).flatten()
-    })
-}
-fn agy_home() -> Option<std::path::PathBuf> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) }
-pub(super) fn detect_agy_model_effort(session: &str) -> Option<(String, String)> { detect_agy_model_effort_in(&agy_home()?, session) }
-fn detect_agy_model_effort_in(home: &std::path::Path, session: &str) -> Option<(String, String)> { read_agy_transcript_slice(home, session, true, 65_536).and_then(|t| parse_agy_transcript_model(&t)) }
-pub(super) fn detect_agy_latest_reply(session: &str) -> Option<(i64, String)> { read_agy_transcript_slice(&agy_home()?, session, true, 65_536).and_then(|t| parse_latest_agy_reply(&t)) }
+use hook_state::{agy_home, detect_agy_latest_reply, detect_agy_model_effort, detect_agy_subagent_origin};
+#[cfg(test)] use hook_state::{detect_agy_model_effort_in, parse_agy_transcript_model, parse_latest_agy_reply};
 pub(super) fn dirty_file_count(folder: &str) -> usize {
     if folder.is_empty() || !std::path::Path::new(folder).is_dir() { return 0; }
     std::process::Command::new("git").args(["-C", folder, "status", "--porcelain"]).output().ok()
@@ -503,7 +460,11 @@ pub mod hook {
         if agy { url.push_str("&provider=antigravity"); if let Some((m, e)) = detect_agy_model_effort(session) { url.push_str(&format!("&model={}", urlencode(&m))); if !e.is_empty() { url.push_str(&format!("&effort={}", urlencode(&e))); } } }
         url
     }
-    fn conflict_notice(r: &Value) -> Option<String> { (r["coordinator_conflict"] == true).then(|| format!("Single-coordinator lease: active runtime {} owns this Hive session right now — do NOT edit files, spawn subagents, or claim tasks; stand down immediately.", r["active_coordinator"].as_str().filter(|s| !s.is_empty()).unwrap_or("another runtime"))) }
+    use hook_state::{conflict_notice, extract_subagent_cid, extract_subagent_summary, sync_transfer_flag};
+    fn prompt_tracked_in_session(hive: Hive, session: &str, open_tasks: &[Value], prompt: &str) -> bool {
+        hook_state::prompt_tracked_in_tasks(prompt, open_tasks)
+            || (!session.is_empty() && hive("GET", &format!("/api/tasks?session={}", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).is_some_and(|all| hook_state::prompt_tracked_in_tasks(prompt, &all)))
+    }
     fn inbox_texts(r: &Value) -> Vec<String> { r["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(hook_state::materialize_remote_attachments)).collect() }
     fn stop_msg_reply(agy: bool, msgs: &[String]) -> Option<Value> { (!msgs.is_empty()).then(|| json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("New Hive message arrived — respond before stopping:\n{}", msgs.join("\n"))})) }
     fn sync_agy_reply_with(session: &str, seen: &mut SeenCache, hive: Hive, open_tasks: &Value, latest: Option<(i64, String)>) {
@@ -521,25 +482,6 @@ pub mod hook {
         if hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&body)).is_ok() { let _ = seen.key_repeated(&prefix, &val); }
     }
     fn first_str(objs: &[&Value], keys: &[&str]) -> String { objs.iter().flat_map(|o| keys.iter().filter_map(move |k| o[*k].as_str().map(str::trim).filter(|s| !s.is_empty()))).next().unwrap_or("").into() }
-    fn extract_subagent_cid(v: &Value, parent: &str) -> String {
-        const KEYS: &[&str] = &["conversationId", "conversation_id", "subagent_conversation_id", "agentId", "agent_id", "thread_id", "threadId"];
-        if let Some(id) = KEYS.iter().filter_map(|k| v[*k].as_str().map(str::trim)).find(|s| !s.is_empty() && *s != parent) { return id.into(); }
-        let from_txt = |t: &str| { let s = t.find('{')?; let e = t[s..].find('}')?; serde_json::from_str::<Value>(&t[s..=s + e]).ok().and_then(|o| KEYS.iter().filter_map(|k| o[*k].as_str().map(str::trim)).find(|x| !x.is_empty() && *x != parent).map(String::from)) };
-        if let Some(id) = v.as_str().and_then(from_txt) { return id; }
-        for k in ["text", "content", "output", "response", "message"] {
-            if let Some(id) = v[k].as_str().and_then(from_txt) { return id; }
-            if let Some(id) = v[k].as_array().and_then(|a| a.iter().map(|i| extract_subagent_cid(i, parent)).find(|s| !s.is_empty())) { return id; }
-        }
-        String::new()
-    }
-    fn extract_subagent_summary(v: &Value) -> String {
-        let clean = |raw: &str| { let t = raw.trim(); (!t.is_empty() && !t.starts_with('{') && !t.contains("Created the following subagent:")).then(|| hive_protocol::short(t, 2000)) };
-        if let Some(s) = v.as_str().and_then(clean) { return s; }
-        for k in ["summary", "message", "text", "output", "response", "content"] {
-            if let Some(s) = v[k].as_str().and_then(clean).or_else(|| v[k].as_array().and_then(|a| a.iter().find_map(|i| i["text"].as_str().and_then(clean)))) { return s; }
-        }
-        String::new()
-    }
     fn post_subagent(hive: Hive, state_path: &Path, session: &str, mut payload: Value) {
         if session.is_empty() { return; }
         let (id, cid) = (payload["id"].as_str().unwrap_or("").to_string(), payload["call_id"].as_str().unwrap_or("").to_string());
@@ -584,14 +526,15 @@ pub mod hook {
         true
     }
     fn check_stop_inbox(hive: Hive, session: &str, agy: bool, rt: (&str, bool, &str, bool), mark_idle: bool) -> Option<Option<Value>> {
-        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { if r["coordinator_conflict"] == true { return Some(None); } else if let Some(reply) = stop_msg_reply(agy, &inbox_texts(&r)) { return Some(Some(reply)); } }
-        mark_idle.then(|| hive("GET", &inbox_url(session, agy, rt, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)))).flatten().map(Some)
+        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { return Some(None); } else if let Some(reply) = stop_msg_reply(agy, &inbox_texts(&r)) { return Some(Some(reply)); } }
+        mark_idle.then(|| hive("GET", &inbox_url(session, agy, rt, "idle=1"), None).ok().and_then(|r| if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { None } else { stop_msg_reply(agy, &inbox_texts(&r)) })).flatten().map(Some)
     }
-    fn fetch_scope(hive: Hive, folder: &str, project: &str, session: &str, agy: bool, rt: (&str, bool, &str, bool)) -> (Value, Vec<Value>, Vec<Value>, bool, Option<String>) {
+    fn fetch_scope(hive: Hive, state: (&Path, &[&str]), scope: (&str, &str, &str), agy: bool, rt: (&str, bool, &str, bool)) -> (Value, Vec<Value>, Vec<Value>, bool, Option<String>) {
+        let ((state_path, sessions), (folder, project, session)) = (state, scope);
         let rules_res = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(folder), urlencode(project), crate::os::KIND), None);
         let (reachable, raw_rules, mut msgs, mut conflict) = (rules_res.is_ok(), rules_res.unwrap_or(Value::Null), Vec::new(), None);
         let mut tasks = if !session.is_empty() { hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default() } else { Vec::new() };
-        if !session.is_empty() { if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { conflict = conflict_notice(&r); msgs = r["messages"].as_array().cloned().unwrap_or_default(); if tasks.is_empty() { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); } } }
+        if !session.is_empty() { if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { sync_transfer_flag(state_path, sessions, &r); conflict = conflict_notice(&r); msgs = r["messages"].as_array().cloned().unwrap_or_default(); if tasks.is_empty() && !hook_state::inbox_ownership_transferred(&r) { tasks = r["tasks"].as_array().cloned().unwrap_or_default(); } } }
         (raw_rules, tasks, msgs, reachable, conflict)
     }
 
@@ -627,6 +570,7 @@ pub mod hook {
             if !delegated && seen.inbox_due(prompt_sid, if primary { 5 } else { 2 }) {
                 if agy {
                     if let Ok(r) = hive("GET", &inbox_url(session, true, rt_ctx, "peek=1"), None) {
+                        sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r);
                         if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(true, c)); }
                         let msgs = inbox_texts(&r);
                         if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
@@ -636,6 +580,7 @@ pub mod hook {
                         }
                     }
                 } else if let Ok(r) = hive("GET", &inbox_url(session, false, rt_ctx, ""), None) {
+                    sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r);
                     if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
                     for txt in inbox_texts(&r) { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
                 }
@@ -701,8 +646,9 @@ pub mod hook {
                 }
             }
             if !delegated && !can_run_before_add_tasks(e, &tname) {
-                if let Some(preview) = hook_state::pending_prompt(&state_path, prompt_sid) {
+                if let Some((preview, full)) = hook_state::pending_prompt_full(&state_path, prompt_sid) {
                     match hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None) {
+                        Ok(v) if prompt_tracked_in_session(hive, session, v.as_array().map(Vec::as_slice).unwrap_or(&[]), &full) => hook_state::mark_prompt_cleared(&state_path, prompt_sid, &full),
                         Ok(_) => return Some(deny_pretool(agy, format!("Hive task tracker: call `add_tasks(session=\"{session}\", folder=\"{folder}\")` FIRST to record the owner's latest prompt before running `{tname}` (untracked prompt: \"{preview}\")."))),
                         Err(_) => hook_state::mark_task_recorded(&state_path, prompt_sid, false),
                     }
@@ -774,7 +720,10 @@ pub mod hook {
                 return None;
             }
             if e["continuationActive"] == true || e["stop_hook_active"] == true || (!reason.is_empty() && reason != "NO_TOOL_CALL") || session.is_empty() { return None; }
-            if !primary && hive("GET", &inbox_url(session, agy, rt_ctx, "peek=1"), None).ok().is_some_and(|r| r["coordinator_conflict"] == true) { return None; }
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, "peek=1"), None) {
+                sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r);
+                if hook_state::inbox_must_stand_down(&r, primary) { hook_state::mark_task_recorded(&state_path, prompt_sid, false); hook_state::prune_prompts(&state_path, session); hook_state::clear_stop_blocks(&state_path, session); return None; }
+            }
             if let Err(reason) = super::preferences::check(&state_path, session) { return Some(json!({"decision":if agy { "continue" } else { "block" }, "reason":reason})); }
             let open_res = hive("GET", &format!("/api/tasks?session={}&open=1", urlencode(session)), None);
             let latest_reply = if agy { super::detect_agy_latest_reply(raw_sid).or_else(|| super::detect_agy_latest_reply(session)) } else {
@@ -790,7 +739,7 @@ pub mod hook {
                     }
                 }
             }
-            let pending_untracked = if open_res.is_ok() { hook_state::pending_prompt(&state_path, prompt_sid) } else { None };
+            let pending_untracked = open_res.is_ok().then(|| hook_state::pending_prompt_full(&state_path, prompt_sid)).flatten().and_then(|(preview, full)| if prompt_tracked_in_session(hive, session, open_slice, &full) { hook_state::mark_prompt_cleared(&state_path, prompt_sid, &full); None } else { Some(preview) });
             match hook_state::evaluate_stop_gate_for(&state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
                 hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if skip_checks { return check_stop_inbox(hive, session, agy, rt_ctx, mark_idle).flatten(); } }
@@ -820,13 +769,13 @@ pub mod hook {
                 hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             }
-            return hive("GET", &inbox_url(session, agy, rt_ctx, "idle=1"), None).ok().and_then(|r| stop_msg_reply(agy, &inbox_texts(&r)));
+            return hive("GET", &inbox_url(session, agy, rt_ctx, "idle=1"), None).ok().and_then(|r| { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); (!hook_state::inbox_must_stand_down(&r, primary)).then(|| stop_msg_reply(agy, &inbox_texts(&r))).flatten() });
         }
 
         if delegated && event != "SessionStart" { return None; }
         let (mut out, in_ws) = (String::new(), !folder.is_empty() || !project.is_empty());
         if event == "SessionStart" {
-            let (raw_rs, tasks, _, reachable, conflict) = fetch_scope(hive, &folder, &project, if delegated { "" } else { session }, agy, rt_ctx);
+            let (raw_rs, tasks, _, reachable, conflict) = fetch_scope(hive, (&state_path, &[session, raw_sid, prompt_sid]), (&folder, &project, if delegated { "" } else { session }), agy, rt_ctx);
             if !delegated { if let Some(c) = conflict { return emit(agy, out_event, &c); } }
             inject_rules(&mut out, &raw_rs, "session_start", &folder, "", true, reachable, hive, session, &mut seen);
             let c = super::read_set::format_contracts(&rs_path, &folder, 900);
@@ -850,7 +799,7 @@ pub mod hook {
         let (inv, prompt) = (e["invocationNum"].as_i64().unwrap_or(0), e["lastUserInput"].as_str().or(e["prompt"].as_str()).or(e["userPrompt"].as_str()).unwrap_or("").trim());
         if prompt.starts_with("<CONTEXT_SUMMARY>") {
             seen.clear_compacted(session);
-            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, &folder, &project, session, agy, rt_ctx);
+            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, (&state_path, &[session, raw_sid, prompt_sid]), (&folder, &project, session), agy, rt_ctx);
             if let Some(c) = conflict { return emit(agy, out_event, &c); }
             inject_rules(&mut out, &raw_rs, "after_compact", &folder, "", true, reachable, hive, session, &mut seen);
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
@@ -875,10 +824,10 @@ pub mod hook {
             }
         }
         // Codex reports bypassPermissions for the owner's full-access chats too.
-        let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !["<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message", "<SYSTEM_MESSAGE>"].iter().any(|t| prompt.starts_with(t));
+        let from_owner = !prompt.is_empty() && (harness == "codex" || e["permission_mode"] != "bypassPermissions") && !hook_state::is_system_only_prompt(prompt);
         if matches!(event, "UserPromptSubmit" | "PreInvocation") && from_owner && !seen.key_repeated(&format!("last_prompt:{prompt_sid}="), &format!("{:016x}", fnv1a(prompt))) {
-            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, &folder, &project, session, agy, rt_ctx);
-            if let Some(c) = conflict { seen.dirty = false; hook_state::mark_task_recorded(&state_path, prompt_sid, false); return emit(agy, out_event, &c); }
+            let (raw_rs, tasks, msgs, reachable, conflict) = fetch_scope(hive, (&state_path, &[session, raw_sid, prompt_sid]), (&folder, &project, session), agy, rt_ctx);
+            if let Some(c) = conflict { seen.dirty = false; hook_state::mark_task_recorded(&state_path, prompt_sid, false); hook_state::prune_prompts(&state_path, session); return emit(agy, out_event, &c); }
             if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             let need_full = session.is_empty() || !reachable || !seen.mark_once(&format!("rules:{session}"));
             inject_rules(&mut out, &raw_rs, if need_full { "after_compact" } else { "on_prompt" }, &folder, prompt, need_full, reachable, hive, session, &mut seen);
@@ -897,7 +846,7 @@ pub mod hook {
                 append_open_tasks(&mut out, &tasks);
                 if let Some(w) = hook_state::uncovered_working_warning(&state_path, session, &tasks, prompt) { out += &format!("{w}\n"); }
                 if in_ws || !tasks.is_empty() {
-                    if !prompt.trim().is_empty() && !hook_state::prompt_tracked_in_tasks(prompt, &tasks) { hook_state::set_pending_prompt(&state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(&state_path, prompt_sid, prompt); }
+                    if !prompt.trim().is_empty() && !prompt_tracked_in_session(hive, session, &tasks, prompt) { hook_state::set_pending_prompt(&state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(&state_path, prompt_sid, prompt); }
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
                     if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click` + vault `type_password`) rather than handing manual dashboard checklists to the owner. Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; publish `ui(action=\"task_view\")` only when visual comparison/artifact helps; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
                     else { out += &format!("Hive: log asks via `add_tasks{scope_arg}` before mutating (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
@@ -912,7 +861,7 @@ pub mod hook {
             return emit(agy, out_event, &out);
         }
         if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid, if primary { 5 } else { 2 })) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
         }
         emit(agy, out_event, &out)
     }
@@ -1492,6 +1441,36 @@ pub mod hook {
             let cont_hive = |_m: &str, p: &str, _b: Option<&Value>| { cont_calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox") { json!({"messages":[],"tasks":[]}) } else { json!([]) }) };
             let _ = handle_with_override(&json!({"hookEventName":"PreInvocation","conversationId":"cont-desk-4","workspacePaths":[&dir_s],"lastUserInput":"[Hive Seamless Continuation] Continuing Hive session \"desk-parent-1\".","invocationNum":0}), "antigravity", "PreInvocation", &cont_hive, Some(&seen_p), None);
             assert!(cont_calls.borrow().iter().any(|c| c.contains("session=desk-parent-1") && c.contains("runtime=cont-desk-4&primary=1&kind=desktop&continuation=1")) && hook_state::session_alias(&sp, "cont-desk-4").as_deref() == Some("desk-parent-1"));
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        #[test]
+        fn system_restart_wake_and_transferred_primary_stop_never_falsely_block() {
+            let dir = std::env::temp_dir().join(format!("hive-sys-tx-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+            let (dir_s, seen) = (dir.to_string_lossy().to_string(), dir.join("seen.json"));
+            let (state, done_p) = (seen.with_file_name("hook-state.json"), "Ship the sidebar animation polish and verify tests");
+            let hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/tasks?") && p.contains("open=1") { json!([]) } else if p.starts_with("/api/tasks?") { json!([{"id":56,"status":"done","title":"Sidebar animation polish","quote":done_p}]) } else if p.starts_with("/api/rules?") { json!([]) } else { json!({"messages":[],"tasks":[]}) });
+            let stop_ev = |cid: &str| json!({"hookEventName":"Stop","conversationId":cid,"workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false});
+            for notice in ["[Notice] All your background tasks have been stopped due to server restart", "[Notice] All your subagents and background tasks have been stopped due to server restart", "<SYSTEM_MESSAGE>\n[Notice] All your background tasks have been stopped due to server restart\n</SYSTEM_MESSAGE>"] {
+                assert!(handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"wake-1","workspacePaths":[&dir_s],"lastUserInput":notice,"invocationNum":12}), "antigravity", "PreInvocation", &hive, Some(&seen)).is_none());
+                assert!(hook_state::pending_prompt(&state, "wake-1").is_none() && hook_state::session_state(&state, "wake-1").0.is_empty() && handle_with_seen(&stop_ev("wake-1"), "antigravity", "Stop", &hive, Some(&seen)).is_none());
+            }
+            let _ = std::fs::remove_file(&seen);
+            let _ = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"wake-2","workspacePaths":[&dir_s],"lastUserInput":done_p,"invocationNum":58}), "antigravity", "PreInvocation", &hive, Some(&seen));
+            assert!(hook_state::pending_prompt(&state, "wake-2").is_none() && handle_with_seen(&stop_ev("wake-2"), "antigravity", "Stop", &hive, Some(&seen)).is_none());
+            hook_state::set_pending_prompt(&state, "wake-3", done_p);
+            assert!(handle_with_seen(&stop_ev("wake-3"), "antigravity", "Stop", &hive, Some(&seen)).is_none() && hook_state::pending_prompt(&state, "wake-3").is_none());
+            hook_state::set_pending_prompt(&state, "wake-4", done_p);
+            assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"wake-4","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"cargo test"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none() && hook_state::pending_prompt(&state, "wake-4").is_none());
+            let calls = std::cell::RefCell::new(Vec::<String>::new());
+            hook_state::record_prompt(&state, "demo-1", "Continue building demo app"); hook_state::set_pending_prompt(&state, "demo-1", "Continue building demo app");
+            let tx_hive = |_m: &str, p: &str, _: Option<&Value>| { calls.borrow_mut().push(p.to_string()); Ok(if p.starts_with("/api/inbox?") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"hive:worker","ownership_transferred":true}) } else if p.starts_with("/api/tasks?") { json!([{"id":901,"status":"working","title":"Hive worker active task"}]) } else { json!([]) }) };
+            assert!(handle_with_override(&stop_ev("demo-1"), "antigravity", "Stop", &tx_hive, Some(&seen), None).is_none() && hook_state::pending_prompt(&state, "demo-1").is_none() && hook_state::session_state(&state, "demo-1").0.is_empty() && hook_state::is_ownership_transferred(&state, "demo-1"));
+            assert!(calls.borrow().iter().any(|c| c.starts_with("/api/inbox?") && c.contains("peek=1") && c.contains("primary=1")) && !calls.borrow().iter().any(|c| c.starts_with("/api/tasks?") || c.contains("idle=1")));
+            hook_state::set_pending_prompt(&state, "demo-2", "Old ask");
+            let legacy_tx = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"hive:worker"}) } else { json!([{"id":902,"status":"open","title":"Worker task"}]) });
+            assert!(handle_with_override(&stop_ev("demo-2"), "antigravity", "Stop", &legacy_tx, Some(&seen), None).is_none() && hook_state::pending_prompt(&state, "demo-2").is_none() && hook_state::is_ownership_transferred(&state, "demo-2"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

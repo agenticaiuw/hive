@@ -20,7 +20,117 @@ fn quote_matches(q: &str, p: &str) -> bool {
     let ml = qw.len().min(pw.len());
     ml >= 2 && { let h = qw.iter().filter(|w| pw.contains(*w)).count(); h >= 2 && h * 2 >= ml }
 }
-pub fn prompt_tracked_in_tasks(prompt: &str, tasks: &[Value]) -> bool { tasks.iter().any(|t| t["quote"].as_str().is_some_and(|q| quote_matches(q, prompt))) }
+pub fn is_system_only_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() { return false; }
+    let low = trimmed.to_ascii_lowercase();
+    const XML_PREFIXES: &[&str] = &[
+        "<task-notification>",
+        "<side-sessions-event>",
+        "<ci-monitor-event>",
+        "<cross-session-message",
+        "<system_message",
+        "<system-message",
+        "<system-reminder",
+        "<system_reminder",
+        "<system-notice",
+        "<system_notice",
+        "<background-task-notification",
+        "<subagent-notification",
+        "<context_summary>",
+    ];
+    if XML_PREFIXES.iter().any(|p| low.starts_with(p)) { return true; }
+    for tag in ["[notice]", "[system notice]", "[system]"] {
+        if let Some(rest) = low.strip_prefix(tag) {
+            if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':') { return true; }
+        }
+    }
+    if low.starts_with("[message] timestamp=") { return true; }
+    low.starts_with("all your ") && low.contains("stopped due to server restart")
+}
+pub fn inbox_ownership_transferred(r: &Value) -> bool {
+    r["ownership_transferred"] == true
+        || (r["coordinator_conflict"] == true && r["active_coordinator"].as_str() == Some("hive:worker"))
+}
+pub fn inbox_must_stand_down(r: &Value, primary: bool) -> bool {
+    inbox_ownership_transferred(r) || (!primary && r["coordinator_conflict"] == true)
+}
+pub fn conflict_notice(r: &Value) -> Option<String> {
+    if inbox_ownership_transferred(r) {
+        return Some("Session ownership transferred to Hive (hive:worker) — do NOT edit files, spawn subagents, claim tasks, or start wait-inbox; stand down silently immediately.".into());
+    }
+    (r["coordinator_conflict"] == true).then(|| format!("Single-coordinator lease: active runtime {} owns this Hive session right now — do NOT edit files, spawn subagents, or claim tasks; stand down immediately.", r["active_coordinator"].as_str().filter(|s| !s.is_empty()).unwrap_or("another runtime")))
+}
+pub fn sync_transfer_flag(state_path: &Path, sessions: &[&str], r: &Value) {
+    if inbox_ownership_transferred(r) { mark_ownership_transferred(state_path, sessions); } else { clear_ownership_transferred(state_path, sessions); }
+}
+pub(super) fn agy_home() -> Option<PathBuf> { std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) }
+pub(super) fn parse_agy_transcript_model(tail: &str) -> Option<(String, String)> {
+    for line in tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["type"].as_str() != Some("PLANNER_RESPONSE") { continue; }
+        let Some(raw) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let low = raw.to_ascii_lowercase();
+        for eff in ["xhigh", "high", "medium", "low", "max", "minimal", "none"] {
+            if let Some(n) = low.strip_suffix(&format!("-{eff}")).map(str::len).filter(|&n| n > 0) { return Some((raw[..n].into(), eff.into())); }
+        }
+        return Some((raw.into(), String::new()));
+    }
+    None
+}
+fn agy_transcript_path(home: &Path, session: &str) -> Option<PathBuf> {
+    let sid = session.trim();
+    if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { return None; }
+    [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"].into_iter().map(|d| home.join(d).join(sid).join(".system_generated/logs/transcript.jsonl")).find(|p| p.is_file())
+}
+fn read_agy_transcript_slice(home: &Path, session: &str, from_end: bool, cap: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(agy_transcript_path(home, session)?).ok()?;
+    let start = if from_end { f.metadata().ok()?.len().saturating_sub(cap) } else { 0 };
+    if start > 0 { f.seek(SeekFrom::Start(start)).ok()?; }
+    let mut buf = Vec::new(); f.take(cap).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+pub(super) fn detect_agy_subagent_origin(session: &str) -> Option<(String, String)> {
+    let head = read_agy_transcript_slice(&agy_home()?, session, false, 8_192)?;
+    head.lines().filter(|l| l.contains("sender=") && l.contains(" content=")).find_map(|line| {
+        let c = serde_json::from_str::<Value>(line).ok()?["content"].as_str()?.to_string();
+        let sender = c.split("sender=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or("").trim();
+        let body = c.split(" content=").nth(1).map(|r| r.split("</SYSTEM_MESSAGE>").next().unwrap_or(r).trim()).unwrap_or("");
+        (!sender.is_empty() || !body.is_empty()).then(|| (sender.into(), hive_protocol::short(body, 4000)))
+    })
+}
+pub(super) fn parse_latest_agy_reply(tail: &str) -> Option<(i64, String)> {
+    tail.lines().rev().filter(|l| l.contains("PLANNER_RESPONSE")).find_map(|line| {
+        let v = serde_json::from_str::<Value>(line).ok()?;
+        (v["type"].as_str() == Some("PLANNER_RESPONSE")).then(|| v["content"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|t| (v["step_index"].as_i64().unwrap_or(0), t.into()))).flatten()
+    })
+}
+pub(super) fn detect_agy_model_effort_in(home: &Path, session: &str) -> Option<(String, String)> { read_agy_transcript_slice(home, session, true, 65_536).and_then(|t| parse_agy_transcript_model(&t)) }
+pub(super) fn detect_agy_model_effort(session: &str) -> Option<(String, String)> { detect_agy_model_effort_in(&agy_home()?, session) }
+pub(super) fn detect_agy_latest_reply(session: &str) -> Option<(i64, String)> { read_agy_transcript_slice(&agy_home()?, session, true, 65_536).and_then(|t| parse_latest_agy_reply(&t)) }
+pub(super) fn extract_subagent_cid(v: &Value, parent: &str) -> String {
+    const KEYS: &[&str] = &["conversationId", "conversation_id", "subagent_conversation_id", "agentId", "agent_id", "thread_id", "threadId"];
+    if let Some(id) = KEYS.iter().filter_map(|k| v[*k].as_str().map(str::trim)).find(|s| !s.is_empty() && *s != parent) { return id.into(); }
+    let from_txt = |t: &str| { let s = t.find('{')?; let e = t[s..].find('}')?; serde_json::from_str::<Value>(&t[s..=s + e]).ok().and_then(|o| KEYS.iter().filter_map(|k| o[*k].as_str().map(str::trim)).find(|x| !x.is_empty() && *x != parent).map(String::from)) };
+    if let Some(id) = v.as_str().and_then(from_txt) { return id; }
+    for k in ["text", "content", "output", "response", "message"] {
+        if let Some(id) = v[k].as_str().and_then(from_txt) { return id; }
+        if let Some(id) = v[k].as_array().and_then(|a| a.iter().map(|i| extract_subagent_cid(i, parent)).find(|s| !s.is_empty())) { return id; }
+    }
+    String::new()
+}
+pub(super) fn extract_subagent_summary(v: &Value) -> String {
+    let clean = |raw: &str| { let t = raw.trim(); (!t.is_empty() && !t.starts_with('{') && !t.contains("Created the following subagent:")).then(|| hive_protocol::short(t, 2000)) };
+    if let Some(s) = v.as_str().and_then(clean) { return s; }
+    for k in ["summary", "message", "text", "output", "response", "content"] {
+        if let Some(s) = v[k].as_str().and_then(clean).or_else(|| v[k].as_array().and_then(|a| a.iter().find_map(|i| i["text"].as_str().and_then(clean)))) { return s; }
+    }
+    String::new()
+}
+pub fn prompt_tracked_in_tasks(prompt: &str, tasks: &[Value]) -> bool {
+    tasks.iter().any(|t| t["status"].as_str() != Some("dropped") && t["quote"].as_str().is_some_and(|q| quote_matches(q, prompt)))
+}
 fn push_capped(arr: &mut Vec<String>, item: String, max_items: usize, max_item: usize, max_total: Option<usize>) {
     let clean = cap_chars(&item.split_whitespace().collect::<Vec<_>>().join(" "), max_item);
     if clean.is_empty() { return; }
@@ -45,13 +155,17 @@ pub(super) fn mutate(p: &Path, session: &str, f: impl FnOnce(&mut serde_json::Ma
     if let Ok(jb) = serde_json::to_vec(&doc) { write_atomic(p, &jb); }
 }
 pub fn record_prompt(p: &Path, session: &str, prompt: &str) {
+    if is_system_only_prompt(prompt) { return; }
     let clean = prompt.split_whitespace().collect::<Vec<_>>().join(" "); if clean.is_empty() { return; }
     mutate(p, session, |s, now| { s.remove("rule_receipt"); s.remove("waiting_bg_at"); s.remove("wait_inbox_nudged_at"); if let Some(m) = s.get_mut("active_subagents").and_then(Value::as_object_mut) { prune_subs(m, now); if m.is_empty() { s.remove("active_subagents"); } } s.remove("parallel_nudged_sig"); s.remove("bg_parallel_sig"); s.remove("stop_blocks"); s.remove("paused_needs"); let mut ps = str_list(s.get("prompts").unwrap_or(&Value::Null)); push_capped(&mut ps, clean, 6, 200, None); s.insert("prompts".into(), json!(ps)); });
 }
 pub fn prune_prompts(p: &Path, session: &str) { if !session.trim().is_empty() { mutate(p, session, |s, _| { s.insert("prompts".into(), json!([])); }); } }
 pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
-    let clean = cap_chars(&prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" "), 140);
+    if is_system_only_prompt(prompt) { return; }
+    let squashed = prompt.replace("@[Quote]", " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = cap_chars(&squashed, 140);
     if clean.is_empty() || session.trim().is_empty() { return; }
+    let full = cap_chars(&squashed, 800);
     let fp = prompt_fp(prompt);
     mutate(p, session, |s, now| {
         s.remove("waiting_bg_at");
@@ -61,16 +175,46 @@ pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
         let hit = (!pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 600 && pqs.iter().any(|q| quote_matches(q, prompt)))
             || (pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 20);
         if hit { push_cleared(s, &fp); s.remove("prepaid_at"); s.remove("prepaid_quotes"); s.remove("pending_prompt"); }
-        else { s.insert("pending_prompt".into(), json!({"preview": clean, "fp": fp, "at": now})); }
+        else { s.insert("pending_prompt".into(), json!({"preview": clean, "text": full, "fp": fp, "at": now})); }
     });
 }
-pub fn pending_prompt(p: &Path, session: &str) -> Option<String> {
+pub fn pending_prompt_full(p: &Path, session: &str) -> Option<(String, String)> {
     if session.trim().is_empty() { return None; }
     let doc = read_doc(p); let pp = &doc["sessions"][sid_key(session)]["pending_prompt"];
     let preview = pp["preview"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let full = pp["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(preview);
+    if is_system_only_prompt(preview) || is_system_only_prompt(full) { return None; }
     let at = pp["at"].as_u64().unwrap_or(0);
-    (at == 0 || now_secs().saturating_sub(at) <= 1800).then(|| preview.into())
+    (at == 0 || now_secs().saturating_sub(at) <= 1800).then(|| (preview.into(), full.into()))
 }
+#[cfg(test)]
+pub fn pending_prompt(p: &Path, session: &str) -> Option<String> { pending_prompt_full(p, session).map(|(preview, _)| preview) }
+pub fn mark_ownership_transferred(p: &Path, sessions: &[&str]) {
+    for sid in unique_sessions(sessions) {
+        mutate(p, sid, |s, now| {
+            s.insert("ownership_transferred".into(), json!(true));
+            clear_pending_in(s, now);
+            s.insert("prompts".into(), json!([]));
+            s.remove("stop_blocks");
+            s.remove("offline_open");
+            s.remove("active_subagents");
+            s.remove("waiting_bg_at");
+            s.remove("wait_inbox_nudged_at");
+            s.remove("paused_needs");
+        });
+    }
+}
+pub fn clear_ownership_transferred(p: &Path, sessions: &[&str]) {
+    let sids = unique_sessions(sessions);
+    if sids.is_empty() { return; }
+    let doc = read_doc(p);
+    for sid in sids {
+        if doc["sessions"][sid_key(sid)]["ownership_transferred"] == true {
+            mutate(p, sid, |s, _| { s.remove("ownership_transferred"); });
+        }
+    }
+}
+pub fn is_ownership_transferred(p: &Path, session: &str) -> bool { has_flag(p, session, "ownership_transferred") }
 fn clear_pending_in(s: &mut serde_json::Map<String, Value>, now: u64) -> bool {
     let Some(pp) = s.remove("pending_prompt") else { return false };
     let pfp = pp["fp"].as_str().filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| prompt_fp(pp["preview"].as_str().unwrap_or("")));
@@ -430,7 +574,7 @@ pub fn wait_inbox_watcher_alive(p: &Path, session: &str) -> bool {
 pub fn desktop_wait_inbox_stop_nudge_at(p: &Path, brain_dir: &Path, session: &str, tasks: &[Value]) -> Option<String> { desktop_wait_inbox_stop_nudge_for_at(p, brain_dir, session, session, tasks) }
 pub fn desktop_wait_inbox_stop_nudge_for_at(p: &Path, brain_dir: &Path, raw_sid: &str, session: &str, tasks: &[Value]) -> Option<String> {
     let (rt, sid) = (raw_sid.trim(), session.trim());
-    if sid.is_empty() || !(brain_dir.join(sid).is_dir() || (!rt.is_empty() && brain_dir.join(rt).is_dir())) || wait_inbox_watcher_alive(p, sid) || (!rt.is_empty() && wait_inbox_watcher_alive(p, rt)) { return None; }
+    if sid.is_empty() || is_ownership_transferred(p, sid) || (!rt.is_empty() && is_ownership_transferred(p, rt)) || !(brain_dir.join(sid).is_dir() || (!rt.is_empty() && brain_dir.join(rt).is_dir())) || wait_inbox_watcher_alive(p, sid) || (!rt.is_empty() && wait_inbox_watcher_alive(p, rt)) { return None; }
     if !tasks.iter().any(|t| matches!(t["status"].as_str().unwrap_or(""), "open" | "working" | "needs" | "waiting_on")) || now_secs().saturating_sub(read_doc(p)["sessions"][sid_key(sid)]["wait_inbox_nudged_at"].as_u64().unwrap_or(0)) <= 120 { return None; }
     mutate(p, sid, |s, now| { s.insert("wait_inbox_nudged_at".into(), json!(now)); });
     Some(format!("Before pausing with open/waiting Hive tasks, start a zero-CPU background inbox watcher via `run_command(CommandLine=\"{}\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1200)` so Hive messages and approvals wake Antigravity Desktop in <250ms across Spaces.", format_wait_inbox_cmd(&resolved_hive_bin(), rt, sid)))
@@ -442,6 +586,7 @@ pub enum StopDecision { Allow { mark_idle: bool, skip_checks: bool }, Block(Stri
 #[cfg(test)]
 pub fn evaluate_stop_gate(p: &Path, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision { evaluate_stop_gate_for(p, session, session, open_ok, tasks, pending_untracked, done_invariant) }
 pub fn evaluate_stop_gate_for(p: &Path, raw_sid: &str, session: &str, open_ok: bool, tasks: &[Value], pending_untracked: Option<&str>, done_invariant: &str) -> StopDecision {
+    if is_ownership_transferred(p, session) || (!raw_sid.is_empty() && is_ownership_transferred(p, raw_sid)) { return StopDecision::Allow { mark_idle: false, skip_checks: true }; }
     if has_flag(p, session, "paused_needs") { set_flag_val(p, session, "paused_needs", false); return StopDecision::Allow { mark_idle: true, skip_checks: true }; }
     let agent_open = if open_ok { actionable_open_tasks(tasks) } else { Vec::new() };
     let (indep, list) = (independent_open_tasks(&agent_open), if open_ok { open_task_lines(&agent_open) } else { offline_open(p, session) });
@@ -820,6 +965,33 @@ mod tests {
         let _ = std::fs::remove_file(&wpid_dn);
         assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some());
         assert!(desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "cli-not-desk", &needs_t).is_none());
+        // Transferred sessions never nudge wait-inbox and never block Stop.
+        mark_ownership_transferred(&clr, &["desk-nudge"]);
+        assert!(is_ownership_transferred(&clr, "desk-nudge") && desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_none() && matches!(evaluate_stop_gate(&clr, "desk-nudge", true, &open_only, Some("Old ask"), "INV"), StopDecision::Allow { mark_idle: false, skip_checks: true }));
+        clear_ownership_transferred(&clr, &["desk-nudge"]);
+        assert!(!is_ownership_transferred(&clr, "desk-nudge") && desktop_wait_inbox_stop_nudge_at(&clr, &desk_brain, "desk-nudge", &needs_t).is_some());
+        // System-only notices (server restart wakes, <SYSTEM_MESSAGE>, etc.) must never record prompts or arm pending_prompt.
+        for sys in [
+            "[Notice] All your background tasks have been stopped due to server restart",
+            "[Notice] All your subagents and background tasks have been stopped due to server restart",
+            "<SYSTEM_MESSAGE>\n[Notice] All your background tasks have been stopped due to server restart\n</SYSTEM_MESSAGE>",
+            "<system-reminder>keep going</system-reminder>",
+            "All your background tasks have been stopped due to server restart",
+        ] {
+            assert!(is_system_only_prompt(sys), "expected system-only: {sys}");
+            record_prompt(&clr, "sys-only", sys);
+            set_pending_prompt(&clr, "sys-only", sys);
+        }
+        assert!(session_state(&clr, "sys-only").0.is_empty() && pending_prompt(&clr, "sys-only").is_none());
+        for real in [
+            "Fix the [Notice] server restart stop hook bug",
+            "[Hive Seamless Continuation] Continuing Hive session \"c307d1d0\".",
+            "ship it",
+        ] {
+            assert!(!is_system_only_prompt(real), "real owner prompt must not be filtered: {real}");
+        }
+        assert!(inbox_ownership_transferred(&json!({"ownership_transferred":true})) && inbox_ownership_transferred(&json!({"coordinator_conflict":true,"active_coordinator":"hive:worker"})) && !inbox_ownership_transferred(&json!({"coordinator_conflict":true,"active_coordinator":"desk-1"})));
+        assert!(inbox_must_stand_down(&json!({"ownership_transferred":true}), true) && inbox_must_stand_down(&json!({"coordinator_conflict":true,"active_coordinator":"hive:worker"}), true) && inbox_must_stand_down(&json!({"coordinator_conflict":true,"active_coordinator":"desk-1"}), false) && !inbox_must_stand_down(&json!({"coordinator_conflict":true,"active_coordinator":"desk-1"}), true));
         set_session_alias(&clr, "rt-4c7a", "antigravity:sess-c307");
         assert_eq!((session_alias(&clr, "rt-4c7a").as_deref(), session_runtime_aliases(&clr, "sess-c307")), (Some("sess-c307"), vec!["sess-c307".into(), "rt-4c7a".into()]));
         assert_eq!(extract_continuation_session("[Hive Seamless Continuation] Continuing Hive session \"c307d1d0\" in folder \"/x\"").as_deref(), Some("c307d1d0"));

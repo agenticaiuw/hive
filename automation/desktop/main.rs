@@ -245,9 +245,10 @@ fn main() {
                 std::thread::spawn(move || {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         match mcp::call("GET", &url, None, 32) {
-                            Ok(v) if !primary && v["coordinator_conflict"] == true => { let _ = tx.send(WaitHeartbeat::Conflict); break; }
-                            Ok(v) if v["messages"].as_array().is_some_and(|m| !m.is_empty()) => { let _ = tx.send(WaitHeartbeat::Messages); break; }
-                            Ok(_) => {}
+                            Ok(v) => match classify_inbox_poll(&v, primary) {
+                                WaitHeartbeat::Continue => {}
+                                hb => { let _ = tx.send(hb); break; }
+                            },
                             Err(_) => { std::thread::sleep(std::time::Duration::from_secs(2)); }
                         }
                     }
@@ -264,6 +265,10 @@ fn main() {
                 WaitOutcome::Dirty(sid, ts) => println!("HIVE_INBOX_NEW:{sid} {ts}"),
                 WaitOutcome::Messages => println!("HIVE_INBOX_NEW:{lease_sid} 0"),
                 WaitOutcome::Conflict => println!("HIVE_INBOX_CONFLICT:{lease_sid}"),
+                WaitOutcome::Transferred => {
+                    harness::hook_state::mark_ownership_transferred(&harness::hook_state::default_path(), &[lease_sid.as_str(), lease_rt.as_str()]);
+                    println!("HIVE_INBOX_TRANSFERRED:{lease_sid}");
+                }
                 WaitOutcome::Timeout => println!("HIVE_INBOX_TIMEOUT:{}", sids[0]),
             }
         }
@@ -369,6 +374,10 @@ fn main() {
             loop {
                 match mcp::call("GET", &query, None, 35) {
                     Ok(v) => {
+                        if harness::hook_state::inbox_ownership_transferred(&v) {
+                            println!("HIVE_INBOX_TRANSFERRED:{}", if !session.is_empty() { &session } else { &task_id });
+                            return;
+                        }
                         let msgs = v["messages"].as_array().cloned().unwrap_or_default();
                         if !msgs.is_empty() {
                             for m in msgs {
@@ -1375,14 +1384,32 @@ mod instance_tests {
         assert_eq!((conflict, hb_calls), (super::WaitOutcome::Conflict, 1));
         let msgs = super::wait_for_inbox_dirty_with_heartbeat(&path, &["sess-a".into()], 3, 1, || super::WaitHeartbeat::Messages);
         assert_eq!(msgs, super::WaitOutcome::Messages);
+        // Primary Desktop (`primary == true`) MUST exit immediately when ownership_transferred or active_coordinator=="hive:worker".
+        assert_eq!(super::classify_inbox_poll(&serde_json::json!({"ownership_transferred":true,"coordinator_conflict":true,"active_coordinator":"hive:worker","messages":[]}), true), super::WaitHeartbeat::Transferred);
+        assert_eq!(super::classify_inbox_poll(&serde_json::json!({"coordinator_conflict":true,"active_coordinator":"hive:worker","messages":[]}), true), super::WaitHeartbeat::Transferred);
+        assert_eq!(super::classify_inbox_poll(&serde_json::json!({"coordinator_conflict":true,"active_coordinator":"desk-1","messages":[]}), true), super::WaitHeartbeat::Continue);
+        assert_eq!(super::classify_inbox_poll(&serde_json::json!({"coordinator_conflict":true,"active_coordinator":"desk-1","messages":[]}), false), super::WaitHeartbeat::Conflict);
+        let tx = super::wait_for_inbox_dirty_with_heartbeat(&path, &["sess-a".into()], 3, 1, || super::WaitHeartbeat::Transferred);
+        assert_eq!(tx, super::WaitOutcome::Transferred);
         let _ = std::fs::remove_file(&path);
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum WaitHeartbeat { Continue, Messages, Conflict }
+enum WaitHeartbeat { Continue, Messages, Conflict, Transferred }
 #[derive(Debug, PartialEq, Eq)]
-enum WaitOutcome { Dirty(String, i64), Messages, Conflict, Timeout }
+enum WaitOutcome { Dirty(String, i64), Messages, Conflict, Transferred, Timeout }
+fn classify_inbox_poll(v: &serde_json::Value, primary: bool) -> WaitHeartbeat {
+    if harness::hook_state::inbox_ownership_transferred(v) {
+        WaitHeartbeat::Transferred
+    } else if !primary && v["coordinator_conflict"] == true {
+        WaitHeartbeat::Conflict
+    } else if v["messages"].as_array().is_some_and(|m| !m.is_empty()) {
+        WaitHeartbeat::Messages
+    } else {
+        WaitHeartbeat::Continue
+    }
+}
 struct PidFileGuard(Vec<std::path::PathBuf>);
 impl Drop for PidFileGuard { fn drop(&mut self) { for p in &self.0 { let _ = std::fs::remove_file(p); } } }
 fn write_wait_inbox_pids(sids: &[String]) -> PidFileGuard {
@@ -1414,6 +1441,7 @@ fn wait_for_inbox_dirty_with_heartbeat(path: &std::path::Path, sids: &[String], 
         if std::time::Instant::now() >= next_hb {
             match on_hb() {
                 WaitHeartbeat::Conflict => return WaitOutcome::Conflict,
+                WaitHeartbeat::Transferred => return WaitOutcome::Transferred,
                 WaitHeartbeat::Messages => return WaitOutcome::Messages,
                 WaitHeartbeat::Continue => {}
             }
