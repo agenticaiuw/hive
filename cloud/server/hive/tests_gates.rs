@@ -415,3 +415,76 @@ fn ask_owner_and_end_turn_require_or_preserve_exact_task_without_clobbering_sibl
     assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(t_seal)).unwrap()["status"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(t_audio)).unwrap()["status"]).as_str()), ("working", "needs"));
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn end_tasks_preserves_existing_outcome_when_omitted_or_keep_outcome_set() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let prompt = "Check fresh item, propose script names, and draft outline.";
+    let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','',?,'{\"project\":\"demo\"}','direct','')", args!(prompt));
+    let root = hive.add_task(req, &json!({"title":"Script naming","quote":prompt,"project":"demo","nodes":["vm"],"status":"working"}));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Naming','working',1,1)", args!(root));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
+    let add = |t: &str, q: &str| serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":t,"quote":q,"estimated_mins":5}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let rev_cnt = |tid: i64| hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(tid)).unwrap()["c"].as_i64().unwrap();
+    let end_t = crate::hive::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "end_tasks").unwrap();
+    assert!(end_t["inputSchema"]["properties"].get("keep_outcome").is_some() && end_t["inputSchema"]["properties"]["tasks"]["items"]["properties"].get("keep_outcome").is_some() && s(&end_t["description"]).contains("keep_outcome: true"));
+
+    // 1. Fresh task with no saved outcome rejects omitted outcome.
+    assert!(hive.tool_inner("end_tasks", &json!({"task": add("Fresh item", "Check fresh item"), "done": true}), aid, root).is_err());
+
+    // 2. Saved proposal + owner review/reply closes cleanly with omitted outcome (0 revisions, stays read).
+    let (t_prop, proposal) = (add("Propose names for new script", "propose script names"), "Proposed 4 name candidates:\n1. AlphaScript\n2. BetaScript\n3. GammaScript (Recommended)\n4. DeltaScript");
+    hive.tool_inner("end_tasks", &json!({"task":t_prop,"done":false,"outcome":proposal,"why":"Need owner choice","need":"Pick a name","options":[{"label":"GammaScript","recommended":true},{"label":"AlphaScript"}]}), aid, root).unwrap();
+    let old_upd = hive.db.get("select updated from tasks where id=?", args!(t_prop)).unwrap()["updated"].as_i64().unwrap();
+    hive.db.run("update tasks set reviewed_at=? where id=?", args!(old_upd, t_prop));
+    hive.message_task(t_prop, 0, "Let's name it GammaScript", "owner").unwrap();
+    let res: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_prop,"done":true}), aid, root).unwrap())).unwrap();
+    let row = hive.db.get("select status, outcome, reviewed_at, updated from tasks where id=?", args!(t_prop)).unwrap();
+    assert_eq!((&res["updated"][0]["kept_outcome"], s(&row["status"]).as_str(), s(&row["outcome"]).as_str(), rev_cnt(t_prop)), (&json!(true), "done", proposal, 0));
+    assert!(row["reviewed_at"].as_i64().unwrap() > 0 && row["reviewed_at"].as_i64().unwrap() >= row["updated"].as_i64().unwrap());
+
+    // 3. Explicit keep_outcome on unreviewed, unanswered sibling preserves outcome (0 revisions) while keeping reviewed_at == 0.
+    let (t_unseen, unseen_out) = (add("Unseen draft", "draft outline"), "Completed outline draft with 3 sections ready for review.");
+    hive.tool_inner("end_tasks", &json!({"task":t_unseen,"done":false,"outcome":unseen_out,"why":"Waiting","need":"Review outline","options":[{"label":"Looks good","recommended":true}]}), aid, root).unwrap();
+    hive.tool_inner("end_tasks", &json!({"task":t_unseen,"done":true,"keep_outcome":true,"outcome":"Ignored housekeeping text"}), aid, root).unwrap();
+    let urow = hive.db.get("select status, outcome, reviewed_at from tasks where id=?", args!(t_unseen)).unwrap();
+    assert_eq!((s(&urow["status"]).as_str(), s(&urow["outcome"]).as_str(), urow["reviewed_at"].as_i64(), rev_cnt(t_unseen)), ("done", unseen_out, Some(0), 0));
+}
+
+#[test]
+fn end_tasks_suppresses_boilerplate_recap_closures_and_keeps_substantive_updates() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let prompt = "Propose names for script, add index migration, and ship theme patch.";
+    let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','',?,'{\"project\":\"demo\"}','direct','')", args!(prompt));
+    let root = hive.add_task(req, &json!({"title":"Script naming","quote":prompt,"project":"demo","nodes":["vm"],"status":"working"}));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Naming','working',1,1)", args!(root));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid, root));
+    let add = |t: &str, q: &str| serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title":t,"quote":q,"estimated_mins":10}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
+    let rev_cnt = |tid: i64| hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(tid)).unwrap()["c"].as_i64().unwrap();
+
+    // 1. Answered decision task + follow-up sibling closed with housekeeping recap keeps original proposal, 0 revisions, and stays read.
+    let (t_dec, orig_proposal) = (add("Propose names for this new script", "Propose names for script"), "Proposed 4 name candidates:\n1. AlphaScript\n2. BetaScript\n3. GammaScript (Recommended)\n4. DeltaScript\n\nReply with your pick.");
+    hive.tool_inner("end_tasks", &json!({"task":t_dec,"done":false,"outcome":orig_proposal,"why":"Need name selection","need":"Choose script name","options":[{"label":"GammaScript","recommended":true},{"label":"AlphaScript"}]}), aid, root).unwrap();
+    hive.message_task(t_dec, 0, "> Follow up on \"Propose names...\" let's just name it GammaScript", "owner").unwrap();
+    assert!(add("Rename the script to GammaScript", "let's just name it GammaScript") > t_dec);
+    let r1: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_dec,"done":true,"outcome":"Proposed 4 script names; owner chose GammaScript, saved as a standing project naming rule, and cleared the one-off decision view."}), aid, root).unwrap())).unwrap();
+    let dec = hive.db.get("select status, outcome, reviewed_at, updated from tasks where id=?", args!(t_dec)).unwrap();
+    assert_eq!((&r1["updated"][0]["kept_outcome"], s(&dec["status"]).as_str(), s(&dec["outcome"]).as_str(), rev_cnt(t_dec)), (&json!(true), "done", orig_proposal, 0));
+    assert!(dec["reviewed_at"].as_i64().unwrap() > 0 && dec["reviewed_at"].as_i64().unwrap() >= dec["updated"].as_i64().unwrap());
+
+    // 2. Genuine substantive execution deliverable updates outcome, archives v1, and marks unread (reviewed_at == 0).
+    let (t_exec, plan_v1, exec_v2) = (add("Add search index migration", "add index migration"), "Proposed migration plan:\n1. Add composite index on orders\n2. Update pagination\n3. Run suite.", "Implemented composite index in migrations/014_orders_idx.sql, updated src/orders.rs, and verified all 48 tests pass (p95 420ms -> 11ms).");
+    hive.tool_inner("end_tasks", &json!({"task":t_exec,"done":false,"outcome":plan_v1,"why":"Need go-ahead","need":"Approve migration plan","options":[{"label":"Approve & build","recommended":true},{"label":"Skip"}]}), aid, root).unwrap();
+    hive.message_task(t_exec, 0, "Approved, go ahead and implement it.", "owner").unwrap();
+    let r2: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_exec,"done":true,"outcome":exec_v2}), aid, root).unwrap())).unwrap();
+    let ex = hive.db.get("select status, outcome, reviewed_at from tasks where id=?", args!(t_exec)).unwrap();
+    assert_eq!((r2["updated"][0].get("kept_outcome").is_none(), s(&ex["status"]).as_str(), s(&ex["outcome"]).as_str(), ex["reviewed_at"].as_i64(), rev_cnt(t_exec)), (true, "done", exec_v2, Some(0), 1));
+
+    // 3. New rich deliverable (outcome_diff) always updates outcome, archives v1, and marks unread.
+    let (t_rich, diff) = (add("Ship theme patch", "ship theme patch"), "--- a/theme.css\n+++ b/theme.css\n@@ -1 +1 @@\n-color: #fff;\n+color: #e5e7eb;\n");
+    hive.tool_inner("end_tasks", &json!({"task":t_rich,"done":false,"outcome":"Proposed dark mode palettes A and B.","why":"Need palette","need":"Pick A or B","options":[{"label":"A","recommended":true},{"label":"B"}]}), aid, root).unwrap();
+    hive.message_task(t_rich, 0, "Go with A", "owner").unwrap();
+    hive.tool_inner("end_tasks", &json!({"task":t_rich,"done":true,"outcome":"Owner chose A; applied palette patch.","outcome_diff":diff}), aid, root).unwrap();
+    let rr = hive.db.get("select outcome_diff, reviewed_at from tasks where id=?", args!(t_rich)).unwrap();
+    assert_eq!((s(&rr["outcome_diff"]).as_str(), rr["reviewed_at"].as_i64(), rev_cnt(t_rich)), (diff.trim(), Some(0), 1));
+}

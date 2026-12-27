@@ -1,8 +1,10 @@
-//! Owner-prompt task quote grounding and server-side outcome image auto-upload helpers.
+//! Owner-prompt task quote grounding, server-side outcome image auto-upload, and checklist outcome preservation helpers.
 use super::Hive;
-use crate::args;
-use hive_protocol::str_val as s;
+use crate::{args, ops};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 impl Hive {
     pub(crate) fn normalize_quote_key(raw: &str) -> String {
@@ -277,5 +279,152 @@ impl Hive {
             pos += ch.len_utf8();
         }
         out
+    }
+
+    pub(crate) fn close_checklist_task_done(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64) -> Result<Value, String> {
+        let (old_out, old_html, old_diff, old_ctrl) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]), s(&row["controls_json"]));
+        let (existing_at, existing_updated, existing_reviewed) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), row["reviewed_at"].as_i64().unwrap_or(0));
+        let has_existing = !old_out.trim().is_empty() || !old_html.trim().is_empty() || !old_diff.trim().is_empty() || !old_ctrl.trim().is_empty();
+        let (keep_req, raw_out, out_html, out_diff) = (item["keep_outcome"] == true, s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
+        let controls_json = item.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_default();
+        let caller_empty = raw_out.trim().is_empty() && out_html.trim().is_empty() && out_diff.trim().is_empty() && controls_json.is_empty();
+        if caller_empty && !has_existing {
+            return Err(format!("Give a concrete verified `outcome`, `outcome_html`, `outcome_diff`, or `setting_controls` when closing task #{tid}."));
+        }
+        let out = if keep_req || raw_out.trim().is_empty() { String::new() } else { self.auto_upload_outcome_images(&raw_out, &self.task_folder(tid)) };
+        let explicit_keep = has_existing && (keep_req || caller_empty);
+        let identical = has_existing && out.trim() == old_out.trim() && out_html.trim() == old_html.trim() && out_diff.trim() == old_diff.trim() && controls_json == old_ctrl;
+        let owner_engaged = self.task_owner_engaged(agent, tid, row);
+        let has_followup = self.db.get("select 1 from tasks where agent_id=?1 and id>?2 and mode='checklist' and status!='dropped' and (coalesce(follows_up_id,0)=?2 or at>?3) limit 1", args!(agent, tid, existing_at)).is_some();
+        let no_new_rich = (out_html.trim().is_empty() || out_html.trim() == old_html.trim()) && (out_diff.trim().is_empty() || out_diff.trim() == old_diff.trim()) && (controls_json.is_empty() || controls_json == old_ctrl) && !Self::outcome_introduces_new_refs(&old_out, &out);
+        let preserve_existing = explicit_keep || identical || (has_existing && no_new_rich && (owner_engaged || has_followup) && Self::is_housekeeping_recap_closure(&old_out, &out, has_followup));
+        if preserve_existing {
+            let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
+            let prog = format!("[done] {}", short(summary_src, 240));
+            let new_updated = if existing_updated > 0 { existing_updated } else { ts };
+            let new_reviewed = if owner_engaged || has_followup {
+                if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
+            } else { existing_reviewed };
+            self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
+        } else {
+            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+            if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
+                if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
+                    return Err(format!("Task #{tid} outcome rejected: {err}"));
+                }
+            }
+            if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            let mut img_urls = Vec::new();
+            let mut scan = out.as_str();
+            while let Some(i) = scan.find("](/api/files/") {
+                let after = &scan[i + 2..];
+                let Some(end) = after.find(')') else { break; };
+                let url = &after[..end];
+                if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| url.to_ascii_lowercase().ends_with(ext)) { img_urls.push(url.to_string()); }
+                scan = &after[end + 1..];
+            }
+            if !img_urls.is_empty() {
+                let siblings = self.db.all("select id, title, outcome from tasks where agent_id=? and id!=? and mode='checklist' and status='done' and outcome like '%/api/files/%'", args!(agent, tid));
+                for url in &img_urls {
+                    if let Some(dup) = siblings.iter().find(|r| s(&r["outcome"]).contains(url.as_str())) {
+                        return Err(format!("Duplicate visual proof `{url}` is already attached to task `{}`. Render and attach a dedicated screenshot focused specifically on task #{tid}'s own change.", s(&dup["title"])));
+                    }
+                }
+            }
+            let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
+            let prog = format!("[done] {}", short(summary_src, 240));
+            let changed = i64::from(s(&row["status"]) != "done" || old_out.trim() != out.trim() || old_html.trim() != out_html.trim() || old_diff.trim() != out_diff.trim());
+            self.db.run("update tasks set status='done', needs_kind='', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
+        }
+        ops::resolve_open_clarifications(self, tid, agent, "task_done");
+        self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
+        if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
+        if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) { crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs); }
+        let unblocked = self.unblock_dependents(tid);
+        let mut entry = json!({"id": tid, "status": "done"});
+        if preserve_existing { entry["kept_outcome"] = json!(true); }
+        if !unblocked.is_empty() { entry["unblocked"] = json!(unblocked); }
+        Ok(entry)
+    }
+
+    fn task_owner_engaged(&self, agent: i64, tid: i64, row: &Value) -> bool {
+        if row["reviewed_at"].as_i64().unwrap_or(0) > 0 { return true; }
+        let scope = format!("task:{tid}");
+        if self.db.get("select 1 from objects where kind='clarification_trajectory' and scope=?1 and status='resolved' and (coalesce(json_extract(data_json,'$.answered_at'),0)>0 or coalesce(json_extract(data_json,'$.resolved_reason'),'') in ('owner_reply','answered','owner_progress','owner_complete')) limit 1", args!(scope)).is_some()
+            || self.db.get("select 1 from log where task_id=?1 and (who='owner' or who like 'owner %') limit 1", args!(tid)).is_some()
+            || self.db.get("select 1 from tasks where agent_id=?1 and id>?2 and status!='dropped' and coalesce(follows_up_id,0)=?2 limit 1", args!(agent, tid)).is_some()
+        { return true; }
+        let (tid_at, tid_upd) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0));
+        let (root_tid, root_quote) = self.db.get("select coalesce(t.id,0) as id, coalesce(t.quote,'') as q from agents a left join tasks t on t.id=a.task_id where a.id=?1", args!(agent)).map(|r| (r["id"].as_i64().unwrap_or(0), s(&r["q"]))).unwrap_or((0, String::new()));
+        let owner_logs = self.db.all("select trim(coalesce(text,'')) as txt, at from log where agent_id=?1 and (coalesce(task_id,0)=0 or task_id=?2) and (who='owner' or who like 'owner %') order by id asc", args!(agent, root_tid));
+        owner_logs.iter().any(|r| {
+            let lat = r["at"].as_i64().unwrap_or(0);
+            lat > tid_at || (tid_upd > 0 && lat >= tid_upd && (owner_logs.len() >= 2 || (!root_quote.trim().is_empty() && s(&r["txt"]) != root_quote.trim())))
+        })
+    }
+
+    fn outcome_introduces_new_refs(old_out: &str, new_out: &str) -> bool {
+        let extract = |txt: &str| -> HashSet<String> {
+            txt.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`'))
+                .filter_map(|tok| {
+                    let t = tok.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("/api/files/") { Some(t.to_string()) }
+                    else { t.find("/api/files/").map(|i| t[i..].to_string()) }
+                }).collect()
+        };
+        let new_refs = extract(new_out);
+        if new_refs.is_empty() { return false; }
+        let old_refs = extract(old_out);
+        new_refs.iter().any(|r| !old_refs.contains(r))
+    }
+
+    fn outcome_content_tokens(text: &str) -> HashSet<String> {
+        const STOP: &[&str] = &["the", "and", "for", "with", "this", "that", "from", "into", "have", "has", "been", "was", "were", "are", "not", "but", "all", "can", "now", "our", "you", "your", "one", "out", "its", "per", "via", "also", "just", "only", "more", "than", "then", "when"];
+        let (mut toks, mut cur) = (HashSet::new(), String::new());
+        let flush = |cur: &mut String, toks: &mut HashSet<String>| {
+            let w = std::mem::take(cur).to_lowercase();
+            if w.chars().count() >= 2 && !STOP.contains(&w.as_str()) { toks.insert(w); }
+        };
+        for c in text.chars() {
+            if c.is_alphanumeric() && !c.is_ascii() && (c as u32) >= 0x2E80 { flush(&mut cur, &mut toks); toks.insert(c.to_string()); }
+            else if c.is_alphanumeric() { cur.push(c); }
+            else { flush(&mut cur, &mut toks); }
+        }
+        flush(&mut cur, &mut toks);
+        toks
+    }
+
+    fn has_new_execution_evidence(old_out: &str, new_out: &str) -> bool {
+        const EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "swift", "kt", "java", "sql", "css", "html", "json", "toml", "yaml", "yml", "sh", "csv", "pdf", "svg", "png", "jpg", "jpeg", "webp"];
+        const SIGS: &[&str] = &["implemented", "deployed", "shipped", "merged", "patched", "migrated", "rebuilt", "refactored", "installed", "published", "benchmarked", "tests pass", "test pass", "tests passed", "test passed", "0 failed", "exit 0", "cargo test", "cargo clippy", "npm test", "pytest"];
+        let (old_low, new_low) = (old_out.to_ascii_lowercase(), new_out.to_ascii_lowercase());
+        if SIGS.iter().any(|sig| new_low.contains(sig) && !old_low.contains(sig)) { return true; }
+        new_out.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')).any(|raw| {
+            let tok = raw.trim_matches(['.', ':', '!', '?']);
+            tok.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && stem.chars().last().is_some_and(char::is_alphanumeric) && EXTS.contains(&ext.to_ascii_lowercase().as_str()) && !old_low.contains(&tok.to_ascii_lowercase()))
+        })
+    }
+
+    fn is_housekeeping_recap_closure(old_out: &str, new_out: &str, has_followup: bool) -> bool {
+        const META: &[&str] = &["owner chose", "owner selected", "owner picked", "owner confirmed", "owner approved", "owner answered", "owner replied", "owner opted", "owner decided", "user chose", "user selected", "user picked", "user confirmed", "chosen by owner", "selected by owner", "confirmed by owner", "confirmed with owner", "saved as a", "standing rule", "standing project", "naming rule", "project rule", "cleared the", "decision view", "one-off decision", "one-off view", "tracked in #", "tracked in task", "moved to #", "moved to task", "handed off to", "follow-up", "follow up", "followup", "superseded by", "hive://task/", "already delivered", "already saved", "closing this task", "closing task", "no further action"];
+        let (old_t, new_t) = (old_out.trim(), new_out.trim());
+        if new_t.is_empty() || (new_t.contains("```") && !old_t.contains("```")) { return false; }
+        if !old_t.is_empty() && old_t == new_t { return true; }
+        let (old_len, new_len) = (old_t.chars().count(), new_t.chars().count());
+        if new_len > old_len.max(260) + 180 || Self::has_new_execution_evidence(old_t, new_t) { return false; }
+        let low = new_t.to_ascii_lowercase();
+        let new_toks = Self::outcome_content_tokens(new_t);
+        let mut meta_hits = META.iter().filter(|m| low.contains(**m)).count();
+        if has_followup && meta_hits == 0 && new_toks.contains("confirmed") { meta_hits = 1; }
+        let overlap = if old_t.is_empty() { 0.0 } else if new_toks.is_empty() { 1.0 } else {
+            let old_toks = Self::outcome_content_tokens(old_t);
+            new_toks.iter().filter(|t| old_toks.contains(*t)).count() as f64 / new_toks.len() as f64
+        };
+        (!old_t.is_empty() && overlap >= 0.65 && new_len <= old_len + 60)
+            || (has_followup && (meta_hits >= 1 || (!old_t.is_empty() && overlap >= 0.40 && new_len <= old_len + 80)))
+            || (new_len <= old_len.max(240) + 120 && (meta_hits >= 2 || (!old_t.is_empty() && meta_hits >= 1 && overlap >= 0.35)))
     }
 }

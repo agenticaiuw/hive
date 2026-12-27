@@ -483,9 +483,13 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "tasks"]) => {
             let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
             let by_session = !req.q("session").is_empty();
+            let open_only = req.q("open") == "1";
             let sess_aid = if by_session { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) } else { 0 };
+            if by_session && (open_only || req.q("external") == "1") && (if sess_aid > 0 { hive.fence_external_agent(sess_aid).is_err() } else { hive.fence_external_session(req.q("session")).is_err() }) {
+                return Res::json(&json!([]));
+            }
             let mut rows = if by_session {
-                ops::session_tasks(hive, req.q("session"), req.q("open") == "1")
+                ops::session_tasks(hive, req.q("session"), open_only)
             } else if req.q("status").is_empty() && req.q("open") == "1" {
                 hive.db.all("select * from tasks where status in ('open','working','queued','waiting_on','needs','idle') order by updated desc limit 200", &[])
             } else {

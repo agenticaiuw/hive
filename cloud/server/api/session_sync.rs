@@ -8,7 +8,14 @@ use std::{collections::HashSet, sync::Arc};
 const LEASE_TTL_MS: i64 = 180_000;
 
 pub(crate) fn clear_lease_hard(hive: &Hive, aid: i64) {
-    if aid > 0 { hive.external_active.lock().unwrap().remove(&aid); hive.coordinator_leases.lock().unwrap().remove(&aid); hive.coordinator_meta.lock().unwrap().remove(&aid); hive.external_wake_inflight.lock().unwrap().remove(&aid); hive.last_cli_wake_msgs.lock().unwrap().remove(&aid); }
+    if aid > 0 {
+        hive.external_active.lock().unwrap().remove(&aid);
+        hive.coordinator_leases.lock().unwrap().remove(&aid);
+        hive.coordinator_meta.lock().unwrap().remove(&aid);
+        hive.external_wake_inflight.lock().unwrap().remove(&aid);
+        hive.last_cli_wake_msgs.lock().unwrap().remove(&aid);
+        hive.sent_ids.lock().unwrap().remove(&format!("ext_sweep:{aid}"));
+    }
 }
 pub(crate) fn clear_external_active(hive: &Hive, aid: i64) {
     if aid <= 0 { return; }
@@ -100,16 +107,39 @@ pub(crate) fn handle_inbox(hive: &Arc<Hive>, req: &Req) -> Res {
     let aid = if tid > 0 { hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0) } else { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) };
     let (runtime, peek) = (req.q("runtime").trim(), req.q("peek") == "1" || req.q("consume") == "0");
     let inbox_tasks = || hive.db.all("select id,title,status,coalesce(assignee,'agent') as assignee from tasks where agent_id=? and status in ('open','working','idle','needs','waiting_on')", args!(aid));
+    let fenced_res = |err: String| Res::json(&json!({"messages":[],"tasks":[],"coordinator_conflict":true,"active_coordinator":"hive:worker","ownership_transferred":true,"error":err}));
     if aid > 0 {
         if let Err(err) = hive.fence_external_agent(aid) {
-            return Res::json(&json!({"messages":[],"tasks":inbox_tasks(),"coordinator_conflict":true,"active_coordinator":"hive:worker","ownership_transferred":true,"error":err}));
+            return fenced_res(err);
         }
     }
-    let active_coord = if aid > 0 && !runtime.is_empty() { match claim_inbox_lease(hive, aid, req, peek) { Ok(h) => Some(h), Err(h) => return Res::json(&json!({"messages":[],"tasks":inbox_tasks(),"coordinator_conflict":true,"active_coordinator":h})) } } else { None };
+    let active_coord = if aid > 0 && !runtime.is_empty() { match claim_inbox_lease(hive, aid, req, peek) { Ok(h) => Some(h), Err(h) => return Res::json(&json!({"messages":[],"tasks":if h == "hive:worker" { vec![] } else { inbox_tasks() },"coordinator_conflict":true,"active_coordinator":h,"ownership_transferred":h == "hive:worker"})) } } else { None };
     let wait_secs = req.q("wait").parse::<u64>().unwrap_or(0).min(30);
     if aid > 0 { let (p, m, e) = (req.q("provider").trim(), req.q("model").trim(), req.q("effort").trim()); if !p.is_empty() || !m.is_empty() || !e.is_empty() { hive.sync_external_agent_meta(aid, p, m, e); } }
-    let fetch_unread = || { let r = hive.db.all("select id,to_agent as agent_id,to_task as task_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid)); (!r.is_empty()).then_some(r) };
-    let rows = if aid > 0 && wait_secs > 0 { hive.wait_until(wait_secs * 1000, fetch_unread).unwrap_or_default() } else if aid > 0 { fetch_unread().unwrap_or_default() } else { Vec::new() };
+    enum PollWake { Rows(Vec<Value>), Fenced(String) }
+    let fetch_unread = || {
+        if let Err(err) = hive.fence_external_agent(aid) { return Some(PollWake::Fenced(err)); }
+        let r = hive.db.all("select id,to_agent as agent_id,to_task as task_id,text,at,seen from messages where to_agent=? and kind='inbox' and seen=0 order by id", args!(aid));
+        (!r.is_empty()).then_some(PollWake::Rows(r))
+    };
+    let rows = if aid > 0 && wait_secs > 0 {
+        match hive.wait_until(wait_secs * 1000, fetch_unread) {
+            Some(PollWake::Fenced(err)) => return fenced_res(err),
+            Some(PollWake::Rows(r)) => r,
+            None => {
+                if let Err(err) = hive.fence_external_agent(aid) { return fenced_res(err); }
+                Vec::new()
+            }
+        }
+    } else if aid > 0 {
+        match fetch_unread() {
+            Some(PollWake::Fenced(err)) => return fenced_res(err),
+            Some(PollWake::Rows(r)) => r,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     if aid > 0 && wait_secs == 0 && !peek { if req.q("idle") == "1" && rows.is_empty() { hive.external_idle(aid); } else { hive.external_check_in(aid); } }
     if !peek && !rows.is_empty() { for r in &rows { if let Some(mid) = r["id"].as_i64() { hive.db.run("update messages set seen=1 where id=?", args!(mid)); } } hive.bump(); }
     let mut body = json!({"messages":rows,"tasks":inbox_tasks()});
@@ -260,6 +290,9 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
             if s(&a["role"]) != "external" && s(&a["kind"]) != "claude" {
                 let eng = hive.resolve_engine(&s(&b["provider"])).or_else(|_| hive.resolve_engine(""));
                 let (c_prov, c_wk) = eng.as_ref().map(|e| (Hive::engine_id(e).to_string(), Hive::worker_kind_for(e).to_string())).unwrap_or_else(|_| (hive.engine_name().to_string(), s(&a["kind"])));
+                clear_lease_hard(hive, aid);
+                hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
+                hive.db.run("update tasks set status='idle', needs_is_error=0, needs_kind='', why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and coalesce(needs_is_error,0)=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(ts, aid));
                 if !proj.is_empty() {
                     hive.db.run("update projects set node='vm', default_nodes='[\"vm\"]', updated=? where lower(slug)=lower(?)", args!(ts, proj.clone()));
                 }
@@ -288,9 +321,10 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
         };
         hive.kill_running(aid);
         clear_lease_hard(hive, aid);
-        hive.bump_runner_epoch(aid);
+        let epoch = hive.bump_runner_epoch(aid);
         let mut pending = Vec::new();
         for r in hive.db.all("select id, text from messages where to_agent=? and kind='inbox' and seen=0 order by id asc", args!(aid)) { if let Some(mid) = r["id"].as_i64() { hive.db.run("update messages set seen=1 where id=?", args!(mid)); } let t = s(&r["text"]); if !t.trim().is_empty() { pending.push(t); } }
+        hive.db.run("update tasks set status='idle', needs_is_error=0, needs_kind='', why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and coalesce(needs_is_error,0)=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(ts, aid));
         let from_lbl = name.split_once(':').map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or("external harness");
         let summary = handoff_summary(hive, aid, tid, &format!("Transferred from {from_lbl} -> Hive ({prov}) | session={name} | project={proj} | folder={folder}"), &pending);
         let (up, want) = (s(&b["prompt"]).trim().to_string(), b["resume"] == true || !s(&b["prompt"]).trim().is_empty() || !pending.is_empty());
@@ -316,7 +350,7 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
         let subagents_moved = cascade_subagents_to_hive_cloud(hive, aid, tid, (&wk, &prov, &mdl, &eff), &edit_dev, ts);
         if tid > 0 { hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'handoff',1,?,1)", args!(ts, aid, tid, &summary)); }
         let sub_note = if subagents_moved > 0 { format!(" {subagents_moved} subagent(s) also moved to Cloud.") } else { String::new() };
-        hive.log(aid, tid, 0, "hive", &format!("Transferred session from {from_lbl} into Hive-native worker ({prov} · {mdl}). All tasks, logs, and history preserved.{sub_note}"));
+        hive.log(aid, tid, 0, "hive", &format!("Transferred session from {from_lbl} into Hive-native worker ({prov} · {mdl}); external runners fenced (epoch {epoch}). All tasks, logs, and history preserved.{sub_note}"));
         hive.log(aid, tid, 0, "handoff", &summary);
         let (tc, lc) = counts(hive, aid, tid);
         let rp = if !up.is_empty() { Some(up) } else if !pending.is_empty() { Some(format!("Continue this transferred session and address pending owner message(s):\n{}", pending.join("\n"))) } else if b["resume"] == true { Some("Session transferred cleanly into Hive. Review the handoff context and continue open tasks.".into()) } else { None };
@@ -483,9 +517,14 @@ mod tests {
         assert_eq!(hive.db.get("select count(*) as n from tasks where agent_id=?", args!(aid)).unwrap()["n"].as_i64(), Some(before_count), "fenced add_tasks must insert zero rows");
         assert_eq!(s(&hive.db.get("select role from agents where id=?", args!(aid)).unwrap()["role"]), "worker", "fenced external calls must never hijack agents.role back to external");
 
-        // /api/inbox, external_idle, and try_resume_external_cli_detail must also fence transferred sessions.
+        // /api/inbox, GET /api/tasks?session=...&open=1, external_idle, and try_resume_external_cli_detail must also fence transferred sessions.
         let (s_inb, r_inb) = call(&hive, &tok, "GET", "/api/inbox", &[("session", sid), ("runtime", sid), ("primary", "1")], None);
-        assert_eq!((s_inb, r_inb["coordinator_conflict"].as_bool(), r_inb["ownership_transferred"].as_bool(), r_inb["active_coordinator"].as_str()), (200, Some(true), Some(true), Some("hive:worker")));
+        assert_eq!((s_inb, r_inb["coordinator_conflict"].as_bool(), r_inb["ownership_transferred"].as_bool(), r_inb["active_coordinator"].as_str(), r_inb["tasks"].as_array().map(Vec::len)), (200, Some(true), Some(true), Some("hive:worker"), Some(0)));
+        let (s_open, r_open) = call(&hive, &tok, "GET", "/api/tasks", &[("session", sid), ("open", "1")], None);
+        let (s_ext, r_ext) = call(&hive, &tok, "GET", "/api/tasks", &[("session", sid), ("external", "1")], None);
+        let (s_all, r_all) = call(&hive, &tok, "GET", "/api/tasks", &[("session", sid)], None);
+        assert_eq!((s_open, r_open.as_array().map(Vec::len), s_ext, r_ext.as_array().map(Vec::len), s_all, r_all.as_array().map(Vec::len)), (200, Some(0), 200, Some(0), 200, Some(1)));
+        assert!(hive.db.get("select 1 from log where agent_id=? and who='hive' and text like '%external runners fenced%'", args!(aid)).is_some(), "transfer_to_hive must log that external runners are fenced");
         assert!(hive.active_coordinator(aid).is_none(), "fenced /api/inbox must never acquire an external lease");
         hive.external_idle(aid);
         assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t1)).unwrap()["status"]), "working", "stale external_idle must never flip Hive worker task to idle");
@@ -509,7 +548,9 @@ mod tests {
         assert!(s(&rm_fenced["error"]).contains("Fenced stale Hive worker"), "got: {rm_fenced}");
         // Late evidence from superseded native epoch must never bleed into external runner!
         hive.record_evidence_for_epoch(aid, ep1, false, "mac_shell", Some("late zombie fail".into()));
-        // External runner now owns the session cleanly and can close its task without cross-runner failure bleed!
+        // External runner now owns the session cleanly and can see open tasks & close its task without cross-runner failure bleed!
+        let (s_open_back, r_open_back) = call(&hive, &tok, "GET", "/api/tasks", &[("session", sid), ("open", "1")], None);
+        assert_eq!((s_open_back, r_open_back.as_array().map(Vec::len)), (200, Some(1)), "after transfer back to external, GET /api/tasks?open=1 must return open tasks again");
         let (s_end_ok, r_end_ok) = call(&hive, &tok, "POST", &format!("/api/tasks/{t1}/end"), &[], Some(json!({"done":true,"outcome":"Verified cleanly after transfer back to external."})));
         assert_eq!(s_end_ok, 200, "external end_tasks must succeed without native failure bleed: {r_end_ok}");
         std::fs::remove_dir_all(dir).ok();
@@ -574,6 +615,45 @@ mod tests {
         assert!(hive.db.get("select 1 from log where task_id=? and who='hive' and text like '%Cloud VM%'", args!(c1_tid)).is_some());
         assert!(hive.db.get("select 1 from log where task_id=? and who='hive' and text like '%Cloud VM%'", args!(c2_tid)).is_some());
         assert!(parent_aid > 0 && c3_tid > 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn transfer_to_hive_updates_project_vm_node_clears_external_wake_state_and_fences_open_tasks() {
+        let (hive, tok, dir) = mk("demo-tx");
+        let ts = now();
+        let sid = "bb22cc33-4455-4666-8777-889900aabbcc";
+        let ext_agent = format!("antigravity:{sid}");
+        hive.db.run(
+            "insert into projects(slug,title,summary,path,node,default_nodes,updated) values('demo-app','Demo App','','/Users/you/demo-app','mac','[\"mac\"]',?)",
+            args!(ts),
+        );
+        let req_id = hive.db.run(
+            "insert into requests(at,node,agent,text,context,status,reply) values(?,'mac',?,'Ship demo app',?,'external','')",
+            args!(ts, &ext_agent, json!({"folder": "/Users/you/demo-app", "project": "demo-app", "execution_target": "mac"}).to_string()),
+        );
+        let tid = hive.add_task(req_id, &json!({"title":"Demo app feature","quote":"Ship demo app","mode":"external","agent":&ext_agent,"project":"demo-app","nodes":["mac"]}));
+        let aid = hive.db.get("select agent_id from tasks where id=?", args!(tid)).unwrap()["agent_id"].as_i64().unwrap();
+        // Seed pending external wake state: inflight wake, last_cli_wake_msgs, ext_sweep cooldown, unseen inbox msg, and stale delivery error.
+        hive.external_wake_inflight.lock().unwrap().insert(aid);
+        hive.last_cli_wake_msgs.lock().unwrap().insert(aid, (ts, vec![999]));
+        hive.sent_ids.lock().unwrap().insert(format!("ext_sweep:{aid}"), (std::time::Instant::now(), json!(999)));
+        let mid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,'From owner: keep going',0)", args!(ts, aid, tid));
+        hive.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error', why='Saved your reply in Hive, but Mac was offline', need='Deliver now' where id=?", args!(tid));
+
+        let (st, resp) = call(&hive, &tok, "POST", &format!("/api/sessions/{tid}/transfer"), &[], Some(json!({"target": "hive"})));
+        assert_eq!((st, resp["ok"].as_bool()), (200, Some(true)));
+        let proj = hive.db.get("select node, default_nodes from projects where slug='demo-app'", &[]).unwrap();
+        assert_eq!((s(&proj["node"]).as_str(), s(&proj["default_nodes"]).as_str()), ("vm", "[\"vm\"]"));
+        assert!(!hive.external_wake_inflight.lock().unwrap().contains(&aid));
+        assert!(!hive.last_cli_wake_msgs.lock().unwrap().contains_key(&aid));
+        assert!(!hive.sent_ids.lock().unwrap().contains_key(&format!("ext_sweep:{aid}")));
+        assert_eq!(hive.db.get("select seen from messages where id=?", args!(mid)).unwrap()["seen"].as_i64(), Some(1));
+        assert!(hive.db.get("select 1 from log where agent_id=? and who='hive' and text like '%external runners fenced%'", args!(aid)).is_some());
+        // Fenced external queries must see empty open tasks and ownership_transferred=true on inbox.
+        let (st_open, open_rows) = call(&hive, &tok, "GET", "/api/tasks", &[("session", sid), ("open", "1")], None);
+        let (st_inb, inb) = call(&hive, &tok, "GET", "/api/inbox", &[("session", sid), ("runtime", sid), ("primary", "1"), ("peek", "1")], None);
+        assert_eq!((st_open, open_rows.as_array().map(Vec::len), st_inb, inb["ownership_transferred"].as_bool(), inb["tasks"].as_array().map(Vec::len)), (200, Some(0), 200, Some(true), Some(0)));
         std::fs::remove_dir_all(dir).ok();
     }
 }

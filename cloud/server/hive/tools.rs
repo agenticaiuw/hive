@@ -957,72 +957,14 @@ impl Hive {
                 for item in items {
                     let tid = item["task"].as_i64().unwrap_or(0);
                     if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
-                    let Some(row) = self.db.get("select id, title, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(why,'') as why, coalesce(need,'') as need from tasks where id=?", args!(tid)) else {
+                    let Some(row) = self.db.get("select id, title, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at from tasks where id=?", args!(tid)) else {
                         return Err(format!("No such task #{tid}."));
                     };
                     if row["agent_id"].as_i64().unwrap_or(0) != agent || s(&row["mode"]) != "checklist" {
                         return Err(format!("Task #{tid} is not a checklist item of this session; use `end_turn` to close the session itself."));
                     }
                     if item["done"] == true {
-                        let out_folder = self.task_folder(tid);
-                        let out = self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder);
-                        let out_html = s(&item["outcome_html"]);
-                        let out_diff = s(&item["outcome_diff"]);
-                        let controls_json = item.get("setting_controls").and_then(Value::as_array)
-                            .filter(|a| !a.is_empty())
-                            .and_then(|a| serde_json::to_string(a).ok())
-                            .unwrap_or_default();
-                        if out.trim().is_empty() && out_html.trim().is_empty() && out_diff.trim().is_empty() && controls_json.is_empty() {
-                            return Err(format!("Give a concrete verified `outcome`, `outcome_html`, `outcome_diff`, or `setting_controls` when closing task #{tid}."));
-                        }
-                        if !out_html.trim().is_empty() {
-                            crate::db::view_guard::validate_outcome_html(&out_html)?;
-                        }
-                        if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) {
-                            return Err(format!("Task #{tid} outcome rejected: {err}"));
-                        }
-                        if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&out) {
-                            return Err(format!("Task #{tid} outcome rejected: {err}"));
-                        }
-                        if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
-                            let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_some();
-                            if !has_open_owner { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-                        }
-                        if let Err(err) = self.check_outcome_file_refs(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-                        if let Err(err) = self.check_deferred_work_tracked(agent, tid, &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-                        // Prevent reusing the exact same screenshot image across different checklist tasks in one session.
-                        let mut img_urls = Vec::new();
-                        let mut scan = out.as_str();
-                        while let Some(i) = scan.find("](/api/files/") {
-                            let after = &scan[i + 2..];
-                            if let Some(end) = after.find(')') {
-                                let url = &after[..end];
-                                let low = url.to_ascii_lowercase();
-                                if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|ext| low.ends_with(ext)) {
-                                    img_urls.push(url.to_string());
-                                }
-                                scan = &after[end + 1..];
-                            } else { break; }
-                        }
-                        if !img_urls.is_empty() {
-                            let siblings = self.db.all("select id, title, outcome from tasks where agent_id=? and id!=? and mode='checklist' and status='done' and outcome like '%/api/files/%'", args!(agent, tid));
-                            for url in &img_urls {
-                                if let Some(dup) = siblings.iter().find(|r| s(&r["outcome"]).contains(url.as_str())) {
-                                    return Err(format!("Duplicate visual proof `{url}` is already attached to task `{}`. Render and attach a dedicated screenshot focused specifically on task #{tid}'s own change.", s(&dup["title"])));
-                                }
-                            }
-                        }
-                        let summary_src = if !out.trim().is_empty() { out.trim() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
-                        let prog = format!("[done] {}", short(summary_src, 240));
-                        let changed = i64::from(s(&row["status"]) != "done" || s(&row["outcome"]).trim() != out.trim() || s(&row["outcome_html"]).trim() != out_html.trim() || s(&row["outcome_diff"]).trim() != out_diff.trim());
-                        self.db.run("update tasks set status='done', needs_kind='', outcome=?, outcome_html=?, outcome_diff=?, controls_json=?, progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.trim(), out_html.trim(), out_diff.trim(), controls_json, prog, ts, changed, changed, ts, tid));
-                        self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
-                        if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
-                        if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) {
-                            crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs);
-                        }
-                        let unblocked = self.unblock_dependents(tid);
-                        closed.push(if unblocked.is_empty() { json!({"id": tid, "status": "done"}) } else { json!({"id": tid, "status": "done", "unblocked": unblocked}) });
+                        closed.push(self.close_checklist_task_done(agent, tid, &row, &item, ts)?);
                     } else {
                         let mut deps = Self::parse_depends_on(&item["depends_on"]);
                         for d in Self::parse_depends_on(&item["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
