@@ -1,0 +1,540 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
+import { devicesPageHtml, resolveHiveTarget } from './panels.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, extractInteractiveDeliverables, createCalmRailV5Controller } from './calm-rail-v5.js';
+import { buildProjectFileTree, createRightPanelController } from './calm-rail-v5-right-panel.js';
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pagination (Show N more), and no-op 4s poll DOM skip', async () => {
+  const now = 1_766_900_000_000;
+  // 1. deriveProjects / deriveFolderProjects honor server done_count and unread_done_count when higher than capped task rows
+  const tasks = [];
+  for (let i = 1; i <= 145; i++) {
+    const working = i <= 5;
+    const unread = !working && i === 6;
+    tasks.push({
+      id: 1000 + i, agent_id: 10, project: 'hive', title: `Hive task ${i}`, session_title: 'Hive',
+      status: working ? 'working' : 'done', mode: i === 1 ? 'direct' : 'checklist',
+      updated: now - i * 60_000 - 10_000, reviewed_at: working || unread ? 0 : (now - i * 30_000),
+    });
+  }
+  tasks.push(
+    { id: 2001, agent_id: 20, project: 'capped-read', title: 'Recent read task', session_title: 'Capped', status: 'done', updated: now - 2000, reviewed_at: now - 1000 },
+    { id: 3001, agent_id: 30, project: 'local-higher', title: 'Local done 1', session_title: 'Local', status: 'done', updated: now - 3000, reviewed_at: 0 },
+    { id: 3002, agent_id: 30, project: 'local-higher', title: 'Local done 2', session_title: 'Local', status: 'done', updated: now - 4000, reviewed_at: now - 2000 },
+  );
+  const st = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [],
+    projects: [
+      { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1001, done_count: 412, unread_done_count: 7 },
+      { slug: 'capped-read', name: 'Capped Read', path: '/Users/you/capped', has_folder: true, lead_agent_id: 20, lead_task_id: 2001, done_count: 383, unread_done_count: 0 },
+      { slug: 'local-higher', name: 'Local Higher', path: '/Users/you/local', has_folder: true, lead_agent_id: 30, lead_task_id: 3001, done_count: 1, unread_done_count: 0 },
+    ],
+    tasks,
+  };
+  const allProjs = deriveProjects(st), folderProjs = deriveFolderProjects(st);
+  const pHive = folderProjs.find(p => p.slug === 'hive');
+  const pCapped = folderProjs.find(p => p.slug === 'capped-read');
+  const pLocal = folderProjs.find(p => p.slug === 'local-higher');
+  assert.deepEqual([pHive.done, pHive.unreadDone], [412, 7]);
+  assert.deepEqual([pCapped.done, pCapped.unreadDone], [383, 0]);
+  assert.deepEqual([pLocal.done, pLocal.unreadDone], [2, 1]);
+  assert.deepEqual(sidebarRowMeta(pHive), { text: '7', dotCls: ' good', metaCls: ' v5-good' });
+  assert.deepEqual(sidebarRowMeta(pCapped), { text: '', dotCls: '', metaCls: '' });
+  const railHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'projects' }, projects: allProjs, views: [], market: [], esc });
+  const railSlice = railHtml.slice(railHtml.indexOf('id="v5-rail"'), railHtml.indexOf('</aside>'));
+  assert.ok(railSlice.includes('v5-meta v5-good">7</span>') && railSlice.includes('hive (7 unread, 5 running)') && !railSlice.includes('7 done'));
+  assert.ok(!railSlice.includes('>383<') && !railSlice.includes('383 done'));
+
+  // 2. Task list windowing (60 rows + Show N more), filter/route reset, and no-op DOM skip on identical 4s polls
+  const rootListeners = new Map();
+  let htmlNow = '', replaceCount = 0;
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; },
+    set innerHTML(v) { htmlNow = v; replaceCount += 1; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async () => ({ ok: true, log: [], subagents: [] }),
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '<div>Outcome</div>', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const countRows = () => (htmlNow.match(/data-v5-task="\d+"/g) || []).length;
+    const clickAttr = async dataset => {
+      for (const fn of rootListeners.get('click') || []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('data-v5-') ? { dataset } : null) } });
+      }
+    };
+
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(countRows(), 1, 'default Unread tab must show only 1 unread done task');
+    assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"'));
+    assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'));
+    await clickAttr({ v5Atfilt: 'done' });
+    assert.equal(countRows(), 60, 'Done tab must cap rendered task rows at 60');
+    assert.ok(htmlNow.includes('data-v5-more-tasks="1"') && htmlNow.includes('Show 80 more'), 'must show Show 80 more button for 140 done tasks');
+
+    // 4s state poll with no visual delta must skip root.innerHTML write completely (both sync() and async session poll)
+    const writesAfterOpen = replaceCount;
+    st.now = now + 4000;
+    ctl.sync();
+    await new Promise(r => setTimeout(r, 0));
+    ctl.render(false);
+    assert.equal(replaceCount, writesAfterOpen, '4s state poll with identical shell HTML must skip root.innerHTML write');
+
+    // Clicking Show 80 more reveals 120 rows and updates button to Show 20 more
+    await clickAttr({ v5MoreTasks: '1' });
+    assert.equal(countRows(), 120);
+    assert.ok(htmlNow.includes('data-v5-more-tasks="1"') && htmlNow.includes('Show 20 more'));
+
+    // Clicking Show 20 more reveals all 140 rows and hides pagination button
+    await clickAttr({ v5MoreTasks: '1' });
+    assert.equal(countRows(), 140);
+    assert.ok(!htmlNow.includes('data-v5-more-tasks="1"'));
+
+    // Switching task filter resets limit back to 60
+    await clickAttr({ v5Atfilt: 'in_progress' });
+    assert.equal(countRows(), 5);
+    await clickAttr({ v5Atfilt: 'done' });
+    assert.equal(countRows(), 60);
+    assert.ok(htmlNow.includes('Show 80 more'));
+
+    // Navigating to another project and back resets limit to 60 while keeping saved filter per project
+    ctl.openProject('capped-read');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(countRows(), 0, 'capped-read defaults to Unread with 0 unread rows');
+    assert.ok(htmlNow.includes('No unread tasks.'));
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(countRows(), 60, 'returning to hive restores its remembered Done tab');
+    assert.ok(htmlNow.includes('Show 80 more'));
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#3609 Interactive deliverables: auto-link /app/<slug> & /api/tasks/:id/view, surface deliverable bar in task view, and load internal apps directly in right-panel iframe', () => {
+  const outcome = 'Built minimal explainer in `explainer/index.html`, live in Workspace and published at `/app/quantum-gr-explainer` or /api/tasks/3526/view.';
+  const mdHtml = renderRichOutcomeHtml(outcome, esc, { project: 'quantum-gr', baseDir: '/Users/you/quantum-gr' });
+  assert.ok(mdHtml.includes('href="hive://app/quantum-gr-explainer"'), 'backticked /app/<slug> must auto-link to hive://app/<slug>');
+  assert.ok(mdHtml.includes('href="hive://task-view/3526"'), 'bare /api/tasks/:id/view must auto-link to hive://task-view/:id');
+  assert.ok(mdHtml.includes('hive://file?path=explainer%2Findex.html'), 'explainer/index.html must auto-link to file viewer');
+
+  const task = { id: 3526, title: 'Build minimal Quantum-GR explainer dashboard', status: 'done', project: 'quantum-gr', agent_id: 628, has_view: true, outcome };
+  const items = extractInteractiveDeliverables(task, outcome);
+  assert.deepEqual(items.map(i => i.kind), ['app', 'task_view', 'html_file']);
+  assert.equal(items[0].target, '/app/quantum-gr-explainer');
+  assert.equal(items[1].target, '/api/tasks/3526/view');
+  assert.equal(items[2].target, 'explainer/index.html');
+
+  const shell = renderCalmRailShellHtml({
+    state: { tasks: [task], projects: [{ slug: 'quantum-gr', name: 'Quantum GR', path: '/tmp/q', has_folder: true, lead_agent_id: 628, lead_task_id: 3526 }], approvals: [], apps: [], now: 10000 },
+    ui: { route: 'task', taskId: 3526 },
+    taskOutcomeHtml: '<div class="task-ws"><h2 class="task-ws-title">Build minimal Quantum-GR explainer dashboard</h2><div class="md-rich">ok</div></div>',
+    esc,
+  });
+  assert.ok(shell.includes('v5-deliv-bar') && shell.includes('data-v5-browser-open-url="/app/quantum-gr-explainer"') && shell.includes('data-v5-browser-open-url="/api/tasks/3526/view"') && shell.includes('data-v5-open-file="explainer/index.html"'));
+
+  const internalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: '/app/quantum-gr-explainer', mode: 'interactive' }, esc });
+  assert.ok(internalPanel.includes('src="/app/quantum-gr-explainer"') && !internalPanel.includes('/api/browser/proxy?url=%2Fapp%2F'), 'internal /app/ URLs must load directly without /api/browser/proxy');
+
+  const externalPanel = renderRightPanelHtml({ open: true, tab: 'browser', browserState: { url: 'https://example.com', mode: 'interactive' }, esc });
+  assert.ok(externalPanel.includes('src="/api/browser/proxy?url=https%3A%2F%2Fexample.com"'), 'external URLs must continue using /api/browser/proxy');
+
+  let openedUrl = '';
+  resolveHiveTarget('hive://app/quantum-gr-explainer', { openBrowserUrl: u => { openedUrl = u; } });
+  assert.equal(openedUrl, '/app/quantum-gr-explainer');
+  resolveHiveTarget('hive://task-view/3526', { openBrowserUrl: u => { openedUrl = u; } });
+  assert.equal(openedUrl, '/api/tasks/3526/view');
+});
+
+test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist sessions + unified project naming', () => {
+  const now = 1_767_000_000_000;
+  // 1. Explicit execution_target takes precedence, session_is_external is recognized, and checklist working task of an external Mac session never falls through to vmConnected/Cloud
+  assert.deepEqual(sessionRuntimeStatus({ id: 1, status: 'working', execution_target: 'mac' }, [], { vmConnected: true }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 2, status: 'working', execution_target: 'windows' }, [], { vmConnected: true }), { label: 'Running on Windows', location: 'Windows', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 3, status: 'working', execution_target: 'vm' }, [{ id: 4, mode: 'external', status: 'done' }], { vmConnected: true }), { label: 'Running in Cloud', location: 'Cloud', isCloud: true, isRunning: true, icon: 'cloud', tone: 'running' });
+  assert.deepEqual(sessionRuntimeStatus({ id: 5, status: 'working', mode: 'checklist', session_is_external: true, device: 'MacBook Pro' }, [], { vmConnected: true }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+  const ckWorking = { id: 10, agent_id: 42, project: '/Users/you/hive', title: 'Checklist subtask', session_title: 'Divergent Agent Title', status: 'working', mode: 'checklist', device: '', updated: now - 500 };
+  const extRoot = { id: 9, agent_id: 42, project: 'hive', title: 'External root', session_title: 'Divergent Agent Title', status: 'done', mode: 'external', agent_role: 'external', agent_name: 'claude:42', device: "Owner's MacBook", updated: now - 2000 };
+  const rtMixed = sessionRuntimeStatus(ckWorking, [ckWorking, extRoot], { vmConnected: true });
+  assert.deepEqual(rtMixed, { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
+
+  // 2. Folder-backed project canonicalization & sidebar/header runtime + naming parity
+  const projects = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', vm_path: '/opt/hive', has_folder: true, lead_agent_id: 42, lead_task_id: 9 }];
+  assert.equal(canonicalProjectSlug('/Users/you/hive', projects), 'hive');
+  assert.equal(canonicalProjectSlug('/opt/hive/', projects), 'hive');
+  assert.equal(canonicalProjectSlug('/Users/you/hive/product-design/web', projects), 'hive');
+  assert.equal(canonicalProjectSlug('folder:/Users/you/hive', projects), 'hive');
+  assert.equal(canonicalProjectSlug('~/hive', projects), 'hive');
+
+  const st = {
+    now, projects: [...projects, { slug: '/Users/you/hive', path: '/Users/you/hive' }],
+    tasks: [ckWorking, extRoot, { id: 11, agent_id: 99, project: '', title: 'Solo chat', session_title: 'Solo Brainstorm', status: 'idle', mode: 'direct', updated: now - 3000 }],
+    nodes: [{ kind: 'vm', seen: now - 1000 }], approvals: [], apps: [], always_on_agents: [], objects: [],
+  };
+  const derived = deriveProjects(st);
+  assert.equal(derived.filter(p => p.hasFolder).length, 1, 'duplicate raw folder-path project must fold into canonical slug');
+  const html = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'hive', agentTab: 'tasks', railTab: 'projects' }, projects: derived, views: [], market: [], esc });
+  const railSlice = html.slice(html.indexOf('id="v5-rail"'), html.indexOf('</aside>'));
+  const mainSlice = html.slice(html.indexOf('id="v5-main"'));
+  assert.ok(railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-loc="local"') && !railSlice.includes('data-v5-loc="cloud"'), 'sidebar project icon must match local Mac lead and never show Cloud');
+  assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('Running on Mac'), 'header runtime pill must match sidebar');
+  assert.ok(mainSlice.includes('<span class="v5-crumb-cur" title="hive">hive</span>') && !mainSlice.includes('<h1 class="v5-h1">') && !mainSlice.includes('v5-sess-meta') && !mainSlice.includes('Divergent Agent Title'), 'folder-backed named project must show exact folder basename in breadcrumb without repeating H1 title or subtitle header');
+  assert.ok(mainSlice.includes('data-v5-add-proj-owner="1"') && mainSlice.includes('Agent tasks'), 'named project lead page must keep Agent tasks header and + Your task control');
+  const emptyProjSt = { ...st, projects: [{ slug: 'emptyproj', name: 'Empty Project', path: '/Users/you/emptyproj', has_folder: true }], tasks: [] };
+  const emptyProjHtml = renderCalmRailShellHtml({ state: emptyProjSt, ui: { route: 'agent', projectSlug: 'emptyproj', agentTab: 'tasks', railTab: 'projects' }, projects: deriveProjects(emptyProjSt), views: [], market: [], esc });
+  const emptyMainSlice = emptyProjHtml.slice(emptyProjHtml.indexOf('id="v5-main"'));
+  assert.ok(emptyMainSlice.includes('<span class="v5-crumb-cur" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && emptyMainSlice.includes('data-v5-add-proj-owner="1"'), 'empty named project lead page must omit redundant H1 title and Lead agent subtitle while keeping breadcrumb and + Your task');
+  const soloHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', agentKey: 'a:99', agentTab: 'tasks' }, projects: derived, views: [], market: [], esc });
+  assert.ok(soloHtml.includes('<h1 class="v5-h1">Solo Brainstorm</h1>'), 'standalone sessions must keep agent.title as header H1');
+});
+
+test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indicator and state transition', async () => {
+  const rootListeners = new Map(), apiCalls = [];
+  let htmlNow = '', resolveTransfer = null;
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const now = 1_767_100_000_000;
+    const tasks = [
+      { id: 501, agent_id: 50, project: 'hive', title: 'Active external task', session_title: 'Hive', status: 'working', mode: 'external', agent_role: 'external', agent_name: 'claude:50', device: 'This Mac', updated: now - 500, reviewed_at: 0 },
+      { id: 502, agent_id: 50, project: 'hive', title: 'Unread done 1', session_title: 'Hive', status: 'done', mode: 'checklist', agent_role: 'external', agent_name: 'claude:50', updated: now - 1000, reviewed_at: 0 },
+      { id: 503, agent_id: 50, project: 'hive', title: 'Unread done 2', session_title: 'Hive', status: 'done', mode: 'checklist', agent_role: 'external', agent_name: 'claude:50', updated: now - 2000, reviewed_at: 0 },
+    ];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now, projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 50, lead_task_id: 501, done_count: 2, unread_done_count: 2 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body, method) => {
+        apiCalls.push({ url, body, method });
+        if (url.includes('/transfer')) return new Promise(res => { resolveTransfer = res; });
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const clickAttr = async dataset => {
+      for (const fn of rootListeners.get('click') || []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('data-v5-') ? { dataset } : null) } });
+      }
+    };
+
+    ctl.openProject('hive');
+    assert.ok(htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Mark all read'));
+    assert.ok(htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('Unread (2)'), 'project view with unread done tasks must expose Unread (2) filter tab');
+    assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"'));
+    assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'), 'filter bar must omit All and Waiting tabs');
+    assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-st v5-st-unread"'));
+    // #3855 Task overlay composer draft must stay strictly isolated from main project page composer
+    for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Main project draft' } });
+    await clickAttr({ v5Task: '502' });
+    assert.ok(!htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('Main project draft'), 'opening task overlay must NOT copy project page draft into task textbox');
+    for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Task 502 reply draft' } });
+    await clickAttr({ v5CloseTaskOverlay: 'btn' });
+    assert.ok(htmlNow.includes('value="Main project draft"') && !htmlNow.includes('value="Task 502 reply draft"'), 'closing task overlay must preserve project page draft without leaking task draft');
+    await clickAttr({ v5Task: '502' });
+    assert.ok(htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('value="Task 502 reply draft"'), 'reopening task overlay must restore its own per-task draft');
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-session-composer', querySelector: () => ({ value: 'Task 502 reply draft' }) } });
+    }
+    await clickAttr({ v5CloseTaskOverlay: 'btn' });
+    assert.ok(htmlNow.includes('value="Main project draft"'), 'sending from task overlay must NOT clear the main project page draft');
+    assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'default Unread filter must isolate only unread done tasks');
+    await clickAttr({ v5MarkAllRead: '1', v5MarProj: 'hive', v5MarAgent: '50' });
+    const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');
+    assert.ok(marCall && marCall.body.project === 'hive' && marCall.body.agent_id === 50);
+    assert.ok(tasks[1].reviewed_at >= tasks[1].updated && tasks[2].reviewed_at >= tasks[2].updated && st.projects[0].unread_done_count === 0);
+    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Unread (0)') && htmlNow.includes('No unread tasks.'), 'Mark all read must clear unread tasks while keeping Unread (0) tab visible');
+    await clickAttr({ v5Atfilt: 'in_progress' });
+
+    // Transfer to Cloud shows in-flight spinner + disabled button, blocks double-clicks, and transitions to Cloud on completion
+    const txPromise = clickAttr({ v5Transfer: '501', v5Target: 'hive' });
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(htmlNow.includes('Transferring to Cloud…') && htmlNow.includes('class="spin"') && htmlNow.includes('disabled aria-busy="true"') && htmlNow.includes('v5-tx-banner'));
+    await clickAttr({ v5Transfer: '501', v5Target: 'hive' });
+    assert.equal(apiCalls.filter(c => c.url.includes('/transfer')).length, 1, 'in-flight transfer must ignore duplicate clicks');
+    resolveTransfer({ ok: true, agent_id: 50, task_id: 501, message: 'Moved to Cloud VM.' });
+    await txPromise;
+    assert.ok(!htmlNow.includes('Transferring to Cloud…') && htmlNow.includes('data-v5-runtime="Cloud"') && htmlNow.includes('Running in Cloud') && !htmlNow.includes('data-v5-transfer='));
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#3675 Right-panel Files collapsible folder tree: buildProjectFileTree, smart-expand, filter auto-expand, and controller toggle', async () => {
+  const files = [
+    { path: '/repo/README.md', rel_path: 'README.md', size: 512 },
+    { path: '/repo/src/app.js', rel_path: 'src/app.js', size: 1200 },
+    { path: '/repo/src/nested/util.js', rel_path: 'src/nested/util.js', size: 300 },
+    { path: '/repo/src/README.md', rel_path: 'src/README.md', size: 200 },
+    { path: '/repo/docs/guide.md', rel_path: 'docs/guide.md', size: 800 },
+  ];
+  const tree = buildProjectFileTree(files);
+  assert.equal(tree.fileCount, 5);
+  assert.deepEqual(tree.dirs.map(d => [d.name, d.fileCount]), [['docs', 1], ['src', 3]]);
+  assert.deepEqual(tree.files.map(f => f.name), ['README.md']);
+  assert.deepEqual(tree.dirs[1].files.map(f => f.name), ['README.md', 'app.js']);
+  assert.deepEqual(tree.dirs[1].dirs.map(d => [d.path, d.fileCount]), [['src/nested', 1]]);
+
+  // Smart-expanded when <= 12 files
+  const smallHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'repo', projectFiles: files, esc });
+  assert.ok(smallHtml.includes('data-v5-dir-toggle="src"') && smallHtml.includes('aria-expanded="true"') && smallHtml.includes('data-v5-open-file="/repo/src/nested/util.js"'));
+
+  // Default collapsed when > 12 files, auto-expanded when fileFilter is non-empty
+  const manyFiles = Array.from({ length: 15 }, (_, i) => ({ path: `/repo/pkg/file-${i}.js`, rel_path: `pkg/file-${i}.js`, size: 100 }));
+  const collapsedHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'repo', projectFiles: manyFiles, esc });
+  assert.ok(collapsedHtml.includes('data-v5-dir-toggle="pkg"') && collapsedHtml.includes('aria-expanded="false"') && !collapsedHtml.includes('file-0.js'));
+  const filteredHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'repo', projectFiles: manyFiles, fileFilter: 'file-3', esc });
+  assert.ok(filteredHtml.includes('data-v5-dir-toggle="pkg"') && filteredHtml.includes('aria-expanded="true"') && filteredHtml.includes('data-v5-open-file="/repo/pkg/file-3.js"'));
+
+  // Right-panel controller toggles & persists folder collapse/expand state
+  let renders = 0;
+  const rp = createRightPanelController({
+    api: async () => ({ files: manyFiles }),
+    getProjectSlug: () => 'repo',
+    onRender: () => { renders += 1; },
+  });
+  rp.setOpen(true, 'files');
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(rp.getRenderProps().expandedDirs.get('pkg'), undefined);
+  await rp.handleClick({ target: { closest: () => ({ dataset: { v5DirToggle: 'pkg' } }) } });
+  assert.equal(rp.getRenderProps().expandedDirs.get('pkg'), true);
+  const expandedHtml = renderRightPanelHtml({ ...rp.getRenderProps(), esc });
+  assert.ok(expandedHtml.includes('aria-expanded="true"') && expandedHtml.includes('file-0.js'));
+  await rp.handleClick({ target: { closest: () => ({ dataset: { v5DirToggle: 'pkg' } }) } });
+  assert.equal(rp.getRenderProps().expandedDirs.get('pkg'), false);
+  assert.ok(renders >= 3);
+});
+
+test('#3670 Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, internal UI chrome, and duplicate bubbles', () => {
+  assert.equal(stripTrailingEndTurn('Summary text\n```json\n{"done":true,"outcome":"ok"}\n```'), 'Summary text');
+  assert.equal(stripTrailingEndTurn('{"done":true,"outcome":"ok"}'), '');
+  assert.equal(stripTrailingEndTurn('{"tool":"end_turn","arguments":{"done":true}}'), '');
+  assert.equal(stripTrailingEndTurn('{"ok":true}'), '{"ok":true}');
+
+  const STEPS = new Set(['tool-item', 'tool', 'gate', 'command', 'subagent', 'files', 'progress']);
+  const rows = [
+    { id: 1, who: 'owner', text: 'Run checks' },
+    { id: 2, who: 'agent', text: 'Running checks now.\n{"done":false,"need":""}' },
+    { id: 3, who: 'ui', text: '<div class="v5-shell">chrome</div>' },
+    { id: 4, who: 'agent', text: '{"status":"ok","step":2}' },
+    { id: 5, who: 'tool-item', text: '{"id":"t1","tool":"end_turn","arguments":{"done":true}}' },
+    { id: 6, who: 'tool-item', text: '{"id":"t2","tool":"run_command","arguments":{"command":"npm test"}}' },
+    { id: 7, who: 'done', text: 'Running checks now.' },
+    { id: 8, who: 'agent', text: '<!doctype html><html><body>raw</body></html>' },
+    { id: 9, who: 'agent', text: '<!-- hidden comment only -->' },
+    { id: 10, who: 'agent', text: 'All tests passed!\n```json\n{"done":true}\n```' },
+  ];
+  const folded = foldLogBlocks(rows, { steps: STEPS, repTaskId: 77 });
+  assert.deepEqual(folded.map(b => b.steps ? ['steps', b.steps.map(s => s.label)] : [b.who, b.text]), [
+    ['owner', 'Run checks'],
+    ['agent', 'Running checks now.'],
+    ['steps', ['$ npm test']],
+    ['agent', 'All tests passed!'],
+  ]);
+  const indexSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
+  assert.ok(indexSrc.includes('message(b, null, Boolean(repTask?.id))'), 'V5 session Logs must pass inSession=true so legacy !chat task-tag buttons never render');
+});
+
+test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tasks, Knowledge Base, Always-On, Add-ons, and Voice (Parakeet + Kokoro TTS) intact', () => {
+  const webDir = import.meta.dirname;
+  assert.ok(!fs.existsSync(path.join(webDir, 'planner.html')) && !fs.existsSync(path.join(webDir, 'life-os.html')));
+  const devHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'voice', voiceStatus: { vm_installed: true, settings: { run_on: 'auto', auto_paste: true } }, ttsStatus: { vm_installed: true }, accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(!devHtml.includes('Life Coach') && devHtml.includes('Parakeet dictation') && devHtml.includes('Kokoro TTS') && devHtml.includes('tab=transcripts'));
+  const ownerState = { now: Date.now(), tasks: [{ id: 1, assignee: 'owner', status: 'open', project: 'hive', title: 'Buy coffee' }, { id: 2, assignee: 'owner', status: 'needs', project: 'hive', title: 'Review doc' }], approvals: [], apps: [], always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }], projects: [{ slug: 'hive', name: 'Hive', has_folder: true }], objects: [] };
+  const homeHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'home' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
+  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Buy coffee') && !homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && homeHtml.includes('Always-On') && homeHtml.includes('Knowledge') && homeHtml.includes('Add-ons'));
+  assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must be omitted when only owner tasks exist');
+  const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
+  assert.ok(projHtml.includes('Your tasks') && projHtml.includes('Buy coffee'), 'Project view must still render Your tasks');
+});
+
+test('#3795 Empty project right-click context menu renders actionable items, archives via API, and deriveProjects excludes archived projects', async () => {
+  const now = 1_767_200_000_000;
+  const st = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [
+      { slug: 'empty-proj', name: 'Empty Project', path: '/Users/you/empty-proj', has_folder: true },
+      { slug: 'no-path-proj', name: 'No Path Project', has_folder: true },
+      { slug: 'old-proj', name: 'Old Project', path: '/Users/you/old-proj', has_folder: true, status: 'archived' },
+    ],
+    tasks: [
+      { id: 701, agent_id: 70, project: 'old-proj', title: 'Archived task', status: 'done', updated: now - 5000 },
+    ],
+  };
+
+  // 1. deriveProjects excludes archived projects even if historical tasks remain
+  const derived = deriveProjects(st);
+  assert.ok(derived.some(p => p.slug === 'empty-proj') && derived.some(p => p.slug === 'no-path-proj'));
+  assert.ok(!derived.some(p => p.slug === 'old-proj'), 'deriveProjects must exclude projects with status: archived');
+
+  // 2. Controller right-click on 0-task project renders Open project, Copy folder path, Archive project… (never dead label) and archive-project posts to /api/projects/<encoded>/archive
+  const rootListeners = new Map(), apiCalls = [];
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body, method) => { apiCalls.push({ url, body, method }); return { ok: true, log: [], subagents: [] }; },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+
+    // Right-click 0-task project with path
+    for (const fn of rootListeners.get('contextmenu') || []) {
+      fn({ preventDefault() {}, clientX: 40, clientY: 90, target: { closest: () => ({ dataset: { v5Proj: 'empty-proj' } }) } });
+    }
+    assert.ok(htmlNow.includes('data-v5-ctx-act="open-project"') && htmlNow.includes('Open project'));
+    assert.ok(htmlNow.includes('data-v5-ctx-act="copy-path"') && htmlNow.includes('Copy folder path'));
+    assert.ok(htmlNow.includes('data-v5-ctx-act="archive-project"') && htmlNow.includes('Archive project…'));
+    assert.ok(!htmlNow.includes('No active session yet'));
+
+    // Click open-project navigates into project, then right-click + click archive-project posts archive API and returns Home
+    for (const fn of rootListeners.get('click') || []) {
+      await fn({ target: { closest: sel => sel.includes('data-v5-ctx-act') ? { dataset: { v5CtxAct: 'open-project' } } : null } });
+    }
+    assert.ok(htmlNow.includes('No agent tasks in empty-proj yet.'));
+
+    for (const fn of rootListeners.get('contextmenu') || []) {
+      fn({ preventDefault() {}, clientX: 40, clientY: 90, target: { closest: () => ({ dataset: { v5Proj: 'empty-proj' } }) } });
+    }
+    for (const fn of rootListeners.get('click') || []) {
+      await fn({ target: { closest: sel => sel.includes('data-v5-ctx-act') ? { dataset: { v5CtxAct: 'archive-project' } } : null } });
+    }
+    assert.ok(apiCalls.some(c => c.url === '/api/projects/empty-proj/archive' && c.body?.slug === 'empty-proj'), 'archive-project must call POST /api/projects/<encoded>/archive with { slug }');
+    assert.ok(htmlNow.includes('id="v5-home-composer"') && !htmlNow.includes('Active tasks'), 'archiving currently viewed project must navigate back to Home');
+
+    // Right-click 0-task project without path omits Copy folder path but keeps Open project and Archive project…
+    for (const fn of rootListeners.get('contextmenu') || []) {
+      fn({ preventDefault() {}, clientX: 40, clientY: 90, target: { closest: () => ({ dataset: { v5Proj: 'no-path-proj' } }) } });
+    }
+    assert.ok(htmlNow.includes('data-v5-ctx-act="open-project"') && htmlNow.includes('data-v5-ctx-act="archive-project"'));
+    assert.ok(!htmlNow.includes('data-v5-ctx-act="copy-path"') && !htmlNow.includes('No active session yet'));
+    ctl.render(true);
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#3878/#3874 Empty project composer (named + general) and Home Ready to review section (cap, disclosure, 1-click Mark all read, auto-hide when empty)', async () => {
+  const now = 1_767_400_000_000;
+  const projects = [
+    { slug: 'empty-app', name: 'Empty App', path: '/Users/you/empty-app', has_folder: true, unread_done_count: 0 },
+    { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, done_count: 8, unread_done_count: 7 },
+  ];
+  // 1. Empty named project (route === 'agent' && !agent && namedSlug) AND general/empty project (route === 'project') both render working start composer
+  const emptySt = { now, projects, tasks: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const derivedEmpty = deriveProjects(emptySt);
+  const emptyNamedHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'agent', projectSlug: 'empty-app' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(emptyNamedHtml.includes('id="v5-lead-start-composer"') && emptyNamedHtml.includes('id="v5-lead-start-inp"') && emptyNamedHtml.includes('data-v5-proj-slug="empty-app"') && emptyNamedHtml.includes('Message empty-app lead agent…'), 'empty named project must render start composer');
+  const generalProjHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'project', projectSlug: '' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(generalProjHtml.includes('id="v5-lead-start-composer"') && generalProjHtml.includes('id="v5-lead-start-inp"') && generalProjHtml.includes('data-v5-proj-slug=""') && generalProjHtml.includes('Start a new session in General…'), 'general/empty route === project must render start composer');
+
+  // 2. Home Ready to review auto-hides completely when no unread completed agent tasks exist (zero 0-count chrome)
+  const emptyHomeHtml = renderCalmRailShellHtml({ state: emptySt, ui: { route: 'home' }, projects: derivedEmpty, views: [], market: [], esc });
+  assert.ok(!emptyHomeHtml.includes('Ready to review') && !emptyHomeHtml.includes('data-v5-mark-all-read="all"') && !emptyHomeHtml.includes('Active tasks') && !emptyHomeHtml.includes('Your tasks'));
+
+  // 3. Home Ready to review shows unread done agent tasks below Waiting on you, caps at 6 with Show all N, excludes read/owner/bg/subagent, and Mark all read clears all in 1 click
+  const reviewTasks = Array.from({ length: 7 }, (_, i) => ({
+    id: 8741 + i, agent_id: 10, project: i === 0 ? '' : 'hive', title: `Completed result ${i + 1}`,
+    status: 'done', updated: now - (i + 1) * 60_000, reviewed_at: 0,
+  }));
+  const st = {
+    now, projects: projects.map(p => ({ ...p })), approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    tasks: [
+      { id: 8700, agent_id: 10, project: 'hive', title: 'Approve rollout', status: 'needs', updated: now - 30_000 },
+      ...reviewTasks,
+      { id: 8790, agent_id: 10, project: 'hive', title: 'Already read task', status: 'done', updated: now - 20_000, reviewed_at: now - 10_000 },
+      { id: 8791, agent_id: 10, project: 'hive', title: 'Owner completed', assignee: 'owner', status: 'done', updated: now - 15_000, reviewed_at: 0 },
+      { id: 8792, agent_id: 10, project: 'hive', title: 'Index My Life (Incremental Sync)', status: 'done', updated: now - 10_000, reviewed_at: 0 },
+      { id: 8793, agent_id: 11, project: 'hive', parent_task_id: 8700, is_subagent: true, title: 'Subagent done', status: 'done', updated: now - 5_000, reviewed_at: 0 },
+    ],
+  };
+  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
+  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Ready to review') && homeHtml.indexOf('Waiting on you') < homeHtml.indexOf('Ready to review'), 'Ready to review must appear directly below Waiting on you');
+  assert.ok(homeHtml.includes('v5-st-unread') && homeHtml.includes('Completed result 1') && homeHtml.includes('General, 1m') && homeHtml.includes('hive, 2m') && !homeHtml.includes('·'), 'Ready to review rows must show green unread icon, clean title, and project + relative time without middle dot');
+  assert.ok(!homeHtml.includes('Completed result 7') && homeHtml.includes('data-v5-more-review="1"') && homeHtml.includes('Show all 7'), 'Ready to review must cap at 6 visible rows with Show all 7 progressive disclosure');
+  assert.ok(!homeHtml.includes('Already read task') && !homeHtml.includes('Owner completed') && !homeHtml.includes('Index My Life (Incremental Sync)') && !homeHtml.includes('Subagent done'));
+  assert.ok(!homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'));
+
+  // 4. Controller interactions: Show all 7 toggle, 1-click Mark all read on Home, and submitting from both empty named project and General project
+  const rootListeners = new Map(), apiCalls = [];
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body, method) => { apiCalls.push({ url, body, method }); return { ok: true, id: 9901, log: [], subagents: [] }; },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const clickAttr = async dataset => {
+      for (const fn of rootListeners.get('click') || []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('data-v5-') ? { dataset } : null) } });
+      }
+    };
+    await clickAttr({ v5MoreReview: '1' });
+    assert.ok(htmlNow.includes('Completed result 7') && htmlNow.includes('Show fewer'), 'Show all 7 must expand remaining Ready to review rows');
+    await clickAttr({ v5MarkAllRead: 'all' });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/mark-all-read' && Object.keys(c.body || {}).length === 0), 'Home Mark all read must post {} to /api/tasks/mark-all-read');
+    assert.ok(st.projects.every(p => p.unread_done_count === 0) && !htmlNow.includes('Ready to review'), 'Home Mark all read must immediately clear all unread done counts and auto-hide Ready to review');
+
+    // Empty named project composer submit sends project slug
+    ctl.openProject('empty-app');
+    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug="empty-app"'));
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: 'empty-app' }, querySelector: () => ({ value: 'Kick off empty-app' }) } });
+    }
+    assert.ok(apiCalls.some(c => c.url === '/api/sessions' && c.body?.project === 'empty-app' && c.body?.prompt === 'Kick off empty-app'));
+
+    // General project (route === 'project') composer submit works with empty slug
+    ctl.openProject('');
+    assert.ok(htmlNow.includes('id="v5-lead-start-composer"') && htmlNow.includes('data-v5-proj-slug=""'));
+    for (const fn of rootListeners.get('submit') || []) {
+      await fn({ preventDefault() {}, target: { id: 'v5-lead-start-composer', dataset: { v5ProjSlug: '' }, querySelector: () => ({ value: 'Start general session' }) } });
+    }
+    const genCall = apiCalls.find(c => c.url === '/api/sessions' && c.body?.prompt === 'Start general session');
+    assert.ok(genCall && !genCall.body.project, 'General project composer must start a session without requiring a named project slug');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});

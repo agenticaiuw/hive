@@ -283,7 +283,7 @@ impl Hive {
 
     pub(crate) fn close_checklist_task_done(self: &Arc<Self>, agent: i64, tid: i64, row: &Value, item: &Value, ts: i64) -> Result<Value, String> {
         let (old_out, old_html, old_diff, old_ctrl) = (s(&row["outcome"]), s(&row["outcome_html"]), s(&row["outcome_diff"]), s(&row["controls_json"]));
-        let (existing_at, existing_updated, existing_reviewed) = (row["at"].as_i64().unwrap_or(0), row["updated"].as_i64().unwrap_or(0), row["reviewed_at"].as_i64().unwrap_or(0));
+        let (existing_updated, existing_reviewed) = (row["updated"].as_i64().unwrap_or(0), row["reviewed_at"].as_i64().unwrap_or(0));
         let has_existing = !old_out.trim().is_empty() || !old_html.trim().is_empty() || !old_diff.trim().is_empty() || !old_ctrl.trim().is_empty();
         let (keep_req, raw_out, out_html, out_diff) = (item["keep_outcome"] == true, s(&item["outcome"]), s(&item["outcome_html"]), s(&item["outcome_diff"]));
         let controls_json = item.get("setting_controls").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|a| serde_json::to_string(a).ok()).unwrap_or_default();
@@ -292,17 +292,12 @@ impl Hive {
             return Err(format!("Give a concrete verified `outcome`, `outcome_html`, `outcome_diff`, or `setting_controls` when closing task #{tid}."));
         }
         let out = if keep_req || raw_out.trim().is_empty() { String::new() } else { self.auto_upload_outcome_images(&raw_out, &self.task_folder(tid)) };
-        let explicit_keep = has_existing && (keep_req || caller_empty);
-        let identical = has_existing && out.trim() == old_out.trim() && out_html.trim() == old_html.trim() && out_diff.trim() == old_diff.trim() && controls_json == old_ctrl;
-        let owner_engaged = self.task_owner_engaged(agent, tid, row);
-        let has_followup = self.db.get("select 1 from tasks where agent_id=?1 and id>?2 and mode='checklist' and status!='dropped' and (coalesce(follows_up_id,0)=?2 or at>?3) limit 1", args!(agent, tid, existing_at)).is_some();
-        let no_new_rich = (out_html.trim().is_empty() || out_html.trim() == old_html.trim()) && (out_diff.trim().is_empty() || out_diff.trim() == old_diff.trim()) && (controls_json.is_empty() || controls_json == old_ctrl) && !Self::outcome_introduces_new_refs(&old_out, &out);
-        let preserve_existing = explicit_keep || identical || (has_existing && no_new_rich && (owner_engaged || has_followup) && Self::is_housekeeping_recap_closure(&old_out, &out, has_followup));
+        let (preserve_existing, engaged_or_followup) = self.should_preserve_existing_outcome(agent, tid, row, item, &out, &out_html, &out_diff, &controls_json);
         if preserve_existing {
             let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Interactive outcome attached" };
             let prog = format!("[done] {}", short(summary_src, 240));
             let new_updated = if existing_updated > 0 { existing_updated } else { ts };
-            let new_reviewed = if owner_engaged || has_followup {
+            let new_reviewed = if engaged_or_followup {
                 if s(&row["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
             } else { existing_reviewed };
             self.db.run("update tasks set status='done', needs_kind='', progress=?, why='', need='', started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, tid));
@@ -426,5 +421,204 @@ impl Hive {
         (!old_t.is_empty() && overlap >= 0.65 && new_len <= old_len + 60)
             || (has_followup && (meta_hits >= 1 || (!old_t.is_empty() && overlap >= 0.40 && new_len <= old_len + 80)))
             || (new_len <= old_len.max(240) + 120 && (meta_hits >= 2 || (!old_t.is_empty() && meta_hits >= 1 && overlap >= 0.35)))
+    }
+
+    /// Shared boilerplate/recap outcome-preservation check for both `end_tasks` (`close_checklist_task_done`)
+    /// and `scheduler_lifecycle::finish()` (`checklist` / `external` closures).
+    /// Returns `(preserve_existing, owner_engaged_or_has_followup)`.
+    pub(crate) fn should_preserve_existing_outcome(
+        &self,
+        agent: i64,
+        tid: i64,
+        row: &Value,
+        item: &Value,
+        out: &str,
+        out_html: &str,
+        out_diff: &str,
+        controls_json: &str,
+    ) -> (bool, bool) {
+        let (old_out, old_html, old_diff, old_ctrl) = (
+            s(&row["outcome"]),
+            s(&row["outcome_html"]),
+            s(&row["outcome_diff"]),
+            s(&row["controls_json"]),
+        );
+        let existing_at = row["at"].as_i64().unwrap_or(0);
+        let has_existing = !old_out.trim().is_empty()
+            || !old_html.trim().is_empty()
+            || !old_diff.trim().is_empty()
+            || !old_ctrl.trim().is_empty();
+        if !has_existing {
+            return (false, false);
+        }
+        let keep_req = item["keep_outcome"] == true;
+        let caller_empty = out.trim().is_empty()
+            && out_html.trim().is_empty()
+            && out_diff.trim().is_empty()
+            && controls_json.is_empty();
+        let explicit_keep = keep_req || caller_empty;
+        let identical = out.trim() == old_out.trim()
+            && out_html.trim() == old_html.trim()
+            && out_diff.trim() == old_diff.trim()
+            && (controls_json.is_empty() || controls_json == old_ctrl);
+        let owner_engaged = self.task_owner_engaged(agent, tid, row);
+        let has_followup = self
+            .db
+            .get(
+                "select 1 from tasks where agent_id=?1 and id>?2 and mode in ('checklist','external') and status!='dropped' and (coalesce(follows_up_id,0)=?2 or at>?3) limit 1",
+                args!(agent, tid, existing_at),
+            )
+            .is_some();
+        let no_new_rich = (out_html.trim().is_empty() || out_html.trim() == old_html.trim())
+            && (out_diff.trim().is_empty() || out_diff.trim() == old_diff.trim())
+            && (controls_json.is_empty() || controls_json == old_ctrl)
+            && !Self::outcome_introduces_new_refs(&old_out, out);
+        let preserve = explicit_keep
+            || identical
+            || (no_new_rich
+                && (owner_engaged || has_followup)
+                && Self::is_housekeeping_recap_closure(&old_out, out, has_followup));
+        (preserve, owner_engaged || has_followup)
+    }
+
+    /// Guard for parent subagent recovery (`handoff(action='resume'|'drop')`):
+    /// control plane can manage any task; a worker can only manage its own child subagents
+    /// or same-project secondary subagents (never itself or unrelated projects).
+    pub(crate) fn can_manage_subagent(&self, actor: ops::Actor, to_tid: i64) -> Result<(), String> {
+        if to_tid <= 0 { return Err("Give a valid target subagent task id.".into()); }
+        let target = self.db.get(
+            "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.project,'') as project, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as agent_role, coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) as parent_task_id, trim(coalesce(json_extract(r.context,'$.handoff_from'),'')) as handoff_from from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?",
+            args!(to_tid),
+        ).ok_or_else(|| format!("No such task #{to_tid}."))?;
+        if actor.is_control_plane() { return Ok(()); }
+        if to_tid == actor.task_id { return Err("Cannot resume or drop your own task via handoff.".into()); }
+        let t_aid = target["agent_id"].as_i64().unwrap_or(0);
+        if actor.agent_id > 0 && t_aid == actor.agent_id {
+            return Err("Target belongs to the same session agent, not a child subagent.".into());
+        }
+        let parent_id = target["parent_task_id"].as_i64().unwrap_or(0);
+        if parent_id > 0 {
+            if parent_id == actor.task_id { return Ok(()); }
+            if actor.agent_id > 0 && self.db.get("select 1 from tasks where id=? and agent_id=? limit 1", args!(parent_id, actor.agent_id)).is_some() {
+                return Ok(());
+            }
+        }
+        let hf = s(&target["handoff_from"]);
+        if !hf.is_empty() && actor.agent_id > 0 && self.db.get("select name from agents where id=?", args!(actor.agent_id)).is_some_and(|r| s(&r["name"]) == hf) {
+            return Ok(());
+        }
+        let caller_proj = self.db.get("select coalesce(project,'') as p from tasks where id=?", args!(actor.task_id))
+            .map(|r| super::project_lead::canonical_project_slug(self, &s(&r["p"])))
+            .unwrap_or_default();
+        let target_proj = super::project_lead::canonical_project_slug(self, &s(&target["project"]));
+        if super::project_lead::is_named_project(&caller_proj) && caller_proj.eq_ignore_ascii_case(&target_proj) {
+            let is_sub_target = parent_id > 0 || s(&target["agent_role"]) == "subagent" || s(&target["mode"]) == "subagent";
+            let is_secondary = super::project_lead::resolve_project_lead(self, &caller_proj)
+                .is_some_and(|(lead_aid, lead_tid)| to_tid != lead_tid && (t_aid <= 0 || t_aid != lead_aid));
+            if is_sub_target || is_secondary { return Ok(()); }
+        }
+        Err(format!("Permission denied: task #{to_tid} is not a child or same-project subagent of this session."))
+    }
+
+    pub(crate) fn handoff_resume_subagent(self: &Arc<Self>, actor: ops::Actor, to_tid: i64, a: &Value) -> Result<Value, String> {
+        self.can_manage_subagent(actor, to_tid)?;
+        let row = self.db.get("select status from tasks where id=?", args!(to_tid)).ok_or_else(|| format!("No such task #{to_tid}."))?;
+        if s(&row["status"]) == "dropped" { return Err(format!("Task #{to_tid} was dropped and cannot be resumed.")); }
+        let has_cfg = ["provider", "model", "effort"].iter().any(|k| !s(&a[*k]).trim().is_empty());
+        let text = s(&a["text"]).trim().to_string();
+        if has_cfg {
+            let mut cfg_a = a.clone();
+            if !text.is_empty() {
+                // Apply config without double-spawning a turn; `message_task` below wakes with `text`.
+                let cur = self.db.get("select provider, model, effort from tasks where id=?", args!(to_tid));
+                let (prov, mdl, eff) = super::model_routing::resolve_direct_runtime(self, a, cur.as_ref());
+                let mut cfg = json!({"resume": false});
+                if !s(&a["provider"]).trim().is_empty() && !prov.is_empty() { cfg["provider"] = json!(prov); }
+                if !s(&a["model"]).trim().is_empty() && !mdl.is_empty() { cfg["model"] = json!(mdl); }
+                if (!s(&a["effort"]).trim().is_empty() || super::model_routing::extract_inline_effort(&s(&a["model"])).is_some()) && !eff.is_empty() { cfg["effort"] = json!(eff); }
+                let _ = self.update_task_config(to_tid, &cfg)?;
+            } else {
+                let _ = super::model_routing::reconfigure_subagent(self, to_tid, &cfg_a)?;
+            }
+            if cfg_a.is_object() { cfg_a["reconfigured"] = json!(true); }
+        }
+        if !text.is_empty() {
+            let from_lbl = if actor.is_control_plane() { "orchestrator".into() } else { format!("worker #{}", actor.task_id) };
+            self.message_task(to_tid, 0, &text, &from_lbl)?;
+        } else if !has_cfg {
+            self.resume_task(to_tid)?;
+        }
+        if let Some(em) = a["estimated_mins"].as_i64().filter(|&n| n > 0) {
+            self.db.run("update tasks set estimated_mins=? where id=?", args!(em.clamp(1, 10_080), to_tid));
+        }
+        let st = self.db.get("select status from tasks where id=?", args!(to_tid)).map(|r| s(&r["status"])).unwrap_or_default();
+        Ok(json!({"ok": true, "resumed": to_tid, "status": st, "reconfigured": has_cfg}))
+    }
+
+    pub(crate) fn handoff_drop_subagent(self: &Arc<Self>, actor: ops::Actor, to_tid: i64) -> Result<Value, String> {
+        self.can_manage_subagent(actor, to_tid)?;
+        self.drop_task(to_tid);
+        Ok(json!({"ok": true, "dropped": to_tid}))
+    }
+
+    /// Enriches `handoff(action="list")` session rows with each session's active tasks and active global
+    /// compute/quota resource footprints (`gpu:*`, `quota:*`, etc.), and appends any active cross-project
+    /// global resource holders not already present so agents can discover cross-project `depends_on` targets.
+    pub(crate) fn enrich_handoff_list(&self, rows: &mut Vec<Value>) {
+        let mut res_by_task: HashMap<i64, Vec<String>> = HashMap::new();
+        for o in self.db.all(
+            "select t.id, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs')",
+            &[],
+        ) {
+            let tid = o["id"].as_i64().unwrap_or(0);
+            if tid <= 0 { continue; }
+            let data: Value = serde_json::from_str(&s(&o["data_json"])).unwrap_or(Value::Null);
+            let mut tags: Vec<String> = Vec::new();
+            for k in ["writes", "reads"] {
+                for tok in data[k].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if Self::is_global_resource_footprint(tok) && !tags.iter().any(|x| x == tok) {
+                        tags.push(tok.to_string());
+                    }
+                }
+            }
+            if !tags.is_empty() { res_by_task.insert(tid, tags); }
+        }
+        let mut tasks_by_agent: HashMap<i64, Vec<Value>> = HashMap::new();
+        for t in self.db.all(
+            "select id, coalesce(agent_id,0) as agent_id, title, project, status from tasks where status in ('working','open','queued','waiting_on','needs') and coalesce(quote,'')!='Imported session' and coalesce(assignee,'agent')!='owner' order by case status when 'working' then 0 when 'open' then 1 when 'waiting_on' then 2 when 'queued' then 3 else 4 end, id desc limit 200",
+            &[],
+        ) {
+            let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+            if tid <= 0 || aid <= 0 { continue; }
+            let bucket = tasks_by_agent.entry(aid).or_default();
+            if bucket.len() >= 8 { continue; }
+            let mut item = json!({"id": tid, "title": short(&s(&t["title"]), 90), "status": s(&t["status"]), "project": s(&t["project"])});
+            if let Some(rs) = res_by_task.get(&tid) { item["resources"] = json!(rs); }
+            bucket.push(item);
+        }
+        let mut seen_tids: HashSet<i64> = HashSet::new();
+        for r in rows.iter_mut() {
+            let (tid, aid) = (r["id"].as_i64().unwrap_or(0), r["agent_id"].as_i64().unwrap_or(0));
+            if tid > 0 { seen_tids.insert(tid); }
+            let mut row_res: Vec<String> = res_by_task.get(&tid).cloned().unwrap_or_default();
+            if let Some(at) = tasks_by_agent.get(&aid) {
+                for it in at {
+                    for rs in it["resources"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !row_res.iter().any(|x| x == rs) { row_res.push(rs.to_string()); }
+                    }
+                }
+                r["active_tasks"] = json!(at);
+            }
+            if !row_res.is_empty() { r["resources"] = json!(row_res); }
+        }
+        // Surface any active global-resource holder outside the top-50 session window so agents never miss a shared GPU/quota lock.
+        for (tid, tags) in res_by_task {
+            if seen_tids.contains(&tid) { continue; }
+            if let Some(t) = self.db.get("select id, coalesce(agent_id,0) as agent_id, title, project, coalesce(mode,'worker') as mode, status, substr(coalesce(progress,''),1,140) as progress, provider, updated from tasks where id=?", args!(tid)) {
+                let mut entry = t;
+                entry["resources"] = json!(tags);
+                rows.push(entry);
+            }
+        }
     }
 }

@@ -298,6 +298,11 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
     return `<div class="v5-rp-subhead"><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-back="1">← Subagents</button><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${st ? `<span class="v5-meta">${esc(st)}</span>` : ''}</div><button type="button" class="v5-qbtn" data-v5-sub-refresh="1">Refresh</button></div>${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${subActionsHtml}`;
   }
   if (!subagents.length) return '<div class="v5-rp-scroll"><div class="v5-rp-empty">No subagents for this session yet.</div></div>';
+  const isPausedSub = s => Boolean(s && (s.status === 'needs' || isSubError(s)) && Number(s.task_id) > 0);
+  const pausedSubs = subagents.filter(isPausedSub);
+  const bulkBar = pausedSubs.length > 0
+    ? `<div class="v5-rp-subhead"><span class="v5-meta">${pausedSubs.length} paused</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-resume-all="1">Resume paused (${pausedSubs.length})</button><button type="button" class="v5-qbtn" data-v5-sub-dismiss-all="1">Dismiss paused</button></div></div>`
+    : '';
   const rows = subagents.map(s => {
     const meta = [s.model, s.effort].map(x => String(x || '').trim()).filter(Boolean).join(', ');
     const isWork = isSubWorking(s);
@@ -313,9 +318,13 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
             : `<span class="v5-meta">${esc(agoShort(now, s.updated) || 'Done')}</span>`)));
     const lead = statusIconHtml(isWork ? 'running' : (isErr ? 'error' : (isOwnerWait ? 'waiting' : (isOtherPause ? 'dependency' : 'readDone'))));
     const tip = [s.name || 'Subagent', s.activity || s.summary || s.prompt || ''].filter(Boolean).join(' — ');
+    if (isPausedSub(s)) {
+      const subTid = Number(s.task_id);
+      return `<div class="v5-srow v5-sub-row" title="${esc(tip)}"><button type="button" class="v5-sub-main" data-v5-sub-id="${esc(s.id)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span>${stHtml}</button><div class="v5-acts v5-sub-inline-acts" style="flex:none;flex-wrap:nowrap"><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-retry="${subTid}">Resume</button><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-dismiss="${subTid}">Dismiss</button></div></div>`;
+    }
     return `<button type="button" class="v5-srow" data-v5-sub-id="${esc(s.id)}" title="${esc(tip)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${meta ? `<span class="v5-meta">${esc(meta)}</span>` : ''}${stHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
   }).join('');
-  return `<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
+  return `${bulkBar}<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
 
 function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = false, filesError = '', fileFilter = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {

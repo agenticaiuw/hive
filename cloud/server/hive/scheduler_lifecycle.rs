@@ -292,7 +292,7 @@ impl Hive {
     }
 
     pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
-        let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title, mode) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]), s(&info["mode"]));
         let reply_txt = s(&e["reply"]);
         if !reply_txt.trim().is_empty() {
@@ -301,24 +301,42 @@ impl Hive {
         }
         if e["done"] == true {
             let (out, out_html, out_diff, out_ctrl) = (!matches!(mode.as_str(), "checklist" | "external")).then(|| crate::db::catchup_view::resolve_direct_session_deliverable(self, task, agent, req_id, &s(&e["outcome"]), &s(&e["outcome_html"]), &s(&e["outcome_diff"]), &s(&info["controls_json"]))).flatten().unwrap_or_else(|| (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"])));
-            let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
-            let prog = format!("[done] {}", short(summary_src, 240));
             let ts = now();
-            let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
-            if e["manual"] == true { self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=max(coalesce(reviewed_at,0), coalesce(nullif(updated,0), at, ?)), updated=coalesce(nullif(updated,0), at, ?) where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, ts, ts, task)); }
-            else { self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, chg, chg, ts, task)); }
+            let (preserve_existing, engaged_or_followup) = if e["manual"] != true && matches!(mode.as_str(), "checklist" | "external") {
+                self.should_preserve_existing_outcome(agent, task, &info, e, &out, &out_html, &out_diff, &out_ctrl)
+            } else {
+                (false, false)
+            };
+            let eff_out = if preserve_existing { s(&info["outcome"]) } else { out.clone() };
+            if preserve_existing {
+                let (old_out, old_diff) = (s(&info["outcome"]), s(&info["outcome_diff"]));
+                let summary_src = if !old_out.trim().is_empty() { old_out.trim() } else if !old_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
+                let prog = format!("[done] {}", short(summary_src, 240));
+                let (existing_updated, existing_reviewed) = (info["updated"].as_i64().unwrap_or(0), info["reviewed_at"].as_i64().unwrap_or(0));
+                let new_updated = if existing_updated > 0 { existing_updated } else { ts };
+                let new_reviewed = if engaged_or_followup {
+                    if s(&info["status"]) == "done" && existing_reviewed > 0 && existing_reviewed >= new_updated { existing_reviewed } else { existing_reviewed.max(new_updated).max(ts) }
+                } else { existing_reviewed };
+                self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=?, updated=? where id=?", args!(prog, ts, new_reviewed, new_updated, task));
+            } else {
+                let summary_src = if !out.trim().is_empty() { out.as_str() } else if !out_diff.trim().is_empty() { "Diff attached" } else { "Rich outcome attached" };
+                let prog = format!("[done] {}", short(summary_src, 240));
+                let chg = i64::from(s(&info["status"]) != "done" || s(&info["outcome"]).trim() != out.trim() || (!out_html.is_empty() && s(&info["outcome_html"]).trim() != out_html.trim()) || (!out_diff.is_empty() && s(&info["outcome_diff"]).trim() != out_diff.trim()));
+                if e["manual"] == true { self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=max(coalesce(reviewed_at,0), coalesce(nullif(updated,0), at, ?)), updated=coalesce(nullif(updated,0), at, ?) where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, ts, ts, task)); }
+                else { self.db.run("update tasks set status='done', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, controls_json=case when ?!='' then ? else controls_json end, progress=?, started_at=case when coalesce(started_at,0)=0 then at else started_at end, completed_at=case when coalesce(completed_at,0)=0 then ? else completed_at end, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out, out_html, out_html, out_diff, out_diff, out_ctrl, out_ctrl, prog, ts, chg, chg, ts, task)); }
+            }
             self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task));
             ops::resolve_open_clarifications(self, task, agent, "task_done");
             self.advance_or_set_agent_status(agent, "done");
             self.release_all(agent);
             self.close_agent_tabs(task);
-            self.log(agent, task, 0, "done", &out);
-            ops::record_project_outcome(self, &proj, task, &title, &out);
-            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&out, 240)));
+            self.log(agent, task, 0, "done", &eff_out);
+            ops::record_project_outcome(self, &proj, task, &title, &eff_out);
+            self.log(0, task, 0, "worker", &format!("Task #{task} ({}) done: {}", short(&title, 100), short(&eff_out, 240)));
             self.unblock_dependents(task);
             if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
                 self.promote_queued_subagents(pid);
-                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(&out, 400)), "handoff");
+                let _ = self.message_task(pid, 0, &format!("Subagent #{task} ({}) finished: {}", short(&title, 80), short(&eff_out, 400)), "handoff");
             }
         } else {
             let unresolved = self.unresolved_deps(&self.task_deps(&info));
@@ -387,7 +405,13 @@ impl Hive {
             e
         };
         if e["done"] == true {
-            if let Err((tag, msg)) = self.check_completion_gates(agent, task, e) { self.log(agent, task, 0, "gate", tag); return Err(msg); }
+            let mut gate_e = e.clone();
+            if e["manual"] != true && (e["keep_outcome"] == true || s(&e["outcome"]).trim().is_empty()) {
+                if let Some(existing) = self.db.get("select coalesce(outcome,'') as o from tasks where id=?", args!(task)).map(|r| s(&r["o"])).filter(|o| !o.trim().is_empty()) {
+                    if let Some(m) = gate_e.as_object_mut() { m.insert("outcome".into(), json!(existing)); }
+                }
+            }
+            if let Err((tag, msg)) = self.check_completion_gates(agent, task, &gate_e) { self.log(agent, task, 0, "gate", tag); return Err(msg); }
         } else {
             let mut passed_deps = Self::parse_depends_on(&e["depends_on"]);
             for d in Self::parse_depends_on(&e["depends_on_json"]) { if d > 0 && !passed_deps.contains(&d) { passed_deps.push(d); } }

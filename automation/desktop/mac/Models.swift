@@ -69,7 +69,9 @@ struct ProjectItem: Identifiable, Equatable {
     var doneCount: Int = 0
     var unreadDoneCount: Int = 0
     var subagentOwnerWaitingCount: Int = 0
-    init(slug: String, title: String, path: String, status: String = "active", leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0, subagentOwnerWaitingCount: Int = 0) {
+    var lastOutcomeAt: Int64 = 0
+    var createdAt: Int64 = 0
+    init(slug: String, title: String, path: String, status: String = "active", leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0, subagentOwnerWaitingCount: Int = 0, lastOutcomeAt: Int64 = 0, createdAt: Int64 = 0) {
         self.slug = slug; self.title = title; self.path = path
         self.status = status
         self.leadAgentId = leadAgentId; self.leadTaskId = leadTaskId
@@ -77,6 +79,7 @@ struct ProjectItem: Identifiable, Equatable {
         self.hasFolder = hasFolder ?? (!path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vmPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount
         self.subagentOwnerWaitingCount = subagentOwnerWaitingCount
+        self.lastOutcomeAt = lastOutcomeAt; self.createdAt = createdAt
     }
 }
 func hiveNeedsKindLabel(_ raw: String, isError: Bool = false) -> String {
@@ -206,6 +209,9 @@ struct TaskItem: Identifiable, Equatable {
     var subagentWaitingCount = 0
     var subagentErrorCount = 0
     var waitingSubagentIds: [String] = []
+    var outcomeAt: Int64 = 0
+    var at: Int64 = 0
+    var effectiveOutcomeAt: Int64 { outcomeAt > 0 ? outcomeAt : (status == "done" ? completedAt : 0) }
     var isPausedNonOwner: Bool {
         let k = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return status == "needs" && (k == "parent" || k == "harness")
@@ -257,7 +263,11 @@ struct TaskItem: Identifiable, Equatable {
         if !est.isEmpty && !actual.isEmpty { return "\(est) / \(actual)" }
         return !actual.isEmpty ? actual : est
     }
-    var isExternalSession: Bool { agentRole == "external" || mode == "external" || sessionIsExternal }
+    var isExternalSession: Bool {
+        if ["worker", "subagent", "orchestrator"].contains(agentRole) { return false }
+        if agentId > 0 && !sessionIsExternal { return false }
+        return agentRole == "external" || mode == "external" || sessionIsExternal
+    }
     var canRetire: Bool { status != "dropped" }
     var isBackgroundService: Bool { isSystemService || title.hasPrefix("Index My Life (Incremental") }
     var effectiveNeedsIsError: Bool {

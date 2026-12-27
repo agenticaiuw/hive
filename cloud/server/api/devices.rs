@@ -39,9 +39,13 @@ pub(crate) fn task_device_label(task: &Value, nodes: &[Value]) -> String {
         }
         return srv;
     }
-    let is_ext = s(&task["mode"]) == "external"
-        || s(&task["agent_role"]) == "external"
-        || task["session_is_external"].as_bool() == Some(true);
+    let is_ext = task["session_is_external"].as_bool().unwrap_or_else(|| {
+        crate::api::is_external_session_row(
+            task["agent_id"].as_i64().unwrap_or(0),
+            &s(&task["agent_role"]),
+            &s(&task["mode"]),
+        )
+    });
     if is_ext {
         for k in ["mac", "windows", "phone", "android"] {
             if kinds.iter().any(|n| n == k) { return dev_name(k); }

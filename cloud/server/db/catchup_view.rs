@@ -306,27 +306,32 @@ fn text_overlaps_heavily(a: &str, b: &str) -> bool {
 }
 
 pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
-    let done = hive.db.get("select title, coalesce(outcome,'') as outcome, coalesce(agent_id,0) as agent_id from tasks where id=?", args!(completed_tid));
-    let (done_title, outcome, done_aid) = done.map(|r| (s(&r["title"]), s(&r["outcome"]), r["agent_id"].as_i64().unwrap_or(0))).unwrap_or_default();
+    let done = hive.db.get("select title, coalesce(project,'') as project, coalesce(outcome,'') as outcome, coalesce(agent_id,0) as agent_id from tasks where id=?", args!(completed_tid));
+    let (done_title, done_proj, outcome, done_aid) = done.map(|r| (s(&r["title"]), s(&r["project"]), s(&r["outcome"]), r["agent_id"].as_i64().unwrap_or(0))).unwrap_or_default();
     let (ts, mut unblocked) = (now(), Vec::new());
-    for row in hive.db.all("select t.id, t.agent_id, t.title, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
+    for row in hive.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t left join requests r on r.id=t.request_id where t.status in ('waiting_on','open','queued','idle','working') and (coalesce(t.depends_on,0)>0 or coalesce(t.depends_on_json,'')!='')", &[]) {
         let (dep_tid, deps) = (row["id"].as_i64().unwrap_or(0), hive.task_deps(&row));
         if dep_tid <= 0 || dep_tid == completed_tid || !deps.contains(&completed_tid) || !hive.unresolved_deps(&deps).is_empty() { continue; }
-        let (st, aid, mode) = (s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]));
+        let (st, aid, mode, dep_proj) = (s(&row["status"]), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["project"]));
+        let done_lbl = if !done_proj.trim().is_empty() && !done_proj.trim().eq_ignore_ascii_case(dep_proj.trim()) {
+            format!("[{}] {}", short(done_proj.trim(), 24), short(&done_title, 90))
+        } else {
+            short(&done_title, 90)
+        };
         if s(&row["assignee"]) == "owner" {
             if matches!(st.as_str(), "waiting_on" | "queued") {
                 hive.db.run("update tasks set status='open', progress=?, updated=? where id=?", args!(format!("[ready] #{completed_tid} done"), ts, dep_tid));
-                hive.log(0, dep_tid, 0, "hive", &format!("Prerequisite #{completed_tid} ({}) completed — ready for owner.", short(&done_title, 90)));
+                hive.log(0, dep_tid, 0, "hive", &format!("Prerequisite #{completed_tid} ({done_lbl}) completed — ready for owner."));
                 unblocked.push(dep_tid);
                 hive.bump();
             }
             continue;
         }
-        let note = format!("Dependency #{completed_tid} ({}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start it now.", short(&done_title, 90), short(&outcome, 300), short(&s(&row["title"]), 90));
+        let note = format!("Dependency #{completed_tid} ({done_lbl}) completed! Outcome: {}. Dependent task #{dep_tid} ({}) is now UNBLOCKED — start it now.", short(&outcome, 300), short(&s(&row["title"]), 90));
         let is_external = aid > 0 && hive.db.get("select role, kind from agents where id=?", args!(aid)).is_some_and(|a| s(&a["role"]) == "external" || s(&a["kind"]) == "claude");
         if mode == "checklist" && matches!(st.as_str(), "open" | "waiting_on" | "queued") {
             hive.db.run("update tasks set status='working', progress='', started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?", args!(ts, ts, dep_tid));
-            if is_external && aid != done_aid { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); }
+            if aid > 0 && aid != done_aid { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); }
             unblocked.push(dep_tid);
             hive.bump();
         } else if is_external {
@@ -335,8 +340,9 @@ pub fn unblock_dependents(hive: &Arc<Hive>, completed_tid: i64) -> Vec<i64> {
             unblocked.push(dep_tid);
         } else {
             let run_at = row["run_at"].as_i64().unwrap_or(0);
-            let self_paused = aid > 0 && run_at <= ts && st == "waiting_on" && hive.db.get("select task_id from agents where id=?", args!(aid)).is_some_and(|a| a["task_id"].as_i64() == Some(dep_tid));
-            if self_paused { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); unblocked.push(dep_tid); continue; }
+            let wake_native = aid > 0 && run_at <= ts && st == "waiting_on"
+                && (aid != done_aid || hive.db.get("select task_id from agents where id=?", args!(aid)).is_some_and(|a| a["task_id"].as_i64() == Some(dep_tid)));
+            if wake_native { let _ = hive.message_task(dep_tid, 0, &note, "hive-dependency"); unblocked.push(dep_tid); continue; }
             if !matches!(st.as_str(), "waiting_on" | "open" | "queued") { continue; }
             let direct_ready = mode == "direct" && aid == 0 && (run_at <= 0 || run_at <= ts);
             let next_st = if aid > 0 || run_at > ts { "queued" } else { "open" };

@@ -69,12 +69,12 @@ impl Hive {
         let ts = now();
         let queued = if parent_aid > 0 {
             self.db.all(
-                "select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and t.agent_id is null and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by t.id asc",
+                "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where id=?1 or agent_id=?2) order by t.id asc",
                 args!(parent_task_id, parent_aid),
             )
         } else {
             self.db.all(
-                "select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and t.agent_id is null and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by t.id asc",
+                "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=? order by t.id asc",
                 args!(parent_task_id),
             )
         };
@@ -82,7 +82,14 @@ impl Hive {
         for row in queued {
             if running >= MAX_CONCURRENT_SUBAGENTS { break; }
             let cid = row["id"].as_i64().unwrap_or(0);
-            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() {
+            if cid <= 0 || row["run_at"].as_i64().unwrap_or(0) > ts || row["resume_at"].as_i64().unwrap_or(0) > ts || !self.unresolved_deps(&self.task_deps(&row)).is_empty() {
+                continue;
+            }
+            if row["agent_id"].as_i64().unwrap_or(0) > 0 {
+                if self.resume_task(cid).is_ok() {
+                    running += 1;
+                    promoted += 1;
+                }
                 continue;
             }
             self.db.run("update tasks set status='open', progress='', updated=? where id=? and status='queued'", args!(ts, cid));
@@ -449,7 +456,7 @@ impl Hive {
                 self.planning.store(false, Ordering::SeqCst);
             }
         }
-        for t in self.db.all("select t.id, t.agent_id, t.status, coalesce(t.assignee,'agent') as assignee, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
+        for t in self.db.all("select t.id, t.agent_id, t.status, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
             let id = t["id"].as_i64().unwrap_or(0);
             let mut wait_dep = false;
             for dep in self.task_deps(&t) {
@@ -468,7 +475,14 @@ impl Hive {
             let st_now = s(&t["status"]);
             let parent_tid = t["parent_task_id"].as_i64().unwrap_or(0);
             let run_at = t["run_at"].as_i64().unwrap_or(0);
-            let can_start_queued = st_now == "queued" && run_at <= now() && (parent_tid > 0 || run_at > 0);
+            let resume_at = t["resume_at"].as_i64().unwrap_or(0);
+            let can_start_queued = st_now == "queued" && run_at <= now() && resume_at <= now() && (parent_tid > 0 || run_at > 0);
+            if can_start_queued && parent_tid > 0 && !t["agent_id"].is_null() {
+                if self.session_subagent_counts(parent_tid).0 < MAX_CONCURRENT_SUBAGENTS {
+                    let _ = self.resume_task(id);
+                }
+                continue;
+            }
             if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && t["agent_id"].is_null() {
                 if run_at > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
                 if parent_tid > 0 && self.session_subagent_counts(parent_tid).0 >= MAX_CONCURRENT_SUBAGENTS {
@@ -634,10 +648,19 @@ impl Hive {
         }).collect()
     }
 
-    pub(crate) fn dep_wait_label(&self, blocked_by: &[i64]) -> Option<String> {
+    pub(crate) fn dep_wait_label(&self, blocked_by: &[i64], task_project: &str) -> Option<String> {
         if blocked_by.is_empty() { return None; }
         let titles: Vec<String> = blocked_by.iter().filter_map(|&d| {
-            self.db.get("select title from tasks where id=?", args!(d)).map(|r| short(s(&r["title"]).trim(), 48)).filter(|t| !t.is_empty())
+            self.db.get("select title, coalesce(project,'') as project from tasks where id=?", args!(d)).and_then(|r| {
+                let title = short(s(&r["title"]).trim(), 48);
+                if title.is_empty() { return None; }
+                let dp = s(&r["project"]).trim().to_string();
+                if !dp.is_empty() && (task_project.trim().is_empty() || !dp.eq_ignore_ascii_case(task_project.trim())) {
+                    Some(format!("[{}] {title}", short(&dp, 24)))
+                } else {
+                    Some(title)
+                }
+            })
         }).collect();
         if titles.is_empty() { return Some("Waiting on prerequisite task".into()); }
         Some(if titles.len() == 1 { format!("Waiting on {}", titles[0]) } else { format!("Waiting on {} (+{} more)", titles[0], titles.len() - 1) })
@@ -749,7 +772,7 @@ impl Hive {
         let (dep, dep_json) = (dep_ids.first().copied().unwrap_or(0), if dep_ids.is_empty() { String::new() } else { json!(dep_ids).to_string() });
         let due_at = Self::parse_schedule_ms(&t["due_at"], ts);
         let blocked_by = self.unresolved_deps(&dep_ids);
-        let wait_prog = self.dep_wait_label(&blocked_by);
+        let wait_prog = self.dep_wait_label(&blocked_by, &proj);
         let bound_aid = ext_agent.as_deref().map(|req| self.agent_for_session(req, 0));
         if let Some(aid) = bound_aid {
             self.fence_external_agent(aid)?;
@@ -909,7 +932,7 @@ impl Hive {
         let delay_msg = if run_at > now_ms {
             Some(format!("[scheduled] Queued on always-on server (in {wait_mins}m{}{})", if repeat_mins > 0 { format!(", repeats every {repeat_mins}m") } else { String::new() }, if approved_draft { " · draft approved upfront" } else { "" }))
         } else if !blocked_by.is_empty() {
-            self.dep_wait_label(&blocked_by)
+            self.dep_wait_label(&blocked_by, &proj)
         } else if concurrency_queued {
             Some(format!("Queued for balanced concurrency ({MAX_CONCURRENT_SUBAGENTS}/{MAX_CONCURRENT_SUBAGENTS} active subagent slots in use) — starts automatically when a slot opens."))
         } else { None };

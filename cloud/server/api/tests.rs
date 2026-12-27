@@ -1176,7 +1176,7 @@ fn rich_outcomes_apps_handoff_and_setup_migration() {
     hive.db.run("update tasks set status='done', outcome='Concise verified result.', reviewed_at=0 where id=?", args!(short_tid));
     // External Mac session checklist task must inherit Mac device (never Cloud VM), and mark-all-read clears unread done tasks.
     hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values('m-dev','mac','Owner Mac','','[]',?,'1')", args!(crate::db::now()));
-    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','antigravity:mac-sess-1','working',1,1)", &[]);
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:mac-sess-1','working',1,1)", &[]);
     let ext_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-proj','Mac Session','q','[]','normal','queued',?,'external',1,1)", args!(ext_aid));
     let ext_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo-proj','Checklist Step','q','[]','normal','working',?,'checklist',2,2)", args!(ext_aid));
     let huge_obj = ops::put_object(&hive, &json!({"kind":"note","title":"Huge Note","data":{"text":"Long note body. ".repeat(60)}})).unwrap()["id"].as_i64().unwrap();

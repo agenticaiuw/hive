@@ -1035,7 +1035,9 @@ final class IdeStore: ObservableObject {
                             if let s = el as? String, !s.isEmpty { return s }
                             if let n = el as? NSNumber { return n.stringValue }
                             return nil
-                        }
+                        },
+                        outcomeAt: (r["outcome_at"] as? NSNumber)?.int64Value ?? 0,
+                        at: (r["at"] as? NSNumber)?.int64Value ?? 0
                     )
                     if item.codexThreadID != nil { item.applyChatName(from: Self.codexTitles()) }
                     if selectedChat == tid { loadedTask = item }

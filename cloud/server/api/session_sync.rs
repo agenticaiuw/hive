@@ -45,7 +45,7 @@ pub(crate) fn annotate_inspect_coordinator(hive: &Hive, mut v: Value) -> Value {
     if let Some(ws) = v["workers"].as_array_mut() { for w in ws { if let Some(aid) = w["id"].as_i64().filter(|&a| a > 0) { attach_coordinator_lease(hive, w, aid); } } }
     v
 }
-pub(crate) fn annotate_task(row: &mut Value) { let ext = s(&row["agent_role"]) == "external" || s(&row["mode"]) == "external"; row["can_transfer_to_hive"] = json!(ext); row["can_transfer_to_external"] = json!(!ext); }
+pub(crate) fn annotate_task(row: &mut Value) { let ext = crate::api::is_external_session_row(row["agent_id"].as_i64().unwrap_or(0), &s(&row["agent_role"]), &s(&row["mode"])); row["can_transfer_to_hive"] = json!(ext); row["can_transfer_to_external"] = json!(!ext); }
 pub(crate) fn annotate_sessions(rows: &mut [Value]) { for r in rows { annotate_task(r); } }
 
 pub(crate) fn claim_inbox_lease(hive: &Hive, aid: i64, req: &Req, peek: bool) -> Result<String, String> {
@@ -292,6 +292,7 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
                 let (c_prov, c_wk) = eng.as_ref().map(|e| (Hive::engine_id(e).to_string(), Hive::worker_kind_for(e).to_string())).unwrap_or_else(|_| (hive.engine_name().to_string(), s(&a["kind"])));
                 clear_lease_hard(hive, aid);
                 hive.db.run("update messages set seen=1 where to_agent=? and kind='inbox' and seen=0", args!(aid));
+                hive.db.run("update tasks set mode='direct' where agent_id=? and mode='external'", args!(aid));
                 hive.db.run("update tasks set status='idle', needs_is_error=0, needs_kind='', why=null, need=null, progress='', updated=? where agent_id=? and status='needs' and coalesce(needs_is_error,0)=1 and coalesce(why,'') like 'Saved your reply in Hive%'", args!(ts, aid));
                 if !proj.is_empty() {
                     hive.db.run("update projects set node='vm', default_nodes='[\"vm\"]', updated=? where lower(slug)=lower(?)", args!(ts, proj.clone()));
@@ -340,6 +341,7 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
             hive.db.run("update tasks set mode='checklist', provider=case when status!='done' then ? else provider end, nodes=? where agent_id=? and id!=? and coalesce(mode,'')='external'", args!(prov.clone(), nj, aid, tid));
             if want { hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped' and not (status='done' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working' and not (coalesce(mode,'worker') in ('checklist','external') and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, aid)); }
         }
+        hive.db.run("update tasks set mode='direct' where agent_id=? and mode='external'", args!(aid));
         let orig = if !orig_ext.is_empty() { orig_ext } else if name.contains(':') { name.clone() } else { String::new() };
         let mut patch = vec![("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("vm")), ("edit_on_device", json!(edit_dev.clone())), ("transferred_to", json!("hive")), ("transferred_at", json!(ts))];
         if !orig.is_empty() { patch.push(("original_external_agent", json!(orig))); }

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount,
-  sessionTransferMeta, deriveProjects, renderCalmRailShellHtml, renderRightPanelHtml,
-  createCalmRailV5Controller,
+  sessionTransferMeta, deriveProjects, deriveFolderProjects, deriveStandaloneSessions,
+  sidebarRowMeta, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress,
+  isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets,
+  renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller,
 } from './calm-rail-v5.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -60,10 +62,13 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     rightPanel: { open: true, tab: 'subagents' },
     esc,
   });
-  assert.ok(sessWaitHtml.includes('Waiting (1)'), 'Session Waiting tab must show Waiting (1)');
+  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('Not started (0)') && sessWaitHtml.includes('In progress (1)') && sessWaitHtml.includes('Unread (0)') && sessWaitHtml.includes('Done (0)'), 'Session filter bar must render exact 4 tabs');
+  assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
   assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks card must show quiet nested row with Open subagent');
   assert.ok(sessWaitHtml.includes('Panel (1 waiting)'), 'rpToggleBtn must show owner-waiting count ahead of running');
   assert.ok(sessWaitHtml.includes('Subagents (1 waiting)') && sessWaitHtml.includes('Waiting on you'), 'Right panel Subagents tab must reflect owner-waiting count and label');
+  assert.ok(sessWaitHtml.includes('data-v5-sub-resume-all="1"') && sessWaitHtml.includes('Resume paused (1)') && sessWaitHtml.includes('data-v5-sub-dismiss-all="1"') && sessWaitHtml.includes('Dismiss paused'), 'Right panel must render bulk resume/dismiss controls for paused subagents');
+  assert.ok(sessWaitHtml.includes('class="v5-srow v5-sub-row"') && sessWaitHtml.includes('data-v5-sub-retry="3789">Resume</button>') && sessWaitHtml.includes('data-v5-sub-dismiss="3789">Dismiss</button>'), 'Paused subagent row must render inline Resume & Dismiss without nested buttons');
 
   // 4. #3820: 4 parent/harness-paused children keep Waiting (0) and display exact labels in right panel
   const stPaused = {
@@ -88,6 +93,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   });
   assert.ok(!sessPausedHtml.includes('subagent waiting for your reply') && !sessPausedHtml.includes('Waiting (1)'), 'parent/harness pauses must not show owner-waiting row or Waiting (1)');
   assert.ok(sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on parent') && sessPausedHtml.includes('Paused by check'), 'right panel must label parent/harness pauses accurately');
+  assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('<span>Panel</span>'), 'rpToggleBtn must not count parent/harness pauses as waiting');
 
   // 5. #3820: Subagent detail renders why/need summary + Send reply, Retry subagent, Dismiss when task_id > 0
@@ -188,7 +194,144 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
 
     await clickAttr({ v5SubDismiss: '3789' });
     assert.ok(apiCalls.some(c => c.url === '/api/tasks/3789/drop'));
+
+    await clickAttr({ v5SubResumeAll: '1' });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/2908/subagents/resume-paused'));
+
+    await clickAttr({ v5SubDismissAll: '1' });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/2908/subagents/dismiss-paused'));
   } finally {
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based stable ordering, 4 filter tabs with persistence, Transfer guard, and Subagent bulk wake fallback', async () => {
+  const now = 1_767_500_000_000;
+
+  // 1. #3897 (R562): sidebarRowMeta shows only waiting or numeric unread count, never total done or ago fallback
+  assert.deepEqual(sidebarRowMeta({ waiting: 2, unreadDone: 5, done: 400 }), { text: '2 waiting', dotCls: ' cobalt', metaCls: ' v5-accent' });
+  assert.deepEqual(sidebarRowMeta({ waiting: 1, unreadDone: 0, hasError: true }), { text: '1 waiting', dotCls: ' alert', metaCls: ' v5-accent' });
+  assert.deepEqual(sidebarRowMeta({ waiting: 0, unreadDone: 3, done: 381 }), { text: '3', dotCls: ' good', metaCls: ' v5-good' });
+  assert.deepEqual(sidebarRowMeta({ waiting: 0, unreadDone: 0, done: 405, fallback: '2m' }), { text: '', dotCls: '', metaCls: '' });
+  const soloRailSt = {
+    now, projects: [], approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    tasks: [{ id: 1, agent_id: 1, project: '', title: 'Solo idle', session_title: 'Solo Idle', status: 'done', updated: now - 120_000, reviewed_at: now - 60_000 }],
+  };
+  const soloRailHtml = renderCalmRailShellHtml({ state: soloRailSt, ui: { route: 'home', railTab: 'sessions' }, projects: [], views: [], market: [], esc });
+  const soloSlice = soloRailHtml.slice(soloRailHtml.indexOf('id="v5-rail"'), soloRailHtml.indexOf('</aside>'));
+  assert.ok(soloSlice.includes('Solo Idle') && !soloSlice.includes('>2m<') && !soloSlice.includes('1 done'), 'sidebar standalone session row must omit volatile ago fallback and total done count');
+
+  // 2. #3898: taskOutcomeAt + stable sorting strictly by lastOutcomeAt desc, createdAt desc, label/title asc
+  assert.equal(taskOutcomeAt({ status: 'done', completed_at: 500 }), 500);
+  assert.equal(taskOutcomeAt({ status: 'done', outcome_at: 900, completed_at: 500 }), 900);
+  assert.equal(taskOutcomeAt({ status: 'working', completed_at: 500 }), 0);
+  const ordSt = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [
+      { slug: 'proj-newer-outcome', name: 'Beta', has_folder: true, last_outcome_at: 5000, created_at: 1000 },
+      { slug: 'proj-waiting-volatile', name: 'Alpha', has_folder: true, last_outcome_at: 2000, created_at: 2000 },
+      { slug: 'proj-older-outcome', name: 'Gamma', has_folder: true, last_outcome_at: 2000, created_at: 1500 },
+    ],
+    tasks: [
+      { id: 10, agent_id: 10, project: 'proj-waiting-volatile', title: 'Waiting', status: 'needs', at: 2000, updated: now },
+      { id: 11, agent_id: 11, project: 'proj-newer-outcome', title: 'Quiet', status: 'done', at: 1000, updated: now - 50000, completed_at: 5000 },
+      { id: 12, agent_id: 12, project: '', title: 'Session B', session_title: 'Session B', status: 'working', at: 1000, updated: now, outcome_at: 1000 },
+      { id: 13, agent_id: 13, project: '', title: 'Session A', session_title: 'Session A', status: 'done', at: 500, updated: now - 90000, outcome_at: 9000 },
+    ],
+  };
+  assert.deepEqual(deriveFolderProjects(ordSt).map(p => p.slug), ['proj-newer-outcome', 'proj-waiting-volatile', 'proj-older-outcome']);
+  assert.deepEqual(deriveStandaloneSessions(ordSt).map(s => s.title), ['Session A', 'Session B']);
+
+  // 3. #3900: Exact 4 task filter bucket predicates
+  const tDep1 = { id: 1, status: 'waiting_on' };
+  const tDep2 = { id: 2, status: 'open', blocked_by: [1] };
+  const tDep3 = { id: 3, status: 'queued', depends_on_ids: [2] };
+  const tDep4 = { id: 4, status: 'open', depends_on: 1 };
+  const tProg1 = { id: 5, status: 'working' };
+  const tProg2 = { id: 6, status: 'needs' };
+  const tProg3 = { id: 7, status: 'open' };
+  const tUnread = { id: 8, status: 'done', updated: 100, reviewed_at: 0 };
+  const tRead = { id: 9, status: 'done', updated: 100, reviewed_at: 200 };
+  const tDrop = { id: 10, status: 'dropped' };
+  const allBucketTasks = [tDep1, tDep2, tDep3, tDep4, tProg1, tProg2, tProg3, tUnread, tRead, tDrop];
+  assert.ok([tDep1, tDep2, tDep3, tDep4].every(isTaskNotStarted) && !isTaskNotStarted(tProg3));
+  assert.ok([tProg1, tProg2, tProg3].every(isTaskInProgress) && !isTaskInProgress(tDep2) && !isTaskInProgress(tDrop));
+  assert.ok(isTaskUnreadDone(tUnread) && !isTaskUnreadDone(tRead));
+  assert.ok(isTaskDone(tUnread) && isTaskDone(tRead) && !isTaskDone(tProg1));
+  assert.deepEqual(countTaskFilterBuckets(allBucketTasks), { notStarted: 4, inProgress: 3, unread: 1, done: 2 });
+  assert.ok(matchesTaskFilter(tDep2, 'not_started') && matchesTaskFilter(tProg3, 'in_progress') && matchesTaskFilter(tUnread, 'unread') && matchesTaskFilter(tRead, 'done'));
+
+  // 4. #3906: isExtTask / sessionTransferMeta never flag Hive-native workers/subagents/orchestrators
+  assert.equal(isExtTask(null), false);
+  assert.equal(isExtTask({ id: 1, agent_role: 'worker', mode: 'external', session_is_external: true }), false);
+  assert.equal(isExtTask({ id: 2, agent_role: 'subagent', session_is_external: true }), false);
+  assert.equal(isExtTask({ id: 3, agent_role: 'orchestrator', mode: 'external' }), false);
+  assert.equal(isExtTask({ id: 4, agent_id: 22, session_is_external: false, mode: 'external' }), false);
+  assert.equal(sessionTransferMeta({ id: 1, agent_role: 'worker', mode: 'external', session_is_external: true }), null);
+  assert.equal(isExtTask({ id: 5, agent_role: 'external', agent_name: 'codex:s1' }), true);
+  assert.equal(sessionTransferMeta({ id: 5, agent_role: 'external', agent_name: 'codex:s1' })?.label, 'Transfer to Hive');
+
+  // 5. #3900 localStorage persistence + #3905 bulk resume-paused fallback
+  const store = new Map();
+  const rootListeners = new Map(), apiCalls = [];
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location, origLS = globalThis.localStorage;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  try {
+    const subA = { id: 'task-91', task_id: 91, name: 'Paused A', status: 'needs', needs_kind: 'harness', updated: now - 10 };
+    const subB = { id: 'task-92', task_id: 92, name: 'Errored B', status: 'needs', needs_kind: 'error', needs_is_error: true, updated: now - 20 };
+    const st = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      projects: [{ slug: 'demo', name: 'demo', path: '/tmp/demo', has_folder: true, lead_agent_id: 5, lead_task_id: 50 }],
+      tasks: [{ id: 50, agent_id: 5, project: 'demo', title: 'Lead', status: 'working', updated: now }],
+    };
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body) => {
+        apiCalls.push({ url, body });
+        if (url.includes('session=1')) return { log: [], has_older: false, subagents: [subA, subB] };
+        if (url.endsWith('/subagents/resume-paused')) throw new Error('404 Not Found');
+        return { ok: true };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const clickAttr = async dataset => {
+      for (const fn of rootListeners.get('click') || []) {
+        await fn({ preventDefault() {}, stopPropagation() {}, target: { closest: sel => (sel.includes('data-v5-') ? { dataset } : null) } });
+      }
+    };
+    ctl.openProject('demo');
+    await new Promise(r => setTimeout(r, 0));
+    await clickAttr({ v5Atfilt: 'in_progress' });
+    assert.equal(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:demo'], 'in_progress');
+    // Resume paused falls back cleanly to individual /resume calls when bulk endpoint fails
+    await clickAttr({ v5SubResumeAll: '1' });
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/50/subagents/resume-paused'));
+    assert.ok(apiCalls.some(c => c.url === '/api/tasks/91/resume') && apiCalls.some(c => c.url === '/api/tasks/92/resume'));
+
+    // 6. #3918: submitting from Home opens full agent page (never floating overlay) on in_progress filter
+    const homeTask = { id: 99, agent_id: 9, project: '', title: 'New Home Prompt', status: 'working', updated: now };
+    ctl.openRoute('home');
+    st.tasks.push(homeTask); byId.set(99, homeTask);
+    const homeSubmit = rootListeners.get('submit') || [];
+    for (const fn of homeSubmit) {
+      await fn({
+        preventDefault() {},
+        target: { id: 'v5-home-composer', querySelector: () => ({ value: 'Prep AI Chit Chat' }) },
+      });
+    }
+    assert.ok(!htmlNow.includes('id="v5-task-overlay"'), 'Home submit must open full session page, never floating task overlay');
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.localStorage = origLS;
   }
 });

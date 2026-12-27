@@ -6,14 +6,17 @@ struct CalmRailProjectSummary: Identifiable, Equatable {
     let path: String
     let totalCount, waitingCount, activeCount, doneCount, unreadDoneCount: Int
     let latestUpdated: Int64
+    let lastOutcomeAt: Int64
+    let createdAt: Int64
     let focusTaskId: Int?
     let focusTask: TaskItem?
     let isCloud: Bool
 
-    init(slug: String, label: String, path: String = "", totalCount: Int, waitingCount: Int, activeCount: Int, doneCount: Int, unreadDoneCount: Int, latestUpdated: Int64, focusTaskId: Int?, focusTask: TaskItem?, isCloud: Bool) {
+    init(slug: String, label: String, path: String = "", totalCount: Int, waitingCount: Int, activeCount: Int, doneCount: Int, unreadDoneCount: Int, latestUpdated: Int64, focusTaskId: Int?, focusTask: TaskItem?, isCloud: Bool, lastOutcomeAt: Int64 = 0, createdAt: Int64 = 0) {
         self.slug = slug; self.label = label; self.path = path
         self.totalCount = totalCount; self.waitingCount = waitingCount; self.activeCount = activeCount
         self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount; self.latestUpdated = latestUpdated
+        self.lastOutcomeAt = lastOutcomeAt; self.createdAt = createdAt
         self.focusTaskId = focusTaskId; self.focusTask = focusTask; self.isCloud = isCloud
     }
 }
@@ -33,6 +36,17 @@ struct CalmRailAgentSession: Identifiable, Equatable {
     let hasError: Bool
     let hasView: Bool
     let latestUpdated: Int64
+    let lastOutcomeAt: Int64
+    let createdAt: Int64
+
+    init(id: String, title: String, harness: String, projectSlug: String, representative: TaskItem, tasks: [TaskItem], waitingCount: Int, workingCount: Int, activeCount: Int, doneCount: Int, unreadDoneCount: Int, hasError: Bool, hasView: Bool, latestUpdated: Int64, lastOutcomeAt: Int64 = 0, createdAt: Int64 = 0) {
+        self.id = id; self.title = title; self.harness = harness; self.projectSlug = projectSlug
+        self.representative = representative; self.tasks = tasks
+        self.waitingCount = waitingCount; self.workingCount = workingCount; self.activeCount = activeCount
+        self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount
+        self.hasError = hasError; self.hasView = hasView; self.latestUpdated = latestUpdated
+        self.lastOutcomeAt = lastOutcomeAt; self.createdAt = createdAt
+    }
 }
 
 struct CalmRailViewEntry: Identifiable, Equatable {
@@ -308,7 +322,9 @@ extension CalmRailModel {
             unreadDoneCount: sortedLeadTasks.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count,
             hasError: sortedLeadTasks.contains { $0.status == "needs" && !$0.isPausedNonOwner && $0.effectiveNeedsIsError },
             hasView: sortedLeadTasks.contains { $0.hasView },
-            latestUpdated: sortedLeadTasks.reduce(chosen.latestUpdated) { max($0, $1.updated) }
+            latestUpdated: sortedLeadTasks.reduce(chosen.latestUpdated) { max($0, $1.updated) },
+            lastOutcomeAt: sortedLeadTasks.reduce(chosen.lastOutcomeAt) { max($0, $1.effectiveOutcomeAt) },
+            createdAt: sortedLeadTasks.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? chosen.createdAt
         )
         let secondary: [SubagentItem] = agents.filter { ag in
             ag.id != chosen.id && ag.tasks.contains { !isHealthyExternalProjectTask($0) }
@@ -610,6 +626,8 @@ extension CalmRailModel {
                 let local = (projItem?.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 return !local.isEmpty ? local : (projItem?.vmPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             }()
+            let lastOutcomeAt = agentOnly.reduce(projItem?.lastOutcomeAt ?? 0) { max($0, $1.effectiveOutcomeAt) }
+            let createdAt = agentOnly.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? (projItem?.createdAt ?? 0)
             return CalmRailProjectSummary(
                 slug: slug,
                 label: label,
@@ -622,11 +640,13 @@ extension CalmRailModel {
                 latestUpdated: list.first?.updated ?? 0,
                 focusTaskId: focusTask?.id,
                 focusTask: focusTask,
-                isCloud: isCloud
+                isCloud: isCloud,
+                lastOutcomeAt: lastOutcomeAt,
+                createdAt: createdAt
             )
         }.sorted {
-            ($0.waitingCount > 0 ? 0 : 1, $0.activeCount > 0 ? 0 : 1, -$0.latestUpdated, $0.label.lowercased())
-                < ($1.waitingCount > 0 ? 0 : 1, $1.activeCount > 0 ? 0 : 1, -$1.latestUpdated, $1.label.lowercased())
+            (-$0.lastOutcomeAt, -$0.createdAt, $0.label.lowercased())
+                < (-$1.lastOutcomeAt, -$1.createdAt, $1.label.lowercased())
         }
     }
 
@@ -656,6 +676,65 @@ extension CalmRailModel {
         sessionRuntimeStatus(for: focusTask, tasks: tasks, project: project, vmConnected: vmConnected).isCloud
     }
 
+    static let taskFilterStorageKey = "hive.taskFilterByScope"
+    static let validTaskFilterIds: Set<String> = ["not_started", "in_progress", "unread", "done"]
+
+    static func isTaskNotStarted(_ t: TaskItem) -> Bool {
+        t.status == "waiting_on" || ((t.status == "open" || t.status == "queued") && !t.dependsOn.isEmpty)
+    }
+
+    static func isTaskInProgress(_ t: TaskItem) -> Bool {
+        t.status != "done" && t.status != "dropped" && !isTaskNotStarted(t)
+    }
+
+    static func matchesTaskFilter(_ t: TaskItem, filter: String) -> Bool {
+        switch filter {
+        case "not_started": return isTaskNotStarted(t)
+        case "in_progress": return isTaskInProgress(t)
+        case "unread": return t.status == "done" && IdeStore.isPanelTaskUnread(t)
+        case "done": return t.status == "done"
+        default: return t.status == "done" && IdeStore.isPanelTaskUnread(t)
+        }
+    }
+
+    static func taskFilterTabs(notStarted: Int, inProgress: Int, unread: Int, done: Int) -> [(id: String, label: String)] {
+        guard notStarted + inProgress + done > 0 else { return [] }
+        return [
+            ("not_started", "Not started (\(notStarted))"),
+            ("in_progress", "In progress (\(inProgress))"),
+            ("unread", "Unread (\(unread))"),
+            ("done", "Done (\(done))"),
+        ]
+    }
+
+    static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {
+        validTaskFilterIds.contains(current) ? current : "unread"
+    }
+
+    static func taskFilterEmptyMessage(for filter: String) -> String {
+        switch filter {
+        case "not_started": return "No dependent tasks waiting to start."
+        case "in_progress": return "No tasks in progress."
+        case "done": return "No completed tasks yet."
+        default: return "No unread tasks."
+        }
+    }
+
+    static func savedTaskFilter(for scopeKey: String, defaults: UserDefaults = .standard) -> String {
+        guard !scopeKey.isEmpty,
+              let dict = defaults.dictionary(forKey: taskFilterStorageKey) as? [String: String],
+              let saved = dict[scopeKey],
+              validTaskFilterIds.contains(saved) else { return "unread" }
+        return saved
+    }
+
+    static func saveTaskFilter(_ filter: String, for scopeKey: String, defaults: UserDefaults = .standard) {
+        guard !scopeKey.isEmpty, validTaskFilterIds.contains(filter) else { return }
+        var dict = (defaults.dictionary(forKey: taskFilterStorageKey) as? [String: String]) ?? [:]
+        dict[scopeKey] = filter
+        defaults.set(dict, forKey: taskFilterStorageKey)
+    }
+
     static func sidebarCountMeta(
         waiting: Int,
         unreadDone: Int,
@@ -668,11 +747,8 @@ extension CalmRailModel {
             return ("\(waiting) waiting", hasError ? Ink.alert : Ink.honey, true, false)
         }
         if unreadDone > 0 {
-            return ("\(unreadDone) done", Ink.good, false, true)
+            return ("\(unreadDone)", Ink.good, false, true)
         }
-        if done > 0 {
-            return ("\(done)", active > 0 ? Ink.muted : Ink.strong, false, false)
-        }
-        return (fallback, active > 0 ? Ink.muted : Ink.strong, false, false)
+        return ("", active > 0 ? Ink.muted : Ink.strong, false, false)
     }
 }

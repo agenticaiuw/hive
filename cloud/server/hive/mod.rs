@@ -7,7 +7,7 @@ pub mod project_lead;
 pub mod session_naming;
 pub mod router;
 pub mod runner;
-mod scheduler;
+pub(crate) mod scheduler;
 mod scheduler_dispatch;
 mod scheduler_lifecycle;
 #[cfg(test)]

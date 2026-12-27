@@ -155,3 +155,154 @@ fn state_preserves_cloud_execution_target_across_sibling_tasks_and_transfer_upda
     assert_eq!((prow["node"].as_str(), prow["default_nodes"].as_str()), (Some("vm"), Some("[\"vm\"]")));
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn transferred_worker_with_legacy_external_mode_is_not_external_and_repairs_on_open() {
+    assert!(!is_external_session_row(10, "worker", "external"));
+    assert!(!is_external_session_row(10, "subagent", "external"));
+    assert!(!is_external_session_row(10, "orchestrator", "external"));
+    assert!(is_external_session_row(10, "external", "direct"));
+    assert!(is_external_session_row(0, "", "external"));
+    assert!(is_external_session_row(10, "", "external"));
+
+    let (hive, state) = test_hive("transferred-not-ext", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Option<Value>| -> (u16, Value) {
+        let b = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &b, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+
+    // Simulate a transferred native Hive worker (role='worker') still carrying a historical mode='external' task row.
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:demo-legacy-1','working',100,200)", &[]);
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo-app','Legacy external row','Legacy','[\"vm\"]','working',?,'external',100,200)", args!(aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+
+    let (st_state, st_v) = call("GET", "/api/state", None);
+    let (st_task, tk_v) = call("GET", &format!("/api/tasks/{tid}"), None);
+    let (st_sess, ss_v) = call("GET", "/api/sessions", None);
+    assert_eq!((st_state, st_task, st_sess), (200, 200, 200));
+    let state_row = st_v["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(tid)).unwrap();
+    let sess_row = ss_v.as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(tid)).unwrap();
+    assert_eq!(state_row["session_is_external"].as_bool(), Some(false));
+    assert_eq!(tk_v["task"]["session_is_external"].as_bool(), Some(false));
+    assert_eq!(tk_v["task"]["can_transfer_to_hive"].as_bool(), Some(false));
+    assert_eq!(tk_v["task"]["can_transfer_to_external"].as_bool(), Some(true));
+    assert_eq!(sess_row["can_transfer_to_hive"].as_bool(), Some(false));
+
+    // Re-calling transfer_to_hive on already-native session also normalizes stale mode='external' -> 'direct'.
+    let (st_tx, tx_v) = call("POST", &format!("/api/sessions/{tid}/transfer"), Some(json!({"target": "hive"})));
+    assert_eq!((st_tx, tx_v["already"].as_bool(), tx_v["can_transfer_to_hive"].as_bool()), (200, Some(true), Some(false)));
+    assert_eq!(s(&hive.db.get("select mode from tasks where id=?", args!(tid)).unwrap()["mode"]), "direct");
+
+    // Verify Db::open startup repair normalizes stale mode='external' on native agents.
+    let db_file = state.join("repair.db");
+    {
+        let db1 = crate::db::Db::open(&db_file.to_string_lossy());
+        let a1 = db1.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','demo-w','idle',1,1)", &[]);
+        let a_ext = db1.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:ext-1','idle',1,1)", &[]);
+        db1.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'demo-app','Native stale','q','done',?,'external',1,1)", args!(a1));
+        db1.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'demo-app','Real external','q','working',?,'external',1,1)", args!(a_ext));
+    }
+    let db2 = crate::db::Db::open(&db_file.to_string_lossy());
+    assert_eq!(s(&db2.get("select mode from tasks where title='Native stale'", &[]).unwrap()["mode"]), "direct");
+    assert_eq!(s(&db2.get("select mode from tasks where title='Real external'", &[]).unwrap()["mode"]), "external");
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn batch_subagent_resume_respects_concurrency_cap_and_dismiss_drops_paused() {
+    let (hive, state) = test_hive("batch-subagent-wake", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Value| -> (u16, Value) {
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &serde_json::to_vec(&body).unwrap(), "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',1,1)", &[]);
+    let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'proj-a','Lead','Lead','[\"vm\"]','working',?,'direct',1,1)", args!(p_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(p_tid, p_aid));
+
+    // Create 6 paused child subagents (`status='needs'`) with existing subagent agent rows.
+    let mut sub_ids = Vec::new();
+    for i in 0..6 {
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Sub',?,'direct','')", args!(json!({"parent_task_id": p_tid, "project": "proj-a"}).to_string()));
+        let said = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent',?,'idle',1,1)", args!(format!("Sub {i}")));
+        let stid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,needs_kind,why,need,agent_id,mode,at,updated) values(?,'proj-a',?,'Sub','[\"vm\"]','needs',1,'error','transient fail','Retry',?,'direct',1,1)", args!(rid, format!("Sub {i}"), said));
+        hive.db.run("update agents set task_id=? where id=?", args!(stid, said));
+        sub_ids.push(stid);
+    }
+
+    // Resume all 6 paused subagents: at most MAX_CONCURRENT_SUBAGENTS (4) start immediately; remaining 2 queue cleanly!
+    let (st_r, res_r) = call("POST", &format!("/api/tasks/{p_tid}/subagents/resume-paused"), json!({}));
+    assert_eq!((st_r, res_r["ok"].as_bool(), res_r["count"].as_i64(), res_r["started"].as_i64(), res_r["queued"].as_i64()), (200, Some(true), Some(6), Some(4), Some(2)));
+    let queued_cnt = sub_ids.iter().filter(|&&id| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]) == "queued").count();
+    assert_eq!(queued_cnt, 2, "excess paused subagents must queue instead of bypassing concurrency cap");
+
+    // Put 3 subagents back into `needs` and test selective + bulk dismiss-paused.
+    for &id in &sub_ids[0..3] {
+        hive.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error' where id=?", args!(id));
+    }
+    let (st_d1, res_d1) = call("POST", &format!("/api/tasks/{p_tid}/subagents/dismiss-paused"), json!({"ids": [sub_ids[0]]}));
+    assert_eq!((st_d1, res_d1["count"].as_i64(), res_d1["dismissed"].clone()), (200, Some(1), json!([sub_ids[0]])));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(sub_ids[0])).unwrap()["status"]), "dropped");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(sub_ids[1])).unwrap()["status"]), "needs");
+
+    let (st_d2, res_d2) = call("POST", &format!("/api/tasks/{p_tid}/subagents/dismiss-paused"), json!({}));
+    assert_eq!((st_d2, res_d2["count"].as_i64()), (200, Some(2)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(sub_ids[1])).unwrap()["status"]), "dropped");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(sub_ids[2])).unwrap()["status"]), "dropped");
+
+    // Sibling shift-left boilerplate guard on external /api/tasks/:id/end closure.
+    let ext_t = hive.add_task(0, &json!({"title":"Propose theme","quote":"Propose theme","mode":"external","agent":"antigravity:ext-recap","project":"proj-a"}));
+    let proposal = "Proposed 3 obsidian theme variants:\n1. Obsidian Blue (Recommended)\n2. Graphite Slate\n3. Carbon Mono\nReply with your pick.";
+    assert_eq!(call("POST", &format!("/api/tasks/{ext_t}/end"), json!({"done":false,"outcome":proposal,"why":"Need choice","need":"Pick variant","options":[{"label":"Obsidian Blue","recommended":true},{"label":"Graphite Slate"}]})).0, 200);
+    let upd0 = hive.db.get("select updated from tasks where id=?", args!(ext_t)).unwrap()["updated"].as_i64().unwrap();
+    hive.db.run("update tasks set reviewed_at=? where id=?", args!(upd0, ext_t));
+    hive.message_task(ext_t, 0, "Go with Obsidian Blue", "owner").unwrap();
+    assert_eq!(call("POST", &format!("/api/tasks/{ext_t}/end"), json!({"done":true,"outcome":"Proposed obsidian variants; owner chose Obsidian Blue and saved as a standing project rule."})).0, 200);
+    let ext_row = hive.db.get("select status, outcome, reviewed_at, updated from tasks where id=?", args!(ext_t)).unwrap();
+    let rev_cnt = hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(ext_t)).unwrap()["c"].as_i64().unwrap();
+    assert_eq!((s(&ext_row["status"]).as_str(), s(&ext_row["outcome"]).as_str(), rev_cnt), ("done", proposal, 0));
+    assert!(ext_row["reviewed_at"].as_i64().unwrap() >= ext_row["updated"].as_i64().unwrap());
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn outcome_at_stays_stable_on_mark_read_and_progress_and_projects_expose_last_outcome_at() {
+    let (hive, state) = test_hive("outcome-at-order", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Option<Value>| -> (u16, Value) {
+        let b = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &b, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    hive.db.run("insert into projects(slug,title,summary,path,status,updated) values('proj-a','proj-a','','/tmp/proj-a','active',5000)", &[]);
+    hive.db.run("insert into projects(slug,title,summary,path,status,updated) values('proj-b','proj-b','','/tmp/proj-b','active',1000)", &[]);
+    let aid_a = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','A','idle',1000,1000)", &[]);
+    let tid_a = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(0,'proj-a','Ship A','q','done',?,'direct','Delivered A',1000,2000,2000)", args!(aid_a));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid_a, aid_a));
+    let oa0 = hive.db.get("select outcome_at from tasks where id=?", args!(tid_a)).unwrap()["outcome_at"].as_i64().unwrap();
+    assert_eq!(oa0, 2000);
+
+    // Mark-read (`reviewed_at`), `progress`, and `status='working'` MUST NOT change `outcome_at`.
+    assert_eq!(call("POST", &format!("/api/tasks/{tid_a}/review"), Some(json!({"reviewed": true}))).0, 200);
+    hive.db.run("update tasks set progress='heartbeat', updated=9000 where id=?", args!(tid_a));
+    hive.db.run("update tasks set status='working', updated=9500 where id=?", args!(tid_a));
+    assert_eq!(hive.db.get("select outcome_at from tasks where id=?", args!(tid_a)).unwrap()["outcome_at"].as_i64(), Some(2000));
+
+    // Writing a genuinely new non-empty outcome DOES bump `outcome_at` to NEW.updated.
+    hive.db.run("update tasks set outcome='Delivered A v2', status='done', updated=12000 where id=?", args!(tid_a));
+    assert_eq!(hive.db.get("select outcome_at from tasks where id=?", args!(tid_a)).unwrap()["outcome_at"].as_i64(), Some(12000));
+
+    // /api/state exposes outcome_at on tasks and last_outcome_at + created_at on every project.
+    let (st, v) = call("GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let ta = v["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(tid_a)).unwrap();
+    assert_eq!(ta["outcome_at"].as_i64(), Some(12000));
+    let projs = v["projects"].as_array().unwrap();
+    let pa = projs.iter().find(|p| s(&p["slug"]) == "proj-a").unwrap();
+    let pb = projs.iter().find(|p| s(&p["slug"]) == "proj-b").unwrap();
+    assert_eq!((pa["last_outcome_at"].as_i64(), pa["created_at"].as_i64()), (Some(12000), Some(1000)));
+    assert_eq!((pb["last_outcome_at"].as_i64(), pb["created_at"].as_i64()), (Some(0), Some(1000)));
+    std::fs::remove_dir_all(state).ok();
+}

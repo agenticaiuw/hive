@@ -444,6 +444,18 @@ impl Hive {
         hive_protocol::rules::verifiers::footprints_overlap(a, b)
     }
 
+    pub(crate) fn is_global_resource_footprint(tok: &str) -> bool {
+        let t = tok.trim().to_ascii_lowercase();
+        let Some((prefix, rest)) = t.split_once(':') else { return false };
+        if prefix.len() < 2 || rest.trim().is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return false;
+        }
+        matches!(
+            prefix,
+            "gpu" | "compute" | "resource" | "quota" | "provider" | "device" | "account" | "deploy" | "env" | "service" | "lock"
+        )
+    }
+
     pub(super) fn active_write_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>)> {
         self.active_footprints(agent, project, folder_norm).into_iter().filter(|(_, w, _)| !w.is_empty()).map(|(id, w, _)| (id, w)).collect()
     }
@@ -464,19 +476,31 @@ impl Hive {
                 r["updated"].as_i64().unwrap_or(0),
                 s(&r["agent_status"]),
             );
-            // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
-            if matches!(st.as_str(), "waiting_on" | "needs") && (upd < stale_cutoff || (row_aid != agent && ag_st != "working")) {
-                continue;
-            }
+            if tid <= 0 { continue; }
             let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
+            let list_of = |k: &str| data[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+            let (writes, reads) = (list_of("writes"), list_of("reads"));
+            let has_global = writes.iter().chain(reads.iter()).any(|tok| Self::is_global_resource_footprint(tok));
+            // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
+            // Global compute/quota holders in waiting_on stay eligible within the 2h window so cross-project FIFO queues chain cleanly.
+            if matches!(st.as_str(), "waiting_on" | "needs") && upd < stale_cutoff { continue; }
+            if st == "needs" && row_aid != agent && ag_st != "working" { continue; }
+            if st == "waiting_on" && !has_global && row_aid != agent && ag_st != "working" { continue; }
             let row_folder = s(&data["folder"]);
             let same_scope = row_aid == agent
                 || (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
                 || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
-            if !same_scope || tid <= 0 { continue; }
-            let list_of = |k: &str| data[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect::<Vec<_>>();
-            let (writes, reads) = (list_of("writes"), list_of("reads"));
-            if !writes.is_empty() || !reads.is_empty() { out.push((tid, writes, reads)); }
+            let (eff_writes, eff_reads) = if same_scope {
+                (writes, reads)
+            } else if has_global {
+                (
+                    writes.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect(),
+                    reads.into_iter().filter(|tok| Self::is_global_resource_footprint(tok)).collect(),
+                )
+            } else {
+                continue;
+            };
+            if !eff_writes.is_empty() || !eff_reads.is_empty() { out.push((tid, eff_writes, eff_reads)); }
         }
         out
     }
@@ -658,10 +682,13 @@ impl Hive {
                 if act == "list" {
                     let mut rows = ops::list_sessions_for(self, task, agent);
                     self.annotate_session_coordinators(&mut rows);
+                    self.enrich_handoff_list(&mut rows);
                     return Ok(json!(serde_json::to_string(&rows).unwrap_or_default()));
                 }
                 let to_tid = a["task"].as_i64().ok_or("give the task id")?;
                 if act == "reconfigure" { return super::model_routing::reconfigure_subagent(self, to_tid, a).map(|r| json!(r.to_string())); }
+                if act == "resume" { return self.handoff_resume_subagent(actor, to_tid, a).map(|r| json!(r.to_string())); }
+                if act == "drop" { return self.handoff_drop_subagent(actor, to_tid).map(|r| json!(r.to_string())); }
                 let res = ops::handoff(self, actor, to_tid, &s(&a["kind"]), &s(&a["text"])).map(|m| json!(m))?;
                 if let Some(em) = a["estimated_mins"].as_i64().filter(|&n| n > 0) { self.db.run("update tasks set estimated_mins=? where id=?", args!(em.clamp(1, 10_080), to_tid)); }
                 return Ok(res);
@@ -882,8 +909,23 @@ impl Hive {
                         else { "working" };
                     let init_started = if init_status == "working" { ts } else { 0 };
                     let auto_dep_lbl = auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                    let init_prog = if !auto_deps.is_empty() { format!("Waiting on {auto_dep_lbl} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120)) }
-                        else if unmet_dep { "Waiting on prerequisite task(s)".into() } else { String::new() };
+                    let global_tags: Vec<&str> = overlap_paths.iter().map(String::as_str).filter(|p| Self::is_global_resource_footprint(p)).collect();
+                    let cross_proj_holder = if !auto_deps.is_empty() && !global_tags.is_empty() {
+                        auto_deps.iter().find_map(|&did| {
+                            self.db.get("select title, coalesce(project,'') as project from tasks where id=?", args!(did)).map(|r| (did, s(&r["project"]), s(&r["title"])))
+                        })
+                    } else { None };
+                    let init_prog = if let Some((_, ref hproj, ref htitle)) = cross_proj_holder {
+                        let pfx = if !hproj.trim().is_empty() && !hproj.trim().eq_ignore_ascii_case(parent_proj.trim()) {
+                            format!("[{}] ", short(hproj.trim(), 24))
+                        } else { String::new() };
+                        let more = if auto_deps.len() > 1 { format!(" (+{} more)", auto_deps.len() - 1) } else { String::new() };
+                        format!("Waiting on {pfx}{}{more} (shared resource: {})", short(htitle.trim(), 60), short(&global_tags.join(", "), 80))
+                    } else if !auto_deps.is_empty() {
+                        format!("Waiting on {auto_dep_lbl} (overlapping writes/reads: {})", short(&overlap_paths.join(", "), 120))
+                    } else if unmet_dep {
+                        self.dep_wait_label(&self.unresolved_deps(&dep_ids), &parent_proj).unwrap_or_else(|| "Waiting on prerequisite task(s)".into())
+                    } else { String::new() };
                     let tid = self.db.run(
                         "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
                         args!(parent["request_id"].as_i64().unwrap_or(0), parent_proj.clone(), title.clone(), quote, s(&parent["nodes"]), init_status, agent, init_prog, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"]), assignee, due_at, est_mins, init_started),
@@ -907,10 +949,17 @@ impl Hive {
                     if !writes.is_empty() { entry["writes"] = json!(writes); }
                     if !reads.is_empty() { entry["reads"] = json!(reads); }
                     if !auto_deps.is_empty() {
-                        let reason = format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes/reads ({})", overlap_paths.join(", "));
+                        let reason = if let Some((hid, ref hproj, ref htitle)) = cross_proj_holder {
+                            let pfx = if !hproj.trim().is_empty() && !hproj.trim().eq_ignore_ascii_case(parent_proj.trim()) {
+                                format!("[{}] ", short(hproj.trim(), 24))
+                            } else { String::new() };
+                            format!("Waiting on {pfx}{} (#{hid}) (shared resource: {})", short(htitle.trim(), 60), global_tags.join(", "))
+                        } else {
+                            format!("Auto-wired depends_on {auto_dep_lbl} due to overlapping writes/reads ({})", overlap_paths.join(", "))
+                        };
                         entry["auto_depends_on"] = json!(auto_deps);
-                        entry["auto_wired_reason"] = json!(reason);
-                        auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on after {auto_dep_lbl}: overlapping writes/reads ({})", overlap_paths.join(", ")));
+                        entry["auto_wired_reason"] = json!(reason.clone());
+                        auto_wired_notes.push(format!("Task #{tid} ({title}) queued as waiting_on: {reason}"));
                     }
                     if follows_up_id > 0 { entry["follows_up_id"] = json!(follows_up_id); entry["thread_root_id"] = json!(thread_root_id); }
                     created.push(entry);

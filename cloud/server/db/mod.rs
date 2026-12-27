@@ -8,7 +8,7 @@ use std::sync::Mutex;
 pub const SCHEMA: &str = "
 create table if not exists requests(id integer primary key, at integer, node text, agent text, text text, context text, status text default 'new', reply text);
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
-create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, needs_kind text default '', at integer, updated integer, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0, estimated_mins integer default 0, started_at integer default 0, completed_at integer default 0, active_ms integer default 0, human_wait_ms integer default 0, phase_changed_at integer default 0, assignee text default 'agent', due_at integer default 0);
+create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, needs_kind text default '', at integer, updated integer, outcome_at integer default 0, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0, estimated_mins integer default 0, started_at integer default 0, completed_at integer default 0, active_ms integer default 0, human_wait_ms integer default 0, phase_changed_at integer default 0, assignee text default 'agent', due_at integer default 0);
 create table if not exists task_outcome_revisions(id integer primary key, task_id integer not null, at integer not null, status text default '', why text default '', need text default '', outcome text default '', outcome_html text default '', outcome_diff text default '');
 create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', preview_html text default '', exec_json text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
@@ -80,6 +80,23 @@ begin
   insert into task_outcome_revisions(task_id, at, status, why, need, outcome, outcome_html, outcome_diff)
   values(OLD.id, coalesce(nullif(OLD.updated,0), OLD.at, cast(round((julianday('now')-2440587.5)*86400000.0) as integer)), coalesce(OLD.status,''), coalesce(OLD.why,''), coalesce(OLD.need,''), coalesce(OLD.outcome,''), coalesce(OLD.outcome_html,''), coalesce(OLD.outcome_diff,''));
 end;
+drop trigger if exists tasks_outcome_at_insert;
+create trigger tasks_outcome_at_insert after insert on tasks
+when coalesce(NEW.outcome_at,0)=0
+ and (trim(coalesce(NEW.outcome,''))!='' or trim(coalesce(NEW.outcome_html,''))!='' or trim(coalesce(NEW.outcome_diff,''))!='')
+begin
+  update tasks set outcome_at=coalesce(nullif(NEW.completed_at,0), nullif(NEW.updated,0), nullif(NEW.at,0), cast(round((julianday('now')-2440587.5)*86400000.0) as integer)) where id=NEW.id;
+end;
+drop trigger if exists tasks_outcome_at_update;
+create trigger tasks_outcome_at_update after update of outcome, outcome_html, outcome_diff, status on tasks
+when (trim(coalesce(NEW.outcome,''))!='' or trim(coalesce(NEW.outcome_html,''))!='' or trim(coalesce(NEW.outcome_diff,''))!='')
+ and ((trim(coalesce(NEW.outcome,''))!=trim(coalesce(OLD.outcome,'')) and trim(coalesce(NEW.outcome,''))!='')
+   or (trim(coalesce(NEW.outcome_html,''))!=trim(coalesce(OLD.outcome_html,'')) and trim(coalesce(NEW.outcome_html,''))!='')
+   or (trim(coalesce(NEW.outcome_diff,''))!=trim(coalesce(OLD.outcome_diff,'')) and trim(coalesce(NEW.outcome_diff,''))!='')
+   or (NEW.status='done' and OLD.status!='done'))
+begin
+  update tasks set outcome_at=coalesce(nullif(NEW.updated,0), cast(round((julianday('now')-2440587.5)*86400000.0) as integer)) where id=NEW.id;
+end;
 ";
 
 pub fn now() -> i64 {
@@ -150,7 +167,14 @@ impl Db {
             "alter table agents add column session_title text default ''",
             "alter table projects add column lead_agent_id integer default 0",
             "alter table projects add column lead_task_id integer default 0",
+            "alter table tasks add column outcome_at integer default 0",
         ] { c.execute_batch(sql).ok(); }
+        // Idempotent backfill for stable outcome_at timestamps and stale mode='external' on native agents.
+        c.execute_batch(
+            "update tasks set outcome_at=coalesce(nullif(completed_at,0), case when trim(coalesce(outcome,''))!='' or trim(coalesce(outcome_html,''))!='' or trim(coalesce(outcome_diff,''))!='' then coalesce(nullif(updated,0), at, 0) else 0 end) where coalesce(outcome_at,0)=0;
+             update tasks set mode='direct' where mode='external' and agent_id in (select id from agents where trim(coalesce(role,''))!='' and role!='external');",
+        )
+        .ok();
         // Backfill active/human-wait phase anchors on existing rows and enforce automatic transition accounting via triggers.
         c.execute_batch(TASK_TIMING_TRIGGERS).expect("task timing triggers");
         c.execute_batch(TASK_OUTCOME_HISTORY_TRIGGER).expect("task outcome history trigger");

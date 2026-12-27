@@ -20,9 +20,20 @@ mod state;
 pub(crate) use assets::wrap_live_dashboard_url;
 pub(crate) use devices::task_device_label;
 #[cfg(test)] use state::subagent_tail_activity;
-use state::{handle_autonomy, handle_complete_task, handle_owner_tasks, handle_post_tasks, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
+use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_owner_tasks, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
 
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
+
+/// Authoritative external-session check: once an agent has a non-empty role (`worker`, `subagent`, `orchestrator`),
+/// its role overrides any legacy `tasks.mode='external'` row left behind before Transfer to Hive.
+pub(crate) fn is_external_session_row(agent_id: i64, agent_role: &str, mode: &str) -> bool {
+    let role = agent_role.trim();
+    if agent_id > 0 && !role.is_empty() {
+        role == "external"
+    } else {
+        mode.trim() == "external"
+    }
+}
 
 fn s(v: &Value) -> String { v.as_str().map(String::from).unwrap_or_default() }
 pub fn hash(t: &str) -> String { Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect() }
@@ -538,7 +549,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t["has_view"] = json!(i32::from(has_html));
                 t["has_custom_view"] = json!(has_html);
                 t["origin"] = json!(hive_protocol::task_origin_label(&s(&t["source_node"])));
-                t["session_is_external"] = json!(s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
+                t["session_is_external"] = json!(is_external_session_row(aid, &s(&t["agent_role"]), &s(&t["mode"])));
                 ops::enrich_task_deps(hive, t);
                 let is_sub_row = t["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&t["agent_role"]) == "subagent" || s(&t["mode"]) == "subagent";
                 let eff_nk = ops::row_needs_kind(t, is_sub_row);
@@ -557,7 +568,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let usage = (aid > 0).then(|| hive.db.usage_for(aid)).flatten();
             let (after, before, around, all, is_sess) = (id_q(&req, "after"), id_q(&req, "before"), id_q(&req, "around"), req.q("all") == "1", req.q("session") == "1");
             let lim = req.q("tail").parse::<i64>().ok().map(|n| n.clamp(10, 5000)).unwrap_or(if after == 0 && !all { 120 } else { 2000 });
-            let is_ext_task = task.as_ref().is_some_and(|t| s(&t["agent_role"]) == "external" || s(&t["mode"]) == "external");
+            let is_ext_task = task.as_ref().is_some_and(|t| is_external_session_row(aid, &s(&t["agent_role"]), &s(&t["mode"])));
             let local_rows = if is_sess && is_ext_task && before == 0 && around == 0 {
                 let aname = task.as_ref().map(|t| s(&t["agent_name"])).unwrap_or_default();
                 let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
@@ -642,7 +653,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let tgt = s(&b["target"]).trim().to_ascii_lowercase();
             let ext_row = if tgt == "vm" {
                 hive.db.get("select t.agent_id, coalesce(t.mode,'worker') as mode, coalesce(a.role,'') as agent_role from tasks t left join agents a on a.id=t.agent_id where t.id=?", args!(tid))
-                    .filter(|r| s(&r["agent_role"]) == "external" || s(&r["mode"]) == "external")
+                    .filter(|r| is_external_session_row(r["agent_id"].as_i64().unwrap_or(0), &s(&r["agent_role"]), &s(&r["mode"])))
             } else { None };
             if let Some(er) = ext_row {
                 let aid = er["agent_id"].as_i64().unwrap_or(0);
@@ -666,6 +677,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
         }
         ("GET", ["api", "tasks", _, "subagent", sub_id]) => subagent_history(hive, id(2), sub_id),
+        ("POST", ["api", "tasks", _, "subagents", "resume-paused"]) => handle_resume_paused_subagents(hive, id(2), &b),
+        ("POST", ["api", "tasks", _, "subagents", "dismiss-paused"]) => handle_dismiss_paused_subagents(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "config"]) => match hive.update_task_config(id(2), &b) {
             Ok(v) => Res::json(&v),
             Err(e) => Res::err(if e == "No such task." { 404 } else { 400 }, &e),

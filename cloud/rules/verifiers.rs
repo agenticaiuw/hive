@@ -642,14 +642,33 @@ fn git_added_lines(repo_dir: &Path, base_ref: &str) -> Vec<(String, usize, Strin
 
 /// Evaluates declarative rules in `<repo>/rules.json` (`path_guard`, `diff_ban`, `file_budget`) against the git diff.
 pub fn check_repo_rules_json(repo_dir: &Path, base_ref: &str) -> Vec<VerifierViolation> {
+    check_repo_rules_json_scoped(repo_dir, base_ref, &[])
+}
+
+/// Evaluates `<repo>/rules.json` rules scoped to `scoped` relative/absolute paths when non-empty,
+/// so parallel subagents never fail on sibling files edited concurrently in the same checkout.
+pub fn check_repo_rules_json_scoped(repo_dir: &Path, base_ref: &str, scoped: &[String]) -> Vec<VerifierViolation> {
     let Some(doc) = load_rules_json(repo_dir) else { return vec![] };
     let Some(rules) = doc["rules"].as_array() else { return vec![] };
     let dir_s = repo_dir.to_string_lossy();
-    let changed = super::diff_files_from(&dir_s, base_ref);
+    let scope_set = if scoped.is_empty() {
+        None
+    } else {
+        let (nf, cf) = (crate::normalize_rel_path(&dir_s), crate::normalize_rel_path(&crate::canonical_folder(&dir_s)));
+        Some(
+            scoped
+                .iter()
+                .map(|p| super::bloat::norm_scope_rel(&nf, &cf, p))
+                .filter(|p| !p.is_empty())
+                .collect::<std::collections::HashSet<_>>(),
+        )
+    };
+    let in_scope = |rel: &str| scope_set.as_ref().is_none_or(|s| s.contains(&crate::normalize_rel_path(rel)));
+    let changed: Vec<String> = super::diff_files_from(&dir_s, base_ref).into_iter().filter(|f| in_scope(f)).collect();
     if changed.is_empty() {
         return vec![];
     }
-    let added = git_added_lines(repo_dir, base_ref);
+    let added: Vec<(String, usize, String)> = git_added_lines(repo_dir, base_ref).into_iter().filter(|(f, _, _)| in_scope(f)).collect();
     let mut violations = Vec::new();
     for rule in rules {
         if rule["severity"].as_str().unwrap_or("block") != "block" {
@@ -871,5 +890,46 @@ mod tests {
         assert!(!check_manual_browser_punt("Should we use https://portal.example.org as the staging endpoint?"));
         let els = "[1] input \"Email\"\n[2] button \"Submit\"\n[3] link \"Google Privacy Policy\"\n[6] button \"google signin\"\n[7] a \"Login/Register with Google\"\n[8] button \"Continue with GitHub\"\n[9] button \"Sign in with Apple\"\n";
         assert_eq!(extract_sso_buttons_from_elements(els), vec!["google signin", "Login/Register with Google", "Continue with GitHub", "Sign in with Apple"]);
+    }
+
+    #[test]
+    fn repo_rules_json_scoped_filters_violations_to_subagent_files() {
+        let dir = std::env::temp_dir().join(format!("hive-rules-scoped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(
+            dir.join("rules.json"),
+            r#"{"version":1,"rules":[{"id":"demo.no-todo","severity":"block","summary":"No banned token","when":{"events":["stop"],"diff_glob":"**/*.rs"},"check":{"kind":"diff_ban","added_literals":["FORBIDDEN_TOKEN"]}}]}"#,
+        ).unwrap();
+        std::fs::write(dir.join("src/good.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        std::fs::write(dir.join("src/sibling.rs"), "pub fn sib() -> i32 { 2 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Subagent A touches src/good.rs cleanly; sibling subagent B adds a violation in src/sibling.rs.
+        std::fs::write(dir.join("src/good.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+        std::fs::write(dir.join("src/sibling.rs"), "pub fn sib() -> i32 { /* FORBIDDEN_TOKEN */ 2 }\n").unwrap();
+
+        let unscoped = check_repo_rules_json(&dir, "HEAD");
+        assert_eq!(unscoped.len(), 1);
+        assert_eq!(unscoped[0].file, "src/sibling.rs");
+
+        // Scoped to src/good.rs -> zero violations!
+        let good_only = check_repo_rules_json_scoped(&dir, "HEAD", &["src/good.rs".into()]);
+        assert!(good_only.is_empty(), "got {good_only:?}");
+
+        // Scoped to absolute path of src/sibling.rs -> catches sibling violation cleanly!
+        let sib_abs = dir.join("src/sibling.rs").to_string_lossy().into_owned();
+        let sib_only = check_repo_rules_json_scoped(&dir, "HEAD", &[sib_abs]);
+        assert_eq!(sib_only.len(), 1);
+        assert_eq!(sib_only[0].rule_id, "demo.no-todo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -509,7 +509,7 @@ impl Hive {
     }
 
     const VERIFIER_INLINE_DIFF_BUDGET: usize = 24_000;
-    const VERIFIER_PROMPT: &'static str = "Read-only independent code reviewer. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. When the inline diff excerpt is truncated, you MUST inspect the listed changed files directly in cwd (or evaluate based on the diff stat, inline excerpt, and files you inspect) and NEVER reject solely because the inline diff excerpt was truncated. Return JSON {approve, issues}.";
+    pub(crate) const VERIFIER_PROMPT: &'static str = "Read-only independent code reviewer. NEVER invoke shell/terminal commands (`run_command`, `bash`, `sh`, etc.) and NEVER modify files. Check ONLY whether the diff satisfies the task safely without bugs, missing edge cases, or weakened tests. When the inline diff excerpt is truncated, use ONLY read-only file-read tools (`read_file`) to inspect the listed changed files directly in cwd if needed (otherwise judge directly from the diff stat and inline excerpt) and NEVER reject solely because the inline diff excerpt was truncated. Return JSON {approve, issues}.";
 
     pub(crate) fn format_verifier_input(
         ref_arg: &str,
@@ -708,17 +708,23 @@ impl Hive {
         // External CLI sessions do not stream file-edit events into `self.evidence`, so keep diff gates active for them.
         let run_diff_gates = !remote_external_folder && is_git && (ever_edited || edited || is_external);
         if run_diff_gates {
+            let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
+            let bloat_scope: Vec<String> = edited_files.iter().map(|p| {
+                Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())
+            }).collect();
             if !is_external {
-                let repo_viols = hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref);
+                let repo_viols = if !bloat_scope.is_empty() {
+                    hive_protocol::rules::verifiers::check_repo_rules_json_scoped(&cwd, base_ref, &bloat_scope)
+                } else if is_subagent {
+                    Vec::new()
+                } else {
+                    hive_protocol::rules::verifiers::check_repo_rules_json(&cwd, base_ref)
+                };
                 if !repo_viols.is_empty() {
                     let msg = repo_viols.iter().take(6).map(|v| format!("- [{}] {}:{} — {}", v.rule_id, v.file, v.line, v.message)).collect::<Vec<_>>().join("\n");
                     return Err(("rules.json verifier failed", format!("Repo `rules.json` checks failed:\n{msg}\nFix these issues, verify, and end again.")));
                 }
             }
-            let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0;
-            let bloat_scope: Vec<String> = edited_files.iter().map(|p| {
-                Path::new(p).strip_prefix(&cwd).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone())
-            }).collect();
             let bloat_err = if !is_external && !bloat_scope.is_empty() {
                 hive_protocol::rules::bloat_report_scoped(&cwd_str, base_ref, &[], &bloat_scope)
             } else if !is_external && is_subagent {

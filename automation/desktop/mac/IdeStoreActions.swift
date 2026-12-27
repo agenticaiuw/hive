@@ -914,6 +914,49 @@ extension IdeStore {
             onDone?(ok)
         }
     }
+    func resumePausedSubagents(parentTaskId: Int, fallbackSubIds: [Int], onDone: ((Bool) -> Void)? = nil) {
+        let fallback = Array(Set(fallbackSubIds.filter { $0 > 0 })).sorted()
+        guard parentTaskId > 0 || !fallback.isEmpty else { onDone?(false); return }
+        Task {
+            var ok = false
+            if parentTaskId > 0 {
+                let res = await api("POST", "/api/tasks/\(parentTaskId)/subagents/resume-paused", body: [:], timeout: 20, silent: true) as? [String: Any]
+                ok = res != nil && (res?["ok"] as? Bool != false)
+            }
+            if !ok && !fallback.isEmpty {
+                var resumed = 0
+                for sid in fallback {
+                    if await api("POST", "/api/tasks/\(sid)/resume", body: [:], timeout: 15, silent: true) != nil { resumed += 1 }
+                }
+                ok = resumed > 0
+            }
+            flash(ok ? "Resumed paused subagents." : "Couldn’t resume paused subagents.")
+            refreshState(); refreshChat(); refreshInspectedSubagent()
+            onDone?(ok)
+        }
+    }
+    func dismissPausedSubagents(parentTaskId: Int, fallbackSubIds: [Int], onDone: ((Bool) -> Void)? = nil) {
+        let fallback = Array(Set(fallbackSubIds.filter { $0 > 0 })).sorted()
+        guard parentTaskId > 0 || !fallback.isEmpty else { onDone?(false); return }
+        Task {
+            var ok = false
+            if parentTaskId > 0 {
+                let res = await api("POST", "/api/tasks/\(parentTaskId)/subagents/dismiss-paused", body: [:], timeout: 20, silent: true) as? [String: Any]
+                ok = res != nil && (res?["ok"] as? Bool != false)
+            }
+            if !ok && !fallback.isEmpty {
+                var dismissed = 0
+                for sid in fallback {
+                    if await api("POST", "/api/tasks/\(sid)/drop", body: [:], timeout: 15, silent: true) != nil { dismissed += 1 }
+                }
+                ok = dismissed > 0
+            }
+            if ok, let cur = inspectedSubagent, fallback.contains(cur.taskId) { inspectedSubagent = nil }
+            flash(ok ? "Dismissed paused subagents." : "Couldn’t dismiss paused subagents.")
+            refreshState(); refreshChat()
+            onDone?(ok)
+        }
+    }
     func retireTask(_ id: Int, title: String = "", confirm: Bool = true) {
         if confirm {
             pendingRetire = (id, title.isEmpty ? "this session" : title)

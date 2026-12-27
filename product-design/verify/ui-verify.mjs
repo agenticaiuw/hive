@@ -350,13 +350,13 @@ try {
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
   }
-  // Interactive verification: unread green dot clears on task read, persistent task composer + quoting/follow-up, image lightbox, and agent subagent/logs flow.
+  // Interactive verification: unread badge clears on task read, isolated task composer + quoting/follow-up, image lightbox, and agent subagent/logs flow.
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await cdp('Page.navigate', { url: `${base}/#agent/${encodeURIComponent('a:1')}` });
   await waitReady('[data-v5-task="101"]');
   const readFlow = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const beforeRow = document.querySelector('[data-v5-task="101"]');
-    const beforeGreen = Boolean(beforeRow?.querySelector('.v5-dot.good'));
+    const beforeGreen = Boolean(beforeRow?.querySelector('.v5-st-unread, .v5-dot.good'));
     const beforeRead = Boolean(beforeRow?.classList.contains('is-read'));
     beforeRow?.click();
     await new Promise(r => setTimeout(r, 250));
@@ -380,20 +380,22 @@ try {
       await new Promise(r => setTimeout(r, 100));
       hasQuoteChip = Boolean(document.querySelector('.v5-q-chip'));
     }
-    document.querySelector('[data-v5-agent="a:1"]')?.click();
+    document.querySelector('[data-v5-close-task-overlay="btn"]')?.click();
     await new Promise(r => setTimeout(r, 250));
-    const afterRow = document.querySelector('[data-v5-task="101"]');
-    const afterGreen = Boolean(afterRow?.querySelector('.v5-dot.good'));
-    const afterRead = Boolean(afterRow?.classList.contains('is-read'));
     const keptDraft = document.querySelector('#v5-session-inp')?.value || '';
     const keptQuoteChip = Boolean(document.querySelector('.v5-q-chip'));
+    document.querySelector('[data-v5-atfilt="done"]')?.click();
+    await new Promise(r => setTimeout(r, 150));
+    const afterRow = document.querySelector('[data-v5-task="101"]');
+    const afterGreen = Boolean(afterRow?.querySelector('.v5-st-unread, .v5-dot.good'));
+    const afterRead = Boolean(afterRow?.classList.contains('is-read'));
     return { beforeGreen, beforeRead, hasTaskComposer, stayedOnTask, hasFuChip, selQuoteShown, hasQuoteChip, afterGreen, afterRead, keptDraft, keptQuoteChip };
   })()` })).result?.value;
-  if (!readFlow?.beforeGreen || readFlow?.beforeRead) failures.push(`interactive: unread done task 101 must start with green dot (${JSON.stringify(readFlow)})`);
+  if (!readFlow?.beforeGreen || readFlow?.beforeRead) failures.push(`interactive: unread done task 101 must start with unread badge (${JSON.stringify(readFlow)})`);
   if (!readFlow?.hasTaskComposer || !readFlow?.stayedOnTask || !readFlow?.hasFuChip) failures.push(`interactive: task detail must keep #v5-session-composer and follow-up in place (${JSON.stringify(readFlow)})`);
-  if (!readFlow?.selQuoteShown || !readFlow?.hasQuoteChip || !readFlow?.keptQuoteChip) failures.push(`interactive: selecting task text must show Quote button and keep quote chip in composer (${JSON.stringify(readFlow)})`);
-  if (readFlow?.afterGreen || !readFlow?.afterRead) failures.push(`interactive: reading task 101 must clear its green dot and mark it read (${JSON.stringify(readFlow)})`);
-  if (readFlow?.keptDraft !== 'Draft while viewing task 101') failures.push(`interactive: composer draft must persist from Task back to Agent Session (${JSON.stringify(readFlow)})`);
+  if (!readFlow?.selQuoteShown || !readFlow?.hasQuoteChip || readFlow?.keptQuoteChip) failures.push(`interactive: selecting task text must show Quote button and keep quote chip isolated to task overlay (${JSON.stringify(readFlow)})`);
+  if (readFlow?.afterGreen || !readFlow?.afterRead) failures.push(`interactive: reading task 101 must clear its unread badge and mark it read (${JSON.stringify(readFlow)})`);
+  if (readFlow?.keptDraft !== '') failures.push(`interactive: task overlay draft must not bleed into main project/session composer (${JSON.stringify(readFlow)})`);
 
   if (shotDir) {
     const shotAfter = await cdp('Page.captureScreenshot', { format: 'png' });

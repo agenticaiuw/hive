@@ -72,6 +72,8 @@ enum CalmRailAgentTab: Equatable {
             let view = list.contains { $0.hasView }
             let slug = canonicalProjectSlug(rep.project, projects: projects)
             let latest = list.reduce(rep.updated) { max($0, $1.updated) }
+            let lastOutcomeAt = list.reduce(Int64(0)) { max($0, $1.effectiveOutcomeAt) }
+            let createdAt = list.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? 0
             agents.append(CalmRailAgentSession(
                 id: k,
                 title: stableSessionTitle(for: list, fallback: rep),
@@ -86,18 +88,14 @@ enum CalmRailAgentTab: Equatable {
                 unreadDoneCount: unrd,
                 hasError: err,
                 hasView: view,
-                latestUpdated: latest
+                latestUpdated: latest,
+                lastOutcomeAt: lastOutcomeAt,
+                createdAt: createdAt
             ))
         }
-        agents.sort { a, b in
-            let aw = a.waitingCount > 0 ? 0 : 1, bw = b.waitingCount > 0 ? 0 : 1
-            if aw != bw { return aw < bw }
-            let ar = a.workingCount > 0 ? 0 : 1, br = b.workingCount > 0 ? 0 : 1
-            if ar != br { return ar < br }
-            let aa = a.activeCount > 0 ? 0 : 1, ba = b.activeCount > 0 ? 0 : 1
-            if aa != ba { return aa < ba }
-            if a.latestUpdated != b.latestUpdated { return a.latestUpdated > b.latestUpdated }
-            return a.title.lowercased() < b.title.lowercased()
+        agents.sort {
+            (-$0.lastOutcomeAt, -$0.createdAt, $0.title.lowercased())
+                < (-$1.lastOutcomeAt, -$1.createdAt, $1.title.lowercased())
         }
         var titleCounts: [String: Int] = [:]
         for ag in agents { titleCounts[ag.title.lowercased(), default: 0] += 1 }
@@ -111,7 +109,7 @@ enum CalmRailAgentTab: Equatable {
                 let n = seenKey["\(lk)|\(tag)", default: 0] + 1
                 seenKey["\(lk)|\(tag)"] = n
                 let dis = n == 1 ? "\(stem) (\(tag))" : "\(stem) (\(tag) \(n))"
-                return CalmRailAgentSession(id: ag.id, title: dis, harness: ag.harness, projectSlug: ag.projectSlug, representative: ag.representative, tasks: ag.tasks, waitingCount: ag.waitingCount, workingCount: ag.workingCount, activeCount: ag.activeCount, doneCount: ag.doneCount, unreadDoneCount: ag.unreadDoneCount, hasError: ag.hasError, hasView: ag.hasView, latestUpdated: ag.latestUpdated)
+                return CalmRailAgentSession(id: ag.id, title: dis, harness: ag.harness, projectSlug: ag.projectSlug, representative: ag.representative, tasks: ag.tasks, waitingCount: ag.waitingCount, workingCount: ag.workingCount, activeCount: ag.activeCount, doneCount: ag.doneCount, unreadDoneCount: ag.unreadDoneCount, hasError: ag.hasError, hasView: ag.hasView, latestUpdated: ag.latestUpdated, lastOutcomeAt: ag.lastOutcomeAt, createdAt: ag.createdAt)
             }
         }
         return (agents, ownerTasks, agentRows.count + ownerTasks.count)
@@ -134,13 +132,6 @@ enum CalmRailAgentTab: Equatable {
     static func taskRowIsReadDone(_ t: TaskItem) -> Bool { t.status == "done" && !IdeStore.isPanelTaskUnread(t) }
     static func agentStatusGlyph(for ag: CalmRailAgentSession) -> TaskStatusGlyph {
         ag.hasError ? .error : (ag.waitingCount > 0 ? .waiting : (ag.workingCount > 0 ? .running : (ag.unreadDoneCount > 0 ? .unreadDone : (ag.doneCount > 0 ? .readDone : .idle))))
-    }
-    static func taskFilterTabs(total: Int, unread: Int = 0, active: Int = 0, waiting: Int = 0) -> [(id: String, label: String)] {
-        let tabs = [("all", "All (\(total))")] + [(unread, "unread", "Unread"), (active, "active", "Active"), (waiting, "waiting", "Waiting")].compactMap { $0.0 > 0 ? ($0.1, "\($0.2) (\($0.0))") : nil }
-        return total > 0 && tabs.count >= 2 ? tabs : []
-    }
-    static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {
-        tabs.contains(where: { $0.id == current }) ? current : "all"
     }
     static let homeReadyToReviewCap = 6
     static func homeReadyToReviewTasks(from allTasks: [TaskItem], projects: [ProjectItem]) -> [TaskItem] {
@@ -208,11 +199,11 @@ struct CalmRailV5RootView: View {
     @ObservedObject var s: IdeStore
     @State var route: CalmRailRoute = .home
     @State var agentTab: CalmRailAgentTab = .tasks
-    @State var agentTaskFilter = "all"
+    @State var agentTaskFilter = "unread"
     @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
     @State var activeViewId = "goals"
-    @State var projFilter = "active"
+    @State var projFilter = "unread"
     @State var projQuery = ""
     @State var viewQuery = ""
     @State var showFullKB = false
@@ -286,7 +277,7 @@ struct CalmRailV5RootView: View {
         if CalmRailModel.isNamedProject(canon) {
             route = .project(canon)
             agentTab = .tasks
-            agentTaskFilter = "all"
+            agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(canon.lowercased())")
             if let rep = CalmRailModel.buildProjectLead(slug: canon, allTasks: s.allTasks, projects: s.projects).leadAgent?.representative {
                 s.open(task: rep.id)
                 s.activeOutcomeTaskId = nil
@@ -294,8 +285,7 @@ struct CalmRailV5RootView: View {
                 s.refreshChat()
             }
         } else {
-            let p = projectsList.first(where: { $0.slug == canon })
-            projFilter = (p?.activeCount ?? 0) > 0 ? "active" : ((p?.waitingCount ?? 0) > 0 ? "waiting" : "all")
+            projFilter = CalmRailModel.savedTaskFilter(for: "proj:\(canon.lowercased())")
             route = .project(canon)
         }
     }
@@ -328,7 +318,7 @@ struct CalmRailV5RootView: View {
         closeTaskOverlay(restoreSession: false)
         route = .agent(sessionKey, focusTaskId)
         agentTab = tab
-        agentTaskFilter = "all"
+        agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(sessionKey)")
         if inspectSub == nil { s.inspectedSubagent = nil }
         s.open(task: focusTaskId)
         s.activeOutcomeTaskId = nil
@@ -538,6 +528,12 @@ struct CalmRailV5RootView: View {
         .onChange(of: route) { oldRoute, newRoute in
             taskVisibleLimit = 60
             if case .view(let vid) = newRoute { activeViewId = vid }
+            if case .project(let sl) = newRoute {
+                let f = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())")
+                if CalmRailModel.isNamedProject(sl) { agentTaskFilter = f } else { projFilter = f }
+            } else if case .agent(let key, _) = newRoute {
+                agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(key)")
+            }
             if case .task(let oldId) = oldRoute {
                 let same: Bool = { if case .task(let nid) = newRoute { return nid == oldId }; return false }()
                 if !same {
@@ -560,6 +556,11 @@ struct CalmRailV5RootView: View {
             }
         }
         .onChange(of: s.tasks.count) { _, _ in
+            if case .agent(let k, let fid) = route, k.hasPrefix("t:"),
+               let live = s.allTasks.first(where: { $0.id == fid && !$0.isOwnerTask }),
+               live.groupKey != k {
+                route = .agent(live.groupKey, fid)
+            }
             if let tid = overlayTaskId { markOpenedTaskReadIfNeeded(tid) }
             else if case .task(let tid) = route { markOpenedTaskReadIfNeeded(tid) }
         }
@@ -606,15 +607,22 @@ struct CalmRailV5RootView: View {
         .onChange(of: s.selectedChat) { _, next in
             guard s.page == .chat, let tid = next else { return }
             if overlayTaskId == tid { return }
-            let target = s.allTasks.first(where: { $0.id == tid }) ?? s.loadedTask
+            let target = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil)
             if let t = target {
                 let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
                 if case .project(let cur) = route, CalmRailModel.isNamedProject(cur), cur == sl { return }
-                if case .agent(let k, _) = route, t.groupKey == k { route = .agent(k, tid); return }
+                if case .agent(let k, _) = route, (t.groupKey == k || k == "t:\(tid)") { route = .agent(t.groupKey, tid); return }
                 if route == .home, !t.isOwnerTask {
-                    if CalmRailModel.isNamedProject(sl) { route = .project(sl); agentTab = .tasks; return }
-                    route = .agent(t.groupKey, tid); agentTab = .tasks; return
+                    closeTaskOverlay(restoreSession: false)
+                    if CalmRailModel.isNamedProject(sl) { route = .project(sl); agentTab = .tasks; agentTaskFilter = "in_progress"; return }
+                    route = .agent(t.groupKey, tid); agentTab = .tasks; agentTaskFilter = "in_progress"; return
                 }
+            }
+            if route == .home {
+                closeTaskOverlay(restoreSession: false)
+                let fallbackSlug = CalmRailModel.canonicalProjectSlug(s.selectedProject, projects: s.projects)
+                if CalmRailModel.isNamedProject(fallbackSlug) { route = .project(fallbackSlug); agentTab = .tasks; agentTaskFilter = "in_progress"; return }
+                route = .agent("t:\(tid)", tid); agentTab = .tasks; agentTaskFilter = "in_progress"; return
             }
             if case .project(let cur) = route, CalmRailModel.isNamedProject(cur) { return }
             if case .agent(let k, _) = route, target == nil { route = .agent(k, tid); return }
@@ -713,7 +721,7 @@ struct CalmRailV5RootView: View {
                                 }
                             }()
                             let sm = CalmRailModel.sidebarCountMeta(waiting: p.waitingCount, unreadDone: p.unreadDoneCount, done: p.doneCount, active: p.activeCount)
-                            let tipParts = [p.unreadDoneCount > 0 ? "\(p.unreadDoneCount) unread completed" : nil, p.doneCount > 0 ? "\(p.doneCount) done" : nil, p.activeCount > 0 ? "\(p.activeCount) running" : nil].compactMap { $0 }
+                            let tipParts = [p.waitingCount > 0 ? "\(p.waitingCount) waiting" : nil, p.unreadDoneCount > 0 ? "\(p.unreadDoneCount) unread" : nil, p.activeCount > 0 ? "\(p.activeCount) running" : nil].compactMap { $0 }
                             railItem(
                                 p.label,
                                 dot: sm.dot,
@@ -751,10 +759,9 @@ struct CalmRailV5RootView: View {
                                 if case .agent(let k, _) = route { return k == ag.id }
                                 return false
                             }()
-                            let fb = ag.latestUpdated > 0 ? IdeStore.ago(s.now, ag.latestUpdated) : ""
-                            let sm = CalmRailModel.sidebarCountMeta(waiting: ag.waitingCount, unreadDone: ag.unreadDoneCount, done: ag.doneCount, active: ag.activeCount, hasError: ag.hasError, fallback: fb)
+                            let sm = CalmRailModel.sidebarCountMeta(waiting: ag.waitingCount, unreadDone: ag.unreadDoneCount, done: ag.doneCount, active: ag.activeCount, hasError: ag.hasError)
                             let isCloud = CalmRailModel.rowIsCloud(project: nil, focusTask: ag.representative, tasks: ag.tasks, vmConnected: s.vmConnected)
-                            let tipParts = [ag.unreadDoneCount > 0 ? "\(ag.unreadDoneCount) unread completed" : nil, ag.doneCount > 0 ? "\(ag.doneCount) done" : nil, ag.activeCount > 0 ? "\(ag.activeCount) running" : nil].compactMap { $0 }
+                            let tipParts = [ag.waitingCount > 0 ? "\(ag.waitingCount) waiting" : nil, ag.unreadDoneCount > 0 ? "\(ag.unreadDoneCount) unread" : nil, ag.activeCount > 0 ? "\(ag.activeCount) running" : nil].compactMap { $0 }
                             railItem(
                                 ag.title,
                                 dot: sm.dot,
@@ -1020,21 +1027,22 @@ struct CalmRailV5RootView: View {
                 && CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) == canon
         }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
         let builtAll = CalmRailModel.buildProjectAgents(all, projects: s.projects)
-        let waitingAgents = builtAll.agents.filter { $0.waitingCount > 0 }
-        let activeAgents = builtAll.agents.filter { $0.activeCount > 0 }
+        let scopeKey = "proj:\(canon.lowercased())"
+        let notStartedAgents = builtAll.agents.filter { ag in ag.tasks.contains { CalmRailModel.isTaskNotStarted($0) } }
+        let inProgressAgents = builtAll.agents.filter { ag in ag.tasks.contains { CalmRailModel.isTaskInProgress($0) } }
         let unreadAgents = builtAll.agents.filter { $0.unreadDoneCount > 0 }
-        let projTabs = CalmRailModel.taskFilterTabs(total: builtAll.agents.count, unread: unreadAgents.count, active: activeAgents.count, waiting: waitingAgents.count)
+        let doneAgents = builtAll.agents.filter { $0.doneCount > 0 }
+        let projTabs = CalmRailModel.taskFilterTabs(notStarted: notStartedAgents.count, inProgress: inProgressAgents.count, unread: unreadAgents.count, done: doneAgents.count)
         let effProjFilter = CalmRailModel.effectiveTaskFilter(current: projFilter, tabs: projTabs)
-        let baseAgents = effProjFilter == "waiting" ? waitingAgents : (effProjFilter == "active" ? activeAgents : (effProjFilter == "unread" ? unreadAgents : builtAll.agents))
+        let baseAgents = effProjFilter == "not_started" ? notStartedAgents : (effProjFilter == "in_progress" ? inProgressAgents : (effProjFilter == "done" ? doneAgents : unreadAgents))
         let q = projQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shownAgents = q.isEmpty ? baseAgents : baseAgents.filter { ag in
             ag.title.lowercased().contains(q) || ag.harness.lowercased().contains(q)
                 || ag.tasks.contains { "\($0.title) \($0.displayTitle) #\($0.id)".lowercased().contains(q) }
         }
         let filteredOwner = builtAll.ownerTasks.filter { ot in
-            let matchesFilter = effProjFilter == "all" || (effProjFilter == "unread" ? (ot.status == "done" && IdeStore.isPanelTaskUnread(ot)) : (effProjFilter == "waiting" ? ot.status == "needs" : ot.status != "done"))
-            let matchesQ = q.isEmpty || "\(ot.title) #\(ot.id)".lowercased().contains(q)
-            return matchesFilter && matchesQ
+            CalmRailModel.matchesTaskFilter(ot, filter: effProjFilter)
+                && (q.isEmpty || "\(ot.title) #\(ot.id)".lowercased().contains(q))
         }
         let shownTaskCount = shownAgents.reduce(0) { $0 + $1.tasks.count } + filteredOwner.count
         let summaryText = (shownAgents.isEmpty && filteredOwner.isEmpty) ? "No agents or tasks" : "\(shownAgents.count) \(shownAgents.count == 1 ? "agent" : "agents"), \(shownTaskCount) \(shownTaskCount == 1 ? "task" : "tasks")"
@@ -1047,14 +1055,11 @@ struct CalmRailV5RootView: View {
                 if !projTabs.isEmpty {
                     HStack(spacing: 2) {
                         ForEach(projTabs, id: \.id) { tab in
-                            quietFilterTab(tab.label, active: effProjFilter == tab.id) { projFilter = tab.id }
+                            quietFilterTab(tab.label, active: effProjFilter == tab.id) { projFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
                         }
                     }
                 }
             }.padding(.horizontal, 24).frame(height: 48)
-            .onChange(of: projTabs.map(\.id)) { _, ids in
-                if projFilter != "all" && !ids.contains(projFilter) { projFilter = "all" }
-            }
             Hair()
             centeredCanvas {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -1066,7 +1071,7 @@ struct CalmRailV5RootView: View {
                     FilterField(prompt: "Filter \(label)…", text: $projQuery)
                 }
                 if shownAgents.isEmpty && filteredOwner.isEmpty {
-                    Card { Text("No agents in this filter.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
+                    Card { Text(CalmRailModel.taskFilterEmptyMessage(for: effProjFilter)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
                 } else {
                     if !shownAgents.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1112,7 +1117,8 @@ struct CalmRailV5RootView: View {
     }
 
     func agentCanvas(sessionKey: String, focusTaskId: Int) -> some View {
-        let rawTasks = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && $0.groupKey == sessionKey }
+        let resolvedKey = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask })?.groupKey ?? sessionKey
+        let rawTasks = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && ($0.groupKey == resolvedKey || $0.groupKey == sessionKey) }
         let sessTasks = IdeStore.sortPanelTasks(rawTasks)
         let fallback = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask }) ?? (s.loadedTask?.id == focusTaskId && s.loadedTask?.isOwnerTask == false ? s.loadedTask : nil) ?? s.task
         let item = sessTasks.first(where: { $0.id == focusTaskId }) ?? sessTasks.first(where: { $0.countsAsWaiting }) ?? sessTasks.first(where: { $0.status == "working" }) ?? sessTasks.first ?? fallback
@@ -1148,15 +1154,17 @@ struct CalmRailV5RootView: View {
         let ownerWaitingSubs = sortedSubs.filter(\.isOwnerWaiting)
         let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
         let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
-        let activeTasks = sessTasks.filter { CalmRailModel.activeAgentStatuses.contains($0.status) }
         let waitingTasks = sessTasks.filter { $0.countsAsWaiting }
+        let scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
+        let notStartedTasks = sessTasks.filter { CalmRailModel.isTaskNotStarted($0) }
+        let inProgressTasks = sessTasks.filter { CalmRailModel.isTaskInProgress($0) }
         let doneTasks = sessTasks.filter { $0.status == "done" }
         let unreadDoneTasks = doneTasks.filter { IdeStore.isPanelTaskUnread($0) }
         let unreadDoneCount = max(unreadDoneTasks.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
         let isTransferringThis = item != nil && transferringId == item?.id
-        let filterTabs = CalmRailModel.taskFilterTabs(total: sessTasks.count, unread: unreadDoneTasks.count, active: activeTasks.count, waiting: waitingTasks.count)
+        let filterTabs = CalmRailModel.taskFilterTabs(notStarted: notStartedTasks.count, inProgress: inProgressTasks.count, unread: unreadDoneTasks.count, done: doneTasks.count)
         let effTaskFilter = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
-        let visibleTasks = filterTabs.isEmpty || effTaskFilter == "all" ? sessTasks : (effTaskFilter == "unread" ? unreadDoneTasks : (effTaskFilter == "waiting" ? waitingTasks : activeTasks))
+        let visibleTasks = sessTasks.filter { CalmRailModel.matchesTaskFilter($0, filter: effTaskFilter) }
         let openOwners = ownerTasks.filter { $0.status != "done" }
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -1261,15 +1269,12 @@ struct CalmRailV5RootView: View {
                                 if !filterTabs.isEmpty {
                                     HStack(spacing: 2) {
                                         ForEach(filterTabs, id: \.id) { tab in
-                                            quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id }
+                                            quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
                                         }
                                     }
                                 } else {
                                     Text("\(sessTasks.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                                 }
-                            }
-                            .onChange(of: filterTabs.map(\.id)) { _, ids in
-                                if agentTaskFilter != "all" && !ids.contains(agentTaskFilter) { agentTaskFilter = "all" }
                             }
                             let shownTasks = Array(visibleTasks.prefix(taskVisibleLimit))
                             LazyCard {
@@ -1298,7 +1303,7 @@ struct CalmRailV5RootView: View {
                                     if !shownTasks.isEmpty { Hair() }
                                 }
                                 if visibleTasks.isEmpty && ownerWaitingSubs.isEmpty {
-                                    Text("No tasks in this filter.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
+                                    Text(CalmRailModel.taskFilterEmptyMessage(for: effTaskFilter)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
                                 }
                                 ForEach(Array(shownTasks.enumerated()), id: \.element.id) { idx, st in
                                     if idx > 0 { Hair() }

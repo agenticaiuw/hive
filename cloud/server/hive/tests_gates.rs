@@ -488,3 +488,109 @@ fn end_tasks_suppresses_boilerplate_recap_closures_and_keeps_substantive_updates
     let rr = hive.db.get("select outcome_diff, reviewed_at from tasks where id=?", args!(t_rich)).unwrap();
     assert_eq!((s(&rr["outcome_diff"]).as_str(), rr["reviewed_at"].as_i64(), rev_cnt(t_rich)), (diff.trim(), Some(0), 1));
 }
+
+#[test]
+fn verifier_prompt_forbids_shell_and_handoff_resume_drop_manage_only_child_subagents() {
+    // 1. Read-only independent verifier prompt explicitly bans shell commands and file edits while allowing read_file.
+    let vp = Hive::VERIFIER_PROMPT;
+    assert!(vp.contains("run_command") && vp.contains("bash") && vp.contains("read_file") && vp.contains("NEVER modify files"));
+
+    // 2. handoff schema exposes send|list|reconfigure|resume|drop.
+    let h_schema = crate::hive::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "handoff").unwrap();
+    let act_desc = s(&h_schema["inputSchema"]["properties"]["action"]["description"]);
+    assert!(act_desc.contains("resume") && act_desc.contains("drop"));
+
+    // 3. Parent can resume (with optional model/effort + text) and drop its own child subagent, but NOT an unrelated project's task.
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','ParentA','working',1,1)", &[]);
+    let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'proj-a','Parent A','Parent A','[\"vm\"]','working',?,'direct',1,1)", args!(p_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(p_tid, p_aid));
+
+    let c_rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Child',?,'direct','')", args!(json!({"parent_task_id": p_tid, "project": "proj-a"}).to_string()));
+    let c_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','ChildA','idle',1,1)", &[]);
+    let c_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,needs_kind,why,need,agent_id,mode,provider,effort,at,updated) values(?,'proj-a','Child A','Child A','[\"vm\"]','needs',1,'error','Failed turn','Retry',?,'direct','codex','medium',1,1)", args!(c_rid, c_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(c_tid, c_aid));
+
+    let o_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','OtherB','idle',1,1)", &[]);
+    let o_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'proj-b','Other B','Other B','[\"vm\"]','needs',?,'direct',1,1)", args!(o_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(o_tid, o_aid));
+
+    // Unrelated project task is denied for both resume and drop.
+    assert!(hive.tool_inner("handoff", &json!({"action":"resume","task":o_tid}), p_aid, p_tid).is_err());
+    assert!(hive.tool_inner("handoff", &json!({"action":"drop","task":o_tid}), p_aid, p_tid).is_err());
+
+    // Parent resumes its own child subagent with effort override + recovery text.
+    let res_r: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"resume","task":c_tid,"effort":"high","text":"Retry using read-only check"}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!((res_r["ok"].as_bool(), res_r["resumed"].as_i64(), res_r["reconfigured"].as_bool()), (Some(true), Some(c_tid), Some(true)));
+    let c_row = hive.db.get("select status, effort from tasks where id=?", args!(c_tid)).unwrap();
+    assert_eq!(s(&c_row["effort"]), "high");
+    assert!(hive.db.get("select 1 from log where task_id=? and instr(text,'Retry using read-only check')>0", args!(c_tid)).is_some());
+
+    // Parent drops superseded child subagent.
+    let res_d: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"drop","task":c_tid}), p_aid, p_tid).unwrap())).unwrap();
+    assert_eq!((res_d["ok"].as_bool(), res_d["dropped"].as_i64()), (Some(true), Some(c_tid)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(c_tid)).unwrap()["status"]), "dropped");
+}
+
+#[test]
+fn cross_project_global_resource_queue_discovery_and_native_cloud_worker_autowake() {
+    // 1. Global resource footprint classification.
+    for tag in ["gpu:colab", "quota:gemini", "compute:a100", "resource:tpu-v5", "provider:openai", "device:mac", "account:main", "deploy:prod", "env:staging", "service:api", "lock:db"] {
+        assert!(Hive::is_global_resource_footprint(tag), "expected global: {tag}");
+    }
+    for local in ["src/main.rs", "c:\\code\\app.rs", "c:/code/app.rs", "schema:users", "build:web", "gpu:", "gpu:/tmp", ""] {
+        assert!(!Hive::is_global_resource_footprint(local), "expected local: {local}");
+    }
+
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let mk_session = |proj: &str, folder: &str, name: &str, prompt: &str| -> (i64, i64) {
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','',?,?,'direct','')", args!(prompt, json!({"project": proj, "folder": folder}).to_string()));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker',?,'working',1,1)", args!(name));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,?,?,?,'[\"vm\"]','working',?,'direct',1,1)", args!(req, proj, name, prompt, aid));
+        hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+        (aid, root)
+    };
+    let (aid_a, root_a) = mk_session("proj-a", "/tmp/proj-a", "Worker A", "Train model on colab and edit src/app.rs");
+    let (aid_b, root_b) = mk_session("proj-b", "/tmp/proj-b", "Worker B", "Edit src/app.rs and run colab eval");
+    let (aid_c, root_c) = mk_session("proj-c", "/tmp/proj-c", "Worker C", "Run colab benchmark");
+
+    // Project A holds `gpu:colab` and local file `src/app.rs`.
+    let add_a: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Train model","quote":"Train model on colab","estimated_mins":15,"writes":["gpu:colab","src/app.rs"]}), aid_a, root_a).unwrap())).unwrap();
+    let tid_a = add_a["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!(s(&add_a["tasks"][0]["status"]), "open");
+
+    // Project B editing its own `src/app.rs` does NOT serialize against Project A's file footprint.
+    let add_b_file: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Edit local app","quote":"Edit src/app.rs","estimated_mins":5,"writes":["src/app.rs"]}), aid_b, root_b).unwrap())).unwrap();
+    assert_eq!(s(&add_b_file["tasks"][0]["status"]), "open");
+    assert!(add_b_file["tasks"][0].get("auto_depends_on").is_none());
+
+    // Project B requesting shared `gpu:colab` auto-serializes after Project A with `[proj-a]` + `gpu:colab` label!
+    let add_b_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Eval model","quote":"run colab eval","estimated_mins":10,"writes":["gpu:colab"]}), aid_b, root_b).unwrap())).unwrap();
+    let tid_b = add_b_gpu["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!((s(&add_b_gpu["tasks"][0]["status"]).as_str(), &add_b_gpu["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([tid_a])));
+    let prog_b = s(&hive.db.get("select progress from tasks where id=?", args!(tid_b)).unwrap()["progress"]);
+    assert!(prog_b.contains("[proj-a]") && prog_b.contains("Train model") && prog_b.contains("gpu:colab"), "got: {prog_b}");
+
+    // Project C requesting `gpu:colab` chains FIFO after Project B even while Agent B is idle waiting_on!
+    hive.db.run("update agents set status='idle' where id=?", args!(aid_b));
+    let add_c_gpu: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Benchmark model","quote":"Run colab benchmark","estimated_mins":10,"writes":["gpu:colab"]}), aid_c, root_c).unwrap())).unwrap();
+    let deps_c = add_c_gpu["tasks"][0]["auto_depends_on"].as_array().unwrap();
+    assert!(deps_c.contains(&json!(tid_a)) && deps_c.contains(&json!(tid_b)), "expected FIFO chain [A, B], got {deps_c:?}");
+
+    // handoff(action="list") from Project B discovers Project A's active_tasks and shared resource `gpu:colab`.
+    let hlist: Vec<Value> = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"list"}), aid_b, root_b).unwrap())).unwrap();
+    let pa_row = hlist.iter().find(|r| s(&r["project"]) == "proj-a").expect("proj-a session in handoff list");
+    assert!(pa_row["resources"].as_array().unwrap().contains(&json!("gpu:colab")));
+    assert!(pa_row["active_tasks"].as_array().unwrap().iter().any(|t| t["id"].as_i64() == Some(tid_a)));
+
+    // dep_wait_label includes `[proj-a]` for cross-project dep and omits it for same-project dep.
+    assert!(hive.dep_wait_label(&[tid_a], "proj-b").unwrap().contains("[proj-a] Train model"));
+    assert!(!hive.dep_wait_label(&[tid_a], "proj-a").unwrap().contains("[proj-a]"));
+
+    // When Project A's task finishes, native Hive Cloud worker B (idle on `waiting_on` checklist task) is immediately woken via `hive-dependency`!
+    hive.tool_inner("end_tasks", &json!({"task":tid_a,"done":true,"outcome":"Trained checkpoint v1 on colab."}), aid_a, root_a).unwrap();
+    let row_b = hive.db.get("select status from tasks where id=?", args!(tid_b)).unwrap();
+    assert_eq!(s(&row_b["status"]), "working");
+    assert!(hive.db.get("select 1 from log where agent_id=? and task_id=? and who='hive-dependency' and instr(text,'UNBLOCKED')>0", args!(aid_b, tid_b)).is_some());
+    assert!(hive.db.get("select 1 from log where agent_id=? and who='model input' and instr(text,'UNBLOCKED')>0", args!(aid_b)).is_some());
+}

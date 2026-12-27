@@ -41,7 +41,7 @@ pub(super) fn suppression_hack_kind(rel: &str, line: &str) -> Option<&'static st
         Some("lint/type suppression comment")
     } else { None }
 }
-fn norm_scope_rel(norm_f: &str, canon_f: &str, raw: &str) -> String {
+pub(super) fn norm_scope_rel(norm_f: &str, canon_f: &str, raw: &str) -> String {
     let strip = |p: &str| [canon_f, norm_f].into_iter().filter(|b| !b.is_empty()).find_map(|b| p.strip_prefix(b).and_then(|r| r.strip_prefix('/')).map(String::from));
     let n = crate::normalize_rel_path(raw);
     if let Some(r) = strip(&n) { return r; }

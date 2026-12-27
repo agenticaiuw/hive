@@ -42,7 +42,9 @@ extension IdeStore {
                     defaultNodes: pDefaultNodes,
                     doneCount: ($0["done_count"] as? NSNumber)?.intValue ?? 0,
                     unreadDoneCount: ($0["unread_done_count"] as? NSNumber)?.intValue ?? 0,
-                    subagentOwnerWaitingCount: ($0["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0
+                    subagentOwnerWaitingCount: ($0["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                    lastOutcomeAt: ($0["last_outcome_at"] as? NSNumber)?.int64Value ?? 0,
+                    createdAt: ($0["created_at"] as? NSNumber)?.int64Value ?? 0
                 )
             }
         }
@@ -136,7 +138,9 @@ extension IdeStore {
                         if let s = el as? String, !s.isEmpty { return s }
                         if let n = el as? NSNumber { return n.stringValue }
                         return nil
-                    }
+                    },
+                    outcomeAt: (r["outcome_at"] as? NSNumber)?.int64Value ?? 0,
+                    at: (r["at"] as? NSNumber)?.int64Value ?? 0
                 )
             }
             if next.contains(where: { $0.codexThreadID != nil }) {

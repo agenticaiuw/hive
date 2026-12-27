@@ -973,11 +973,23 @@ struct ChatTests {
         precondition(TaskStatusIcon(task: tDoneUnread).kind == .unreadDone, "Unread done task must show emerald checkmark badge glyph")
         precondition(TaskStatusIcon(task: tDoneRead).kind == .readDone, "Read done task must show dim checkmark glyph")
         precondition(TaskStatusIcon(task: tStruct).kind == .waiting && TaskStatusIcon(task: tNeedsErr).kind == .error, "Waiting/error tasks must use distinct waiting/error glyphs")
-        // #3861 Minimal filter tabs (hide 0-count, drop Done, hide bar when < 2 tabs, auto-reset to all)
-        let fTabs1 = CalmRailModel.taskFilterTabs(total: 5, unread: 1, active: 1, waiting: 0)
-        precondition(fTabs1.map(\.id) == ["all", "unread", "active"], "Zero-count Waiting and Done must be hidden")
-        precondition(CalmRailModel.taskFilterTabs(total: 4, unread: 0, active: 0, waiting: 0).isEmpty, "Filter bar must hide when fewer than 2 tabs remain")
-        precondition(CalmRailModel.effectiveTaskFilter(current: "unread", tabs: []) == "all", "Dropped active filter must auto-reset to all")
+        // #3900 Exact 4 filter tabs (Not started, In progress, Unread, Done), default Unread, scoped persistence
+        let fTabs1 = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3)
+        precondition(fTabs1.map(\.id) == ["not_started", "in_progress", "unread", "done"] && fTabs1.map(\.label) == ["Not started (1)", "In progress (2)", "Unread (1)", "Done (3)"], "Filter tabs must use exact 4 labels in order")
+        precondition(CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0).isEmpty, "Filter bar must hide when total is 0")
+        precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "unread" && CalmRailModel.effectiveTaskFilter(current: "waiting", tabs: fTabs1) == "unread", "Invalid or legacy filter must default to unread")
+        let depTask = TaskItem(id: 39001, title: "Dep open", status: "open", project: "demo-app", need: "", updated: 1, dependsOn: [39000])
+        let waitOnTask = TaskItem(id: 39002, title: "Waiting on", status: "waiting_on", project: "demo-app", need: "", updated: 1)
+        let activeOpen = TaskItem(id: 39003, title: "Plain open", status: "open", project: "demo-app", need: "", updated: 1)
+        precondition(CalmRailModel.isTaskNotStarted(depTask) && CalmRailModel.isTaskNotStarted(waitOnTask) && !CalmRailModel.isTaskNotStarted(activeOpen), "Not started must include waiting_on and dependent open/queued tasks only")
+        precondition(!CalmRailModel.isTaskInProgress(depTask) && CalmRailModel.isTaskInProgress(activeOpen) && CalmRailModel.isTaskInProgress(tExt) && !CalmRailModel.isTaskInProgress(tDoneUnread), "In progress must include non-done, non-dropped, non-dependent tasks")
+        precondition(CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "unread") && !CalmRailModel.matchesTaskFilter(tDoneRead, filter: "unread") && CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "done") && CalmRailModel.matchesTaskFilter(tDoneRead, filter: "done"), "Unread and Done filters must match accurately")
+        let tfSuite = "hive-task-filter-\(UUID().uuidString)"
+        let tfDefaults = UserDefaults(suiteName: tfSuite)!
+        defer { tfDefaults.removePersistentDomain(forName: tfSuite) }
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "unread", "Default saved filter must be unread")
+        CalmRailModel.saveTaskFilter("in_progress", for: "proj:demo-app", defaults: tfDefaults)
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "unread", "Saved task filter must persist per scope key")
         // #3006 Zoomable lightbox math + HTML <img> outcome parsing
         let lbFit = ImageLightboxMath.fitMetrics(nativeSize: CGSize(width: 700, height: 1400), viewport: CGSize(width: 1440, height: 900))
         precondition(lbFit.fitSize.height <= 900 * 0.88 + 1 && lbFit.nativeZoom > 1.7 && lbFit.maxZoom >= 6.0, "Tall multi-panel screenshot must compute readable 1:1 nativeZoom")
@@ -1082,10 +1094,11 @@ struct ChatTests {
         let cloudSum = folderProjs.first { $0.slug == "cloud-research" }!
         let macSum = folderProjs.first { $0.slug == "local-app" }!
         precondition(cloudSum.doneCount == 1 && cloudSum.unreadDoneCount == 1 && macSum.doneCount == 1 && macSum.unreadDoneCount == 0, "Project summaries must track doneCount and unreadDoneCount")
+        // #3897 / R562 Sidebar rows show ONLY waiting count or unread count (never total done or volatile timestamps)
         let smUnread = CalmRailModel.sidebarCountMeta(waiting: 0, unreadDone: 1, done: 5, active: 8)
-        let smRead = CalmRailModel.sidebarCountMeta(waiting: 0, unreadDone: 0, done: 5, active: 8)
+        let smRead = CalmRailModel.sidebarCountMeta(waiting: 0, unreadDone: 0, done: 5, active: 8, fallback: "2m")
         let smWait = CalmRailModel.sidebarCountMeta(waiting: 2, unreadDone: 1, done: 5, active: 8)
-        precondition(smUnread.text == "1 done" && smUnread.isGood && smRead.text == "5" && !smRead.isGood && smWait.text == "2 waiting" && smWait.isAccent, "sidebarCountMeta must prioritize waiting -> unread done -> muted done count instead of active count")
+        precondition(smUnread.text == "1" && smUnread.isGood && smRead.text.isEmpty && !smRead.isGood && smWait.text == "2 waiting" && smWait.isAccent, "sidebarCountMeta must return waiting count, clean green unread count, or empty string")
         // #3478 Auto-link inline code spans and bare prose file paths while never false-matching URLs, emails, versions, or domains
         let autoMd = "Read `ARCHITECTURE_OVERVIEW.md`, `./verify_all.sh`, `cloud/server/hive/gates.rs:440`, and prose SYSTEM_DESIGN.md, AUDIT.md, Exp 20/AUDIT/README.md. Ignore https://example.com/test.md, a@b.com, v1.2.3, and example.com."
         let autoAttr = UnifiedMarkdownBuilder.build(autoMd, projectSlug: "cloud-research")
@@ -1325,6 +1338,38 @@ struct ChatTests {
         globalMarStore.tasks = [rTasks[0], rTasks[5]]
         globalMarStore.markAllDoneTasksRead(nowMs: rNow + 1000)
         precondition(CalmRailModel.homeReadyToReviewTasks(from: globalMarStore.tasks, projects: globalMarStore.projects).isEmpty && globalMarStore.projects[0].unreadDoneCount == 0, "Global Mark all read from Home must clear all unread done tasks and project unreadDoneCount")
+        // #3898 Stable sidebar ordering: shift ONLY on new task outcomes (then createdAt, then title/label)
+        let orderJSON = Data("""
+        {
+          "projects": [
+            {"slug": "proj-a", "title": "Proj A", "path": "/tmp/proj-a", "last_outcome_at": 1000, "created_at": 500},
+            {"slug": "proj-b", "title": "Proj B", "path": "/tmp/proj-b", "last_outcome_at": 5000, "created_at": 100}
+          ],
+          "tasks": [
+            {"id": 9101, "title": "Wait no outcome", "status": "needs", "project": "proj-a", "agent_id": 1, "updated": 99999, "at": 500},
+            {"id": 9102, "title": "Done old outcome", "status": "done", "project": "proj-b", "agent_id": 2, "updated": 2000, "at": 100, "outcome_at": 5000}
+          ],
+          "now": 100000
+        }
+        """.utf8)
+        let orderParsed = IdeStore.parseDashboardState(data: orderJSON, prevTok: [:])!
+        precondition(orderParsed.projects![0].lastOutcomeAt == 1000 && orderParsed.projects![0].createdAt == 500 && orderParsed.tasks![1].outcomeAt == 5000 && orderParsed.tasks![1].at == 100, "parseDashboardState must parse last_outcome_at, created_at, outcome_at, and at")
+        let stableProjs = CalmRailModel.buildProjects(tasks: orderParsed.tasks!, projects: orderParsed.projects!)
+        precondition(stableProjs.map(\.slug) == ["proj-b", "proj-a"], "buildProjects must sort by (-lastOutcomeAt, -createdAt, label) and ignore volatile waiting/active/updated")
+        let stableAgents = CalmRailModel.buildProjectAgents(orderParsed.tasks!, projects: orderParsed.projects!).agents
+        precondition(stableAgents.map(\.representative.id) == [9102, 9101], "buildProjectAgents must sort by (-lastOutcomeAt, -createdAt, title) and ignore volatile waiting/working/updated")
+        let fallbackDone = TaskItem(id: 9103, title: "Done fallback", status: "done", project: "proj-a", need: "", updated: 4000, completedAt: 3200)
+        precondition(fallbackDone.effectiveOutcomeAt == 3200, "effectiveOutcomeAt must fall back to completedAt when status is done and outcomeAt is 0")
+        // #3906 Transfer to Hive must NOT appear on Hive-managed sessions
+        let hiveWorker = TaskItem(id: 9201, title: "Worker", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 50, agentRole: "worker", sessionIsExternal: true)
+        let hiveSub = TaskItem(id: 9202, title: "Sub", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 51, agentRole: "subagent", sessionIsExternal: true)
+        let hiveOrch = TaskItem(id: 9203, title: "Orch", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 52, agentRole: "orchestrator", sessionIsExternal: true)
+        let hiveBound = TaskItem(id: 9204, title: "Bound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 53, agentRole: "external", sessionIsExternal: false)
+        let trueExt = TaskItem(id: 9205, title: "Ext", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 54, agentRole: "external", sessionIsExternal: true)
+        let unboundExt = TaskItem(id: 9206, title: "Unbound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 0, agentRole: "external")
+        precondition(!hiveWorker.isExternalSession && !hiveSub.isExternalSession && !hiveOrch.isExternalSession && !hiveBound.isExternalSession, "Hive-managed sessions must never report isExternalSession == true")
+        precondition(CalmRailModel.transferButtonLabel(for: hiveWorker) == nil && CalmRailModel.transferButtonLabel(for: hiveBound) == nil, "Transfer to Hive must be hidden on Hive-managed sessions")
+        precondition(trueExt.isExternalSession && unboundExt.isExternalSession && CalmRailModel.transferButtonLabel(for: trueExt) == "Transfer to Hive", "Genuine external sessions must keep Transfer to Hive")
         let _ = LazyCard { EmptyView() }
         let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including #1814-#1820, #2617 Focus layout + honest timing + personal split, #2874 Structured Multi-Field Review, #2878 Calm Rail v5, #2880 fast-typing burst coalescing, #2883 per-task inline decision isolation, #2884 append-only outcome revision switcher + never-override-while-viewing, #3462/#3473-#3478 Right Panel + File Auto-Linking + Projects/Sessions + Machine Browser, #3596 Perf & Virtualization, #3670 Clean Logs Filtering, #3672 Live Transfer Progress, #3675 Collapsible File Tree, #3710 Mark All Read, #3711 Unified Project Naming, #3717/#3718 Life Coach Removal, #3741 Sidebar/Header Runtime Parity, #3874 Home Ready to Review, #3878 Empty Project Composer, waiting_on Up next, external provider/effort inference, clarify scoping, instant click-in read, consolidated Home Agents + unread counts, instant optimistic Home sessions, InfluenceDisclosureView bi-directional links, single-surface approval dedup, mixed external/checklist sidebar visibility, and AntigravityBridge SQLite/AX/dirty-inbox delivery)")
@@ -1370,6 +1415,17 @@ grep -q 'targetTask?.isExternalSession == true && targetTask?.executionTarget !=
 grep -q 'if item.isExternalSession' automation/desktop/mac/CalmRailV5.swift && grep -q 'runTransfer(item)' automation/desktop/mac/CalmRailV5.swift || { echo "FAIL: #3819 context-menu Hand off to Cloud VM must route external sessions through transferSession" >&2; exit 1; }
 grep -q 'subagent_owner_waiting_count' automation/desktop/mac/IdeStoreParse.swift && grep -q 'waiting_subagent_ids' automation/desktop/mac/IdeStoreParse.swift && grep -q 'needs_kind' automation/desktop/mac/Models.swift && grep -q 'Waiting on parent agent' automation/desktop/mac/Models.swift && grep -q 'Paused by check' automation/desktop/mac/Models.swift && grep -q 'Stopped with error' automation/desktop/mac/Models.swift && grep -q 'Open subagent' automation/desktop/mac/CalmRailV5.swift && grep -q 'Send reply' automation/desktop/mac/Workspace.swift && grep -q 'Retry subagent' automation/desktop/mac/Workspace.swift && grep -q 'Dismiss' automation/desktop/mac/Workspace.swift && grep -q 'import UserNotifications' automation/desktop/mac/HiveIDE.swift && grep -q 'dockTile.badgeLabel' automation/desktop/mac/IdeStore.swift && grep -q 'UNUserNotificationCenter' automation/desktop/mac/IdeStore.swift && grep -q 'func replyToSubagent(' automation/desktop/mac/IdeStoreActions.swift && grep -q 'func retrySubagent(' automation/desktop/mac/IdeStoreActions.swift && grep -q 'func dismissSubagent(' automation/desktop/mac/IdeStoreActions.swift && grep -q 'hiveNeedsKindLabel' automation/desktop/mac/Chat.swift && grep -q 'Waiting (\\(ownerWaitingSubs.count))' automation/desktop/mac/CalmRailRightPanel.swift || { echo "FAIL: #3820 subagent waiting UI, inline reply/retry/dismiss, dock badge, or macOS notifications guard failed" >&2; exit 1; }
 grep -q 'emptyProjectComposerTarget' automation/desktop/mac/CalmRailV5.swift && grep -q 'EmptyProjectComposer(' automation/desktop/mac/CalmRailV5.swift && grep -q 'project:\\(clean)' automation/desktop/mac/CalmRailV5.swift && grep -q 'struct EmptyProjectComposer: View' automation/desktop/mac/CalmRailPages.swift && grep -q 'forceNewSession: true' automation/desktop/mac/CalmRailPages.swift && awk '/var homeCanvas:/,/func viewCanvas/' automation/desktop/mac/CalmRailPages.swift | grep -q '"Ready to review"' && awk '/var homeCanvas:/,/func viewCanvas/' automation/desktop/mac/CalmRailPages.swift | grep -q '"Mark all read"' && awk '/var homeCanvas:/,/func viewCanvas/' automation/desktop/mac/CalmRailPages.swift | grep -q 'Show all \\(readyToReview.count)' && ! grep -q '·' automation/desktop/mac/CalmRailPages.swift || { echo "FAIL: #3874/#3878 Home Ready to review or EmptyProjectComposer Mac guard failed" >&2; exit 1; }
+# #3897, #3898, #3900, #3905, #3906 Mac guards
+grep -qF 'return ("\(unreadDone)", Ink.good, false, true)' automation/desktop/mac/CalmRailLead.swift && ! grep -qF 'fallback: fb' automation/desktop/mac/CalmRailV5.swift && ! grep -qF 'if done > 0 {' automation/desktop/mac/CalmRailLead.swift || { echo "FAIL: #3897/R562 sidebar must show only waiting or unread count, never total done or ago fallback" >&2; exit 1; }
+grep -qF 'var outcomeAt: Int64 = 0' automation/desktop/mac/Models.swift && grep -qF 'var effectiveOutcomeAt: Int64' automation/desktop/mac/Models.swift && grep -qF 'last_outcome_at' automation/desktop/mac/IdeStoreParse.swift && grep -qF 'outcome_at' automation/desktop/mac/IdeStoreParse.swift && grep -qF '(-$0.lastOutcomeAt, -$0.createdAt, $0.label.lowercased())' automation/desktop/mac/CalmRailLead.swift && grep -qF '(-$0.lastOutcomeAt, -$0.createdAt, $0.title.lowercased())' automation/desktop/mac/CalmRailV5.swift || { echo "FAIL: #3898 stable outcome-based sidebar ordering guard failed" >&2; exit 1; }
+grep -qF 'hive.taskFilterByScope' automation/desktop/mac/CalmRailLead.swift && grep -qF 'Not started (\(notStarted))' automation/desktop/mac/CalmRailLead.swift && grep -qF 'In progress (\(inProgress))' automation/desktop/mac/CalmRailLead.swift && grep -qF 'Unread (\(unread))' automation/desktop/mac/CalmRailLead.swift && grep -qF 'Done (\(done))' automation/desktop/mac/CalmRailLead.swift && grep -qF 'savedTaskFilter(for:' automation/desktop/mac/CalmRailV5.swift && grep -qF 'saveTaskFilter(' automation/desktop/mac/CalmRailV5.swift && ! grep -qF 'taskFilterTabs(total:' automation/desktop/mac/CalmRailV5.swift || { echo "FAIL: #3900 4-tab filter model or persistence guard failed" >&2; exit 1; }
+grep -qF 'func resumePausedSubagents(' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'subagents/resume-paused' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'func dismissPausedSubagents(' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'subagents/dismiss-paused' automation/desktop/mac/IdeStoreActions.swift && grep -qF 'Resume paused (\(pausedSubs.count))' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Dismiss paused' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Text("Resume")' automation/desktop/mac/CalmRailRightPanel.swift && grep -qF 'Text("Dismiss")' automation/desktop/mac/CalmRailRightPanel.swift || { echo "FAIL: #3905 subagent resume/dismiss controls guard failed" >&2; exit 1; }
+grep -qF '["worker", "subagent", "orchestrator"].contains(agentRole)' automation/desktop/mac/Models.swift && grep -qF 'agentId > 0 && !sessionIsExternal' automation/desktop/mac/Models.swift || { echo "FAIL: #3906 isExternalSession Transfer to Hive guard failed" >&2; exit 1; }
+grep -qF 'if route == .home {' automation/desktop/mac/CalmRailV5.swift && grep -qF 'route = .agent("t:\(tid)", tid); agentTab = .tasks; agentTaskFilter = "in_progress"' automation/desktop/mac/CalmRailV5.swift && ! grep -qF '0xEAB354' automation/desktop/mac/DesignSystem.swift || { echo "FAIL: #3918 Home full-page nav or no-yellow DesignSystem guard failed" >&2; exit 1; }
+for f in automation/desktop/mac/CalmRailV5.swift automation/desktop/mac/CalmRailLead.swift automation/desktop/mac/CalmRailRightPanel.swift automation/desktop/mac/Models.swift automation/desktop/mac/IdeStoreActions.swift automation/desktop/mac/IdeStoreParse.swift automation/desktop/mac/IdeStore.swift; do
+    lines=$(wc -l < "$f" | tr -d ' ')
+    [ "$lines" -le 1500 ] || { echo "FAIL: $f exceeds 1500 LOC budget ($lines)" >&2; exit 1; }
+done
 if [ "$(uname -s)" = "Darwin" ]; then
     swiftc -parse-as-library -target "$(uname -m)-apple-macos14" "$testdir"/*.swift -o "$testdir/chat-tests"
     "$testdir/chat-tests"

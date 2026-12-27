@@ -9,7 +9,7 @@ enum Ink {
     static let bg = Color(hex: 0x0E0F12), side = Color(hex: 0x121418), card = Color(hex: 0x15171C), hover = Color(hex: 0x1D2027), on = Color(hex: 0x262A34)
     static let text = Color(hex: 0xF3F4F6), muted = Color(hex: 0x9CA3AF), faint = Color(hex: 0x6B7280), line = Color(hex: 0x23262F), strong = Color(hex: 0x353A47)
     static let honey = Color(hex: 0x5B9BF8), onHoney = Color(hex: 0x07101E), honeyBg = Color(hex: 0x132036), link = Color(hex: 0x8AB8FF)
-    static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B), warn = Color(hex: 0xEAB354)
+    static let alert = Color(hex: 0xF08A6C), alertBg = Color(hex: 0x2A1814), alertLine = Color(hex: 0x553026), good = Color(hex: 0x8FC79A), goodBg = Color(hex: 0x17251B), warn = Color(hex: 0x5B9BF8)
     // Shared 4-step Inter type scale (matches product-design/tokens.json): 12 / 13.5 / 15 / 19.
     static let metaFont = inter(12), bodyFont = inter(13.5), subheadFont = inter(15, .semibold), titleFont = inter(19, .semibold)
     static func metaFont(_ weight: Font.Weight = .regular) -> Font { inter(12, weight) }

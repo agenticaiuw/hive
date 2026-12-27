@@ -252,6 +252,7 @@ struct CalmRailRightPanel: View {
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
+    private var pausedSubs: [SubagentItem] { sortedSubs.filter { $0.isPausedOrError && $0.taskId > 0 } }
 
     private var subagentsTabLabel: String {
         if !ownerWaitingSubs.isEmpty { return "Waiting (\(ownerWaitingSubs.count))" }
@@ -431,6 +432,32 @@ struct CalmRailRightPanel: View {
                         Text(activeSubs.isEmpty ? "\(sortedSubs.count) total" : "\(activeSubs.count) running, \(sortedSubs.count) total")
                             .font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                     }
+                    if !pausedSubs.isEmpty {
+                        let fallbackIds = pausedSubs.map(\.taskId)
+                        HStack(spacing: 8) {
+                            Button {
+                                s.resumePausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds)
+                            } label: {
+                                Text("Resume paused (\(pausedSubs.count))")
+                                    .font(Ink.metaFont(.medium).monospacedDigit())
+                                    .foregroundStyle(Ink.text)
+                                    .padding(.horizontal, 10).frame(height: 26)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                            }.buttonStyle(HandPlain()).handCursor()
+                            Button {
+                                s.dismissPausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds)
+                            } label: {
+                                Text("Dismiss paused")
+                                    .font(Ink.metaFont(.medium))
+                                    .foregroundStyle(Ink.muted)
+                                    .padding(.horizontal, 10).frame(height: 26)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                            }.buttonStyle(HandPlain()).handCursor()
+                            Spacer()
+                        }
+                    }
                     if sortedSubs.isEmpty {
                         Card {
                             Text("No subagents in this session yet.")
@@ -455,6 +482,7 @@ struct CalmRailRightPanel: View {
         let isOwnerWait = sub.isOwnerWaiting
         let isParentWait = sub.isParentWaiting
         let isHarnessPause = sub.isHarnessPaused
+        let canAct = sub.isPausedOrError && sub.taskId > 0
         let rightText = isErr ? "Stopped with error"
             : (isOwnerWait ? "Waiting for your input"
                : (isParentWait ? "Waiting on parent agent"
@@ -462,32 +490,56 @@ struct CalmRailRightPanel: View {
                      : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
         let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause) ? .dependency : .readDone)))
         let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint)))
-        return Button {
-            s.openSubagentHistory(sub, parentTaskId: sessionItem?.id)
-        } label: {
-            HStack(spacing: 8) {
-                TaskStatusIcon(subGlyph)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(sub.name.isEmpty ? "Subagent" : sub.name)
-                        .font(Ink.bodyFont(.medium))
-                        .foregroundStyle(Ink.text)
-                        .lineLimit(1)
-                    if !sub.liveLine.isEmpty {
-                        Text(sub.liveLine)
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.faint)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                s.openSubagentHistory(sub, parentTaskId: sessionItem?.id)
+            } label: {
+                HStack(spacing: 8) {
+                    TaskStatusIcon(subGlyph)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sub.name.isEmpty ? "Subagent" : sub.name)
+                            .font(Ink.bodyFont(.medium))
+                            .foregroundStyle(Ink.text)
                             .lineLimit(1)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                Text(rightText)
-                    .font(Ink.metaFont(.medium).monospacedDigit())
-                    .foregroundStyle(textColor)
-                    .fixedSize()
-                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                        if !sub.liveLine.isEmpty {
+                            Text(sub.liveLine)
+                                .font(Ink.metaFont)
+                                .foregroundStyle(Ink.faint)
+                                .lineLimit(1)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Text(rightText)
+                        .font(Ink.metaFont(.medium).monospacedDigit())
+                        .foregroundStyle(textColor)
+                        .fixedSize()
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+            if canAct {
+                HStack(spacing: 6) {
+                    Button { s.retrySubagent(taskId: sub.taskId) } label: {
+                        Text("Resume")
+                            .font(Ink.metaFont(.medium))
+                            .foregroundStyle(Ink.text)
+                            .padding(.horizontal, 8).frame(height: 22)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.strong))
+                    }.buttonStyle(HandPlain()).handCursor()
+                    Button { s.dismissSubagent(taskId: sub.taskId) } label: {
+                        Text("Dismiss")
+                            .font(Ink.metaFont(.medium))
+                            .foregroundStyle(Ink.muted)
+                            .padding(.horizontal, 8).frame(height: 22)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
+                    }.buttonStyle(HandPlain()).handCursor()
+                    Spacer()
+                }
+                .padding(.leading, 22)
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .contentShape(Rectangle())
-        }.buttonStyle(HandPlain()).handCursor()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     @ViewBuilder private var filesBody: some View {
