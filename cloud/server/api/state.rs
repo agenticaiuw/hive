@@ -75,7 +75,8 @@ fn batch_agent_runtime(hive: &Hive) -> HashMap<i64, (bool, String, String)> {
                    lower(trim(coalesce(json_extract(r.context,'$.edit_on_device'),''))) AS edit_dev,
                    row_number() OVER (
                        PARTITION BY t.agent_id
-                       ORDER BY CASE WHEN coalesce(t.mode,'worker')!='checklist' THEN 0 ELSE 1 END,
+                       ORDER BY CASE WHEN trim(coalesce(json_extract(r.context,'$.execution_target'),''))!='' THEN 0 ELSE 1 END,
+                                CASE WHEN coalesce(t.mode,'worker')!='checklist' THEN 0 ELSE 1 END,
                                 CASE WHEN t.status IN ('working','needs','open','queued') THEN 0 ELSE 1 END,
                                 coalesce(t.updated, t.at, 0) DESC, t.id DESC
                    ) AS rn

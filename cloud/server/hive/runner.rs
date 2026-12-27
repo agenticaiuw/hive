@@ -1244,15 +1244,19 @@ impl Hive {
                 }
             }
         }
-        let interrupted = {
+        let (interrupted, running_empty) = {
             let mut running = self.running.lock().unwrap();
-            if running.get(&agent).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
+            let int = if running.get(&agent).is_some_and(|current| Arc::ptr_eq(current, &slot)) {
                 running.remove(&agent);
                 false
             } else {
                 true
-            }
+            };
+            (int, running.is_empty())
         };
+        if running_empty && !self.is_stub() && self.pending_restart.load(std::sync::atomic::Ordering::SeqCst) {
+            self.restart_after_turn();
+        }
         let exit_ok = slot.lock().unwrap().take().and_then(|mut c| c.wait().ok()).is_none_or(|st| st.success());
         let stderr_tail = stderr_join.and_then(|h| h.join().ok()).unwrap_or_default();
         self.mcp.lock().unwrap().remove(&token);
@@ -1309,6 +1313,13 @@ fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
             && po.get("human_required").and_then(Value::as_bool) == Some(true)
         {
             no.insert("human_required".into(), json!(true));
+        }
+        for k in ["task", "handled_by_ask_owner", "already_paused_checklist"] {
+            if no.get(k).is_none_or(Value::is_null) {
+                if let Some(v) = po.get(k).filter(|v| !v.is_null()) {
+                    no.insert(k.into(), v.clone());
+                }
+            }
         }
         return nv.to_string();
     }

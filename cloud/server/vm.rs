@@ -73,6 +73,31 @@ pub fn repo_behind_main(repo: &Path) -> bool {
     ok_f && ok_c && out.trim().parse::<u64>().unwrap_or(0) > 0
 }
 
+pub fn server_bin_mtime(repo: &Path) -> Option<std::time::SystemTime> {
+    let target_bin = repo.join("target/release/hive-server");
+    std::fs::metadata(&target_bin).and_then(|m| m.modified()).ok()
+        .or_else(|| std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()))
+}
+
+pub fn server_bin_updated(repo: &Path, startup_mtime: Option<std::time::SystemTime>) -> bool {
+    let target_mt = std::fs::metadata(repo.join("target/release/hive-server")).and_then(|m| m.modified()).ok();
+    let exe_mt = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    [target_mt, exe_mt].into_iter().flatten().any(|mt| match startup_mtime {
+        Some(base) => mt > base,
+        None => target_mt == Some(mt),
+    })
+}
+
+pub fn repo_needs_update(repo: &Path, startup_sha: &str) -> bool {
+    if !tracked_worktree_dirty(repo) && !startup_sha.is_empty() {
+        let cur = head_sha(repo);
+        if !cur.is_empty() && cur != startup_sha {
+            return true;
+        }
+    }
+    repo_behind_main(repo)
+}
+
 pub struct Reinstall {
     pub commit: String,
     pub previous: String,
@@ -1161,6 +1186,18 @@ mod vm_tests {
         std::fs::write(local.join("README.md"), "local edit\n").unwrap();
         assert!(tracked_worktree_dirty(&local) && !repo_behind_main(&local), "modified tracked file must block pull");
         git(&local, &["checkout", "--", "README.md"]); assert!(!tracked_worktree_dirty(&local) && repo_behind_main(&local));
+        let start_sha = head_sha(&local);
+        assert!(!repo_needs_update(&local, &start_sha) || repo_behind_main(&local));
+        git(&local, &["pull", "--ff-only", "origin", "main"]);
+        assert!(!repo_behind_main(&local) && repo_needs_update(&local, &start_sha), "local HEAD advanced past startup_sha must trigger update");
+        let bin = local.join("target/release/hive-server");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"v1").unwrap();
+        let mt0 = server_bin_mtime(&local);
+        assert!(!server_bin_updated(&local, mt0));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&bin, b"v2").unwrap();
+        assert!(server_bin_updated(&local, mt0), "newer compiled binary on disk must trigger restart");
         git(&local, &["checkout", "-b", "feature-local"]); assert!(!repo_behind_main(&local));
         std::fs::remove_dir_all(&root).ok();
     }

@@ -144,14 +144,29 @@ impl Hive {
         }
         if let Some(repo) = self.repo.clone() {
             let me = self.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(600));
-                if !me.is_stub() && me.can_auto_update() && crate::vm::repo_behind_main(&repo)
-                    && crate::vm::reinstall_build(&repo, true).is_ok() && me.can_auto_update()
-                {
-                    me.restart_after_turn();
+            let startup_sha = crate::vm::head_sha(&repo);
+            let startup_bin_mtime = crate::vm::server_bin_mtime(&repo);
+            std::thread::spawn(move || {
+                let (mut pending_since, mut attempted_sha) = (Option::<std::time::Instant>::None, String::new());
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if me.is_stub() { continue; }
+                    let mut ready = crate::vm::server_bin_updated(&repo, startup_bin_mtime);
+                    if !ready && me.can_auto_update() && crate::vm::repo_needs_update(&repo, &startup_sha) {
+                        let cur_sha = crate::vm::head_sha(&repo);
+                        if cur_sha.is_empty() || cur_sha != attempted_sha {
+                            attempted_sha = cur_sha;
+                            ready = crate::vm::reinstall_build(&repo, true).is_ok();
+                        }
+                    }
+                    if ready {
+                        me.pending_restart.store(true, Ordering::SeqCst);
+                        let since = *pending_since.get_or_insert_with(std::time::Instant::now);
+                        if me.can_auto_update() || since.elapsed() >= Duration::from_secs(90) {
+                            me.restart_after_turn();
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(2 * 3600));
             });
         }
         {
@@ -173,9 +188,9 @@ impl Hive {
         if agent <= 0 || !self.is_external_agent(agent) || self.is_worker_running(agent) { return; }
         self.note_external_active(agent);
         let (ts, was_idle) = (now(), self.db.get("select status from agents where id=? and (kind='claude' or role='external')", args!(agent)).is_some_and(|r| s(&r["status"]) != "working"));
-        self.db.run("update agents set task_id=coalesce((select id from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('working','open','idle') and coalesce(progress,'')!='Paused by owner.' order by case status when 'working' then 0 when 'open' then 1 else 2 end, id desc limit 1), task_id) where id=? and (kind='claude' or role='external') and not exists (select 1 from tasks where id=agents.task_id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(agent));
-        self.db.run("update agents set status='working', updated=? where id=? and (kind='claude' or role='external') and exists (select 1 from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.')", args!(ts, agent));
-        self.db.run("update tasks set status='working', updated=? where agent_id=? and id=(select task_id from agents where id=?) and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.'", args!(ts, agent, agent));
+        self.db.run("update agents set task_id=coalesce((select id from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('working','open','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by case status when 'working' then 0 when 'open' then 1 else 2 end, id desc limit 1), task_id) where id=? and (kind='claude' or role='external') and not exists (select 1 from tasks where id=agents.task_id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!=''))", args!(agent));
+        self.db.run("update agents set status='working', updated=? where id=? and (kind='claude' or role='external') and exists (select 1 from tasks where agent_id=agents.id and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!=''))", args!(ts, agent));
+        self.db.run("update tasks set status='working', updated=? where agent_id=? and id=(select task_id from agents where id=?) and coalesce(assignee,'agent')!='owner' and status in ('open','idle','working') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, agent, agent));
         if was_idle { self.bump(); }
     }
 
@@ -262,20 +277,12 @@ impl Hive {
             args!(now() - 120_000),
         );
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
-        // Self-heal already-completed checklist tasks wrongly stuck in 'working' after a session follow-up
-        // or anchor wakeup, without disturbing genuinely active single-task sessions.
-        for row in self.db.all(
-            "select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as anchor_tid, exists (select 1 from tasks n where n.agent_id=t.agent_id and coalesce(n.mode,'worker')='checklist' and coalesce(n.assignee,'agent')!='owner' and n.id>t.id and n.status in ('working','open','waiting_on','needs')) as has_newer from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''",
+        // Self-heal already-completed checklist tasks (and completed external tasks in multi-task sessions)
+        // wrongly stuck in 'working' after a session follow-up or anchor wakeup.
+        self.db.run(
+            "update tasks set status='done', needs_kind='', why=null, need=null where status='working' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='' and (coalesce(mode,'worker')='checklist' or (coalesce(mode,'worker')='external' and (coalesce((select task_id from agents where id=tasks.agent_id),0)>0 and coalesce((select task_id from agents where id=tasks.agent_id),0)!=tasks.id or exists (select 1 from tasks n where n.agent_id=tasks.agent_id and n.id!=tasks.id and n.status!='dropped' and coalesce(n.assignee,'agent')!='owner' and (n.status in ('working','open','needs','waiting_on') or n.id>tasks.id)))))",
             &[],
-        ) {
-            let (tid, aid) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
-            let has_newer = row["has_newer"].as_i64().unwrap_or(0) != 0;
-            let anchor_stuck = row["anchor_tid"].as_i64().unwrap_or(0) == tid;
-            let inactive = !live.contains(&aid) || matches!(s(&row["a_status"]).as_str(), "idle" | "done");
-            if tid > 0 && (has_newer || anchor_stuck || inactive) {
-                self.db.run("update tasks set status='done', needs_kind='', why=null, need=null where id=? and status='working'", args!(tid));
-            }
-        }
+        );
         self.db.run(
             "update agents set task_id=coalesce((select t.id from tasks t where t.agent_id=agents.id and t.status='working' and coalesce(t.assignee,'agent')!='owner' order by t.id desc limit 1), task_id) where status='working' and exists (select 1 from tasks where id=agents.task_id and status in ('done','dropped','needs','waiting_on'))",
             &[],
@@ -362,9 +369,7 @@ impl Hive {
     /// Restarts the server now, or right after the planning turn in flight has saved its reply: a restart that kills
     /// a turn makes it run again from the start. True when the restart is waiting for a turn.
     pub(crate) fn can_auto_update(&self) -> bool {
-        !self.planning.load(Ordering::SeqCst)
-            && self.running.lock().unwrap().is_empty()
-            && self.db.get("select 1 from tasks where status='working' and coalesce(mode,'')!='external' limit 1", &[]).is_none()
+        !self.planning.load(Ordering::SeqCst) && self.running.lock().unwrap().is_empty()
     }
 
     pub(crate) fn restart_after_turn(&self) -> bool {

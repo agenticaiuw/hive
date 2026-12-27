@@ -260,6 +260,10 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
             if s(&a["role"]) != "external" && s(&a["kind"]) != "claude" {
                 let eng = hive.resolve_engine(&s(&b["provider"])).or_else(|_| hive.resolve_engine(""));
                 let (c_prov, c_wk) = eng.as_ref().map(|e| (Hive::engine_id(e).to_string(), Hive::worker_kind_for(e).to_string())).unwrap_or_else(|_| (hive.engine_name().to_string(), s(&a["kind"])));
+                if !proj.is_empty() {
+                    hive.db.run("update projects set node='vm', default_nodes='[\"vm\"]', updated=? where lower(slug)=lower(?)", args!(ts, proj.clone()));
+                }
+                patch_requests(hive, aid, tid, "", &[("execution_target", json!("vm")), ("edit_on_device", json!(explicit_edit_dev.clone()))]);
                 let moved = cascade_subagents_to_hive_cloud(hive, aid, tid, (&c_wk, &c_prov, &s(&a["model"]), &s(&a["effort"])), &explicit_edit_dev, ts);
                 let (tc, lc) = counts(hive, aid, tid);
                 let msg = if moved > 0 {
@@ -267,7 +271,7 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
                 } else {
                     "Session is already managed by Hive.".into()
                 };
-                if moved > 0 { hive.bump(); }
+                hive.bump();
                 return Ok(json!({"ok":true,"already":true,"target":"hive","agent_id":aid,"task_id":tid,"name":s(&a["name"]),"role":s(&a["role"]),"kind":s(&a["kind"]),"folder":folder,"project":proj,"tasks_preserved":tc,"logs_preserved":lc,"subagents_moved":moved,"message":msg,"can_transfer_to_hive":false,"can_transfer_to_external":true}));
             }
         }
@@ -300,12 +304,15 @@ pub(crate) fn transfer_to_hive(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Res
         if tid > 0 {
             hive.db.run("update tasks set mode=case when coalesce(mode,'') in ('','external','worker') then 'direct' else mode end, provider=?, model=case when trim(coalesce(model,''))='' or status!='done' then ? else model end, effort=case when trim(coalesce(effort,''))='' or status!='done' then ? else effort end, nodes=? where id=?", args!(prov.clone(), mdl.clone(), eff.clone(), nj.clone(), tid));
             hive.db.run("update tasks set mode='checklist', provider=case when status!='done' then ? else provider end, nodes=? where agent_id=? and id!=? and coalesce(mode,'')='external'", args!(prov.clone(), nj, aid, tid));
-            if want { hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped' and not (coalesce(mode,'worker')='checklist' and status='done')", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working' and not (coalesce(mode,'worker')='checklist' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, aid)); }
+            if want { hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress='Transferred to Hive — resuming…', updated=? where id=? and status!='dropped' and not (status='done' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, tid)); } else { hive.db.run("update tasks set status='idle', updated=? where agent_id=? and status='working' and not (coalesce(mode,'worker') in ('checklist','external') and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='')", args!(ts, aid)); }
         }
         let orig = if !orig_ext.is_empty() { orig_ext } else if name.contains(':') { name.clone() } else { String::new() };
         let mut patch = vec![("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("vm")), ("edit_on_device", json!(edit_dev.clone())), ("transferred_to", json!("hive")), ("transferred_at", json!(ts))];
         if !orig.is_empty() { patch.push(("original_external_agent", json!(orig))); }
         patch_requests(hive, aid, tid, "", &patch);
+        if !proj.is_empty() {
+            hive.db.run("update projects set node='vm', default_nodes='[\"vm\"]', updated=? where lower(slug)=lower(?)", args!(ts, proj.clone()));
+        }
         let subagents_moved = cascade_subagents_to_hive_cloud(hive, aid, tid, (&wk, &prov, &mdl, &eff), &edit_dev, ts);
         if tid > 0 { hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'handoff',1,?,1)", args!(ts, aid, tid, &summary)); }
         let sub_note = if subagents_moved > 0 { format!(" {subagents_moved} subagent(s) also moved to Cloud.") } else { String::new() };
@@ -342,7 +349,10 @@ fn transfer_to_external(hive: &Arc<Hive>, raw_id: &str, b: &Value) -> Result<Val
         if aid <= 0 { aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'claude','external',?,'idle',?,?)", args!(tid, ext_name.clone(), ts, ts)); if tid > 0 { hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid)); } }
         else { if tid <= 0 { tid = hive.db.get("select id from tasks where agent_id=? and status!='dropped' order by id desc limit 1", args!(aid)).and_then(|r| r["id"].as_i64()).unwrap_or(0); } hive.db.run("update agents set role='external', kind='claude', name=?, thread=NULL, status='idle', task_id=case when ?>0 then ? else task_id end, updated=? where id=?", args!(ext_name.clone(), tid, tid, ts, aid)); }
         hive.db.run("update tasks set mode=case when coalesce(mode,'worker') in ('worker','direct','') then 'external' else mode end, provider=case when status!='done' then ? else provider end, status=case when status='working' then 'idle' else status end, updated=case when status='working' then ? else updated end where agent_id=?", args!(harness, ts, aid));
-        patch_requests(hive, aid, tid, &ext_name, &[("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("transferred_to", json!("external")), ("transferred_harness", json!(harness)), ("transferred_at", json!(ts)), ("original_external_agent", json!(ext_name.clone()))]);
+        patch_requests(hive, aid, tid, &ext_name, &[("folder", json!(folder.clone())), ("project", json!(proj.clone())), ("execution_target", json!("mac")), ("transferred_to", json!("external")), ("transferred_harness", json!(harness)), ("transferred_at", json!(ts)), ("original_external_agent", json!(ext_name.clone()))]);
+        if !proj.is_empty() {
+            hive.db.run("update projects set node='mac', default_nodes='[\"mac\"]', updated=? where lower(slug)=lower(?)", args!(ts, proj.clone()));
+        }
         let summary = handoff_summary(hive, aid, tid, &format!("Transferred from Hive worker -> {harness} | session={ext_name} | project={proj} | folder={folder}"), &[]);
         hive.log(aid, tid, 0, "hive", &format!("Transferred session from Hive worker to external harness ({harness}, session {sid}). All tasks, logs, and history stay in sync."));
         let (tc, lc) = counts(hive, aid, tid);

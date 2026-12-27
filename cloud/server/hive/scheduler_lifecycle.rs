@@ -71,12 +71,16 @@ impl Hive {
         if !matches!(tgt.as_str(), "mac" | "vm" | "auto") {
             return Err("Target must be `mac`, `vm`, or `auto`.".into());
         }
-        let t = self.db.get("select t.id, t.request_id, t.agent_id, t.status, t.nodes from tasks t where t.id=?", args!(tid)).ok_or("No such task.")?;
+        let t = self.db.get("select t.id, t.request_id, t.agent_id, t.status, t.nodes, t.project from tasks t where t.id=?", args!(tid)).ok_or("No such task.")?;
         let req_id = t["request_id"].as_i64().unwrap_or(0);
         let aid = t["agent_id"].as_i64().unwrap_or(0);
+        let proj = s(&t["project"]).trim().to_string();
         let want_node = if tgt == "mac" { "mac" } else { "vm" };
         let edit_dev = if tgt == "mac" { "mac" } else { "" };
         let ts = now();
+        if !proj.is_empty() {
+            self.db.run("update projects set node=?, default_nodes=?, updated=? where lower(slug)=lower(?)", args!(want_node, json!([want_node]).to_string(), ts, proj));
+        }
         let apply_one = |task_id: i64, rid: i64, nodes_val: &Value| {
             let mut nodes = list(nodes_val);
             if !nodes.iter().any(|n| n == want_node) { nodes.push(want_node.into()); }

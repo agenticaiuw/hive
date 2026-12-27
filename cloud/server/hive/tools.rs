@@ -26,6 +26,7 @@ impl Hive {
             if let Some(p) = es["properties"].as_object_mut() {
                 p.insert("outcome".into(), json!({"type":"string","description":"Direct verified result in 1-3 truly short, scannable lines (first <=12 words state the concrete deliverable/status; zero prose walls or chronological setup). Put screenshots (`![caption](/abs/path/to/shot.png)` auto-uploaded to `/api/files/<id>`, or verified `/api/files/<id>`) and preview links directly visible above any <details>—NEVER hide images inside <details> or invent un-uploaded `/api/files/...` paths. Use <details> only for genuinely long secondary technical reference (tables, paths, hashes, raw logs); omit <details> when brief."}));
                 p.insert("session_title".into(), json!({"type":"string","description":"Optional concise 2-4 word noun-phrase name for this Agent Session's role/workspace when unnamed — NEVER an imperative task sentence starting with Fix/Add/Explain/Switch."}));
+                p.insert("task".into(), json!({"type":"integer","description":"Target task ID when pausing with done=false and options/fields/need in a multi-task session so the question attaches to the right task (never an unrelated checklist item)."}));
                 p.insert("options".into(), json!({"type":"array","description":"Required 1-4 clickable options when pausing for owner approval/input (done=false): [{label, detail?, recommended?, preference_key?, preference_value?}] (also put full proposal/plan in outcome)","items":{"type":"object"}}));
                 p.insert("fields".into(), json!({"type":"array","description":"Optional structured multi-field review inputs (preferred for 2+ decisions/parameters): [{id, label, kind:'choice'|'text'|'toggle'|'confirm', options?, default?, placeholder?, hint?, required?}]","items":{"type":"object"}}));
                 p.insert("influences".into(), json!({"type":"array","description":"Optional behavioral-delta disclosures ONLY when an injected rule or memory actually changed what you would have done [{kind:'rule'|'memory', id, title?, default_action, changed_to}]","items":{"type":"object"}}));
@@ -42,9 +43,39 @@ impl Hive {
             }
             let st = s(&a["session_title"]);
             if !st.trim().is_empty() && tid > 0 { ops::refine_initial_session_title(self, tid, &st); }
-            let out_folder = if tid > 0 { self.task_folder(tid) } else { String::new() };
+            let explicit_tid = a["task"].as_i64().unwrap_or(0);
+            let mut resolved_tid = explicit_tid;
+            let mut already_paused = 0i64;
+            let is_clarify_pause = a["done"] == false
+                && a["is_error"] != true
+                && (!s(&a["need"]).trim().is_empty()
+                    || a["human_required"] == true
+                    || a["options"].as_array().is_some_and(|x| !x.is_empty())
+                    || a["fields"].as_array().is_some_and(|x| !x.is_empty()));
+            if is_clarify_pause {
+                if explicit_tid <= 0 {
+                    if let Some(pid) = self.recently_paused_checklist_in_turn(agent) {
+                        already_paused = pid;
+                    } else {
+                        match self.resolve_clarify_target_task(agent, tid, 0) {
+                            Ok(t) => resolved_tid = t,
+                            Err(e) => return (false, e, vec![]),
+                        }
+                    }
+                } else {
+                    match self.resolve_clarify_target_task(agent, tid, explicit_tid) {
+                        Ok(t) => resolved_tid = t,
+                        Err(e) => return (false, e, vec![]),
+                    }
+                }
+            }
+            let out_tid = if resolved_tid > 0 { resolved_tid } else { tid };
+            let out_folder = if out_tid > 0 { self.task_folder(out_tid) } else { String::new() };
             let out_uploaded = self.auto_upload_outcome_images(&s(&a["outcome"]), &out_folder);
-            self.last.lock().unwrap().insert(agent, json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":out_uploaded,"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"fields":a["fields"],"human_required":a["human_required"]}).to_string());
+            let mut rec = json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":out_uploaded,"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"fields":a["fields"],"human_required":a["human_required"]});
+            if resolved_tid > 0 { rec["task"] = json!(resolved_tid); }
+            if already_paused > 0 { rec["already_paused_checklist"] = json!(already_paused); }
+            self.last.lock().unwrap().insert(agent, rec.to_string());
             (true, "Recorded. End your turn now.".into(), vec![])
         }))
     }
@@ -488,6 +519,58 @@ impl Hive {
         Self::normalize_options(raw, 5, "When pausing a task for owner approval or input (done=false without depends_on), provide 1-4 clickable options (one recommended: true) and put the full proposal/plan/details in outcome so the owner sees both complete context and clickable choices.", true)
     }
 
+    pub(super) fn resolve_clarify_target_task(&self, agent: i64, default_tid: i64, explicit_tid: i64) -> Result<i64, String> {
+        if explicit_tid > 0 {
+            let Some(row) = self.db.get("select id, coalesce(agent_id,0) as agent_id, status from tasks where id=?", args!(explicit_tid)) else {
+                return Err(format!("No such task #{explicit_tid}."));
+            };
+            if s(&row["status"]) == "dropped" {
+                return Err(format!("Task #{explicit_tid} was dropped; pass an active task ID or create a new task via `add_tasks`."));
+            }
+            if agent > 0 && row["agent_id"].as_i64().unwrap_or(0) != agent {
+                return Err(format!("Task #{explicit_tid} does not belong to this session; pass one of this session's task IDs."));
+            }
+            return Ok(explicit_tid);
+        }
+        if agent > 0 {
+            let open_ck = self.db.all(
+                "select id, title from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued') order by id desc",
+                args!(agent),
+            );
+            if open_ck.len() >= 2 {
+                let list = open_ck.iter().take(6).map(|r| format!("#{} ({})", r["id"], short(&s(&r["title"]), 56))).collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "Ambiguous target task: this session has {} open checklist tasks ({list}). Pass `task=<id>` explicitly on `ask_owner`/`end_turn` (or pause the exact task via `end_tasks(task=<id>, done=false, why=..., need=..., options=...)`) so your question attaches to the right task.",
+                    open_ck.len()
+                ));
+            }
+            if open_ck.len() == 1 {
+                return Ok(open_ck[0]["id"].as_i64().unwrap_or(default_tid));
+            }
+        }
+        if default_tid > 0 {
+            if let Some(row) = self.db.get("select status, coalesce(mode,'worker') as mode from tasks where id=?", args!(default_tid)) {
+                if s(&row["mode"]) == "checklist" && s(&row["status"]) == "done" {
+                    return Err(format!(
+                        "Cannot attach a clarifying question to already-completed checklist task #{default_tid} without an explicit `task=<id>`. Pass `task=<id>` explicitly or create a new task via `add_tasks` first."
+                    ));
+                }
+            }
+            return Ok(default_tid);
+        }
+        Err("ask_owner requires an active task.".into())
+    }
+
+    pub(super) fn recently_paused_checklist_in_turn(&self, agent: i64) -> Option<i64> {
+        if agent <= 0 { return None; }
+        let started = self.current_evidence(agent).turn_started_at;
+        let since = if started > 0 { started.saturating_sub(1_000) } else { now().saturating_sub(120_000) };
+        self.db.get(
+            "select id from tasks where agent_id=? and mode='checklist' and status='needs' and updated>=? order by updated desc, id desc limit 1",
+            args!(agent, since),
+        ).and_then(|r| r["id"].as_i64()).filter(|&id| id > 0)
+    }
+
     pub(super) fn tool_dispatch(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> Result<Value, String> {
         let actor = if agent == 0 && task == 0 { Actor::orchestrator() } else { Actor::worker(agent, task) };
         let is_meta_tool = matches!(name, "add_tasks" | "start_tasks" | "end_tasks" | "end_turn" | "ask_owner" | "report_progress" | "get_rules" | "add_rule" | "rule" | "memory" | "objects" | "history" | "handoff" | "request_help" | "lock" | "ui" | "rename_session" | "set_project_workspace" | "inspect" | "launch_agent");
@@ -498,13 +581,13 @@ impl Hive {
         }
         match name {
             "ask_owner" => {
-                if task <= 0 { return Err("ask_owner requires an active task.".into()); }
-                if let Some(apr) = self.turn_decided_approval(agent, task) { return Err(Self::approval_decision_directive(&apr)); }
-                if ops::has_pending_approval(self, agent, task) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
+                let target_tid = self.resolve_clarify_target_task(agent, task, a["task"].as_i64().unwrap_or(0))?;
+                if let Some(apr) = self.turn_decided_approval(agent, target_tid) { return Err(Self::approval_decision_directive(&apr)); }
+                if ops::has_pending_approval(self, agent, target_tid) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
-                self.check_browser_autonomy_before_punt(agent, task, &format!("{grounded} {q}"))?;
-                self.prepare_pause_outcome(task, "", &grounded, &q, false)?;
+                self.check_browser_autonomy_before_punt(agent, target_tid, &format!("{grounded} {q}"))?;
+                self.prepare_pause_outcome(target_tid, "", &grounded, &q, false)?;
                 let fields = ops::normalize_clarify_fields(&a["fields"])?;
                 let opts = if !fields.is_empty() && a["options"].as_array().is_none_or(Vec::is_empty) {
                     vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
@@ -513,11 +596,15 @@ impl Hive {
                     ev.needs_add_task = None;
                     if ev.last_failed.as_deref().is_some_and(Self::is_task_tracker_error) { ev.last_failed = None; }
                 });
-                let payload = json!({"done": false, "reply": q, "why": grounded, "need": q, "options": opts, "fields": fields, "human_required": true});
+                let payload = json!({"done": false, "task": target_tid, "handled_by_ask_owner": true, "reply": q, "why": grounded, "need": q, "options": opts, "fields": fields, "human_required": true});
                 self.last.lock().unwrap().insert(agent, payload.to_string());
-                self.finish(agent, task, &payload);
-                if !fields.is_empty() && !ops::has_pending_approval(self, agent, task) { ops::save_clarification_with_fields(self, task, &grounded, &q, &payload["options"], &payload["fields"]); self.bump(); }
-                return Ok(json!("Paused and presented options to the owner. Stop now and wait for their choice."));
+                self.finish(agent, target_tid, &payload);
+                if target_tid != task && agent > 0 {
+                    self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                    self.bump();
+                }
+                if !fields.is_empty() && !ops::has_pending_approval(self, agent, target_tid) { ops::save_clarification_with_fields(self, target_tid, &grounded, &q, &payload["options"], &payload["fields"]); self.bump(); }
+                return Ok(json!(format!("Paused and presented options to the owner on task #{target_tid}. Stop now and wait for their choice.")));
             }
             "inspect" => {
                 if !actor.is_control_plane() {

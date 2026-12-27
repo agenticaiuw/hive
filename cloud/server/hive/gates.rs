@@ -1161,6 +1161,33 @@ impl Hive {
         let active_tokens = self.db.active_thread_tokens(agent);
         let end_not_done = end.as_ref().is_none_or(|e| e["done"] != true);
         if end_not_done && err.is_none_or(|e| e.trim().is_empty()) {
+            let paused_tid = end.as_ref().and_then(|e| {
+                if e["handled_by_ask_owner"] == true {
+                    e["task"].as_i64().filter(|&n| n > 0)
+                } else if e["already_paused_checklist"].as_i64().is_some_and(|n| n > 0) {
+                    e["already_paused_checklist"].as_i64()
+                } else if e["is_error"] != true && e["task"].as_i64().unwrap_or(0) <= 0 {
+                    self.recently_paused_checklist_in_turn(agent)
+                } else {
+                    None
+                }
+            });
+            if let Some(pid) = paused_tid {
+                if let Some(e) = &end {
+                    let reply_txt = s(&e["reply"]);
+                    if !reply_txt.trim().is_empty() {
+                        let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(pid)).map(|r| s(&r["text"])).unwrap_or_default();
+                        if prev.trim() != reply_txt.trim() { self.log(agent, pid, 0, "agent", reply_txt.trim()); }
+                    }
+                }
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                self.monitors.lock().unwrap().remove(&task);
+                self.nudges.lock().unwrap().remove(&agent);
+                self.rechecked.lock().unwrap().remove(&agent);
+                self.evidence.lock().unwrap().remove(&agent);
+                self.bump();
+                return;
+            }
             if let Some(apr) = self.turn_decided_approval(agent, task) {
                 self.resume_from_decided_approval(agent, task, &apr);
                 return;
@@ -1178,6 +1205,20 @@ impl Hive {
                 return;
             }
         }
+        let finish_pause = |e: &Value| -> Result<bool, String> {
+            let explicit = e["task"].as_i64().unwrap_or(0);
+            let target = if e["is_error"] == true {
+                Ok(if explicit > 0 { explicit } else { task })
+            } else {
+                self.resolve_clarify_target_task(agent, task, explicit)
+            }?;
+            let ok = self.finish(agent, target, e);
+            if ok && target != task && agent > 0 {
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                self.bump();
+            }
+            Ok(ok)
+        };
         let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
         match (end, gate) {
             (Some(_), Some(Err((tag, mut msg)))) => {
@@ -1225,8 +1266,12 @@ impl Hive {
                 let goal_n = if is_goal { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c } else { 0 };
                 let human_only = e["human_required"] == true || e["options"].as_array().is_some_and(|a| !a.is_empty()) || e["fields"].as_array().is_some_and(|a| !a.is_empty());
                 let cap = self.goal_nudge_cap(task) as u32;
-                if human_only || (is_goal && goal_n > cap) { let _ = self.finish(agent, task, &e); }
-                else {
+                if human_only || (is_goal && goal_n > cap) {
+                    if let Err(ambig) = finish_pause(&e) {
+                        self.log(agent, task, 0, "gate", "ambiguous pause target");
+                        self.spawn_turn(agent, ambig);
+                    }
+                } else {
                     self.log(agent, task, 0, "gate", if is_goal { "goal continue" } else { "done:false recheck" });
                     self.spawn_turn(agent, if is_goal { "Goal mode (/goal) is active — never stop early. Record what you proved or ruled out, pick a genuinely new concrete angle, verify formally, and keep going." } else { RECHECK }.into());
                 }
@@ -1239,10 +1284,33 @@ impl Hive {
                 self.nudges.lock().unwrap().remove(&agent);
                 let _ = self.finish(agent, task, &e);
             }
-            (Some(e), None) if self.finish(agent, task, &e) => {
-                let row = self.db.get("select provider from tasks where id=?", args!(task)).unwrap_or(json!({}));
-                let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().into() } else { p } };
-                super::router::record_provider_healthy(self, &cur_p);
+            (Some(e), None) if err.is_none_or(|x| x.trim().is_empty()) => match finish_pause(&e) {
+                Ok(true) => {
+                    let row = self.db.get("select provider from tasks where id=?", args!(task)).unwrap_or(json!({}));
+                    let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().into() } else { p } };
+                    super::router::record_provider_healthy(self, &cur_p);
+                }
+                Err(ambig) => {
+                    let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+                    if n <= 1 && (is_goal || active_tokens <= 600_000) {
+                        self.log(agent, task, 0, "gate", "ambiguous pause target");
+                        self.spawn_turn(agent, ambig);
+                    } else {
+                        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                        self.log(agent, task, 0, "hive", &ambig);
+                    }
+                }
+                Ok(false) => {
+                    let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+                    if n <= (if is_goal { 8 } else { 2 }) && (is_goal || active_tokens <= 600_000) {
+                        self.log(agent, task, 0, "gate", "missing structured end_turn");
+                        self.spawn_turn(agent, "The task isn't finished and you didn't say why you stopped and what you need. Keep going.".into());
+                    } else {
+                        let words = self.db.get("select text from log where agent_id=? and who in ('agent','hive','progress','command') and trim(text)!='' order by id desc limit 1", args!(agent)).map(|r| s(&r["text"])).unwrap_or_default();
+                        let why = if words.trim().is_empty() { "Agent exited 3 times without producing output or calling end_turn.".into() } else { format!("Agent stopped 3 times without finishing: {}", short(words.trim(), 500)) };
+                        self.mark_needs(agent, task, &why, "Check provider sign-in/usage limits in Settings, or reply to retry, switch model, or drop.");
+                    }
+                }
             }
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);

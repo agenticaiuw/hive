@@ -71,3 +71,87 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     let ((_, mkt_res), (_, rust_res)) = (call("POST", "/api/tasks", json!({"title":"Trim video clips in clip editor","quote":"trim video and edit audio clips"})), call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"})));
     assert!(s(&mkt_res["marketplace_hint"]).contains("clip-editor") && rust_res.get("marketplace_hint").is_none()); std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn session_log_window_anchors_conversation_turns_across_tool_noise_and_sibling_tasks() {
+    let (hive, state) = test_hive("conv-log-window", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |p: &str, q: &[(&str, &str)]| -> (u16, Value) {
+        let r = handle(&hive, req("GET", p, q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','Root','{\"execution_target\":\"vm\"}','direct','')", &[]);
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','antigravity:transferred-sess','working',1,1)", &[]);
+    let t_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Root task','Root','working',?,'checklist',1,1)", args!(rid, aid));
+    let t_sib = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','Sibling task','Sib','working',?,'checklist',2,2)", args!(rid, aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_root, aid));
+
+    // Yesterday's message, then 30 tool rows, then today's messages on sibling & root + orphan task_id=0 row, then 160 pure tool/command noise rows.
+    hive.log(aid, t_root, 0, "owner", "Yesterday owner prompt");
+    for i in 0..30 { hive.log(aid, t_root, 0, "tool-item", &json!({"tool":"read_file","i":i}).to_string()); }
+    hive.log(aid, t_sib, 0, "owner", "Today sibling prompt");
+    hive.log(aid, 0, 0, "progress", "[working] Orphan agent_id progress row");
+    hive.log(aid, t_root, 0, "owner", "Today latest owner prompt");
+    hive.log(aid, t_root, 0, "agent", "Today agent reply");
+    for i in 0..160 {
+        hive.log(aid, t_root, 0, if i % 2 == 0 { "tool-item" } else { "command" }, &format!("noise step #{i}"));
+    }
+
+    // 1. Initial load (after=0, default tail=120): despite 160 trailing noise rows, all recent conversation rows across sibling/agent_id are anchored & sorted ascending!
+    let (st0, v0) = get(&format!("/api/tasks/{t_root}"), &[("session", "1"), ("after", "0")]);
+    assert_eq!((st0, v0["task"]["session_is_external"].as_bool(), v0["task"]["execution_target"].as_str()), (200, Some(false), Some("vm")));
+    let rows0 = v0["log"].as_array().unwrap();
+    let ids0: Vec<i64> = rows0.iter().filter_map(|r| r["id"].as_i64()).collect();
+    assert!(ids0.windows(2).all(|w| w[0] < w[1]), "rows must be strictly ascending and deduplicated");
+    let has_txt = |rows: &[Value], needle: &str| rows.iter().any(|r| s(&r["text"]).contains(needle));
+    assert!(has_txt(rows0, "Today latest owner prompt") && has_txt(rows0, "Today agent reply") && has_txt(rows0, "Today sibling prompt") && has_txt(rows0, "Orphan agent_id progress row"));
+    assert!(has_txt(rows0, "noise step #159"), "latest live tail rows must remain intact");
+
+    // 2. Load older (before=...) through pure noise still surfaces older conversation rows.
+    let mid_id = rows0.iter().find(|r| s(&r["text"]).contains("Today sibling prompt")).unwrap()["id"].as_i64().unwrap();
+    let (stb, vb) = get(&format!("/api/tasks/{t_root}"), &[("session", "1"), ("before", &mid_id.to_string()), ("tail", "15")]);
+    assert_eq!(stb, 200);
+    let rows_b = vb["log"].as_array().unwrap();
+    assert!(has_txt(rows_b, "Yesterday owner prompt"), "before pagination must anchor older conversation rows past tool noise");
+    assert!(rows_b.iter().all(|r| r["id"].as_i64().unwrap() < mid_id));
+
+    // 3. Large-gap incremental poll (after=1, tail=20): jumps cleanly to latest window + recent conversation turns instead of getting stuck on old noise.
+    let first_id = ids0[0];
+    let (sta, va) = get(&format!("/api/tasks/{t_root}"), &[("session", "1"), ("after", &first_id.to_string()), ("tail", "20")]);
+    assert_eq!(sta, 200);
+    let rows_a = va["log"].as_array().unwrap();
+    assert!(has_txt(rows_a, "Today latest owner prompt") && has_txt(rows_a, "noise step #159"));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn state_preserves_cloud_execution_target_across_sibling_tasks_and_transfer_updates_project() {
+    let (hive, state) = test_hive("cloud-proj-persist", true);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Option<Value>| -> (u16, Value) {
+        let b = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &b, "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+    hive.db.run("insert into projects(slug,title,path,node,default_nodes,status,updated) values('demo-cloud','demo-cloud','/Users/you/demo-cloud','mac','[]','active',1)", &[]);
+    let r_vm = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(10,'mac','antigravity:sess-c','T1','{\"execution_target\":\"vm\",\"folder\":\"/Users/you/demo-cloud\",\"project\":\"demo-cloud\"}','external','')", &[]);
+    let r_plain = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(20,'mac','antigravity:sess-c','T2','{\"folder\":\"/Users/you/demo-cloud\",\"project\":\"demo-cloud\"}','external','')", &[]);
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-c','working',10,20)", &[]);
+    let t_vm = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-cloud','Old VM task','T1','[\"mac\",\"vm\"]','working',?,'external',10,10)", args!(r_vm, aid));
+    let t_new = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-cloud','Newer sibling task','T2','[\"mac\"]','working',?,'external',20,20)", args!(r_plain, aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_new, aid));
+
+    // Even before full transfer, /api/state must preserve execution_target='vm' across all tasks of the agent instead of dropping it for the newer sibling lacking execution_target.
+    let (st1, v1) = call("GET", "/api/state", None);
+    assert_eq!(st1, 200);
+    let tasks1 = v1["tasks"].as_array().unwrap();
+    let row_new = tasks1.iter().find(|t| t["id"].as_i64() == Some(t_new)).unwrap();
+    assert_eq!(row_new["execution_target"].as_str(), Some("vm"), "newer sibling task must inherit agent's non-empty execution_target='vm'");
+
+    // Transferring via handoff-node(vm) converts external session to Hive Cloud AND persists projects.node='vm' / default_nodes='["vm"]'.
+    let (st2, v2) = call("POST", &format!("/api/tasks/{t_vm}/handoff-node"), Some(json!({"target": "vm"})));
+    assert_eq!((st2, v2["ok"].as_bool(), v2["target"].as_str()), (200, Some(true), Some("hive")));
+    let prow = hive.db.get("select node, default_nodes from projects where slug='demo-cloud'", &[]).unwrap();
+    assert_eq!((prow["node"].as_str(), prow["default_nodes"].as_str()), (Some("vm"), Some("[\"vm\"]")));
+    std::fs::remove_dir_all(state).ok();
+}

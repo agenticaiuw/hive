@@ -1020,9 +1020,15 @@ fn tasks_infer_provider_honor_model_override_and_supersede_via_replaces() {
     let t2 = hive.db.get("select * from tasks where id=?", args!(d2["id"].clone())).unwrap();
     assert!(!s(&t2["nodes"]).contains("mac") && !hive.instructions(&t2).contains("mac_put_file"));
 
-    // Auto-update blocks while a non-external worker task is working, and allows when idle (even with external tasks).
+    // Auto-update gates ONLY on live planning / running worker processes — open DB tasks alone must not deadlock restarts.
     hive.db.run("update tasks set status='working' where id=?", args!(d2["id"].clone()));
+    assert!(hive.can_auto_update(), "DB status='working' without a live running process must not deadlock auto-update");
+    hive.planning.store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(!hive.can_auto_update());
+    hive.planning.store(false, std::sync::atomic::Ordering::SeqCst);
+    hive.running.lock().unwrap().insert(9999, std::sync::Arc::new(std::sync::Mutex::new(None)));
+    assert!(!hive.can_auto_update());
+    hive.running.lock().unwrap().remove(&9999);
     hive.db.run("update tasks set status='done' where coalesce(mode,'')!='external'", &[]);
     assert!(hive.can_auto_update());
 

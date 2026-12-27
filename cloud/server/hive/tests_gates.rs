@@ -323,3 +323,95 @@ fn subagent_needs_kind_inference_and_parent_notification_on_gate_pause() {
     assert!(parent_handoff.contains("Child Web UI") && parent_handoff.contains("paused (harness)"), "got: {parent_handoff}");
     let _ = std::fs::remove_dir_all(&state);
 }
+
+#[test]
+fn completed_checklist_and_external_tasks_never_reopen_or_stay_stuck_working() {
+    let state = std::env::temp_dir().join(format!("hive-completed-running-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok();
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Visitor counts','mac','{}','done',?)", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','Sinosphere','working',?,?)", args!(ts, ts));
+    let t_done_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'sinosphere-sans','Compare visitor counts','visitor counts','done',?,'checklist','Peak 50k vs current 13k.',?,?,?)", args!(req, aid, ts, ts, ts));
+    let t_active_ck = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix audio','audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_done_ck, aid));
+
+    // 1. Follow-up message targeting a completed checklist task must NOT reopen it to working (nor wake done anchor).
+    hive.message_task_with_followup(t_done_ck, 0, "> Follow up on \"Compare visitor counts\"\n\nWhat about mobile?", "owner", t_done_ck).unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_done_ck)).unwrap()["status"]), "done");
+    hive.message_task(t_active_ck, 0, "Check staging too", "owner").unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_done_ck)).unwrap()["status"]), "done");
+
+    // 2. Follow-up message targeting a completed external task in a multi-task session must NOT reopen it to working.
+    let ext_tid = hive.add_task(0, &json!({"title":"Fix drop-zone UX","quote":"drop-zone","mode":"external","agent":"antigravity:ext-done-1"}));
+    let ext_aid = hive.db.get("select agent_id from tasks where id=?", args!(ext_tid)).unwrap()["agent_id"].as_i64().unwrap();
+    hive.end_task(ext_tid, &json!({"done":true,"outcome":"Drop-zone fixed."})).unwrap();
+    let _ext_new = hive.add_task(0, &json!({"title":"1080p decode speed","quote":"1080p","mode":"external","agent":"antigravity:ext-done-1"}));
+    hive.message_task(ext_tid, 0, "Also check 1080p decode", "owner").unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(ext_tid)).unwrap()["status"]), "done");
+
+    // 3. Reconcile heals ANY stuck completed checklist or external task (even the newest one while agent is working),
+    // and external_check_in never flips a completed task back to working.
+    hive.db.run("update tasks set status='working' where id in (?,?)", args!(t_done_ck, ext_tid));
+    hive.reconcile_statuses();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_done_ck)).unwrap()["status"]), "done");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(ext_tid)).unwrap()["status"]), "done");
+    hive.db.run("update tasks set status='idle' where id=?", args!(ext_tid));
+    hive.external_check_in(ext_aid);
+    assert_ne!(s(&hive.db.get("select status from tasks where id=?", args!(ext_tid)).unwrap()["status"]), "working");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn ask_owner_and_end_turn_require_or_preserve_exact_task_without_clobbering_siblings() {
+    let state = std::env::temp_dir().join(format!("hive-ask-target-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok();
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    let req = hive.db.run("insert into requests(text, node, context, status, at) values('Fix Small Seal, fix audio, evaluate V5 scale','mac','{}','done',?)", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(0,'agy','worker','Sinosphere','working',?,?)", args!(ts, ts));
+    let t_seal = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix Small Seal legibility','Fix Small Seal','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    let t_audio = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'sinosphere-sans','Fix modal audio','fix audio','working',?,'checklist',?,?)", args!(req, aid, ts, ts));
+    let t_v5 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,at,updated,completed_at) values(?,'sinosphere-sans','Evaluate V5 scale','evaluate V5 scale','done',?,'checklist','Measured 45M-50M knee.',?,?,?)", args!(req, aid, ts, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_seal, aid));
+
+    // 1. Schema exposes explicit `task` parameter on ask_owner.
+    let ask_schema = crate::hive::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "ask_owner").unwrap();
+    assert!(ask_schema["inputSchema"]["properties"].get("task").is_some());
+
+    // 2. With 2+ open checklist tasks, ask_owner WITHOUT `task` is rejected and does NOT touch t_seal.
+    let err = hive.tool_inner("ask_owner", &json!({"question":"Lock in 45M V5 recipe?","grounded_in":"Checked writer depth","options":[{"label":"Yes","recommended":true}]}), aid, t_seal).unwrap_err();
+    assert!(err.contains("Ambiguous target task") && err.contains(&format!("#{t_seal}")) && err.contains(&format!("#{t_audio}")), "got: {err}");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_seal)).unwrap()["status"]), "working");
+
+    // 3. Explicit `task=t_v5` routes ask_owner ONLY to t_v5, and subsequent after_turn(t_seal) does NOT clobber t_seal!
+    let other_tid = hive.db.run("insert into tasks(request_id,title,status,agent_id,mode,at,updated) values(0,'Other session','working',999,'direct',?,?)", args!(ts, ts));
+    assert!(hive.tool_inner("ask_owner", &json!({"task":other_tid,"question":"Cross-session?","grounded_in":"x","options":[{"label":"No"}]}), aid, t_seal).unwrap_err().contains("does not belong"));
+    let ok = hive.tool_inner("ask_owner", &json!({"task":t_v5,"question":"Lock in 45M V5 recipe?","grounded_in":"Checked writer depth","options":[{"label":"Lock in 45M V5","recommended":true},{"label":"Stay on V4"}]}), aid, t_seal).unwrap();
+    assert!(s(&ok).contains(&format!("#{t_v5}")));
+    hive.after_turn(aid, t_seal, "completed", None);
+    let seal_row = hive.db.get("select status, coalesce(need,'') as need, coalesce(outcome,'') as outcome from tasks where id=?", args!(t_seal)).unwrap();
+    let v5_row = hive.db.get("select status, coalesce(need,'') as need from tasks where id=?", args!(t_v5)).unwrap();
+    assert_eq!((s(&seal_row["status"]).as_str(), s(&seal_row["need"]).as_str(), s(&seal_row["outcome"]).as_str()), ("working", "", ""));
+    assert_eq!((s(&v5_row["status"]).as_str(), s(&v5_row["need"]).as_str(), ops::open_clarify_for(&hive, t_v5)["options"].as_array().map(Vec::len)), ("needs", "Lock in 45M V5 recipe?", Some(2)));
+    assert!(ops::open_clarify_for(&hive, t_seal).is_null());
+
+    // 4. end_tasks(task=t_audio, done=false) followed by end_turn(done=false) parks cleanly without clobbering t_seal!
+    hive.db.run("update tasks set status='done' where id=?", args!(t_v5));
+    hive.with_evidence_mut(aid, |ev| ev.turn_started_at = now());
+    hive.tool_inner("end_tasks", &json!({"task":t_audio,"done":false,"why":"Audio asset missing","need":"Use edge TTS or MP3?","options":[{"label":"MP3","recommended":true}]}), aid, t_seal).unwrap();
+    hive.last.lock().unwrap().insert(aid, json!({"done":false,"reply":"Asked about audio format.","why":"Audio asset missing","need":"Use edge TTS or MP3?","options":[{"label":"MP3","recommended":true}],"human_required":true}).to_string());
+    hive.after_turn(aid, t_seal, "completed", None);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_seal)).unwrap()["status"]), "working");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t_audio)).unwrap()["status"]), "needs");
+    assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "idle");
+
+    // 5. Explicit `task` on end_turn(done=false) routes directly to that target task without clobbering t_seal.
+    hive.db.run("update tasks set status='working' where id=?", args!(t_audio));
+    hive.last.lock().unwrap().insert(aid, json!({"done":false,"task":t_audio,"reply":"Confirm audio","why":"Checked staging","need":"Ship audio fix?","options":[{"label":"Ship","recommended":true}],"human_required":true}).to_string());
+    hive.after_turn(aid, t_seal, "completed", None);
+    assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(t_seal)).unwrap()["status"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(t_audio)).unwrap()["status"]).as_str()), ("working", "needs"));
+    let _ = std::fs::remove_dir_all(&state);
+}
