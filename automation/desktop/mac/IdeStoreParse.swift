@@ -29,17 +29,20 @@ extension IdeStore {
                 let pVmPath = $0["vm_path"] as? String ?? ""
                 let pHasFolder: Bool? = ($0["has_folder"] as? Bool) ?? ($0["has_folder"] as? NSNumber).map { $0.intValue != 0 }
                 let pDefaultNodes = ($0["default_nodes"] as? [String]) ?? []
+                let pStatus = ($0["status"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "active"
                 return ProjectItem(
                     slug: $0["slug"] as? String ?? "",
                     title: ($0["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ($0["slug"] as? String ?? ""),
                     path: pPath,
+                    status: pStatus,
                     leadAgentId: ($0["lead_agent_id"] as? NSNumber)?.intValue ?? 0,
                     leadTaskId: ($0["lead_task_id"] as? NSNumber)?.intValue ?? 0,
                     hasFolder: pHasFolder,
                     vmPath: pVmPath,
                     defaultNodes: pDefaultNodes,
                     doneCount: ($0["done_count"] as? NSNumber)?.intValue ?? 0,
-                    unreadDoneCount: ($0["unread_done_count"] as? NSNumber)?.intValue ?? 0
+                    unreadDoneCount: ($0["unread_done_count"] as? NSNumber)?.intValue ?? 0,
+                    subagentOwnerWaitingCount: ($0["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0
                 )
             }
         }
@@ -124,7 +127,16 @@ extension IdeStore {
                     timingPaused: (r["timing_paused"] as? Bool) ?? ((r["timing_paused"] as? NSNumber)?.intValue == 1),
                     clarifyId: cl?.id ?? 0, clarifyFields: cl?.fields ?? [], clarifySubmitLabel: cl?.submitLabel ?? "",
                     sessionIsExternal: (r["session_is_external"] as? Bool) ?? (((r["session_is_external"] as? NSNumber)?.intValue ?? 0) != 0),
-                    executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    needsKind: (r["needs_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    subagentOwnerWaitingCount: (r["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                    subagentWaitingCount: (r["subagent_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                    subagentErrorCount: (r["subagent_error_count"] as? NSNumber)?.intValue ?? 0,
+                    waitingSubagentIds: (r["waiting_subagent_ids"] as? [Any] ?? []).compactMap { el in
+                        if let s = el as? String, !s.isEmpty { return s }
+                        if let n = el as? NSNumber { return n.stringValue }
+                        return nil
+                    }
                 )
             }
             if next.contains(where: { $0.codexThreadID != nil }) {

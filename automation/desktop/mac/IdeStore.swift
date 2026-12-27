@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import SwiftUI
+import UserNotifications
 // MARK: - IdeStore
 @MainActor
 final class IdeStore: ObservableObject {
@@ -37,7 +39,9 @@ final class IdeStore: ObservableObject {
         let known = Set(remoteSubagents.map(\.taskId))
         return SubagentItem.sorted(remoteSubagents + children(of: task).filter { !known.contains($0.id) }.map {
             SubagentItem(["id":"task:\($0.id)", "kind":"child_task", "task_id":$0.id, "name":$0.title,
-                          "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel])
+                          "status":$0.status, "prompt":$0.quote, "summary":$0.homeDetail, "updated":$0.updated, "model":$0.agentModel,
+                          "needs_kind":$0.needsKind, "needs_is_error":$0.effectiveNeedsIsError, "why":$0.why, "need":$0.need,
+                          "human_required":$0.isOwnerWaitingTask])
         })
     }
     enum RightPanelTab: String, Equatable { case subagents, files, browser }
@@ -53,6 +57,12 @@ final class IdeStore: ObservableObject {
     var inspectedSubagentParentTaskId: Int = 0
     @Published var subagentLog: [ChatEntry] = []
     @Published var loadingSubagent = false
+    var seenOwnerWaitingKeys: Set<String> = []
+    var seededOwnerWaitingNotifications = false
+    var pendingInspectSubagentId: String? = nil
+    @Published var notificationNavSeq = 0
+    var notificationNavTaskId = 0
+    var notificationNavSubagentId = ""
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
@@ -60,6 +70,9 @@ final class IdeStore: ObservableObject {
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var taskOutcomeErrors: Set<Int> = []
     @Published var pendingRetire: (id: Int, title: String)? = nil
+    @Published var pendingArchiveProject: (slug: String, title: String, hasTasks: Bool)? = nil
+    @Published var lastArchivedProjectSlug = ""
+    @Published var archivedProjectSeq = 0
     @Published var pendingRename: TaskItem? = nil
     @Published var renameDraft = ""
     @Published var replyTargets: [ReplyTargetChip] = []
@@ -627,6 +640,7 @@ final class IdeStore: ObservableObject {
                     MacControlIndicator.shared.refreshDialogue()
                 }
                 if let next = p.approvals, next != approvals { approvals = next }
+                if p.tasks != nil || p.approvals != nil { syncDockBadgeAndNotifications() }
                 if let next = p.approvalPolicies, next != approvalPolicies { approvalPolicies = next }
                 if let am = p.autonomyMode, am != autonomyMode { autonomyMode = am }
                 if let next = p.objects, next != objects { objects = next }
@@ -852,19 +866,108 @@ final class IdeStore: ObservableObject {
         return encoded.isEmpty ? "" : "&folder=\(encoded)"
     }
 
+    nonisolated static func totalOwnerWaitingBadgeCount(tasks: [TaskItem], approvalsCount: Int, projects: [ProjectItem] = []) -> Int {
+        let topLevel = tasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask }
+        let ownerTasks = topLevel.filter { $0.isOwnerWaitingTask }.count
+        let subWaiting = topLevel.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
+        return max(0, ownerTasks + subWaiting + max(0, approvalsCount))
+    }
+
+    nonisolated static func ownerWaitingNotificationKey(taskId: Int, updated: Int64) -> String {
+        "\(taskId):\(updated)"
+    }
+
+    nonisolated static func ownerWaitingNotificationCandidates(
+        tasks: [TaskItem],
+        approvals: [ApprovalItem],
+        seen: inout Set<String>,
+        seeded: inout Bool
+    ) -> [(key: String, taskId: Int, subagentId: String, title: String, body: String)] {
+        var current: [(key: String, taskId: Int, subagentId: String, title: String, body: String)] = []
+        for t in tasks where t.status != "dropped" && !t.isSubagentTask && !t.isOwnerTask {
+            if t.isOwnerWaitingTask {
+                let key = ownerWaitingNotificationKey(taskId: t.id, updated: t.updated)
+                let proj = t.project.isEmpty ? "Hive" : t.project
+                let sub = t.waitingSubagentIds.first ?? ""
+                let body = t.decisionPrompt.isEmpty ? "Waiting for your input." : t.decisionPrompt
+                current.append((key, t.id, sub, "Waiting on you in \(proj)", body))
+            } else if t.subagentOwnerWaitingCount > 0 {
+                let key = ownerWaitingNotificationKey(taskId: t.id, updated: t.updated)
+                let proj = t.project.isEmpty ? "Hive" : t.project
+                let sub = t.waitingSubagentIds.first ?? ""
+                let n = t.subagentOwnerWaitingCount
+                let body = n == 1 ? "1 subagent waiting for your reply in \(t.displayTitle)" : "\(n) subagents waiting for your reply in \(t.displayTitle)"
+                current.append((key, t.id, sub, "Subagent waiting in \(proj)", body))
+            }
+        }
+        for a in approvals where a.status == "pending" {
+            let key = "approval:\(a.id)"
+            current.append((key, a.taskId, "", "Approval needed", a.summary.isEmpty ? a.action : a.summary))
+        }
+        if !seeded {
+            for item in current { seen.insert(item.key) }
+            seeded = true
+            return []
+        }
+        var fresh: [(key: String, taskId: Int, subagentId: String, title: String, body: String)] = []
+        for item in current where seen.insert(item.key).inserted {
+            fresh.append(item)
+        }
+        return fresh
+    }
+
+    func syncDockBadgeAndNotifications() {
+        let count = Self.totalOwnerWaitingBadgeCount(tasks: tasks, approvalsCount: approvals.count, projects: projects)
+        let label = count > 0 ? "\(count)" : ""
+        if let app = NSApp, app.dockTile.badgeLabel != label { app.dockTile.badgeLabel = label }
+        let fresh = Self.ownerWaitingNotificationCandidates(
+            tasks: tasks,
+            approvals: approvals,
+            seen: &seenOwnerWaitingKeys,
+            seeded: &seededOwnerWaitingNotifications
+        )
+        guard !fresh.isEmpty, Bundle.main.bundleIdentifier != nil else { return }
+        let appActive = NSApp?.isActive ?? false
+        let center = UNUserNotificationCenter.current()
+        for item in fresh {
+            if appActive && item.taskId > 0 && selectedChat == item.taskId && item.subagentId.isEmpty { continue }
+            let content = UNMutableNotificationContent()
+            content.title = item.title
+            content.body = item.body
+            content.sound = .default
+            content.userInfo = ["task_id": item.taskId, "subagent_id": item.subagentId]
+            let req = UNNotificationRequest(identifier: "hive-\(item.key)", content: content, trigger: nil)
+            center.add(req) { _ in }
+        }
+    }
+
+    func openFromNotification(taskId: Int, subagentId: String = "") {
+        notificationNavTaskId = taskId
+        notificationNavSubagentId = subagentId
+        if !subagentId.isEmpty { pendingInspectSubagentId = subagentId }
+        if taskId > 0 { open(task: taskId) }
+        notificationNavSeq += 1
+    }
+
     func refreshChat() {
         let target = selectedChat, folder = chatFolder, folderQuery = chatFolderQuery
         if direct || local != nil { return }
         if let busy = pollingChat, busy == target { return }
         pollingChat = .some(target)
+        let targetTask = target.flatMap { id in tasks.first { $0.id == id } ?? (loadedTask?.id == id ? loadedTask : nil) }
+        let agentName = targetTask?.agentName ?? ""
+        let isLocalExternal = targetTask?.isExternalSession == true && targetTask?.executionTarget != "vm"
+        if rawLocalActive && rawTarget == target && !isLocalExternal {
+            rawLocalActive = false; rawLocalRows = []; rawLocalOffset = 0; serverOverlayRows = []; serverOverlayAfter = 0
+            rawRows = []; rawActive = false
+        }
         let isInitial = !rawActive || rawTarget != target || rawRows.isEmpty
         if isInitial { loadingChat = true; chatError = "" }
         let after = (rawActive && rawTarget == target) ? (rawRows.last?["id"] as? Int ?? 0) : 0
         let localAfter = (rawLocalActive && rawTarget == target) ? (rawLocalRows.last?["id"] as? Int ?? 0) : 0
         let overlayAfter = (rawTarget == target) ? serverOverlayAfter : 0
-        let agentName = target.flatMap { id in tasks.first { $0.id == id }?.agentName } ?? ""
         let needLocal = sessionTab == .activity || (task?.showsRepliesInWorkspace ?? false)
-        let tryLocal = target != nil && needLocal && (localAfter == 0 || rawLocalActive)
+        let tryLocal = target != nil && needLocal && isLocalExternal && (localAfter == 0 || rawLocalActive)
             && ["antigravity:", "claude:", "codex:"].contains(where: { agentName.hasPrefix($0) })
         let prevOffset = (rawLocalActive && rawTarget == target) ? rawLocalOffset : 0
         Task {
@@ -922,7 +1025,16 @@ final class IdeStore: ObservableObject {
                         agentId: (r["agent_id"] as? NSNumber)?.intValue ?? 0, agentRole: r["agent_role"] as? String ?? "", agentKind: r["agent_kind"] as? String ?? "",
                         agentName: r["agent_name"] as? String ?? "", provider: r["provider"] as? String ?? "", agentModel: r["agent_model"] as? String ?? "", agentEffort: r["agent_effort"] as? String ?? "",
                         sessionIsExternal: (r["session_is_external"] as? Bool) ?? (((r["session_is_external"] as? NSNumber)?.intValue ?? 0) != 0),
-                        executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        executionTarget: (r["execution_target"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                        needsKind: (r["needs_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                        subagentOwnerWaitingCount: (r["subagent_owner_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                        subagentWaitingCount: (r["subagent_waiting_count"] as? NSNumber)?.intValue ?? 0,
+                        subagentErrorCount: (r["subagent_error_count"] as? NSNumber)?.intValue ?? 0,
+                        waitingSubagentIds: (r["waiting_subagent_ids"] as? [Any] ?? []).compactMap { el in
+                            if let s = el as? String, !s.isEmpty { return s }
+                            if let n = el as? NSNumber { return n.stringValue }
+                            return nil
+                        }
                     )
                     if item.codexThreadID != nil { item.applyChatName(from: Self.codexTitles()) }
                     if selectedChat == tid { loadedTask = item }
@@ -936,6 +1048,14 @@ final class IdeStore: ObservableObject {
                     ? await api("GET", "/api/orchestrator?after=\(after)\(folderQuery)") as? [[String: Any]]
                     : await api("GET", "/api/orchestrator?page=recent&tail=80\(folderQuery)") as? [[String: Any]]
             }
+            if let tid = target, selectedChat == tid, let wantSub = pendingInspectSubagentId, !wantSub.isEmpty {
+                if let hit = SubagentItem.resolveWaiting(id: wantSub, in: subagents) {
+                    pendingInspectSubagentId = nil
+                    rightPanelOpen = true
+                    rightPanelTab = .subagents
+                    openSubagentHistory(hit, parentTaskId: tid)
+                }
+            }
             if let tid = target, selectedChat == tid, inspectedSubagent != nil { refreshInspectedSubagent() }
             guard selectedChat == target && chatFolder == folder && !direct else { return }
             if let rows = got {
@@ -944,7 +1064,7 @@ final class IdeStore: ObservableObject {
                     rawLocalActive = true; rawLocalOffset = nextOffset
                     if !rawActive || rawTarget != target || localAfter == 0 || resetLocal { rawLocalRows = rows }
                     else if !rows.isEmpty { let seen = Set(rawLocalRows.compactMap { $0["id"] as? Int }); rawLocalRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
-                    if rawLocalRows.count > 120 { rawLocalRows = Array(rawLocalRows.suffix(120)) }
+                    if rawLocalRows.count > 250 { rawLocalRows = Array(rawLocalRows.suffix(250)) }
                     if rawTarget != target || overlayAfter == 0 { serverOverlayRows = overlayDelta }
                     else if !overlayDelta.isEmpty { let seen = Set(serverOverlayRows.compactMap { $0["id"] as? Int }); serverOverlayRows.append(contentsOf: overlayDelta.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
                     if let ds = serverDeliveryState { Self.reconcileLogDelivery(&serverOverlayRows, deliveryState: ds) }
@@ -1174,7 +1294,7 @@ final class IdeStore: ObservableObject {
                 continue
             }
             guard ["tool-item", "tool", "gate", "command", "subagent", "files"].contains(who) else {
-                var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0, delivery: row["delivery"] as? String ?? "")
+                var e = ChatEntry(id: rowId, who: who, text: text, originTask: row["task_id"] as? Int ?? 0, truncated: row["truncated"] as? Bool ?? false, at: (row["at"] as? NSNumber)?.int64Value ?? 0, delivery: row["delivery"] as? String ?? "", needsKind: (row["needs_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
                 if e.inputLabel != nil { e.text = raw }
                 if !inTask, let tid = row["task_id"] as? Int, tid > 0 {
                     let title = row["task_title"] as? String ?? "", lead = "Task #\(tid) (\(title)) "

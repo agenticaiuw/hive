@@ -45,6 +45,7 @@ struct ChatEntry: Identifiable, Equatable {
     var stepAdded = 0, stepRemoved = 0
     var originTask = 0, truncated = false
     var at: Int64 = 0, delivery = ""
+    var needsKind = ""
     var inputLabel: String? {
         switch who {
         case "session input": return "Agent instructions"
@@ -59,6 +60,7 @@ struct ChatEntry: Identifiable, Equatable {
 struct ProjectItem: Identifiable, Equatable {
     var id: String { slug }
     let slug, title, path: String
+    var status: String = "active"
     var leadAgentId: Int = 0
     var leadTaskId: Int = 0
     var hasFolder: Bool
@@ -66,12 +68,24 @@ struct ProjectItem: Identifiable, Equatable {
     var defaultNodes: [String]
     var doneCount: Int = 0
     var unreadDoneCount: Int = 0
-    init(slug: String, title: String, path: String, leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0) {
+    var subagentOwnerWaitingCount: Int = 0
+    init(slug: String, title: String, path: String, status: String = "active", leadAgentId: Int = 0, leadTaskId: Int = 0, hasFolder: Bool? = nil, vmPath: String = "", defaultNodes: [String] = [], doneCount: Int = 0, unreadDoneCount: Int = 0, subagentOwnerWaitingCount: Int = 0) {
         self.slug = slug; self.title = title; self.path = path
+        self.status = status
         self.leadAgentId = leadAgentId; self.leadTaskId = leadTaskId
         self.vmPath = vmPath; self.defaultNodes = defaultNodes
         self.hasFolder = hasFolder ?? (!path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vmPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount
+        self.subagentOwnerWaitingCount = subagentOwnerWaitingCount
+    }
+}
+func hiveNeedsKindLabel(_ raw: String, isError: Bool = false) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "owner": return "Waiting for your input"
+    case "parent": return "Waiting on parent agent"
+    case "harness": return "Paused by check"
+    case "error": return "Stopped with error"
+    default: return isError ? "Stopped with error" : "Waiting for your input"
     }
 }
 private func hiveTriggerLabel(_ raw: String) -> String {
@@ -187,6 +201,26 @@ struct TaskItem: Identifiable, Equatable {
     var assignee = "agent"; var dueAt: Int64 = 0; var activeMins: Double = 0; var humanWaitMins: Double = 0; var timingPaused = false
     var clarifyId = 0; var clarifyFields: [ClarifyField] = []; var clarifySubmitLabel = ""
     var sessionIsExternal = false; var executionTarget = ""
+    var needsKind = ""
+    var subagentOwnerWaitingCount = 0
+    var subagentWaitingCount = 0
+    var subagentErrorCount = 0
+    var waitingSubagentIds: [String] = []
+    var isPausedNonOwner: Bool {
+        let k = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return status == "needs" && (k == "parent" || k == "harness")
+    }
+    var isOwnerWaitingTask: Bool {
+        guard status == "needs" else { return false }
+        let k = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return k == "owner" || (k.isEmpty && !effectiveNeedsIsError)
+    }
+    var countsAsWaiting: Bool {
+        (status == "needs" && !isPausedNonOwner) || subagentOwnerWaitingCount > 0
+    }
+    var needsStatusLabel: String {
+        hiveNeedsKindLabel(needsKind, isError: effectiveNeedsIsError)
+    }
     var clarifyPrompt: ClarifyPrompt? {
         guard !clarifyFields.isEmpty || !clarifyOptions.isEmpty || !question.isEmpty else { return nil }
         return ClarifyPrompt(id: clarifyId, taskId: clarifyTaskId > 0 ? clarifyTaskId : id, question: question, why: why, options: clarifyOptions, fields: clarifyFields, submitLabel: clarifySubmitLabel)
@@ -630,10 +664,13 @@ struct ApprovalPolicyItem: Identifiable, Equatable {
 struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
-    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool) {
+    let needsKind: String; let needsIsError: Bool; let why: String; let need: String; let humanRequired: Bool
+    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false) {
         self.id = id; self.kind = kind; self.name = name; self.status = status; self.prompt = prompt
         self.summary = summary; self.activity = activity; self.device = device; self.model = model
         self.effort = effort; self.taskId = taskId; self.updated = updated; self.hasHistory = hasHistory
+        self.needsKind = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.needsIsError = needsIsError; self.why = why; self.need = need; self.humanRequired = humanRequired
     }
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
@@ -643,9 +680,56 @@ struct SubagentItem: Identifiable, Equatable {
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
         updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
+        needsKind = s("needs_kind").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        needsIsError = (r["needs_is_error"] as? Bool) ?? ((r["needs_is_error"] as? NSNumber)?.intValue == 1)
+        why = s("why"); need = s("need")
+        humanRequired = (r["human_required"] as? Bool) ?? ((r["human_required"] as? NSNumber)?.intValue == 1)
     }
-    var statusSortRank: Int { switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() { case "working", "running", "active", "in_progress", "inprogress": 0; case "needs", "waiting_on", "open", "queued": 1; default: 2 } }
-    var isWorking: Bool { statusSortRank == 0 }
+    private var normalizedStatus: String { status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    var isOwnerWaiting: Bool {
+        normalizedStatus == "needs" && (needsKind == "owner" || (needsKind.isEmpty && !needsIsError))
+    }
+    var isParentWaiting: Bool {
+        normalizedStatus == "needs" && needsKind == "parent"
+    }
+    var isHarnessPaused: Bool {
+        normalizedStatus == "needs" && needsKind == "harness"
+    }
+    var isError: Bool {
+        let st = normalizedStatus
+        return st == "error" || st == "failed" || (st == "needs" && (needsKind == "error" || (needsKind.isEmpty && needsIsError)))
+    }
+    var isPausedOrError: Bool {
+        isOwnerWaiting || isParentWaiting || isHarnessPaused || isError
+    }
+    var needsStatusLabel: String {
+        if isError && needsKind.isEmpty { return "Stopped with error" }
+        return hiveNeedsKindLabel(needsKind, isError: needsIsError)
+    }
+    var needsSummary: String {
+        let parts = [why, need].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard let first = parts.first else { return "" }
+        if parts.count > 1 && !parts[1].localizedCaseInsensitiveContains(first.prefix(24)) { return "\(first) — \(parts[1])" }
+        return first
+    }
+    var statusSortRank: Int {
+        if isOwnerWaiting { return 0 }
+        let st = normalizedStatus
+        if ["working", "running", "active", "in_progress", "inprogress"].contains(st) { return 1 }
+        if isError { return 2 }
+        if isParentWaiting || isHarnessPaused || ["needs", "waiting_on", "open", "queued"].contains(st) { return 3 }
+        return 4
+    }
+    var isWorking: Bool { statusSortRank == 1 }
+    static func resolveWaiting(id rawId: String, in subs: [SubagentItem]) -> SubagentItem? {
+        let clean = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            if let exact = subs.first(where: { $0.id == clean }) { return exact }
+            if let tid = Int(clean), let hit = subs.first(where: { $0.taskId == tid || $0.id == "task:\(tid)" || $0.id == "task-\(tid)" }) { return hit }
+            if (clean.hasPrefix("task:") || clean.hasPrefix("task-")), let tid = Int(clean.dropFirst(5)), let hit = subs.first(where: { $0.taskId == tid }) { return hit }
+        }
+        return subs.first(where: \.isOwnerWaiting)
+    }
     static func sorted(_ items: [SubagentItem]) -> [SubagentItem] {
         items.sorted { $0.statusSortRank != $1.statusSortRank ? $0.statusSortRank < $1.statusSortRank : ($0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id) }
     }

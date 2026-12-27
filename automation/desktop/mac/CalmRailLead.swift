@@ -3,11 +3,19 @@ import SwiftUI
 struct CalmRailProjectSummary: Identifiable, Equatable {
     var id: String { slug.isEmpty ? "_general" : slug }
     let slug, label: String
+    let path: String
     let totalCount, waitingCount, activeCount, doneCount, unreadDoneCount: Int
     let latestUpdated: Int64
     let focusTaskId: Int?
     let focusTask: TaskItem?
     let isCloud: Bool
+
+    init(slug: String, label: String, path: String = "", totalCount: Int, waitingCount: Int, activeCount: Int, doneCount: Int, unreadDoneCount: Int, latestUpdated: Int64, focusTaskId: Int?, focusTask: TaskItem?, isCloud: Bool) {
+        self.slug = slug; self.label = label; self.path = path
+        self.totalCount = totalCount; self.waitingCount = waitingCount; self.activeCount = activeCount
+        self.doneCount = doneCount; self.unreadDoneCount = unreadDoneCount; self.latestUpdated = latestUpdated
+        self.focusTaskId = focusTaskId; self.focusTask = focusTask; self.isCloud = isCloud
+    }
 }
 
 struct CalmRailAgentSession: Identifiable, Equatable {
@@ -156,8 +164,8 @@ extension CalmRailModel {
         }
 
         let hasWorking = all.contains { $0.status == "working" } || activeSubsCount > 0
-        let hasError = all.contains { $0.status == "needs" && $0.effectiveNeedsIsError }
-        let hasWaiting = all.contains { $0.status == "needs" }
+        let hasError = all.contains { $0.status == "needs" && !$0.isPausedNonOwner && $0.effectiveNeedsIsError }
+        let hasWaiting = all.contains { $0.countsAsWaiting }
         let hasQueued = all.contains { ["open", "queued", "waiting_on"].contains($0.status) }
 
         let verb: String
@@ -293,12 +301,12 @@ extension CalmRailModel {
             projectSlug: canon,
             representative: chosen.representative,
             tasks: sortedLeadTasks,
-            waitingCount: sortedLeadTasks.filter { $0.status == "needs" }.count,
+            waitingCount: sortedLeadTasks.filter { $0.countsAsWaiting }.count,
             workingCount: sortedLeadTasks.filter { $0.status == "working" }.count,
             activeCount: sortedLeadTasks.filter { activeAgentStatuses.contains($0.status) }.count,
             doneCount: sortedLeadTasks.filter { $0.status == "done" }.count,
             unreadDoneCount: sortedLeadTasks.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count,
-            hasError: sortedLeadTasks.contains { $0.status == "needs" && $0.effectiveNeedsIsError },
+            hasError: sortedLeadTasks.contains { $0.status == "needs" && !$0.isPausedNonOwner && $0.effectiveNeedsIsError },
             hasView: sortedLeadTasks.contains { $0.hasView },
             latestUpdated: sortedLeadTasks.reduce(chosen.latestUpdated) { max($0, $1.updated) }
         )
@@ -309,6 +317,7 @@ extension CalmRailModel {
             let sid = rep.agentId > 0 ? "agent-\(rep.agentId)" : "task-\(rep.id)"
             let st = ag.hasError ? "error" : (ag.workingCount > 0 ? "working" : (ag.waitingCount > 0 ? "needs" : rep.status))
             let summary = rep.outcome.isEmpty ? rep.progress : rep.outcome
+            let effNeedsKind = ag.hasError ? (rep.needsKind.isEmpty ? "error" : rep.needsKind) : rep.needsKind
             return SubagentItem(
                 id: sid,
                 kind: "project_subagent",
@@ -322,7 +331,12 @@ extension CalmRailModel {
                 effort: rep.agentEffort,
                 taskId: rep.id,
                 updated: ag.latestUpdated,
-                hasHistory: true
+                hasHistory: true,
+                needsKind: effNeedsKind,
+                needsIsError: rep.effectiveNeedsIsError,
+                why: rep.why,
+                need: rep.need,
+                humanRequired: rep.isOwnerWaitingTask
             )
         }
         let mergedSubs = mergeProjectSubagents(live: liveSubagents, secondary: secondary)
@@ -443,7 +457,14 @@ extension CalmRailModel {
         let raw = t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? t.displayTitle : t.title
         let title = cleanTitle(raw)
         if t.status == "needs" {
+            if t.needsKind == "parent" || t.needsKind == "harness" {
+                return .init(title: title, rightText: t.needsStatusLabel, isException: false, isAlert: false)
+            }
             return .init(title: title, rightText: t.effectiveNeedsIsError ? "Needs attention" : "Waiting", isException: true, isAlert: t.effectiveNeedsIsError)
+        }
+        if t.subagentOwnerWaitingCount > 0 {
+            let n = t.subagentOwnerWaitingCount
+            return .init(title: title, rightText: n == 1 ? "1 subagent waiting" : "\(n) subagents waiting", isException: true, isAlert: false)
         }
         if t.status == "working" {
             return .init(title: title, rightText: projectLabel.isEmpty ? "Running" : projectLabel, isException: false, isAlert: false)
@@ -482,8 +503,12 @@ extension CalmRailModel {
     static func projectLabel(for slug: String, projects: [ProjectItem]) -> String {
         let c = canonicalProjectSlug(slug, projects: projects)
         if c.isEmpty { return "General" }
-        let hit = projects.first(where: { $0.slug.caseInsensitiveCompare(c) == .orderedSame })
-        return projectDisplayLabel(slug: c, project: hit)
+        if let hit = projects.first(where: { $0.slug.caseInsensitiveCompare(c) == .orderedSame }) {
+            return projectDisplayLabel(slug: c, project: hit)
+        }
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("/") || trimmed.contains("\\") { return c }
+        return projectDisplayLabel(slug: c, project: nil)
     }
 
     static func buildProjects(tasks: [TaskItem], projects: [ProjectItem], vmConnected: Bool = false) -> [CalmRailProjectSummary] {
@@ -532,13 +557,18 @@ extension CalmRailModel {
         }
 
         var slugs = Set(grouped.keys)
-        for p in projects where !p.slug.isEmpty { slugs.insert(p.slug) }
+        for p in projects where !p.slug.isEmpty && p.status.lowercased() != "archived" { slugs.insert(p.slug) }
         return slugs.compactMap { slug in
             let list = (grouped[slug] ?? []).sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
             if list.isEmpty && slug.isEmpty { return nil }
             let projItem = projBySlug[slug.lowercased()]
+            if projItem?.status.lowercased() == "archived" { return nil }
             let agentOnly = list.filter { !$0.isOwnerTask }
-            let w = agentOnly.filter { $0.status == "needs" }.count
+            let directOwnerWait = agentOnly.filter { $0.status == "needs" && !$0.isPausedNonOwner }.count
+            let parentSubWait = agentOnly.filter { !($0.status == "needs" && !$0.isPausedNonOwner) && $0.subagentOwnerWaitingCount > 0 }.count
+            let sumTaskSubWait = agentOnly.reduce(0) { $0 + max(0, $1.subagentOwnerWaitingCount) }
+            let projSubWait = max(0, projItem?.subagentOwnerWaitingCount ?? 0)
+            let w = directOwnerWait + parentSubWait + max(0, projSubWait - sumTaskSubWait)
             let a = agentOnly.filter { activeAgentStatuses.contains($0.status) }.count
             let d = agentOnly.filter { $0.status == "done" }.count
             let ud = agentOnly.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
@@ -547,7 +577,7 @@ extension CalmRailModel {
             let focusTask: TaskItem?
             let repPool: [TaskItem]
             if !primaryLead.isEmpty {
-                focusTask = primaryLead.first { $0.status == "needs" }
+                focusTask = primaryLead.first { $0.countsAsWaiting }
                     ?? primaryLead.first { $0.status == "working" }
                     ?? primaryLead.first
                 var seen = Set(primaryLead.map(\.id))
@@ -558,7 +588,7 @@ extension CalmRailModel {
                 repPool = IdeStore.sortPanelTasks(merged)
             } else {
                 let sortedAgents = IdeStore.sortPanelTasks(agentOnly)
-                focusTask = sortedAgents.first { $0.status == "needs" }
+                focusTask = sortedAgents.first { $0.countsAsWaiting }
                     ?? sortedAgents.first { $0.status == "working" }
                     ?? sortedAgents.first
                     ?? list.first
@@ -576,9 +606,14 @@ extension CalmRailModel {
             }
             let isCloud = rowIsCloud(project: projItem, focusTask: focusTask, tasks: repPool, vmConnected: vmConnected)
             let label = projectDisplayLabel(slug: slug, project: projItem)
+            let projPath: String = {
+                let local = (projItem?.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return !local.isEmpty ? local : (projItem?.vmPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
             return CalmRailProjectSummary(
                 slug: slug,
                 label: label,
+                path: projPath,
                 totalCount: agentOnly.count,
                 waitingCount: w,
                 activeCount: a,

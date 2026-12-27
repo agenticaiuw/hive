@@ -883,41 +883,134 @@ struct SubagentHistoryBody: View {
         return out
     }
     @State private var visibleCount = 60
+    @State private var replyDraft = ""
+    @State private var actionBusy = false
     var body: some View {
-        if s.loadingSubagent {
-            VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(Ink.bodyFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if rows.isEmpty {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
-                    if !sub.summary.isEmpty { Text(sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
-                    if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
-                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            let list = rows, shown = list.count > visibleCount ? Array(list.suffix(visibleCount)) : list
-            let tailStepsId: Int? = { if case .steps(let id, _)? = shown.last { return id }; return nil }()
-            ScrollViewReader { proxy in
+        VStack(spacing: 0) {
+            if sub.isPausedOrError && !sub.needsSummary.isEmpty {
+                let statusColor: Color = sub.isError ? Ink.alert : (sub.isOwnerWaiting ? Ink.honey : Ink.muted)
+                let whyTrim = sub.why.trimmingCharacters(in: .whitespacesAndNewlines)
+                let needTrim = sub.need.trimmingCharacters(in: .whitespacesAndNewlines)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(sub.needsStatusLabel)
+                        .font(Ink.metaFont(.medium))
+                        .foregroundStyle(statusColor)
+                    if !whyTrim.isEmpty {
+                        Text(whyTrim)
+                            .font(Ink.metaFont)
+                            .foregroundStyle(Ink.text)
+                            .textSelection(.enabled)
+                    }
+                    if !needTrim.isEmpty && needTrim != whyTrim {
+                        Text(needTrim)
+                            .font(Ink.metaFont)
+                            .foregroundStyle(Ink.muted)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Ink.card)
+                Hair()
+            }
+            if s.loadingSubagent {
+                VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(Ink.bodyFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if shown.count < list.count {
-                            Button("Show earlier steps (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill())
-                        }
-                        ForEach(shown) { row in
-                            switch row {
-                            case .msg(let e): MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
-                            case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
+                        if !sub.summary.isEmpty { Text(sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
+                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
+                    }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let list = rows, shown = list.count > visibleCount ? Array(list.suffix(visibleCount)) : list
+                let tailStepsId: Int? = { if case .steps(let id, _)? = shown.last { return id }; return nil }()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if shown.count < list.count {
+                                Button("Show earlier steps (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill())
+                            }
+                            ForEach(shown) { row in
+                                switch row {
+                                case .msg(let rawEntry):
+                                    let e: ChatEntry = {
+                                        if rawEntry.who == "needs you", rawEntry.needsKind.isEmpty, !sub.needsKind.isEmpty {
+                                            var copy = rawEntry; copy.needsKind = sub.needsKind; return copy
+                                        }
+                                        return rawEntry
+                                    }()
+                                    MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                                case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                                }
+                            }
+                            if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
+                            Color.clear.frame(height: 1).id("sub-bottom")
+                        }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                    .onChange(of: sub.id) { visibleCount = 60; replyDraft = ""; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                    .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                    .onChange(of: s.subagentLog.count) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            if sub.taskId > 0 {
+                Hair()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("Reply to subagent…", text: $replyDraft)
+                            .textFieldStyle(.plain)
+                            .font(Ink.bodyFont)
+                            .foregroundStyle(Ink.text)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
+                            .onSubmit {
+                                let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !clean.isEmpty, !actionBusy else { return }
+                                actionBusy = true
+                                s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in
+                                    actionBusy = false
+                                    if ok { replyDraft = "" }
+                                }
+                            }
+                        Button("Send reply") {
+                            let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty, !actionBusy else { return }
+                            actionBusy = true
+                            s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in
+                                actionBusy = false
+                                if ok { replyDraft = "" }
                             }
                         }
-                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
-                        Color.clear.frame(height: 1).id("sub-bottom")
-                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onAppear { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: sub.id) { visibleCount = 60; opened.removeAll(); if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: s.subagentLog.last?.id) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-                .onChange(of: s.subagentLog.count) { if let id = tailStepsId { opened.insert(id) }; DispatchQueue.main.async { proxy.scrollTo("sub-bottom", anchor: .bottom) } }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .buttonStyle(Pill(primary: true))
+                        .disabled(actionBusy || replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Retry subagent") {
+                            guard !actionBusy else { return }
+                            actionBusy = true
+                            s.retrySubagent(taskId: sub.taskId) { _ in actionBusy = false }
+                        }
+                        .buttonStyle(Pill())
+                        .disabled(actionBusy)
+                        Button("Dismiss") {
+                            guard !actionBusy else { return }
+                            actionBusy = true
+                            s.dismissSubagent(taskId: sub.taskId) { _ in actionBusy = false }
+                        }
+                        .buttonStyle(Pill())
+                        .disabled(actionBusy)
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Ink.card)
+            }
         }
     }
 }
@@ -930,7 +1023,11 @@ struct SubagentHistorySheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(15, .semibold)).lineLimit(1)
-                if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
+                if sub.isPausedOrError {
+                    Tag(text: sub.needsStatusLabel, color: sub.isError ? Ink.alert : (sub.isOwnerWaiting ? Ink.honey : Ink.muted), fill: sub.isError ? Ink.alertBg : (sub.isOwnerWaiting ? Ink.honeyBg : Ink.hover))
+                } else if !sub.status.isEmpty {
+                    Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg)
+                }
                 let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ")
                 if !spec.isEmpty { Tag(text: spec) }
                 Spacer()

@@ -851,6 +851,35 @@ extension IdeStore {
         guard id > 0 else { return }
         Task { if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }; refreshState(); refreshChat() }
     }
+    func replyToSubagent(taskId: Int, text: String, onDone: ((Bool) -> Void)? = nil) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard taskId > 0, !clean.isEmpty else { onDone?(false); return }
+        Task {
+            let ok = await api("POST", "/api/tasks/\(taskId)/message", body: ["text": clean], timeout: 20) != nil
+            flash(ok ? "Sent reply to subagent." : "Couldn’t send reply to subagent.")
+            refreshState(); refreshChat(); refreshInspectedSubagent()
+            onDone?(ok)
+        }
+    }
+    func retrySubagent(taskId: Int, onDone: ((Bool) -> Void)? = nil) {
+        guard taskId > 0 else { onDone?(false); return }
+        Task {
+            let ok = await api("POST", "/api/tasks/\(taskId)/resume", body: [:], timeout: 20) != nil
+            flash(ok ? "Retrying subagent." : "Couldn’t retry subagent.")
+            refreshState(); refreshChat(); refreshInspectedSubagent()
+            onDone?(ok)
+        }
+    }
+    func dismissSubagent(taskId: Int, onDone: ((Bool) -> Void)? = nil) {
+        guard taskId > 0 else { onDone?(false); return }
+        Task {
+            let ok = await api("POST", "/api/tasks/\(taskId)/drop", body: [:], timeout: 20) != nil
+            if ok { inspectedSubagent = nil }
+            flash(ok ? "Dismissed subagent." : "Couldn’t dismiss subagent.")
+            refreshState(); refreshChat()
+            onDone?(ok)
+        }
+    }
     func retireTask(_ id: Int, title: String = "", confirm: Bool = true) {
         if confirm {
             pendingRetire = (id, title.isEmpty ? "this session" : title)
@@ -864,6 +893,50 @@ extension IdeStore {
         tasks.removeAll { $0.id == id || (targetAid > 0 && $0.agentId == targetAid) }
         if inCurrentSession { loadedTask = nil; openHive() }
         Task { _ = await api("POST", "/api/tasks/\(id)/drop"); flash("Retired."); refreshState() }
+    }
+    nonisolated static func encodedProjectSlugPathSegment(_ slug: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%")
+        return slug.addingPercentEncoding(withAllowedCharacters: allowed) ?? slug
+    }
+    func archiveProject(slug: String, title: String = "", hasTasks: Bool = false, confirm: Bool = true) {
+        let rawSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawSlug.isEmpty else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = cleanTitle.isEmpty ? CalmRailModel.projectLabel(for: rawSlug, projects: projects) : cleanTitle
+        if hasTasks && confirm {
+            pendingArchiveProject = (rawSlug, label, hasTasks)
+            return
+        }
+        pendingArchiveProject = nil
+        let prevProjects = projects
+        let canon = CalmRailModel.canonicalProjectSlug(rawSlug, projects: prevProjects)
+        let matchesProject: (String) -> Bool = { candidate in
+            let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !c.isEmpty else { return false }
+            if c.caseInsensitiveCompare(rawSlug) == .orderedSame || c.caseInsensitiveCompare(canon) == .orderedSame { return true }
+            let resolved = CalmRailModel.canonicalProjectSlug(c, projects: prevProjects)
+            return !resolved.isEmpty && (resolved.caseInsensitiveCompare(rawSlug) == .orderedSame || resolved.caseInsensitiveCompare(canon) == .orderedSame)
+        }
+        let viewingArchived = matchesProject(selectedProject)
+            || (loadedTask.map { matchesProject($0.project) } ?? false)
+            || (task.map { matchesProject($0.project) } ?? false)
+        projects.removeAll { $0.slug.caseInsensitiveCompare(rawSlug) == .orderedSame || $0.slug.caseInsensitiveCompare(canon) == .orderedSame }
+        tasks.removeAll { matchesProject($0.project) }
+        if viewingArchived {
+            loadedTask = nil
+            selectedProject = ""
+            openHive()
+        }
+        lastArchivedProjectSlug = canon.isEmpty ? rawSlug : canon
+        archivedProjectSeq += 1
+        flash("Archived \(label).")
+        guard syncSelection else { return }
+        let enc = Self.encodedProjectSlugPathSegment(rawSlug)
+        Task {
+            _ = await api("POST", "/api/projects/\(enc)/archive", body: ["slug": rawSlug])
+            refreshState()
+        }
     }
     func rebindSessionFolder(_ t: TaskItem) {
         guard t.id > 0 else { return }

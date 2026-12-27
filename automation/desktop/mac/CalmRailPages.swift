@@ -5,10 +5,8 @@ import AppKit
 extension CalmRailV5RootView {
     var homeCanvas: some View {
         let live = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && !$0.isOwnerTask }
-        let waiting = live.filter { $0.status == "needs" }.sorted { $0.updated > $1.updated }
+        let waiting = live.filter { $0.countsAsWaiting }.sorted { $0.updated > $1.updated }
         let working = live.filter { CalmRailModel.activeAgentStatuses.contains($0.status) }.sorted { $0.updated > $1.updated }
-        let shownWorking = showAllActive ? working : Array(working.prefix(8))
-        let owner = s.openOwnerTasks
         let dateFmt: String = { let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f.string(from: Date()) }()
         return centeredCanvas {
             HStack(alignment: .firstTextBaseline) {
@@ -28,59 +26,8 @@ extension CalmRailV5RootView {
                         ForEach(Array(waiting.enumerated()), id: \.element.id) { idx, t in
                             if idx > 0 { Hair() }
                             let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
-                            zeroSubtitleRow(dot: m.isAlert ? Ink.alert : Ink.honey, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTask(t.id) }
+                            zeroSubtitleRow(dot: m.isAlert ? Ink.alert : Ink.honey, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTaskOrWaitingSubagent(t) }
                         }
-                    }
-                }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Active tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                    Spacer()
-                    Text("\(working.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                }
-                Card {
-                    if shownWorking.isEmpty {
-                        Text("No active agent tasks right now.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                    }
-                    ForEach(Array(shownWorking.enumerated()), id: \.element.id) { idx, t in
-                        if idx > 0 { Hair() }
-                        let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
-                        zeroSubtitleRow(dot: Ink.good, title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert) { openTask(t.id) }
-                    }
-                }
-                if working.count > 8 {
-                    Button(showAllActive ? "Show fewer" : "Show \(working.count - 8) more") { showAllActive.toggle() }
-                        .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Text("Your tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                    Spacer()
-                    if !owner.isEmpty {
-                        Text("\(owner.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                    }
-                    Button(addingOwner ? "Cancel" : "+ Add") { addingOwner.toggle() }
-                        .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                }
-                if addingOwner {
-                    HStack(spacing: 8) {
-                        Field(prompt: "Add a personal task…", text: $ownerDraft) {
-                            let t = ownerDraft.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
-                            ownerDraft = ""; addingOwner = false; s.addOwnerTask(t)
-                        }
-                        Button("Add task") {
-                            let t = ownerDraft.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }
-                            ownerDraft = ""; addingOwner = false; s.addOwnerTask(t)
-                        }.buttonStyle(Pill(primary: true)).disabled(ownerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-                Card {
-                    if owner.isEmpty { Text("No open tasks.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
-                    ForEach(Array(owner.prefix(8).enumerated()), id: \.element.id) { idx, ot in
-                        if idx > 0 { Hair() }
-                        zeroSubtitleRow(dot: Ink.strong, title: CalmRailModel.cleanTitle(ot.title), right: CalmRailModel.projectLabel(for: ot.project, projects: s.projects)) { openTask(ot.id) }
                     }
                 }
             }

@@ -949,7 +949,12 @@ struct MessageView: View, Equatable {
                                 }.font(inter(13, .semibold)).foregroundStyle(e.who == "done" ? Ink.good : Ink.muted).lineLimit(1).contentShape(Rectangle())
                             }.buttonStyle(HandPlain())
                         } else if e.who == "done" { Text("Done").font(inter(13, .semibold)).foregroundStyle(Ink.good) }
-                        else if e.who == "needs you" { Text("Waiting for your input").font(inter(13, .semibold)).foregroundStyle(Ink.honey) }
+                        else if e.who == "needs you" {
+                            let nk = e.needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            let label = hiveNeedsKindLabel(nk)
+                            let color: Color = nk == "error" ? Ink.alert : ((nk == "parent" || nk == "harness") ? Ink.muted : Ink.honey)
+                            Text(label).font(inter(13, .semibold)).foregroundStyle(color)
+                        }
                         if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }

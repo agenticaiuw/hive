@@ -250,9 +250,11 @@ struct CalmRailRightPanel: View {
     @State private var expandedFolders: Set<String> = []
     @State private var initializedTreeSlug = ""
 
+    private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
 
     private var subagentsTabLabel: String {
+        if !ownerWaitingSubs.isEmpty { return "Waiting (\(ownerWaitingSubs.count))" }
         if !activeSubs.isEmpty { return "Subagents (\(activeSubs.count))" }
         if !sortedSubs.isEmpty { return "Subagents (\(sortedSubs.count))" }
         return "Subagents"
@@ -374,8 +376,10 @@ struct CalmRailRightPanel: View {
     @ViewBuilder private var subagentsBody: some View {
         if let rawSub = s.inspectedSubagent {
             let sub = sortedSubs.first(where: { $0.id == rawSub.id }) ?? rawSub
-            let isErr = sub.status == "error" || sub.status == "failed"
-            let isWait = !isErr && sub.status == "needs"
+            let isErr = sub.isError
+            let isOwnerWait = sub.isOwnerWaiting
+            let isParentWait = sub.isParentWaiting
+            let isHarnessPause = sub.isHarnessPaused
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
@@ -386,8 +390,10 @@ struct CalmRailRightPanel: View {
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
                     if sub.isWorking { Spinner() }
-                    if isErr { Tag(text: "Error", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
-                    else if isWait { Tag(text: "Waiting", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
+                    if isErr { Tag(text: "Stopped with error", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
+                    else if isOwnerWait { Tag(text: "Waiting for your input", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
+                    else if isParentWait { Tag(text: "Waiting on parent agent", color: Ink.muted, fill: Ink.hover).fixedSize() }
+                    else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     Button { s.refreshInspectedSubagent() } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 11))
@@ -445,15 +451,23 @@ struct CalmRailRightPanel: View {
     }
 
     private func rightPanelSubagentRow(_ sub: SubagentItem) -> some View {
-        let isErr = sub.status == "error" || sub.status == "failed"
-        let isWait = !isErr && sub.status == "needs"
-        let rightText = isErr ? "Error" : (isWait ? "Waiting" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))
+        let isErr = sub.isError
+        let isOwnerWait = sub.isOwnerWaiting
+        let isParentWait = sub.isParentWaiting
+        let isHarnessPause = sub.isHarnessPaused
+        let rightText = isErr ? "Stopped with error"
+            : (isOwnerWait ? "Waiting for your input"
+               : (isParentWait ? "Waiting on parent agent"
+                  : (isHarnessPause ? "Paused by check"
+                     : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
+        let dotColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.strong))
+        let textColor: Color = isErr ? Ink.alert : ((isOwnerWait || sub.isWorking) ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint))
         return Button {
             s.openSubagentHistory(sub, parentTaskId: sessionItem?.id)
         } label: {
             HStack(spacing: 8) {
                 if sub.isWorking { Spinner() }
-                else { Circle().fill(isErr ? Ink.alert : (isWait ? Ink.honey : Ink.strong)).frame(width: 6, height: 6) }
+                else { Circle().fill(dotColor).frame(width: 6, height: 6) }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sub.name.isEmpty ? "Subagent" : sub.name)
                         .font(Ink.bodyFont(.medium))
@@ -468,7 +482,7 @@ struct CalmRailRightPanel: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 Text(rightText)
                     .font(Ink.metaFont(.medium).monospacedDigit())
-                    .foregroundStyle(isErr ? Ink.alert : (isWait || sub.isWorking ? Ink.honey : Ink.faint))
+                    .foregroundStyle(textColor)
                     .fixedSize()
                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
             }

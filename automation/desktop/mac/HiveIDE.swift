@@ -3,6 +3,7 @@ import Darwin
 import EventKit
 import Foundation
 import SwiftUI
+import UserNotifications
 // MARK: - EventKit Helper (`HiveIDE apple <json>`)
 
 // Picks an explicit calendar, or a dedicated "Hive" calendar (creating it once) so Hive never dumps blocks into specialized calendars like "Exam".
@@ -122,7 +123,7 @@ struct ContentView: View {
     var body: some View {
         CalmRailV5RootView(s: s)
             .frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-        .disabled(s.searching || s.pendingRetire != nil || s.pendingRename != nil || s.pendingTtsDownload != nil)
+        .disabled(s.searching || s.pendingRetire != nil || s.pendingArchiveProject != nil || s.pendingRename != nil || s.pendingTtsDownload != nil)
         .overlay {
             if s.searching {
                 Color.black.opacity(0.45).onTapGesture { s.searching = false }
@@ -154,6 +155,27 @@ struct ContentView: View {
                                 s.retireTask(req.id, title: req.title, confirm: false)
                             } label: {
                                 Text("Retire session").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.alert)
+                                    .padding(.horizontal, 14).frame(height: 32)
+                                    .background(Ink.alertBg, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Ink.alertLine))
+                            }.buttonStyle(HandPlain()).handCursor()
+                        }
+                    }
+                    .padding(20).frame(width: 400).background(Ink.card)
+                }
+            } else if let req = s.pendingArchiveProject {
+                ModalBackdrop(onDismiss: { s.pendingArchiveProject = nil }) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Archive project?").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                        Text("Hides “\(req.title)” from the sidebar and archives its project tasks in Hive. Files on disk are not touched.")
+                            .font(Ink.bodyFont).foregroundStyle(Ink.muted).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Spacer()
+                            Button("Cancel") { s.pendingArchiveProject = nil }.buttonStyle(Pill())
+                            Button {
+                                s.archiveProject(slug: req.slug, title: req.title, hasTasks: req.hasTasks, confirm: false)
+                            } label: {
+                                Text("Archive project").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.alert)
                                     .padding(.horizontal, 14).frame(height: 32)
                                     .background(Ink.alertBg, in: Capsule())
                                     .overlay(Capsule().strokeBorder(Ink.alertLine))
@@ -439,7 +461,7 @@ private final class MainWindowKeeper: NSObject, NSWindowDelegate {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private var daemon: Process?
     private let windowKeeper = MainWindowKeeper()
     weak var keptMainWindow: NSWindow?
@@ -592,6 +614,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HiveInstance.registerSafariExtension(); IdeStore.shared.refreshTtsStatus()
             MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.recoverPendingOnLaunch(); MacWakeWordListener.shared.startIfEnabled()
         }
+        if Bundle.main.bundleIdentifier != nil {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
             if ev.keyCode == 53 && ev.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
                 if IdeStore.shared.ttsSpeaking && !VoiceEngine.shared.isActive {
@@ -624,6 +651,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     func applicationWillTerminate(_ notification: Notification) { IdeStore.shared.flushAllDraftsSynchronously(); IdeStore.shared.applyStagedUpdateOnQuitIfPending(); VoiceEngine.shared.shutdown() }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
+        let info = response.notification.request.content.userInfo
+        let tid = (info["task_id"] as? NSNumber)?.intValue ?? (info["task_id"] as? Int) ?? 0
+        let subId = (info["subagent_id"] as? String) ?? ""
+        showDesktopWindow()
+        Task { @MainActor in
+            IdeStore.shared.openFromNotification(taskId: tid, subagentId: subId)
+        }
+        completionHandler()
+    }
 }
 
 @main
