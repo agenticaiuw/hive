@@ -288,7 +288,7 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
     const body = openSubTranscript?.loading
       ? '<div class="v5-rp-empty">Loading subagent transcript…</div>'
       : (openSubTranscript?.html || '<div class="v5-rp-empty">No recorded messages for this subagent yet.</div>');
-    return `<div class="v5-rp-subhead"><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-sub-back="1">← Subagents</button><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${st ? `<span class="v5-meta">${esc(st)}</span>` : ''}</div><button type="button" class="v5-qbtn" data-v5-sub-refresh="1">Refresh</button></div>${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${subActionsHtml}`;
+    return `<div class="v5-rp-subhead v5-rp-subhead-detail"><div class="v5-rp-subnav"><button type="button" class="v5-qbtn" data-v5-sub-back="1">← Subagents</button><button type="button" class="v5-qbtn" data-v5-sub-refresh="1">Refresh</button></div><div class="v5-rp-submeta"><span class="v5-rp-stitle" title="${esc(cleanLabel(name))}">${esc(cleanLabel(name))}</span>${st ? `<span class="v5-meta">${esc(st)}</span>` : ''}</div></div>${pauseSummaryHtml}<div class="v5-rp-scroll"><div class="v5-rp-pad v5-logs-wrap">${body}</div></div>${subActionsHtml}`;
   }
   if (!subagents.length) return '<div class="v5-rp-scroll"><div class="v5-rp-empty">No subagents for this session yet.</div></div>';
   const isPausedSub = s => Boolean(s && (s.status === 'needs' || isSubError(s)) && Number(s.task_id) > 0);
@@ -313,9 +313,9 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
     const tip = [s.name || 'Subagent', s.activity || s.summary || s.prompt || ''].filter(Boolean).join(' — ');
     if (isPausedSub(s)) {
       const subTid = Number(s.task_id);
-      return `<div class="v5-srow v5-sub-row" title="${esc(tip)}"><button type="button" class="v5-sub-main" data-v5-sub-id="${esc(s.id)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span>${stHtml}</button><div class="v5-acts v5-sub-inline-acts" style="flex:none;flex-wrap:nowrap"><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-retry="${subTid}">Resume</button><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-dismiss="${subTid}">Dismiss</button></div></div>`;
+      return `<div class="v5-srow v5-sub-row" title="${esc(tip)}"><button type="button" class="v5-sub-main" data-v5-sub-id="${esc(s.id)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span>${stHtml}</button><div class="v5-acts v5-sub-inline-acts" style="flex:none"><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-retry="${subTid}">Resume</button><button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-sub-dismiss="${subTid}">Dismiss</button></div></div>`;
     }
-    return `<button type="button" class="v5-srow" data-v5-sub-id="${esc(s.id)}" title="${esc(tip)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${meta ? `<span class="v5-meta">${esc(meta)}</span>` : ''}${stHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
+    return `<button type="button" class="v5-srow" data-v5-sub-id="${esc(s.id)}" title="${esc(tip)}">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-acts v5-sub-row-meta" style="flex:0 1 auto;min-width:0;flex-wrap:nowrap">${meta ? `<span class="v5-meta v5-trunc">${esc(meta)}</span>` : ''}${stHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
   }).join('');
   return `${bulkBar}<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
@@ -354,7 +354,7 @@ function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = fal
         const langCls = data.language ? ` class="language-${esc(data.language)}"` : '';
         body = `<div class="v5-rp-pad"><pre class="fv-code"><code${langCls}>${esc(data.content || '')}</code></pre></div>`;
       } else if (data.kind === 'image' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:100%;max-height:480px;object-fit:contain;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
+        body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
       } else if (data.kind === 'pdf') {
         body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
       } else if (data.kind === 'html') {
@@ -366,7 +366,7 @@ function renderFilesPane({ fileState = {}, projectFiles = [], filesLoading = fal
       }
     }
     const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw')));
-    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px"><div class="v5-acts" style="min-width:0;flex:1;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div><div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
+    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div><div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
   const sorted = sortProjectFiles(projectFiles);
   const q = String(fileFilter || '').trim().toLowerCase();
@@ -436,7 +436,7 @@ function renderBrowserPane({ browserState = {}, esc }) {
         || (machine.image_base64 ? `data:image/png;base64,${machine.image_base64}` : '')
         || (machine.framebuffer_base64 ? `data:image/png;base64,${machine.framebuffer_base64}` : '');
       const layoutTxt = String(machine.layout_text || machine.layout || machine.dom_text || machine.text || '').trim();
-      viewHtml = `<div class="v5-rp-scroll"><div class="v5-rp-pad v5-col" style="gap:12px">${imgSrc ? `<button type="button" class="ev-shot" data-v5-machine-img="${esc(imgSrc)}" style="width:100%"><img src="${esc(imgSrc)}" alt="Machine Browser framebuffer" style="width:100%;display:block;background:var(--bg)"><span>Framebuffer preview</span></button>` : ''}${layoutTxt ? `<pre class="fv-code v5-br-layout"><code>${esc(layoutTxt)}</code></pre>` : (!imgSrc ? '<div class="v5-muted">No framebuffer or layout output returned.</div>' : '')}</div></div>`;
+      viewHtml = `<div class="v5-rp-scroll"><div class="v5-rp-pad v5-col" style="gap:12px">${imgSrc ? `<button type="button" class="ev-shot" data-v5-machine-img="${esc(imgSrc)}" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(imgSrc)}" alt="Machine Browser framebuffer" style="width:auto;height:auto;max-width:100%;display:block;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>Framebuffer preview</span></button>` : ''}${layoutTxt ? `<pre class="fv-code v5-br-layout"><code>${esc(layoutTxt)}</code></pre>` : (!imgSrc ? '<div class="v5-muted">No framebuffer or layout output returned.</div>' : '')}</div></div>`;
     } else {
       viewHtml = '<div class="v5-rp-empty">Rendering in Machine Browser…</div>';
     }

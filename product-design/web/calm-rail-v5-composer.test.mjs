@@ -1,0 +1,426 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  renderCalmRailShellHtml,
+  createCalmRailV5Controller,
+  deriveProjects,
+} from './calm-rail-v5.js';
+import { renderRightPanelHtml } from './calm-rail-v5-right-panel.js';
+import {
+  renderInlineComposerHtml,
+  readInlineComposerText,
+  hasInlineComposerContent,
+  handleInlineComposerKeydown,
+  syncComposerDockChips,
+  clearLiveComposer,
+} from './composer-inline.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../..');
+const readRepo = rel => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+test('#3936 All v5 composers render inline contenteditable pills inside the textbox (no separate strip)', () => {
+  const now = 1_767_500_000_000;
+  const tasks = [
+    { id: 101, agent_id: 10, project: 'hive', title: 'Inline chips task', session_title: 'Hive', status: 'working', mode: 'direct', agent_role: 'worker', updated: now - 1000 },
+  ];
+  const st = { now, projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 101 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const projects = deriveProjects(st);
+  const atts = [
+    { name: 'shot-a.png', isImage: true, preview: 'blob:1' },
+    { name: 'notes.pdf', isImage: false, preview: null },
+    { name: 'shot-b.jpg', isImage: true, preview: 'blob:2' },
+  ];
+  const fus = [{ id: 101, title: 'Inline chips task' }];
+  const qs = ['Quoted snippet from agent'];
+  const els = [{ chip: '<button#save>', selector: '#save', url: 'https://example.com', text: 'Save' }];
+
+  // Home composer
+  const homeHtml = renderCalmRailShellHtml({
+    state: st, ui: { route: 'home' }, projects, views: [], market: [],
+    homeAttachments: atts, homeDraft: 'check this', esc,
+  });
+  assert.ok(!homeHtml.includes('class="v5-comp-chips"'), 'Home composer must NOT render a separate .v5-comp-chips strip');
+  assert.match(homeHtml, /id="v5-compose-inp"[^>]*contenteditable="true"[^>]*data-empty="0"/);
+  assert.ok(homeHtml.includes('Image 1') && homeHtml.includes('Image 2') && homeHtml.includes('notes.pdf'));
+  assert.ok(homeHtml.includes('data-v5-att-preview="0"') && homeHtml.includes('data-v5-att-rm="0"'));
+
+  // Lead / project start composer
+  const leadHtml = renderCalmRailShellHtml({
+    state: st, ui: { route: 'project', projectSlug: '' }, projects, views: [], market: [],
+    leadAttachments: atts.slice(0, 1), leadDraft: '', esc,
+  });
+  assert.ok(!leadHtml.includes('class="v5-comp-chips"'), 'Lead composer must NOT render a separate .v5-comp-chips strip');
+  assert.match(leadHtml, /id="v5-lead-start-inp"[^>]*contenteditable="true"[^>]*data-empty="0"/);
+  assert.ok(leadHtml.includes('contenteditable="false"') && leadHtml.includes('Image 1'));
+
+  // Session composer with all 5 chip types inline
+  const sessHtml = renderCalmRailShellHtml({
+    state: st, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks' }, projects, views: [], market: [],
+    sessAttachments: atts, sessFollowUps: fus, sessQuotes: qs, sessElements: els, sessDraft: 'look here', esc,
+  });
+  assert.ok(!sessHtml.includes('class="v5-comp-chips"'), 'Session composer must NOT render a separate .v5-comp-chips strip');
+  const edStart = sessHtml.indexOf('id="v5-session-inp"');
+  const edEnd = sessHtml.indexOf('</div>', sessHtml.lastIndexOf('data-v5-chip-kind'));
+  assert.ok(edStart > 0 && edEnd > edStart);
+  const edBlock = sessHtml.slice(edStart, edEnd + 6);
+  for (const needle of ['Image 1', 'Image 2', 'notes.pdf', 'Follow up: Inline chips task', 'Quoted snippet', '&lt;button#save&gt;', 'contenteditable="false"', 'look here']) {
+    assert.ok(edBlock.includes(needle), `Session inline editor must contain ${needle}`);
+  }
+
+  // Task detail overlay composer (active) while background stays non-ID
+  const ovHtml = renderCalmRailShellHtml({
+    state: st, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 101 }, projects, views: [], market: [],
+    overlayAttachments: atts.slice(0, 1), overlayFollowUps: fus, overlayQuotes: qs, overlayElements: els, overlayDraft: 'reply text', esc,
+  });
+  const ovSlice = ovHtml.slice(ovHtml.indexOf('id="v5-task-overlay"'));
+  assert.ok(!ovSlice.includes('class="v5-comp-chips"'), 'Overlay composer must NOT render a separate .v5-comp-chips strip');
+  assert.match(ovSlice, /id="v5-session-inp"[^>]*contenteditable="true"/);
+  assert.ok(ovSlice.includes('Image 1') && ovSlice.includes('reply text'));
+
+  // Empty composer shows data-empty="1" for placeholder CSS
+  const emptyHtml = renderInlineComposerHtml({
+    formId: 'f', inputId: 'i', target: 'session', placeholder: 'Message this agent…',
+    draft: '', atts: [], fus: [], qs: [], els: [], cleanLabel: s => s, esc,
+  });
+  assert.match(emptyHtml, /data-placeholder="Message this agent…"/);
+  assert.match(emptyHtml, /data-empty="1"/);
+});
+
+test('#3936 readInlineComposerText excludes chip labels/× text and preserves typed text & newlines', () => {
+  const mkText = v => ({ nodeType: 3, nodeValue: v, textContent: v });
+  const mkEl = (tag, attrs = {}, kids = [], cls = []) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    isContentEditable: attrs.contenteditable === 'true',
+    dataset: attrs.dataset || {},
+    classList: { contains: c => cls.includes(c) },
+    childNodes: kids,
+    getAttribute: k => attrs[k] ?? null,
+    hasAttribute: k => Object.prototype.hasOwnProperty.call(attrs, k),
+    querySelector: () => null,
+    querySelectorAll: sel => (sel === '[data-v5-chip-kind]' ? kids.filter(k => k.dataset?.v5ChipKind) : []),
+  });
+  const imgChip = mkEl('span', { contenteditable: 'false', 'data-v5-chip-kind': 'att', dataset: { v5ChipKind: 'att', v5ChipIdx: '0' } }, [
+    mkEl('button', {}, [mkText('Image 1')]),
+    mkEl('button', {}, [mkText('×')]),
+  ], ['attachment', 'attachment-img', 'v5-inline-chip']);
+  const qChip = mkEl('span', { contenteditable: 'false', 'data-v5-chip-kind': 'q', dataset: { v5ChipKind: 'q', v5ChipIdx: '0' } }, [
+    mkEl('span', {}, [mkText('“Old quote”')]),
+    mkEl('button', {}, [mkText('×')]),
+  ], ['v5-fu-chip', 'v5-q-chip', 'v5-inline-chip']);
+  const editor = mkEl('div', { contenteditable: 'true' }, [
+    mkText('Before '),
+    imgChip,
+    mkText(' middle '),
+    qChip,
+    mkEl('br'),
+    mkText('after'),
+  ], ['v5-comp-editor']);
+
+  const txt = readInlineComposerText(editor);
+  assert.equal(txt, 'Before  middle \nafter');
+  assert.ok(!txt.includes('Image 1') && !txt.includes('Old quote') && !txt.includes('×'));
+  assert.equal(hasInlineComposerContent(editor), true);
+
+  // Chip-only editor counts as having content (so placeholder stays hidden)
+  const chipOnly = mkEl('div', { contenteditable: 'true' }, [imgChip], ['v5-comp-editor']);
+  assert.equal(readInlineComposerText(chipOnly), '');
+  assert.equal(hasInlineComposerContent(chipOnly), true);
+});
+
+test('#3936 handleInlineComposerKeydown: Enter submits, Shift+Enter newline, IME ignored, Backspace removes adjacent chip', () => {
+  let submitted = 0;
+  const form = { requestSubmit() { submitted += 1; } };
+  const mkEditor = (kids = []) => {
+    const ed = {
+      classList: { contains: c => c === 'v5-comp-editor' },
+      closest: sel => (sel === 'form' ? form : null),
+      childNodes: kids,
+      contains: n => n === ed || kids.includes(n),
+      querySelectorAll: () => kids.filter(k => k.dataset?.v5ChipKind),
+      setAttribute() {},
+    };
+    return ed;
+  };
+  const ed = mkEditor([]);
+
+  // Enter submits
+  let prevented = false;
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', shiftKey: false, isComposing: false, target: ed, preventDefault() { prevented = true; } }), true);
+  assert.equal(prevented, true);
+  assert.equal(submitted, 1);
+
+  // Shift+Enter does NOT submit
+  prevented = false;
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', shiftKey: true, isComposing: false, target: ed, preventDefault() { prevented = true; } }), false);
+  assert.equal(prevented, false);
+  assert.equal(submitted, 1);
+
+  // CJK IME composition Enter must NOT submit
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', isComposing: true, target: ed, preventDefault() { prevented = true; } }), false);
+  assert.equal(handleInlineComposerKeydown({ key: 'Enter', keyCode: 229, target: ed, preventDefault() { prevented = true; } }), false);
+  assert.equal(submitted, 1);
+
+  // Backspace right after an inline image chip removes it & renumbers remaining image chip
+  let removedInfo = null;
+  const attrs1 = { 'data-v5-chip-kind': 'att', 'data-v5-chip-idx': '0', 'data-v5-chip-key': 'att:0' };
+  const attrs2 = { 'data-v5-chip-kind': 'att', 'data-v5-chip-idx': '1', 'data-v5-chip-key': 'att:1' };
+  const openBtn2 = { textContent: 'Image 2', setAttribute() {} };
+  const rmBtn2 = { setAttribute() {} };
+  const chip1 = {
+    nodeType: 1, tagName: 'SPAN', dataset: { v5ChipKind: 'att', v5ChipIdx: '0', v5ChipKey: 'att:0' },
+    classList: { contains: c => c === 'v5-inline-chip' },
+    getAttribute: k => attrs1[k] ?? null, hasAttribute: k => k in attrs1, setAttribute: (k, v) => { attrs1[k] = v; },
+    querySelector: sel => (sel.includes('att-rm') ? { dataset: { v5AttTarget: 'session' }, setAttribute() {} } : null),
+    remove() { const i = kids.indexOf(chip1); if (i >= 0) kids.splice(i, 1); },
+  };
+  const chip2 = {
+    nodeType: 1, tagName: 'SPAN', dataset: { v5ChipKind: 'att', v5ChipIdx: '1', v5ChipKey: 'att:1' },
+    classList: { contains: c => c === 'v5-inline-chip' },
+    getAttribute: k => attrs2[k] ?? null, hasAttribute: k => k in attrs2, setAttribute: (k, v) => { attrs2[k] = v; },
+    querySelector: sel => (sel === '.att-open' ? openBtn2 : (sel.includes('att-rm') ? rmBtn2 : null)),
+    remove() {},
+  };
+  const kids = [chip1, chip2];
+  const edWithChips = mkEditor(kids);
+  const origSel = globalThis.getSelection;
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => ({ startContainer: edWithChips, startOffset: 1, collapsed: true }) });
+  try {
+    prevented = false;
+    const handled = handleInlineComposerKeydown(
+      { key: 'Backspace', target: edWithChips, preventDefault() { prevented = true; } },
+      { onRemoveChip: info => { removedInfo = info; } },
+    );
+    assert.equal(handled, true);
+    assert.equal(prevented, true);
+    assert.deepEqual(removedInfo, { kind: 'att', idx: 0, target: 'session' });
+    assert.equal(kids.length, 1);
+    assert.equal(openBtn2.textContent, 'Image 1', 'Remaining image chip must renumber to Image 1');
+    assert.equal(chip2.dataset.v5ChipIdx, '0', 'Remaining image chip index must shift to 0');
+  } finally {
+    globalThis.getSelection = origSel;
+  }
+});
+
+test('#3937 syncComposerDockChips updates patchCache so post-send patching never skips clearing stuck images', () => {
+  const mkChip = label => ({
+    dataset: { v5ChipKey: 'att:0', v5ChipKind: 'att' },
+    innerHTML: label,
+    outerHTML: `<span data-v5-chip-key="att:0">${label}</span>`,
+    className: 'attachment attachment-img v5-inline-chip',
+    getAttribute: k => (k === 'data-v5-chip-key' ? 'att:0' : null),
+    setAttribute() {},
+    remove() { this._removed = true; },
+    cloneNode() { return { ...this }; },
+  });
+  const curEd = {
+    ownerDocument: null,
+    childNodes: [],
+    lastChild: null,
+    querySelectorAll: () => [],
+    appendChild(n) { this.childNodes.push(n); },
+    setAttribute() {},
+  };
+  const nxtChip = mkChip('Image 1');
+  const nxtEd = {
+    querySelectorAll: () => [nxtChip],
+  };
+  const curDock = {
+    innerHTML: '<form><div class="v5-comp-editor"></div></form>',
+    outerHTML: '<div class="v5-composer-dock"><form><div class="v5-comp-editor"></div></form></div>',
+    querySelector: sel => (sel === '.v5-comp-editor' ? curEd : null),
+  };
+  const nxtDock = {
+    innerHTML: '<form><div class="v5-comp-editor"><span data-v5-chip-key="att:0">Image 1</span></div></form>',
+    outerHTML: '<div class="v5-composer-dock"><form><div class="v5-comp-editor"><span data-v5-chip-key="att:0">Image 1</span></div></form></div>',
+    querySelector: sel => (sel === '.v5-comp-editor' ? nxtEd : null),
+  };
+  const patchCache = new Map([
+    ['ov-comp', curDock.innerHTML],
+    ['bg-dock', curDock.outerHTML],
+  ]);
+
+  syncComposerDockChips(curDock, nxtDock, patchCache, 'ov-comp', false);
+  assert.equal(patchCache.get('ov-comp'), nxtDock.innerHTML, 'syncComposerDockChips MUST update patchCache for ov-comp');
+  assert.equal(curEd.childNodes.length, 1, 'new inline chip must be appended into live editor');
+
+  // When sending clears the chip, post-send empty HTML differs from updated patchCache!
+  assert.notEqual(patchCache.get('ov-comp'), curDock.innerHTML, 'post-send empty HTML must differ from cached with-chip HTML');
+
+  syncComposerDockChips(curDock, nxtDock, patchCache, 'bg-dock', true);
+  assert.equal(patchCache.get('bg-dock'), nxtDock.outerHTML, 'syncComposerDockChips MUST update patchCache for outerHTML bg-dock');
+
+  // clearLiveComposer clears editor innerHTML, sets data-empty="1", removes chips, and clears file picker value
+  let emptyAttr = '0';
+  const liveEd = { innerHTML: '<span>Image 1</span> hi', setAttribute: (k, v) => { if (k === 'data-empty') emptyAttr = v; }, querySelectorAll: () => [], childNodes: [], isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null) };
+  const strayChip = { removed: false, remove() { this.removed = true; } };
+  const picker = { value: 'C:\\fakepath\\photo.png' };
+  clearLiveComposer({
+    querySelectorAll: sel => (sel === '.v5-comp-editor' ? [liveEd] : (sel.includes('v5-chip') ? [strayChip] : [])),
+    querySelector: sel => (sel === '.v5-comp-editor' ? liveEd : null),
+  }, picker);
+  assert.equal(liveEd.innerHTML, '');
+  assert.equal(emptyAttr, '1');
+  assert.equal(strayChip.removed, true);
+  assert.equal(picker.value, '');
+});
+
+test('#3937 Controller submit synchronously clears live composer DOM, chips, and file picker', async () => {
+  let htmlNow = '';
+  const rootListeners = new Map();
+  let filePickerCleared = false;
+  const fakePicker = {
+    id: 'v5-file-picker', type: 'file', multiple: true, tabIndex: -1, isConnected: true, style: {},
+    _val: 'photo.png',
+    get value() { return this._val; },
+    set value(v) { this._val = v; if (v === '') filePickerCleared = true; },
+    setAttribute() {}, addEventListener() {},
+  };
+  const fakeRoot = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (rootListeners.get(t) || rootListeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = {
+    body: { classList: { add() {}, remove() {} }, append() {} },
+    activeElement: null,
+    getElementById: id => (id === 'v5-root' ? fakeRoot : (id === 'v5-file-picker' ? fakePicker : null)),
+    addEventListener() {}, querySelector: () => null,
+  };
+  globalThis.history = { replaceState() {} };
+  globalThis.location = { hash: '' };
+  try {
+    const now = 1_767_500_000_000;
+    const tasks = [{ id: 701, agent_id: 70, project: 'hive', title: 'Chip test', status: 'working', mode: 'direct', agent_role: 'worker', updated: now - 100 }];
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const st = { now, projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 70, lead_task_id: 701 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+    let sentPayload = null;
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body) => {
+        if (url === '/api/files?name=shot.png' || url.startsWith('/api/files?')) return { path: '/var/lib/hive/files/1-shot.png' };
+        if (url.endsWith('/message')) { sentPayload = body; return { ok: true }; }
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+
+    ctl.openProject('hive');
+    // Attach an image via paste event
+    const fakeFile = { name: 'shot.png', size: 1200, type: 'image/png' };
+    for (const fn of rootListeners.get('paste') || []) {
+      fn({ preventDefault() {}, clipboardData: { files: [fakeFile], items: [] } });
+    }
+    assert.ok(htmlNow.includes('Image 1'), 'pasted image must render inline inside composer');
+
+    // Submit using a mock live editor node with an image chip inside
+    let clearedInner = false, emptyVal = '0';
+    const liveEditor = {
+      isContentEditable: true,
+      getAttribute: k => (k === 'contenteditable' ? 'true' : null),
+      setAttribute: (k, v) => { if (k === 'data-empty') emptyVal = v; },
+      _html: '<span>Image 1</span>explain',
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = v; if (v === '') clearedInner = true; },
+      childNodes: [{ nodeType: 3, nodeValue: 'explain' }],
+      querySelectorAll: () => [],
+    };
+    const fakeForm = {
+      id: 'v5-session-composer',
+      querySelector: sel => (sel === '.v5-comp-editor' ? liveEditor : null),
+      querySelectorAll: sel => (sel === '.v5-comp-editor' ? [liveEditor] : []),
+    };
+    // Simulate upload response path
+    const origFR = globalThis.FileReader;
+    globalThis.FileReader = class {
+      readAsDataURL() { this.result = 'data:image/png;base64,AA=='; this.onload?.(); }
+    };
+    try {
+      for (const fn of rootListeners.get('submit') || []) {
+        await fn({ preventDefault() {}, target: fakeForm });
+      }
+    } finally {
+      globalThis.FileReader = origFR;
+    }
+    assert.equal(clearedInner, true, 'submit must synchronously clear live editor innerHTML');
+    assert.equal(emptyVal, '1', 'submit must reset data-empty="1" on live editor');
+    assert.equal(filePickerCleared, true, 'submit must clear #v5-file-picker value');
+    assert.ok(!htmlNow.includes('Image 1'), 're-rendered HTML after submit must contain NO stuck Image 1 chip');
+    assert.ok(sentPayload?.text?.includes('explain') && sentPayload?.text?.includes('/var/lib/hive/files/1-shot.png'));
+  } finally {
+    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
+  }
+});
+
+test('#3938 Send button uses vivid Hive cobalt blue on Web and cobalt-tinted resting state on Mac', () => {
+  const v5Css = readRepo('product-design/web/calm-rail-v5.css');
+  const sendMatch = v5Css.match(/\.v5-send\s*\{([^}]+)\}/);
+  assert.ok(sendMatch, '.v5-send rule must exist in calm-rail-v5.css');
+  assert.ok(sendMatch[1].includes('background:var(--honey)'), '.v5-send must use solid Hive cobalt (--honey) background at rest');
+  assert.ok(sendMatch[1].includes('border:1px solid var(--honey)'), '.v5-send must use cobalt border');
+  assert.ok(sendMatch[1].includes('color:var(--ink)'), '.v5-send must use high-contrast --ink icon color');
+  assert.ok(!sendMatch[1].includes('--surface-2'), '.v5-send must NOT revert to muted gray --surface-2');
+  assert.match(v5Css, /\.v5-send:hover\s*\{[^}]*background:var\(--honey-hover\)/);
+  assert.match(v5Css, /\.v5-send:active\s*\{/);
+
+  for (const macPath of ['automation/desktop/mac/Composer.swift', 'automation/desktop/mac/CalmRailPages.swift']) {
+    const src = readRepo(macPath);
+    assert.ok(src.includes('Ink.honey.opacity(0.28)'), `${macPath} must give blank send button a clear cobalt-tinted circle`);
+    assert.ok(src.includes('foregroundStyle(blank ? Ink.honey : Ink.onHoney)'), `${macPath} must use Ink.honey arrow when blank and Ink.onHoney when ready`);
+    assert.ok(!src.includes('if overrideText == nil { editorRef.view?.clearLiveText() }'), `${macPath} must clear live editor unconditionally on send`);
+    assert.ok(src.includes('pendingAttachments.removeAll()'), `${macPath} must clear pendingAttachments on send`);
+  }
+});
+
+test('#3939 All image containers preserve aspect ratio without vertical stretching', () => {
+  const appCss = readRepo('product-design/web/app.css');
+  const v5Css = readRepo('product-design/web/calm-rail-v5.css');
+  const rpJs = readRepo('product-design/web/calm-rail-v5-right-panel.js');
+
+  assert.match(appCss, /\.md-rich \.ev-shot\s*\{[^}]*align-items:flex-start/);
+  assert.match(appCss, /\.md-rich \.ev-shot img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.match(appCss, /#view > img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.match(appCss, /\.shot, \.owner-shot\s*\{[^}]*display:flex;[^}]*flex-direction:column;[^}]*align-items:flex-start/);
+  assert.match(appCss, /\.shot img, \.owner-shot img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.match(appCss, /#v5-root \.md-rich img, #view \.md-rich img, #v5-root \.v5-logs-wrap img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.match(v5Css, /\.v5-logs-wrap img, \.v5-task-ov-inner img\s*\{[^}]*width:auto;[^}]*height:auto;[^}]*max-width:100%;[^}]*object-fit:contain;[^}]*align-self:flex-start/);
+  assert.ok(!rpJs.includes('data-v5-file-lightbox="1" style="width:100%"'), 'Files image preview button must not force width:100% stretch');
+  assert.ok(!rpJs.includes('data-v5-machine-img="${esc(imgSrc)}" style="width:100%"'), 'Machine Browser preview button must not force width:100% stretch');
+});
+
+test('#3940 Right-panel subagent header & mobile CSS prevent clipping on 375px-430px iOS viewports', () => {
+  const html = renderRightPanelHtml({
+    open: true,
+    tab: 'subagents',
+    openSubId: 'sub-1',
+    subagents: [{ id: 'sub-1', name: 'Mac UI: Sidebar, 4 Filter Tabs, Transfer & Subagent Wake', status: 'needs', human_required: true, task_id: 999 }],
+    openSubTranscript: { loading: false, name: 'Mac UI: Sidebar, 4 Filter Tabs, Transfer & Subagent Wake', html: '<div class="msg"><code>/opt/hive/automation/desktop/mac/very-long-path-file.swift</code></div>' },
+    esc,
+  });
+  const navStart = html.indexOf('class="v5-rp-subnav"');
+  const navEnd = html.indexOf('class="v5-rp-submeta"');
+  assert.ok(navStart > 0 && navEnd > navStart, 'Subagent detail header must split nav row (.v5-rp-subnav) and title row (.v5-rp-submeta)');
+  const navRow = html.slice(navStart, navEnd);
+  assert.ok(navRow.includes('← Subagents') && navRow.includes('Refresh'), 'Both ← Subagents and Refresh buttons must sit cleanly in .v5-rp-subnav');
+  assert.ok(!navRow.includes('Mac UI: Sidebar'), 'Long subagent title must NOT crowd the ← Subagents / Refresh button row');
+  const metaRow = html.slice(navEnd, html.indexOf('</div></div>', navEnd) + 6);
+  assert.ok(metaRow.includes('Mac UI: Sidebar, 4 Filter Tabs, Transfer &amp; Subagent Wake'), 'Subagent title must render cleanly inside .v5-rp-submeta');
+
+  const v5Css = readRepo('product-design/web/calm-rail-v5.css');
+  const mobBlock = v5Css.slice(v5Css.indexOf('@media (max-width:900px) {'));
+  assert.match(mobBlock, /\.v5-rpanel\s*\{[^}]*left:0;[^}]*width:100vw;[^}]*max-width:100vw/);
+  assert.match(v5Css, /\.v5-rp-subhead\s*\{[^}]*min-width:0;[^}]*max-width:100%;[^}]*flex-wrap:wrap/);
+  assert.match(v5Css, /\.v5-rp-subnav\s*\{[^}]*justify-content:space-between/);
+  assert.match(v5Css, /\.v5-rp-submeta \.v5-rp-stitle\s*\{[^}]*white-space:normal;[^}]*overflow-wrap:anywhere/);
+  assert.match(v5Css, /\.v5-sub-row\s*\{[^}]*min-width:0;[^}]*flex-wrap:wrap/);
+  assert.match(v5Css, /\.v5-comp-editor[^{]*\{[^}]*font-size:16px/);
+  assert.match(v5Css, /\.v5-ov-close \.v5-kbd\s*\{\s*display:none/);
+});

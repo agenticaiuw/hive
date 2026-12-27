@@ -252,14 +252,14 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
     assert.ok(!htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('Main project draft'), 'opening task overlay must NOT copy project page draft into task textbox');
     for (const fn of rootListeners.get('input') || []) fn({ target: { id: 'v5-session-inp', value: 'Task 502 reply draft' } });
     await clickAttr({ v5CloseTaskOverlay: 'btn' });
-    assert.ok(htmlNow.includes('value="Main project draft"') && !htmlNow.includes('value="Task 502 reply draft"'), 'closing task overlay must preserve project page draft without leaking task draft');
+    assert.ok(htmlNow.includes('>Main project draft</div>') && !htmlNow.includes('Task 502 reply draft'), 'closing task overlay must preserve project page draft without leaking task draft');
     await clickAttr({ v5Task: '502' });
-    assert.ok(htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('value="Task 502 reply draft"'), 'reopening task overlay must restore its own per-task draft');
+    assert.ok(htmlNow.slice(htmlNow.indexOf('id="v5-task-overlay"')).includes('>Task 502 reply draft</div>'), 'reopening task overlay must restore its own per-task draft');
     for (const fn of rootListeners.get('submit') || []) {
       await fn({ preventDefault() {}, target: { id: 'v5-session-composer', querySelector: () => ({ value: 'Task 502 reply draft' }) } });
     }
     await clickAttr({ v5CloseTaskOverlay: 'btn' });
-    assert.ok(htmlNow.includes('value="Main project draft"'), 'sending from task overlay must NOT clear the main project page draft');
+    assert.ok(htmlNow.includes('>Main project draft</div>'), 'sending from task overlay must NOT clear the main project page draft');
     assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'default Unread filter must isolate only unread done tasks');
     await clickAttr({ v5MarkAllRead: '1', v5MarProj: 'hive', v5MarAgent: '50' });
     const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');

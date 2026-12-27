@@ -2,6 +2,7 @@
 import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT } from './chat.js';
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, matchSubagentRef, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, loadSavedTaskFilter, saveTaskFilter } from './calm-rail-v5-model.js';
 import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderAlwaysOnDetailHtml } from './calm-rail-v5-right-panel.js';
+import { buildComposerChips, renderInlineComposerHtml, readInlineComposerText, syncComposerDockChips, syncInlineEditorEmpty, handleInlineComposerKeydown, insertPlainTextIntoEditor, insertChipIntoEditor, removeChipNodeFromEditor, clearLiveComposer, getComposerFieldValue, isComposerEditorEl, saveEditorCaret, appendFilesToComposerList, uploadSessionFiles, revokeComposerPreviews } from './composer-inline.js';
 export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
 export { renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5-right-panel.js';
 
@@ -104,32 +105,18 @@ export function renderCalmRailShellHtml({
     const meta = ot.estimated_mins ? `<span class="v5-meta">${ot.estimated_mins}m</span>` : '';
     return `<div class="${cls}"><button type="button" class="v5-chk-btn" data-v5-owner-done="${ot.id}" aria-label="Mark complete" title="Mark complete"><span class="v5-chk">${CHECK}</span></button><button type="button" class="v5-owner-main" data-v5-task="${ot.id}" title="${esc(ot.title || 'Task')}"><span class="v5-trunc">${esc(cleanLabel(ot.title || 'Task'))}</span>${meta}</button><button type="button" class="v5-owner-edit-btn" data-v5-owner-edit="${ot.id}" aria-label="Edit task" title="Edit task">Edit</button><span class="v5-chev">${CHEV}</span></div>`;
   };
-  const renderAttChips = (atts, target = 'session') => {
-    let imgIdx = 0;
-    return (atts || []).map((item, idx) => {
-      const tAttr = target !== 'session' ? ` data-v5-att-target="${esc(target)}"` : '';
-      if (item.isImage || item.preview) {
-        imgIdx += 1;
-        return `<span class="attachment attachment-img"><button type="button" class="att-open" data-v5-att-preview="${idx}"${tAttr} title="${esc(item.name || 'Image')} (Click to view)">Image ${imgIdx}</button><button type="button" class="att-x" data-v5-att-rm="${idx}"${tAttr} aria-label="Remove image">×</button></span>`;
-      }
-      return `<span class="attachment"><span>${esc(item.name || 'File')}</span><button type="button" class="att-x" data-v5-att-rm="${idx}"${tAttr} aria-label="Remove file">×</button></span>`;
-    }).join('');
-  };
-  const attachLabel = (target = 'session') => `<label class="v5-att-btn" for="v5-file-picker" data-v5-attach="${esc(target)}" role="button" tabindex="0" aria-label="Attach pictures or files" title="Attach pictures or files">＋</label>`;
   const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, draft = sessDraft, associatedTask = null } = {}) => {
-    const attChips = renderAttChips(atts, 'session');
-    const fuChips = (fus || []).map(fu => `<span class="v5-fu-chip" title="${esc(fu.title)}"><span>Follow up: ${esc(cleanLabel(fu.title))}</span><button type="button" data-v5-fu-rm="${fu.id}" aria-label="Remove follow-up">×</button></span>`).join('');
-    const qChips = (qs || []).map((q, idx) => {
-      const flat = String(q || '').replace(/\s+/g, ' ').trim();
-      const short = flat.length > 34 ? `${flat.slice(0, 18)}…${flat.slice(-13)}` : flat;
-      return `<span class="v5-fu-chip v5-q-chip" title="${esc(q)}"><span>“${esc(short)}”</span><button type="button" data-v5-q-rm="${idx}" aria-label="Remove quote">×</button></span>`;
-    }).join('');
-    const elChips = (els || []).map((el, idx) => `<span class="v5-fu-chip v5-el-chip" title="${esc([el.selector, el.url, el.text].filter(Boolean).join(' — '))}"><span>${esc(el.chip || '<element>')}</span><button type="button" data-v5-el-rm="${idx}" aria-label="Remove element">×</button></span>`).join('');
-    const chipsRow = (fuChips || qChips || elChips || attChips) ? `<div class="v5-comp-chips">${fuChips}${qChips}${elChips}${attChips}</div>` : '';
-    const fId = active ? 'id="v5-session-composer"' : 'data-v5-bg-comp="1"', inId = active ? 'id="v5-session-inp"' : '';
     const ph = associatedTask ? 'Reply about this task…' : 'Message this agent…';
-    const assocAttr = associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '';
-    return `<div class="v5-composer-dock"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in"><form ${fId} class="v5-sess-comp"${assocAttr}>${chipsRow}<div class="v5-comp-row">${attachLabel('session')}<input ${inId} type="text" value="${esc(draft)}" placeholder="${esc(ph)}" aria-label="${esc(ph)}" autocomplete="off"><button type="submit" class="v5-send" data-primary="1" aria-label="Send message">${IC.send}</button></div></form></div></div>`;
+    const formHtml = renderInlineComposerHtml({
+      formId: active ? 'v5-session-composer' : '',
+      formDataAttr: active ? '' : 'data-v5-bg-comp="1"',
+      formClass: 'v5-sess-comp',
+      formExtraAttrs: associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '',
+      inputId: active ? 'v5-session-inp' : '',
+      target: 'session', placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send,
+      draft, atts, fus, qs, els, cleanLabel, esc,
+    });
+    return `<div class="v5-composer-dock"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in">${formHtml}</div></div>`;
   };
   const renderTaskDetailBody = (t, { aprHtml, outHtml, errRecHtml, outText = '' }) => {
     if (!t) return '<div class="v5-card v5-pad"><span class="v5-muted">Task not found.</span></div>';
@@ -161,9 +148,13 @@ export function renderCalmRailShellHtml({
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
 
   const renderStartComposer = ({ slug = '', label = 'General', draft = leadDraft, atts = leadAttachments } = {}) => {
-    const attHtml = renderAttChips(atts, 'lead');
     const ph = isNamedProject(slug) ? `Message ${label} lead agent…` : `Start a new session in ${label}…`;
-    return `<div class="v5-composer-dock"><div class="v5-composer-dock-in"><form id="v5-lead-start-composer" class="v5-sess-comp" data-v5-proj-slug="${esc(slug)}">${attHtml ? `<div class="v5-comp-chips">${attHtml}</div>` : ''}<div class="v5-comp-row">${attachLabel('lead')}<input id="v5-lead-start-inp" type="text" value="${esc(draft)}" placeholder="${esc(ph)}" aria-label="${esc(ph)}" autocomplete="off"><button type="submit" class="v5-send" data-primary="1" aria-label="Send message">${IC.send}</button></div></form></div></div>`;
+    const formHtml = renderInlineComposerHtml({
+      formId: 'v5-lead-start-composer', formClass: 'v5-sess-comp', formExtraAttrs: ` data-v5-proj-slug="${esc(slug)}"`,
+      inputId: 'v5-lead-start-inp', target: 'lead', placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send,
+      draft, atts, cleanLabel, esc,
+    });
+    return `<div class="v5-composer-dock"><div class="v5-composer-dock-in">${formHtml}</div></div>`;
   };
   let main = '', panelSubagents = sortSessionSubagents(agentSubagents);
   if (ui.route === 'home') {
@@ -193,7 +184,12 @@ export function renderCalmRailShellHtml({
     }).join('');
     const moreRevBtn = reviewT.length > reviewCap ? `<button type="button" class="v5-row" data-v5-more-review="1" style="color:var(--muted);font-size:var(--t-meta);font-weight:500">${showAllRev ? 'Show fewer' : `Show all ${reviewT.length}`}</button>` : '';
     const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-mark-all-read="all">Mark all read</button><span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-col" style="gap:0">${reviewRows}${moreRevBtn}</div></section>` : '';
-    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${(() => { const hc = renderAttChips(homeAttachments, "home"); return `<form id="v5-home-composer" class="v5-comp">${hc ? `<div class="v5-comp-chips">${hc}</div>` : ""}<div class="v5-comp-row">${attachLabel("home")}<input id="v5-compose-inp" type="text" value="${esc(homeDraft)}" placeholder="Ask or delegate anything…" aria-label="Ask or delegate anything" autocomplete="off"><button type="submit" class="v5-send" aria-label="Send request">${IC.send}</button></div></form>`; })()}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}${reviewSecHtml}</div>`;
+    const homeCompHtml = renderInlineComposerHtml({
+      formId: 'v5-home-composer', formClass: 'v5-comp',
+      inputId: 'v5-compose-inp', target: 'home', placeholder: 'Ask or delegate anything…', sendLabel: 'Send request', sendPrimary: false, sendIconHtml: IC.send,
+      draft: homeDraft, atts: homeAttachments, cleanLabel, esc,
+    });
+    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${homeCompHtml}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}${reviewSecHtml}</div>`;
   } else if (ui.route === 'project') {
     const p = projects.find(x => x.slug === activeProjSlug) || (!activeProjSlug ? { slug: '', label: 'General', tasks: [], rep: null } : (projects[0] || { slug: activeProjSlug, label: prettySlug(activeProjSlug), tasks: [], rep: null }));
     const { agents, ownerTasks } = groupProjectAgents(p.tasks, regProjs);
@@ -336,7 +332,14 @@ export function createCalmRailV5Controller(deps) {
   let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', pendingLogsBottomKey = '', logsPinnedBottom = true, lastRenderedShellHtml = '', patchCache = new Map();
   const sessionLogs = new Map(), sessionHasOlder = new Map(), sessionLoadingOlder = new Set(), sessionSubs = new Map(), sessionLoading = new Set(), subTranscripts = new Map();
   let orchestratorLogs = [], orchestratorLoading = false;
-  const sessDrafts = new Map(), sessFiles = new Map(), sessFollowUps = new Map(), sessQuotes = new Map(), sessElements = new Map(), filterMem = new Map();
+  const sessDrafts = new Map(), sessFiles = new Map(), sessFollowUps = new Map(), sessQuotes = new Map(), sessElements = new Map(), filterMem = new Map(), savedCaretByKey = new Map();
+  const invalidateComposerCache = () => { for (const k of ['ov-comp', 'ov-slot', 'bg-dock', 'bg-main-canvas', 'bg-main']) patchCache.delete(k); lastRenderedShellHtml = ''; };
+  const liveEditorForKey = key => {
+    if (!root?.querySelector) return null;
+    if (key === '__home__') return root.querySelector('#v5-compose-inp');
+    if (key.startsWith('__lead__:')) return root.querySelector('#v5-lead-start-inp');
+    return root.querySelector('#v5-session-inp');
+  };
   const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'unread', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'unread', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', addingProjOwner: false, editingOwnerId: 0, addingObj: false, showQuiet: false, showAllReview: false, settingsOpen: false, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
   const getActiveProject = () => {
     const a = findAgent();
@@ -706,51 +709,21 @@ export function createCalmRailV5Controller(deps) {
     return true;
   };
 
-  const isImageFile = file => {
-    const t = String(file?.type || '').toLowerCase(), nm = String(file?.name || '').toLowerCase();
-    return t.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif|svg|bmp|tiff?)$/.test(nm);
-  };
   const addSessionFiles = (key, fileList) => {
     if (!key || !fileList?.length) return;
     const arr = sessFiles.get(key) || [];
-    for (const file of fileList) {
-      if (file.size > MAX_ATTACHMENT) { ui.toast = { title: 'File too large', detail: `${file.name}: attachments must be 25 MB or smaller.` }; continue; }
-      const isImage = isImageFile(file);
-      const preview = isImage && typeof URL?.createObjectURL === 'function' && (typeof Blob === 'undefined' || file instanceof Blob) ? URL.createObjectURL(file) : null;
-      arr.push({ file, name: file.name || (isImage ? 'photo.jpg' : 'Attachment'), isImage, preview, path: '' });
-    }
+    const added = appendFilesToComposerList(arr, fileList, MAX_ATTACHMENT, file => { ui.toast = { title: 'File too large', detail: `${file.name}: attachments must be 25 MB or smaller.` }; });
     sessFiles.set(key, arr);
-    render(true, ui.overlayTaskId && !key.startsWith('__') ? { overlayOnly: true } : {});
-  };
-
-  const uploadSessionFiles = async batch => {
-    const lines = [];
-    const nodeParam = typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? '&node=mobile' : '';
-    for (const item of batch) {
-      if (!item.path) {
-        const url = `/api/files?name=${encodeURIComponent(item.name)}${nodeParam}`;
-        let res = null;
-        // Prefer raw binary upload on mobile/browsers to avoid +33% base64 JSON memory overhead on iPhone photos.
-        if (typeof fetch === 'function' && typeof Blob !== 'undefined' && item.file instanceof Blob) {
-          const r = await fetch(url, { method: 'POST', headers: { 'content-type': item.file.type || 'application/octet-stream' }, body: item.file });
-          const j = await r.json().catch(() => ({}));
-          if (!r.ok) throw new Error(j.error || `Could not upload ${item.name} (${r.status})`);
-          res = j;
-        } else {
-          const data = await new Promise((resolve, reject) => {
-            const r = new FileReader();
-            r.onload = () => resolve(String(r.result || '').split(',')[1] || '');
-            r.onerror = () => reject(new Error(`Could not read ${item.name}`));
-            r.readAsDataURL(item.file);
-          });
-          res = await deps.api(url, { data });
-        }
-        if (!res?.path) throw new Error(`Could not upload ${item.name}`);
-        item.path = res.path;
-      }
-      lines.push(`Attachment: ${item.path}`);
+    const liveEd = liveEditorForKey(key);
+    if (liveEd?.classList?.contains?.('v5-comp-editor') && added.length) {
+      const target = key === '__home__' ? 'home' : (key.startsWith('__lead__:') ? 'lead' : 'session');
+      const saved = savedCaretByKey.get(key) || null;
+      const built = buildComposerChips({ atts: arr, target, cleanLabel, esc });
+      for (const { idx } of added) if (built[idx]) insertChipIntoEditor(liveEd, built[idx].html, saved);
+      savedCaretByKey.delete(key);
+      invalidateComposerCache();
     }
-    return lines.join('\n');
+    render(true, ui.overlayTaskId && !key.startsWith('__') ? { overlayOnly: true } : {});
   };
 
   const doTransfer = async (id, target) => {
@@ -803,12 +776,38 @@ export function createCalmRailV5Controller(deps) {
   };
 
   function bindRoot() {
+    const syncDraftFromEditor = (ed, key) => {
+      if (!ed || !key) return;
+      sessDrafts.set(key, readInlineComposerText(ed));
+      syncInlineEditorEmpty(ed);
+    };
+    const removeChipByInfo = (info, editorEl = null) => {
+      if (!info) return;
+      if (info.kind === 'att') {
+        const k = attachKeyFor(info.target || 'session');
+        if (k) { const arr = sessFiles.get(k) || []; if (arr[info.idx]?.preview) URL.revokeObjectURL?.(arr[info.idx].preview); arr.splice(info.idx, 1); sessFiles.set(k, arr); if (editorEl) syncDraftFromEditor(editorEl, k); }
+      } else {
+        const dk = composerDraftKey();
+        if (!dk) return;
+        if (info.kind === 'fu') sessFollowUps.set(dk, (sessFollowUps.get(dk) || []).filter(x => x.id !== info.id));
+        else if (info.kind === 'q') { const arr = [...(sessQuotes.get(dk) || [])]; arr.splice(info.idx, 1); sessQuotes.set(dk, arr); }
+        else if (info.kind === 'el') { const arr = [...(sessElements.get(dk) || [])]; arr.splice(info.idx, 1); sessElements.set(dk, arr); }
+        if (editorEl) syncDraftFromEditor(editorEl, dk);
+      }
+      invalidateComposerCache();
+    };
     const setAttachFrom = e => {
       const lbl = e.target?.closest?.('[data-v5-attach]');
-      if (lbl) { activeAttachTarget = lbl.dataset.v5Attach || 'session'; ensureFilePicker(); }
+      if (lbl) {
+        activeAttachTarget = lbl.dataset.v5Attach || 'session';
+        const k = attachKeyFor(activeAttachTarget), ed = liveEditorForKey(k);
+        if (ed) { const c = saveEditorCaret(ed); if (c) savedCaretByKey.set(k, c); }
+        ensureFilePicker();
+      }
     };
     root.addEventListener('pointerdown', setAttachFrom, { passive: true });
     root.addEventListener('keydown', e => {
+      if (handleInlineComposerKeydown(e, { onRemoveChip: (info, ed) => { removeChipByInfo(info, ed); render(true, ui.overlayTaskId && info.target !== 'home' && info.target !== 'lead' ? { overlayOnly: true } : {}); } })) return;
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const lbl = e.target?.closest?.('[data-v5-attach]');
       if (lbl) { e.preventDefault(); activeAttachTarget = lbl.dataset.v5Attach || 'session'; ensureFilePicker()?.click(); }
@@ -919,12 +918,13 @@ export function createCalmRailV5Controller(deps) {
       if (ui.ctxMenu) ui.ctxMenu = null;
       if (d.v5Railtab) { ui.railTab = d.v5Railtab === 'sessions' ? 'sessions' : 'projects'; ui.showQuiet = false; return render(true); }
       if (d.v5Session) return openAgent(d.v5Session, +d.v5SessionTask || 0);
-      if (d.v5ElRm !== undefined) {
-        const dk = composerDraftKey();
-        if (dk) { const arr = [...(sessElements.get(dk) || [])]; arr.splice(+d.v5ElRm, 1); sessElements.set(dk, arr); }
-        if (ui.overlayTaskId) return render(true, { overlayOnly: true });
-        return render(true);
-      }
+      const rmChipClick = info => {
+        const chipEl = b.closest?.('[data-v5-chip-kind]'), ed = b.closest?.('.v5-comp-editor');
+        if (chipEl) removeChipNodeFromEditor(ed, chipEl);
+        removeChipByInfo(info, ed);
+        return render(true, ui.overlayTaskId && info.target !== 'home' && info.target !== 'lead' ? { overlayOnly: true } : {});
+      };
+      if (d.v5ElRm !== undefined) return rmChipClick({ kind: 'el', idx: +d.v5ElRm });
       if (d.v5CloseTaskOverlay) { if (d.v5CloseTaskOverlay === 'backdrop' && e.target !== b) return; e.preventDefault(); e.stopPropagation(); return closeTaskOverlay(); }
       if (d.v5Install) { e.stopPropagation(); b.disabled = true; b.textContent = 'Installing…'; try { await deps.api('/api/addons/install', { slug: d.v5Install }); await deps.tick?.(); } catch (err) { ui.toast = { title: 'Install failed', detail: err.message }; } return render(true); }
       if (d.v5Route) { leaveCurrentTask(); ui.route = d.v5Route; ui.taskLimit = 60; ui.drawerOpen = false; ui.editingOwnerId = 0; setHash(buildHash()); if (ui.route === 'addons') loadMarket(); }
@@ -991,13 +991,9 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5TaskResume) { await deps.resumeTask?.(+d.v5TaskResume); return render(true, ui.overlayTaskId ? { overlayOnly: true } : {}); }
       else if (d.v5Attach) { activeAttachTarget = d.v5Attach || 'session'; ensureFilePicker(); return; }
       else if (d.v5AttPreview !== undefined) { const k = attachKeyFor(d.v5AttTarget || 'session'), item = k ? (sessFiles.get(k) || [])[+d.v5AttPreview] : null; if (item?.preview) deps.openLightbox?.(item.preview, item.name || 'Image'); return; }
-      else if (d.v5AttRm !== undefined) {
-        const tgt = d.v5AttTarget || 'session', k = attachKeyFor(tgt);
-        if (k) { const arr = sessFiles.get(k) || [], idx = +d.v5AttRm; if (arr[idx]?.preview) URL.revokeObjectURL?.(arr[idx].preview); arr.splice(idx, 1); sessFiles.set(k, arr); }
-        if (ui.overlayTaskId && tgt === 'session') return render(true, { overlayOnly: true });
-      }
-      else if (d.v5FuRm !== undefined) { const dk = composerDraftKey(); if (dk) sessFollowUps.set(dk, (sessFollowUps.get(dk) || []).filter(x => x.id !== +d.v5FuRm)); if (ui.overlayTaskId) return render(true, { overlayOnly: true }); }
-      else if (d.v5QRm !== undefined) { const dk = composerDraftKey(); if (dk) { const arr = [...(sessQuotes.get(dk) || [])]; arr.splice(+d.v5QRm, 1); sessQuotes.set(dk, arr); } if (ui.overlayTaskId) return render(true, { overlayOnly: true }); }
+      else if (d.v5AttRm !== undefined) return rmChipClick({ kind: 'att', idx: +d.v5AttRm, target: d.v5AttTarget || 'session' });
+      else if (d.v5FuRm !== undefined) return rmChipClick({ kind: 'fu', id: +d.v5FuRm });
+      else if (d.v5QRm !== undefined) return rmChipClick({ kind: 'q', idx: +d.v5QRm });
       else if (d.v5Atab) { ui.addonsTab = d.v5Atab; if (ui.addonsTab === 'marketplace') loadMarket(); }
       else if (d.v5Vlens) ui.viewLens = d.v5Vlens;
       else if (d.v5Exp) { if (e.target.closest('a')) return; ui.expKey = ui.expKey === d.v5Exp ? '' : d.v5Exp; }
@@ -1027,7 +1023,12 @@ export function createCalmRailV5Controller(deps) {
       const k = currentDropKey(); if (!k) return;
       const cd = e.clipboardData;
       const files = cd?.files?.length ? [...cd.files] : [...(cd?.items || [])].filter(i => i.kind === 'file').map(i => i.getAsFile?.()).filter(Boolean);
-      if (files.length) { e.preventDefault(); addSessionFiles(k, files); }
+      if (files.length) { e.preventDefault(); addSessionFiles(k, files); return; }
+      const ed = e.target?.closest?.('.v5-comp-editor');
+      if (ed && cd?.getData) {
+        const plain = cd.getData('text/plain');
+        if (plain) { e.preventDefault(); insertPlainTextIntoEditor(ed, plain); syncDraftFromEditor(ed, k); }
+      }
     });
     root.addEventListener('dragover', e => { if (currentDropKey() && Array.from(e.dataTransfer?.types || []).includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
     root.addEventListener('drop', e => {
@@ -1039,24 +1040,25 @@ export function createCalmRailV5Controller(deps) {
       if (rightPanel.handleInput(e)) return;
       if (e.target.id === 'v5-proj-q') { ui.projQuery = e.target.value; render(true); }
       else if (e.target.id === 'v5-view-q') { ui.viewQuery = e.target.value; render(true); }
-      else if (e.target.id === 'v5-session-inp') { const dk = composerDraftKey(); if (dk) sessDrafts.set(dk, e.target.value); }
-      else if (e.target.id === 'v5-compose-inp') { sessDrafts.set('__home__', e.target.value); }
-      else if (e.target.id === 'v5-lead-start-inp') { const ps = e.target.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''; sessDrafts.set(`__lead__:${ps}`, e.target.value); }
+      else if (e.target.id === 'v5-session-inp') { const dk = composerDraftKey(); if (dk) syncDraftFromEditor(e.target, dk); }
+      else if (e.target.id === 'v5-compose-inp') { syncDraftFromEditor(e.target, '__home__'); }
+      else if (e.target.id === 'v5-lead-start-inp') { const ps = e.target.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''; syncDraftFromEditor(e.target, `__lead__:${ps}`); }
     });
     root.addEventListener('submit', async e => {
       if (rightPanel.handleSubmit(e)) return;
-      e.preventDefault(); const fid = e.target.id, inp = e.target.querySelector('input[type=text],input:not([type=file]),textarea'), val = inp?.value.trim() || '';
+      e.preventDefault(); const fid = e.target.id, val = getComposerFieldValue(e.target).trim(), inp = e.target.querySelector?.('input[type=text],input:not([type=file]),textarea');
+      const activePicker = () => filePicker || (typeof document !== 'undefined' ? document.getElementById?.('v5-file-picker') : null);
       try {
         if (fid === 'v5-home-composer') {
           const batch = [...(sessFiles.get('__home__') || [])];
           if (!val && !batch.length) return;
-          if (inp) inp.value = '';
-          sessDrafts.set('__home__', ''); sessFiles.set('__home__', []); render(true);
+          clearLiveComposer(e.target, activePicker());
+          sessDrafts.set('__home__', ''); sessFiles.set('__home__', []); invalidateComposerCache(); render(true);
           try {
-            const attText = batch.length ? await uploadSessionFiles(batch) : '';
+            const attText = batch.length ? await uploadSessionFiles(batch, deps.api) : '';
             const body = [val, attText].filter(Boolean).join('\n\n');
             const s = await deps.api('/api/sessions', { prompt: body, node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' });
-            for (const item of batch) if (item.preview) URL.revokeObjectURL?.(item.preview);
+            revokeComposerPreviews(batch);
             await deps.tick?.();
             if (s?.id) {
               openAgentForTask(s.id);
@@ -1064,18 +1066,18 @@ export function createCalmRailV5Controller(deps) {
               saveTaskFilter(filterScopeKey(), 'in_progress', filterMem);
               return render(true);
             }
-          } catch (err) { sessDrafts.set('__home__', val); sessFiles.set('__home__', batch); ui.toast = { title: 'Could not upload photo', detail: err.message }; }
+          } catch (err) { sessDrafts.set('__home__', val); sessFiles.set('__home__', batch); invalidateComposerCache(); ui.toast = { title: 'Could not upload photo', detail: err.message }; }
         }
         else if (fid === 'v5-lead-start-composer') {
           const projSlug = String(e.target.dataset?.v5ProjSlug ?? ui.projectSlug ?? '').trim(), lk = `__lead__:${projSlug}`, batch = [...(sessFiles.get(lk) || [])];
           if (!val && !batch.length) return;
-          if (inp) inp.value = '';
-          sessDrafts.set(lk, ''); sessFiles.set(lk, []); render(true);
+          clearLiveComposer(e.target, activePicker());
+          sessDrafts.set(lk, ''); sessFiles.set(lk, []); invalidateComposerCache(); render(true);
           try {
-            const attText = batch.length ? await uploadSessionFiles(batch) : '';
+            const attText = batch.length ? await uploadSessionFiles(batch, deps.api) : '';
             const body = [val, attText].filter(Boolean).join('\n\n');
             const s = await deps.api('/api/sessions', { prompt: body, ...(projSlug ? { project: projSlug } : {}), node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' });
-            for (const item of batch) if (item.preview) URL.revokeObjectURL?.(item.preview);
+            revokeComposerPreviews(batch);
             await deps.tick?.();
             if (isNamedProject(projSlug)) return openProject(projSlug);
             if (s?.id) {
@@ -1084,18 +1086,19 @@ export function createCalmRailV5Controller(deps) {
               saveTaskFilter(filterScopeKey(), 'in_progress', filterMem);
               return render(true);
             }
-          } catch (err) { sessDrafts.set(lk, val); sessFiles.set(lk, batch); ui.toast = { title: 'Could not upload photo', detail: err.message }; }
+          } catch (err) { sessDrafts.set(lk, val); sessFiles.set(lk, batch); invalidateComposerCache(); ui.toast = { title: 'Could not upload photo', detail: err.message }; }
         }
         else if (fid === 'v5-session-composer') {
           const a = findAgent(); if (!a) return;
           const dk = composerDraftKey(a);
           const batch = [...(sessFiles.get(dk) || [])], fus = [...(sessFollowUps.get(dk) || [])], qs = [...(sessQuotes.get(dk) || [])], els = [...(sessElements.get(dk) || [])];
           if (!val && !batch.length && !qs.length && !els.length) return;
-          if (inp) inp.value = '';
+          clearLiveComposer(e.target, activePicker());
           sessDrafts.set(dk, ''); sessFiles.set(dk, []); sessFollowUps.set(dk, []); sessQuotes.set(dk, []); sessElements.set(dk, []);
+          invalidateComposerCache();
           render(true, ui.overlayTaskId ? { overlayOnly: true } : {});
           try {
-            const attText = batch.length ? await uploadSessionFiles(batch) : '';
+            const attText = batch.length ? await uploadSessionFiles(batch, deps.api) : '';
             const curTid = activeTaskId();
             const curTaskObj = curTid ? deps.byId?.().get(curTid) : null;
             const effFus = [...fus];
@@ -1109,12 +1112,13 @@ export function createCalmRailV5Controller(deps) {
             const targetId = curTid || a.rep.id;
             const payload = { text: body, ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
             await deps.api(`/api/tasks/${targetId}/message`, payload);
-            for (const item of batch) if (item.preview) URL.revokeObjectURL?.(item.preview);
+            revokeComposerPreviews(batch);
             if (isLogsView()) { logsPinnedBottom = true; pendingLogsBottomKey = lastShellKey || `agent:${a.key}:${ui.projectSlug}:${ui.agentTab}`; }
             await deps.tick?.();
             loadSessionData(a.key, a.rep.id, true);
           } catch (err) {
             sessDrafts.set(dk, val); sessFiles.set(dk, batch); sessFollowUps.set(dk, fus); sessQuotes.set(dk, qs); sessElements.set(dk, els);
+            invalidateComposerCache();
             ui.toast = { title: 'Could not send message', detail: err.message };
           }
         }
@@ -1147,15 +1151,16 @@ export function createCalmRailV5Controller(deps) {
   function render(force = false, opts = {}) {
     applyBody(); if (!root || typeof document === 'undefined') return;
     if (ui.route === 'agent' && !ui.agentKey) { const a0 = findAgent(); if (a0) ui.agentKey = a0.key; }
-    const ae = document.activeElement, fid = root.contains(ae) && ['INPUT', 'TEXTAREA'].includes(ae?.tagName) ? ae.id : '';
+    const ae = document.activeElement, isCompFocus = isComposerEditorEl(ae), fid = root.contains(ae) && (['INPUT', 'TEXTAREA'].includes(ae?.tagName) || isCompFocus) ? ae.id : '';
     const rpProps = rightPanel.getRenderProps();
     const shellKey = ui.route === 'task' ? `task:${ui.taskId}` : ui.route === 'agent' ? `agent:${ui.agentKey}:${ui.projectSlug}:${ui.agentTab}` : `${ui.route}:${ui.projectSlug}:${ui.viewId}`;
     const overlayKey = `${ui.overlayTaskId}`;
     const sameShell = shellKey === lastShellKey && Boolean(root.querySelector('.v5-shell'));
     const sameOverlay = overlayKey === lastOverlayKey;
-    const keepComposerLive = !force && sameShell && fid === 'v5-session-inp' && Boolean(root.querySelector('.v5-composer-dock'));
-    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || fid === 'v5-compose-inp' || fid === 'v5-session-inp' || fid === 'v5-decision-inp' || fid === 'v5-sub-reply-inp' || fid === 'v5-edit-owner-inp' || fid === 'v5-add-proj-owner-inp' || fid === 'v5-lead-start-inp' || fid === 'v5-new-session-prompt' || fid === 'v5-new-session-folder' || fid === 'v5-browser-url' || fid === 'v5-files-q')) || ui.ctxMenu)) return;
-    const ss = fid ? ae.selectionStart : 0, se = fid ? ae.selectionEnd : 0;
+    const isFocusedComposerId = fid === 'v5-session-inp' || fid === 'v5-compose-inp' || fid === 'v5-lead-start-inp';
+    const keepComposerLive = !force && sameShell && isFocusedComposerId && Boolean(root.querySelector('.v5-composer-dock, #v5-home-composer'));
+    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || fid === 'v5-decision-inp' || fid === 'v5-sub-reply-inp' || fid === 'v5-edit-owner-inp' || fid === 'v5-add-proj-owner-inp' || fid === 'v5-new-session-prompt' || fid === 'v5-new-session-folder' || fid === 'v5-browser-url' || fid === 'v5-files-q')) || ui.ctxMenu)) return;
+    const ss = fid && !isCompFocus ? ae.selectionStart : 0, se = fid && !isCompFocus ? ae.selectionEnd : 0;
     const logsMode = isLogsView();
     const bgScrollEl = (logsMode ? scrollElForLogs() : null) || root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
     const bgTop = bgScrollEl?.scrollTop || 0;
@@ -1269,13 +1274,7 @@ export function createCalmRailV5Controller(deps) {
       return true;
     };
     const canTemplate = typeof document.createElement === 'function';
-    const syncChips = (curDock, nxtDock) => {
-      const cf = curDock?.querySelector?.('.v5-sess-comp'), nf = nxtDock?.querySelector?.('.v5-sess-comp'); if (!cf || !nf) return;
-      const cc = cf.querySelector('.v5-comp-chips'), nc = nf.querySelector('.v5-comp-chips');
-      if (cc && nc) { if (cc.innerHTML !== nc.innerHTML) cc.innerHTML = nc.innerHTML; }
-      else if (!cc && nc) cf.insertBefore(nc.cloneNode(true), cf.firstChild);
-      else if (cc && !nc) cc.remove();
-    };
+    const syncChips = (curDock, nxtDock, cacheKey = '', isOuter = false) => syncComposerDockChips(curDock, nxtDock, patchCache, cacheKey, isOuter);
     const ovSlot = root.querySelector('#v5-overlay-slot');
     const patchOvSlot = tpl => {
       const nxtSlot = tpl.content.querySelector('#v5-overlay-slot');
@@ -1293,7 +1292,7 @@ export function createCalmRailV5Controller(deps) {
           if (curOvDock && nxtOvDock) patchInner('ov-comp', curOvDock, nxtOvDock);
           else if (!curOvDock && nxtOvDock) { root.querySelector('.v5-task-modal')?.appendChild(nxtOvDock.cloneNode(true)); patchCache.set('ov-comp', nxtOvDock.innerHTML); }
           else if (curOvDock && !nxtOvDock) { curOvDock.remove(); patchCache.delete('ov-comp'); }
-        } else syncChips(curOvDock, nxtOvDock);
+        } else syncChips(curOvDock, nxtOvDock, 'ov-comp', false);
       } else if (opts.overlayOnly || patchCache.get('ov-slot') !== nxtSlot.innerHTML || !sameOverlay) {
         ovSlot.innerHTML = nxtSlot.innerHTML;
         patchCache.set('ov-slot', nxtSlot.innerHTML);
@@ -1310,8 +1309,8 @@ export function createCalmRailV5Controller(deps) {
       if (opts.overlayOnly) {
         patchOvSlot(tpl);
         const bgDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtBgDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
-        const bgFocused = Boolean(bgDock && fid === 'v5-session-inp' && bgDock.contains?.(ae));
-        if (bgDock && nxtBgDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtBgDock.outerHTML) { bgDock.outerHTML = nxtBgDock.outerHTML; patchCache.set('bg-dock', nxtBgDock.outerHTML); } else if (bgFocused) syncChips(bgDock, nxtBgDock); }
+        const bgFocused = Boolean(bgDock && (fid === 'v5-session-inp' || fid === 'v5-lead-start-inp') && bgDock.contains?.(ae));
+        if (bgDock && nxtBgDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtBgDock.outerHTML) { bgDock.outerHTML = nxtBgDock.outerHTML; patchCache.set('bg-dock', nxtBgDock.outerHTML); } else if (bgFocused) syncChips(bgDock, nxtBgDock, 'bg-dock', true); }
         for (const row of root.querySelectorAll('.v5-shell [data-v5-task]')) {
           const nxtRow = tpl.content.querySelector(`.v5-shell [data-v5-task="${row.dataset.v5Task}"]`);
           if (nxtRow && row.className !== nxtRow.className) row.className = nxtRow.className;
@@ -1330,13 +1329,17 @@ export function createCalmRailV5Controller(deps) {
         if (curCanvas && nxtCanvas) patchInner('bg-canvas', curCanvas, nxtCanvas, { scrollHost: curAgentScroll, keepDetails: true });
         else patchInner('bg-scroll', curAgentScroll, nxtAgentScroll, { scrollHost: curAgentScroll, keepDetails: true });
         const curDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
-        const bgFocused = Boolean(curDock && fid === 'v5-session-inp' && curDock.contains?.(ae));
-        if (curDock && nxtDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtDock.outerHTML) { curDock.outerHTML = nxtDock.outerHTML; patchCache.set('bg-dock', nxtDock.outerHTML); } else if (bgFocused) syncChips(curDock, nxtDock); }
+        const bgFocused = Boolean(curDock && (fid === 'v5-session-inp' || fid === 'v5-lead-start-inp') && curDock.contains?.(ae));
+        if (curDock && nxtDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtDock.outerHTML) { curDock.outerHTML = nxtDock.outerHTML; patchCache.set('bg-dock', nxtDock.outerHTML); } else if (bgFocused) syncChips(curDock, nxtDock, 'bg-dock', true); }
       } else {
         const curMain = root.querySelector('#v5-main'), nxtMain = tpl.content.querySelector('#v5-main');
         if (curMain && nxtMain) {
           const curCanvas = curMain.querySelector('.v5-canvas, .v5-canvas-wide'), nxtCanvas = nxtMain.querySelector('.v5-canvas, .v5-canvas-wide');
-          if (curCanvas && nxtCanvas && curCanvas.className === nxtCanvas.className) patchInner('bg-main-canvas', curCanvas, nxtCanvas, { scrollHost: curMain, keepDetails: true });
+          const curHomeComp = curCanvas?.querySelector?.('#v5-home-composer'), nxtHomeComp = nxtCanvas?.querySelector?.('#v5-home-composer');
+          if (curHomeComp && nxtHomeComp && fid === 'v5-compose-inp' && curHomeComp.contains?.(ae)) {
+            syncChips(curHomeComp, nxtHomeComp);
+            patchCache.set('bg-main-canvas', nxtCanvas.innerHTML);
+          } else if (curCanvas && nxtCanvas && curCanvas.className === nxtCanvas.className) patchInner('bg-main-canvas', curCanvas, nxtCanvas, { scrollHost: curMain, keepDetails: true });
           else patchInner('bg-main', curMain, nxtMain, { scrollHost: curMain, keepDetails: true });
         }
       }
@@ -1394,7 +1397,7 @@ export function createCalmRailV5Controller(deps) {
     } else if (nextBg && sameShell) nextBg.scrollTop = bgTop;
     const nextOv = root.querySelector('.v5-task-ov-body');
     if (nextOv && sameOverlay) nextOv.scrollTop = ovTop;
-    if (fid && (sameShell || sameOverlay)) { const nxt = root.querySelector(`#${CSS.escape(fid)}`); if (nxt) { nxt.focus(); try { nxt.setSelectionRange(ss, se); } catch {} } }
+    if (fid && (sameShell || sameOverlay)) { const nxt = root.querySelector(`#${CSS.escape(fid)}`); if (nxt) { nxt.focus(); if (!isCompFocus) { try { nxt.setSelectionRange(ss, se); } catch {} } } }
   }
 
   if (typeof window !== 'undefined' && window.addEventListener) {

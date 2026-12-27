@@ -998,8 +998,8 @@ struct Composer: View {
         if !isTaskDraft {
             s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
         }
-        if overrideText == nil { editorRef.view?.clearLiveText() }
-        s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }
+        editorRef.view?.clearLiveText()
+        s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
         sentPulse = true
         Task {
             let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk)
@@ -1202,7 +1202,7 @@ struct Composer: View {
                         }.buttonStyle(HandPlain()).handCursor().disabled(blank).help("Queue for after this turn finishes (⌥↵)")
                     }
                     Button { _ = send() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
                     }.buttonStyle(HandPlain()).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
                 }
             }

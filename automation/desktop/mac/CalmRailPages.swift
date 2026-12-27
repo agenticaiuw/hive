@@ -410,8 +410,8 @@ struct EmptyProjectComposer: View {
         let sendSig = "ui:project:\(slug)|\(composed)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let maxIdBefore = s.tasks.map(\.id).max() ?? 0
-        if overrideText == nil { editorRef.view?.clearLiveText() }
-        s.clearDraftNow(draftKey); s.setDraftFiles([], forKey: draftKey); imeMarked = false; s.objectWillChange.send(); sentPulse = true
+        editorRef.view?.clearLiveText()
+        s.clearDraftNow(draftKey); s.setDraftFiles([], forKey: draftKey); pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil; imeMarked = false; s.objectWillChange.send(); sentPulse = true
         let tempId = HomeComposer.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: effectiveFolder, project: slug)
         Task {
             let ok = await s.send(composed, files: uploadFiles, draftKeyOverride: draftKey, projectOverride: slug, folderOverride: effectiveFolder, forceNewSession: true)
@@ -454,7 +454,7 @@ struct EmptyProjectComposer: View {
                 if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
                 else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }
                 Button { _ = send() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle())
+                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
                 }.buttonStyle(HandPlain()).disabled(blank).help("Start lead session in \(label)")
             }
         }
