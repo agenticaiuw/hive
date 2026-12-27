@@ -29,10 +29,12 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.equal(isSubOwnerWaiting(subOwner), true);
   assert.equal(isSubOwnerWaiting({ id: 'legacy', status: 'needs', human_required: true }), true);
   assert.equal(isSubOwnerWaiting(subParent), false);
+  assert.equal(isSubOwnerWaiting({ id: 'legacy-no-kind', status: 'needs', human_required: false }), false);
+  assert.equal(isSubOwnerWaiting({ id: 'live-apr', status: 'needs', needs_kind: 'parent', has_pending_approval: true }), true);
   assert.equal(isSubOwnerWaiting(subHarness), false);
   assert.equal(isSubOwnerWaiting(subErr), false);
   assert.equal(subNeedsLabel(subOwner), 'Waiting on you');
-  assert.equal(subNeedsLabel(subParent), 'Waiting on parent');
+  assert.equal(subNeedsLabel(subParent), 'Waiting on lead');
   assert.equal(subNeedsLabel(subHarness), 'Paused by check');
   assert.equal(subNeedsLabel(subErr), 'Error');
   assert.deepEqual(sortSessionSubagents([subDone, subHarness, subParent, subErr, subWork, subOwner]).map(s => s.id), ['task-3789', 's-work', 's-err', 's-harness', 's-parent', 's-done']);
@@ -93,7 +95,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     esc,
   });
   assert.ok(!sessPausedHtml.includes('subagent waiting for your reply') && !sessPausedHtml.includes('Waiting (1)'), 'parent/harness pauses must not show owner-waiting row or Waiting (1)');
-  assert.ok(sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on parent') && sessPausedHtml.includes('Paused by check'), 'right panel must label parent/harness pauses accurately');
+  assert.ok(sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on lead') && sessPausedHtml.includes('Paused by check'), 'right panel must label parent/harness pauses accurately');
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('<span>Panel</span>'), 'rpToggleBtn must not count parent/harness pauses as waiting');
 

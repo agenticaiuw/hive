@@ -268,15 +268,20 @@ impl Hive {
         // A stopped worker cannot leave its task claiming to be running. Keep the
         // activity timestamp so the watchdog can still supervise unfinished work.
         for row in self.db.all(
-            "select t.id, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.needs_kind,'') as needs_kind, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(a.role,'') as agent_role, coalesce(t.mode,'worker') as mode, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id from tasks t left join agents a on a.id=t.agent_id where t.status='needs' and trim(coalesce(t.needs_kind,''))=''",
+            "select t.id, coalesce(t.agent_id,0) as agent_id, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.needs_kind,'') as needs_kind, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(a.role,'') as agent_role, coalesce(t.mode,'worker') as mode, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=t.request_id), 0) as parent_task_id from tasks t left join agents a on a.id=t.agent_id where t.status='needs' and (trim(coalesce(t.needs_kind,''))='' or lower(trim(t.needs_kind))='owner')",
             &[],
         ) {
-            let tid = row["id"].as_i64().unwrap_or(0);
+            let (tid, aid) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
             if tid <= 0 { continue; }
             let is_sub = row["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&row["agent_role"]) == "subagent" || s(&row["mode"]) == "subagent";
-            let nk = ops::row_needs_kind(&row, is_sub);
-            if !nk.is_empty() {
-                self.db.run("update tasks set needs_kind=? where id=? and trim(coalesce(needs_kind,''))=''", args!(nk, tid));
+            let cur_nk = s(&row["needs_kind"]).trim().to_ascii_lowercase();
+            if cur_nk == "owner" && (!is_sub || ops::has_pending_approval(self, aid, tid)) { continue; }
+            let nk = if ops::has_pending_approval(self, aid, tid) { "owner" } else { ops::row_needs_kind(&row, is_sub) };
+            if !nk.is_empty() && nk != cur_nk {
+                self.db.run("update tasks set needs_kind=? where id=?", args!(nk, tid));
+                if is_sub && nk != "owner" {
+                    ops::resolve_open_clarifications(self, tid, aid, "routed_to_parent");
+                }
             }
         }
         self.db.run(

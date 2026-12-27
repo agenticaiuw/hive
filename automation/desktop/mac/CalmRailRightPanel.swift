@@ -393,7 +393,7 @@ struct CalmRailRightPanel: View {
                     if sub.isWorking { Spinner(accent: true) }
                     if isErr { Tag(text: "Stopped with error", color: Ink.alert, fill: Ink.alertBg).fixedSize() }
                     else if isOwnerWait { Tag(text: "Waiting for your input", color: Ink.honey, fill: Ink.honeyBg).fixedSize() }
-                    else if isParentWait { Tag(text: "Waiting on parent agent", color: Ink.muted, fill: Ink.hover).fixedSize() }
+                    else if isParentWait { Tag(text: "Waiting on lead", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     Button { s.refreshInspectedSubagent() } label: {
                         Image(systemName: "arrow.clockwise")
@@ -485,7 +485,7 @@ struct CalmRailRightPanel: View {
         let canAct = sub.isPausedOrError && sub.taskId > 0
         let rightText = isErr ? "Stopped with error"
             : (isOwnerWait ? "Waiting for your input"
-               : (isParentWait ? "Waiting on parent agent"
+               : (isParentWait ? "Waiting on lead"
                   : (isHarnessPause ? "Paused by check"
                      : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
         let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause) ? .dependency : .readDone)))

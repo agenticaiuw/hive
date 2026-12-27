@@ -664,14 +664,9 @@ pub fn is_needs_error_row(row: &Value) -> bool {
 }
 
 pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &str, is_subagent: bool) -> &'static str {
-    match raw_kind.trim().to_ascii_lowercase().as_str() {
-        "owner" => return "owner",
-        "parent" => return "parent",
-        "harness" => return "harness",
-        "error" => return "error",
-        _ => {}
-    }
-    if needs_is_error { return "error"; }
+    let rk = raw_kind.trim().to_ascii_lowercase();
+    if needs_is_error || rk == "error" { return "error"; }
+    if rk == "harness" { return "harness"; }
     let why_l = why.trim().to_ascii_lowercase();
     let need_l = need.trim().to_ascii_lowercase();
     let is_harness = why_l.starts_with("paused because ")
@@ -684,15 +679,10 @@ pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &
         || why_l.contains("usage limit")
         || need_l.contains("usage limit");
     if is_harness { return "harness"; }
-    if is_subagent {
-        let joined = format!("{why_l} {need_l}");
-        let is_human_only = [
-            "2fa", "duo", "netid", "sign in", "log in", "login", "captcha", "passkey",
-            "touch id", "kyc", "bank", "ssn", "approval", "choose ", "pick one",
-            "which option", "confirm ", "preference",
-        ].iter().any(|k| joined.contains(k));
-        return if is_human_only { "owner" } else { "parent" };
-    }
+    // Child subagents report strictly to their parent lead agent — never directly to the human owner.
+    // Live floating approvals/rescues override explicitly via ops::has_pending_approval.
+    if is_subagent { return "parent"; }
+    if rk == "parent" { return "parent"; }
     "owner"
 }
 

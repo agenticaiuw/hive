@@ -300,13 +300,14 @@ fn subagent_needs_kind_inference_and_parent_notification_on_gate_pause() {
     std::fs::remove_dir_all(&state).ok();
     std::fs::create_dir_all(state.join("files")).unwrap();
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
-    // 1. Legacy & explicit needs_kind classification separates owner asks from harness/parent/error pauses.
+    // 1. Principled needs_kind classification (R268): subagents route all non-error/non-harness pauses to their parent lead agent (no keyword hacks).
     assert_eq!(ops::infer_needs_kind("", false, "Paused because the diff exceeded Hive's file-size or diff-growth guard: Anti-bloat guard: +793 / -0", "Auto-retry paused to save session tokens.", true), "harness");
     assert_eq!(ops::infer_needs_kind("", false, "Independent Codex verifier hit its usage limit", "Switch verifier provider.", true), "harness");
     assert_eq!(ops::infer_needs_kind("", true, "5-hour usage limit reached", "Retry later", true), "error");
-    assert_eq!(ops::infer_needs_kind("", false, "UW NetID + Duo 2FA required", "Please sign in with your UW NetID and Duo 2FA.", true), "owner");
+    assert_eq!(ops::infer_needs_kind("", false, "File-size gate hit", "Have the web worker split chat.test.mjs, or confirm I may edit product-design/.", true), "parent");
+    assert_eq!(ops::infer_needs_kind("owner", false, "Legacy misclassified subagent pause", "Choose option A or B", true), "parent");
     assert_eq!(ops::infer_needs_kind("", false, "Only part of the requested removal was completed.", "Continue the scoped cleanup across remaining files.", true), "parent");
-    assert_eq!(ops::infer_needs_kind("owner", false, "Paused because anything", "Custom", true), "owner");
+    assert_eq!(ops::infer_needs_kind("owner", false, "Need owner preference", "Choose option A or B", false), "owner");
     // 2. When a subagent pauses via mark_needs_gate, it tags needs_kind='harness', wakes parent via handoff, and frees its slot.
     let preq = hive.db.run("insert into requests(text, node, context, status, at) values('Parent work','mac','{\"folder\":\"/Users/you/hive\"}','done',?)", args!(now()));
     let pid = hive.add_task(preq, &json!({"title": "Parent session", "quote": "Parent work", "nodes": ["vm"], "mode": "direct"}));
@@ -321,6 +322,20 @@ fn subagent_needs_kind_inference_and_parent_notification_on_gate_pause() {
     assert_eq!((s(&child_row["status"]).as_str(), child_row["needs_is_error"].as_i64(), s(&child_row["needs_kind"]).as_str()), ("needs", Some(0), "harness"));
     let parent_handoff = hive.db.get("select text from log where task_id=? and who='handoff' order by id desc limit 1", args!(pid)).map(|r| s(&r["text"])).unwrap_or_default();
     assert!(parent_handoff.contains("Child Web UI") && parent_handoff.contains("paused (harness)"), "got: {parent_handoff}");
+    // 3. Subagent calling ask_owner or end_turn(done=false, options=[...]) routes strictly to parent lead agent (never creates owner clarification).
+    hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null where id=?", args!(cid));
+    hive.db.run("update agents set status='working' where id=?", args!(caid));
+    let ask_msg = s(&hive.tool_inner("ask_owner", &json!({"question": "Confirm I may edit product-design/.", "grounded_in": "Web worker owns chat.test.mjs", "options": [{"label": "Edit it", "recommended": true}]}), caid, cid).unwrap());
+    assert!(ask_msg.contains("parent lead agent"), "got: {ask_msg}");
+    let after_ask = hive.db.get("select status, needs_kind from tasks where id=?", args!(cid)).unwrap();
+    assert_eq!((s(&after_ask["status"]).as_str(), s(&after_ask["needs_kind"]).as_str()), ("needs", "parent"));
+    assert!(ops::open_clarify_for(&hive, cid).is_null(), "subagent ask_owner must not create an owner clarification card");
+    let parent_handoff2 = hive.db.get("select text from log where task_id=? and who='handoff' order by id desc limit 1", args!(pid)).map(|r| s(&r["text"])).unwrap_or_default();
+    assert!(parent_handoff2.contains("Confirm I may edit product-design/"), "got: {parent_handoff2}");
+    // 4. Startup reconcile heals legacy misclassified subagent needs_kind='owner' rows without live pending approvals into 'parent'.
+    hive.db.run("update tasks set status='needs', needs_kind='owner' where id=?", args!(cid));
+    hive.reconcile_statuses();
+    assert_eq!(s(&hive.db.get("select needs_kind from tasks where id=?", args!(cid)).unwrap()["needs_kind"]), "parent");
     let _ = std::fs::remove_dir_all(&state);
 }
 

@@ -604,6 +604,16 @@ impl Hive {
                 if ops::has_pending_approval(self, agent, target_tid) { return Err("A floating approval popup is already active for this session — do NOT create a duplicate Workspace choice card. Stop your turn and wait for the owner to respond in the floating window.".into()); }
                 let (q, grounded) = (s(&a["question"]).trim().to_string(), s(&a["grounded_in"]).trim().to_string());
                 if q.is_empty() || grounded.is_empty() { return Err("Give non-empty `question` and `grounded_in`.".into()); }
+                if self.is_subagent_task(agent, target_tid) {
+                    let payload = json!({"done": false, "task": target_tid, "handled_by_ask_owner": true, "needs_kind": "parent", "reply": q, "why": grounded, "need": q, "human_required": false});
+                    self.last.lock().unwrap().insert(agent, payload.to_string());
+                    self.finish(agent, target_tid, &payload);
+                    if target_tid != task && agent > 0 {
+                        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                        self.bump();
+                    }
+                    return Ok(json!("Routed your question to your parent lead agent (subagents report strictly to their lead agent, never directly to the human owner). Stop now and wait for your lead agent's reply."));
+                }
                 self.check_browser_autonomy_before_punt(agent, target_tid, &format!("{grounded} {q}"))?;
                 self.prepare_pause_outcome(target_tid, "", &grounded, &q, false)?;
                 let fields = ops::normalize_clarify_fields(&a["fields"])?;
@@ -1072,11 +1082,18 @@ impl Hive {
                         let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
                         if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
                         let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
+                        let is_sub = self.is_subagent_task(agent, tid);
+                        let pause_kind = if is_sub { "parent" } else { "owner" };
                         let prog = format!("[blocked] {}", short(need.trim(), 240));
                         let changed = i64::from(s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
-                        self.db.run("update tasks set status='needs', needs_kind='owner', why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
-                        ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
-                        closed.push(json!({"id": tid, "status": "needs"}));
+                        self.db.run("update tasks set status='needs', needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
+                        if is_sub {
+                            ops::resolve_open_clarifications(self, tid, agent, "routed_to_parent");
+                            self.notify_parent_subagent_paused(tid, "parent", why.trim(), need.trim());
+                        } else {
+                            ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
+                        }
+                        closed.push(json!({"id": tid, "status": "needs", "needs_kind": pause_kind}));
                     }
                 }
                 self.bump();

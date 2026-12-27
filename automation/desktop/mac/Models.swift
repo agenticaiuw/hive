@@ -85,7 +85,7 @@ struct ProjectItem: Identifiable, Equatable {
 func hiveNeedsKindLabel(_ raw: String, isError: Bool = false) -> String {
     switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
     case "owner": return "Waiting for your input"
-    case "parent": return "Waiting on parent agent"
+    case "parent": return "Waiting on lead"
     case "harness": return "Paused by check"
     case "error": return "Stopped with error"
     default: return isError ? "Stopped with error" : "Waiting for your input"
@@ -674,13 +674,13 @@ struct ApprovalPolicyItem: Identifiable, Equatable {
 struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
-    let needsKind: String; let needsIsError: Bool; let why: String; let need: String; let humanRequired: Bool
-    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false) {
+    let needsKind: String; let needsIsError: Bool; let why: String; let need: String; let humanRequired: Bool; let hasPendingApproval: Bool
+    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false, hasPendingApproval: Bool = false) {
         self.id = id; self.kind = kind; self.name = name; self.status = status; self.prompt = prompt
         self.summary = summary; self.activity = activity; self.device = device; self.model = model
         self.effort = effort; self.taskId = taskId; self.updated = updated; self.hasHistory = hasHistory
         self.needsKind = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.needsIsError = needsIsError; self.why = why; self.need = need; self.humanRequired = humanRequired
+        self.needsIsError = needsIsError; self.why = why; self.need = need; self.humanRequired = humanRequired; self.hasPendingApproval = hasPendingApproval
     }
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
@@ -694,10 +694,11 @@ struct SubagentItem: Identifiable, Equatable {
         needsIsError = (r["needs_is_error"] as? Bool) ?? ((r["needs_is_error"] as? NSNumber)?.intValue == 1)
         why = s("why"); need = s("need")
         humanRequired = (r["human_required"] as? Bool) ?? ((r["human_required"] as? NSNumber)?.intValue == 1)
+        hasPendingApproval = (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1)
     }
     private var normalizedStatus: String { status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     var isOwnerWaiting: Bool {
-        normalizedStatus == "needs" && (needsKind == "owner" || (needsKind.isEmpty && !needsIsError))
+        normalizedStatus == "needs" && (hasPendingApproval || (needsKind == "owner" && !needsIsError) || (needsKind.isEmpty && !needsIsError && humanRequired))
     }
     var isParentWaiting: Bool {
         normalizedStatus == "needs" && needsKind == "parent"

@@ -197,10 +197,13 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
         for (key, cap) in [("progress", 240usize), ("last_log", 240), ("need", NEED_CAP), ("outcome", OUTCOME_CAP)] { if let Some(text) = task[key].as_str() { task[key] = json!(hive_protocol::short(ops::summary_text(text), cap)); } }
         task["origin"] = json!(hive_protocol::task_origin_label(&s(&task["source_node"])));
         let is_sub_row = task["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&task["agent_role"]) == "subagent" || s(&task["mode"]) == "subagent";
-        let eff_nk = ops::row_needs_kind(task, is_sub_row);
+        let tid = task["id"].as_i64().unwrap_or(0);
+        let has_apr = ops::has_pending_approval(hive, aid, tid);
+        let eff_nk = if has_apr { "owner" } else { ops::row_needs_kind(task, is_sub_row) };
         task["needs_is_error"] = json!(ops::is_needs_error_row(task));
         task["needs_kind"] = json!(eff_nk);
-        task["human_required"] = json!(s(&task["status"]) == "needs" && eff_nk == "owner");
+        task["has_pending_approval"] = json!(has_apr);
+        task["human_required"] = json!(s(&task["status"]) == "needs" && (has_apr || eff_nk == "owner"));
         task["is_system_service"] = json!(is_system_service_task(task, &raw_st));
     }
     crate::hive::project_lead::annotate_tasks_with_project_leads(&mut tasks, &projects_list, &lead_map);
@@ -606,13 +609,14 @@ pub(super) fn task_subagents(hive: &Hive, task: Option<&Value>, log: &[Value], n
             let cid = ch["id"].as_i64().unwrap_or(0);
             let caid = ch["agent_id"].as_i64().unwrap_or(0);
             let is_err = ops::is_needs_error_row(&ch);
-            let nk = ops::row_needs_kind(&ch, true);
-            let human_req = s(&ch["status"]) == "needs" && nk == "owner";
+            let has_apr = ops::has_pending_approval(hive, caid, cid);
+            let nk = if has_apr { "owner" } else { ops::row_needs_kind(&ch, true) };
+            let human_req = s(&ch["status"]) == "needs" && (has_apr || nk == "owner");
             let why_txt = hive_protocol::short(s(&ch["why"]).trim(), WHY_CAP);
             let need_txt = hive_protocol::short(ops::summary_text(&s(&ch["need"])), NEED_CAP);
             let sr = hive.db.get("select text from log where task_id=? and who in ('agent','done','needs you','hive') and text not like '%{\"%' order by id desc limit 1", args!(cid)).map(|r| s(&r["text"])).filter(|x| !x.trim().is_empty())
                 .unwrap_or_else(|| { for k in ["outcome", "why", "progress", "need"] { let v = s(&ch[k]); if !v.trim().is_empty() { return v; } } String::new() });
-            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ch["title"]),"status":if is_err { "error".into() } else { s(&ch["status"]) },"needs_is_error":is_err,"needs_kind":nk,"human_required":human_req,"why":why_txt,"need":need_txt,"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
+            upsert(json!({"id":format!("task-{cid}"),"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ch["title"]),"status":if is_err { "error".into() } else { s(&ch["status"]) },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":why_txt,"need":need_txt,"model":s(&ch["model"]),"effort":s(&ch["effort"]),"has_history":true,"prompt":s(&ch["quote"]),"summary":ops::summary_text(&sr),"activity":ops::summary_text(&sr),"device":task_device_label(&ch,nodes),"updated":ch["updated"].as_i64().unwrap_or(0)}), "");
         }
         for sec in crate::hive::project_lead::project_secondary_subagents(hive, t, nodes) { upsert(sec, ""); }
     }
@@ -647,10 +651,11 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
                 if !msg.trim().is_empty() { let nid = rows.last().and_then(|r| r["id"].as_i64()).unwrap_or(0) + 1; rows.push(json!({"id": nid, "at": ct["updated"].as_i64().or_else(|| ct["at"].as_i64()).unwrap_or_else(now), "task_id": cid, "who": if !s(&ct["why"]).trim().is_empty() { "needs you" } else { "agent" }, "text": msg.trim()})); }
             }
             let is_err = ops::is_needs_error_row(&ct);
-            let nk = ops::row_needs_kind(&ct, true);
+            let has_apr = ops::has_pending_approval(hive, caid, cid);
+            let nk = if has_apr { "owner" } else { ops::row_needs_kind(&ct, true) };
             let raw_st = if s(&ct["status"]) == "working" && s(&ct["agent_status"]) == "idle" { "idle".to_string() } else { s(&ct["status"]) };
-            let human_req = raw_st == "needs" && nk == "owner";
-            sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ct["title"]),"status":if is_err { "error".into() } else { raw_st },"needs_is_error":is_err,"needs_kind":nk,"human_required":human_req,"why":s(&ct["why"]),"need":s(&ct["need"]),"prompt":p,"summary":ops::summary_text(&s(&ct["outcome"]))});
+            let human_req = raw_st == "needs" && (has_apr || nk == "owner");
+            sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid,"name":s(&ct["title"]),"status":if is_err { "error".into() } else { raw_st },"needs_is_error":is_err,"needs_kind":nk,"has_pending_approval":has_apr,"human_required":human_req,"why":s(&ct["why"]),"need":s(&ct["need"]),"prompt":p,"summary":ops::summary_text(&s(&ct["outcome"]))});
         }
         return Res::json(&json!({"id":sub_id,"task_id":cid,"agent_id":caid,"subagent":sub_meta,"log":rows}));
     }

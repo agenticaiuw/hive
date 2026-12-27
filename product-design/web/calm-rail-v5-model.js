@@ -63,14 +63,14 @@ export const taskOutcomeAt = t => Number(t?.outcome_at || 0) || (t?.status === '
 export const taskSubOwnerWaitingCount = t => Math.max(0, Number(t?.subagent_owner_waiting_count || 0) || 0);
 export const isSubWorking = s => /^(working|running|active|in_?progress)$/i.test(String(s?.status || '').trim());
 export const isSubError = s => /^(error|failed)$/i.test(String(s?.status || '').trim()) || (s?.status === 'needs' && (s?.needs_kind === 'error' || s?.needs_is_error === true));
-export const isSubOwnerWaiting = s => Boolean(s && s.status === 'needs' && (s.needs_kind === 'owner' || (!s.needs_kind && !isSubError(s) && s.human_required === true)));
+export const isSubOwnerWaiting = s => Boolean(s && s.status === 'needs' && (s.has_pending_approval === true || (s.needs_kind === 'owner' && !isSubError(s)) || (!s.needs_kind && !isSubError(s) && s.human_required === true)));
 export function subNeedsLabel(s) {
   if (!s) return '';
   if (isSubError(s)) return 'Error';
-  if (s.needs_kind === 'owner') return 'Waiting on you';
-  if (s.needs_kind === 'parent') return 'Waiting on parent';
+  if (s.has_pending_approval === true || s.needs_kind === 'owner') return 'Waiting on you';
+  if (s.needs_kind === 'parent') return 'Waiting on lead';
   if (s.needs_kind === 'harness') return 'Paused by check';
-  if (s.status === 'needs') return s.human_required === true ? 'Waiting on you' : 'Waiting';
+  if (s.status === 'needs') return s.human_required === true ? 'Waiting on you' : 'Waiting on lead';
   return '';
 }
 const subRank = s => {

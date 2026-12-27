@@ -552,10 +552,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 t["session_is_external"] = json!(is_external_session_row(aid, &s(&t["agent_role"]), &s(&t["mode"])));
                 ops::enrich_task_deps(hive, t);
                 let is_sub_row = t["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&t["agent_role"]) == "subagent" || s(&t["mode"]) == "subagent";
-                let eff_nk = ops::row_needs_kind(t, is_sub_row);
+                let has_apr = ops::has_pending_approval(hive, aid, tid);
+                let eff_nk = if has_apr { "owner" } else { ops::row_needs_kind(t, is_sub_row) };
                 t["needs_is_error"] = json!(ops::is_needs_error_row(t));
                 t["needs_kind"] = json!(eff_nk);
-                t["human_required"] = json!(s(&t["status"]) == "needs" && eff_nk == "owner");
+                t["has_pending_approval"] = json!(has_apr);
+                t["human_required"] = json!(s(&t["status"]) == "needs" && (has_apr || eff_nk == "owner"));
                 if let Some(m) = t.as_object_mut() { m.remove("view_html"); }
                 let proj = s(&t["project"]);
                 let p_lbl = hive.db.get("select title from projects where lower(slug)=lower(?)", args!(proj.clone())).map(|r| s(&r["title"])).unwrap_or_default();

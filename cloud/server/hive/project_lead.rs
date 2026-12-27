@@ -526,7 +526,8 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
         let dev = crate::api::task_device_label(&rep, nodes);
         let is_err = crate::db::ops::is_needs_error_row(&rep);
-        let nk = crate::db::ops::row_needs_kind(&rep, true);
+        let has_apr = crate::db::ops::has_pending_approval(hive, aid, rep_tid);
+        let nk = if has_apr { "owner" } else { crate::db::ops::row_needs_kind(&rep, true) };
         let raw_st = s(&rep["eff_status"]);
         let st = if is_err {
             "error".to_string()
@@ -535,7 +536,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         } else {
             raw_st
         };
-        let human_req = st == "needs" && nk == "owner";
+        let human_req = st == "needs" && (has_apr || nk == "owner");
         out.push(json!({
             "id": format!("agent-{aid}"),
             "kind": "project_subagent",
@@ -545,6 +546,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "status": st,
             "needs_is_error": is_err,
             "needs_kind": nk,
+            "has_pending_approval": has_apr,
             "human_required": human_req,
             "why": short(why_s.trim(), 320),
             "need": short(crate::db::ops::summary_text(&need_s), 500),
@@ -598,13 +600,14 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
         );
         let sr = first_nonempty(&[&log_txt, &out_s, &why_s, &prog_s, &need_s]);
         let is_err = crate::db::ops::is_needs_error_row(&t);
-        let nk = crate::db::ops::row_needs_kind(&t, true);
+        let has_apr = crate::db::ops::has_pending_approval(hive, 0, tid);
+        let nk = if has_apr { "owner" } else { crate::db::ops::row_needs_kind(&t, true) };
         let st = if is_err {
             "error".to_string()
         } else {
             s(&t["status"])
         };
-        let human_req = st == "needs" && nk == "owner";
+        let human_req = st == "needs" && (has_apr || nk == "owner");
         out.push(json!({
             "id": format!("task-{tid}"),
             "kind": "project_subagent",
@@ -614,6 +617,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
             "status": st,
             "needs_is_error": is_err,
             "needs_kind": nk,
+            "has_pending_approval": has_apr,
             "human_required": human_req,
             "why": short(why_s.trim(), 320),
             "need": short(crate::db::ops::summary_text(&need_s), 500),
