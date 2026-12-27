@@ -872,6 +872,7 @@ fn desktop_ui_delivery_logs_working_skips_inbox_and_cli_wake() {
     let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','t','{}','direct','')", args!(now()));
     let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:sess-desk','idle',?,?)", args!(now(), now()));
     let tid = hive.add_task(rid, &json!({"title":"Desktop Conv","quote":"q","status":"done","mode":"external"}));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
     hive.db.run("update tasks set agent_id=?, status='done', progress='Old summary', reviewed_at=? where id=?", args!(aid, now(), tid));
     let post = |path: &str, body: Value| crate::api::handle(&hive, crate::http::Req { method: "POST".into(), path: path.into(), query: Default::default(), headers: [("host".into(), "127.0.0.1:8800".into()), ("authorization".into(), format!("Bearer {tok}"))].into_iter().collect(), body: serde_json::to_vec(&body).unwrap(), peer: "127.0.0.1".into() });
     let r = post(&format!("/api/tasks/{tid}/message"), json!({"text":"Continue in Antigravity Desktop","delivery":"desktop_ui"}));
@@ -881,7 +882,16 @@ fn desktop_ui_delivery_logs_working_skips_inbox_and_cli_wake() {
     assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='Continue in Antigravity Desktop'", args!(tid)).is_some());
     assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 0);
     ops::save_clarification(&hive, tid, "Pick mode", "Which mode?", &json!([{"label":"Fast","recommended":true},{"label":"Full"}]));
-    hive.db.run("update tasks set status='needs' where id=?", args!(tid));
+    hive.db.run("update tasks set status='needs', needs_kind='owner', why='Paused', need='Pick mode' where id=?", args!(tid));
+    let ck_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,needs_kind,why,need,at,updated) values(?,'demo','Checklist pause','Pause','[\"vm\"]','normal','needs',?,'checklist','owner','Need choice','Pick option',?,?)", args!(rid, aid, now(), now()));
+    ops::save_clarification(&hive, ck_tid, "Pick option", "Need choice", &json!([{"label":"Retry","recommended":true}]));
+    assert_eq!(post(&format!("/api/tasks/{ck_tid}/clarify"), json!({"option_index":0,"choice":"Retry","delivery":"desktop_ui"})).status, 200);
+    let ck_after = hive.db.get("select status, coalesce(needs_kind,'') as needs_kind, coalesce(why,'') as why, coalesce(need,'') as need from tasks where id=?", args!(ck_tid)).unwrap();
+    let root_after = hive.db.get("select status, coalesce(needs_kind,'') as needs_kind, coalesce(need,'') as need from tasks where id=?", args!(tid)).unwrap();
+    assert_eq!((s(&ck_after["status"]).as_str(), s(&ck_after["needs_kind"]).as_str(), s(&ck_after["need"]).as_str()), ("working", "", ""));
+    assert_eq!((s(&root_after["status"]).as_str(), s(&root_after["need"]).as_str()), ("needs", "Pick mode"), "answering one checklist clarification must not unlock an unrelated waiting root clarification");
+    assert_eq!(hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len(), 0);
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text like 'Clarification selected: Retry%'", args!(ck_tid)).is_some());
     assert_eq!(post(&format!("/api/tasks/{tid}/clarify"), json!({"option_index":0,"choice":"Fast","delivery":"desktop_ui"})).status, 200);
     assert_eq!((s(&hive.db.get("select status from tasks where id=?", args!(tid)).unwrap()["status"]).as_str(), hive.db.all("select id from messages where to_agent=? and kind='inbox' and seen=0", args!(aid)).len()), ("working", 0));
     assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text like 'Clarification selected: Fast%'", args!(tid)).is_some());

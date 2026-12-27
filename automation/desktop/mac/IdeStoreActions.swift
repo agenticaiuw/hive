@@ -334,7 +334,7 @@ extension IdeStore {
         }
     }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
-        let prevDraftKey = activeDraftKey
+        let prevDraftKey = sessionDraftKey
         page = .chat; selectedChat = id; viewingOrchestrator = false
         selectedProject = local?.task.project ?? project; attachedPath = local?.folder ?? path
         runTarget = attachedPath.isEmpty ? "all" : "local"
@@ -342,8 +342,8 @@ extension IdeStore {
         resetRemoteChat(keepCached: id); direct = fresh || (id == nil && inFolder)
         let openTasks = id.flatMap { tid in sessions.first { $0.focus.id == tid || $0.tasks.contains { $0.id == tid } }?.tasks }.map(BoardSession.visiblePanelTasks) ?? []
         sessionTab = (fresh || inFolder || preferActivity) ? .activity : (!openTasks.isEmpty ? .tasks : .workspace)
-        if activeDraftKey != prevDraftKey {
-            let canon = activeDraftKey
+        if sessionDraftKey != prevDraftKey {
+            let canon = sessionDraftKey
             var resolved = draft(for: canon)
             if resolved.isEmpty, let tid = id {
                 let legacyKey = "chat:\(tid)"
@@ -373,12 +373,12 @@ extension IdeStore {
         Task { try? await Task.sleep(nanoseconds: 8_000_000_000); if statusNote == text { statusNote = "" } }
     }
     func show(_ p: Page, result: String = "") {
-        let prevKey = activeDraftKey; searchResult = result
+        let prevKey = sessionDraftKey; searchResult = result
         if p != .chat { viewingOrchestrator = false }
         if p == .agents && (selectedChat != nil || direct || !attachedPath.isEmpty) { selectedChat = nil; direct = false; attachedPath = ""; runTarget = "all" }
-        if p == .rules { settingsOverlay = .rules; page = .devices; if activeDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
+        if p == .rules { settingsOverlay = .rules; page = .devices; if sessionDraftKey != prevKey { loadActiveDraft() }; refreshState(); return }
         page = p
-        if activeDraftKey != prevKey { loadActiveDraft() }
+        if sessionDraftKey != prevKey { loadActiveDraft() }
         refreshState()
     }
     static func ago(_ now: Int64, _ at: Int64) -> String {
@@ -619,7 +619,9 @@ extension IdeStore {
             statusNote = ""
             let reqEff = eff == "default" ? "" : eff
             let ok: Any?
+            var waitGuardGen = 0
             if let cid = (clarifyTaskId ?? tid), cid > 0, let option {
+                waitGuardGen = markWaitingClearedOptimistically(taskIds: [cid])
                 var cb: [String: Any] = ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId]
                 let ch = option.label.trimmingCharacters(in: .whitespacesAndNewlines), det = option.detail.trimmingCharacters(in: .whitespacesAndNewlines)
                 var reply = det.isEmpty ? "Clarification selected: \(ch)" : "Clarification selected: \(ch) — \(det)"
@@ -633,13 +635,9 @@ extension IdeStore {
                 let msgText = (!fus.isEmpty && !text.contains("Follow up on ")) ? "\(prefix)\n\n\(text)" : text
                 var mb: [String: Any] = ["text": msgText, "client_msg_id": clientMsgId]; if m == "plan" { mb["mode"] = "plan" }; if queue { mb["queue"] = true }
                 if fuId > 0 { mb["follows_up_task_id"] = fuId }
-                for fid in followUpIds { if let idx = tasks.firstIndex(where: { $0.id == fid && $0.status == "needs" }) { tasks[idx].status = "working" } }
-                if !fus.isEmpty {
-                    for target in fus {
-                        if let idx = tasks.firstIndex(where: { $0.id == target.id && $0.status == "needs" }) { tasks[idx].status = "working" }
-                    }
-                    clearFollowUp()
-                }
+                let clearIds = ([tid] + followUpIds + fus.map(\.id)).filter { id in tasks.first(where: { $0.id == id })?.status == "needs" || (loadedTask?.id == id && loadedTask?.status == "needs") }
+                if !queue && !clearIds.isEmpty { waitGuardGen = markWaitingClearedOptimistically(taskIds: clearIds) }
+                if !fus.isEmpty { clearFollowUp() }
                 let deliverText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(msgText)" : msgText
                 if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText, files: files) { mb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30, idempotent: true)
@@ -653,6 +651,7 @@ extension IdeStore {
                 ok = await api("POST", "/api/sessions", body: sb, timeout: 30, idempotent: true)
             } else { ok = await api("POST", "/api/requests", body: ["text": text, "node": "mac", "client_msg_id": clientMsgId, "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30, idempotent: true) }
             if ok == nil {
+                if waitGuardGen != 0 { rollbackOptimisticWaiting(gen: waitGuardGen) }
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
                 if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
@@ -883,7 +882,11 @@ extension IdeStore {
     }
     func resumeTask(_ id: Int) {
         guard id > 0 else { return }
-        Task { if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") }; refreshState(); refreshChat() }
+        let wg = markWaitingClearedOptimistically(taskIds: [id])
+        Task {
+            if await api("POST", "/api/tasks/\(id)/resume", body: [:]) != nil { flash("Resumed.") } else { rollbackOptimisticWaiting(gen: wg) }
+            refreshState(); refreshChat()
+        }
     }
     func replyToSubagent(taskId: Int, text: String, onDone: ((Bool) -> Void)? = nil) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1209,8 +1212,9 @@ extension IdeStore {
         if alwaysAllow && action == "approve" { body["always_allow"] = true }
         if !editedSubject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["edited_subject"] = editedSubject }
         if !editedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["edited_body"] = editedBody }
-        guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { return false }
-        if result["status"] as? String != "pending" { approvals.removeAll { $0.id == a.id } }
+        let wg = markWaitingClearedOptimistically(taskIds: a.taskId > 0 ? [a.taskId] : [], approvalId: a.id)
+        guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { rollbackOptimisticWaiting(gen: wg); refreshState(); return false }
+        if result["status"] as? String == "pending" { rollbackOptimisticWaiting(gen: wg) }
         refreshState()
         return true
     }

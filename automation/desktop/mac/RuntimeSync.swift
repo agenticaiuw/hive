@@ -180,7 +180,7 @@ extension IdeStore {
     }
 
     func flushAllDraftsSynchronously() {
-        let k = activeDraftKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let k = sessionDraftKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !k.isEmpty, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { uiDrafts[k] = input; uiDraftTimestamps[k] = Int64(Date().timeIntervalSince1970 * 1000) }
         defaults.set(uiDrafts, forKey: "hive.ui_drafts"); defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts"); defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys"); defaults.synchronize()
     }

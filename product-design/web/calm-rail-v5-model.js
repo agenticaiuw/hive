@@ -607,3 +607,80 @@ export function saveTaskFilter(scopeKey, filter, fallbackMap = null) {
     ls.setItem(TASK_FILTER_SCOPE_KEY, JSON.stringify(map));
   } catch {}
 }
+
+/**
+ * Optimistic waiting/approval guard: prevents stale in-flight /api/state polls from
+ * flickering a task's "Waiting" badge or decided approval back after the owner replies.
+ */
+export function createOptimisticWaitingGuard(graceMs = 15000) {
+  const clearedTasks = new Map(), decidedApprovals = new Map();
+  let seq = 0;
+  const clearTaskFields = t => {
+    if (!t) return;
+    t.status = 'working'; t.why = ''; t.need = ''; t.needs_kind = ''; t.needs_is_error = false;
+    t.human_required = false; t.clarify = null; t.workspace_decision = false; t.has_pending_approval = false;
+  };
+  return {
+    gen: () => seq,
+    markCleared({ taskIds = [], approvalId = '', tasks = [], approvals = null, now = Date.now() } = {}) {
+      const wall = Number(now) || Date.now(), g = ++seq, ids = new Set(taskIds.map(Number).filter(n => n > 0));
+      const agentIds = new Set();
+      for (const t of tasks || []) {
+        if (ids.has(Number(t?.id)) && Number(t?.agent_id) > 0) agentIds.add(Number(t.agent_id));
+      }
+      if (approvalId && Array.isArray(approvals)) {
+        const ap = approvals.find(a => a && String(a.id) === String(approvalId));
+        if (ap) {
+          if (Number(ap.task_id) > 0) ids.add(Number(ap.task_id));
+          if (Number(ap.agent_id) > 0) agentIds.add(Number(ap.agent_id));
+        }
+        decidedApprovals.set(String(approvalId), { at: wall, gen: g });
+        for (let i = approvals.length - 1; i >= 0; i--) if (String(approvals[i]?.id) === String(approvalId)) approvals.splice(i, 1);
+      } else if (approvalId) {
+        decidedApprovals.set(String(approvalId), { at: wall, gen: g });
+      }
+      for (const t of tasks || []) {
+        const tid = Number(t?.id), aid = Number(t?.agent_id) || 0;
+        const matchDirect = ids.has(tid);
+        const matchAprSibling = Boolean(approvalId) && aid > 0 && agentIds.has(aid) && t.status === 'needs' && !isNeedsError(t) && (Boolean(t.has_pending_approval) || String(t.progress || '').toLowerCase().includes('waiting for approval'));
+        if (matchDirect || matchAprSibling) {
+          clearedTasks.set(tid, { baseUpdated: Number(t.updated) || 0, at: wall, gen: g });
+          if (t.status === 'needs') clearTaskFields(t);
+        }
+      }
+      for (const tid of ids) if (!clearedTasks.has(tid)) clearedTasks.set(tid, { baseUpdated: 0, at: wall, gen: g });
+      return g;
+    },
+    rollback(gen) {
+      if (!gen) return;
+      for (const [tid, rec] of clearedTasks) if (rec.gen === gen) clearedTasks.delete(tid);
+      for (const [aid, rec] of decidedApprovals) if (rec.gen === gen) decidedApprovals.delete(aid);
+    },
+    reconcile(tasks, approvals, requestGen = seq, now = Date.now()) {
+      if (!clearedTasks.size && !decidedApprovals.size) return;
+      const wall = Number(now) || Date.now();
+      for (const [tid, rec] of clearedTasks) if (wall - rec.at > graceMs) clearedTasks.delete(tid);
+      for (const [aid, rec] of decidedApprovals) if (wall - rec.at > graceMs) decidedApprovals.delete(aid);
+      if (Array.isArray(approvals) && decidedApprovals.size) {
+        const liveAprIds = new Set(approvals.map(a => String(a?.id || '')));
+        for (const [aid, rec] of decidedApprovals) {
+          if (!liveAprIds.has(aid)) decidedApprovals.delete(aid);
+          else if (requestGen < rec.gen || (wall - rec.at) <= graceMs) {
+            for (let i = approvals.length - 1; i >= 0; i--) if (String(approvals[i]?.id) === aid) approvals.splice(i, 1);
+          }
+        }
+      }
+      for (const t of tasks || []) {
+        const tid = Number(t?.id), rec = clearedTasks.get(tid);
+        if (!rec) continue;
+        if (t.status !== 'needs') { clearedTasks.delete(tid); continue; }
+        const srvUpd = Number(t.updated) || 0;
+        if (requestGen >= rec.gen && rec.baseUpdated > 0 && srvUpd > rec.baseUpdated) {
+          clearedTasks.delete(tid);
+          continue;
+        }
+        clearTaskFields(t);
+      }
+    },
+  };
+}

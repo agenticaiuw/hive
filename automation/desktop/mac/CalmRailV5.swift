@@ -220,6 +220,9 @@ struct CalmRailV5RootView: View {
     @State var pendingQuote: (id: Int, text: String)?
     @State var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @State var pendingAttachments: [PendingAttachmentItem] = []
+    @State var overlayPendingQuote: (id: Int, text: String)?
+    @State var overlayPendingElement: (id: Int, ref: WorkspaceElementRef)?
+    @State var overlayPendingAttachments: [PendingAttachmentItem] = []
     @State var focusToken = 0
 
     var folderProjectsList: [CalmRailProjectSummary] { CalmRailModel.buildFolderProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected) }
@@ -418,9 +421,9 @@ struct CalmRailV5RootView: View {
 
     func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
     func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules].contains(s.page) { s.page = .agents } }
-    func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; pendingQuote = (focusToken, t) }
-    func addElement(_ r: WorkspaceElementRef) { focusToken += 1; pendingElement = (focusToken, r) }
-    func addAttach(_ u: URL) { focusToken += 1; pendingAttachments.append(.init(id: focusToken, url: u)) }
+    func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; if overlayTaskId != nil { overlayPendingQuote = (focusToken, t) } else { pendingQuote = (focusToken, t) } }
+    func addElement(_ r: WorkspaceElementRef) { focusToken += 1; if overlayTaskId != nil { overlayPendingElement = (focusToken, r) } else { pendingElement = (focusToken, r) } }
+    func addAttach(_ u: URL) { focusToken += 1; if overlayTaskId != nil { overlayPendingAttachments.append(.init(id: focusToken, url: u)) } else { pendingAttachments.append(.init(id: focusToken, url: u)) } }
     func runTransfer(_ t: TaskItem) {
         guard transferringId == nil else { return }
         transferringId = t.id
@@ -441,7 +444,7 @@ struct CalmRailV5RootView: View {
                 mainCanvas.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if let composerTask = sessionComposerTask {
                     let assoc: TaskItem? = { if case .task = route { return composerTask }; return nil }()
-                    let composerFilesKey = assoc.map { IdeStore.taskDetailDraftKey(for: $0.id) } ?? s.activeDraftKey
+                    let composerFilesKey = assoc.map { IdeStore.taskDetailDraftKey(for: $0.id) } ?? s.sessionDraftKey
                     Composer(s: s, files: s.filesBinding(for: composerFilesKey), pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fullWidth: false, sessionLevel: true, associatedTask: assoc)
                         .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56).frame(maxWidth: .infinity)
                 } else if let target = emptyProjectComposerTarget {
@@ -502,9 +505,9 @@ struct CalmRailV5RootView: View {
                 TaskDetailOverlayCard(
                     tid: tid,
                     s: s,
-                    pendingQuote: $pendingQuote,
-                    pendingElement: $pendingElement,
-                    pendingAttachments: $pendingAttachments,
+                    pendingQuote: $overlayPendingQuote,
+                    pendingElement: $overlayPendingElement,
+                    pendingAttachments: $overlayPendingAttachments,
                     focusToken: focusToken,
                     keptUnread: keepUnreadIds.contains(tid),
                     onClose: { closeTaskOverlay() },

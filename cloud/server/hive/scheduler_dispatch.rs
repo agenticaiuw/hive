@@ -313,6 +313,7 @@ impl Hive {
         }
         let _lock = self.assignments.lock().unwrap();
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
+        self.bump();
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
         self.with_evidence_mut(agent, |ev| { ev.gate_rejections = 0; ev.last_gate_tag.clear(); });

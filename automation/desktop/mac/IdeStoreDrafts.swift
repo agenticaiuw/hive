@@ -33,7 +33,7 @@ extension IdeStore {
         if k.hasPrefix("chat:"), let tid = Int(k.dropFirst(5)), tid > 0 { seedTaskIds.insert(tid) }
         else if k.hasPrefix("session:a:"), let aid = Int(k.dropFirst(10)), aid > 0 { seedAgentIds.insert(aid) }
         else if k.hasPrefix("session:x:") { seedExtKeys.insert(k) }
-        if taskId == nil, page == .chat, let sel = selectedChat, sel > 0, k == activeDraftKey {
+        if taskId == nil, page == .chat, let sel = selectedChat, sel > 0, k == sessionDraftKey {
             seedTaskIds.insert(sel); add("chat:\(sel)")
         }
         for tid in seedTaskIds {
@@ -105,15 +105,19 @@ extension IdeStore {
             if newestOtherTs > myTs {
                 let syncRemote = knownServerDraftKeys.contains(k) || k.hasPrefix("chat:")
                 clearDraftAlias(k, ts: newestOtherTs, syncRemote: syncRemote, persistImmediately: false)
-                if activeDraftKey == k && !input.isEmpty { loadActiveDraft() }
+                if sessionDraftKey == k && !input.isEmpty { loadActiveDraft() }
             }
         }
     }
-    var activeDraftKey: String {
-        if let tid = activeTaskDraftId, tid > 0 { return Self.taskDetailDraftKey(for: tid) }
+    /// Draft key for the main project/session composer (`s.input`), strictly isolated from task-detail overlays.
+    var sessionDraftKey: String {
         if let id = selectedChat { return draftKey(for: id) }
         if !attachedPath.isEmpty { return "folder:\(attachedPath)" }
         return "chat:new"
+    }
+    var activeDraftKey: String {
+        if let tid = activeTaskDraftId, tid > 0 { return Self.taskDetailDraftKey(for: tid) }
+        return sessionDraftKey
     }
     func setActiveTaskDraft(_ taskId: Int?) {
         let next: Int? = (taskId ?? 0) > 0 ? taskId : nil
@@ -131,7 +135,7 @@ extension IdeStore {
     }
     func appendDictatedText(_ words: String, forKey key: String? = nil) {
         let targetKey = (key?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? activeDraftKey
-        if !targetKey.hasPrefix("task:") && targetKey == activeDraftKey { VoiceEngine.append(words, to: &input); return }
+        if !targetKey.hasPrefix("task:") && targetKey == sessionDraftKey { VoiceEngine.append(words, to: &input); return }
         var cur = draft(for: targetKey); VoiceEngine.append(words, to: &cur); saveDraft(targetKey, cur)
         if targetKey.hasPrefix("task:") { objectWillChange.send() }
     }
@@ -170,7 +174,7 @@ extension IdeStore {
     }
     func loadActiveDraft() {
         suppressingDraftSave = true
-        input = draft(for: activeDraftKey)
+        input = draft(for: sessionDraftKey)
         suppressingDraftSave = false
     }
     func clearDraftNow(_ key: String) {
@@ -212,10 +216,84 @@ extension IdeStore {
     func restoreFailedDraft(_ raw: String, forKey key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if activeDraftKey == k {
+        if !k.hasPrefix("task:") && sessionDraftKey == k {
             input = Composer.mergeRestoredDraft(raw, current: input)
         } else {
             saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
+            if k.hasPrefix("task:") { objectWillChange.send() }
+        }
+    }
+
+    // MARK: - Optimistic Waiting / Approval Guard (#3958)
+    private static func clearWaitingFields(_ t: inout TaskItem) {
+        t.status = "working"; t.why = ""; t.need = ""; t.needsKind = ""; t.needsIsError = false
+        t.question = ""; t.clarifyOptions = []; t.clarifyFields = []; t.workspaceDecision = false; t.hasPendingApproval = false
+    }
+    @discardableResult
+    func markWaitingClearedOptimistically(taskIds: [Int], approvalId: String? = nil, nowMs: Int64? = nil) -> Int {
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        stateMutationGen &+= 1; let gen = stateMutationGen; stateEtag = ""
+        var ids = Set(taskIds.filter { $0 > 0 })
+        var agentIds = Set<Int>()
+        for t in tasks where ids.contains(t.id) && t.agentId > 0 { agentIds.insert(t.agentId) }
+        if let lt = loadedTask, ids.contains(lt.id), lt.agentId > 0 { agentIds.insert(lt.agentId) }
+        if let aid = approvalId, !aid.isEmpty {
+            if let ap = approvals.first(where: { $0.id == aid }) {
+                if ap.taskId > 0 { ids.insert(ap.taskId) }
+                if ap.agentId > 0 { agentIds.insert(ap.agentId) }
+            }
+            optimisticDecidedApprovals[aid] = (at: wall, gen: gen)
+            approvals.removeAll { $0.id == aid }
+        }
+        let hasApr = !(approvalId ?? "").isEmpty
+        for i in tasks.indices {
+            let t = tasks[i]
+            let matchDirect = ids.contains(t.id)
+            let matchAprSibling = hasApr && t.agentId > 0 && agentIds.contains(t.agentId) && t.status == "needs" && !t.effectiveNeedsIsError && (t.hasPendingApproval || t.progress.lowercased().contains("waiting for approval"))
+            if matchDirect || matchAprSibling {
+                optimisticClearedWaiting[t.id] = (baseUpdated: t.updated, at: wall, gen: gen)
+                if t.status == "needs" { Self.clearWaitingFields(&tasks[i]) }
+            }
+        }
+        if var lt = loadedTask {
+            let matchDirect = ids.contains(lt.id)
+            let matchAprSibling = hasApr && lt.agentId > 0 && agentIds.contains(lt.agentId) && lt.status == "needs" && !lt.effectiveNeedsIsError && (lt.hasPendingApproval || lt.progress.lowercased().contains("waiting for approval"))
+            if matchDirect || matchAprSibling {
+                optimisticClearedWaiting[lt.id] = (baseUpdated: lt.updated, at: wall, gen: gen)
+                if lt.status == "needs" { Self.clearWaitingFields(&lt); loadedTask = lt }
+            }
+        }
+        for tid in ids where optimisticClearedWaiting[tid] == nil {
+            optimisticClearedWaiting[tid] = (baseUpdated: 0, at: wall, gen: gen)
+        }
+        return gen
+    }
+    func rollbackOptimisticWaiting(gen: Int) {
+        guard gen != 0 else { return }
+        optimisticClearedWaiting = optimisticClearedWaiting.filter { $0.value.gen != gen }
+        optimisticDecidedApprovals = optimisticDecidedApprovals.filter { $0.value.gen != gen }
+    }
+    func applyOptimisticWaitingState(to next: inout [TaskItem], approvals nextApprovals: inout [ApprovalItem], requestGen: Int, nowMs: Int64? = nil) {
+        guard !optimisticClearedWaiting.isEmpty || !optimisticDecidedApprovals.isEmpty else { return }
+        let wall = nowMs ?? Int64(Date().timeIntervalSince1970 * 1000)
+        let grace: Int64 = 15_000
+        optimisticClearedWaiting = optimisticClearedWaiting.filter { (wall - $0.value.at) < grace }
+        optimisticDecidedApprovals = optimisticDecidedApprovals.filter { (wall - $0.value.at) < grace }
+        if !optimisticDecidedApprovals.isEmpty {
+            let liveIds = Set(nextApprovals.map(\.id))
+            for (aid, rec) in optimisticDecidedApprovals {
+                if !liveIds.contains(aid) { optimisticDecidedApprovals.removeValue(forKey: aid) }
+                else if requestGen < rec.gen || (wall - rec.at) < grace { nextApprovals.removeAll { $0.id == aid } }
+            }
+        }
+        for i in next.indices {
+            let tid = next[i].id
+            guard let rec = optimisticClearedWaiting[tid] else { continue }
+            if next[i].status != "needs" { optimisticClearedWaiting.removeValue(forKey: tid); continue }
+            if requestGen >= rec.gen && rec.baseUpdated > 0 && next[i].updated > rec.baseUpdated {
+                optimisticClearedWaiting.removeValue(forKey: tid); continue
+            }
+            Self.clearWaitingFields(&next[i])
         }
     }
     func scheduleDraftDefaultsPersist() {

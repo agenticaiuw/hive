@@ -5,7 +5,7 @@ import {
   sessionTransferMeta, deriveProjects, deriveFolderProjects, deriveStandaloneSessions,
   sidebarRowMeta, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress,
   isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets,
-  renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller,
+  renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, createOptimisticWaitingGuard,
 } from './calm-rail-v5.js';
 import { createOptimisticReadGuard, findProjectMeta } from './chat.js';
 
@@ -373,4 +373,64 @@ test('#3931 Optimistic read guard reconciles projects.unread_done_count across s
   guard2.reconcile(staleReadTasks, now + 6000, staleReadProjs);
   assert.equal(staleReadTasks[0].reviewed_at, 0);
   assert.equal(staleReadProjs[0].unread_done_count, 1);
+});
+
+test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task overlay composer never copies session draft', () => {
+  const now = 1_767_700_000_000;
+  const wg = createOptimisticWaitingGuard(15000);
+  const liveTasks = [
+    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', clarify: { task_id: 3863, question: 'Pick retry mode', options: [{ label: 'Retry 20m' }] }, updated: 5000 },
+    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
+  ];
+  const liveApprovals = [{ id: 'apr-1', task_id: 3863, agent_id: 566, status: 'pending' }];
+  // Simulate an in-flight /api/state request started BEFORE the owner replied
+  const staleReqGen = wg.gen();
+  const replyGen = wg.markCleared({ taskIds: [3863], tasks: liveTasks, approvals: liveApprovals, now });
+  assert.equal(liveTasks[0].status, 'working', 'answered checklist task clears waiting immediately');
+  assert.equal(liveTasks[1].status, 'needs', 'unrelated sibling waiting task stays untouched');
+
+  // Stale in-flight poll arrives returning status='needs' -> must NOT flicker Waiting back on answered task!
+  const stalePollTasks = [
+    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
+    { id: 3800, agent_id: 566, mode: 'direct', status: 'needs', needs_kind: 'owner', why: 'Colab 503', need: 'Pick retry mode', updated: 5000 },
+  ];
+  wg.reconcile(stalePollTasks, [], staleReqGen, now + 1500);
+  assert.equal(stalePollTasks[0].status, 'working', 'stale poll must not resurrect Waiting label');
+  assert.equal(stalePollTasks[1].status, 'needs', 'sibling waiting task remains intact');
+
+  // Genuine newer pause AFTER our reply (requestGen >= replyGen && updated > baseUpdated) IS allowed through
+  const newerPauseTasks = [
+    { id: 3863, agent_id: 566, mode: 'checklist', status: 'needs', needs_kind: 'owner', why: 'New question', need: 'Confirm next step', updated: 6500 },
+  ];
+  wg.reconcile(newerPauseTasks, [], replyGen, now + 4000);
+  assert.equal(newerPauseTasks[0].status, 'needs', 'genuine new pause after reply must surface');
+
+  // Approval decision also stays suppressed across stale polls
+  const aprGen = wg.markCleared({ approvalId: 'apr-1', tasks: [], approvals: liveApprovals, now: now + 5000 });
+  assert.equal(liveApprovals.length, 0);
+  const staleAps = [{ id: 'apr-1', task_id: 3863, agent_id: 566, status: 'pending' }];
+  wg.reconcile([], staleAps, staleReqGen, now + 6000);
+  assert.equal(staleAps.length, 0, 'decided approval must not flicker back on stale poll');
+  assert.ok(aprGen > replyGen);
+
+  // #3959: Task overlay composer must NEVER inherit main project sessDraft when overlayDraft is empty/null
+  const projSt = {
+    now,
+    projects: [{ slug: 'bopomo', name: 'bopomo', has_folder: true, lead_agent_id: 42, lead_task_id: 801 }],
+    tasks: [{ id: 801, agent_id: 42, project: 'bopomo', title: 'TTS task', status: 'done', mode: 'checklist', agent_role: 'worker', updated: now - 1000 }],
+    approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+  };
+  const html = renderCalmRailShellHtml({
+    state: projSt,
+    ui: { route: 'agent', projectSlug: 'bopomo', agentKey: 'a:42', agentTab: 'tasks', overlayTaskId: 801 },
+    projects: deriveProjects(projSt),
+    views: [],
+    market: [],
+    sessDraft: 'main project demo video prompt',
+    overlayDraft: null,
+    esc,
+  });
+  const ovHtml = html.slice(html.indexOf('id="v5-task-overlay"'));
+  assert.ok(!ovHtml.includes('main project demo video prompt'), 'task overlay composer must NEVER copy main project draft');
+  assert.ok(html.slice(0, html.indexOf('id="v5-task-overlay"')).includes('main project demo video prompt'), 'main project composer must retain its own draft');
 });

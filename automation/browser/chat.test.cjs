@@ -438,6 +438,7 @@ test('rich task outcomes render colored diffs, embedded outcome HTML, Install la
 async function activityView(id = 4) {
   const page = fs.readFileSync(path.join(__dirname, '../../product-design/web/index.html'), 'utf8');
   const panels = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../product-design/web/panels.js')).href);
+  const v5Mod = await import(require('node:url').pathToFileURL(path.join(__dirname, '../../product-design/web/calm-rail-v5.js')).href);
   const inline = page.slice(page.indexOf('const esc ='), page.indexOf("$('#scroll').onscroll"));
   const scroll = { scrollHeight: 600, clientHeight: 300, scrollTop: 120, dataset: {} };
   const prompt = { value: 'unsent draft' };
@@ -447,7 +448,7 @@ async function activityView(id = 4) {
   };
   const chatMod = await load();
   const sandbox = {
-    ...chatMod, ...panels, id,
+    ...chatMod, ...panels, ...v5Mod, id,
     stepInfo(row) { stats.parses++; return chatMod.stepInfo(row); },
     $: selector => ({ '#view': display, '#scroll': scroll, '#prompt': prompt })[selector],
     JSON: { parse(text) { stats.parses++; return JSON.parse(text); }, stringify: JSON.stringify },

@@ -3,8 +3,9 @@ import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT }
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, matchSubagentRef, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, loadSavedTaskFilter, saveTaskFilter } from './calm-rail-v5-model.js';
 import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderAlwaysOnDetailHtml } from './calm-rail-v5-right-panel.js';
 import { buildComposerChips, renderInlineComposerHtml, readInlineComposerText, syncComposerDockChips, syncInlineEditorEmpty, handleInlineComposerKeydown, insertPlainTextIntoEditor, insertChipIntoEditor, removeChipNodeFromEditor, clearLiveComposer, getComposerFieldValue, isComposerEditorEl, saveEditorCaret, appendFilesToComposerList, uploadSessionFiles, revokeComposerPreviews } from './composer-inline.js';
-export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
+export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, matchesTaskFilter, countTaskFilterBuckets, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload, createOptimisticWaitingGuard } from './calm-rail-v5-model.js';
 export { renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5-right-panel.js';
+export { createWebDraftStore } from './composer-inline.js';
 
 const ico = (b, sz = 0, sw = 1.6) => `<svg${sz ? ` width="${sz}" height="${sz}"` : ''} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV = ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8), CHECK = ico('<polyline points="20 6 9 17 4 12"/>', 11, 2.5);
@@ -314,7 +315,7 @@ export function renderCalmRailShellHtml({
       : null;
     const ovBody = `<div class="v5-task-ov-inner">${renderTaskDetailBody(ovT, { aprHtml: overlayApprovalHtml || '', outHtml: overlayOutcomeHtml ?? taskOutcomeHtml, errRecHtml: overlayErrorRecoveryHtml || taskErrorRecoveryHtml, outText: overlayOutcomeText })}</div>`;
     const ovComp = ovT && ovT.assignee !== 'owner' && ovAgent
-      ? renderSessComposer({ active: true, fus: overlayFollowUps ?? sessFollowUps, qs: overlayQuotes ?? sessQuotes, els: overlayElements ?? sessElements, atts: overlayAttachments ?? sessAttachments, draft: overlayDraft ?? sessDraft, associatedTask: ovT })
+      ? renderSessComposer({ active: true, fus: overlayFollowUps ?? [], qs: overlayQuotes ?? [], els: overlayElements ?? [], atts: overlayAttachments ?? [], draft: overlayDraft ?? '', associatedTask: ovT })
       : '';
     const ovOwnerAct = ovT && ovT.assignee === 'owner' && ovT.status !== 'done'
       ? `<button type="button" class="v5-qbtn" data-v5-owner-done="${ovT.id}">Mark complete</button>`
@@ -338,6 +339,7 @@ export function createCalmRailV5Controller(deps) {
     if (!root?.querySelector) return null;
     if (key === '__home__') return root.querySelector('#v5-compose-inp');
     if (key.startsWith('__lead__:')) return root.querySelector('#v5-lead-start-inp');
+    if (key.startsWith('task:') && ui.overlayTaskId) return root.querySelector('.v5-task-modal #v5-session-inp') || root.querySelector('#v5-session-inp');
     return root.querySelector('#v5-session-inp');
   };
   const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'unread', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'unread', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', addingProjOwner: false, editingOwnerId: 0, addingObj: false, showQuiet: false, showAllReview: false, settingsOpen: false, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
@@ -1046,7 +1048,12 @@ export function createCalmRailV5Controller(deps) {
       if (rightPanel.handleInput(e)) return;
       if (e.target.id === 'v5-proj-q') { ui.projQuery = e.target.value; render(true); }
       else if (e.target.id === 'v5-view-q') { ui.viewQuery = e.target.value; render(true); }
-      else if (e.target.id === 'v5-session-inp') { const dk = composerDraftKey(); if (dk) syncDraftFromEditor(e.target, dk); }
+      else if (e.target.id === 'v5-session-inp') {
+        const assocTid = Number(e.target.closest?.('form')?.dataset?.v5AssocTask || 0);
+        const isBgComp = Boolean(e.target.closest?.('[data-v5-bg-comp]'));
+        const dk = assocTid > 0 ? taskDraftKey(assocTid) : (isBgComp ? (findAgent()?.key || '') : composerDraftKey());
+        if (dk) syncDraftFromEditor(e.target, dk);
+      }
       else if (e.target.id === 'v5-compose-inp') { syncDraftFromEditor(e.target, '__home__'); }
       else if (e.target.id === 'v5-lead-start-inp') { const ps = e.target.closest?.('form')?.dataset?.v5ProjSlug ?? ui.projectSlug ?? ''; syncDraftFromEditor(e.target, `__lead__:${ps}`); }
     });
@@ -1116,8 +1123,11 @@ export function createCalmRailV5Controller(deps) {
             const elPrefix = els.map(formatPickedElementPrompt).join('\n');
             const body = [fuPrefix, qPrefix, elPrefix, val, attText].filter(Boolean).join('\n\n');
             const targetId = curTid || a.rep.id;
+            const clearIds = [targetId, ...effFus.map(x => Number(x.id)).filter(n => n > 0)];
+            const wg = deps.markWaitingCleared?.({ taskIds: clearIds });
+            if (wg) render(true, ui.overlayTaskId ? { overlayOnly: true } : {});
             const payload = { text: body, ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
-            await deps.api(`/api/tasks/${targetId}/message`, payload);
+            try { await deps.api(`/api/tasks/${targetId}/message`, payload); } catch (sendErr) { deps.rollbackWaitingCleared?.(wg); throw sendErr; }
             revokeComposerPreviews(batch);
             if (isLogsView()) { logsPinnedBottom = true; pendingLogsBottomKey = lastShellKey || `agent:${a.key}:${ui.projectSlug}:${ui.agentTab}`; }
             await deps.tick?.();
@@ -1142,8 +1152,11 @@ export function createCalmRailV5Controller(deps) {
         }
         else if (fid === 'v5-decision-reply' && activeTaskId()) {
           if (!val) return;
+          const tid = activeTaskId();
           inp.value = '';
-          await deps.api(`/api/tasks/${activeTaskId()}/clarify`, { choice: val, answer: val, note: val });
+          const wg = deps.markWaitingCleared?.({ taskIds: [tid] });
+          render(true);
+          try { await deps.api(`/api/tasks/${tid}/clarify`, { choice: val, answer: val, note: val }); } catch (err) { deps.rollbackWaitingCleared?.(wg); throw err; }
           await deps.tick?.();
         }
         else if (fid === 'v5-add-proj-owner-form') { if (!val) return; inp.value = ''; ui.addingProjOwner = false; await deps.api('/api/tasks', { title: val, assignee: 'owner', project: ui.projectSlug || '', estimated_mins: 30 }); await deps.tick?.(); }

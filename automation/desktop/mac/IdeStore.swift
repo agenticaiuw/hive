@@ -67,6 +67,10 @@ final class IdeStore: ObservableObject {
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
     var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:], optimisticProjectReadAllAt: [String: (ts: Int64, at: Int64)] = [:]
+    var optimisticClearedWaiting: [Int: (baseUpdated: Int64, at: Int64, gen: Int)] = [:]
+    var optimisticDecidedApprovals: [String: (at: Int64, gen: Int)] = [:]
+    var stateMutationGen = 0
+    var stateRefreshQueued = false
     @Published var loadingTaskOutcomes: Set<Int> = []
     @Published var taskOutcomeErrors: Set<Int> = []
     @Published var pendingRetire: (id: Int, title: String)? = nil
@@ -100,7 +104,7 @@ final class IdeStore: ObservableObject {
     @Published var draftFiles: [String: [URL]] = [:]
     var draftSaveTasks: [String: Task<Void, Never>] = [:]
     var suppressingDraftSave = false
-    private var stateEtag = ""
+    var stateEtag = ""
     private var lastNowPublish: Date = .distantPast
     var kbViewTab = "people"
     @Published var settingsOverlay: SettingsOverlay? = nil
@@ -149,7 +153,7 @@ final class IdeStore: ObservableObject {
     @Published var input = "" {
         didSet {
             guard !suppressingDraftSave, input != oldValue else { return }
-            saveDraft(activeDraftKey, input)
+            saveDraft(sessionDraftKey, input)
         }
     }
     var draftDefaultsPersistWork: DispatchWorkItem?
@@ -321,7 +325,7 @@ final class IdeStore: ObservableObject {
             }
             draftFiles = restored
         }
-        suppressingDraftSave = true; input = uiDrafts[activeDraftKey] ?? ""; suppressingDraftSave = false
+        suppressingDraftSave = true; input = uiDrafts[sessionDraftKey] ?? ""; suppressingDraftSave = false
         guard startPolling else { return }
         refreshMacUpdateAvailability()
         installPowerObservers()
@@ -335,7 +339,7 @@ final class IdeStore: ObservableObject {
                     for ak in draftAliasKeys(for: k) where clearedAt > (uiDraftTimestamps[ak] ?? 0) {
                         uiDrafts.removeValue(forKey: ak)
                         uiDraftTimestamps[ak] = clearedAt
-                        if activeDraftKey == ak && !input.isEmpty { loadActiveDraft() }
+                        if sessionDraftKey == ak && !input.isEmpty { loadActiveDraft() }
                     }
                 }
                 for (k, v) in remote where !v.isEmpty {
@@ -352,7 +356,7 @@ final class IdeStore: ObservableObject {
                 pruneStaleDraftAliases()
                 defaults.set(uiDrafts, forKey: "hive.ui_drafts")
                 defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-                if input.isEmpty, let restored = uiDrafts[activeDraftKey], !restored.isEmpty {
+                if input.isEmpty, let restored = uiDrafts[sessionDraftKey], !restored.isEmpty {
                     loadActiveDraft()
                 }
             }
@@ -599,10 +603,14 @@ final class IdeStore: ObservableObject {
     }
 
     func refreshState() {
-        guard !pollingState else { return }
+        if pollingState { stateRefreshQueued = true; return }
         pollingState = true
+        let reqGen = stateMutationGen
         Task {
-            defer { pollingState = false }
+            defer {
+                pollingState = false
+                if stateRefreshQueued { stateRefreshQueued = false; refreshState() }
+            }
             let cond = await apiConditional("/api/state?view=dashboard", etag: stateEtag.isEmpty ? nil : stateEtag)
             let ok = cond.status == 200 || cond.status == 304
             noteConnection(ok)
@@ -636,15 +644,19 @@ final class IdeStore: ObservableObject {
                 if let next = p.rules, next != rules { rules = next }
                 var nextProjects = p.projects ?? projects
                 var nextTasks = p.tasks ?? tasks
+                var nextApprovals = p.approvals ?? approvals
                 if p.tasks != nil || p.projects != nil {
                     applyOptimisticReadState(to: &nextTasks, projects: &nextProjects)
+                }
+                if p.tasks != nil || p.approvals != nil {
+                    applyOptimisticWaitingState(to: &nextTasks, approvals: &nextApprovals, requestGen: reqGen)
                 }
                 if p.projects != nil && nextProjects != projects { projects = nextProjects }
                 if p.tasks != nil {
                     if nextTasks != tasks { tasks = nextTasks; pruneStaleDraftAliases() }
                     MacControlIndicator.shared.refreshDialogue()
                 }
-                if let next = p.approvals, next != approvals { approvals = next }
+                if p.approvals != nil, nextApprovals != approvals { approvals = nextApprovals }
                 if p.tasks != nil || p.approvals != nil { syncDockBadgeAndNotifications() }
                 if let next = p.approvalPolicies, next != approvalPolicies { approvalPolicies = next }
                 if let am = p.autonomyMode, am != autonomyMode { autonomyMode = am }

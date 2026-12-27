@@ -877,7 +877,7 @@ struct Composer: View {
         return opt
     }
     private var isTaskDraft: Bool { associatedTask.map { $0.id > 0 && !$0.isOwnerTask } ?? false }
-    private var draftKey: String { isTaskDraft ? IdeStore.taskDetailDraftKey(for: associatedTask!.id) : s.activeDraftKey }
+    private var draftKey: String { isTaskDraft ? IdeStore.taskDetailDraftKey(for: associatedTask!.id) : s.sessionDraftKey }
     private var currentText: String { isTaskDraft ? s.draft(for: draftKey) : s.input }
     private var textBinding: Binding<String> { isTaskDraft ? s.draftBinding(for: draftKey) : $s.input }
     private var blank: Bool { currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }

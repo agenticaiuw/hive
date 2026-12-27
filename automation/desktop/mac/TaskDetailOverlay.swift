@@ -70,6 +70,7 @@ struct TaskDetailOverlayCard: View {
                             sessionLevel: true,
                             associatedTask: item
                         )
+                        .id("task-overlay-composer-\(item.id)")
                         .padding(.horizontal, 12)
                         .background(Ink.bg)
                     }

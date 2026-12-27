@@ -320,3 +320,137 @@ export async function uploadSessionFiles(batch, api) {
   }
   return lines.join('\n');
 }
+
+export function createWebDraftStore({ api, getById, getChat, onClearActive, onRestoreActive }) {
+  const DKEY = 'hive_ui_drafts_v1', DTS_KEY = 'hive_ui_drafts_ts_v1';
+  const webDrafts = (() => { try { return JSON.parse(localStorage.getItem(DKEY) || '{}') || {}; } catch { return {}; } })();
+  const webDraftTs = (() => { try { return JSON.parse(localStorage.getItem(DTS_KEY) || '{}') || {}; } catch { return {}; } })();
+  const draftTimers = Object.create(null), knownServerDraftKeys = new Set();
+  const draftKeyFor = taskId => {
+    const tid = Number(taskId || 0), t = tid ? getById().get(tid) : null;
+    if (t) {
+      if (t.agent_role === 'external' && t.agent_name) return `session:x:${t.agent_name}`.slice(0, 96);
+      if (t.agent_id > 0) return `session:a:${t.agent_id}`;
+    }
+    return tid ? `chat:${tid}` : 'chat:new';
+  };
+  const draftKey = () => (getChat() ? draftKeyFor(getChat()) : 'chat:new');
+  const draftAliasKeys = (key, taskId = 0) => {
+    const k = String(key || '').trim();
+    if (!k) return [];
+    const out = [], seen = new Set(), byId = getById(), chat = getChat();
+    const add = s => { const c = String(s || '').trim(); if (c && !seen.has(c)) { seen.add(c); out.push(c); } };
+    add(k);
+    const seedTids = new Set(), seedAids = new Set(), seedExts = new Set(), tid = Number(taskId || 0);
+    if (tid > 0) { seedTids.add(tid); add(`chat:${tid}`); }
+    if (k.startsWith('chat:')) { const n = Number(k.slice(5)); if (n > 0) seedTids.add(n); }
+    else if (k.startsWith('session:a:')) { const n = Number(k.slice(10)); if (n > 0) seedAids.add(n); }
+    else if (k.startsWith('session:x:')) seedExts.add(k);
+    if (!tid && chat > 0 && k === draftKey()) { seedTids.add(Number(chat)); add(`chat:${chat}`); }
+    for (const id of seedTids) {
+      const t = byId.get(id);
+      if (t) {
+        if (t.agent_id > 0) { seedAids.add(t.agent_id); add(`session:a:${t.agent_id}`); }
+        if (t.agent_role === 'external' && t.agent_name) { const xk = `session:x:${t.agent_name}`.slice(0, 96); seedExts.add(xk); add(xk); }
+      }
+    }
+    if (seedAids.size || seedExts.size) {
+      for (const t of byId.values()) {
+        const xk = (t.agent_role === 'external' && t.agent_name) ? `session:x:${t.agent_name}`.slice(0, 96) : '';
+        if ((t.agent_id > 0 && seedAids.has(t.agent_id)) || (xk && seedExts.has(xk))) {
+          add(`chat:${t.id}`);
+          if (t.agent_id > 0) add(`session:a:${t.agent_id}`);
+          if (xk) add(xk);
+        }
+      }
+    }
+    return out;
+  };
+  const persistWebDrafts = () => { try { localStorage.setItem(DKEY, JSON.stringify(webDrafts)); localStorage.setItem(DTS_KEY, JSON.stringify(webDraftTs)); } catch {} };
+  const clearDraftAlias = (alias, ts, syncRemote) => {
+    const a = String(alias || '').trim();
+    if (!a) return;
+    clearTimeout(draftTimers[a]); delete draftTimers[a];
+    delete webDrafts[a];
+    if (ts > Number(webDraftTs[a] || 0)) webDraftTs[a] = ts;
+    knownServerDraftKeys.delete(a);
+    if (syncRemote) api('/api/drafts', { key: a, text: '', client_ts: Number(webDraftTs[a] || ts) }, 'POST', { idempotent: true }).catch(() => {});
+  };
+  const pruneStaleDraftAliases = () => {
+    const keys = Object.keys(webDrafts);
+    if (!keys.length) return;
+    let changed = false;
+    for (const k of keys) {
+      if (!webDrafts[k]) continue;
+      const aliases = draftAliasKeys(k);
+      if (aliases.length <= 1) continue;
+      const myTs = Number(webDraftTs[k] || 0);
+      let newestOtherTs = 0;
+      for (const ak of aliases) if (ak !== k) newestOtherTs = Math.max(newestOtherTs, Number(webDraftTs[ak] || 0));
+      if (newestOtherTs > myTs) {
+        clearDraftAlias(k, newestOtherTs, knownServerDraftKeys.has(k) || k.startsWith('chat:'));
+        changed = true;
+        if (draftKey() === k) onClearActive?.();
+      }
+    }
+    if (changed) persistWebDrafts();
+  };
+  const clearDraftNow = k => {
+    const canon = String(k || '').trim();
+    if (!canon) return;
+    const ts = Date.now(), chat = getChat();
+    for (const dk of draftAliasKeys(canon)) {
+      const shouldSync = dk === canon || Boolean(webDrafts[dk]) || knownServerDraftKeys.has(dk) || dk.startsWith('session:') || (chat > 0 && dk === `chat:${chat}`);
+      clearDraftAlias(dk, ts, shouldSync);
+    }
+    persistWebDrafts();
+  };
+  const saveDraft = (k, text) => {
+    const canon = String(k || '').trim();
+    if (!canon) return;
+    if (!String(text || '').trim()) return void clearDraftNow(canon);
+    const ts = Date.now();
+    webDrafts[canon] = String(text); webDraftTs[canon] = ts;
+    for (const alias of draftAliasKeys(canon)) if (alias !== canon) clearDraftAlias(alias, ts, Boolean(webDrafts[alias]) || knownServerDraftKeys.has(alias));
+    persistWebDrafts();
+    clearTimeout(draftTimers[canon]);
+    draftTimers[canon] = setTimeout(() => api('/api/drafts', { key: canon, text: String(text || ''), client_ts: ts }, 'POST', { idempotent: true }).then(() => { knownServerDraftKeys.add(canon); }).catch(() => {}), 350);
+  };
+  const loadDraft = (k, tid = 0) => {
+    const canon = String(k || '').trim();
+    if (!canon) return '';
+    if (webDrafts[canon]) return String(webDrafts[canon]);
+    const taskId = Number(tid || (canon === draftKey() ? getChat() : 0));
+    if (taskId > 0) {
+      const legacyKey = `chat:${taskId}`;
+      if (legacyKey !== canon && webDrafts[legacyKey]) {
+        const legacyText = String(webDrafts[legacyKey]), canonTs = Number(webDraftTs[canon] || 0), legacyTs = Number(webDraftTs[legacyKey] || 0);
+        if (canonTs <= legacyTs) { saveDraft(canon, legacyText); return legacyText; }
+        clearDraftAlias(legacyKey, Math.max(canonTs, Date.now()), true); persistWebDrafts();
+      }
+    }
+    return '';
+  };
+  const syncRemote = () => api('/api/drafts?with_ts=1').then(r => {
+    if (!r || typeof r !== 'object') return;
+    const remote = r.drafts && typeof r.drafts === 'object' ? r.drafts : r, rTs = r.ts && typeof r.ts === 'object' ? r.ts : {}, rCleared = r.cleared && typeof r.cleared === 'object' ? r.cleared : {};
+    for (const [k, v] of Object.entries(remote)) if (typeof v === 'string' && v) knownServerDraftKeys.add(k);
+    for (const [k, cAt] of Object.entries(rCleared)) {
+      const clearedAt = Number(cAt);
+      for (const ak of draftAliasKeys(k)) {
+        if (clearedAt > Number(webDraftTs[ak] || 0)) { delete webDrafts[ak]; webDraftTs[ak] = clearedAt; if (draftKey() === ak) onClearActive?.(); }
+      }
+    }
+    for (const [k, v] of Object.entries(remote)) {
+      if (typeof v !== 'string' || !v) continue;
+      const aliases = draftAliasKeys(k);
+      if (aliases.some(ak => Boolean(webDrafts[ak]))) continue;
+      const maxLocalTs = Math.max(0, ...aliases.map(ak => Number(webDraftTs[ak] || 0))), maxRemoteCleared = Math.max(0, ...aliases.map(ak => Number(rCleared[ak] || 0))), remTs = Number(rTs[k] || 0);
+      if ((maxRemoteCleared > 0 && remTs <= maxRemoteCleared) || (maxLocalTs > 0 && remTs <= maxLocalTs)) continue;
+      webDrafts[k] = v; if (remTs > 0) webDraftTs[k] = remTs;
+    }
+    pruneStaleDraftAliases(); persistWebDrafts();
+    onRestoreActive?.(loadDraft(draftKey()));
+  }).catch(() => {});
+  return { draftKeyFor, draftKey, pruneStaleDraftAliases, loadDraft, clearDraftNow, saveDraft, syncRemote };
+}

@@ -229,13 +229,13 @@ pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i6
     let prog = if approved { "Approved — continuing…" } else { "Approval updated — continuing…" };
     if agent_id > 0 {
         hive.db.run(
-            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and (progress='Waiting for approval in floating window' or lower(coalesce(progress,'')) like 'waiting for approval%')",
+            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, needs_kind=case when status='needs' and coalesce(needs_is_error,0)=0 then '' else needs_kind end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where agent_id=? and (progress='Waiting for approval in floating window' or lower(coalesce(progress,'')) like 'waiting for approval%')",
             args!(prog, ts, agent_id),
         );
     }
     if task_id > 0 {
         hive.db.run(
-            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and ((status='needs' and coalesce(needs_is_error,0)=0) or (status='working' and (progress like '[blocked]%' or lower(progress) like 'waiting%')))",
+            "update tasks set status=case when status='needs' and coalesce(needs_is_error,0)=0 then 'working' else status end, needs_kind=case when status='needs' and coalesce(needs_is_error,0)=0 then '' else needs_kind end, why=case when status='needs' and coalesce(needs_is_error,0)=0 then null else why end, need=case when status='needs' and coalesce(needs_is_error,0)=0 then null else need end, progress=case when trim(coalesce(progress,''))='' or progress like '[blocked]%' or lower(progress) like 'waiting%' then ? else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and ((status='needs' and coalesce(needs_is_error,0)=0) or (status='working' and (progress like '[blocked]%' or lower(progress) like 'waiting%')))",
             args!(prog, ts, task_id),
         );
     }
@@ -881,14 +881,15 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     } else if detail.trim().is_empty() { format!("Clarification selected: {}", choice.trim()) }
     else { format!("Clarification selected: {} — {}", choice.trim(), detail.trim()) };
     if !note.trim().is_empty() && !note.trim().eq_ignore_ascii_case(choice.trim()) { reply.push_str(&format!("\nAdditional owner note: {}", note.trim())); }
-    hive.message_task(task_id, 0, &reply, "owner")?;
-    hive.db.run("update tasks set status='working', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs'", args!(now(), task_id));
+    let ts = now();
+    hive.db.run("update tasks set status='working', needs_kind='', why=null, need=null, progress=case when lower(coalesce(progress,'')) like '[blocked]%' then '' else progress end, view_rev=coalesce(view_rev,0)+1, updated=? where id=? and status='needs'", args!(ts, task_id));
     resolve_open_clarifications(hive, task_id, 0, "answered");
     if crate::db::view_guard::is_clarify_only_view(&prior_view) {
         let _ = crate::db::ops::set_task_view_checked(hive, task_id, "", &Value::Null, false);
     } else {
-        hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(now(), task_id));
+        hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
     }
+    hive.message_task(task_id, 0, &reply, "owner")?;
     hive.bump();
     let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "saved_preference": saved_pref});
     if let Some(ans_obj) = resolved_answers { resp["answers"] = Value::Object(ans_obj); }
