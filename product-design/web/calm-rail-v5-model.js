@@ -56,12 +56,35 @@ const taskHarness = t => {
   if (t?.agent_role === 'external' || t?.mode === 'external' || (t?.agent_role !== 'worker' && n.includes(':') && hit)) return hit ? hit[1] : 'External';
   return 'Hive';
 };
-const taskRank = t => t.status === 'needs' ? 0 : t.status === 'working' ? 1 : t.status === 'done' ? 3 : 2;
+const taskRank = t => isTaskOwnerWaiting(t) ? 0 : t.status === 'needs' ? 1 : t.status === 'working' ? 2 : t.status === 'done' ? 4 : 3;
 const sortSessionTasks = list => [...(list || [])].sort((a, b) => taskRank(a) - taskRank(b) || (+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id));
+export const isTaskOwnerWaiting = t => Boolean(t && t.status === 'needs' && t.needs_kind !== 'parent' && t.needs_kind !== 'harness');
+export const taskSubOwnerWaitingCount = t => Math.max(0, Number(t?.subagent_owner_waiting_count || 0) || 0);
 export const isSubWorking = s => /^(working|running|active|in_?progress)$/i.test(String(s?.status || '').trim());
-export const isSubError = s => /^(error|failed)$/i.test(String(s?.status || '').trim());
-const subRank = s => isSubWorking(s) ? 0 : /^(needs|waiting_on|open|queued)$/i.test(String(s?.status || '').trim()) ? 1 : 2;
+export const isSubError = s => /^(error|failed)$/i.test(String(s?.status || '').trim()) || (s?.status === 'needs' && (s?.needs_kind === 'error' || s?.needs_is_error === true));
+export const isSubOwnerWaiting = s => Boolean(s && s.status === 'needs' && (s.needs_kind === 'owner' || (!s.needs_kind && !isSubError(s) && s.human_required === true)));
+export function subNeedsLabel(s) {
+  if (!s) return '';
+  if (isSubError(s)) return 'Error';
+  if (s.needs_kind === 'owner') return 'Waiting on you';
+  if (s.needs_kind === 'parent') return 'Waiting on parent';
+  if (s.needs_kind === 'harness') return 'Paused by check';
+  if (s.status === 'needs') return s.human_required === true ? 'Waiting on you' : 'Waiting';
+  return '';
+}
+const subRank = s => {
+  if (isSubOwnerWaiting(s)) return 0;
+  if (isSubWorking(s)) return 1;
+  if (isSubError(s)) return 2;
+  if (/^(needs|waiting_on|open|queued)$/i.test(String(s?.status || '').trim())) return 3;
+  return 4;
+};
 export const sortSessionSubagents = list => [...(list || [])].sort((a, b) => subRank(a) - subRank(b) || (Number(b?.updated) || 0) - (Number(a?.updated) || 0) || String(a?.id || '').localeCompare(String(b?.id || '')));
+export const matchSubagentRef = (sub, ref) => {
+  const r = String(ref || '');
+  if (!r || !sub) return false;
+  return String(sub.id) === r || (Number(sub.task_id) > 0 && (String(sub.task_id) === r || `task-${sub.task_id}` === r)) || String(sub.name || '').toLowerCase() === r.toLowerCase();
+};
 
 export function stableSessionTitle(tasks = []) {
   const ordered = [...(tasks || [])].filter(Boolean).sort((a, b) => {
@@ -123,11 +146,13 @@ export const ACTIVE_AGENT_STATUSES = new Set(['working', 'open', 'queued']);
 
 export function deriveProjects(state) {
   const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
+  const isArchived = p => String(p?.status || '').toLowerCase() === 'archived';
   const hasFolderOf = p => Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
   const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
-  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
+  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, ownWaiting: 0, subWaitFromTasks: 0, subOwnerWaiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0 }), map.get(sl));
   const namedReg = reg.filter(p => { const s = String(p?.slug || '').trim(); return s && !isPathLike(normFsPath(s)); });
   for (const p of reg) {
+    if (isArchived(p)) continue;
     const rawSlug = String(p?.slug || '').trim();
     if (!rawSlug) continue;
     const sl = isPathLike(normFsPath(rawSlug)) ? canonicalProjectSlug(rawSlug, namedReg) : rawSlug;
@@ -143,18 +168,21 @@ export function deriveProjects(state) {
     g.tasks.push(t);
     if (t.assignee !== 'owner') {
       g.agentTaskCount++;
-      if (t.status === 'needs') g.waiting++;
+      if (isTaskOwnerWaiting(t)) g.ownWaiting++;
       else if (ACTIVE_AGENT_STATUSES.has(t.status)) { g.active++; if (t.status === 'working') g.working++; }
       else if (t.status === 'done') { g.done++; if (isPanelTaskUnread(t)) g.unreadDone++; }
+      g.subWaitFromTasks += taskSubOwnerWaitingCount(t);
     }
     g.latest = Math.max(g.latest, +(t.updated || t.at || 0));
   }
-  return [...map.values()].filter(p => p.tasks.length || p.slug).map(g => {
+  return [...map.values()].filter(p => (p.tasks.length || p.slug) && !isArchived(meta.get(String(p.slug || '').toLowerCase()))).map(g => {
     const p = meta.get(String(g.slug || '').toLowerCase());
     g.done = Math.max(g.done, Number(p?.done_count || 0) || 0);
     g.unreadDone = Math.max(g.unreadDone, Number(p?.unread_done_count || 0) || 0);
+    g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
+    g.waiting = g.ownWaiting + g.subOwnerWaiting;
     g.tasks = sortSessionTasks(g.tasks);
-    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (x.status === 'needs' || x.status === 'working')) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
+    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || x.status === 'working')) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
     return g;
   }).sort((a, b) => (b.waiting - a.waiting) || (b.active - a.active) || (b.latest - a.latest));
 }
@@ -197,10 +225,21 @@ export function deriveProjectAgents(tasks = [], projects = []) {
       return (Number(a.id) || 0) - (Number(b.id) || 0);
     });
     const sorted = sortSessionTasks(raw);
-    const rep = sorted.find(x => x.status === 'needs') || sorted.find(x => x.status === 'working') || sorted[0];
+    const rep = sorted.find(x => isTaskOwnerWaiting(x)) || sorted.find(x => x.status === 'needs') || sorted.find(x => x.status === 'working') || sorted[0];
     const rootTask = byCreated.find(x => x.mode !== 'checklist') || byCreated[0] || rep;
-    const waiting = raw.filter(t => t.status === 'needs').length;
-    const hasError = raw.some(t => t.status === 'needs' && isNeedsError(t));
+    const ownWaiting = raw.filter(isTaskOwnerWaiting).length;
+    const subOwnerWaiting = raw.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
+    const waiting = ownWaiting + subOwnerWaiting;
+    const waitingSubagentIds = [];
+    for (const t of sorted) {
+      if (Array.isArray(t?.waiting_subagent_ids)) {
+        for (const sid of t.waiting_subagent_ids) {
+          const s = String(sid || '').trim();
+          if (s && !waitingSubagentIds.includes(s)) waitingSubagentIds.push(s);
+        }
+      }
+    }
+    const hasError = raw.some(t => isTaskOwnerWaiting(t) && isNeedsError(t));
     const working = raw.filter(t => t.status === 'working').length;
     const active = raw.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)).length;
     const done = raw.filter(t => t.status === 'done').length;
@@ -209,7 +248,7 @@ export function deriveProjectAgents(tasks = [], projects = []) {
     agents.push({
       key, id: key, title: stableSessionTitle(byCreated), harness: taskHarness(rep),
       rep, rootTask, projectSlug: canonicalProjectSlug(rep?.project || rootTask?.project || '', projects),
-      tasks: sorted, waiting, hasError, working, active, done, unreadDone, total: raw.length, latest,
+      tasks: sorted, waiting, ownWaiting, subOwnerWaiting, waitingSubagentIds, hasError, working, active, done, unreadDone, total: raw.length, latest,
     });
   }
   agents.sort((a, b) => (b.waiting - a.waiting) || (b.working - a.working) || (b.active - a.active) || (b.latest - a.latest));
@@ -272,32 +311,75 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
     for (const t of a.tasks) if (t.assignee !== 'owner' && isHealthyExternalProjectTask(t) && !leadIds.has(+t.id)) { leadIds.add(+t.id); mergedLeadTasks.push(t); }
   }
   const sortedLead = sortSessionTasks(mergedLeadTasks);
-  const leadAgent = {
-    ...chosen, projectSlug: canon, tasks: sortedLead, total: sortedLead.length,
-    waiting: sortedLead.filter(t => t.status === 'needs').length,
-    working: sortedLead.filter(t => t.status === 'working').length,
-    active: sortedLead.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)).length,
-    done: sortedLead.filter(t => t.status === 'done').length,
-    unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
-    hasError: sortedLead.some(t => t.status === 'needs' && isNeedsError(t)),
-    latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
-  };
   const secondary = candidates.filter(a => a.key !== chosen.key && a.tasks.some(t => !isHealthyExternalProjectTask(t))).map(a => {
     const rep = a.rep, sid = Number(rep?.agent_id) > 0 ? `agent-${rep.agent_id}` : `task-${rep.id}`;
-    const st = a.hasError ? 'error' : (a.working > 0 ? 'working' : (a.waiting > 0 ? 'needs' : (rep?.status || 'done')));
+    const st = a.hasError ? 'error' : (a.working > 0 ? 'working' : ((a.waiting > 0 || rep?.status === 'needs') ? 'needs' : (rep?.status || 'done')));
     const sum = rep?.outcome || rep?.why || rep?.progress || '';
-    return { id: sid, kind: 'project_subagent', name: a.title || 'Subagent', status: st, prompt: rep?.title || '', summary: sum, activity: sum, model: rep?.agent_model || '', effort: rep?.agent_effort || '', task_id: Number(rep?.id || 0), agent_id: Number(rep?.agent_id || 0), updated: a.latest, has_history: true };
+    return {
+      id: sid, kind: 'project_subagent', name: a.title || 'Subagent', status: st,
+      prompt: rep?.title || '', summary: sum, activity: sum,
+      model: rep?.agent_model || '', effort: rep?.agent_effort || '',
+      task_id: Number(rep?.id || 0), agent_id: Number(rep?.agent_id || 0),
+      updated: a.latest, has_history: true,
+      needs_kind: rep?.needs_kind || (a.hasError ? 'error' : ''),
+      needs_is_error: Boolean(rep?.needs_is_error),
+      why: rep?.why || '',
+      need: rep?.need || '',
+      human_required: Boolean(rep?.human_required),
+    };
   });
   for (const t of projTasks) {
     if (t.assignee === 'owner' || !isExplicitSub(t)) continue;
     const aid = Number(t.agent_id || 0), tid = Number(t.id || 0);
     if ((chosenAid > 0 && aid === chosenAid) || (aid === 0 && tid === chosenTid)) continue;
     const sid = aid > 0 ? `agent-${aid}` : `task-${tid}`;
-    const isErr = t.status === 'needs' && isNeedsError(t);
+    const isErr = t.status === 'needs' && (isNeedsError(t) || t.needs_kind === 'error');
     const sum = t.outcome || t.why || t.progress || '';
-    secondary.push({ id: sid, kind: 'project_subagent', name: cleanLabel(t.session_title || t.title) || 'Subagent', status: isErr ? 'error' : (t.status || 'done'), prompt: t.title || '', summary: sum, activity: sum, model: t.agent_model || '', effort: t.agent_effort || '', task_id: tid, agent_id: aid, updated: Number(t.updated || t.at || 0), has_history: true });
+    secondary.push({
+      id: sid, kind: 'project_subagent', name: cleanLabel(t.session_title || t.title) || 'Subagent',
+      status: isErr ? 'error' : (t.status || 'done'),
+      prompt: t.title || '', summary: sum, activity: sum,
+      model: t.agent_model || '', effort: t.agent_effort || '',
+      task_id: tid, agent_id: aid,
+      updated: Number(t.updated || t.at || 0), has_history: true,
+      needs_kind: t.needs_kind || (isErr ? 'error' : ''),
+      needs_is_error: Boolean(t.needs_is_error),
+      why: t.why || '',
+      need: t.need || '',
+      human_required: Boolean(t.human_required),
+    });
   }
-  return { slug: canon, label, leadAgent, secondarySubagents: mergeProjectSubagents(liveSubagents, secondary), ownerTasks };
+  const mergedSubs = mergeProjectSubagents(liveSubagents, secondary);
+  const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length;
+  const leadSubWaitFromTasks = sortedLead.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
+  const liveSubOwnerWaiting = mergedSubs.filter(isSubOwnerWaiting).length;
+  const leadSubOwnerWaiting = Math.max(leadSubWaitFromTasks, liveSubOwnerWaiting);
+  const leadWaitSubIds = [];
+  for (const t of sortedLead) {
+    if (Array.isArray(t?.waiting_subagent_ids)) {
+      for (const sid of t.waiting_subagent_ids) {
+        const s = String(sid || '').trim();
+        if (s && !leadWaitSubIds.includes(s)) leadWaitSubIds.push(s);
+      }
+    }
+  }
+  for (const s of mergedSubs) {
+    if (isSubOwnerWaiting(s) && s?.id && !leadWaitSubIds.includes(String(s.id))) leadWaitSubIds.push(String(s.id));
+  }
+  const leadAgent = {
+    ...chosen, projectSlug: canon, tasks: sortedLead, total: sortedLead.length,
+    waiting: leadOwnWaiting + leadSubOwnerWaiting,
+    ownWaiting: leadOwnWaiting,
+    subOwnerWaiting: leadSubOwnerWaiting,
+    waitingSubagentIds: leadWaitSubIds,
+    working: sortedLead.filter(t => t.status === 'working').length,
+    active: sortedLead.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)).length,
+    done: sortedLead.filter(t => t.status === 'done').length,
+    unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
+    hasError: sortedLead.some(t => isTaskOwnerWaiting(t) && isNeedsError(t)),
+    latest: Math.max(chosen.latest, ...sortedLead.map(t => +(t.updated || t.at || 0))),
+  };
+  return { slug: canon, label, leadAgent, secondarySubagents: mergedSubs, ownerTasks };
 }
 
 export function groupProjectTasks(rows = []) {
@@ -319,16 +401,23 @@ export function deriveViews(state) {
   return out.length ? out : [{ id: 'notes', label: 'Knowledge Base', kinds: ['note'], items: [] }];
 }
 
-const isExtTask = t => Boolean(t && (t.session_is_external === true || t.agent_role === 'external' || t.mode === 'external'));
+export const isExtTask = t => Boolean(t && (t.session_is_external === true || t.agent_role === 'external' || t.mode === 'external'));
 const normExecTarget = t => {
   const et = String(t?.execution_target || '').trim().toLowerCase();
   return (et === 'mac' || et === 'windows' || et === 'vm') ? et : '';
 };
 export const sessionTransferMeta = t => {
   if (!(Number(t?.id) > 0)) return null;
-  if (normExecTarget(t) === 'vm') return null;
   return isExtTask(t) ? { id: +t.id, agentId: +t.agent_id || 0, isExternal: true, target: 'hive', label: 'Transfer to Hive' } : null;
 };
+
+export function computeOwnerWaitCount(state) {
+  const tasks = state?.tasks || [], aps = state?.approvals || [], regProjs = state?.projects || [];
+  const waitT = tasks.filter(t => t && isTaskOwnerWaiting(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
+  const allAgents = deriveProjectAgents(tasks, regProjs);
+  const subWait = allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
+  return waitT.length + aps.length + subWait;
+}
 const parseTaskNodes = raw => {
   if (Array.isArray(raw)) return raw.map(x => String(x || '').trim().toLowerCase()).filter(Boolean);
   if (typeof raw === 'string' && raw.trim()) {

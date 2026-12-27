@@ -1,9 +1,9 @@
 // Hive unified shell (Project -> Agent Session -> Task) + Structured Multi-Field Review.
 import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT } from './chat.js';
-import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, normalizeReviewField, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
-import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree } from './calm-rail-v5-right-panel.js';
-export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
-export { renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree } from './calm-rail-v5-right-panel.js';
+import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, matchSubagentRef, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields } from './calm-rail-v5-model.js';
+import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderAlwaysOnDetailHtml } from './calm-rail-v5-right-panel.js';
+export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload } from './calm-rail-v5-model.js';
+export { renderRightPanelHtml, extractInteractiveDeliverables, renderInteractiveDeliverablesHtml, buildProjectFileTree, getStructuredDraft, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5-right-panel.js';
 
 const ico = (b, sz = 0, sw = 1.6) => `<svg${sz ? ` width="${sz}" height="${sz}"` : ''} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV = ico('<polyline points="9 18 15 12 9 6"/>', 14, 1.8), CHECK = ico('<polyline points="20 6 9 17 4 12"/>', 11, 2.5);
@@ -19,35 +19,6 @@ const IC = {
 };
 
 const runtimeBadgeHtml = (rt, esc) => !rt?.label ? '' : `<span class="v5-rt-badge ${rt.tone}" data-v5-runtime="${esc(rt.location || 'unknown')}">${rt.tone !== 'neutral' ? '<span class="v5-rt-dot" aria-hidden="true"></span>' : ''}${rt.icon === 'cloud' ? IC.cloud : IC.device}<span>${esc(rt.label)}</span></span>`;
-const srDrafts = new Map(), srSubmitted = new Map(), srErrShown = new Set(), srBusy = new Set(), srKey = (tid, cid) => `${+tid || 0}:${cid || ''}`;
-export const getStructuredDraft = (tid, clarify) => ({ ...defaultStructuredAnswers(clarify?.fields || []), ...(srDrafts.get(srKey(tid, clarify?.id)) || {}) });
-export function structuredReviewHtml({ task, clarify, values = null, submitted = null, submitting = false, showValidation = false, esc }) {
-  if (!hasStructuredReviewFields(clarify)) return '';
-  const tid = +(task?.id || clarify?.task_id || 0), cid = String(clarify?.id || ''), key = srKey(tid, cid), cur = values || getStructuredDraft(tid, clarify), subTxt = submitted ?? srSubmitted.get(key) ?? null, busy = submitting || srBusy.has(key), showErr = showValidation || srErrShown.has(key);
-  if (subTxt) return `<section id="structured-review" class="sr-card" data-task-id="${tid}" data-clarify-id="${esc(cid)}" aria-label="Submitted review"><div class="v5-pad v5-col" style="gap:8px"><div style="display:flex;align-items:center;gap:8px;font-weight:500;color:var(--good)">${CHECK}<span>Response sent</span></div><div class="v5-muted" style="white-space:pre-wrap">${esc(subTxt)}</div></div></section>`;
-  const entries = resolveReviewFields(clarify.fields, cur), { valid, missing } = validateStructuredReview(clarify.fields, cur), missIds = new Set(missing.map(m => m.id)), mod = isStructuredReviewModified(clarify.fields, cur), q = String(clarify.question || task?.need || 'Review details before proceeding').trim(), why = String(clarify.why || '').trim(), safe = v => JSON.stringify(v).replace(/"/g, '&quot;'), tip = h => h ? ` title="${esc(h)}"` : '';
-  const rows = entries.map(({ f, val }) => {
-    const err = showErr && missIds.has(f.id) ? '<div class="sr-error">Required before sending.</div>' : '';
-    if (f.kind === 'choice' || f.kind === 'multi') { const sel = f.kind === 'multi' ? new Set(val) : null; return `<div class="sr-field" data-sr-field="${esc(f.id)}"><span class="v5-meta"${tip(f.hint)}>${esc(f.label)}</span><div class="sr-choices" role="${f.kind === 'multi' ? 'group' : 'radiogroup'}" aria-label="${esc(f.label)}">${f.options.map(o => `<button type="button" class="sr-opt" data-sr-choice="${esc(f.id)}" aria-pressed="${f.kind === 'multi' ? (sel.has(o.value) || sel.has(o.label)) : (val === o.value || val === o.label)}"${tip(o.detail || f.hint)} onclick="window.${f.kind === 'multi' ? '__hiveSrMulti' : '__hiveSrSet'}?.(${tid},${safe(cid)},${safe(f.id)},${safe(o.value)})">${esc(o.label)}</button>`).join('')}</div>${err}</div>`; }
-    if (f.kind === 'toggle' || f.kind === 'confirm') { const tg = f.kind === 'toggle'; return `<div class="sr-field" data-sr-field="${esc(f.id)}"><button type="button" class="${tg ? 'sr-trow' : 'sr-crow'}" role="${tg ? 'switch' : 'checkbox'}" aria-checked="${val}"${tip(f.hint)} onclick="window.__hiveSrSet?.(${tid},${safe(cid)},${safe(f.id)},${!val})">${tg ? `<span>${esc(f.label)}</span><span class="sr-sw" aria-hidden="true"></span>` : `<span class="sr-cbox" aria-hidden="true">${CHECK}</span><span>${esc(f.label)}</span>`}</button>${err}</div>`; }
-    const fid = `sr-inp-${tid}-${f.id.replace(/[^a-zA-Z0-9_-]/g, '_')}`, ph = f.placeholder || f.hint || '', ext = f.url ? `<a class="v5-link" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.urlLabel)} ↗</a>` : '';
-    const ctrl = f.multiline ? `<textarea id="${fid}" class="sr-textarea${err ? ' invalid' : ''}" placeholder="${esc(ph)}"${tip(f.hint)} oninput="window.__hiveSrInput?.(${tid},${safe(cid)},${safe(f.id)},this.value)">${esc(val)}</textarea>` : `<input id="${fid}" type="text" class="sr-input${f.mono ? ' mono' : ''}${err ? ' invalid' : ''}" value="${esc(val)}" placeholder="${esc(ph)}"${tip(f.hint)} oninput="window.__hiveSrInput?.(${tid},${safe(cid)},${safe(f.id)},this.value)">`;
-    return `<div class="sr-field" data-sr-field="${esc(f.id)}"><div class="v5-flex-sb"><label class="v5-meta" for="${fid}"${tip(f.hint)}>${esc(f.label)}</label>${ext}</div>${ctrl}${err}</div>`;
-  }).join('');
-  const cta = clarify.submit_label || (mod ? 'Confirm & send' : 'Approve defaults'), foot = valid ? (mod ? 'Ready to send changes' : 'Defaults pre-filled') : `${missing.length} required ${missing.length === 1 ? 'field' : 'fields'} remaining`;
-  return `<section id="structured-review" class="sr-card" data-task-id="${tid}" data-clarify-id="${esc(cid)}" aria-label="Structured review"><div class="sr-head v5-flex-sb"><div><h3 class="v5-h2">${esc(q)}</h3>${why && why.toLowerCase() !== q.toLowerCase() ? `<p class="v5-muted" style="margin:6px 0 0">${esc(why)}</p>` : ''}</div><span class="v5-meta">${entries.length} ${entries.length === 1 ? 'field' : 'fields'}</span></div><div class="v5-col" style="gap:0">${rows}</div><div class="sr-footer v5-flex-sb"><span class="v5-meta">${esc(foot)}</span><div class="v5-acts">${mod ? `<button type="button" class="v5-qbtn" onclick="window.__hiveSrReset?.(${tid},${safe(cid)})">Reset defaults</button>` : ''}<button type="button" class="v5-pbtn${valid ? '' : ' pending'}" data-sr-submit="1" data-primary="1" ${busy ? 'disabled' : ''} onclick="window.__hiveSrSubmit?.(${tid},${safe(cid)})">${busy ? 'Sending…' : esc(cta)}</button></div></div></section>`;
-}
-export function bindStructuredReviewHandlers({ api, getClarify, onSubmitted, note, rerender }) {
-  if (typeof globalThis === 'undefined') return;
-  const setD = (tid, cid, fn) => { const k = srKey(tid, cid), c = getClarify(tid), nxt = fn(getStructuredDraft(tid, c), c); srDrafts.set(k, nxt); return { k, c, nxt }; };
-  Object.assign(globalThis, {
-    __hiveSrSet: (tid, cid, fid, val) => { setD(tid, cid, cur => ({ ...cur, [fid]: val })); rerender(); },
-    __hiveSrMulti: (tid, cid, fid, val) => { setD(tid, cid, cur => { const a = Array.isArray(cur[fid]) ? [...cur[fid]] : []; return { ...cur, [fid]: a.includes(val) ? a.filter(x => x !== val) : [...a, val] }; }); rerender(); },
-    __hiveSrInput: (tid, cid, fid, val) => { const { c, nxt } = setD(tid, cid, cur => ({ ...cur, [fid]: val })), card = globalThis.document?.querySelector?.(`#structured-review[data-task-id="${tid}"]`); if (card && c?.fields) { const { valid, missing } = validateStructuredReview(c.fields, nxt), mod = isStructuredReviewModified(c.fields, nxt), b = card.querySelector('[data-sr-submit]'), m = card.querySelector('.sr-footer .v5-meta'); if (b) { b.textContent = c.submit_label || (mod ? 'Confirm & send' : 'Approve defaults'); b.classList.toggle('pending', !valid); } if (m) m.textContent = valid ? (mod ? 'Ready to send changes' : 'Defaults pre-filled') : `${missing.length} required ${missing.length === 1 ? 'field' : 'fields'} remaining`; } },
-    __hiveSrReset: (tid, cid) => { srDrafts.delete(srKey(tid, cid)); srErrShown.delete(srKey(tid, cid)); rerender(); },
-    __hiveSrSubmit: async (tid, cid) => { const c = getClarify(tid), k = srKey(tid, cid); if (!hasStructuredReviewFields(c) || srBusy.has(k)) return; const vals = getStructuredDraft(tid, c), chk = validateStructuredReview(c.fields, vals); if (!chk.valid) { srErrShown.add(k); rerender(); globalThis.document?.querySelector?.(`[data-sr-field="${chk.missing[0]?.id}"] input,[data-sr-field="${chk.missing[0]?.id}"] textarea`)?.focus?.(); return; } const payload = buildStructuredReviewPayload(c.fields, vals); srBusy.add(k); rerender(); try { await api(`/api/tasks/${+tid}/clarify`, { ...payload, choice: payload.answer }, 'POST', { idempotent: true }); srSubmitted.set(k, payload.answer); srDrafts.delete(k); srErrShown.delete(k); onSubmitted?.(+tid, payload); } catch (e) { note?.(e.message || 'Could not send response.'); } finally { srBusy.delete(k); rerender(); } },
-  });
-}
 
 
 const fmtDay = now => { try { return new Date(now || Date.now()).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }); } catch { return 'Today'; } };
@@ -65,7 +36,7 @@ export function renderCalmRailShellHtml({
   state, ui, projects, views, market,
   folderProjects = null, standaloneSessions = null, rightPanel = null, renderMd = null,
   taskOutcomeHtml = '', settingsBodyHtml = '', approvalBannerHtml = '',
-  agentLogsHtml = '', agentSubagents = [], openSubTranscript = null,
+  agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null,
   sessFollowUps = [], sessQuotes = [], sessElements = [], sessAttachments = [], sessDraft = '',
   taskErrorRecoveryHtml = '', orchestratorLogsHtml = '',
   overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '', taskOutcomeText = '', overlayOutcomeText = '',
@@ -73,13 +44,13 @@ export function renderCalmRailShellHtml({
   homeAttachments = [], homeDraft = '', leadAttachments = [], leadDraft = '', esc,
 }) {
   const now = state?.now || Date.now(), tasks = state?.tasks || [], aps = state?.approvals || [], apps = state?.apps || [], alwaysOn = state?.always_on_agents || [], regProjs = state?.projects || [];
-  const waitT = tasks.filter(t => t && t.status === 'needs' && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
+  const waitT = tasks.filter(t => t && isTaskOwnerWaiting(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
   const workT = tasks.filter(t => t && ACTIVE_AGENT_STATUSES.has(t.status) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
-  const waitCnt = waitT.length + aps.length;
   const fProjects = folderProjects ?? deriveFolderProjects(state), sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
   const railTab = ui.railTab === 'sessions' ? 'sessions' : 'projects';
   const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && (now - Number(n?.seen || 0)) < 90000));
   const allAgents = deriveProjectAgents(tasks, regProjs);
+  const waitCnt = waitT.length + aps.length + allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
   const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs);
   const hasOverlay = Number(ui.overlayTaskId || 0) > 0;
   let leadInfo = null;
@@ -130,8 +101,8 @@ export function renderCalmRailShellHtml({
     `data-v5-task="${t.id}"`, esc, `v5-srow${t.status === 'done' && !isPanelTaskUnread(t) ? ' is-read' : ''}`,
     `<span class="${taskRowDotClass(t)}"></span>`
   );
-  const ownerRowHtml = (ot, isHome = false) => {
-    const cls = `${isHome ? 'v5-row v5-owner-home' : 'v5-srow v5-owner-row'}${ot.status === 'done' ? ' done' : ''}`;
+  const ownerRowHtml = ot => {
+    const cls = `v5-srow v5-owner-row${ot.status === 'done' ? ' done' : ''}`;
     if (Number(ui.editingOwnerId || 0) === +ot.id) {
       return `<div class="${cls}"><form id="v5-edit-owner-form" class="v5-owner-edit-form" data-v5-edit-owner-id="${ot.id}"><input id="v5-edit-owner-inp" class="v5-in" type="text" value="${esc(ot.title || '')}" aria-label="Edit task title"><button type="submit" class="v5-qbtn">Save</button><button type="button" class="v5-qbtn" data-v5-owner-edit-cancel="1">Cancel</button></form></div>`;
     }
@@ -187,21 +158,36 @@ export function renderCalmRailShellHtml({
     return `${aprHtml}${rendered}`;
   };
   const rpOpen = Boolean(rightPanel?.open);
-  const rpToggleBtn = (subCnt = 0) => `<button type="button" class="v5-qbtn${rpOpen ? ' on' : ''}" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" title="${rpOpen ? 'Hide inspector panel' : 'Open inspector panel'}">${IC.panel}<span>Panel${subCnt ? ` (${subCnt})` : ''}</span></button>`;
+  const rpToggleBtn = (subCnt = 0, waitSubCnt = 0) => {
+    const badge = waitSubCnt > 0 ? `${waitSubCnt} waiting` : (subCnt ? `${subCnt}` : '');
+    return `<button type="button" class="v5-qbtn${rpOpen ? ' on' : ''}" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" title="${rpOpen ? 'Hide inspector panel' : 'Open inspector panel'}">${IC.panel}<span>Panel${badge ? ` (${badge})` : ''}</span></button>`;
+  };
   const taskLimit = Number(ui.taskLimit) > 0 ? Number(ui.taskLimit) : 60;
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
 
   let main = '', panelSubagents = sortSessionSubagents(agentSubagents);
   if (ui.route === 'home') {
-    const waitFeed = [...aps.map(a => ({ id: a.id, tid: +a.task_id || 0, title: a.summary || a.task_title || a.target_app || 'Approval needed', wait: true, alert: false, meta: 'Approval' })), ...waitT.map(t => ({ id: t.id, tid: t.id, title: t.title || t.session_title, wait: true, alert: isNeedsError(t), meta: isNeedsError(t) ? 'Attention' : 'Waiting' }))];
-    const projLabelFor = slug => projects.find(p => p.slug === slug)?.label || projectDisplayLabel(slug, regProjs.find(p => String(p?.slug || '').toLowerCase() === String(slug || '').toLowerCase()));
-    const workFeed = workT.map(t => ({ id: t.id, tid: t.id, title: t.title || t.session_title, wait: false, alert: false, meta: projLabelFor(canonicalProjectSlug(t.project, regProjs)) }));
-    const owners = tasks.filter(t => t && t.assignee === 'owner' && !['done', 'dropped'].includes(t.status));
-    const waitRows = waitFeed.map(it => v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, it.tid ? `data-v5-task="${it.tid}"` : `data-v5-apr="${esc(it.id)}"`, esc, 'v5-row', `<span class="v5-dot${it.alert ? ' alert' : ' cobalt'}"></span>`)).join('');
-    const actRows = (ui.homeAllAct ? workFeed : workFeed.slice(0, 8)).map(it => v5Row(it.title, `<span class="v5-meta">${esc(it.meta)}</span>`, `data-v5-task="${it.tid}"`, esc, 'v5-row', '<span class="v5-dot good"></span>')).join('');
-    const dayRows = (ui.homeAllDay ? owners : owners.slice(0, 8)).map(x => ownerRowHtml(x, true)).join('');
-    const waitSecHtml = waitFeed.length ? `<div style="margin-bottom:18px"><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${waitFeed.length}</span></div><div class="v5-col" style="gap:0">${waitRows}</div></div>` : '';
-    main = `<div class="v5-canvas-wide"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${(() => { const hc = renderAttChips(homeAttachments, "home"); return `<form id="v5-home-composer" class="v5-comp">${hc ? `<div class="v5-comp-chips">${hc}</div>` : ""}<div class="v5-comp-row">${attachLabel("home")}<input id="v5-compose-inp" type="text" value="${esc(homeDraft)}" placeholder="Ask or delegate anything…" aria-label="Ask or delegate anything" autocomplete="off"><button type="submit" class="v5-send" aria-label="Send request">${IC.send}</button></div></form>`; })()}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}<div class="v5-cols"><section>${waitSecHtml}<div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Active tasks</h2><span class="v5-meta">${workFeed.length}</span></div><div class="v5-col" style="gap:0">${actRows || '<div class="v5-muted" style="padding:10px 0">No active agent tasks right now.</div>'}</div>${workFeed.length > 8 ? `<button type="button" class="v5-link" data-v5-more-act="1" style="margin-top:8px">${ui.homeAllAct ? 'Show fewer' : `Show ${workFeed.length - 8} more`}</button>` : ''}</section><section><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Your tasks (${owners.length})</h2><button type="button" class="v5-link" data-v5-add-day="1">+ Add</button></div>${ui.addingDay ? '<form id="v5-add-day-form" class="v5-acts" style="margin-bottom:12px;width:100%"><input id="v5-add-day-inp" class="v5-in" style="flex:1" type="text" placeholder="Add a personal task…" aria-label="Add personal task"><button type="submit" class="v5-pbtn">Add task</button></form>' : ''}<div class="v5-col" style="gap:0">${dayRows || '<div class="v5-muted" style="padding:10px 0">No personal tasks yet.</div>'}</div>${owners.length > 8 ? `<button type="button" class="v5-link" data-v5-more-day="1" style="margin-top:8px">${ui.homeAllDay ? 'Show fewer' : `Show ${owners.length - 8} more`}</button>` : ''}</section></div></div>`;
+    const waitSessionKeys = new Set(waitT.map(t => sessionGroupKey(t)));
+    const subWaitSessions = [];
+    const seenSubWaitKeys = new Set();
+    for (const a of allAgents) {
+      if (!a || !(a.subOwnerWaiting > 0) || seenSubWaitKeys.has(a.key) || waitSessionKeys.has(a.key)) continue;
+      seenSubWaitKeys.add(a.key);
+      subWaitSessions.push(a);
+    }
+    const waitFeed = [
+      ...aps.map(a => ({ id: a.id, tid: +a.task_id || 0, title: a.summary || a.task_title || a.target_app || 'Approval needed', wait: true, alert: false, meta: 'Approval' })),
+      ...waitT.map(t => ({ id: t.id, tid: t.id, title: t.title || t.session_title, wait: true, alert: isNeedsError(t), meta: isNeedsError(t) ? 'Attention' : 'Waiting' })),
+      ...subWaitSessions.map(a => ({ id: a.rep?.id || a.key, tid: 0, title: a.title || a.rep?.session_title || a.rep?.title || 'Session', wait: true, alert: false, meta: `${a.subOwnerWaiting} ${a.subOwnerWaiting === 1 ? 'subagent waiting' : 'subagents waiting'}`, subAgentKey: a.key, subTaskId: a.rep?.id || 0, subId: a.waitingSubagentIds?.[0] || '' })),
+    ];
+    const waitRows = waitFeed.map(it => {
+      const attrs = it.subAgentKey
+        ? `data-v5-open-sub-task="${it.subTaskId}" data-v5-open-sub-agent="${esc(it.subAgentKey)}" data-v5-open-sub-id="${esc(it.subId)}"`
+        : (it.tid ? `data-v5-task="${it.tid}"` : `data-v5-apr="${esc(it.id)}"`);
+      return v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, attrs, esc, 'v5-row', `<span class="v5-dot${it.alert ? ' alert' : ' cobalt'}"></span>`);
+    }).join('');
+    const waitSecHtml = waitFeed.length ? `<section><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${waitFeed.length}</span></div><div class="v5-col" style="gap:0">${waitRows}</div></section>` : '';
+    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${(() => { const hc = renderAttChips(homeAttachments, "home"); return `<form id="v5-home-composer" class="v5-comp">${hc ? `<div class="v5-comp-chips">${hc}</div>` : ""}<div class="v5-comp-row">${attachLabel("home")}<input id="v5-compose-inp" type="text" value="${esc(homeDraft)}" placeholder="Ask or delegate anything…" aria-label="Ask or delegate anything" autocomplete="off"><button type="submit" class="v5-send" aria-label="Send request">${IC.send}</button></div></form>`; })()}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}</div>`;
   } else if (ui.route === 'project') {
     const p = projects.find(x => x.slug === activeProjSlug) || projects[0] || { slug: '', label: 'General', tasks: [], rep: null };
     const { agents, ownerTasks } = groupProjectAgents(p.tasks, regProjs);
@@ -209,7 +195,7 @@ export function renderCalmRailShellHtml({
     const q = (ui.projQuery || '').trim().toLowerCase(), flt = ui.projFilter || 'active';
     const matchQ = a => !q || `${a.title} ${a.harness} ${a.tasks.map(t => `${t.title || ''} ${t.session_title || ''} ${t.outcome || ''} ${t.id}`).join(' ')}`.toLowerCase().includes(q);
     const shownAgents = (flt === 'waiting' ? waitA : flt === 'done' ? doneA : flt === 'all' ? agents : actA).filter(matchQ).slice(0, 80);
-    const shownOwners = ownerTasks.filter(t => (flt === 'waiting' ? t.status === 'needs' : flt === 'done' ? t.status === 'done' : flt === 'all' ? true : t.status !== 'done') && (!q || `${t.title || ''} ${t.outcome || ''} ${t.id}`.toLowerCase().includes(q)));
+    const shownOwners = ownerTasks.filter(t => (flt === 'waiting' ? isTaskOwnerWaiting(t) : flt === 'done' ? t.status === 'done' : flt === 'all' ? true : t.status !== 'done') && (!q || `${t.title || ''} ${t.outcome || ''} ${t.id}`.toLowerCase().includes(q)));
     const shownTaskCount = shownAgents.reduce((n, a) => n + a.total, 0) + shownOwners.length;
     const summary = (shownAgents.length || shownOwners.length) ? `${shownAgents.length} ${shownAgents.length === 1 ? 'agent' : 'agents'}, ${shownTaskCount} ${shownTaskCount === 1 ? 'task' : 'tasks'}` : 'No agents';
     const agentMeta = a => {
@@ -224,7 +210,7 @@ export function renderCalmRailShellHtml({
       : (!shownOwners.length ? '<div class="v5-card v5-pad"><span class="v5-muted">No agents in this filter.</span></div>' : '');
     const visOwners = shownOwners.slice(0, taskLimit);
     const ownerSec = shownOwners.length
-      ? `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Owner tasks</h2><span class="v5-meta">${shownOwners.length}</span></div><div class="v5-card">${visOwners.map(ot => ownerRowHtml(ot, false)).join('')}${moreTasksBtn(shownOwners.length - visOwners.length)}</div></section>`
+      ? `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Owner tasks</h2><span class="v5-meta">${shownOwners.length}</span></div><div class="v5-card">${visOwners.map(ot => ownerRowHtml(ot)).join('')}${moreTasksBtn(shownOwners.length - visOwners.length)}</div></section>`
       : '';
     main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${v5Tabs([['active', `Active (${actA.length})`], ['waiting', `Waiting (${waitA.length})`], ['done', `Completed (${doneA.length})`], ['all', `All (${agents.length})`]], flt, 'data-v5-pfilt', esc)}</div></div><div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}${ownerSec}</div>`;
   } else if (ui.route === 'agent') {
@@ -238,18 +224,20 @@ export function renderCalmRailShellHtml({
     const renderOwnersBlock = () => {
       if (!openOwners.length && !ui.addingProjOwner) return '';
       const addForm = ui.addingProjOwner ? '<form id="v5-add-proj-owner-form" class="v5-acts" style="margin-bottom:10px;width:100%"><input id="v5-add-proj-owner-inp" class="v5-in" style="flex:1" type="text" placeholder="Add a personal task…" aria-label="Add personal task"><button type="submit" class="v5-pbtn">Add task</button></form>' : '';
-      return `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Your tasks</h2><div class="v5-acts"><span class="v5-meta">${openOwners.length}</span><button type="button" class="v5-link" data-v5-add-proj-owner="1">${ui.addingProjOwner ? 'Cancel' : '+ Add'}</button></div></div>${addForm}${openOwners.length ? `<div class="v5-card">${openOwners.map(ot => ownerRowHtml(ot, false)).join('')}</div>` : ''}</section>`;
+      return `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Your tasks</h2><div class="v5-acts"><span class="v5-meta">${openOwners.length}</span><button type="button" class="v5-link" data-v5-add-proj-owner="1">${ui.addingProjOwner ? 'Cancel' : '+ Add'}</button></div></div>${addForm}${openOwners.length ? `<div class="v5-card">${openOwners.map(ot => ownerRowHtml(ot)).join('')}</div>` : ''}</section>`;
     };
     if (!agent && namedSlug) {
       const rt = sessionRuntimeStatus(null, [], { vmConnected, defaultNodes: projDefaultNodes });
       const leadAttHtml = renderAttChips(leadAttachments, 'lead');
       const startComp = `<div class="v5-composer-dock"><div class="v5-composer-dock-in"><form id="v5-lead-start-composer" class="v5-sess-comp">${leadAttHtml ? `<div class="v5-comp-chips">${leadAttHtml}</div>` : ''}<div class="v5-comp-row">${attachLabel('lead')}<input id="v5-lead-start-inp" type="text" value="${esc(leadDraft)}" placeholder="Message ${esc(projLabel)} lead agent…" aria-label="Start lead agent" autocomplete="off"><button type="submit" class="v5-send" data-primary="1" aria-label="Send message">${IC.send}</button></div></form></div></div>`;
-      main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(projLabel)}">${esc(projLabel)}</span>${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="margin-bottom:18px"><div><h1 class="v5-h1">${esc(projLabel)}</h1><div class="v5-sess-meta"><span class="v5-meta">Lead agent</span></div></div>${!openOwners.length && !ui.addingProjOwner ? '<button type="button" class="v5-link" data-v5-add-proj-owner="1">+ Your task</button>' : ''}</div><section class="v5-grp"><div class="v5-card v5-pad"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section>${renderOwnersBlock()}</div></div>${startComp}</div>`;
+      const emptyAddOwner = !openOwners.length && !ui.addingProjOwner ? '<button type="button" class="v5-link" data-v5-add-proj-owner="1">+ Your task</button>' : '';
+      main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(projLabel)}">${esc(projLabel)}</span>${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2>${emptyAddOwner}</div><div class="v5-card v5-pad"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section>${renderOwnersBlock()}</div></div>${startComp}</div>`;
     } else if (!agent) {
       main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur">Agent session</span></div></div><div class="v5-canvas"><div class="v5-card v5-pad"><span class="v5-muted">Agent session not found.</span></div></div>`;
     } else {
       const agentTasks = agent.tasks.filter(t => t.assignee !== 'owner');
-      const tx = sessionTransferMeta(agent.rep), sortedSubs = namedSlug && leadInfo ? leadInfo.secondarySubagents : sortSessionSubagents(agentSubagents), runningSubs = sortedSubs.filter(isSubWorking);
+      const tx = sessionTransferMeta(agent.rep), sortedSubs = namedSlug && leadInfo ? leadInfo.secondarySubagents : sortSessionSubagents(agentSubagents), runningSubs = sortedSubs.filter(isSubWorking), ownerWaitingSubs = sortedSubs.filter(isSubOwnerWaiting);
+      const waitSubBadgeCnt = Math.max(ownerWaitingSubs.length, Number(agent.subOwnerWaiting || 0));
       panelSubagents = sortedSubs;
       const tabItems = [['tasks', 'Tasks'], ['logs', 'Logs']];
       const aTab = ui.agentTab === 'logs' ? 'logs' : 'tasks';
@@ -262,20 +250,27 @@ export function renderCalmRailShellHtml({
         const metaTxt = agent.active > 0 && agent.done > 0 ? `${agent.harness}, ${agent.active} active, ${agent.done} completed` : `${agent.harness}, ${agentTasks.length} ${agentTasks.length === 1 ? 'task' : 'tasks'}`;
         const unreadDoneTasks = agentTasks.filter(t => t.status === 'done' && isPanelTaskUnread(t));
         const hasUnreadDone = Number(agent.unreadDone || 0) > 0 || unreadDoneTasks.length > 0 || (namedSlug && Number(projMeta?.unread_done_count || 0) > 0);
+        const sessionWaitingCount = agentTasks.filter(isTaskOwnerWaiting).length + waitSubBadgeCnt;
         const atf = ui.agentTaskFilter || 'all';
-        const showFilter = agentTasks.length > 8 || unreadDoneTasks.length > 0;
-        const shownTasks = !showFilter || atf === 'all' ? agentTasks : (atf === 'unread' ? unreadDoneTasks : (atf === 'waiting' ? agentTasks.filter(t => t.status === 'needs') : atf === 'done' ? agentTasks.filter(t => t.status === 'done') : agentTasks.filter(t => ACTIVE_AGENT_STATUSES.has(t.status))));
+        const showFilter = agentTasks.length > 8 || unreadDoneTasks.length > 0 || sessionWaitingCount > 0;
+        const shownTasks = !showFilter || atf === 'all' ? agentTasks : (atf === 'unread' ? unreadDoneTasks : (atf === 'waiting' ? agentTasks.filter(isTaskOwnerWaiting) : atf === 'done' ? agentTasks.filter(t => t.status === 'done') : agentTasks.filter(t => ACTIVE_AGENT_STATUSES.has(t.status))));
         const visTasks = shownTasks.slice(0, taskLimit);
-        const filterTabs = [['active', `Active (${agent.active})`], ['waiting', `Waiting (${agent.waiting})`], ...(unreadDoneTasks.length ? [['unread', `Unread (${unreadDoneTasks.length})`]] : []), ['done', `Completed (${agent.done})`], ['all', `All (${agentTasks.length})`]];
+        const filterTabs = [['active', `Active (${agent.active})`], ['waiting', `Waiting (${sessionWaitingCount})`], ...(unreadDoneTasks.length ? [['unread', `Unread (${unreadDoneTasks.length})`]] : []), ['done', `Completed (${agent.done})`], ['all', `All (${agentTasks.length})`]];
         const filterCtrl = showFilter ? v5Tabs(filterTabs, atf, 'data-v5-atfilt', esc) : `<span class="v5-meta">${agentTasks.length}</span>`;
         const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))];
         const marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
         const markAllBtn = hasUnreadDone ? `<button type="button" class="v5-qbtn" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
         const addOwnerLink = namedSlug && !openOwners.length && !ui.addingProjOwner ? '<button type="button" class="v5-link" data-v5-add-proj-owner="1">+ Your task</button>' : '';
-        const headerTitle = namedSlug ? projLabel : agent.title;
-        body = `<div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:18px"><div><h1 class="v5-h1">${esc(headerTitle)}</h1><div class="v5-sess-meta"><span class="v5-meta">${esc(metaTxt)}</span></div></div>${addOwnerLink}</div>${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2><div class="v5-acts">${markAllBtn}${filterCtrl}</div></div><div class="v5-card">${visTasks.length ? `${visTasks.map(taskRowHtml).join('')}${moreTasksBtn(shownTasks.length - visTasks.length)}` : '<div class="v5-pad"><span class="v5-muted">No tasks in this filter.</span></div>'}</div></section>${renderOwnersBlock()}`;
+        const headerHtml = namedSlug ? '' : `<div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:18px"><div><h1 class="v5-h1">${esc(agent.title)}</h1><div class="v5-sess-meta"><span class="v5-meta">${esc(metaTxt)}</span></div></div></div>`;
+        const grpHdLeft = addOwnerLink ? `<div class="v5-acts"><h2 class="v5-h2">Agent tasks</h2>${addOwnerLink}</div>` : '<h2 class="v5-h2">Agent tasks</h2>';
+        const firstWaitSub = ownerWaitingSubs[0];
+        const subWaitRowHtml = ownerWaitingSubs.length > 0
+          ? `<div class="v5-srow v5-sub-wait-row"><span class="v5-dot cobalt"></span><span class="v5-trunc">${ownerWaitingSubs.length === 1 ? '1 subagent waiting for your reply' : `${ownerWaitingSubs.length} subagents waiting for your reply`}</span><button type="button" class="v5-qbtn" data-v5-open-sub="${esc(firstWaitSub.id)}">Open subagent</button></div>`
+          : '';
+        body = `${headerHtml}${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${grpHdLeft}<div class="v5-acts">${markAllBtn}${filterCtrl}</div></div><div class="v5-card">${subWaitRowHtml}${visTasks.length ? `${visTasks.map(taskRowHtml).join('')}${moreTasksBtn(shownTasks.length - visTasks.length)}` : (!subWaitRowHtml ? '<div class="v5-pad"><span class="v5-muted">No tasks in this filter.</span></div>' : '')}</div></section>${renderOwnersBlock()}`;
       } else {
-        body = `${txBanner}<div class="v5-card v5-pad v5-logs-wrap">${agentLogsHtml || '<span class="v5-muted">No log rows loaded yet.</span>'}</div>`;
+        const loadOlderHtml = hasOlderLogs ? `<div class="v5-load-older-wrap"><button type="button" class="v5-qbtn" data-v5-load-older-logs="1"${loadingOlderLogs ? ' disabled aria-busy="true"' : ''}>${loadingOlderLogs ? 'Loading earlier logs…' : 'Load earlier logs'}</button></div>` : '';
+        body = `${txBanner}<div class="v5-card v5-pad v5-logs-wrap">${loadOlderHtml}${agentLogsHtml || '<span class="v5-muted">No log rows loaded yet.</span>'}</div>`;
       }
       const crumb = namedSlug
         ? `<button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(projLabel)}">${esc(projLabel)}</span>`
@@ -284,7 +279,7 @@ export function renderCalmRailShellHtml({
         ? `<button type="button" class="v5-qbtn on v5-tx-busy" data-v5-transfer="${+ui.transferringTaskId}" data-v5-target="hive" disabled aria-busy="true"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></button>`
         : (tx ? `<button type="button" class="v5-qbtn" data-v5-transfer="${tx.id}" data-v5-target="${tx.target}">${esc(tx.label)}</button>` : '');
       const composer = renderSessComposer({ active: !hasOverlay });
-      main = `<div class="v5-sub-bar"><div class="v5-crumb">${crumb}${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${v5Tabs(tabItems, aTab, 'data-v5-atab-sess', esc)}${txBtnHtml}${rpToggleBtn(runningSubs.length)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
+      main = `<div class="v5-sub-bar"><div class="v5-crumb">${crumb}${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${v5Tabs(tabItems, aTab, 'data-v5-atab-sess', esc)}${txBtnHtml}${rpToggleBtn(runningSubs.length, waitSubBadgeCnt)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
     }
   } else if (ui.route === 'task') {
     const t = tasks.find(x => +x.id === +ui.taskId);
@@ -316,27 +311,7 @@ export function renderCalmRailShellHtml({
       : '<div class="v5-pad"><span class="v5-muted">No background monitors running.</span></div>';
     main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">Always-On</h1><span class="v5-muted">${watchCnt} watching</span></div><div class="v5-card" style="margin-bottom:22px">${rows}</div><div class="v5-card v5-pad"><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Tasks updated (7 days)</h2><span class="v5-meta">${pts.reduce((a, p) => a + p.val, 0)} total</span></div><svg viewBox="0 0 600 166" style="width:100%;height:166px;display:block" role="img" aria-label="7 day tasks chart"><line x1="40" y1="20" x2="560" y2="20" stroke="#23262f"/><line x1="40" y1="140" x2="560" y2="140" stroke="#353a47"/><polyline points="${cs.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')}" fill="none" stroke="#5b9bf8" stroke-width="1.6"/>${cs.map(c => `<rect x="${(c.x - 3.5).toFixed(1)}" y="${(c.y - 3.5).toFixed(1)}" width="7" height="7" fill="#5b9bf8"/><text x="${c.x.toFixed(1)}" y="158" text-anchor="middle" fill="#6b7280" font-size="12" font-family="Inter,sans-serif">${esc(c.lbl)}</text>`).join('')}</svg></div></div>`;
   } else if (ui.route === 'alwayson_agent') {
-    const aid = ui.alwaysOnId || 'orchestrator';
-    const a = alwaysOn.find(x => x.id === aid) || { id: aid, name: aid === 'orchestrator' ? 'Orchestrator' : (aid === 'continuous_indexer' ? 'Index My Life (Continuous)' : (aid === 'consolidation_manager' ? 'Consolidation Manager' : aid)), status: 'watching', status_label: 'Watching', summary: '' };
-    const stLbl = a.status_label || a.status || 'Watching';
-    const isPaused = a.status === 'paused', isBusy = ['working', 'consolidating', 'indexing'].includes(a.status);
-    let topActs = `<span class="v5-meta"><span class="v5-dot${isPaused ? '' : (isBusy ? ' cobalt' : ' good')}" style="display:inline-block;margin-right:6px"></span>${esc(stLbl)}</span>`;
-    let detailHtml = '';
-    if (aid === 'consolidation_manager') {
-      topActs += `<button type="button" class="v5-pbtn" data-v5-run-consolidation="1">Run now</button>`;
-      const hist = Array.isArray(a.history) ? a.history : [];
-      detailHtml = `<div class="v5-grid3" style="margin-bottom:20px"><div class="v5-card v5-pad"><div class="v5-meta">Pending events</div><div class="v5-h2" style="margin-top:4px">${Number(a.pending_events || 0)}</div></div><div class="v5-card v5-pad"><div class="v5-meta">Open decisions</div><div class="v5-h2" style="margin-top:4px">${Number(a.open_decisions || 0)}</div></div><div class="v5-card v5-pad"><div class="v5-meta">Last run</div><div class="v5-h2" style="margin-top:4px">${esc(a.last_run_at ? agoS(now, a.last_run_at) : 'Not yet')}</div></div></div><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Recent passes</h2><button type="button" class="v5-link" data-v5-view="knowledge">Open Knowledge Base</button></div><div class="v5-card">${hist.length ? hist.map(h => `<div class="v5-srow"><span class="v5-dot${h.llm_error ? ' alert' : ' good'}"></span><span class="v5-trunc">${esc(cleanLabel(h.summary_text || 'Consolidation pass'))}</span><span class="v5-meta">${esc(h.at ? agoS(now, h.at) : '')}</span></div>`).join('') : '<div class="v5-pad"><span class="v5-muted">No consolidation passes recorded yet.</span></div>'}</div></section>`;
-    } else if (aid === 'continuous_indexer') {
-      const enabled = a.enabled !== undefined ? Boolean(a.enabled) : !isPaused;
-      topActs += `<button type="button" class="v5-qbtn" data-v5-toggle-index-life="${enabled ? '0' : '1'}">${enabled ? 'Pause' : 'Resume'}</button><button type="button" class="v5-pbtn" data-v5-run-index-sync="1">Run sync</button>`;
-      const gaps = Array.isArray(a.gaps) ? a.gaps : [], runs = Array.isArray(a.recent_runs) ? a.recent_runs : [];
-      const gapsSec = gaps.length ? `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Open index gaps</h2><span class="v5-meta">${gaps.length}</span></div><div class="v5-card">${gaps.map(g => `<div class="v5-srow"><span class="v5-dot cobalt"></span><span class="v5-trunc">${esc(cleanLabel(g.summary || g.scope || 'Gap'))}</span><span class="v5-meta">${esc(g.updated ? agoS(now, g.updated) : '')}</span></div>`).join('')}</div></section>` : '';
-      detailHtml = `<div class="v5-grid3" style="margin-bottom:20px"><div class="v5-card v5-pad"><div class="v5-meta">Status</div><div class="v5-h2" style="margin-top:4px">${enabled ? 'Enabled' : 'Paused'}</div></div><div class="v5-card v5-pad"><div class="v5-meta">Open gaps</div><div class="v5-h2" style="margin-top:4px">${Number(a.open_gaps || gaps.length)}</div></div><div class="v5-card v5-pad"><div class="v5-meta">Last run</div><div class="v5-h2" style="margin-top:4px">${esc(a.last_run_at ? agoS(now, a.last_run_at) : 'Not yet')}</div></div></div>${gapsSec}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Recent runs</h2>${a.active_task_id ? `<button type="button" class="v5-link" data-v5-task="${a.active_task_id}">Inspect active run</button>` : `<span class="v5-meta">${runs.length}</span>`}</div><div class="v5-card">${runs.length ? runs.map(r => v5Row(r.title || 'Index My Life run', `<span class="v5-meta">${esc(r.updated ? agoS(now, r.updated) : (r.status || ''))}</span>`, r.id ? `data-v5-task="${r.id}"` : '', esc, 'v5-srow', `<span class="v5-dot${r.status === 'working' ? ' cobalt' : (r.status === 'done' ? ' good' : '')}"></span>`)).join('') : '<div class="v5-pad"><span class="v5-muted">No indexing runs recorded yet.</span></div>'}</div></section>`;
-    } else {
-      topActs += `<button type="button" class="v5-qbtn" data-v5-orch-refresh="1">Refresh</button>`;
-      detailHtml = `<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Orchestrator logs</h2></div><div class="v5-card v5-pad v5-logs-wrap">${orchestratorLogsHtml || '<span class="v5-muted">Loading orchestrator activity…</span>'}</div></section>`;
-    }
-    main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><button type="button" data-v5-route="alwayson">Always-On</button><span>/</span><span class="v5-crumb-cur">${esc(a.name || aid)}</span></div><div class="v5-acts">${topActs}</div></div><div class="v5-canvas"><div style="margin-bottom:20px"><h1 class="v5-h1">${esc(a.name || aid)}</h1><div class="v5-muted" style="margin-top:6px">${esc(cleanLabel(a.summary || 'Monitoring workspace state'))}</div></div>${detailHtml}</div>`;
+    main = renderAlwaysOnDetailHtml({ alwaysOn, alwaysOnId: ui.alwaysOnId, orchestratorLogsHtml, now, esc });
   }
   let taskOverlayHtml = '';
   if (hasOverlay) {
@@ -356,16 +331,7 @@ export function renderCalmRailShellHtml({
     taskOverlayHtml = `<div id="v5-task-overlay" class="v5-backdrop v5-task-backdrop" data-v5-close-task-overlay="backdrop" role="dialog" aria-modal="true" aria-label="${esc(ovTitle)}"><div class="v5-modal v5-task-modal"><header class="v5-task-ov-head"><div class="v5-task-ov-title">${ovT ? `<span class="${taskRowDotClass(ovT)}"></span>` : ''}<span class="v5-trunc" title="${esc(ovTitle)}">${esc(ovTitle)}</span></div><div class="v5-acts" style="flex:none">${ovOwnerAct}<button type="button" class="v5-qbtn v5-ov-close" data-v5-close-task-overlay="btn" aria-label="Close task overlay" title="Close (Esc)"><span aria-hidden="true">×</span><kbd class="v5-kbd">Esc</kbd></button></div></header><div class="v5-task-ov-body">${ovBody}</div>${ovComp}</div></div>`;
   }
   const rightPanelHtml = renderRightPanelHtml({ ...(rightPanel || {}), subagents: panelSubagents, openSubId: ui.openSubId || '', openSubTranscript, projectSlug: rightPanel?.projectSlug || activeProjSlug, now, renderMd, esc });
-  const ctx = ui.ctxMenu;
-  const ctxMenuHtml = ctx ? (() => {
-    const canPause = ctx.status === 'working' || ctx.status === 'open';
-    const hasTask = Number(ctx.taskId || 0) > 0;
-    const x = Math.max(8, Math.round(Number(ctx.x) || 12)), y = Math.max(8, Math.round(Number(ctx.y) || 12));
-    const marItem = ctx.kind === 'project' && Number(ctx.unreadDone || 0) > 0 && ctx.slug
-      ? `<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="mark-all-read">Mark all read (${Number(ctx.unreadDone)})</button><div class="v5-ctx-sep"></div>`
-      : '';
-    return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Session actions" style="left:${x}px;top:${y}px">${marItem}${hasTask ? `<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="${canPause ? 'pause' : 'resume'}">${canPause ? 'Pause session' : 'Resume session'}</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="pin">${ctx.pinned ? 'Unpin from Home' : 'Pin to Home'}</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="rename">Rename session…</button>` : ''}${!ctx.hasFolder && hasTask ? '<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="assign-folder">Assign folder → Project…</button>' : ''}${hasTask ? '<div class="v5-ctx-sep"></div><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-mac">Run Local on Mac</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-vm">Hand off to Cloud VM</button><div class="v5-ctx-sep"></div><button type="button" class="v5-ctx-item danger" role="menuitem" data-v5-ctx-act="retire">Retire session…</button>' : (marItem ? '' : '<div class="v5-rgrp-hd">No active session yet</div>')}</div>`;
-  })() : '';
+  const ctxMenuHtml = renderContextMenuHtml(ui.ctxMenu);
   const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn">Esc</button></div></div><div class="v5-modal-body">${settingsBodyHtml}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
   return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}"><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-cmd="1" aria-label="Search">⌘K</button></div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div>${modal}${toast}`;
@@ -373,10 +339,10 @@ export function renderCalmRailShellHtml({
 
 export function createCalmRailV5Controller(deps) {
   let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', pendingLogsBottomKey = '', logsPinnedBottom = true, lastRenderedShellHtml = '', patchCache = new Map();
-  const sessionLogs = new Map(), sessionSubs = new Map(), sessionLoading = new Set(), subTranscripts = new Map();
+  const sessionLogs = new Map(), sessionHasOlder = new Map(), sessionLoadingOlder = new Set(), sessionSubs = new Map(), sessionLoading = new Set(), subTranscripts = new Map();
   let orchestratorLogs = [], orchestratorLoading = false;
   const sessDrafts = new Map(), sessFiles = new Map(), sessFollowUps = new Map(), sessQuotes = new Map(), sessElements = new Map();
-  const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'active', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'all', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', homeAllAct: false, homeAllDay: false, addingDay: false, addingProjOwner: false, editingOwnerId: 0, addingObj: false, showQuiet: false, settingsOpen: false, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
+  const ui = { route: 'home', railTab: 'projects', projectSlug: '', projFilter: 'active', projQuery: '', agentKey: '', agentRepId: 0, agentTab: 'tasks', agentTaskFilter: 'all', taskLimit: 60, openSubId: '', taskId: 0, overlayTaskId: 0, alwaysOnId: '', viewId: 'notes', viewLens: 'list', viewQuery: '', addonsTab: 'installed', expKey: '', openAprId: '', addingProjOwner: false, editingOwnerId: 0, addingObj: false, showQuiet: false, settingsOpen: false, drawerOpen: false, ctxMenu: null, transferringTaskId: 0, transferStatusText: '', toast: null };
   const getActiveProject = () => {
     const a = findAgent();
     return String(a?.projectSlug || ui.projectSlug || '').trim();
@@ -489,6 +455,7 @@ export function createCalmRailV5Controller(deps) {
     return qs ? `${base}?${qs}` : base;
   };
   const getMergedSubs = a => !a ? [] : (isNamedProject(a.projectSlug) ? deriveProjectLead(a.projectSlug, deps.getState?.() || {}, sessionSubs.get(a.key) || []).secondarySubagents : sortSessionSubagents(sessionSubs.get(a.key) || []));
+  const matchSub = matchSubagentRef;
 
   const loadSessionData = (key, repId, force = false) => {
     const id = Number(repId) || Number(findAgent(key)?.rep?.id || 0);
@@ -505,10 +472,41 @@ export function createCalmRailV5Controller(deps) {
         sessionLogs.set(key, merged);
       } else if (!sessionLogs.has(key)) sessionLogs.set(key, []);
       else if (r?.delivery_state) reconcileLogDelivery(sessionLogs.get(key), r.delivery_state);
+      if (after === 0) sessionHasOlder.set(key, Boolean(r?.has_older));
       if (Array.isArray(r?.subagents)) sessionSubs.set(key, sortSessionSubagents(r.subagents));
       else if (!sessionSubs.has(key)) sessionSubs.set(key, []);
       render(false);
     }).catch(() => {}).finally(() => { sessionLoading.delete(key); });
+  };
+
+  const loadOlderSessionLogs = (key, repId) => {
+    const id = Number(repId) || Number(findAgent(key)?.rep?.id || 0);
+    const cur = sessionLogs.get(key) || [];
+    const oldest = Number(cur[0]?.id) || 0;
+    if (!id || !key || !oldest || sessionLoadingOlder.has(key)) return;
+    sessionLoadingOlder.add(key);
+    logsPinnedBottom = false;
+    pendingLogsBottomKey = '';
+    const scrollEl = scrollElForLogs();
+    const prevH = scrollEl?.scrollHeight || 0;
+    const prevTop = scrollEl?.scrollTop || 0;
+    render(true);
+    deps.api(`/api/tasks/${id}?session=1&before=${oldest}&tail=200`).then(r => {
+      if (Array.isArray(r?.log)) {
+        const latest = sessionLogs.get(key) || [];
+        const seen = new Set(latest.map(x => x.id));
+        const older = r.log.filter(x => !seen.has(x.id));
+        sessionLogs.set(key, [...older, ...latest]);
+      }
+      sessionHasOlder.set(key, Boolean(r?.has_older));
+    }).catch(() => {}).finally(() => {
+      sessionLoadingOlder.delete(key);
+      render(true);
+      const nextEl = scrollElForLogs();
+      if (nextEl && prevH > 0 && nextEl.scrollHeight > prevH) {
+        nextEl.scrollTop = prevTop + (nextEl.scrollHeight - prevH);
+      }
+    });
   };
 
   const loadSubTranscript = (key, repId, subId, subObj = null) => {
@@ -614,7 +612,8 @@ export function createCalmRailV5Controller(deps) {
     loadSessionData(k, ui.agentRepId, true);
     if (ui.openSubId) {
       rightPanel.setOpen(true, 'subagents');
-      const s = getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId));
+      const s = getMergedSubs(a).find(x => matchSub(x, ui.openSubId));
+      if (s?.id) ui.openSubId = s.id;
       loadSubTranscript(k, ui.agentRepId, ui.openSubId, s);
     }
     rightPanel.syncProject(ui.projectSlug);
@@ -680,7 +679,7 @@ export function createCalmRailV5Controller(deps) {
     const k = a?.key || agentKey, rid = Number(a?.rep?.id || repId || activeTaskId() || 0);
     if (!k) { rightPanel.setOpen(true, 'subagents'); return; }
     const subs = getMergedSubs(a);
-    const s = typeof idOrIdx === 'number' ? subs[idOrIdx] : subs.find(x => String(x.id) === String(idOrIdx) || String(x.name || '').toLowerCase() === String(idOrIdx || '').toLowerCase());
+    const s = typeof idOrIdx === 'number' ? subs[idOrIdx] : subs.find(x => matchSub(x, idOrIdx));
     const sid = s?.id || (typeof idOrIdx === 'string' ? idOrIdx : '');
     ui.openSubId = sid;
     rightPanel.setOpen(true, 'subagents');
@@ -843,7 +842,7 @@ export function createCalmRailV5Controller(deps) {
         const pSum = deriveProjects(st).find(p => p.slug === sl);
         const rep = lead.leadAgent?.rep || pSum?.rep || null;
         const rootT = lead.leadAgent?.rootTask || rep;
-        ui.ctxMenu = { x, y, kind: 'project', slug: sl, taskId: Number(rep?.id || 0), rootTaskId: Number(rootT?.id || rep?.id || 0), title: lead.label || projectDisplayLabel(sl), status: rep?.status || '', pinned: Boolean(rep?.pinned), hasFolder: true, unreadDone: Number(pSum?.unreadDone || 0) };
+        ui.ctxMenu = { x, y, kind: 'project', slug: sl, taskId: Number(rep?.id || 0), rootTaskId: Number(rootT?.id || rep?.id || 0), title: lead.label || projectDisplayLabel(sl), status: rep?.status || '', pinned: Boolean(rep?.pinned), hasFolder: true, path: pSum?.path || pSum?.vmPath || '', unreadDone: Number(pSum?.unreadDone || 0) };
       } else {
         const sk = btn.dataset.v5Session, tid = Number(btn.dataset.v5SessionTask || 0);
         const s = deriveStandaloneSessions(st).find(a => a.key === sk) || findAgent(sk, tid);
@@ -868,13 +867,32 @@ export function createCalmRailV5Controller(deps) {
           return openSubagent(hit ? hit.id : nm, k, t.id);
         }
       }
-      const b = e.target.closest('[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-apr],[data-v5-pfilt],[data-v5-atab-sess],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-tasks],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-attach],[data-v5-att-preview],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-owner-edit],[data-v5-owner-edit-cancel],[data-v5-add-proj-owner],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-more-act],[data-v5-more-day],[data-v5-add-day],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
+      const b = e.target.closest('[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-apr],[data-v5-pfilt],[data-v5-atab-sess],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-tasks],[data-v5-load-older-logs],[data-v5-open-sub],[data-v5-open-sub-agent],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-sub-retry],[data-v5-sub-dismiss],[data-v5-attach],[data-v5-att-preview],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-owner-edit],[data-v5-owner-edit-cancel],[data-v5-add-proj-owner],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
       const d = b.dataset;
       if (d.v5CtxClose) { ui.ctxMenu = null; return render(true); }
       if (d.v5CtxAct) {
         const ctx = ui.ctxMenu; ui.ctxMenu = null; render(true);
         if (!ctx) return;
         if (d.v5CtxAct === 'mark-all-read' && ctx.slug) return doMarkAllRead(ctx.slug, 0);
+        if (d.v5CtxAct === 'open-project' && ctx.slug) return openProject(ctx.slug);
+        if (d.v5CtxAct === 'copy-path' && ctx.path) {
+          try { await navigator.clipboard?.writeText?.(ctx.path); } catch {}
+          ui.toast = { title: 'Copied folder path', detail: ctx.path };
+          return render(true);
+        }
+        if (d.v5CtxAct === 'archive-project' && ctx.slug) {
+          if (ctx.taskId && typeof globalThis.confirm === 'function' && !globalThis.confirm(`Archive project "${ctx.title || ctx.slug}"?`)) return;
+          try {
+            await deps.api(`/api/projects/${encodeURIComponent(ctx.slug)}/archive`, { slug: ctx.slug });
+            if (ui.projectSlug && ui.projectSlug.toLowerCase() === ctx.slug.toLowerCase()) {
+              leaveCurrentTask();
+              ui.route = 'home'; ui.projectSlug = ''; ui.agentKey = ''; ui.agentRepId = 0; ui.taskLimit = 60;
+              setHash(buildHash());
+            }
+            await deps.tick?.();
+          } catch (err) { ui.toast = { title: 'Could not archive project', detail: err?.message || 'Request failed' }; }
+          return render(true);
+        }
         if (!ctx.taskId) return;
         try {
           if (d.v5CtxAct === 'pause') await deps.pauseTask?.(ctx.taskId);
@@ -894,6 +912,8 @@ export function createCalmRailV5Controller(deps) {
             }
           }
           else if (d.v5CtxAct === 'handoff-mac' || d.v5CtxAct === 'handoff-vm') {
+            const t = deps.byId?.().get(ctx.taskId) || (deps.getState?.()?.tasks || []).find(x => +x.id === +ctx.taskId);
+            if (d.v5CtxAct === 'handoff-vm' && isExtTask(t)) return doTransfer(ctx.taskId, 'hive');
             const target = d.v5CtxAct === 'handoff-mac' ? 'mac' : 'vm';
             const r = await deps.api(`/api/tasks/${ctx.taskId}/handoff-node`, { target });
             ui.toast = { title: target === 'mac' ? 'Switched to Local Mac' : 'Handed off to Cloud VM', detail: r?.note || 'Updated execution node.' };
@@ -934,6 +954,17 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5Atfilt) { ui.agentTaskFilter = d.v5Atfilt; ui.taskLimit = 60; }
       else if (d.v5MarkAllRead) return doMarkAllRead(d.v5MarProj || '', +d.v5MarAgent || 0);
       else if (d.v5MoreTasks) ui.taskLimit = (Number(ui.taskLimit) || 60) + 60;
+      else if (d.v5LoadOlderLogs) {
+        const a = findAgent();
+        if (a) loadOlderSessionLogs(a.key, a.rep.id);
+        return;
+      }
+      else if (d.v5OpenSub) { return openSubagent(d.v5OpenSub); }
+      else if (d.v5OpenSubAgent) {
+        openAgent(d.v5OpenSubAgent, +d.v5OpenSubTask || 0, 'tasks', d.v5OpenSubId || '');
+        if (!d.v5OpenSubId) rightPanel.setOpen(true, 'subagents');
+        return;
+      }
       else if (d.v5SubId) { return openSubagent(d.v5SubId); }
       else if (d.v5SubBack) { ui.openSubId = ''; setHash(buildHash()); }
       else if (d.v5SubRefresh) {
@@ -941,6 +972,37 @@ export function createCalmRailV5Controller(deps) {
         if (a && ui.openSubId) {
           const s = getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId));
           return loadSubTranscript(a.key, a.rep.id, ui.openSubId, s);
+        }
+      }
+      else if (d.v5SubRetry) {
+        const subTid = Number(d.v5SubRetry || 0);
+        if (subTid) {
+          b.disabled = true;
+          try {
+            await deps.api(`/api/tasks/${subTid}/resume`, {});
+            await deps.tick?.();
+            const a = findAgent();
+            if (a) {
+              loadSessionData(a.key, a.rep.id, true);
+              if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId)));
+            }
+          } catch (err) { ui.toast = { title: 'Could not retry subagent', detail: err?.message || 'Request failed' }; }
+          finally { if (b) b.disabled = false; }
+        }
+      }
+      else if (d.v5SubDismiss) {
+        const subTid = Number(d.v5SubDismiss || 0);
+        if (subTid) {
+          b.disabled = true;
+          try {
+            await deps.api(`/api/tasks/${subTid}/drop`, {});
+            ui.openSubId = '';
+            setHash(buildHash());
+            await deps.tick?.();
+            const a = findAgent();
+            if (a) loadSessionData(a.key, a.rep.id, true);
+          } catch (err) { ui.toast = { title: 'Could not dismiss subagent', detail: err?.message || 'Request failed' }; }
+          finally { if (b) b.disabled = false; }
         }
       }
       else if (d.v5TaskResume) { await deps.resumeTask?.(+d.v5TaskResume); return render(true, ui.overlayTaskId ? { overlayOnly: true } : {}); }
@@ -990,9 +1052,6 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5Settings) { ui.settingsOpen = true; ui.drawerOpen = false; deps.ensureSettingsData?.(); }
       else if (d.v5CloseModal) { if (d.v5CloseModal === 'backdrop' && e.target !== b) return; ui.settingsOpen = false; }
       else if (d.v5Quiet) ui.showQuiet = !ui.showQuiet;
-      else if (d.v5MoreAct) ui.homeAllAct = !ui.homeAllAct;
-      else if (d.v5MoreDay) ui.homeAllDay = !ui.homeAllDay;
-      else if (d.v5AddDay) { ui.addingDay = !ui.addingDay; render(true); return root.querySelector('#v5-add-day-inp')?.focus(); }
       else if (d.v5AddObj) { ui.addingObj = !ui.addingObj; render(true); return root.querySelector('#v5-add-obj-inp')?.focus(); }
       else if (d.v5ToastClose) ui.toast = null;
       else if (d.v5CopyToast) { navigator.clipboard?.writeText(ui.toast?.cmd || '').then(() => { b.textContent = 'Copied'; setTimeout(() => { if (b.isConnected) b.textContent = 'Copy command'; }, 1400); }); return; }
@@ -1095,13 +1154,24 @@ export function createCalmRailV5Controller(deps) {
             ui.toast = { title: 'Could not send message', detail: err.message };
           }
         }
+        else if (fid === 'v5-sub-reply-form') {
+          const subTid = Number(e.target.dataset.v5SubTaskId || 0);
+          if (!subTid || !val) return;
+          inp.value = '';
+          await deps.api(`/api/tasks/${subTid}/message`, { text: val });
+          await deps.tick?.();
+          const a = findAgent();
+          if (a) {
+            loadSessionData(a.key, a.rep.id, true);
+            if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => String(x.id) === String(ui.openSubId)));
+          }
+        }
         else if (fid === 'v5-decision-reply' && activeTaskId()) {
           if (!val) return;
           inp.value = '';
           await deps.api(`/api/tasks/${activeTaskId()}/clarify`, { choice: val, answer: val, note: val });
           await deps.tick?.();
         }
-        else if (fid === 'v5-add-day-form') { if (!val) return; inp.value = ''; ui.addingDay = false; await deps.api('/api/tasks', { title: val, assignee: 'owner', estimated_mins: 30 }); await deps.tick?.(); }
         else if (fid === 'v5-add-proj-owner-form') { if (!val) return; inp.value = ''; ui.addingProjOwner = false; await deps.api('/api/tasks', { title: val, assignee: 'owner', project: ui.projectSlug || '', estimated_mins: 30 }); await deps.tick?.(); }
         else if (fid === 'v5-edit-owner-form') { const oid = +e.target.dataset.v5EditOwnerId || ui.editingOwnerId; if (!val || !oid) return; ui.editingOwnerId = 0; await deps.api(`/api/tasks/${oid}/config`, { title: val, resume: false }); await deps.tick?.(); }
         else if (fid === 'v5-add-obj-form') { if (!val) return; inp.value = ''; ui.addingObj = false; const v = deriveViews(deps.getState()).find(x => x.id === ui.viewId); await deps.api('/api/objects', { kind: v?.kinds?.[0] || 'note', title: val, data: { text: val } }); await deps.tick?.(); }
@@ -1120,7 +1190,7 @@ export function createCalmRailV5Controller(deps) {
     const sameShell = shellKey === lastShellKey && Boolean(root.querySelector('.v5-shell'));
     const sameOverlay = overlayKey === lastOverlayKey;
     const keepComposerLive = !force && sameShell && fid === 'v5-session-inp' && Boolean(root.querySelector('.v5-composer-dock'));
-    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || fid === 'v5-compose-inp' || fid === 'v5-session-inp' || fid === 'v5-decision-inp' || fid === 'v5-edit-owner-inp' || fid === 'v5-add-proj-owner-inp' || fid === 'v5-lead-start-inp' || fid === 'v5-new-session-prompt' || fid === 'v5-new-session-folder' || fid === 'v5-browser-url' || fid === 'v5-files-q')) || ui.ctxMenu)) return;
+    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || fid === 'v5-compose-inp' || fid === 'v5-session-inp' || fid === 'v5-decision-inp' || fid === 'v5-sub-reply-inp' || fid === 'v5-edit-owner-inp' || fid === 'v5-add-proj-owner-inp' || fid === 'v5-lead-start-inp' || fid === 'v5-new-session-prompt' || fid === 'v5-new-session-folder' || fid === 'v5-browser-url' || fid === 'v5-files-q')) || ui.ctxMenu)) return;
     const ss = fid ? ae.selectionStart : 0, se = fid ? ae.selectionEnd : 0;
     const logsMode = isLogsView();
     const bgScrollEl = (logsMode ? scrollElForLogs() : null) || root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
@@ -1134,7 +1204,9 @@ export function createCalmRailV5Controller(deps) {
     const ovScrollEl = root.querySelector('.v5-task-ov-body');
     const ovTop = ovScrollEl?.scrollTop || 0;
     const st = deps.getState(), projects = deriveProjects(st), fProjects = deriveFolderProjects(st), sSessions = deriveStandaloneSessions(st), views = deriveViews(st);
-    let taskOutcomeHtml = '', taskOutcomeText = '', approvalBannerHtml = '', agentLogsHtml = '', agentSubagents = [], openSubTranscript = null, sessFollowUpsList = [], sessQuotesList = [], sessElList = [], sessAttList = [], sessDraftStr = '', taskErrorRecoveryHtml = '';
+    const waitCnt = computeOwnerWaitCount(st);
+    if (typeof document !== 'undefined') document.title = waitCnt > 0 ? `(${waitCnt}) Hive` : 'Hive';
+    let taskOutcomeHtml = '', taskOutcomeText = '', approvalBannerHtml = '', agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null, sessFollowUpsList = [], sessQuotesList = [], sessElList = [], sessAttList = [], sessDraftStr = '', taskErrorRecoveryHtml = '';
     let overlayOutcomeHtml = null, overlayOutcomeText = '', overlayApprovalHtml = '', overlayErrorRecoveryHtml = '', ovFu = null, ovQ = null, ovEl = null, ovAtt = null, ovDraft = null;
     if (ui.route === 'home' && ui.openAprId) { const a = (st.approvals || []).find(x => x.id === ui.openAprId); if (a) approvalBannerHtml = deps.renderApprovals([a]); else ui.openAprId = ''; }
     const activeA = findAgent();
@@ -1155,7 +1227,11 @@ export function createCalmRailV5Controller(deps) {
       const tIds = new Set(activeA.tasks.map(x => +x.id)), aIds = new Set(activeA.tasks.map(x => +x.agent_id).filter(n => n > 0));
       const aps = (st.approvals || []).filter(ap => tIds.has(+ap.task_id) || aIds.has(+ap.agent_id));
       approvalBannerHtml = aps.length ? deps.renderApprovals(aps) : '';
-      if (ui.agentTab === 'logs') agentLogsHtml = deps.renderSessionLogs ? deps.renderSessionLogs(sessionLogs.get(activeA.key) || [], activeA.rep) : '';
+      if (ui.agentTab === 'logs') {
+        agentLogsHtml = deps.renderSessionLogs ? deps.renderSessionLogs(sessionLogs.get(activeA.key) || [], activeA.rep) : '';
+        hasOlderLogs = Boolean(sessionHasOlder.get(activeA.key));
+        loadingOlderLogs = sessionLoadingOlder.has(activeA.key);
+      }
     }
     if (ui.route === 'task' && ui.taskId) {
       const t = (st.tasks || []).find(x => +x.id === +ui.taskId);
@@ -1187,7 +1263,7 @@ export function createCalmRailV5Controller(deps) {
       state: st, ui, projects, folderProjects: fProjects, standaloneSessions: sSessions, views, market,
       rightPanel: rpProps, renderMd: deps.renderMd || null,
       taskOutcomeHtml, settingsBodyHtml: ui.settingsOpen ? deps.renderSettingsBody() : '',
-      approvalBannerHtml, agentLogsHtml, agentSubagents, openSubTranscript,
+      approvalBannerHtml, agentLogsHtml, hasOlderLogs, loadingOlderLogs, agentSubagents, openSubTranscript,
       sessFollowUps: sessFollowUpsList, sessQuotes: sessQuotesList, sessElements: sessElList, sessAttachments: sessAttList, sessDraft: sessDraftStr,
       taskErrorRecoveryHtml, orchestratorLogsHtml,
       overlayOutcomeHtml, overlayApprovalHtml, overlayErrorRecoveryHtml, taskOutcomeText, overlayOutcomeText,
