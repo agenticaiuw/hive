@@ -35,8 +35,11 @@ extension IdeStore {
     }
     func fetchTaskOutcome(_ id: Int, force: Bool = false, retryCount: Int = 0) {
         guard id > 0 else { return }
-        if !force, let cur = taskOutcomes[id], let item = tasks.first(where: { $0.id == id }), cur.updated >= item.updated && cur.updated > 0 {
-            return
+        if !force, let cur = taskOutcomes[id], let item = tasks.first(where: { $0.id == id }) {
+            let backingUpd = CalmRailModel.activeBackingSubagentItem(for: item, allTasks: allTasks, subagents: subagents, projects: projects)?.updated ?? 0
+            let wantTs = max(item.updated, backingUpd)
+            let curTs = max(cur.updated, cur.activeSubagent?.updated ?? 0)
+            if curTs >= wantTs && curTs > 0 { return }
         }
         if loadingTaskOutcomes.contains(id) { return }
         loadingTaskOutcomes.insert(id)
@@ -108,7 +111,9 @@ extension IdeStore {
                     id: (m["id"] as? NSNumber)?.intValue ?? 0,
                     at: (m["at"] as? NSNumber)?.int64Value ?? 0,
                     who: m["who"] as? String ?? "tool",
-                    text: m["text"] as? String ?? ""
+                    text: m["text"] as? String ?? "",
+                    subagentName: m["subagent_name"] as? String ?? "",
+                    source: m["source"] as? String ?? ""
                 )
             }
             taskOutcomes[id] = TaskOutcomeDetail(
@@ -138,7 +143,9 @@ extension IdeStore {
                 followUps: parseThread(r["follow_ups"] as? [[String: Any]] ?? []),
                 controls: controlRows, recalled: recalledRows,
                 steps: stepRows, outcomeHistory: TaskOutcomeRevision.parseList(r["outcome_history"]),
-                activeSubagent: (r["active_subagent"] as? [String: Any]).map(SubagentItem.init)
+                activeSubagent: (r["active_subagent"] as? [String: Any]).map(SubagentItem.init),
+                activeMs: (r["active_ms"] as? NSNumber)?.int64Value ?? 0,
+                timingPaused: (r["timing_paused"] as? Bool) ?? (((r["timing_paused"] as? NSNumber)?.intValue ?? 0) != 0)
             )
         }
     }

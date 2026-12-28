@@ -245,7 +245,7 @@ struct TaskItem: Identifiable, Equatable {
     func honestTiming(nowMs: Int64) -> (active: String, state: String) {
         let activeSecs: Int64 = activeMins > 0 ? Int64((activeMins * 60.0).rounded()) : (startedAt > 0 && !timingPaused && status != "needs" && status != "waiting_on" ? max(0, ((status == "done" ? max(completedAt, updated) : nowMs) - startedAt) / 1000) : 0)
         let activeStr = activeSecs > 0 ? "\(Self.formatDuration(activeSecs)) active" : (estimatedMins > 0 ? "Est \(Self.formatDuration(Int64(estimatedMins) * 60))" : "")
-        let stateStr = (timingPaused || status == "needs") ? "Waiting on you" : (status == "waiting_on" ? "Up next" : (status == "working" ? "Running" : ""))
+        let stateStr = isOwnerWaitingTask ? "Waiting on you" : (status == "needs" ? needsStatusLabel : (status == "waiting_on" ? "Up next" : (status == "working" ? "Running" : "")))
         return (activeStr, stateStr)
     }
     func timingBadge(nowMs: Int64) -> String {
@@ -1317,6 +1317,8 @@ struct TaskLogStep: Identifiable, Equatable {
     let at: Int64
     let who: String
     let text: String
+    var subagentName: String = ""
+    var source: String = ""
 }
 
 struct TaskThreadItem: Identifiable, Equatable {
@@ -1365,6 +1367,8 @@ struct TaskOutcomeDetail: Equatable {
     var steps: [TaskLogStep] = []
     var outcomeHistory: [TaskOutcomeRevision] = []
     var activeSubagent: SubagentItem? = nil
+    var activeMs: Int64 = 0
+    var timingPaused: Bool = false
 }
 
 enum SettingsOverlay: String, Identifiable, Equatable {

@@ -60,16 +60,31 @@ fn subagent_parity_binding_exit_demotion_vitals_and_live_outcome_logs() {
     h.tick(); assert_eq!((st(&h, ck1).as_str(), st(&h, ck2).as_str()), ("working", "open"));
 
     h.db.run("update tasks set status='working' where id=?", &[json!(ck2)]);
-    assert!(h.run_tool("end_tasks", &json!({"task":ck2,"done":false,"depends_on":[s1],"why":"Waiting on subagent"}), aid, root).0);
+    let (ok0, t0, _) = h.run_tool("spawn_subagent", &json!({"title":"Prior Specialist","prompt":"Prior step","provider":"codex","model":"gpt-6.1-sol","effort":"low"}), aid, root);
+    assert!(ok0, "{t0}");
+    let s0 = serde_json::from_str::<Value>(&t0).unwrap()["task_id"].as_i64().unwrap();
+    let s0_aid = h.db.get("select agent_id from tasks where id=?", &[json!(s0)]).unwrap()["agent_id"].as_i64().unwrap();
+    h.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'command','npm run lint')", &[json!(ts - 180_000), json!(s0_aid), json!(s0)]);
+    h.end_task(s0, &json!({"done":true,"outcome":"Lint clean"})).unwrap();
+    h.db.run("update tasks set status='working', active_ms=174856, human_wait_ms=13698 where id=?", &[json!(ck2)]);
+    assert!(h.run_tool("end_tasks", &json!({"task":ck2,"done":false,"depends_on":[s0, s1],"why":"Waiting on subagent"}), aid, root).0);
     assert_eq!(st(&h, ck2).as_str(), "waiting_on");
     let hr = ts - 3_600_000;
     h.db.run("update tasks set at=?, updated=? where id=?", &[json!(hr), json!(hr + 1_000), json!(ck2)]);
+    h.db.run("update tasks set started_at=?, phase_changed_at=?, active_ms=60000 where id=?", &[json!(ts - 90_000), json!(ts - 30_000), json!(s1)]);
     h.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'progress','1-hour-old Lead triage'),(?,?,?,0,'command','cargo test --test subagent_parity'),(?,?,?,0,'orchestrator','Internal orchestrator')", &[json!(hr + 500), json!(aid), json!(root), json!(ts - 2_000), json!(s1_aid), json!(s1), json!(ts - 500), json!(s1_aid), json!(s1)]);
+    h.bump();
     let out = get(&h, &tok, &format!("/api/tasks/{ck2}/outcome"));
     let steps = out["steps"].as_array().unwrap();
-    assert_eq!((out["active_subagent"]["task_id"].as_i64(), out["active_subagent"]["name"].as_str(), out["active_subagent"]["status"].as_str()), (Some(s1), Some("Logs Specialist"), Some("working")));
+    assert_eq!((out["active_subagent"]["task_id"].as_i64(), out["active_subagent"]["name"].as_str(), out["active_subagent"]["status"].as_str(), out["timing_paused"].as_bool()), (Some(s1), Some("Logs Specialist"), Some("working"), Some(false)));
+    assert!(out["active_ms"].as_i64().unwrap_or(0) > 174_856, "subagent-backed waiting_on task must include active subagent time");
+    assert!(out["active_subagent"]["active_ms"].as_i64().unwrap_or(0) > 0);
     assert!(steps.iter().any(|s| s["text"].as_str().unwrap_or("").contains("cargo test --test subagent_parity") && s["subagent_name"] == "Logs Specialist" && s["source"] == "subagent"));
+    assert!(steps.iter().any(|s| s["text"].as_str().unwrap_or("").contains("npm run lint") && s["subagent_name"] == "Prior Specialist" && s["source"] == "subagent"));
     assert!(steps.iter().all(|s| s["who"] != "orchestrator" && !s["text"].as_str().unwrap_or("").contains("1-hour-old Lead")));
+    let st_ck2 = get(&h, &tok, "/api/state")["tasks"].as_array().unwrap().iter().find(|t| t["id"].as_i64() == Some(ck2)).unwrap().clone();
+    assert_eq!(st_ck2["timing_paused"].as_bool(), Some(false), "/api/state must not mark subagent-backed waiting_on task as timing_paused");
+    assert!(st_ck2["active_ms"].as_i64().unwrap_or(0) > 174_856, "/api/state active_ms must include live subagent time");
 
     h.pause_task(s1).unwrap(); assert_eq!(st(&h, ck1).as_str(), "open");
     h.resume_task(s1).unwrap(); assert_eq!(st(&h, ck1).as_str(), "working");

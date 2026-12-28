@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   deriveProjects, deriveProjectLead, renderCalmRailShellHtml, createCalmRailV5Controller,
   createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, defaultRpTabs,
-  activeBackingSubagent, filterVisibleSessionTasks, isTaskInProgress, fileTypeIconSvg,
+  activeBackingSubagent, waitingBlockerLabel, filterVisibleSessionTasks, isTaskInProgress, fileTypeIconSvg,
   renderPromptTimelineHtml, normalizePromptTrace, buildProjectFileTree, extractSessionMentionedFiles, renderThoughtDisclosureHtml,
 } from './calm-rail-v5.js';
 import { devicesPageHtml, taskOutcomeWorkspaceHtml, stepRowHtml } from './panels.js';
@@ -173,15 +173,19 @@ test('v2 Wave-2: Prompt Timeline default tab, lazy Trace (Thinking + file-type-i
   assert.equal(deriveProjects(st).find(p => p.slug === 'hive').working, 1, 'sidebar active count matches 1:1 with In progress');
   assert.equal(deriveProjectLead('hive', st).leadAgent.working, 1);
 
-  // 2. Honest Task Detail for waiting_on delegated subagent + fileTypeIconSvg on activity steps
-  const wsLive = taskOutcomeWorkspaceHtml({
-    inspected: ckTarget,
-    det: { outcome: '', updated: now - 50, active_subagent: { id: 'agent-20', task_id: 201, name: 'Web Builder', status: 'working', activity: 'Writing timeline.js', model: 'Gemini' }, steps: [{ id: 1, at: now - 60, who: 'files', text: JSON.stringify({ path: 'product-design/web/calm-rail-v5-timeline.js', kind: 'edit', added: 20, removed: 2 }) }] },
-    pTasks: st.tasks, subagents: ctx.subagents, hasCanvas: false, kept: false, now, ago: () => 'now', stepInfo: () => ({ kind: 'edit', label: 'edit product-design/web/calm-rail-v5-timeline.js', added: 20, removed: 2 }), esc,
-  });
+  // 2. Honest Task Detail for waiting_on delegated subagent (even with stale 1h parent updated, timing_paused, and decorateTaskWorkspaceHtml) + fileTypeIconSvg on activity steps
+  const staleCk = { ...ckTarget, updated: now - 3_600_000, active_ms: 174_856, human_wait_ms: 13_698, timing_paused: true, depends_on_ids: [201] };
+  const agoFmt = (n, ts) => (n - ts) >= 3_600_000 ? '1h' : ((n - ts) <= 60_000 ? 'now' : '5m');
+  const wsLive = decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({
+    inspected: staleCk,
+    det: { outcome: '', updated: now - 3_600_000, active_ms: 260_000, timing_paused: false, active_subagent: { id: 'agent-20', task_id: 201, name: 'Web Builder', status: 'working', activity: 'Writing timeline.js', model: 'Gemini', updated: now - 15_000 }, steps: [{ id: 1, at: now - 15_000, who: 'files', source: 'subagent', subagent_name: 'Web Builder', text: JSON.stringify({ path: 'product-design/web/calm-rail-v5-timeline.js', kind: 'edit', added: 20, removed: 2 }) }] },
+    pTasks: st.tasks, subagents: ctx.subagents, hasCanvas: false, kept: false, now, ago: agoFmt, stepInfo: () => ({ kind: 'edit', label: 'edit product-design/web/calm-rail-v5-timeline.js', added: 20, removed: 2 }), esc,
+  }), staleCk, st.tasks, esc);
   assert.ok(wsLive.includes('In progress') && !wsLive.includes('Up next') && !wsLive.includes('Waiting on you'), 'delegated running task must show In progress');
-  assert.ok(wsLive.includes('Web Builder') && wsLive.includes('Writing timeline.js') && wsLive.includes('data-v5-open-sub="agent-20"') && wsLive.includes('>Inspect</button>'));
+  assert.ok(wsLive.includes('>now<') && !wsLive.includes('>1h<'), 'delegated running task header must use fresh subagent timestamp, never stale 1h parent updated');
+  assert.ok(wsLive.includes('<details class="task-drawer" open>') && wsLive.includes('Web Builder') && wsLive.includes('Writing timeline.js') && wsLive.includes('data-v5-open-sub="agent-20"') && wsLive.includes('>Inspect</button>'));
   assert.ok(wsLive.includes('v5-ft-ico') && wsLive.includes('data-v5-open-file="product-design/web/calm-rail-v5-timeline.js"'));
+  assert.equal(waitingBlockerLabel({ id: 999, status: 'waiting_on', depends_on_ids: [888] }, { allTasks: [] }), 'Waiting on prerequisite', 'dependency fallback must not leak raw #id');
   for (const ext of ['a.rs', 'b.swift', 'c.ts', 'd.js', 'e.svelte', 'f.py', 'g.md', 'h.json', 'i.css', 'j.html', 'k.sh', 'l.sql', 'm.toml', 'n.png']) {
     const svg = fileTypeIconSvg(ext);
     assert.ok(svg.includes('<svg class="v5-ft-ico"') && !svg.includes('#f7df1e') && !svg.includes('·'));

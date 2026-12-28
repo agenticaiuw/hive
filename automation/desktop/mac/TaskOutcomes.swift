@@ -1021,7 +1021,8 @@ struct TaskOutcomeWorkspaceView: View {
         let statusLabel = Self.resolvedStatusLabel(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
         let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking) ? Ink.honey : Ink.muted))
         let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
-        let agoRaw = item.updated > 0 ? IdeStore.ago(s.now, item.updated) : ""
+        let latestActivityAt = max(item.updated, backingSub?.updated ?? 0, stepRows.last?.step.at ?? 0)
+        let agoRaw = latestActivityAt > 0 ? IdeStore.ago(s.now, latestActivityAt) : ""
         let agoText = agoRaw.isEmpty ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
         let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
         let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
@@ -1318,6 +1319,7 @@ struct TaskOutcomeWorkspaceView: View {
                                                     else if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
                                                     else if sub?.isWorking == true { Spinner() }
                                                     Text(label).font(mono(12)).foregroundStyle(stepFile.isEmpty ? Ink.muted : Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    if sub == nil && st.source == "subagent" && !st.subagentName.isEmpty { Text(st.subagentName).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).fixedSize() }
                                                     if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
                                                     if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
                                                     if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
@@ -1366,15 +1368,23 @@ struct TaskOutcomeWorkspaceView: View {
         }
         }
         .background(Ink.bg)
-        .onAppear { s.activeOutcomeTaskId = item.id; loadTimedOut = false; syncPinnedRevision(for: s.taskOutcomes[item.id], itemUpdated: item.updated) }
-        .onChange(of: item.id) { _, next in s.activeOutcomeTaskId = next; loadTimedOut = false; pinnedRev = nil; showEarlierRevisions = false; syncPinnedRevision(for: s.taskOutcomes[next], itemUpdated: item.updated) }
+        .onAppear {
+            s.activeOutcomeTaskId = item.id; loadTimedOut = false; syncPinnedRevision(for: s.taskOutcomes[item.id], itemUpdated: item.updated)
+            if (isWorking || isSubBackedWorking) && bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty { showSteps = true }
+        }
+        .onChange(of: item.id) { _, next in
+            s.activeOutcomeTaskId = next; loadTimedOut = false; pinnedRev = nil; showEarlierRevisions = false; showSteps = (isWorking || isSubBackedWorking) && bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty
+            syncPinnedRevision(for: s.taskOutcomes[next], itemUpdated: item.updated)
+        }
         .onChange(of: s.taskOutcomes[item.id]?.updated) { _, _ in loadTimedOut = false; syncPinnedRevision(for: s.taskOutcomes[item.id], itemUpdated: item.updated) }
         .onChange(of: s.taskOutcomes[item.id]?.outcomeHistory) { _, _ in syncPinnedRevision(for: s.taskOutcomes[item.id], itemUpdated: item.updated) }
         .onDisappear { if s.activeOutcomeTaskId == item.id { s.activeOutcomeTaskId = nil } }
-        .task(id: "\(item.id)-\(item.updated)") {
+        .task(id: "\(item.id)-\(item.updated)-\(backingSub?.updated ?? 0)") {
             loadTimedOut = false
-            if s.taskOutcomes[item.id]?.updated != item.updated && !s.loadingTaskOutcomes.contains(item.id) {
-                s.fetchTaskOutcome(item.id)
+            let wantTs = max(item.updated, backingSub?.updated ?? 0)
+            let curTs = max(s.taskOutcomes[item.id]?.updated ?? 0, s.taskOutcomes[item.id]?.activeSubagent?.updated ?? 0)
+            if (s.taskOutcomes[item.id] == nil || (wantTs > 0 && curTs < wantTs)) && !s.loadingTaskOutcomes.contains(item.id) {
+                s.fetchTaskOutcome(item.id, force: s.taskOutcomes[item.id] != nil)
             }
         }
         .task(id: "timeout-\(item.id)-\(item.updated)-\(s.loadingTaskOutcomes.contains(item.id))") {

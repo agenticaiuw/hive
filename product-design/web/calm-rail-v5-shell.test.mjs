@@ -888,7 +888,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   assert.equal(isSubagentBackedWorking(ckQueuedOnDoneSub, ctx4318), false, 'completed subagent must not keep waiting_on in In progress');
   assert.equal(waitingBlockerLabel(ckBacked, ctx4318), 'Running: BuckyMatch Fixer');
   assert.equal(waitingBlockerLabel(ckBlocked, ctx4318), 'Waiting on iPhone fix');
-  assert.equal(waitingBlockerLabel(ckBlockedId, ctx4318), 'Waiting on #3211');
+  assert.equal(waitingBlockerLabel(ckBlockedId, ctx4318), 'Waiting on prerequisite');
   assert.deepEqual(countTaskFilterBuckets([ckBacked, ckBlocked, ckBlockedId], ctx4318), { notStarted: 2, inProgress: 1, unread: 0, done: 0 });
 
   // 2. #4187: Unified Done tab floats unread to top, Mark all read only when >= 2 unread, per-row hover read toggle

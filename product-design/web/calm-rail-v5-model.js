@@ -620,7 +620,7 @@ export function waitingBlockerLabel(t, ctx = null) {
       const shortT = rawTitle.length > 28 ? `${rawTitle.slice(0, 27)}…` : rawTitle;
       return `Waiting on ${shortT}`;
     }
-    return `Waiting on #${did}`;
+    return 'Waiting on prerequisite';
   }
   const prog = String(t.progress || '').replace(/^\[(?:blocked|queued|waiting)\]\s*/i, '').trim();
   if (/^waiting on\s+/i.test(prog)) {

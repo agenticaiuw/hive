@@ -360,12 +360,25 @@ pub fn task_outcome_view_row(hive: &Hive, tid: i64, rev: i64) -> Option<Value> {
 
 fn active_backing_subagent(hive: &Hive, tid: i64, deps: &[i64]) -> Option<Value> {
     let pick_live = |sub_tid: i64| -> Option<Value> {
-        let r = hive.db.get("select t.id, coalesce(t.agent_id,0) as agent_id, t.title, t.status, coalesce(t.progress,'') as progress, coalesce(t.updated,t.at,0) as updated, coalesce(a.status,'') as agent_status from tasks t left join agents a on a.id=t.agent_id where t.id=? and coalesce(t.mode,'worker')!='checklist'", args!(sub_tid))?;
+        let r = hive.db.get("select t.id, coalesce(t.agent_id,0) as agent_id, t.title, t.status, coalesce(t.progress,'') as progress, coalesce(t.at,0) as at, coalesce(t.started_at,0) as started_at, coalesce(t.completed_at,0) as completed_at, coalesce(t.active_ms,0) as active_ms, coalesce(t.human_wait_ms,0) as human_wait_ms, coalesce(t.phase_changed_at,0) as phase_changed_at, coalesce(t.updated,t.at,0) as updated, coalesce(a.status,'') as agent_status, coalesce(a.model,'') as model, coalesce(a.effort,'') as effort from tasks t left join agents a on a.id=t.agent_id where t.id=? and coalesce(t.mode,'worker')!='checklist'", args!(sub_tid))?;
         let said = r["agent_id"].as_i64().unwrap_or(0);
         (matches!(s(&r["status"]).as_str(), "working" | "open") && (said <= 0 || s(&r["agent_status"]) == "working")).then_some(r)
     };
     if let Some(b) = hive.live_subagent_for_target_task(tid, 0, true).and_then(|b| pick_live(b["id"].as_i64().unwrap_or(0))) { return Some(b); }
     deps.iter().copied().filter(|&d| d > 0 && d != tid).find_map(|d| pick_live(d).filter(|r| hive.is_subagent_task(r["agent_id"].as_i64().unwrap_or(0), d)))
+}
+
+fn completed_delegated_subagents(hive: &Hive, tid: i64, deps: &[i64], exclude_tid: i64) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    if exclude_tid > 0 { seen.insert(exclude_tid); }
+    for &d in deps {
+        if d <= 0 || d == tid || !seen.insert(d) { continue; }
+        if let Some(r) = hive.db.get("select t.id, coalesce(t.agent_id,0) as agent_id, t.title, t.status from tasks t where t.id=? and coalesce(t.mode,'worker')!='checklist' and t.status='done'", args!(d)) {
+            if hive.is_subagent_task(r["agent_id"].as_i64().unwrap_or(0), d) { out.push(r); }
+        }
+    }
+    out
 }
 
 pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
@@ -406,25 +419,46 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
     let mut steps = hive.db.all("select id, at, who, text from log where task_id=? and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','context','influence') order by id desc limit 120", args!(tid));
     steps.reverse();
     for st_row in &mut steps { hive_protocol::compact_log_row(st_row); }
+    let ts_now = now();
+    let mut backing_sub_act_ms: i64 = 0;
+    let active_sub_tid = backing_sub.as_ref().and_then(|sub| sub["id"].as_i64()).unwrap_or(0);
+    let done_subs = completed_delegated_subagents(hive, tid, &deps, active_sub_tid);
+    let mut seen_step_ids: HashSet<i64> = steps.iter().filter_map(|r| r["id"].as_i64()).collect();
+    let mut merged_sub_steps = false;
+    for dsub in &done_subs {
+        let (d_tid, d_aid, d_name) = (dsub["id"].as_i64().unwrap_or(0), dsub["agent_id"].as_i64().unwrap_or(0), s(&dsub["title"]));
+        let mut d_steps = if d_aid > 0 && d_aid != aid { hive.db.all("select id, at, who, text from log where (task_id=?1 or agent_id=?2) and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 40", args!(d_tid, d_aid)) } else { hive.db.all("select id, at, who, text from log where task_id=?1 and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 40", args!(d_tid)) };
+        d_steps.reverse();
+        for mut sr in d_steps {
+            hive_protocol::compact_log_row(&mut sr);
+            sr["subagent_task_id"] = json!(d_tid); sr["subagent_name"] = json!(d_name.clone()); sr["source"] = json!("subagent");
+            if sr["id"].as_i64().is_none_or(|id| id == 0 || seen_step_ids.insert(id)) { steps.push(sr); merged_sub_steps = true; }
+        }
+    }
     if let Some(ref sub) = backing_sub {
         let (sub_tid, sub_aid, sub_name) = (sub["id"].as_i64().unwrap_or(0), sub["agent_id"].as_i64().unwrap_or(0), s(&sub["title"]));
+        let (s_act, _, _) = crate::db::manager_autopsy::resolve_timing(sub, crate::db::timing_analytics::task_duration(hive, sub, ts_now), ts_now);
+        backing_sub_act_ms = s_act.max(0);
         let mut sub_steps = if sub_aid > 0 && sub_aid != aid { hive.db.all("select id, at, who, text from log where (task_id=?1 or agent_id=?2) and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 120", args!(sub_tid, sub_aid)) } else { hive.db.all("select id, at, who, text from log where task_id=?1 and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite','agent') and who!='orchestrator' order by id desc limit 120", args!(sub_tid)) };
         sub_steps.reverse();
-        let (mut sub_upd, mut sub_prog, mut seen_ids, mut merged) = (sub["updated"].as_i64().unwrap_or(0), s(&sub["progress"]).trim().to_string(), steps.iter().filter_map(|r| r["id"].as_i64()).collect::<HashSet<i64>>(), false);
+        let (mut sub_upd, mut sub_prog) = (sub["updated"].as_i64().unwrap_or(0), s(&sub["progress"]).trim().to_string());
         for mut sr in sub_steps {
             hive_protocol::compact_log_row(&mut sr);
             sub_upd = sub_upd.max(sr["at"].as_i64().unwrap_or(0));
             if sub_prog.is_empty() && matches!(s(&sr["who"]).as_str(), "progress" | "agent") { let t = ops::summary_text(&s(&sr["text"])).trim().to_string(); if !t.is_empty() { sub_prog = short(&t, 240); } }
             sr["subagent_task_id"] = json!(sub_tid); sr["subagent_name"] = json!(sub_name.clone()); sr["source"] = json!("subagent");
-            if sr["id"].as_i64().is_none_or(|id| id == 0 || seen_ids.insert(id)) { steps.push(sr); merged = true; }
+            if sr["id"].as_i64().is_none_or(|id| id == 0 || seen_step_ids.insert(id)) { steps.push(sr); merged_sub_steps = true; }
         }
-        if merged { steps.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0))); if steps.len() > 120 { steps.drain(0..steps.len() - 120); } }
-        row["active_subagent"] = json!({"id": format!("task-{sub_tid}"), "task_id": sub_tid, "name": sub_name, "status": s(&sub["status"]), "progress": sub_prog, "updated": sub_upd});
+        row["active_subagent"] = json!({"id": format!("task-{sub_tid}"), "task_id": sub_tid, "name": sub_name, "status": s(&sub["status"]), "progress": sub_prog, "model": s(&sub["model"]), "effort": s(&sub["effort"]), "started_at": sub["started_at"].as_i64().unwrap_or(0), "active_ms": backing_sub_act_ms, "updated": sub_upd});
     } else if steps.is_empty() && mode == "checklist" && aid > 0 && created_at > 0 {
-        let end_ts = if updated_at > created_at { updated_at + 15_000 } else { now() };
+        let end_ts = if updated_at > created_at { updated_at + 15_000 } else { ts_now };
         steps = hive.db.all("select id, at, who, text from log where agent_id=? and at>=? and at<=? and who in ('tool-item','tool','command','files','subagent','progress','gate','check','cite') order by id desc limit 120", args!(aid, created_at.saturating_sub(10_000), end_ts));
         steps.reverse();
         for st_row in &mut steps { hive_protocol::compact_log_row(st_row); }
+    }
+    if merged_sub_steps {
+        steps.sort_by_key(|r| (r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0)));
+        if steps.len() > 120 { steps.drain(0..steps.len() - 120); }
     }
     // Tasks stay flat on the first layer (no nested cross-task dropdown chains inside a Task detail view).
     let follows_up_id = row["follows_up_id"].as_i64().unwrap_or(0);
@@ -453,7 +487,15 @@ pub fn task_outcome_payload(hive: &Hive, tid: i64) -> Option<Value> {
         outcome_history.push(json!({"id": 0, "rev": rev, "at": if updated_at > 0 { updated_at } else { created_at }, "status": st, "why": s(&row["why"]), "need": s(&row["need"]), "outcome": cur_out, "outcome_html": cur_html, "outcome_diff": cur_diff, "is_current": true}));
     }
     ops::enrich_task_deps(hive, &mut row);
-    crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, now());
+    crate::db::manager_autopsy::enrich_task_timing(hive, &mut row, ts_now);
+    if backing_sub.is_some() {
+        row["timing_paused"] = json!(false);
+        if st == "waiting_on" && backing_sub_act_ms > 0 {
+            let total_act = row["active_ms"].as_i64().unwrap_or(0).max(0) + backing_sub_act_ms;
+            row["active_ms"] = json!(total_act);
+            row["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0);
+        }
+    }
     let controls = crate::db::settings_catalog::hydrate_controls(hive, &s(&row["controls_json"]));
     row["controls"] = json!(controls);
     row["recalled"] = json!(recalled);

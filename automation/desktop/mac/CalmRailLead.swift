@@ -560,7 +560,7 @@ extension CalmRailModel {
                 let shortT = raw.count > 28 ? "\(raw.prefix(27))…" : raw
                 return "Waiting on \(shortT)"
             }
-            return "Waiting on #\(did)"
+            return "Waiting on prerequisite"
         }
         let prog = task.progress.replacingOccurrences(of: #"^\s*\[(?:blocked|queued|waiting)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
         if prog.lowercased().hasPrefix("waiting on ") {

@@ -643,6 +643,40 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     crate::hive::session_naming::disambiguate_session_titles(&mut tasks);
     let ts = now();
     enrich_tasks_timing_cached(hive, &mut tasks, ts, cacheable);
+    {
+        let mut live_sub_act: HashMap<i64, i64> = HashMap::new();
+        let mut live_sub_by_target: HashMap<i64, i64> = HashMap::new();
+        for task in &tasks {
+            let is_sub = task["is_subagent"] == true || task["parent_task_id"].as_i64().unwrap_or(0) > 0 || s(&task["agent_role"]) == "subagent" || s(&task["mode"]) == "subagent";
+            if !is_sub || s(&task["status"]) != "working" { continue; }
+            let sid = task["id"].as_i64().unwrap_or(0);
+            let act = task["active_ms"].as_i64().unwrap_or(0).max(0);
+            if sid > 0 { live_sub_act.insert(sid, act); }
+            if let Some(tgts) = task["target_task_ids"].as_array() {
+                for t in tgts { if let Some(ttid) = t.as_i64().filter(|&n| n > 0) { live_sub_by_target.entry(ttid).and_modify(|e| *e = (*e).max(act)).or_insert(act); } }
+            }
+        }
+        if !live_sub_act.is_empty() {
+            for task in &mut tasks {
+                if s(&task["status"]) != "waiting_on" { continue; }
+                let tid = task["id"].as_i64().unwrap_or(0);
+                let mut sub_act = live_sub_by_target.get(&tid).copied();
+                if sub_act.is_none() {
+                    if let Some(deps) = task["depends_on_ids"].as_array() {
+                        for d in deps { if let Some(did) = d.as_i64() { if let Some(&a) = live_sub_act.get(&did) { sub_act = Some(sub_act.map_or(a, |p| p.max(a))); } } }
+                    }
+                }
+                if let Some(sa) = sub_act {
+                    task["timing_paused"] = json!(false);
+                    if sa > 0 {
+                        let total_act = task["active_ms"].as_i64().unwrap_or(0).max(0) + sa;
+                        task["active_ms"] = json!(total_act);
+                        task["active_mins"] = json!(((total_act as f64 / 60_000.0) * 100.0).round() / 100.0);
+                    }
+                }
+            }
+        }
+    }
     for task in &mut tasks { strip_empty_task_fields(task); }
     let mut agents = hive.db.all("select a.id,a.task_id,a.kind,a.role,a.name,a.status,a.at,a.updated,a.model,a.effort,a.usage,case when t.title is null then null else substr(t.title,1,256) end as title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session' and coalesce(real.assignee,'agent')!='owner')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and coalesce(q.assignee,'agent')!='owner' and q.status in ('queued','waiting_on'))) order by a.id desc", &[]);
     for a in &mut agents {

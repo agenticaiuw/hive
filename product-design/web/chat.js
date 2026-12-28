@@ -322,7 +322,7 @@ export function createOptimisticReadGuard() {
 }
 export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
   let out = String(html || '').replace(/<i class="pill waiting_on">(?:Open|Waiting)<\/i>/, '<i class="pill waiting_on">◷ Up next</i>').replace(/>Keep(?:ing)? unread<\/button>/g, '>Mark read</button>');
-  if (inspected?.status === 'waiting_on') out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
+  if (inspected?.status === 'waiting_on' && !out.includes('>In progress<')) out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
   return out;
 }
 export const isNeedsError = task => task?.status === 'waiting_on' ? false : (task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why));

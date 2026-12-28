@@ -350,7 +350,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     if (isDelegatedWorking && backingSub.id > 0 && did === backingSub.id) return null;
     const dt = pTasks.find(x => Number(x.id) === did);
     if (dt && dt.status === 'done') return null;
-    const dTitle = String(dt?.title || depTitles[idx] || '').trim() || `Task #${did}`;
+    const dTitle = String(dt?.title || depTitles[idx] || '').trim() || 'Prerequisite task';
     return { did, dTitle, dropped: dt?.status === 'dropped' };
   }).filter(Boolean) : [];
   const liveProgress = (!isDone && !isNeeds && !bodyText && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || '']) && !(blockingDeps.length && /^(?:waiting on|up next)/i.test(cleanProg))) ? cleanProg : '';
@@ -425,18 +425,20 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     const m = String(info?.label || '').trim().match(/^(?:read|edit|write|patch|create|update|open|view|modified|edited|wrote)\s+([^\s'"]+)/i);
     return m && /\.[a-z0-9]{1,8}$/i.test(m[1]) ? m[1].replace(/[.,;:)]+$/, '') : '';
   };
+  const stepsOpenAttr = (isDelegatedWorking || inspected.status === 'working') && !bodyText && !fullHtml && !fullDiff ? ' open' : '';
   const stepsHtml = steps.length
-    ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
+    ? `<details class="task-drawer"${stepsOpenAttr}><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
         const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'error' : ''), added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
         const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub && (isSubWork(sub.status) || sub.status === 'error') ? `<i class="pill ${isSubWork(sub.status) ? 'working' : 'needs'}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : 'Error')}</i>` : '';
+        const srcLbl = (!sub && st.source === 'subagent' && st.subagent_name) ? `<span class="v5-meta" style="margin-left:6px;flex:none">${esc(st.subagent_name)}</span>` : '';
         const stat = (info.added > 0 ? `<span class="step-add">+${info.added}</span>` : '') + (info.removed > 0 ? `<span class="step-del">-${info.removed}</span>` : '');
         const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
         const fp = sub ? '' : stepFilePath(st, info);
         const lblHtml = fp
           ? `<button type="button" class="v5-step-file-btn" data-v5-open-file="${esc(fp)}" data-v5-keep-overlay="1" title="${esc(`Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(info.label)}</span></button>`
           : `<span>${esc(info.label)}</span>`;
-        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}">${lblHtml}${bdg}${stat}${when}</div></div>`;
-        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
+        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}">${lblHtml}${srcLbl}${bdg}${stat}${when}</div></div>`;
+        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${srcLbl}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
       }).join('')}</div></details>`
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
@@ -458,7 +460,9 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
       : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
   const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking });
   const timingTxt = [timing.activeText, (!isNeeds && !isDelegatedWorking && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
-  const agoTxt = inspected.updated ? String(ago(now, inspected.updated) || '').trim() : '';
+  const latestStepAt = steps.length ? Number(steps[steps.length - 1]?.st?.at || 0) : 0;
+  const latestActivityAt = Math.max(Number(inspected.updated || 0), Number(backingSub?.updated || 0), latestStepAt);
+  const agoTxt = latestActivityAt ? String(ago(now, latestActivityAt) || '').trim() : '';
   const metaLeft = [
     `<span class="task-ws-st${isDone ? ' is-done' : (isDelegatedWorking || inspected.status === 'working' ? ' is-work' : (isNeeds ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
     timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
