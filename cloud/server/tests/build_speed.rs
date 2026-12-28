@@ -67,27 +67,19 @@ fn find_sccache_discovers_on_path_or_fallbacks_and_skips_non_executable() {
     let fallback_bin = tmp.path().join("fallback").join(bin_name);
     make_executable(&fallback_bin);
 
-    // Absent everywhere returns None.
     let empty_dir = tmp.path().join("empty");
     std::fs::create_dir_all(&empty_dir).unwrap();
     assert_eq!(find_sccache_in(Some(empty_dir.as_os_str()), &[]), None);
-
-    // Falls back to extra candidates when PATH has no executable sccache.
-    #[cfg(unix)]
-    assert_eq!(
-        find_sccache_in(Some(path_dir1.as_os_str()), std::slice::from_ref(&fallback_bin)),
-        Some(fallback_bin.clone())
-    );
-
-    // Executable on PATH wins over fallback candidate.
-    let path_dir2 = tmp.path().join("bin2");
-    let path_bin = path_dir2.join(bin_name);
+    assert_eq!(find_sccache_in(Some(empty_dir.as_os_str()), std::slice::from_ref(&fallback_bin)), Some(fallback_bin.clone()));
+    let (path_dir2, path_bin) = (tmp.path().join("bin2"), tmp.path().join("bin2").join(bin_name));
     make_executable(&path_bin);
+    let empty_then_bin2: OsString = std::env::join_paths([&empty_dir, &path_dir2]).unwrap();
+    assert_eq!(find_sccache_in(Some(empty_then_bin2.as_os_str()), std::slice::from_ref(&fallback_bin)), Some(path_bin.clone()));
     let joined_path: OsString = std::env::join_paths([&path_dir1, &path_dir2]).unwrap();
-    assert_eq!(
-        find_sccache_in(Some(joined_path.as_os_str()), std::slice::from_ref(&fallback_bin)),
-        Some(path_bin)
-    );
+    #[cfg(unix)]
+    assert_eq!((find_sccache_in(Some(path_dir1.as_os_str()), std::slice::from_ref(&fallback_bin)), find_sccache_in(Some(joined_path.as_os_str()), std::slice::from_ref(&fallback_bin))), (Some(fallback_bin.clone()), Some(path_bin)));
+    #[cfg(windows)]
+    assert_eq!(find_sccache_in(Some(joined_path.as_os_str()), std::slice::from_ref(&fallback_bin)), Some(non_exec));
 }
 
 #[test]
@@ -260,9 +252,9 @@ fn warm_worker_pool_reuses_agy_homes_scrubs_tokens_refreshes_on_home_change_and_
 
     // Mutating real $HOME triggers fingerprint refresh on next acquire so new dotfiles appear.
     std::fs::write(home.join(".new-dotfile"), "fresh").unwrap();
-    let (lease3, _) = pool.acquire_agy_home(&env, "tok3", Some("http://127.0.0.1:8790/mcp/tok3")).unwrap();
-    let l3 = lease3.unwrap();
-    assert_eq!(l3.path(), p1.as_path());
+    let (l3, _) = pool.acquire_agy_home(&env, "tok3", Some("http://127.0.0.1:8790/mcp/tok3")).unwrap();
+    let l3 = l3.unwrap();
+    assert_eq!((l3.path(), pool.stats()["warm_misses"].as_u64()), (p1.as_path(), Some(1)));
     #[cfg(unix)]
     assert!(l3.path().join(".new-dotfile").symlink_metadata().is_ok());
     drop(l3);

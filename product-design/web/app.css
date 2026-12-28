@@ -19,9 +19,9 @@ details > summary { list-style:none; }
 details > summary::-webkit-details-marker { display:none; }
 details > summary::marker { content:""; display:none; }
 details:not(.ov-menu):not(.digest):not(#more):not(#panel) > summary { display:flex; align-items:center; gap:7px; }
-details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card) > summary::before { content:""; flex:none; width:6px; height:6px; border-right:1.5px solid var(--faint); border-bottom:1.5px solid var(--faint); transform:rotate(-45deg); transition:transform .14s ease, border-color .14s ease; margin-right:1px; }
-details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card)[open] > summary::before { transform:rotate(45deg); border-color:var(--muted); }
-details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card) > summary:hover::before { border-color:var(--fg); }
+details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card):not(.v5-thought-block) > summary::before { content:""; flex:none; width:6px; height:6px; border-right:1.5px solid var(--faint); border-bottom:1.5px solid var(--faint); transform:rotate(-45deg); transition:transform .14s ease, border-color .14s ease; margin-right:1px; }
+details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card):not(.v5-thought-block)[open] > summary::before { transform:rotate(45deg); border-color:var(--muted); }
+details:not(.ov-menu):not(.digest):not(#more):not(#panel):not(.steps):not(.diff-card):not(.v5-thought-block) > summary:hover::before { border-color:var(--fg); }
 .ap-expand-btn { display:inline-flex; align-items:center; justify-content:center; height:24px; padding:0 9px; border-radius:999px; border:1px solid var(--line-strong); background:var(--surface-2); color:var(--muted); font-size:var(--t-meta); font-weight:500; white-space:nowrap; transition:background-color .12s, color .12s, border-color .12s; }
 .ap-expand-btn:hover { color:var(--fg); border-color:var(--faint); background:var(--surface-3); }
 .ap-detail-pre { margin:0; padding:10px 12px; max-height:190px; overflow:auto; font:var(--t-meta)/1.5 var(--mono); color:var(--muted); white-space:pre-wrap; overflow-wrap:anywhere; }

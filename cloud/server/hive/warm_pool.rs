@@ -49,20 +49,20 @@ pub(crate) fn shared_for_state(state: &Path) -> WarmWorkerPool {
 }
 fn resolve_real_home(state: &Path, env: &[(String, String)]) -> PathBuf {
     env.iter().rev().find(|(k, _)| k == "HOME").map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| state.to_path_buf())
+        .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)).unwrap_or_else(|| state.to_path_buf())
 }
 fn fingerprint_home(real: &Path) -> u64 {
-    let mut h = DefaultHasher::new();
+    let (mut h, gemini) = (DefaultHasher::new(), real.join(".gemini"));
     real.to_string_lossy().hash(&mut h);
-    for dir in [real.to_path_buf(), real.join(".gemini"), real.join(".gemini/config"), real.join(".gemini/antigravity")] {
-        let mut names: Vec<(String, u128)> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| {
+    for dir in [real.to_path_buf(), gemini.clone(), gemini.join("config"), gemini.join("antigravity")] {
+        let mut names: Vec<(String, bool, u128)> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| {
             let nm = e.file_name().to_string_lossy().into_owned();
             if nm == "mcp_config.json" { return None; }
-            let mt = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
-            Some((nm, mt))
+            let meta = std::fs::metadata(e.path()).ok();
+            let (is_dir, mt) = (meta.as_ref().is_some_and(|m| m.is_dir()), meta.filter(|m| !m.is_dir()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0));
+            Some((nm, is_dir, mt))
         }).collect();
-        names.sort();
-        names.hash(&mut h);
+        names.sort(); names.hash(&mut h);
     }
     h.finish()
 }
@@ -141,7 +141,7 @@ impl WarmWorkerPool {
             let mut slots = self.inner.slots.lock().unwrap();
             if let Some(s) = slots.iter_mut().find(|x| !x.in_use) {
                 s.in_use = true;
-                let stale = s.home_fp != fp || !s.path.join(".gemini/antigravity").is_dir();
+                let stale = s.home_fp != fp || !s.path.join(".gemini").join("antigravity").is_dir();
                 s.home_fp = fp;
                 Some((s.id, s.path.clone(), stale, true))
             } else if slots.len() < self.inner.max_slots {
