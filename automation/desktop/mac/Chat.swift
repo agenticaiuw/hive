@@ -1326,6 +1326,7 @@ struct ChatView: View {
         let suppressAgentWalls = hasChecklist && !showRawReplies
         let lastTurn = log.lastIndex { $0.who.hasPrefix("owner") || $0.who == "agent" || $0.who == "done" } ?? -1
         for (i, raw) in log.enumerated() {
+            if raw.who == "orchestrator" { continue }
             if raw.who == "worker", raw.text.hasPrefix("Task #"), (raw.text.contains("blocker:") || raw.text.contains("needs owner:")) { continue }
             if suppressAgentWalls && raw.who == "agent" { continue }
             if raw.who == "tool" || raw.who == "progress" {

@@ -1321,7 +1321,7 @@ export function taskProof(t, agents) {
   return { line: parts.join('  '), help: help.join('\n'), warn: failed > 0 || errs > 0 };
 }
 
-const LOG_HIDDEN_WHO = new Set(['ui', 'view', 'view_html', 'view_state', 'dashboard', 'html', 'state', 'status', 'heartbeat', 'telemetry', 'debug', 'internal', 'tool_result', 'tool result', 'orchestrator input', 'session configuration', 'model input', 'monitor', 'context']);
+const LOG_HIDDEN_WHO = new Set(['ui', 'view', 'view_html', 'view_state', 'dashboard', 'html', 'state', 'status', 'heartbeat', 'telemetry', 'debug', 'internal', 'tool_result', 'tool result', 'orchestrator', 'orchestrator input', 'session configuration', 'model input', 'monitor', 'context']);
 const LOG_SKIP_TOOLS = new Set(['end_turn', 'ui', 'set_view_state']);
 const isRawJsonBlob = raw => { const s = String(raw || '').trim(); if (!s || (s[0] !== '{' && s[0] !== '[')) return false; if (/^\{\s*"/.test(s)) return true; try { const v = JSON.parse(s); return Boolean(v && typeof v === 'object'); } catch { return false; } };
 const isInternalUiHtml = raw => /^(?:<!doctype\b|<html\b|<head\b|<body\b|<style\b|<script\b|<div\s+class="v5-|<aside\s+id="v5-)/i.test(String(raw || '').trim());
