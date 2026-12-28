@@ -164,7 +164,7 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   const taskOwnerHtml = renderCalmRailShellHtml({ state, ui: { route: 'task', taskId: 404 }, projects, views, market: [], taskOutcomeHtml: '<div class="task-ws">Owner todo</div>', esc });
   const addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
   assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Classic layout'));
-  assert.ok(pExt.includes('1 agent, 3 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && pExt.includes('Owner tasks') && pExt.includes('Approve budget') && !pExt.includes('·'));
+  assert.ok(pExt.includes('1 agent, 2 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && !pExt.includes('Owner tasks') && !pExt.includes('Your tasks') && !pExt.includes('Approve budget') && !pExt.includes('·'));
   assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('Transfer to Hive') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('Running in Cloud') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('·') && aExt.includes('Running locally'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
@@ -394,7 +394,7 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   // Renders directly into single Lead Agent tabs (Tasks | Logs only, NO Live App, NO top Subagents), keeps owner tasks separated, and renders floating modal overlay on top of the Tasks list.
   assert.ok(html.includes('data-v5-atab-sess="tasks"') && html.includes('data-v5-atab-sess="logs"') && !html.includes('data-v5-atab-sess="subagents"') && !html.includes('Live App'));
   assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="browser"'));
-  assert.ok(html.includes('Your tasks') && html.includes('Approve App Store metadata'));
+  assert.ok(!html.includes('Your tasks') && !html.includes('Owner tasks') && !html.includes('Approve App Store metadata'));
   assert.ok(html.includes('v5-task-modal') && html.includes('Verified outcome') && !html.includes('data-v5-ov-pane'));
   assert.ok(html.includes('Ship core API'));
 

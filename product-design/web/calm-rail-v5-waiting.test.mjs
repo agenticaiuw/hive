@@ -66,6 +66,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     esc,
   });
   assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('Not started (0)') && sessWaitHtml.includes('In progress (1)') && sessWaitHtml.includes('Unread (0)') && sessWaitHtml.includes('Done (0)'), 'Session filter bar must render exact 4 tabs');
+  assert.ok(sessWaitHtml.includes('Not started (⌘1 or Alt+1)') && sessWaitHtml.includes('Done (⌘4 or Alt+4)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
   assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
   assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks card must show quiet nested row with Open subagent');
   assert.ok(sessWaitHtml.includes('Panel (1 waiting)'), 'rpToggleBtn must show owner-waiting count ahead of running');

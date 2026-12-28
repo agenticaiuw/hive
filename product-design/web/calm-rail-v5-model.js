@@ -749,6 +749,24 @@ export function createUnreadReviewSession() {
 }
 export const isEditableKeyTarget = el => Boolean(el && (['INPUT', 'TEXTAREA', 'SELECT'].includes(String(el.tagName || '').toUpperCase()) || el.isContentEditable || el.getAttribute?.('contenteditable') === 'true' || el.getAttribute?.('contenteditable') === '' || el.closest?.('.v5-comp-editor,[contenteditable="true"],[contenteditable=""]')));
 export const unreadShortcutDelta = e => (!e || e.isComposing || e.metaKey || e.ctrlKey || e.shiftKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || isEditableKeyTarget(e.target)) ? 0 : (e.key === 'ArrowLeft' ? -1 : 1);
+export const filterShortcutIndex = e => {
+  if (!e || e.isComposing || e.shiftKey || isEditableKeyTarget(e.target)) return -1;
+  const mod = Boolean((e.metaKey || e.ctrlKey) && !e.altKey) || Boolean(e.altKey && !e.metaKey && !e.ctrlKey);
+  if (!mod) return -1;
+  const n = ['1', '2', '3', '4'].indexOf(String(e.key || ''));
+  return n >= 0 ? n : -1;
+};
+export const isReviewUnreadShortcut = e => {
+  if (!e || e.isComposing || !e.shiftKey || String(e.key || '').toLowerCase() !== 'u') return false;
+  if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
+  return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
+};
+export const isFocusComposerShortcut = e => {
+  if (!e || e.isComposing || !e.shiftKey || String(e.key || '').toLowerCase() !== 'r') return false;
+  if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
+  return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
+};
+export const firstUnreadTaskId = (tasks = [], projects = [], opts = {}) => buildUnreadTaskQueue(tasks, projects, opts)[0] || 0;
 const stepChev = pts => `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="${pts}"/></svg>`;
 export function renderUnreadStepperHtml(nav, esc) {
   const n = nav || { total: 0, position: 0, prevId: 0, nextId: 0, prevTip: 'No unread tasks', nextTip: 'No unread tasks', curProjLabel: '' };

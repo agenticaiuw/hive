@@ -70,7 +70,6 @@ struct CalmRailProjectLead: Equatable {
     let label: String
     let leadAgent: CalmRailAgentSession?
     let secondarySubagents: [SubagentItem]
-    let ownerTasks: [TaskItem]
 }
 
 extension CalmRailModel {
@@ -287,10 +286,9 @@ extension CalmRailModel {
                 && canonicalProjectSlug($0.project, projects: projects) == canon
         }
         let built = buildProjectAgents(rows, projects: projects)
-        let ownerTasks = built.ownerTasks
         let agents = built.agents
         guard !agents.isEmpty else {
-            return CalmRailProjectLead(slug: canon, label: label, leadAgent: nil, secondarySubagents: SubagentItem.sorted(liveSubagents), ownerTasks: ownerTasks)
+            return CalmRailProjectLead(slug: canon, label: label, leadAgent: nil, secondarySubagents: SubagentItem.sorted(liveSubagents))
         }
         let storedLeadAid = projects.first(where: { $0.slug.caseInsensitiveCompare(canon) == .orderedSame })?.leadAgentId ?? 0
         let chosen: CalmRailAgentSession = {
@@ -360,8 +358,7 @@ extension CalmRailModel {
             slug: canon,
             label: label,
             leadAgent: normalizedLead,
-            secondarySubagents: mergedSubs,
-            ownerTasks: ownerTasks
+            secondarySubagents: mergedSubs
         )
     }
 
@@ -383,23 +380,6 @@ extension CalmRailModel {
 }
 
 extension IdeStore {
-    var openOwnerTasks: [TaskItem] {
-        let rank: (TaskItem) -> Int = { $0.status == "working" ? 0 : ($0.status == "open" ? 1 : ($0.status == "waiting_on" ? 2 : 3)) }
-        return tasks.filter { $0.isOwnerTask && !["done", "dropped"].contains($0.status) }.sorted { a, b in
-            let (ra, rb) = (rank(a), rank(b)); if ra != rb { return ra < rb }
-            let (da, db) = (a.dueAt > 0 ? a.dueAt : Int64.max, b.dueAt > 0 ? b.dueAt : Int64.max); return da != db ? da < db : a.id > b.id
-        }
-    }
-    func completeOwnerTask(_ item: TaskItem) {
-        let ts = max(now, Int64(Date().timeIntervalSince1970 * 1000))
-        if let i = tasks.firstIndex(where: { $0.id == item.id }) { tasks[i].status = "done"; tasks[i].reviewedAt = ts; tasks[i].updated = ts }
-        Task { if await api("POST", "/api/tasks/\(item.id)/complete", body: ["outcome": "Completed by owner"]) != nil { flash("Completed “\(item.title)”") }; refreshState() }
-    }
-    func addOwnerTask(_ rawTitle: String, estimatedMins: Int = 0) {
-        let clean = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty else { return }
-        var body: [String: Any] = ["title": clean, "assignee": "owner"]; if estimatedMins > 0 { body["estimated_mins"] = estimatedMins }
-        Task { if await api("POST", "/api/tasks", body: body) != nil { flash("Added “\(clean)”") }; refreshState() }
-    }
     @discardableResult
     nonisolated static func reconcileLogDelivery(_ rows: inout [[String: Any]], deliveryState: [String: Any]) -> Bool {
         let queuedFromAt = (deliveryState["queued_from_at"] as? NSNumber)?.int64Value ?? 0

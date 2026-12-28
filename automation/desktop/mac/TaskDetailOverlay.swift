@@ -31,6 +31,12 @@ struct UnreadReviewSnapshot: Equatable {
         return nil
     }
 
+    static func firstUnreadId(tasks: [TaskItem], projects: [ProjectItem], project: String = "", agentKey: String = "") -> Int? {
+        var tmp = UnreadReviewSession()
+        tmp.open(0, tasks: tasks, projects: projects, project: project, agentKey: agentKey)
+        return tmp.queue.first
+    }
+
     mutating func open(_ id: Int, tasks: [TaskItem], projects: [ProjectItem], project: String = "", agentKey: String = "") {
         active = true; originSlug = CalmRailModel.canonicalProjectSlug(project, projects: projects)
         let prefA = agentKey.trimmingCharacters(in: .whitespacesAndNewlines), hasP = CalmRailModel.isNamedProject(originSlug)
@@ -149,7 +155,7 @@ struct TaskDetailOverlayCard: View {
                         .padding(.horizontal, 8).frame(height: 24)
                         .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                        .help("Close task overlay (Esc)")
+                        .help("Close task overlay (Esc), Focus reply (⌘⇧R)")
                 }
                 .padding(.horizontal, 18).padding(.vertical, 12)
                 .background(Ink.card)

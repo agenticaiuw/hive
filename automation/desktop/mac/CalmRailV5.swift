@@ -48,8 +48,7 @@ enum CalmRailAgentTab: Equatable {
         return "Agent session"
     }
 
-    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = []) -> (agents: [CalmRailAgentSession], ownerTasks: [TaskItem], taskCount: Int) {
-        let ownerTasks = rows.filter(\.isOwnerTask).sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = []) -> (agents: [CalmRailAgentSession], taskCount: Int) {
         let agentRows = rows.filter { !$0.isOwnerTask && !$0.isSubagentTask }
         var order: [String] = []
         var buckets: [String: [TaskItem]] = [:]
@@ -114,7 +113,7 @@ enum CalmRailAgentTab: Equatable {
                 return CalmRailAgentSession(id: ag.id, title: dis, harness: ag.harness, projectSlug: ag.projectSlug, representative: ag.representative, tasks: ag.tasks, waitingCount: ag.waitingCount, workingCount: ag.workingCount, activeCount: ag.activeCount, doneCount: ag.doneCount, unreadDoneCount: ag.unreadDoneCount, hasError: ag.hasError, hasView: ag.hasView, latestUpdated: ag.latestUpdated, lastOutcomeAt: ag.lastOutcomeAt, createdAt: ag.createdAt)
             }
         }
-        return (agents, ownerTasks, agentRows.count + ownerTasks.count)
+        return (agents, agentRows.count)
     }
 
     static func agentRowRightMeta(for agent: CalmRailAgentSession, now: Int64) -> (text: String, isException: Bool, isAlert: Bool) {
@@ -440,6 +439,32 @@ struct CalmRailV5RootView: View {
         openTask(t.id)
     }
 
+    func reviewFirstUnread() {
+        let prefA: String = { if case .agent(let k, _) = route { return k }; return "" }()
+        if let tid = UnreadReviewSession.firstUnreadId(tasks: s.allTasks, projects: s.projects, project: route == .home ? "" : (activeProjectSlug ?? ""), agentKey: prefA) { openTask(tid) }
+    }
+    func focusActiveComposer() {
+        if overlayTaskId != nil || sessionComposerTask != nil || emptyProjectComposerTarget != nil { focusToken += 1 }
+        else if route == .home { NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }
+    }
+    func switchFilterTab(index: Int) {
+        let ids = ["not_started", "in_progress", "unread", "done"]
+        guard overlayTaskId == nil, !showSettingsModal, ids.indices.contains(index) else { return }
+        let target = ids[index]
+        switch route {
+        case .project(let sl):
+            let canon = CalmRailModel.canonicalProjectSlug(sl, projects: s.projects)
+            if CalmRailModel.isNamedProject(canon) { agentTaskFilter = target } else { projFilter = target }
+            CalmRailModel.saveTaskFilter(target, for: "proj:\(canon.lowercased())")
+        case .agent(let key, let fid):
+            let item = s.allTasks.first(where: { $0.id == fid && !$0.isOwnerTask }) ?? s.task
+            let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects)
+            let named = CalmRailModel.isNamedProject(slug) && (CalmRailModel.projectHasFolder(slug, projects: s.projects) || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
+            agentTaskFilter = target; CalmRailModel.saveTaskFilter(target, for: named ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? key)")
+        default: break
+        }
+    }
+
     func openHome() { closeTaskOverlay(restoreSession: false); route = .home; s.inspectedSubagent = nil; s.openHive() }
     func closeSettings() { showSettingsModal = false; if [.devices, .accounts, .rules].contains(s.page) { s.page = .agents } }
     func addQuote(_ q: String) { let t = q.trimmingCharacters(in: .whitespacesAndNewlines); guard !t.isEmpty else { return }; focusToken += 1; if overlayTaskId != nil { overlayPendingQuote = (focusToken, t) } else { pendingQuote = (focusToken, t) } }
@@ -501,6 +526,13 @@ struct CalmRailV5RootView: View {
             }
         }
         .rightPanelEscapeHandler(s: s, blocked: showSettingsModal || overlayTaskId != nil)
+        .modifier(CalmRailShortcutsModifier(
+            canSwitchFilter: overlayTaskId == nil && !showSettingsModal && { switch route { case .project, .agent: return true; default: return false } }(),
+            canReviewUnread: overlayTaskId == nil && !showSettingsModal,
+            onSwitchFilter: { switchFilterTab(index: $0) },
+            onReviewUnread: { reviewFirstUnread() },
+            onFocusComposer: { focusActiveComposer() }
+        ))
         .overlay {
             if showSettingsModal {
                 ModalBackdrop(onDismiss: closeSettings) {
@@ -1040,7 +1072,6 @@ struct CalmRailV5RootView: View {
             isNamedProjectLead: true,
             item: rep,
             sessTasks: lead.leadAgent?.tasks ?? [],
-            ownerTasks: lead.ownerTasks,
             sortedSubs: lead.secondarySubagents
         )
     }
@@ -1065,22 +1096,23 @@ struct CalmRailV5RootView: View {
             ag.title.lowercased().contains(q) || ag.harness.lowercased().contains(q)
                 || ag.tasks.contains { "\($0.title) \($0.displayTitle) #\($0.id)".lowercased().contains(q) }
         }
-        let filteredOwner = builtAll.ownerTasks.filter { ot in
-            CalmRailModel.matchesTaskFilter(ot, filter: effProjFilter)
-                && (q.isEmpty || "\(ot.title) #\(ot.id)".lowercased().contains(q))
-        }
-        let shownTaskCount = shownAgents.reduce(0) { $0 + CalmRailModel.filterVisibleSessionTasks($1.tasks).count } + filteredOwner.count
-        let summaryText = (shownAgents.isEmpty && filteredOwner.isEmpty) ? "No agents or tasks" : "\(shownAgents.count) \(shownAgents.count == 1 ? "agent" : "agents"), \(shownTaskCount) \(shownTaskCount == 1 ? "task" : "tasks")"
+        let shownTaskCount = shownAgents.reduce(0) { $0 + CalmRailModel.filterVisibleSessionTasks($1.tasks).count }
+        let summaryText = shownAgents.isEmpty ? "No agents or tasks" : "\(shownAgents.count) \(shownAgents.count == 1 ? "agent" : "agents"), \(shownTaskCount) \(shownTaskCount == 1 ? "task" : "tasks")"
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button("Home", action: openHome).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
                 Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                 Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                 Spacer(minLength: 8)
+                if !unreadAgents.isEmpty {
+                    reviewUnreadButton()
+                }
                 if !projTabs.isEmpty {
                     HStack(spacing: 2) {
-                        ForEach(projTabs, id: \.id) { tab in
+                        ForEach(Array(projTabs.enumerated()), id: \.element.id) { idx, tab in
+                            let baseLbl = tab.label.components(separatedBy: " (").first ?? tab.label
                             quietFilterTab(tab.label, active: effProjFilter == tab.id) { projFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
+                                .help("\(baseLbl) (⌘\(idx + 1))")
                         }
                     }
                 }
@@ -1095,44 +1127,26 @@ struct CalmRailV5RootView: View {
                     Spacer()
                     FilterField(prompt: "Filter \(label)…", text: $projQuery)
                 }
-                if shownAgents.isEmpty && filteredOwner.isEmpty {
+                if shownAgents.isEmpty {
                     Card { Text(CalmRailModel.taskFilterEmptyMessage(for: effProjFilter)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
                 } else {
-                    if !shownAgents.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Agents").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                                Spacer()
-                                Text("\(shownAgents.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                            }
-                            Card {
-                                ForEach(Array(shownAgents.enumerated()), id: \.element.id) { idx, ag in
-                                    if idx > 0 { Hair() }
-                                    let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
-                                    zeroSubtitleRow(
-                                        statusIcon: CalmRailModel.agentStatusGlyph(for: ag),
-                                        title: ag.title,
-                                        right: rm.text,
-                                        exception: rm.isException,
-                                        alert: rm.isAlert
-                                    ) { openAgent(sessionKey: ag.id, focusTaskId: ag.representative.id) }
-                                }
-                            }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Agents").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                            Spacer()
+                            Text("\(shownAgents.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                         }
-                    }
-                    if !filteredOwner.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Your tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                                Spacer()
-                                Text("\(filteredOwner.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                            }
-                            Card {
-                                ForEach(Array(filteredOwner.enumerated()), id: \.element.id) { idx, ot in
-                                    if idx > 0 { Hair() }
-                                    let m = CalmRailModel.rowMeta(for: ot, now: s.now)
-                                    zeroSubtitleRow(statusIcon: CalmRailModel.taskGlyph(for: ot), title: m.title, right: m.rightText, exception: m.isException, alert: m.isAlert, dimmed: CalmRailModel.taskRowIsReadDone(ot)) { openTask(ot.id) }
-                                }
+                        Card {
+                            ForEach(Array(shownAgents.enumerated()), id: \.element.id) { idx, ag in
+                                if idx > 0 { Hair() }
+                                let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
+                                zeroSubtitleRow(
+                                    statusIcon: CalmRailModel.agentStatusGlyph(for: ag),
+                                    title: ag.title,
+                                    right: rm.text,
+                                    exception: rm.isException,
+                                    alert: rm.isAlert
+                                ) { openAgent(sessionKey: ag.id, focusTaskId: ag.representative.id) }
                             }
                         }
                     }
@@ -1160,9 +1174,15 @@ struct CalmRailV5RootView: View {
             isNamedProjectLead: isFolderNamed,
             item: item,
             sessTasks: sessTasks,
-            ownerTasks: [],
             sortedSubs: SubagentItem.sorted(s.subagents)
         )
+    }
+
+    func reviewUnreadButton() -> some View {
+        Button { reviewFirstUnread() } label: {
+            Text("Review unread").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 22)
+                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
+        }.buttonStyle(HandPlain()).handCursor().help("Review unread tasks (⌘⇧U)")
     }
 
     func agentSessionBody(
@@ -1172,7 +1192,6 @@ struct CalmRailV5RootView: View {
         isNamedProjectLead: Bool,
         item: TaskItem?,
         sessTasks: [TaskItem],
-        ownerTasks: [TaskItem],
         sortedSubs: [SubagentItem]
     ) -> some View {
         let activeSubs = sortedSubs.filter(\.isWorking)
@@ -1191,7 +1210,6 @@ struct CalmRailV5RootView: View {
         let filterTabs = CalmRailModel.taskFilterTabs(notStarted: notStartedTasks.count, inProgress: inProgressTasks.count, unread: unreadDoneTasks.count, done: doneTasks.count)
         let effTaskFilter = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
         let visibleTasks = visibleSessionTasks.filter { CalmRailModel.matchesTaskFilter($0, filter: effTaskFilter) }
-        let openOwners = ownerTasks.filter { $0.status != "done" }
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button("Home", action: openHome).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
@@ -1270,6 +1288,7 @@ struct CalmRailV5RootView: View {
                             HStack(spacing: 8) {
                                 Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
                                 if unreadDoneCount > 0 {
+                                    reviewUnreadButton()
                                     Button {
                                         let ids = unreadDoneTasks.map(\.id)
                                         if isNamedProjectLead && !slug.isEmpty {
@@ -1294,8 +1313,10 @@ struct CalmRailV5RootView: View {
                                 Spacer()
                                 if !filterTabs.isEmpty {
                                     HStack(spacing: 2) {
-                                        ForEach(filterTabs, id: \.id) { tab in
+                                        ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
+                                            let baseLbl = tab.label.components(separatedBy: " (").first ?? tab.label
                                             quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
+                                                .help("\(baseLbl) (⌘\(idx + 1))")
                                         }
                                     }
                                 } else {
@@ -1360,56 +1381,12 @@ struct CalmRailV5RootView: View {
                                 }
                             }
                         }
-                        if !openOwners.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text("Your tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                                    Spacer()
-                                    Text("\(openOwners.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                }
-                                Card {
-                                    ForEach(Array(openOwners.enumerated()), id: \.element.id) { idx, ot in
-                                        if idx > 0 { Hair() }
-                                        HStack(spacing: 10) {
-                                            Button { s.completeOwnerTask(ot) } label: {
-                                                Image(systemName: "circle").font(.system(size: 14)).foregroundStyle(Ink.muted)
-                                            }.buttonStyle(HandPlain()).handCursor().help("Mark complete")
-                                            Button { openTask(ot.id) } label: {
-                                                HStack(spacing: 8) {
-                                                    Text(CalmRailModel.cleanTitle(ot.title)).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                                    if ot.estimatedMins > 0 {
-                                                        Text("\(ot.estimatedMins)m").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                                    }
-                                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                                }.contentShape(Rectangle())
-                                            }.buttonStyle(HandPlain()).handCursor()
-                                        }.padding(.horizontal, 14).frame(minHeight: 42)
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             } else if isNamedProjectLead {
                 centeredCanvas {
                     Card {
                         Text("No agent tasks in \(projLabel) yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
-                    }
-                    if !openOwners.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Your tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                                Spacer()
-                                Text("\(openOwners.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                            }
-                            Card {
-                                ForEach(Array(openOwners.enumerated()), id: \.element.id) { idx, ot in
-                                    if idx > 0 { Hair() }
-                                    let m = CalmRailModel.rowMeta(for: ot, now: s.now)
-                                    zeroSubtitleRow(dot: Ink.strong, title: m.title, right: m.rightText) { openTask(ot.id) }
-                                }
-                            }
-                        }
                     }
                 }
             } else {
@@ -1481,4 +1458,29 @@ struct CalmRailV5RootView: View {
         route = .alwaysOnAgent(a.id)
     }
 
+}
+
+@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {} }
+private struct CalmRailShortcutsModifier: ViewModifier {
+    let canSwitchFilter, canReviewUnread: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void
+    @State private var monitor: Any? = nil; @State private var box = CalmRailShortcutBox()
+    func body(content: Content) -> some View {
+        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer }()
+        content.onAppear {
+            guard monitor == nil else { return }; let b = box
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+                let m = ev.modifierFlags.intersection([.command, .option, .control, .shift]), ch = ev.charactersIgnoringModifiers?.lowercased() ?? ""
+                return MainActor.assumeIsolated {
+                    guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
+                    if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2, "4": 3][ch] {
+                        if let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
+                        b.onFilt(idx); return true
+                    }
+                    if m == [.command, .shift] && ch == "u" && b.canRev { b.onRev(); return true }
+                    if m == [.command, .shift] && ch == "r" { b.onFocus(); return true }
+                    return false
+                } ? nil : ev
+            }
+        }.onDisappear { if let m = monitor { NSEvent.removeMonitor(m); monitor = nil } }
+    }
 }

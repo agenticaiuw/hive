@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { devicesPageHtml, resolveHiveTarget } from './panels.js';
-import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, renderUnreadStepperHtml } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, firstUnreadTaskId, renderUnreadStepperHtml } from './calm-rail-v5.js';
 import { buildProjectFileTree, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -255,11 +255,11 @@ test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist ses
   assert.ok(railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-loc="local"') && !railSlice.includes('data-v5-loc="cloud"'), 'sidebar project icon must match local Mac lead and never show Cloud');
   assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('Running on Mac'), 'header runtime pill must match sidebar');
   assert.ok(mainSlice.includes('<span class="v5-crumb-cur" title="hive">hive</span>') && !mainSlice.includes('<h1 class="v5-h1">') && !mainSlice.includes('v5-sess-meta') && !mainSlice.includes('Divergent Agent Title'), 'folder-backed named project must show exact folder basename in breadcrumb without repeating H1 title or subtitle header');
-  assert.ok(mainSlice.includes('data-v5-add-proj-owner="1"') && mainSlice.includes('Agent tasks'), 'named project lead page must keep Agent tasks header and + Your task control');
+  assert.ok(!mainSlice.includes('data-v5-add-proj-owner') && !mainSlice.includes('Your tasks') && !mainSlice.includes('Owner tasks') && mainSlice.includes('Agent tasks'), 'named project lead page must omit Your tasks/Owner tasks and + Your task control (#4022)');
   const emptyProjSt = { ...st, projects: [{ slug: 'emptyproj', name: 'Empty Project', path: '/Users/you/emptyproj', has_folder: true }], tasks: [] };
   const emptyProjHtml = renderCalmRailShellHtml({ state: emptyProjSt, ui: { route: 'agent', projectSlug: 'emptyproj', agentTab: 'tasks', railTab: 'projects' }, projects: deriveProjects(emptyProjSt), views: [], market: [], esc });
   const emptyMainSlice = emptyProjHtml.slice(emptyProjHtml.indexOf('id="v5-main"'));
-  assert.ok(emptyMainSlice.includes('<span class="v5-crumb-cur" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && emptyMainSlice.includes('data-v5-add-proj-owner="1"'), 'empty named project lead page must omit redundant H1 title and Lead agent subtitle while keeping breadcrumb and + Your task');
+  assert.ok(emptyMainSlice.includes('<span class="v5-crumb-cur" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && !emptyMainSlice.includes('data-v5-add-proj-owner') && !emptyMainSlice.includes('Your tasks') && !emptyMainSlice.includes('Owner tasks'), 'empty named project lead page must omit redundant H1, Lead agent subtitle, and Your tasks (#4022)');
   const soloHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', agentKey: 'a:99', agentTab: 'tasks' }, projects: derived, views: [], market: [], esc });
   assert.ok(soloHtml.includes('<h1 class="v5-h1">Solo Brainstorm</h1>'), 'standalone sessions must keep agent.title as header H1');
 });
@@ -428,7 +428,7 @@ test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tas
   assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Buy coffee') && !homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && homeHtml.includes('Always-On') && homeHtml.includes('Knowledge') && homeHtml.includes('Add-ons'));
   assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must be omitted when only owner tasks exist');
   const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
-  assert.ok(projHtml.includes('Your tasks') && projHtml.includes('Buy coffee'), 'Project view must still render Your tasks');
+  assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks (#4022)');
 });
 
 test('#3795 Empty project right-click context menu renders actionable items, archives via API, and deriveProjects excludes archived projects', async () => {
@@ -643,4 +643,93 @@ test('#4007 Unread task left/right arrow navigation: ordering, snapshot stabilit
     ctl.closeTaskOverlay(); ctl.openTask(11);
     assert.ok(html.includes('1 / 1') && html.includes('data-v5-unread-prev="1" disabled') && html.includes('data-v5-unread-next="1" disabled'));
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
+});
+
+test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread, ⌘⇧R focus composer) & zero Your/Owner tasks across routes', async () => {
+  const now = 1_767_900_000_000;
+  const projects = [{ slug: 'hive', name: 'hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }];
+  const tasks = [
+    { id: 1, agent_id: 10, project: 'hive', title: 'Working item', status: 'working', mode: 'checklist', updated: now - 1000 },
+    { id: 2, agent_id: 10, project: 'hive', title: 'Unread result', status: 'done', mode: 'checklist', updated: now - 500, reviewed_at: 0 },
+    { id: 3, agent_id: 10, project: 'hive', title: 'Blocked task', status: 'waiting_on', mode: 'checklist', updated: now - 2000 },
+    { id: 4, agent_id: 10, project: 'hive', assignee: 'owner', title: 'Legacy owner todo', status: 'open', updated: now - 100 },
+  ];
+  const st = { now, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  // Pure helpers: zero bare single-letter shortcuts, editable-input guards respected
+  assert.deepEqual([
+    filterShortcutIndex({ key: '1', metaKey: true, target: { tagName: 'DIV' } }),
+    filterShortcutIndex({ key: '2', ctrlKey: true, target: { tagName: 'DIV' } }),
+    filterShortcutIndex({ key: '3', altKey: true, target: { tagName: 'BODY' } }),
+    filterShortcutIndex({ key: '4', metaKey: true, target: { tagName: 'DIV' } }),
+    filterShortcutIndex({ key: '1', metaKey: true, target: { tagName: 'INPUT' } }),
+    filterShortcutIndex({ key: '1', target: { tagName: 'DIV' } }),
+    filterShortcutIndex({ key: '1', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
+  ], [0, 1, 2, 3, -1, -1, -1]);
+  assert.deepEqual([
+    isReviewUnreadShortcut({ key: 'u', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
+    isReviewUnreadShortcut({ key: 'U', altKey: true, shiftKey: true, target: { tagName: 'BODY' } }),
+    isReviewUnreadShortcut({ key: 'U', altKey: true, shiftKey: true, target: { tagName: 'INPUT' } }),
+    isReviewUnreadShortcut({ key: 'u', target: { tagName: 'DIV' } }),
+    isFocusComposerShortcut({ key: 'r', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
+    isFocusComposerShortcut({ key: 'R', altKey: true, shiftKey: true, target: { tagName: 'BODY' } }),
+    isFocusComposerShortcut({ key: 'R', altKey: true, shiftKey: true, target: { tagName: 'TEXTAREA' } }),
+    isFocusComposerShortcut({ key: 'r', target: { tagName: 'DIV' } }),
+    isFocusComposerShortcut({ key: 'l', metaKey: true, target: { tagName: 'DIV' } }),
+    firstUnreadTaskId(tasks, projects, { preferredProjectSlug: 'hive' }),
+  ], [true, true, false, false, true, true, false, false, false, 2]);
+
+  // Zero Your tasks / Owner tasks across Home, Project, and Agent routes
+  for (const ui of [{ route: 'home' }, { route: 'project', projectSlug: '' }, { route: 'agent', projectSlug: 'hive', agentTab: 'tasks' }]) {
+    const h = renderCalmRailShellHtml({ state: st, ui, projects: deriveProjects(st), views: [], market: [], esc });
+    assert.ok(!h.includes('Your tasks') && !h.includes('Owner tasks') && !h.includes('Legacy owner todo') && !h.includes('data-v5-add-proj-owner'), `route ${ui.route} must omit Your tasks/Owner tasks`);
+  }
+  const homeH = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
+  assert.ok(homeH.includes('data-v5-review-unread="1"') && homeH.includes('Review unread') && homeH.includes('⌘⇧U'));
+
+  // Controller keydown wiring: ⌘1-4 filter switch, ⌘⇧U open unread review, ⌘⇧R focus composer (overlay vs session)
+  const dl = new Map(), rl = new Map(), store = new Map(), focused = [];
+  let html = '';
+  const fakeInput = label => ({ focus: () => focused.push(label) });
+  const root = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return html; }, set innerHTML(v) { html = v; },
+    contains: () => false,
+    querySelector: sel => (sel === '.v5-task-modal #v5-session-inp' ? fakeInput('overlay') : sel.includes('#v5-session-inp') ? fakeInput('session') : sel === '#v5-compose-inp' ? fakeInput('home') : null),
+    querySelectorAll: () => [],
+    addEventListener: (t, f) => (rl.get(t) || rl.set(t, []).get(t)).push(f),
+  };
+  const od = globalThis.document, oh = globalThis.history, ol = globalThis.location, ols = globalThis.localStorage;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? root : null), querySelector: () => null, addEventListener: (t, f) => (dl.get(t) || dl.set(t, []).get(t)).push(f) };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  try {
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({ api: async () => ({ ok: true, log: [], subagents: [] }), esc, byId: () => byId, getState: () => st, renderSessionLogs: () => '', renderTaskOutcome: t => `<div>Task ${t?.id}</div>`, renderApprovals: () => '', renderSettingsBody: () => '' });
+    const press = ev => { let stopped = false, prevented = false; for (const f of dl.get('keydown') || []) f({ ...ev, preventDefault: () => { prevented = true; }, stopPropagation: () => { stopped = true; } }); return { stopped, prevented }; };
+
+    ctl.openProject('hive');
+    assert.ok(html.includes('Not started (⌘1 or Alt+1)') && html.includes('In progress (⌘2 or Alt+2)') && html.includes('Unread (⌘3 or Alt+3)') && html.includes('Done (⌘4 or Alt+4)'));
+    assert.ok(html.includes('data-v5-review-unread="1"'));
+    // Editable input ignores ⌘2
+    press({ key: '2', metaKey: true, target: { tagName: 'INPUT' } });
+    assert.ok(!html.includes('data-v5-atfilt="in_progress" class') && !store.has('hive.v5.taskFilterByScope'));
+    // ⌘2 switches to In progress and stops propagation so index.html window listener won't hijack it
+    const p2 = press({ key: '2', metaKey: true, target: { tagName: 'DIV' } });
+    assert.ok(p2.prevented && p2.stopped && JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'] === 'in_progress' && html.includes('Working item'));
+    // Alt+1 switches to Not started
+    press({ key: '1', altKey: true, target: { tagName: 'BODY' } });
+    assert.ok(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'] === 'not_started' && html.includes('Blocked task'));
+    // ⌘⇧R focuses session composer when overlay is closed
+    press({ key: 'r', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } });
+    assert.equal(focused.at(-1), 'session');
+    // ⌘⇧U opens first unread task directly in overlay with unread stepper armed
+    press({ key: 'u', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } });
+    assert.ok(ctl.getTaskId() === 2 && html.includes('id="v5-task-overlay"') && html.includes('1 / 1'));
+    // ⌘⇧R inside overlay focuses overlay composer
+    press({ key: 'r', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } });
+    assert.equal(focused.at(-1), 'overlay');
+    // ⌘1 while overlay is open must NOT switch background filter
+    press({ key: '4', metaKey: true, target: { tagName: 'DIV' } });
+    assert.equal(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'], 'not_started');
+  } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });

@@ -844,7 +844,7 @@ struct ChatTests {
         let agWork = TaskItem(id: 26174, title: "Run checks", status: "working", project: "demo-app", need: "", updated: 700, startedAt: 1000, activeMins: 3.0)
         precondition(agWait.honestTiming(nowMs: 3_000_000) == ("5m active", "Waiting on you") && agWait.timingBadge(nowMs: 3_000_000) == "5m active — Waiting on you")
         fStore.tasks = [own1, own2, agWait, agWork]
-        precondition(fStore.openOwnerTasks.map(\.id) == [26171, 26172])
+        precondition(fStore.tasks.filter(\.isOwnerTask).map(\.id) == [26171, 26172])
         // Resumed working task must preserve full existing outcome while surfacing progress separately; subagent steps deduplicate & surface active card.
         let resItem = TaskItem(id: 26840, title: "Diagnose plateau", status: "working", project: "demo-app", need: "", updated: 5000, outcome: "Summary diagnosis", progress: "Running follow-up check")
         let resDet = TaskOutcomeDetail(id: 26840, title: "Diagnose plateau", status: "working", quote: "", outcome: "Full root-cause diagnosis with metrics and verified fix.", outcomeHtml: "", outcomeDiff: "", why: "", need: "", updated: 5000, reviewedAt: 0, steps: [
@@ -923,7 +923,7 @@ struct ChatTests {
         let crViews = CalmRailModel.buildViews(objects: [ObjectItem(["id": 1, "kind": "life_goal", "title": "Ship Calm Rail", "summary": "v5", "scope": "personal", "status": "active", "updated_at": Int64(7000)])], facts: [], now: 8000)
         precondition(sibMeta1.title == "Fix camera alignment drift" && sibMeta2.title == "Add unit test coverage" && sibMeta1.title != sibMeta2.title, "Sibling tasks in the same agent session must render their own distinct task titles, never the repeated sessionTitle")
         precondition(CalmRailModel.canonicalProjectSlug("/tmp/demo-app", projects: regProjs) == "demo-app" && CalmRailModel.canonicalProjectSlug("Demo App", projects: regProjs) == "demo-app")
-        precondition(builtAgents.agents.count == 2 && builtAgents.ownerTasks.map(\.id) == [28784] && builtAgents.taskCount == 4, "Project must list all clickable agent sessions (including 1-task sessions) separately from owner tasks")
+        precondition(builtAgents.agents.count == 2 && builtAgents.taskCount == 3, "Project must list all clickable agent sessions (including 1-task sessions) excluding owner tasks")
         let sharedAg = builtAgents.agents.first(where: { $0.id == tSibling1.groupKey })!
         precondition(sharedAg.title == "Shared Session Heading" && sharedAg.tasks.map(\.id) == [28782, 28783], "Agent session must preserve stable founding sessionTitle across sibling tasks")
         let agMetaWait = CalmRailModel.agentRowRightMeta(for: builtAgents.agents.first(where: { $0.waitingCount > 0 })!, now: 8000)
@@ -1050,10 +1050,10 @@ struct ChatTests {
         precondition(leadRes.leadAgent?.representative.id == 901 && leadRes.leadAgent?.tasks.map(\.id) == [905, 901], "Project lead must include healthy external project tasks alongside lead tasks")
         precondition(leadRes.secondarySubagents.contains(where: { $0.taskId == 902 }) && !leadRes.secondarySubagents.contains(where: { $0.taskId == 905 }), "Secondary errored agent folds into Subagents while healthy external task stays in Tasks")
         precondition(!CalmRailModel.isSecondaryProjectSubagent(extBreak, projects: demoProj), "Healthy external project task must not be hidden as secondary subagent")
-        precondition(leadRes.ownerTasks.map(\.id) == [904], "Owner tasks must be separated into ownerTasks")
+        precondition(!(leadRes.leadAgent?.tasks.contains(where: { $0.id == 904 }) ?? true), "Owner tasks must be excluded from lead agent tasks")
         precondition(CalmRailModel.isSecondaryProjectSubagent(secErr, projects: demoProj) && !CalmRailModel.isSecondaryProjectSubagent(leadTask, projects: demoProj), "Secondary project subagent detector must hide non-lead project agents from Home/Agents")
         let genBuilt = CalmRailModel.buildProjectAgents([leadTask, explicitSub, ownerItem], projects: demoProj)
-        precondition(genBuilt.agents.count == 1 && genBuilt.agents[0].tasks.map(\.id) == [901] && genBuilt.ownerTasks.map(\.id) == [904], "buildProjectAgents must never include subagents or owner tasks in Agents list")
+        precondition(genBuilt.agents.count == 1 && genBuilt.agents[0].tasks.map(\.id) == [901], "buildProjectAgents must never include subagents or owner tasks in Agents list")
         // #3288 Clicking a child_task subagent must inspect it inline without switching selectedChat or wiping parent subagents
         let subStore = IdeStore(defaults: defaults, startPolling: false)
         subStore.tasks = [leadTask, explicitSub]
