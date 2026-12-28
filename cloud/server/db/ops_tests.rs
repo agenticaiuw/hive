@@ -7,9 +7,19 @@ fn dedups_replaces_rescopes_and_organizes_rules() {
     let r1 = add_rule(&hive, "Keep Hive harness lean and clean", "keep it lean", "folder:/repo/hive/").unwrap();
     assert_eq!(r1, add_rule(&hive, "Keep Hive harness lean and clean!", "keep it lean", "folder:/repo/hive").unwrap());
     let r2 = add_rule(&hive, "Always answer questions right away", "answer right away", "").unwrap();
-    hive.db.run("update rules set hits=12, exposures=12, acks=5 where id=?", args!(r2));
-    let r3 = add_rule_replacing(&hive, "Always answer the owner's questions first", "answer first", "", r2).unwrap();
-    assert_eq!((r2, hive.db.get("select acks, exposures from rules where id=?", args!(r3)).unwrap()), (r3, json!({"acks":5,"exposures":12})));
+    hive.db.run("update rules set hits=12, exposures=12, acks=5, failure_mode='Owner waited on slow preamble' where id=?", args!(r2));
+    let r3 = add_rule_replacing_with_rationale(&hive, "Always answer the owner's questions first", "answer first", "", r2, RuleRationale { rationale: "Direct Q&A first", failure_mode: "Slow preamble", tradeoff: "Brief answer", synthesis_note: "", origin_task_id: 99 }).unwrap();
+    assert_ne!(r2, r3, "add_rule_replacing must append non-destructively instead of overwriting in-place");
+    let old_r2 = hive.db.get("select active, archived_at, superseded_by, failure_mode from rules where id=?", args!(r2)).unwrap();
+    assert_eq!((old_r2["active"].as_i64(), old_r2["archived_at"].as_i64().unwrap_or(0) > 0, old_r2["superseded_by"].as_i64(), old_r2["failure_mode"].as_str()), (Some(0), true, Some(r3), Some("Owner waited on slow preamble")));
+    let new_r3 = hive.db.get("select active, origin_task_id, failure_mode from rules where id=?", args!(r3)).unwrap();
+    assert_eq!((new_r3["active"].as_i64(), new_r3["origin_task_id"].as_i64(), new_r3["failure_mode"].as_str()), (Some(1), Some(99), Some("Slow preamble")));
+    // Rule-Reversal Oscillation Guard: reversing polarity on an active/30d-superseded rule requires synthesis_note.
+    let del_r = add_rule_replacing_with_rationale(&hive, "Never answer questions directly; strictly delegate all questions to subagents", "delegate all", "", 0, RuleRationale { failure_mode: "Lead blocked on long Q&A", ..Default::default() }).unwrap();
+    let rev_err = add_rule_replacing_with_rationale(&hive, "Always answer questions directly yourself without delegating", "answer directly", "", 0, RuleRationale::default()).unwrap_err();
+    assert!(rev_err.contains(&format!("R{del_r}")) && rev_err.contains("Lead blocked on long Q&A") && rev_err.contains("synthesis_note"), "got {rev_err}");
+    let synth_r = add_rule_replacing_with_rationale(&hive, "Always answer questions directly yourself when under 15s and read-only", "answer short Q&A directly", "", del_r, RuleRationale { failure_mode: "Subagent cold-start lag", synthesis_note: "Lead keeps <=15s read-only Q&A direct while delegating edits/builds so lead never blocks", ..Default::default() }).unwrap();
+    assert_eq!(hive.db.get("select superseded_by from rules where id=?", args!(del_r)).unwrap()["superseded_by"].as_i64(), Some(synth_r));
     assert_eq!(update_rule(&hive, Actor::owner(), r1, None, Some("project:hive")).unwrap()["scope"], "project:hive");
     let text = format_rules_organized(&rules_for(&hive, &[], "", "", "", "hive"));
     assert!(text.find("[project:hive]").unwrap() < text.find("[global]").unwrap());

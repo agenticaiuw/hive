@@ -456,5 +456,48 @@ fn end_turn_done_never_prematurely_closes_unfinished_session_root_or_anchor_task
     assert_ne!(s(&lr["status"]), "done", "Lead root task with active child subagent / waiting_on checklist must NOT be marked done");
     assert_eq!(lr["completed_at"].as_i64(), Some(0));
     assert_eq!(s(&lr["outcome"]), "", "Lead root outcome must not be overwritten with turn delegation wrap-up");
+
+    // 3. Reopening a prematurely-done checklist task via `end_tasks(done=false, depends_on=[active_sub])`
+    //    (exact BuckyMatch #4464 repro) MUST clear `completed_at=0`, clear/replace stale `outcome` & `reviewed_at`,
+    //    and survive `reconcile_statuses()` / `tick()` without flipping back to `done` (even if `completed_at` was stale).
+    let premature_tid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,completed_at,reviewed_at,at,updated) values(?,'demo','Rename all mismatched identifiers','Rename identifiers','[\"vm\"]','normal','done',?,'checklist',1,'Stale premature wrap-up',?,?,?,?)",
+        args!(lead_req, lead_aid, ts - 500, ts - 400, ts - 1_000, ts - 500),
+    );
+    hive.tool_inner(
+        "end_tasks",
+        &json!({"task": premature_tid, "done": false, "depends_on": [sub_tid], "why": "Track 1 subagent still running"}),
+        lead_aid,
+        lead_root,
+    ).unwrap();
+    let reopened = hive.db.get("select status, completed_at, reviewed_at, outcome from tasks where id=?", args!(premature_tid)).unwrap();
+    assert_eq!(s(&reopened["status"]), "waiting_on");
+    assert_eq!(reopened["completed_at"].as_i64(), Some(0), "reopening to waiting_on must reset completed_at=0");
+    assert_eq!(reopened["reviewed_at"].as_i64(), Some(0), "reopening from done must reset reviewed_at=0");
+    assert_eq!(s(&reopened["outcome"]), "", "reopening from done without new outcome must clear stale done summary");
+
+    // Even if a legacy row already in `waiting_on` still had `completed_at > 0` + non-empty `outcome`,
+    // `reconcile_statuses()` MUST NOT heal it back to `done` while `depends_on` is unresolved!
+    hive.db.run("update tasks set outcome='Interim note', completed_at=? where id=?", args!(ts - 500, premature_tid));
+    hive.reconcile_statuses();
+    hive.tick();
+    assert_eq!(
+        s(&hive.db.get("select status from tasks where id=?", args!(premature_tid)).unwrap()["status"]),
+        "waiting_on",
+        "reconcile_statuses must never heal waiting_on task with unresolved depends_on back to done"
+    );
+
+    // Also verify supplying an explicit interim `outcome` on reopen saves that interim outcome cleanly with `completed_at=0`.
+    hive.db.run("update tasks set status='done', completed_at=?, outcome='Old summary' where id=?", args!(ts, premature_tid));
+    hive.tool_inner(
+        "end_tasks",
+        &json!({"task": premature_tid, "done": false, "depends_on": [sub_tid], "outcome": "Track 1 running; Track 2 queued."}),
+        lead_aid,
+        lead_root,
+    ).unwrap();
+    let reopened2 = hive.db.get("select status, completed_at, outcome from tasks where id=?", args!(premature_tid)).unwrap();
+    hive.reconcile_statuses();
+    assert_eq!((s(&reopened2["status"]).as_str(), reopened2["completed_at"].as_i64(), s(&reopened2["outcome"]).as_str()), ("waiting_on", Some(0), "Track 1 running; Track 2 queued."));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(premature_tid)).unwrap()["status"]), "waiting_on");
 }
 }

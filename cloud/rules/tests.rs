@@ -444,6 +444,60 @@ fn taste_manifesto_ui_session_start_declarative_compiler_jit_and_preflight() {
     assert!(match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).iter().any(|r| r["id"] == 106) && match_native_jit_rules(&crules, &["src/routes.rs".into()], "edit_file", "", true, &mut seen).is_empty() && preflight_alignment_guidance("Build a new dashboard page for analytics", true).is_some() && preflight_alignment_guidance("Deploy to prod after migrating schema", true).is_some() && preflight_alignment_guidance("Build a new dashboard page", false).is_none() && preflight_alignment_guidance("Fix typo", true).is_none());
 }
 
+#[test]
+fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
+    let mut rules: Vec<Value> = vec![
+        json!({"id": 268, "scope": "", "hits": 230, "exposures": 1658, "acks": 228, "text": "Follow the Bitter Lesson: solve the general underlying class with principled, scalable mechanisms rather than hardcoded patches or keyword hacks.", "when_json": r#"{"pin_workspace":true}"#}),
+        json!({"id": -15, "scope": "folder:/Users/you/hive", "text": "Solve the general underlying problem class with composable primitives rather than hardcoded patches or keyword hacks.", "when_json": r#"{"events":["session_start"]}"#, "shared": true}),
+        json!({"id": 429, "scope": "", "hits": 17, "exposures": 668, "acks": 17, "text": format!("Never punt web dashboard steps to owner. {}", "Extra verbose step details for edge cases. ".repeat(24)), "when_json": r#"{"pin_workspace":true}"#}),
+    ];
+    for id in 430..=440i64 {
+        rules.push(json!({"id": id, "scope": "", "hits": 5, "exposures": 19000, "acks": 5, "text": format!("Newer pin rule #{id} with verbose explanation {}", "details ".repeat(25)), "when_json": r#"{"pin_workspace":true}"#}));
+    }
+    let m = compile_taste_manifesto(&rules, "task_start", "/Users/you/hive", "refactor architecture", 3200);
+    assert!(m.rule_ids.contains(&268), "high-utility R268 must not be displaced by newer pins: {:?}", m.rule_ids);
+    assert!(m.text.contains("R-15 "), "shared R-15 must survive alongside R268: {}", m.text);
+    assert!(m.text.contains("R429") && !m.text.contains(&"Extra verbose step details for edge cases. ".repeat(10)), "oversized R429 pin must be compacted");
+
+    // Compiled rules (check_cmd, non-rubric verifier_kind, or auto-compiled checks) are excluded from prose prompt budget.
+    let compiled_mix = vec![
+        json!({"id": 1, "scope": "", "text": "Never use `eval(` in app code", "when_json": r#"{"path_glob":"**/*.js"}"#}),
+        json!({"id": 2, "scope": "", "text": "Enforce strict UI rules", "verifier_kind": "ui_dom"}),
+        json!({"id": 3, "scope": "", "text": "Run privacy test", "check_cmd": "node --test .github/privacy.test.mjs"}),
+        json!({"id": 4, "scope": "folder:/Users/you/hive", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift"}),
+        json!({"id": 5, "scope": "", "text": "Prefer calm minimalist visual hierarchy across views."}),
+    ];
+    let mc = compile_taste_manifesto(&compiled_mix, "session_start", "/Users/you/hive", "", 1600);
+    assert_eq!(mc.rule_ids, vec![5], "only non-scriptable principle R5 consumes prose budget: {:?}", mc.rule_ids);
+    assert!(!mc.compiled_checks.is_empty());
+
+    // Newly compiled #4227 rules catch violations and pass clean code.
+    let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers or unstyled Show details links; strip ::-webkit-details-marker."});
+    let r604 = json!({"id": 604, "scope": "", "text": "Calm Rail UI uses 3 tabs only; never add View unread button or Unread tab."});
+    let r352 = json!({"id": 352, "scope": "", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift outside safeJSONData."});
+    let chk = compile_rule_checks(&[r585, r604, r352]);
+    assert_eq!(chk.len(), 3);
+    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Show details</button>").is_some());
+    assert!(evaluate_pretool_checks(&chk, "product-design/web/panels.js", "edit_file", "", "<button>Expand</button>").is_none());
+    assert!(evaluate_pretool_checks(&chk, "product-design/web/calm-rail-v5.js", "edit_file", "", "View unread").is_some());
+    assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "JSONSerialization.data(withJSONObject: obj)").is_some());
+    assert!(evaluate_pretool_checks(&chk, "automation/desktop/mac/Models.swift", "edit_file", "", "safeJSONData(obj)").is_none());
+
+    // macOS attached Screenshot filename wrapper must not falsely trigger visual deliverable rejection.
+    assert!(verifiers::check_task_outcome_alignment(
+        "Fix 500 error on /api/state",
+        "[Image 1: /var/lib/hive/files/Screenshot 2026-12-28 at 10.15.00 AM.png]\nWhy is /api/state returning 500 on this card?",
+        "Root cause on /api/state card 500 error: null project slug caused unwrap panic; guarded with unwrap_or_default and verified test.",
+        "", ""
+    ).is_none());
+    assert!(verifiers::check_task_outcome_alignment(
+        "Capture a screenshot of the settings page",
+        "Take a screenshot of settings",
+        "Updated settings.",
+        "", ""
+    ).is_some());
+}
+
 #[allow(unexpected_cfgs)]
 mod kani_proofs {
 #[cfg(kani)]

@@ -219,6 +219,76 @@
       }
     },
     {
+      "id": "hive.no-primitive-disclosure-triangles",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never render primitive <details>/<summary> triangle markers or unstyled Show details / Technical details labels in Hive UI.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/*.{html,css,js}|product-design/web/**/*.{html,css,js}|automation/desktop/mac/*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["▸", "▶", "Show details", "Technical details"]
+      }
+    },
+    {
+      "id": "hive.calm-rail-canonical-tabs",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Maintain ONE canonical Unified Calm Rail UI (3 tabs: Not started, In progress, Done); never reintroduce Unread tab, View unread, Your tasks, or Classic/Focus layout toggles.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "product-design/web/calm-rail*.{html,js}|automation/desktop/mac/CalmRail*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["View unread", "Unread (", "Classic layout", "Switch to Classic", "FocusLayoutToggle", "Your tasks", "Owner tasks"]
+      }
+    },
+    {
+      "id": "hive.minimal-approval-and-outcome-cards",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Keep Approval Cards minimal (no Always allow) and keep all file links inline inside Task Outcomes (no InteractiveDeliverablesBar).",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "automation/desktop/mac/*.swift|product-design/web/calm-rail*.js"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["Button(\"Always allow\")", "InteractiveDeliverablesBar"]
+      }
+    },
+    {
+      "id": "hive.no-sparkle-slop-icons",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never use sparkle/wand SF Symbols (sparkles, wand.and.stars) in Swift UI.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "automation/**/*.swift"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["\"sparkles\"", "\"wand.and.stars\""]
+      }
+    },
+    {
+      "id": "hive.prompt-crlf-budget",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Keep cloud/prompts/worker.md under the 4500-byte Windows CRLF cap.",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/prompts/worker.md"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node -e 'const raw=require(\"fs\").readFileSync(\"cloud/prompts/worker.md\",\"utf8\"), n=Buffer.byteLength(raw.replace(/\\r?\\n/g,\"\\r\\n\"),\"utf8\"); if(n>=4500) process.exit(1);'"
+      }
+    },
+    {
       "id": "hive.bitter-lesson-general-mechanisms",
       "severity": "guide",
       "exempt_tag": false,

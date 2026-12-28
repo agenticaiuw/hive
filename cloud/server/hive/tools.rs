@@ -211,7 +211,7 @@ impl Hive {
                 }
             }
             "rule" => match s(&a["action"]).trim() {
-                "" | "add" => ops::add_rule_in_folder(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0)).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } }),
+                "" | "add" => ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &s(&a["folder"]), a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: a["origin_task_id"].as_i64().unwrap_or(0) }).map(|(r, _, note)| { ops::set_rule_meta(self, r, &s(&a["check_cmd"]), &a["when"]); match note { Some(n) => format!("Saved as R{r}. {n}"), None => format!("Saved as R{r}.") } }),
                 "update" => ops::update_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0), a["text"].as_str(), a["scope"].as_str()).map(|v| { let rid = v["id"].as_i64().unwrap_or(0); ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]); format!("Updated R{rid}.") }),
                 "delete" => ops::delete_rule(self, Actor::orchestrator(), a["id"].as_i64().unwrap_or(0)).map(|_| "Deleted rule.".into()),
                 other => Err(format!("Unknown rule action '{other}' (use add|update|delete).")),
@@ -426,7 +426,7 @@ impl Hive {
                 let ids: Vec<i64> = jit.iter().filter_map(|r| r["id"].as_i64()).collect();
                 ops::record_rule_exposures(self, &ids);
                 ops::record_telemetry_event(self, task, agent, "jit_tool", "shown", &ids, &[], name);
-                let note = jit.iter().map(|r| format!("- R{} {}", r["id"], s(&r["text"]))).collect::<Vec<_>>().join("\n");
+                let note = jit.iter().map(|r| hive_protocol::rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n");
                 if let Ok(ref mut val) = res {
                     if let Some(txt) = val.as_str() { *val = json!(format!("{txt}\n\n[Matching JIT rules:\n{note}]")); }
                     else if let Some(obj) = val.as_object_mut() {
@@ -717,7 +717,9 @@ impl Hive {
                 }
                 let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
                 let queue_for_balance = (active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS || bp_defer) && a["depends_on"].is_null();
-                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
+                let sub_rats = self.spawn_subagent_rationale(agent, task, &target_tasks, prompt.trim());
+                let eff_prompt = if sub_rats.is_empty() { prompt.trim().to_string() } else { format!("{}\n\n[Pre-edit file rationale:\n{}\n]", prompt.trim(), sub_rats.join("\n")) };
+                let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": eff_prompt, "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
                 for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 if !target_tasks.is_empty() { req["target_tasks"] = json!(target_tasks); }
@@ -733,7 +735,7 @@ impl Hive {
                 } else {
                     format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
                 };
-                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note}).to_string()));
+                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "file_rationale": sub_rats, "note": note}).to_string()));
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
@@ -814,7 +816,8 @@ impl Hive {
                 }
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
                 let fallback_quote = specs.first().map(|sp| s(&sp["quote"])).filter(|q| !q.trim().is_empty()).unwrap_or_else(|| s(&parent["quote"]));
-                let (saved_rules, rule_errors) = self.save_add_tasks_rules(a, &folder, &fallback_quote);
+                let (saved_rules, rule_errors) = self.save_add_tasks_rules(a, &folder, &fallback_quote, task);
+                let mut all_writes: Vec<String> = Vec::new();
                 let parent_req_id = parent["request_id"].as_i64().unwrap_or(0);
                 let (parent_mode, parent_status, parent_quote) = (s(&parent["mode"]), s(&parent["status"]), s(&parent["quote"]));
                 let (parent_refined, parent_started) = (parent["title_refined"].as_i64().unwrap_or(0), parent["started_at"].as_i64().unwrap_or(0));
@@ -918,6 +921,7 @@ impl Hive {
                     if let Some(idx) = spec["after"].as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } }
                     else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
                     let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
+                    for w in &writes { if !all_writes.contains(w) { all_writes.push(w.clone()); } }
                     let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
                     if !writes.is_empty() || !reads.is_empty() {
                         for (other_tid, other_writes, other_reads) in &active_fps {
@@ -1058,6 +1062,8 @@ impl Hive {
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 let bc = self.matching_bug_classes_for_project(&parent_proj, &folder, &discover_texts, 5);
                 if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+                let rats = self.collect_writes_rationale(agent, task, &parent_proj, &folder, &all_writes);
+                if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
                 self.attach_generalization_context(&parent_proj, &folder, &task_pairs, &mut resp);
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
@@ -1074,7 +1080,7 @@ impl Hive {
                 }
                 return Ok(json!(resp.to_string()));
             }
-            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(task, &mut v); json!(v.to_string()) }),
+            "start_tasks" => return crate::db::catchup_view::start_tasks_batch(self, a).map(|mut v| { self.attach_bug_classes_to_start_tasks(agent, task, &mut v); json!(v.to_string()) }),
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
                 let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
@@ -1163,7 +1169,8 @@ impl Hive {
             "reinstall" => { self.require_node(task, "hive")?; return ops::reinstall(self, actor, a["pull"].as_bool().unwrap_or(false)).map(|r| json!(r.message)); }
             "add_rule" => {
                 let folder = { let f = s(&a["folder"]); if !f.is_empty() { f } else { self.task_folder(task) } };
-                let (rid, _, note) = ops::add_rule_in_folder(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0))?;
+                let meta = crate::db::rules_ops::RuleRationale { rationale: &s(&a["rationale"]), failure_mode: &s(&a["failure_mode"]), tradeoff: &s(&a["tradeoff"]), synthesis_note: &s(&a["synthesis_note"]), origin_task_id: task };
+                let (rid, _, note) = ops::add_rule_in_folder_with_rationale(self, &s(&a["text"]), &s(&a["quote"]), &s(&a["scope"]), &folder, a["owner_confirmed_global"] == true, a["replaces"].as_i64().unwrap_or(0), meta)?;
                 ops::set_rule_meta(self, rid, &s(&a["check_cmd"]), &a["when"]);
                 return Ok(json!(match note { Some(n) => format!("Saved as R{rid}. {n}"), None => format!("Saved as R{rid}.") }));
             }

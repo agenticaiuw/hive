@@ -11,7 +11,7 @@ create table if not exists requests(id integer primary key, at integer, node tex
 create table if not exists projects(slug text primary key, title text default '', summary text default '', default_nodes text default '[]', path text default '', node text default '', status text default 'active', updated integer default 0);
 create table if not exists tasks(id integer primary key, request_id integer, project text default '', title text, quote text, nodes text default '[]', level text default 'normal', status text default 'open', agent_id integer, outcome text, why text, need text, needs_kind text default '', at integer, updated integer, outcome_at integer default 0, reviewed_at integer default 0, checked_at integer default 0, checked_log_id integer default 0, pinned integer default 0, every integer default 0, depends_on integer default 0, follows_up_id integer default 0, thread_root_id integer default 0, continue_agent integer default 0, external_ref text default '', progress text default '', provider text default '', model text default '', effort text default '', mode text default 'worker', view_html text default '', view_state text default '{}', owner_view_state text default '{}', view_rev integer default 0, estimated_mins integer default 0, started_at integer default 0, completed_at integer default 0, active_ms integer default 0, human_wait_ms integer default 0, phase_changed_at integer default 0, assignee text default 'agent', due_at integer default 0);
 create table if not exists task_outcome_revisions(id integer primary key, task_id integer not null, at integer not null, status text default '', why text default '', need text default '', outcome text default '', outcome_html text default '', outcome_diff text default '');
-create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1);
+create table if not exists rules(id integer primary key, text text, quote text, scope text default '', code text, check_cmd text default '', when_json text default '', hits integer default 0, fails integer default 0, last_hit integer default 0, overrides integer default 0, at integer, active integer default 1, rationale text default '', origin_task_id integer default 0, failure_mode text default '', tradeoff text default '');
 create table if not exists approvals(id text primary key, at integer, task_id integer default 0, agent_id integer default 0, tool text not null, action text default '', summary text not null, detail text default '', preview_html text default '', exec_json text default '', payload_hash text not null, target_app text default '', target_url text default '', status text default 'pending', decided_at integer default 0);
 create table if not exists apps(slug text primary key, title text default '', description text default '', html text default '', state_json text default '{}', version integer default 1, updated integer default 0, meta text default '{}');
 create table if not exists agents(id integer primary key, task_id integer, kind text default 'codex', role text default 'worker', name text, thread text, status text default 'working', at integer, updated integer, tools text default '', model text default '', effort text default '', usage text default '{}');
@@ -157,6 +157,7 @@ impl Db {
             "alter table rules add column fails integer default 0", "alter table rules add column last_hit integer default 0", "alter table rules add column overrides integer default 0",
             "alter table rules add column exposures integer default 0", "alter table rules add column acks integer default 0", "alter table rules add column last_ack integer default 0",
             "alter table rules add column enforcement_mode text default ''", "alter table rules add column verifier_kind text default ''", "alter table rules add column verifier_config text default ''",
+            "alter table rules add column rationale text default ''", "alter table rules add column origin_task_id integer default 0", "alter table rules add column failure_mode text default ''", "alter table rules add column tradeoff text default ''",
             "create table if not exists rule_exemptions (id integer primary key, rule_id text not null, scope text default '', reason text not null, approved_by text default 'owner', created_at integer not null, expires_at integer default 0)",
             "alter table rules add column archived_at integer default 0", "alter table rules add column superseded_by integer default 0", "alter table memory add column exposures integer default 0",
             "alter table memory add column acks integer default 0", "alter table memory add column last_exposed integer default 0", "alter table memory add column last_ack integer default 0",
@@ -192,19 +193,26 @@ impl Db {
             "update rules set exposures=hits where coalesce(exposures,0)=0 and coalesce(hits,0)>0;",
         )
         .ok();
-        // Backfill negative_guardrail enforcement_mode on existing rules with unset mode.
-        if let Ok(mut stmt) = c.prepare("select id, text from rules where active=1 and coalesce(enforcement_mode,'')=''") {
-            let rows: Vec<(i64, String)> = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        // Backfill negative_guardrail enforcement_mode and compiled verifiers on existing rules.
+        if let Ok(mut stmt) = c.prepare("select id, text, coalesce(enforcement_mode,'') as em, coalesce(verifier_kind,'') as vk from rules where active=1 and (coalesce(enforcement_mode,'')='' or coalesce(verifier_kind,'')='')") {
+            let rows: Vec<(i64, String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
                 .ok()
                 .into_iter()
                 .flatten()
                 .flatten()
                 .collect();
-            for (id, text) in rows {
-                let mode = hive_protocol::rules::infer_enforcement_mode(&text, "");
-                if mode == "negative_guardrail" {
-                    let _ = c.execute("update rules set enforcement_mode=? where id=?", rusqlite::params![mode, id]);
+            for (id, text, em, vk) in rows {
+                if em.trim().is_empty() {
+                    let mode = hive_protocol::rules::infer_enforcement_mode(&text, "");
+                    if mode == "negative_guardrail" {
+                        let _ = c.execute("update rules set enforcement_mode=? where id=?", rusqlite::params![mode, id]);
+                    }
+                }
+                if vk.trim().is_empty() {
+                    if let Some((kind, cfg)) = hive_protocol::rules::verifiers::compile_verifier_for_rule(&text) {
+                        let _ = c.execute("update rules set verifier_kind=?, verifier_config=? where id=?", rusqlite::params![kind, cfg.to_string(), id]);
+                    }
                 }
             }
         }

@@ -550,7 +550,7 @@ pub mod hook {
         (raw_rules, tasks, msgs, reachable, conflict)
     }
 
-    fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
+    pub(super) fn handle_with_seen(e: &Value, cli_harness: &str, cli_event: &str, hive: Hive, seen_file: Option<&Path>) -> Option<Value> {
         #[cfg(test)] let ov: Option<String> = None;
         #[cfg(not(test))] let ov = std::env::var("HIVE_SESSION_OVERRIDE").ok();
         handle_with_override(e, cli_harness, cli_event, hive, seen_file, ov.as_deref())
@@ -686,13 +686,17 @@ pub mod hook {
                     let rid = r["id"].as_i64().unwrap_or(0);
                     if !session.is_empty() && seen.mark_once(&format!("toolrule:{session}:{rid}")) { continue; }
                     if rid > 0 { rids.push(rid); }
-                    hits.push(format!("- R{rid} {}", r["text"].as_str().unwrap_or("")));
+                    hits.push(hive_protocol::rules::format_rule_with_why(r));
                 }
                 if !hits.is_empty() {
                     let ctx_lbl = if !target.is_empty() { target } else if !dom_s.is_empty() { dom_s.as_str() } else { tname.as_str() };
                     send_telemetry(hive, &rids, "before_edit", session, ctx_lbl, true);
                     notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
                 }
+            }
+            if is_edit && !target.is_empty() && !folder.is_empty() && !seen.mark_once(&format!("rationale:{session}:{}", hive_protocol::rules::rationale::normalize_repo_rel(Path::new(&folder), target))) {
+                let bcs = hook_state::cached_get(&state_path, "bug_classes", PRETOOL_CACHE_TTL, || hive("GET", "/api/objects?kind=bug_class", None));
+                if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(Path::new(&folder), target, bcs.as_array().map(Vec::as_slice).unwrap_or(&[])) { notes.push(rat); }
             }
             if !delegated { if let Some((k, m)) = hook_state::pretool_dirty_commit_nudge(&state_path, session, &folder, is_edit, shell_cmd(e).is_some_and(|c| git_commit_target(c, &folder).is_some())) { if !seen.mark_once(&k) { notes.push(m); } } }
             notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, true));
@@ -775,6 +779,7 @@ pub mod hook {
                 }
                 let touched = hook_state::touched_files(&state_path, session);
                 if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
+                if !touched.is_empty() { if let Some(w) = hive_protocol::rules::rationale::check_diff_reversal(Path::new(&folder), &touched, &base_head) { let msg = w.format_message(); if !seen.mark_once(&format!("diffrev:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
                 if let Some(reason) = hook_state::check_dirty_stop(&state_path, session, &folder, super::dirty_file_count(&folder)) { if !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); } }
             }
             if let Some(wake) = check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, false) { return wake; }

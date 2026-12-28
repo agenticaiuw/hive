@@ -27,8 +27,10 @@ function globAtom(glob, str) {
   for (let i = 0; i < g.length; i++) {
     const ch = g[i];
     if (ch === '*') {
-      if (g[i + 1] === '*') { re += '.*'; i++; if (g[i + 1] === '/') i++; }
-      else re += '[^/]*';
+      if (g[i + 1] === '*') {
+        if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; }
+        else { re += '.*'; i++; }
+      } else re += '[^/]*';
     } else if (ch === '?') re += '[^/]';
     else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
@@ -91,6 +93,7 @@ function loadRules() {
 function parseGitDiff(diffText) {
   const files = new Set();
   const added = [];
+  const removed = [];
   let curFile = '', lineNo = 0;
   for (const line of diffText.split('\n')) {
     if (line.startsWith('+++ b/')) { curFile = line.slice(6).trim(); files.add(curFile); }
@@ -100,9 +103,74 @@ function parseGitDiff(diffText) {
     } else if (line.startsWith('+') && !line.startsWith('+++')) {
       if (curFile) added.push({ file: curFile, line: lineNo, text: line.slice(1) });
       lineNo++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      if (curFile) removed.push({ file: curFile, text: line.slice(1) });
     }
   }
-  return { files: [...files], added };
+  return { files: [...files], added, removed };
+}
+
+const STRICT_POLICY_GLOBS = ['**/prompts/**', 'rules.json', '.hive/**'];
+const CODE_POLICY_GLOBS = ['**/scheduler*.rs', '**/gates.rs', '**/tool_schema.rs', '**/rules_ops.rs'];
+
+function isSubstantivePolicyLine(line) {
+  const t = String(line || '').trim();
+  if (t.length < 12) return false;
+  if (t.startsWith('//') || t.startsWith('#') || t.startsWith('/*') || t.startsWith('*') || t.startsWith('<!--')) return false;
+  return (t.match(/[a-zA-Z0-9]/g) || []).length >= 6;
+}
+
+function checkDiffReversalOscillation(diffData) {
+  const decisionsPath = path.join(ROOT, '.hive', 'decisions.jsonl');
+  const existingDecisions = fs.existsSync(decisionsPath)
+    ? fs.readFileSync(decisionsPath, 'utf8').split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+    : [];
+  const decisionsDirty = Boolean(execGit('status --porcelain -- .hive/decisions.jsonl', { cwd: ROOT }));
+  const addedDecisionEntries = diffData.added
+    .filter(r => r.file === '.hive/decisions.jsonl')
+    .map(r => { try { return JSON.parse(r.text); } catch { return null; } })
+    .filter(Boolean);
+  const byFile = new Map();
+  for (const row of diffData.removed || []) {
+    const isStrict = STRICT_POLICY_GLOBS.some(g => globMatches(g, row.file)) || existingDecisions.some(d => (d.files || []).some(g => globMatches(g, row.file)));
+    const isCodePol = CODE_POLICY_GLOBS.some(g => globMatches(g, row.file));
+    if (!isStrict && !isCodePol) continue;
+    const t = row.text.trim();
+    if (!isSubstantivePolicyLine(t)) continue;
+    if (!byFile.has(row.file)) byFile.set(row.file, { isStrict, lines: [] });
+    byFile.get(row.file).lines.push(t);
+  }
+  const failures = [], warnings = [];
+  for (const [file, info] of byFile.entries()) {
+    if (info.lines.length < 2) continue;
+    const logTxt = execGit(`log -n 10 -p -U0 --format=HIVE_COMMIT:%h%x09%ad%x09%s --date=short -- "${file}"`, { cwd: ROOT });
+    if (!logTxt) continue;
+    const commits = [];
+    for (const ln of logTxt.split('\n')) {
+      if (ln.startsWith('HIVE_COMMIT:')) {
+        const [sha = '', dt = '', ...sub] = ln.slice('HIVE_COMMIT:'.length).split('\t');
+        commits.push({ sha, dt, sub: sub.join('\t'), added: new Set() });
+      } else if (ln.startsWith('+') && !ln.startsWith('+++') && commits.length) {
+        const t = ln.slice(1).trim();
+        if (isSubstantivePolicyLine(t)) commits[commits.length - 1].added.add(t);
+      }
+    }
+    const matched = [];
+    let culprit = null;
+    for (const rem of info.lines) {
+      const c = commits.find(cm => cm.added.has(rem));
+      if (c) { matched.push(rem); if (!culprit) culprit = c; }
+    }
+    if (matched.length >= 2 && culprit) {
+      const hasSynth = addedDecisionEntries.some(d => (d.files || []).some(g => globMatches(g, file)))
+        || existingDecisions.some(d => (d.files || []).some(g => globMatches(g, file)) && (String(d.date || '') > culprit.dt || (decisionsDirty && String(d.date || '') >= culprit.dt)))
+        || diffData.added.some(r => r.file === file && r.text.toLowerCase().includes('@synthesis:'));
+      if (hasSynth) continue;
+      const msg = `[hive.diff-reversal-oscillation-guard] ${file}: deleting ${matched.length} substantive policy line(s) added in ${culprit.sha} (${culprit.dt} "${culprit.sub}"). Add a synthesis entry to .hive/decisions.jsonl (or @synthesis: note).`;
+      if (info.isStrict) failures.push(msg); else warnings.push(msg);
+    }
+  }
+  return { failures, warnings };
 }
 
 function collectDiff(mode, baseRef) {
@@ -127,6 +195,11 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
   const failures = [];
   const warnings = [];
   const exemptions = [];
+  if (['stop', 'pre_commit', 'ci'].includes(eventName)) {
+    const rev = checkDiffReversalOscillation(diffData);
+    failures.push(...rev.failures);
+    warnings.push(...rev.warnings);
+  }
   const timeoutMs = (doc.defaults?.command_timeout_secs || 30) * 1000;
   const marker = doc.defaults?.exempt_marker || '@rule-exempt:';
 

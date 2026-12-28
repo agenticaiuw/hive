@@ -15,7 +15,7 @@ pub const PROMPTS: [(&str, &str); 2] = [("orchestrator", PLANNER), ("worker", WO
 pub fn render_prompt(template: &str, active_tags: &[String]) -> String {
     let has = |tag: &str| active_tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
     let mut out = template.to_string();
-    for tag in ["mac", "windows", "phone", "browser", "desktop"] {
+    for tag in ["mac", "windows", "phone", "browser", "desktop", "lead", "subagent"] {
         let (open, close) = (format!("{{{{#{tag}}}}}"), format!("{{{{/{tag}}}}}"));
         while let Some(s) = out.find(&open) {
             let body_start = s + open.len();
@@ -248,6 +248,7 @@ impl Hive {
         let raw = self.prompt(name).unwrap_or_default();
         let mut tags: Vec<String> = active_nodes.iter().map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()).collect();
         if tags.iter().any(|t| t == "mac" || t == "windows") { tags.push("desktop".into()); }
+        if name == "worker" && !tags.iter().any(|t| t == "lead" || t == "subagent") { tags.push("lead".into()); }
         render_prompt(&raw, &tags)
     }
 

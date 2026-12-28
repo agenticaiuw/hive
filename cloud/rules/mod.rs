@@ -15,13 +15,26 @@ pub(super) fn rule_when_obj(r: &Value) -> Option<serde_json::Map<String, Value>>
     w.as_object().cloned()
 }
 
+pub fn format_rule_with_why(r: &Value) -> String {
+    let text = crate::str_val(&r["text"]);
+    let why = {
+        let fm = crate::str_val(&r["failure_mode"]);
+        if !fm.trim().is_empty() { fm } else { crate::str_val(&r["rationale"]) }
+    };
+    if why.trim().is_empty() {
+        format!("- R{} {text}", r["id"])
+    } else {
+        format!("- R{} {text} (why: {})", r["id"], crate::short(why.trim(), 140))
+    }
+}
+
 pub fn format_rules_organized(rows: &[Value]) -> String {
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for r in rows {
         if !r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty() { continue; }
         let sc = crate::str_val(&r["scope"]);
         let label = match sc.trim() { "" => "global".into(), v => v.into() };
-        let line = format!("- R{} {}", r["id"], crate::str_val(&r["text"]));
+        let line = format_rule_with_why(r);
         if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &label) { list.push(line); } else { groups.push((label, vec![line])); }
     }
     groups.into_iter().map(|(k, ls)| format!("[{k}]\n{}", ls.join("\n"))).collect::<Vec<_>>().join("\n")
@@ -318,7 +331,7 @@ pub fn infer_enforcement_mode(text: &str, raw_mode: &str) -> &'static str {
 pub fn is_negative_guardrail(r: &Value) -> bool {
     infer_enforcement_mode(r["text"].as_str().unwrap_or(""), r["enforcement_mode"].as_str().unwrap_or("")) == "negative_guardrail"
 }
-pub(super) fn content_words(s: &str) -> Vec<String> {
+pub fn content_words(s: &str) -> Vec<String> {
     const STOP: &[&str] = &["the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one", "our", "out", "has", "his", "how", "its", "may", "now", "use", "way", "who", "any", "with", "that", "this", "from", "they", "will", "have", "been", "into", "your", "some", "them", "than", "then", "only", "also", "just", "like", "about", "through", "should", "would", "could"];
     let mut ws: Vec<String> = words_of(s).into_iter().filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str())).collect();
     ws.sort(); ws.dedup(); ws
@@ -398,6 +411,7 @@ mod guards;
 mod bloat;
 mod outbound;
 pub mod compiler;
+pub mod rationale;
 pub mod verifiers;
 pub use bloat::*;
 pub use compiler::*;

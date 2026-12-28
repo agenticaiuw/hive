@@ -60,6 +60,7 @@ pub(super) struct TurnEvidence {
     pub(super) protected_baseline: Option<HashMap<String, Option<String>>>,
     pub(super) needs_add_task: Option<String>,
     pub(super) seen_jit_rules: HashSet<i64>,
+    pub(super) seen_rationale_paths: HashSet<String>,
     pub(super) pending_follows_up: i64,
     pub(super) turn_started_at: i64,
     pub(super) created_approvals: Vec<String>,

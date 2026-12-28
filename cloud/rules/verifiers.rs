@@ -875,8 +875,38 @@ fn has_direct_visual_phrase(low: &str) -> bool {
         })
 }
 
+fn strip_attachment_wrappers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim_start();
+        let tl = t.to_ascii_lowercase();
+        if tl.starts_with("attachment:") { continue; }
+        let mut rest = line;
+        while let Some(pos) = rest.find('[') {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 1..];
+            let alow = after.to_ascii_lowercase();
+            let is_wrap = alow.starts_with("image ") || alow.starts_with("attachment:") || alow.starts_with("file:");
+            if is_wrap {
+                if let Some(close) = after.find(']') {
+                    out.push(' ');
+                    rest = &after[close + 1..];
+                    continue;
+                }
+            }
+            out.push('[');
+            rest = after;
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out
+}
+
 fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
-    let title_low = strip_markdown_code(title).to_ascii_lowercase();
+    let clean_title = strip_attachment_wrappers(title);
+    let clean_quote = strip_attachment_wrappers(quote);
+    let title_low = strip_markdown_code(&clean_title).to_ascii_lowercase();
     if has_direct_visual_phrase(&title_low) { return true; }
     const UI_CHANGE: &[&str] = &[
         "redesign", "ui cleanup", "visual cleanup", "visual redesign", "visual change", "visual polish",
@@ -899,7 +929,7 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
     ];
     let title_has_ui = UI_CHANGE.iter().any(|k| title_low.contains(k))
         || ["screenshot", "video", "screencast", "visual", "preview", "ui ", " ui"].iter().any(|k| title_low.contains(k));
-    let raw_quote = strip_markdown_code(quote);
+    let raw_quote = strip_markdown_code(&clean_quote);
     let quote_no_examples = strip_quoted_examples(&raw_quote);
     let quote_lines_clean: String = quote_no_examples.lines().filter(|line| {
         let l = line.trim().to_ascii_lowercase();
@@ -958,7 +988,7 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
 /// Enforces generalized task-to-outcome alignment: visual proof when requested, concise `"Done"` allowed on
 /// straightforward action tasks, substantive results on diagnosis/bug/question/design tasks, and subject match.
 pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
-    let (spec, has_html, has_diff, has_visual) = (format!("{title} {quote}"), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
+    let (spec, has_html, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
     if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
     if has_html || has_diff || has_visual { return None; }
     let out_trim = outcome.trim();

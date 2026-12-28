@@ -309,7 +309,7 @@ pub fn task_receipt(hive: &Hive, task_id: i64) -> Value {
 
 pub fn delete_rule(hive: &Hive, actor: Actor, id: i64) -> Result<(), String> {
     if !actor.is_control_plane() { return Err("Only the owner or orchestrator can delete rules.".into()); }
-    hive.db.run("update rules set active=0 where id=?", args!(id));
+    hive.db.run("update rules set active=0, archived_at=case when coalesce(archived_at,0)=0 then ? else archived_at end where id=?", args!(now(), id));
     crate::db::manager::prune_stale_decisions(hive); hive.bump(); Ok(())
 }
 pub fn set_page_code(hive: &Hive, rule: i64, css: &str, js: &str) -> Result<String, String> {

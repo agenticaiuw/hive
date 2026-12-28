@@ -841,13 +841,72 @@ impl Hive {
         let diff = std::process::Command::new("git").args(["-C", &cwd.to_string_lossy(), "diff", "--unified=0", base_ref, "--"]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         if let Some(hint) = hive_protocol::rules::verifiers::check_single_item_hardcode_diff(&diff) { self.log(agent, task, 0, "hint", &hint); }
     }
-    pub(crate) fn attach_bug_classes_to_start_tasks(&self, root_task: i64, resp: &mut Value) {
+    pub(crate) fn collect_writes_rationale(&self, agent: i64, root_task: i64, proj: &str, folder: &str, paths: &[String]) -> Vec<String> {
+        let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).is_dir() {
+            std::path::PathBuf::from(folder.trim())
+        } else if let Some(trow) = self.db.get("select id, project, nodes from tasks where id=?", args!(root_task)) {
+            self.cwd(&trow)
+        } else if let Some(r) = &self.repo {
+            r.clone()
+        } else {
+            return vec![];
+        };
+        if !dir.is_dir() || paths.is_empty() { return vec![]; }
+        let bcs = self.matching_bug_classes_for_project(proj, folder, paths, 20);
+        let mut out = Vec::new();
+        for raw in paths {
+            let rel = hive_protocol::rules::rationale::normalize_repo_rel(&dir, raw);
+            if rel.is_empty() { continue; }
+            let fresh = agent <= 0 || self.with_evidence_mut(agent, |ev| ev.seen_rationale_paths.insert(rel.clone()));
+            if !fresh { continue; }
+            if let Some(rat) = hive_protocol::rules::rationale::build_file_rationale(&dir, &rel, &bcs) {
+                out.push(rat);
+                if out.len() >= 3 { break; }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn spawn_subagent_rationale(&self, agent: i64, root_task: i64, target_tasks: &[i64], prompt: &str) -> Vec<String> {
+        let (proj, folder) = self.task_project_and_folder(root_task);
+        let dir = if !folder.trim().is_empty() && std::path::Path::new(folder.trim()).is_dir() {
+            std::path::PathBuf::from(folder.trim())
+        } else if let Some(trow) = self.db.get("select id, project, nodes from tasks where id=?", args!(root_task)) {
+            self.cwd(&trow)
+        } else { return vec![]; };
+        let mut paths = hive_protocol::rules::rationale::extract_repo_paths_from_text(&dir, prompt);
+        for &ttid in target_tasks {
+            if let Some(raw) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{ttid}"))).map(|r| s(&r["data_json"])) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    for w in v["writes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !paths.iter().any(|p| p == w) { paths.push(w.to_string()); }
+                    }
+                }
+            }
+        }
+        self.collect_writes_rationale(agent, root_task, &proj, &folder, &paths)
+    }
+
+    pub(crate) fn attach_bug_classes_to_start_tasks(&self, agent: i64, root_task: i64, resp: &mut Value) {
         let Some(arr) = resp["started"].as_array() else { return };
-        let (proj, folder) = self.task_project_and_folder(arr.iter().filter_map(|x| x["id"].as_i64()).find(|&i| i > 0).unwrap_or(root_task));
+        let started_ids: Vec<i64> = arr.iter().filter_map(|x| x["id"].as_i64()).filter(|&i| i > 0).collect();
+        let (proj, folder) = self.task_project_and_folder(started_ids.first().copied().unwrap_or(root_task));
         let pairs: Vec<(String, String)> = arr.iter().filter_map(|x| { let t = s(&x["title"]); let q = x["id"].as_i64().filter(|&i| i > 0).and_then(|id| self.db.get("select coalesce(quote,'') as q from tasks where id=?", args!(id))).map(|r| s(&r["q"])).unwrap_or_default(); (!t.trim().is_empty() || !q.trim().is_empty()).then_some((t, q)) }).collect();
         let ctx: Vec<String> = pairs.iter().map(|(t, _)| t.clone()).filter(|t| !t.trim().is_empty()).collect();
         let bc = self.matching_bug_classes_for_project(&proj, &folder, &ctx, 5);
         if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+        let mut writes = Vec::new();
+        for tid in started_ids {
+            if let Some(raw) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))).map(|r| s(&r["data_json"])) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    for w in v["writes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if !writes.iter().any(|p| p == w) { writes.push(w.to_string()); }
+                    }
+                }
+            }
+        }
+        let rats = self.collect_writes_rationale(agent, root_task, &proj, &folder, &writes);
+        if !rats.is_empty() { resp["file_rationale"] = json!(rats); }
         self.attach_generalization_context(&proj, &folder, &pairs, resp);
     }
     pub(crate) fn apply_bug_class_on_task_done(&self, agent: i64, tid: i64, row: &Value, item: &Value, out: &str, entry: &mut Value) -> Result<(), String> {
@@ -884,7 +943,7 @@ impl Hive {
         Ok(obj.to_string())
     }
 
-    pub(crate) fn save_add_tasks_rules(&self, a: &Value, folder: &str, fallback_quote: &str) -> (Vec<String>, Vec<String>) {
+    pub(crate) fn save_add_tasks_rules(&self, a: &Value, folder: &str, fallback_quote: &str, origin_task_id: i64) -> (Vec<String>, Vec<String>) {
         let (mut saved, mut errs) = (Vec::new(), Vec::new());
         if let Some(rules) = a["rules"].as_array() {
             for r in rules {
@@ -892,7 +951,14 @@ impl Hive {
                 let sc = s(&r["scope"]);
                 let qt = { let v = s(&r["quote"]); if v.trim().is_empty() { fallback_quote.to_string() } else { v } };
                 if txt.trim().is_empty() || qt.trim().is_empty() { continue; }
-                match ops::add_rule_in_folder(self, &txt, &qt, &sc, folder, r["owner_confirmed_global"] == true, 0) {
+                let meta = crate::db::rules_ops::RuleRationale {
+                    rationale: &s(&r["rationale"]),
+                    failure_mode: &s(&r["failure_mode"]),
+                    tradeoff: &s(&r["tradeoff"]),
+                    synthesis_note: &s(&r["synthesis_note"]),
+                    origin_task_id,
+                };
+                match ops::add_rule_in_folder_with_rationale(self, &txt, &qt, &sc, folder, r["owner_confirmed_global"] == true, r["replaces"].as_i64().unwrap_or(0), meta) {
                     Ok((rid, _, note)) => {
                         ops::set_rule_meta(self, rid, &s(&r["check_cmd"]), &r["when"]);
                         saved.push(match note { Some(n) => format!("R{rid} ({n})"), None => format!("R{rid}") });
@@ -949,24 +1015,39 @@ impl Hive {
         } else {
             self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| self.task_deps(&r)).unwrap_or_default()
         };
+        let out_folder = self.task_folder(tid);
         let unresolved = self.unresolved_deps(&eff_deps);
         if !unresolved.is_empty() {
             let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
             let w = s(&item["why"]);
             let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
-            self.db.run("update tasks set status='waiting_on', needs_kind='', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
+            let (raw_out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
+            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
+            let was_done = s(&row["status"]) == "done"
+                || row["completed_at"].as_i64().unwrap_or(0) > 0
+                || self.db.get("select coalesce(completed_at,0) as ca from tasks where id=?", args!(tid)).is_some_and(|r| r["ca"].as_i64().unwrap_or(0) > 0);
+            let (next_out, clear_stale_rich, reset_rev) = if !raw_out.trim().is_empty() {
+                (raw_out.trim().to_string(), 0i64, i64::from(was_done || s(&row["outcome"]).trim() != raw_out.trim()))
+            } else if was_done {
+                (String::new(), 1i64, 1i64)
+            } else {
+                (s(&row["outcome"]), 0i64, 0i64)
+            };
+            self.db.run(
+                "update tasks set status='waiting_on', completed_at=0, needs_is_error=0, needs_kind='', why=null, need=null, outcome=?, outcome_html=case when ?!='' then ? when ?=1 then '' else outcome_html end, outcome_diff=case when ?!='' then ? when ?=1 then '' else outcome_diff end, reviewed_at=case when ?=1 then 0 else reviewed_at end, progress=?, updated=? where id=?",
+                args!(next_out, out_html.trim(), out_html.trim(), clear_stale_rich, out_diff.trim(), out_diff.trim(), clear_stale_rich, reset_rev, prog, ts, tid),
+            );
             ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
             return Ok(json!({"id": tid, "status": "waiting_on"}));
         }
         if let Some(apr) = self.turn_decided_approval(agent, tid) { return Err(Self::approval_decision_directive(&apr)); }
-        let out_folder = self.task_folder(tid);
         if ops::has_pending_approval(self, agent, tid) {
             let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
             let repause = s(&row["status"]) == "needs" && self.is_semantic_repause(tid, row, "", "", &out, &out_html, &out_diff, &[], &[]);
             let changed = i64::from(!repause && (s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
-            self.db.run("update tasks set status='needs', needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
+            self.db.run("update tasks set status='needs', completed_at=0, needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
             ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
             return Ok(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
         }
@@ -985,7 +1066,7 @@ impl Hive {
         let prog = format!("[blocked] {}", short(need.trim(), 240));
         let repause = self.is_semantic_repause(tid, row, why.trim(), need.trim(), &out, &out_html, &out_diff, &opts, &fields);
         let changed = i64::from(!repause && (s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim())));
-        self.db.run("update tasks set status='needs', needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
+        self.db.run("update tasks set status='needs', completed_at=0, needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
         if is_sub {
             ops::resolve_open_clarifications(self, tid, agent, "routed_to_parent");
             self.notify_parent_subagent_paused(tid, "parent", why.trim(), need.trim());
