@@ -1009,6 +1009,7 @@ struct VoiceMic: View {
 
 struct VoiceStatus: View {
     let target: VoiceEngine.Target
+    var docked = false
     @ObservedObject private var voice = VoiceEngine.shared
     @State private var dismissedLocalBanner = false
     private var pill: Bool { target == .superwhisper }
@@ -1028,6 +1029,7 @@ struct VoiceStatus: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
+            .padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0)
         } else if voice.target == target && voice.phase != .idle {
             HStack(spacing: 9) {
                 switch voice.phase {
@@ -1093,7 +1095,7 @@ struct VoiceStatus: View {
                 }
             }
             .buttonStyle(HandPlain()).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-            .padding(.horizontal, pill ? 16 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
+            .padding(.horizontal, pill ? 16 : (docked ? 18 : 16)).padding(.top, docked ? 8 : 0).padding(.bottom, target == .quickBar ? 12 : 0)
             .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
             .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
         }

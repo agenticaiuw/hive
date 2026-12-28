@@ -898,6 +898,7 @@ struct Composer: View {
     var fullWidth = false
     var sessionLevel = false
     var associatedTask: TaskItem? = nil
+    var docked = false
     private final class EditorRef { weak var view: ChatTextView? }
     @State private var localAttachSeq = 0
     @State private var editorRef = EditorRef()
@@ -1120,7 +1121,7 @@ struct Composer: View {
     }
 
     private var replyBody: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: docked ? 0 : 8) {
             // On Hive's own chat, whatever is waiting on you sits right above the box: one click to answer it.
             if home && !s.dashboard {
                 ForEach(s.sessions.map(\.focus).filter { $0.status == "needs" && !Self.hasMatchingApproval($0, in: s.approvals) }.prefix(2)) { t in
@@ -1221,7 +1222,7 @@ struct Composer: View {
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 8)
                     .background(isErr ? Ink.alertBg : Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(isErr ? Ink.alertLine : Ink.honey.opacity(0.38)))
             }
-            VoiceStatus(target: .composer)
+            VoiceStatus(target: .composer, docked: docked)
             if let t = s.task, t.agentRole == "external", t.status != "working", t.pendingInboxCount > 0, !t.effectiveNeedsIsError {
                 HStack(spacing: 10) {
                     Circle().fill(Ink.honey).frame(width: 6.5, height: 6.5)
@@ -1233,8 +1234,9 @@ struct Composer: View {
                     Button { s.retryExternalWakes() } label: { HStack(spacing: 5) { if s.retryingExternalWakes { Spinner() }; Text(s.retryingExternalWakes ? "Delivering…" : "Deliver now") } }.buttonStyle(Pill(primary: true)).disabled(s.retryingExternalWakes).fixedSize().help("Deliver queued Hive messages to \(t.harness) now")
                     Button("Open \(t.harness)") { s.openExternalApp(for: t.agentName, harness: t.harness) }.buttonStyle(Pill()).fixedSize().help("Bring \(t.harness) to the front")
                 }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.38)))
+                    .padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0)
             }
-            if !s.queuedMessages.isEmpty { queuedBanner }
+            if !s.queuedMessages.isEmpty { queuedBanner.padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0) }
             VStack(spacing: 4) {
                 if !files.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1265,11 +1267,13 @@ struct Composer: View {
                     }.buttonStyle(HandPlain()).disabled(blank).help(canQueueMessage ? "Send now (steers active run)" : "Send")
                 }
             }
-            .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
+            .padding(.leading, docked ? 18 : 16).padding(.trailing, docked ? 16 : 9).padding(.top, docked ? 10 : 13).padding(.bottom, docked ? 12 : 9)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: docked ? 0 : 22))
+            .overlay { if !docked { RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong) } }
             .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
-        .frame(maxWidth: fullWidth ? .infinity : 760).padding(.horizontal, fullWidth ? 24 : 28).padding(.top, 8).padding(.bottom, 16).frame(maxWidth: .infinity)
+        .frame(maxWidth: (fullWidth || docked) ? .infinity : 760).padding(.horizontal, docked ? 0 : (fullWidth ? 24 : 28)).padding(.top, docked ? 0 : 8).padding(.bottom, docked ? 0 : 16).frame(maxWidth: .infinity)
+        .background(docked ? Ink.card : Color.clear)
         .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
         .onChange(of: draftKey) { _, _ in imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
         .onDisappear { if isTaskDraft, let live = editorRef.view?.encodedText { s.saveDraft(draftKey, live) } }

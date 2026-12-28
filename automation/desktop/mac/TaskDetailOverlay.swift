@@ -183,11 +183,11 @@ struct TaskDetailOverlayCard: View {
                             focusToken: focusToken,
                             fullWidth: false,
                             sessionLevel: true,
-                            associatedTask: item
+                            associatedTask: item,
+                            docked: true
                         )
                         .id("task-overlay-composer-\(item.id)")
-                        .padding(.horizontal, 12)
-                        .background(Ink.bg)
+                        .background(Ink.card)
                     }
                 } else {
                     VStack(spacing: 10) {
