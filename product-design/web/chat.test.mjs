@@ -1078,5 +1078,13 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
   });
   assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite chip must show real prerequisite title from depends_on_titles');
   assert.ok(wsHtml.includes('var(--alert)') && wsHtml.includes('>×<'), 'dropped prerequisite must show alert × indicator');
+
+  // #4543 Web iframe autoplay/fullscreen permissions, eager right-panel media preload, and hive-kit/mcp-tasks media readiness
+  const panelsSrc = fs.readFileSync(new URL('./panels.js', import.meta.url), 'utf8');
+  assert.ok(panelsSrc.includes('allow="autoplay; fullscreen" allowfullscreen'), 'outcome-frame iframe in panels.js must allow autoplay & fullscreen');
+  const rpSrc = fs.readFileSync(new URL('./calm-rail-v5-right-panel.js', import.meta.url), 'utf8');
+  assert.ok(rpSrc.includes('v5-rp-video" controls playsinline preload="auto"') && rpSrc.includes('v5-rp-audio" controls preload="auto"'), 'right-panel video/audio preview must use preload="auto"');
+  const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
+  assert.ok(kitSrc.includes('primeMedia') && kitSrc.includes("preload', 'auto'"), 'hive-kit.html must upgrade deferred media preload before first play');
 });
 

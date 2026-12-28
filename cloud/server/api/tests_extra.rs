@@ -401,6 +401,14 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
     // HEAD with wrong file_pass is still rejected with 401
     assert_eq!(handle(&hive, req("HEAD", &format!("/api/files/badkey/{fid}"), &[], &[], &[], "127.0.0.1")).status, 401);
 
+    // /api/files/:id?key=:token must serve 206 Partial Content directly (no 302 redirect breaking Range probes or stripping Authorization)
+    let r_key_range = handle(&hive, req("GET", &format!("/api/files/{fid}"), &[("key", &token)], &[("range", "bytes=0-3")], &[], "127.0.0.1"));
+    assert_eq!((r_key_range.status, r_key_range.body.as_slice()), (206, b"0123".as_slice()));
+    assert!(r_key_range.headers.contains(&("Content-Range".into(), "bytes 0-3/16".into())));
+    assert!(r_key_range.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+    let r_key_auth_range = handle(&hive, req("GET", &format!("/api/files/{fid}"), &[("key", &token)], &[("authorization", &auth), ("range", "bytes=4-7")], &[], "127.0.0.1"));
+    assert_eq!((r_key_auth_range.status, r_key_auth_range.body.as_slice()), (206, b"4567".as_slice()));
+
     // /api/tasks/:id/outcome/view CSP includes 'self' for img-src, media-src, frame-src, font-src
     let tid = hive.add_task(0, &json!({"title":"Video outcome"}));
     hive.db.run(

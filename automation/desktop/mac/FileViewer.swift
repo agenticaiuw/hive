@@ -709,6 +709,9 @@ private struct FileViewerWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = TaskDashboard.sharedMediaDataStore
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.setValue(false, forKey: "drawsBackground")
         wv.navigationDelegate = context.coordinator
@@ -781,12 +784,21 @@ private struct FileViewerMediaView: NSViewRepresentable {
         } else if let remoteURL {
             let token = IdeStore.shared.node?.token ?? ""
             if !token.isEmpty {
-                let asset = AVURLAsset(url: remoteURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
+                let authURL = Self.urlWithoutKeyQuery(remoteURL)
+                let asset = AVURLAsset(url: authURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
                 pv.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
             } else {
                 pv.player = AVPlayer(url: remoteURL)
             }
         }
+    }
+
+    private static func urlWithoutKeyQuery(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems, items.contains(where: { $0.name == "key" }) else { return url }
+        let filtered = items.filter { $0.name != "key" }
+        comps.queryItems = filtered.isEmpty ? nil : filtered
+        return comps.url ?? url
     }
 
     final class Coordinator {

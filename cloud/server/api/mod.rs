@@ -397,7 +397,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     let file_pass = matches!((m, parts.as_slice()), ("GET" | "HEAD", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
     // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
     // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
-    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..] | ["api", "file-preview"] | ["api", "browser", "proxy"]) {
+    // Never 302-redirect media/Range/Authorization requests on /api/files/*: WebKit/AVURLAsset byte-range probes expect
+    // direct 200/206 responses and AVURLAsset strips Authorization headers across HTTP redirects.
+    let should_trade_key = match parts.as_slice() {
+        ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "file-preview"] | ["api", "browser", "proxy"] => true,
+        ["api", "files", ..] => !req.headers.contains_key("range") && !req.headers.contains_key("authorization") && parts.last().is_some_and(|n| n.ends_with(".html") || n.ends_with(".htm")),
+        _ => false,
+    };
+    if m == "GET" && valid(hive, req.q("key")) && should_trade_key {
         let loc = file_preview::location_without_key(&req);
         return Res::new(302, "text/plain", "").header("Location", &loc).header("Set-Cookie", &session_cookie(req.q("key")));
     }

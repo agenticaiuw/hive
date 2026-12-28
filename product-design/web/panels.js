@@ -403,7 +403,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
   const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
-  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
+  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
   const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const earlierRevs = revState.history.filter(r => r.rev < (revState.displayed?.rev || 0));

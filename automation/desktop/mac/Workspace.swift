@@ -217,8 +217,40 @@ struct TaskDashboard: NSViewRepresentable {
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
     static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()
     private static let keyedFileRegex = try? NSRegularExpression(pattern: #"^/api/files/[0-9a-fA-F]{64}/.+?"#)
     private static let mediaAttrRegex = try? NSRegularExpression(pattern: #"(?i)\b(src|poster|href)\s*=\s*(["'])(/api/files/[^"']*)\2"#)
+    nonisolated private static let mediaTagRegex = try? NSRegularExpression(pattern: #"(?is)<(video|audio)(?=[\s>/])([^>]*)>"#)
+    nonisolated private static let preloadAttrRegex = try? NSRegularExpression(pattern: #"(?is)(?:^|\s)\bpreload(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?(?=$|\s)"#)
+    /// Upgrade `<video>`/`<audio>` tags to `preload="auto"` (+ `playsinline` on `<video>`) so WebKit builds the
+    /// AudioRenderPipeline/AudioQueue before the user clicks Play instead of racing cold session arbitration inside play().
+    nonisolated static func normalizeMediaHTML(_ html: String) -> String {
+        guard let re = mediaTagRegex else { return html }
+        let out = NSMutableString(string: html)
+        for m in re.matches(in: html, range: NSRange(location: 0, length: out.length)).reversed() {
+            let tag = out.substring(with: m.range(at: 1))
+            var attrs = out.substring(with: m.range(at: 2))
+            let selfClosed = attrs.hasSuffix("/")
+            if selfClosed { attrs.removeLast() }
+            if let pm = preloadAttrRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)) {
+                var val = ""
+                for gi in 1...3 {
+                    if let r = Range(pm.range(at: gi), in: attrs) { val = String(attrs[r]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); break }
+                }
+                if val.isEmpty || val == "metadata" || val == "none", let fullR = Range(pm.range, in: attrs) {
+                    let lead = attrs[fullR].first?.isWhitespace == true ? " " : ""
+                    attrs.replaceSubrange(fullR, with: "\(lead)preload=\"auto\"")
+                }
+            } else {
+                attrs += " preload=\"auto\""
+            }
+            if tag.lowercased() == "video" && attrs.range(of: #"(?is)\bplaysinline\b"#, options: .regularExpression) == nil {
+                attrs += " playsinline"
+            }
+            out.replaceCharacters(in: m.range, with: "<\(tag)\(attrs)\(selfClosed ? "/" : "")>")
+        }
+        return out as String
+    }
     /// Extract exact `scheme://host[:port]` origin from `serverBase` (never wildcards or arbitrary hosts).
     private static func exactOrigin(from serverBase: String) -> String {
         guard let comps = URLComponents(string: serverBase.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -242,26 +274,33 @@ struct TaskDashboard: NSViewRepresentable {
                 }
             }
         }
-        guard !cleanBase.isEmpty, let attrRe = mediaAttrRegex, var html = String(data: raw, encoding: .utf8) else {
+        guard var html = String(data: raw, encoding: .utf8) else {
             return Data(csp.utf8) + raw
         }
-        let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
-        for m in matches.reversed() {
-            guard let pathR = Range(m.range(at: 3), in: html) else { continue }
-            let rawPath = String(html[pathR])
-            let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
-            let replacement: String?
-            if hasFileKey {
-                replacement = "\(cleanBase)\(rawPath)"
-            } else {
-                replacement = IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
-            }
-            if let replacement {
-                html.replaceSubrange(pathR, with: replacement)
+        html = normalizeMediaHTML(html)
+        if !cleanBase.isEmpty, let attrRe = mediaAttrRegex {
+            let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches.reversed() {
+                guard let pathR = Range(m.range(at: 3), in: html) else { continue }
+                let rawPath = String(html[pathR])
+                let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
+                let replacement: String?
+                if hasFileKey {
+                    replacement = "\(cleanBase)\(rawPath)"
+                } else {
+                    replacement = IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
+                }
+                if let replacement {
+                    html.replaceSubrange(pathR, with: replacement)
+                }
             }
         }
         return Data((csp + html).utf8)
     }
+    // .page world (.atDocumentEnd, all frames): ensure dynamic/unrewritten <video>/<audio> elements initialize their audio pipeline upfront.
+    static let mediaScript = #"""
+    (()=>{if(window.__hiveMediaReady)return;window.__hiveMediaReady=1;const prime=el=>{if(!el||el.nodeType!==1)return;const t=el.tagName;if(t!=='VIDEO'&&t!=='AUDIO'){el.querySelectorAll?.('video,audio').forEach(prime);return;}const p=(el.getAttribute('preload')||'').toLowerCase();if(!p||p==='metadata'||p==='none'){el.setAttribute('preload','auto');el.preload='auto';if(el.readyState===0&&el.networkState===0&&(el.currentSrc||el.getAttribute('src')||el.querySelector('source')))try{el.load();}catch{}}if(t==='VIDEO'&&!el.hasAttribute('playsinline')){el.setAttribute('playsinline','');el.playsInline=true;}};const run=()=>document.querySelectorAll('video,audio').forEach(prime);if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run,{once:true});else run();new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)prime(n);}).observe(document.documentElement||document,{childList:true,subtree:true});document.addEventListener('play',e=>{const el=e.target;if(!el||(el.tagName!=='VIDEO'&&el.tagName!=='AUDIO'))return;if((el.getAttribute('preload')||'').toLowerCase()!=='auto'){el.setAttribute('preload','auto');el.preload='auto';}},true);})();
+    """#
     // .page world (.atDocumentStart, all frames): 50-event ring buffer capturing console.error, window.onerror, unhandledrejection, failed fetch (>=400/throw), and WebSocket errors on local/hive-view origins.
     static let diagScript = #"""
     (()=>{const h=location.hostname,ok=location.protocol==='hive-view:'||h==='127.0.0.1'||h==='localhost'||h==='[::1]';if(!ok||window.__hiveDiagOn)return;window.__hiveDiagOn=1;const buf=window.__hiveDiag=[];const fmt=a=>{if(a instanceof Error)return a.stack||a.message;if(a&&typeof a==='object'){try{return JSON.stringify(a);}catch{}}return String(a);};const push=(kind,msg)=>{const m=String(msg||'').replace(/\s+/g,' ').trim().slice(0,280);if(!m)return;const ev={kind,msg:m,href:location.href,at:Date.now()};buf.push(ev);if(buf.length>50)buf.shift();try{window.webkit?.messageHandlers?.hiveDiag?.postMessage({count:buf.length,event:ev});}catch{}};const ce=console.error;if(typeof ce==='function')console.error=function(...a){try{push('console.error',a.map(fmt).join(' '));}catch{}return ce.apply(this,a);};addEventListener('error',e=>{const m=e.message||(e.target&&(e.target.src||e.target.href)?'Failed to load '+(e.target.src||e.target.href):'');if(m)push('error',m+(e.filename?' ('+e.filename.split('/').pop()+':'+e.lineno+')':''));},true);addEventListener('unhandledrejection',e=>push('unhandledrejection',fmt(e.reason)));const of=window.fetch;if(typeof of==='function')window.fetch=function(inp,init){const u=typeof inp==='string'?inp:(inp&&inp.url)||'',m=(init&&init.method)||(inp&&inp.method)||'GET';return of.apply(this,arguments).then(r=>{if(r&&r.status>=400)push('fetch',m+' '+u+' -> '+r.status);return r;},err=>{push('fetch',m+' '+u+' -> '+fmt(err));throw err;});};const OW=window.WebSocket;if(typeof OW==='function'){class HWS extends OW{constructor(u,p){super(...arguments);this.addEventListener('error',()=>push('websocket','WebSocket error: '+u));}}window.WebSocket=HWS;}})();
@@ -291,11 +330,12 @@ struct TaskDashboard: NSViewRepresentable {
     }
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading, bridge: bridge) }
     func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
+        let config = WKWebViewConfiguration(); config.websiteDataStore = Self.sharedMediaDataStore
         config.mediaTypesRequiringUserActionForPlayback = []
         if #available(macOS 12.3, *) { config.preferences.isElementFullscreenEnabled = true }
         config.setURLSchemeHandler(context.coordinator, forURLScheme: "hive-view")
         config.userContentController.add(context.coordinator, name: "hive")
+        config.userContentController.addUserScript(WKUserScript(source: Self.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .page))
         if bridge != nil {
             config.userContentController.add(context.coordinator, contentWorld: .page, name: "hiveDiag")
             config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "hivePoint")

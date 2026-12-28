@@ -9,9 +9,10 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
     let html, base, token: String
     nonisolated static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>"
     nonisolated static func rewriteHTML(_ html: String, base: String, token: String) -> String {
-        guard !base.isEmpty, let re = try? NSRegularExpression(pattern: #"(?i)\b(src|href|poster)\s*=\s*(["'])((?:/api/files/|/app/)[^"']*)\2"#) else { return html }
-        let out = NSMutableString(string: html)
-        for m in re.matches(in: html, range: NSRange(location: 0, length: out.length)).reversed() {
+        let normalized = TaskDashboard.normalizeMediaHTML(html)
+        guard !base.isEmpty, let re = try? NSRegularExpression(pattern: #"(?i)\b(src|href|poster)\s*=\s*(["'])((?:/api/files/|/app/)[^"']*)\2"#) else { return normalized }
+        let out = NSMutableString(string: normalized)
+        for m in re.matches(in: normalized, range: NSRange(location: 0, length: out.length)).reversed() {
             let attr = out.substring(with: m.range(at: 1)), q = out.substring(with: m.range(at: 2)), raw = out.substring(with: m.range(at: 3)).replacingOccurrences(of: "&amp;", with: "&")
             guard let url = IdeStore.serverFileURL(for: raw, base: base, token: raw.range(of: #"(?:\?|&)key="#, options: .regularExpression) != nil ? "" : token) else { continue }
             out.replaceCharacters(in: m.range, with: "\(attr)=\(q)\(url.absoluteString.replacingOccurrences(of: "&", with: "&amp;"))\(q)")
@@ -20,7 +21,7 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
     }
     func makeCoordinator() -> NavBlock { NavBlock() }
     func makeNSView(context: Context) -> WKWebView {
-        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = .nonPersistent(); cfg.defaultWebpagePreferences.allowsContentJavaScript = false; cfg.preferences.isElementFullscreenEnabled = true
+        let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = TaskDashboard.sharedMediaDataStore; cfg.mediaTypesRequiringUserActionForPlayback = []; cfg.defaultWebpagePreferences.allowsContentJavaScript = false; cfg.preferences.isElementFullscreenEnabled = true
         let wv = WKWebView(frame: .zero, configuration: cfg); wv.navigationDelegate = context.coordinator; wv.uiDelegate = context.coordinator; wv.setValue(false, forKey: "drawsBackground")
         if #available(macOS 12, *) { wv.underPageBackgroundColor = NSColor(Ink.bg) }
         return wv

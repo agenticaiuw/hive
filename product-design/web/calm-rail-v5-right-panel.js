@@ -420,9 +420,9 @@ function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [
       } else if (data.kind === 'image' && data.raw_url) {
         body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
       } else if (data.kind === 'video' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="metadata" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
+        body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
       } else if (data.kind === 'audio' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="metadata" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
+        body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
       } else if (data.kind === 'pdf') {
         body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
       } else if (data.kind === 'html') {
