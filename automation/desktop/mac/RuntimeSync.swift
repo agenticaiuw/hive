@@ -41,15 +41,16 @@ extension IdeStore {
     }
 
     enum MacUpdatePhase: Equatable { case upToDate, available, readyToRestart }
+    enum InstallSourceChoice: Equatable { case buildLocal, stageLocalApp, downloadRemote(String), none }
     nonisolated static var pendingUpdateBundlePath: String { NSHomeDirectory() + "/.config/hive/pending-update/Hive.app" }
     nonisolated static let latestReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
     nonisolated static let latestReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
     nonisolated static let remoteCheckInterval: TimeInterval = 120, localCheckoutCheckInterval: TimeInterval = 30
     static var remoteReleaseSha: String? = nil, localCheckoutSha: String? = nil, localCheckoutDirtyMacSwift = false, localCheckoutDirtyMacSwiftDate: Date? = nil, localCheckoutIsAncestor = false
-    private static var remoteReleaseIsAncestor = false, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false, lastLocalCheckoutCheck: Date = .distantPast, localCheckoutCheckInFlight = false
+    private static var remoteReleaseIsAncestor = false, remoteAncestorTargetSha: String? = nil, localCheckoutAncestorTargetSha: String? = nil, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false, lastLocalCheckoutCheck: Date = .distantPast, localCheckoutCheckInFlight = false
 
     nonisolated static func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool) -> MacUpdatePhase {
-        staleOnDisk ? .readyToRestart : (newerSourceAvailable ? .available : (stagedPending ? .readyToRestart : .upToDate))
+        newerSourceAvailable ? .available : ((staleOnDisk || stagedPending) ? .readyToRestart : .upToDate)
     }
 
     nonisolated static func validGitSha(_ raw: String?) -> String? {
@@ -67,6 +68,11 @@ extension IdeStore {
         validGitSha(NSDictionary(contentsOfFile: (bundlePath as NSString).appendingPathComponent("Contents/Info.plist"))?["HiveGitSha"] as? String)
     }
 
+    nonisolated static func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool) -> String? {
+        if stagedPending { return validGitSha(pendingSha) ?? (staleOnDisk ? validGitSha(diskSha) : nil) ?? validGitSha(runningSha) }
+        return staleOnDisk ? (validGitSha(diskSha) ?? validGitSha(runningSha)) : validGitSha(runningSha)
+    }
+
     nonisolated static func isNotarizedAndStapled(at path: String) -> Bool {
         let spctlOk = (try? spawnTool("/usr/sbin/spctl", ["-a", "-t", "exec", "-vv", path], wait: true)) == 0
         return spctlOk && ((try? spawnTool("/usr/bin/xcrun", ["stapler", "validate", path], wait: true)) == 0)
@@ -77,62 +83,122 @@ extension IdeStore {
         if (((try? FileManager.default.attributesOfItem(atPath: exe)[.modificationDate]) as? Date) ?? .distantPast) < minDate { try? FileManager.default.setAttributes([.modificationDate: minDate], ofItemAtPath: exe) }
     }
 
-    nonisolated static func isLocalCheckoutNewer(runningSha: String?, checkoutSha: String?, pendingSha: String?, stagedPending: Bool, dirtyMacSwift: Bool, dirtyDate: Date?, baselineDate: Date, hasBuildScript: Bool, checkoutIsAncestor: Bool = false) -> Bool {
+    nonisolated private static func isCandidateNewer(_ candidate: String?, runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool, isAncestor: Bool) -> Bool {
+        guard let cand = validGitSha(candidate), !isAncestor,
+              let base = effectiveReadySha(runningSha: runningSha, diskSha: diskSha, pendingSha: pendingSha, staleOnDisk: staleOnDisk, stagedPending: stagedPending) ?? validGitSha(runningSha),
+              !sameGitSha(base, cand) else { return false }
+        return !sameGitSha(runningSha, cand)
+    }
+
+    nonisolated static func isLocalCheckoutNewer(runningSha: String?, checkoutSha: String?, pendingSha: String?, stagedPending: Bool, dirtyMacSwift: Bool, dirtyDate: Date?, baselineDate: Date, hasBuildScript: Bool, checkoutIsAncestor: Bool = false, diskSha: String? = nil, staleOnDisk: Bool = false) -> Bool {
         guard hasBuildScript else { return false }
         if dirtyMacSwift, let d = dirtyDate, d.timeIntervalSince(baselineDate) > 5 { return true }
-        guard let run = validGitSha(runningSha), let head = validGitSha(checkoutSha), !sameGitSha(run, head), !checkoutIsAncestor else { return false }
-        return !(stagedPending && (validGitSha(pendingSha).map { sameGitSha($0, head) } ?? false))
+        return isCandidateNewer(checkoutSha, runningSha: runningSha, diskSha: diskSha, pendingSha: pendingSha, staleOnDisk: staleOnDisk, stagedPending: stagedPending, isAncestor: checkoutIsAncestor)
     }
 
-    nonisolated static func isRemoteReleaseNewer(runningSha: String?, remoteSha: String?, pendingSha: String?, stagedPending: Bool, staleOnDisk: Bool, newerLocalSource: Bool, remoteAlreadyAncestor: Bool = false) -> Bool {
-        guard !staleOnDisk, !stagedPending, !newerLocalSource, let run = validGitSha(runningSha), let rem = validGitSha(remoteSha),
-              !sameGitSha(run, rem), !remoteAlreadyAncestor else { return false }
-        return !(validGitSha(pendingSha).map { sameGitSha($0, rem) } ?? false)
+    nonisolated static func isRemoteReleaseNewer(runningSha: String?, remoteSha: String?, pendingSha: String?, stagedPending: Bool, staleOnDisk: Bool, newerLocalSource: Bool, remoteAlreadyAncestor: Bool = false, diskSha: String? = nil) -> Bool {
+        isCandidateNewer(remoteSha, runningSha: runningSha, diskSha: diskSha, pendingSha: pendingSha, staleOnDisk: staleOnDisk, stagedPending: stagedPending, isAncestor: remoteAlreadyAncestor)
     }
 
-    private func evaluateLocalAndCachedUpdate() -> (runDate: Date, runSha: String?, stale: Bool, stagedPending: Bool, newerLocalSource: Bool, localCheckoutNewer: Bool, remoteAvailable: Bool) {
+    nonisolated static func selectNewestInstallSource(
+        effectiveReadySha: String?, baselineDate: Date, remoteSha: String?, remAncReady: Bool,
+        checkoutSha: String?, headAncReady: Bool, remAncHead: Bool, headAncRem: Bool,
+        dirtyDate: Date?, hasBuildScript: Bool, localAppSha: String?, localAppDate: Date?,
+        remAncApp: Bool, headAncApp: Bool
+    ) -> InstallSourceChoice {
+        let rem = validGitSha(remoteSha), head = validGitSha(checkoutSha), appSha = validGitSha(localAppSha), ready = validGitSha(effectiveReadySha)
+        let appNewer = localAppDate.map { $0.timeIntervalSince(baselineDate) > 5 } ?? false
+        let dirtyNewer = dirtyDate.map { $0.timeIntervalSince(baselineDate) > 5 && $0.timeIntervalSince(localAppDate ?? .distantPast) > 5 } ?? false
+        if dirtyNewer && hasBuildScript { return .buildLocal }
+        let remNewer = rem.map { !remAncReady && !sameGitSha(ready, $0) } ?? false
+        let headNewer = head.map { !headAncReady && !sameGitSha(ready, $0) } ?? false
+        let headAhead = head.map { h in rem.map { !sameGitSha(h, $0) && !headAncRem && remAncHead } ?? headNewer } ?? false
+        if headAhead && headNewer, let head {
+            if appSha != nil && (sameGitSha(appSha, head) || headAncApp) && !dirtyNewer { return .stageLocalApp }
+            if hasBuildScript { return .buildLocal }
+        }
+        if let rem, remNewer { return (appSha != nil && (sameGitSha(appSha, rem) || remAncApp) && !dirtyNewer) ? .stageLocalApp : .downloadRemote(rem) }
+        if appNewer && ((dirtyDate.map { (localAppDate?.timeIntervalSince($0) ?? -.greatestFiniteMagnitude) >= -5 } ?? false) || !sameGitSha(ready, appSha)) { return .stageLocalApp }
+        return .none
+    }
+
+    nonisolated private static func cacheBustedURL(_ base: URL, key: String, value: String) -> URL {
+        var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: key, value: value)]
+        return comps?.url ?? base
+    }
+
+    nonisolated private static func fetchLatestRemoteReleaseSha(timeout: TimeInterval = 8) async -> String? {
+        let req = URLRequest(url: cacheBustedURL(latestReleaseVersionURL, key: "ts", value: "\(Int(Date().timeIntervalSince1970))"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return validGitSha(String(data: data, encoding: .utf8))
+    }
+
+    nonisolated private static func gitIsAncestor(repoDir: String, ancestor: String, descendant: String) -> Bool {
+        guard let a = validGitSha(ancestor), let d = validGitSha(descendant) else { return false }
+        if sameGitSha(a, d) { return true }
+        return (try? spawnTool("/usr/bin/git", ["-C", repoDir, "merge-base", "--is-ancestor", a, d], wait: true)) == 0
+    }
+
+    nonisolated private static func inspectLocalCheckout(repoDir: String) -> (headSha: String?, dirty: Bool, dirtyDate: Date?) {
+        guard FileManager.default.fileExists(atPath: repoDir + "/.git") else { return (nil, false, nil) }
+        let headRes = runSync("/usr/bin/git", ["-C", repoDir, "rev-parse", "--short=12", "HEAD"], cwd: repoDir, pathEnv: "")
+        let headSha = headRes.0 ? validGitSha(headRes.1) : nil
+        let dirtyRes = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "automation/browser", "automation/desktop/package.sh"], cwd: repoDir, pathEnv: "")
+        let dirtyDates = dirtyRes.0 ? dirtyRes.1.split(whereSeparator: \.isNewline).compactMap { line -> Date? in
+            guard line.count > 3 else { return nil }
+            let rel = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces).components(separatedBy: " -> ").last ?? ""
+            return (try? FileManager.default.attributesOfItem(atPath: (repoDir as NSString).appendingPathComponent(rel))[.modificationDate]) as? Date
+        } : []
+        return (headSha, !dirtyDates.isEmpty, dirtyDates.max())
+    }
+
+    private func evaluateLocalAndCachedUpdate() -> (runDate: Date, diskDate: Date?, pendingDate: Date?, runSha: String?, effectiveReadySha: String?, baselineDate: Date, stale: Bool, stagedPending: Bool, newerLocalSource: Bool, localCheckoutNewer: Bool, remoteAvailable: Bool, remoteSha: String?) {
         let fm = FileManager.default, exeDate: (String) -> Date? = { (try? fm.attributesOfItem(atPath: $0)[.modificationDate]) as? Date }
-        let runDate = exeDate(Bundle.main.executableURL?.path ?? "/Applications/Hive.app/Contents/MacOS/HiveIDE") ?? .distantPast
-        let pendingDate = exeDate(Self.pendingUpdateBundlePath + "/Contents/MacOS/HiveIDE"), sourceDate = exeDate(NSHomeDirectory() + "/hive/target/Hive.app/Contents/MacOS/HiveIDE")
-        let runSha = Self.validGitSha(Bundle.main.object(forInfoDictionaryKey: "HiveGitSha") as? String), pendingSha = Self.bundleGitSha(at: Self.pendingUpdateBundlePath)
-        let stale = VoiceEngine.isExecutableStaleOnDisk(), stagedPending = pendingDate.map { $0.timeIntervalSince(runDate) > 5 } ?? false
-        let baselineDate = stagedPending ? max(runDate, pendingDate ?? runDate) : runDate
-        let newerLocalSource = sourceDate.map { $0.timeIntervalSince(baselineDate) > 5 } ?? false
+        let diskPath = "/Applications/Hive.app", sourcePath = NSHomeDirectory() + "/hive/target/Hive.app"
+        let runDate = exeDate(Bundle.main.executableURL?.path ?? diskPath + "/Contents/MacOS/HiveIDE") ?? .distantPast
+        let diskDate = exeDate(diskPath + "/Contents/MacOS/HiveIDE"), diskSha = Self.bundleGitSha(at: diskPath)
+        let pendingDate = exeDate(Self.pendingUpdateBundlePath + "/Contents/MacOS/HiveIDE"), sourceDate = exeDate(sourcePath + "/Contents/MacOS/HiveIDE")
+        let runSha = Self.validGitSha(Bundle.main.object(forInfoDictionaryKey: "HiveGitSha") as? String), pendingSha = Self.bundleGitSha(at: Self.pendingUpdateBundlePath), sourceSha = Self.bundleGitSha(at: sourcePath)
+        let stale = VoiceEngine.isExecutableStaleOnDisk()
+        let stagedPending = pendingDate.map { pd in pd.timeIntervalSince(runDate) > 5 && (!stale || pd.timeIntervalSince(diskDate ?? .distantPast) > -5) } ?? false
+        let readySha = Self.effectiveReadySha(runningSha: runSha, diskSha: diskSha, pendingSha: pendingSha, staleOnDisk: stale, stagedPending: stagedPending)
+        let baselineDate = max(runDate, stagedPending ? (pendingDate ?? .distantPast) : .distantPast, stale ? (diskDate ?? .distantPast) : .distantPast)
         let hasPkg = fm.fileExists(atPath: NSHomeDirectory() + "/hive/automation/desktop/package.sh"), checkoutSha = Self.localCheckoutSha
         let dirtySinceBaseline = Self.localCheckoutDirtyMacSwift && (Self.localCheckoutDirtyMacSwiftDate.map { $0.timeIntervalSince(baselineDate) > 5 } ?? false)
-        let localCheckoutNewer = !stale && !newerLocalSource && Self.isLocalCheckoutNewer(runningSha: runSha, checkoutSha: checkoutSha, pendingSha: pendingSha, stagedPending: stagedPending, dirtyMacSwift: Self.localCheckoutDirtyMacSwift, dirtyDate: Self.localCheckoutDirtyMacSwiftDate, baselineDate: baselineDate, hasBuildScript: hasPkg, checkoutIsAncestor: Self.localCheckoutIsAncestor)
+        let newerLocalSource = sourceDate.map { $0.timeIntervalSince(baselineDate) > 5 && (!Self.sameGitSha(sourceSha, readySha) || dirtySinceBaseline) } ?? false
+        let checkoutAncestor = Self.localCheckoutIsAncestor && Self.sameGitSha(Self.localCheckoutAncestorTargetSha, readySha)
+        let remoteAncestor = Self.remoteReleaseIsAncestor && Self.sameGitSha(Self.remoteAncestorTargetSha, readySha)
+        let localCheckoutNewer = Self.isLocalCheckoutNewer(runningSha: runSha, checkoutSha: checkoutSha, pendingSha: pendingSha, stagedPending: stagedPending, dirtyMacSwift: Self.localCheckoutDirtyMacSwift, dirtyDate: Self.localCheckoutDirtyMacSwiftDate, baselineDate: baselineDate, hasBuildScript: hasPkg, checkoutIsAncestor: checkoutAncestor, diskSha: diskSha, staleOnDisk: stale)
         let remoteSha = Self.remoteReleaseSha
-        let remoteAvailable = Self.isRemoteReleaseNewer(runningSha: runSha, remoteSha: remoteSha, pendingSha: pendingSha, stagedPending: stagedPending, staleOnDisk: stale, newerLocalSource: newerLocalSource, remoteAlreadyAncestor: Self.remoteReleaseIsAncestor)
+        let remoteAvailable = Self.isRemoteReleaseNewer(runningSha: runSha, remoteSha: remoteSha, pendingSha: pendingSha, stagedPending: stagedPending, staleOnDisk: stale, newerLocalSource: newerLocalSource, remoteAlreadyAncestor: remoteAncestor, diskSha: diskSha)
         let phase = Self.macUpdatePhase(staleOnDisk: stale, stagedPending: stagedPending, newerSourceAvailable: newerLocalSource || localCheckoutNewer || remoteAvailable)
+        let oldAvailable = macUpdateAvailable, oldRestart = macUpdateNeedsRestart, oldStaged = macUpdateStaged
         macUpdateAvailable = phase == .available; macUpdateStaged = stagedPending && phase == .readyToRestart; macUpdateNeedsRestart = phase == .readyToRestart
-        if phase == .readyToRestart { macUpdateDetail = stale ? "Update installed on disk — restart Hive when ready" : "Installed — restart Hive when ready (or applies on next quit)" }
+        if phase == .readyToRestart { macUpdateDetail = stale && !stagedPending ? "Update installed on disk — restart Hive when ready" : "Installed — restart Hive when ready (or applies on next quit)" }
+        else if dirtySinceBaseline { macUpdateDetail = "Local Mac/Safari changes ready — builds, notarizes, and stages locally" }
+        else if remoteAvailable, let sha = remoteSha, (!localCheckoutNewer || Self.sameGitSha(sha, checkoutSha)) { macUpdateDetail = "New GitHub release (\(sha.prefix(7))) — installs without restarting" }
+        else if localCheckoutNewer { macUpdateDetail = checkoutSha.map { "Local checkout (\($0.prefix(7))) is newer — builds, notarizes, and stages locally" } ?? "Local checkout has updates — builds, notarizes, and stages locally" }
         else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; macUpdateDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
-        else if remoteAvailable, let sha = remoteSha, !dirtySinceBaseline { macUpdateDetail = "New GitHub release (\(sha.prefix(7))) — installs without restarting" }
-        else if localCheckoutNewer { macUpdateDetail = dirtySinceBaseline ? "Local Mac/Safari changes ready — builds, notarizes, and stages locally" : (checkoutSha.map { "Local checkout (\($0.prefix(7))) is newer — builds, notarizes, and stages locally" } ?? "Local checkout has updates — builds, notarizes, and stages locally") }
         else { macUpdateDetail = "Up to date" }
-        return (runDate, runSha, stale, stagedPending, newerLocalSource, localCheckoutNewer, remoteAvailable)
+        if oldAvailable != macUpdateAvailable || oldRestart != macUpdateNeedsRestart || oldStaged != macUpdateStaged { NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
+        return (runDate, diskDate, pendingDate, runSha, readySha, baselineDate, stale, stagedPending, newerLocalSource, localCheckoutNewer, remoteAvailable, remoteSha)
     }
 
-    private func refreshLocalCheckoutStatusIfDue(runningSha: String?, force: Bool = false) {
+    private func refreshLocalCheckoutStatusIfDue(targetSha: String?, force: Bool = false) {
         let repoDir = NSHomeDirectory() + "/hive", now = Date()
+        let targetChanged = Self.localCheckoutSha != nil && !Self.sameGitSha(Self.localCheckoutAncestorTargetSha, targetSha)
         guard FileManager.default.fileExists(atPath: repoDir + "/.git"), !Self.localCheckoutCheckInFlight,
-              force || now.timeIntervalSince(Self.lastLocalCheckoutCheck) >= Self.localCheckoutCheckInterval else { return }
+              force || targetChanged || now.timeIntervalSince(Self.lastLocalCheckoutCheck) >= Self.localCheckoutCheckInterval else { return }
         Self.lastLocalCheckoutCheck = now; Self.localCheckoutCheckInFlight = true
         Task.detached(priority: .utility) {
-            let headRes = Self.runSync("/usr/bin/git", ["-C", repoDir, "rev-parse", "--short=12", "HEAD"], cwd: repoDir, pathEnv: "")
-            let headSha = headRes.0 ? Self.validGitSha(headRes.1) : nil
-            let isAncestor = headSha != nil && runningSha != nil && !Self.sameGitSha(headSha, runningSha)
-                && Self.runSync("/usr/bin/git", ["-C", repoDir, "merge-base", "--is-ancestor", headSha!, runningSha!], cwd: repoDir, pathEnv: "").0
-            let dirtyRes = Self.runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--", "automation/desktop/mac/*.swift", "automation/browser", "automation/desktop/package.sh"], cwd: repoDir, pathEnv: "")
-            let dirtyDates = dirtyRes.0 ? dirtyRes.1.split(whereSeparator: \.isNewline).compactMap { line -> Date? in
-                guard line.count > 3 else { return nil }
-                let rel = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces).components(separatedBy: " -> ").last ?? ""
-                return (try? FileManager.default.attributesOfItem(atPath: (repoDir as NSString).appendingPathComponent(rel))[.modificationDate]) as? Date
-            } : []
+            let info = Self.inspectLocalCheckout(repoDir: repoDir)
+            let isAncestor = info.headSha != nil && targetSha != nil && !Self.sameGitSha(info.headSha, targetSha)
+                && Self.gitIsAncestor(repoDir: repoDir, ancestor: info.headSha!, descendant: targetSha!)
             await MainActor.run { [weak self] in
                 Self.localCheckoutCheckInFlight = false; Self.lastLocalCheckoutCheck = Date()
-                Self.localCheckoutSha = headSha; Self.localCheckoutIsAncestor = isAncestor
-                Self.localCheckoutDirtyMacSwift = !dirtyDates.isEmpty; Self.localCheckoutDirtyMacSwiftDate = dirtyDates.max()
+                Self.localCheckoutSha = info.headSha; Self.localCheckoutIsAncestor = isAncestor; Self.localCheckoutAncestorTargetSha = targetSha
+                Self.localCheckoutDirtyMacSwift = info.dirty; Self.localCheckoutDirtyMacSwiftDate = info.dirtyDate
                 _ = self?.evaluateLocalAndCachedUpdate()
             }
         }
@@ -140,23 +206,22 @@ extension IdeStore {
 
     func refreshMacUpdateAvailability(announce: Bool = false) {
         let local = evaluateLocalAndCachedUpdate()
-        refreshLocalCheckoutStatusIfDue(runningSha: local.runSha, force: announce)
-        if local.stale || local.stagedPending || local.newerLocalSource { if announce { flash(macUpdateDetail) }; return }
-        let now = Date(), due = local.runSha != nil && !Self.remoteCheckInFlight && now.timeIntervalSince(Self.lastRemoteReleaseCheck) >= Self.remoteCheckInterval
+        let targetSha = local.effectiveReadySha ?? local.runSha
+        refreshLocalCheckoutStatusIfDue(targetSha: targetSha, force: announce)
+        let now = Date()
+        let targetChanged = local.remoteSha != nil && !Self.sameGitSha(Self.remoteAncestorTargetSha, targetSha)
+        let due = targetSha != nil && !Self.remoteCheckInFlight && (targetChanged || now.timeIntervalSince(Self.lastRemoteReleaseCheck) >= Self.remoteCheckInterval)
         guard announce || due else { return }
         if announce { flash("Checking GitHub Releases…") }
         Self.lastRemoteReleaseCheck = now; Self.remoteCheckInFlight = true
-        let runSha = local.runSha
         Task.detached(priority: .utility) {
-            let req = URLRequest(url: Self.latestReleaseVersionURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-            let fetchedSha: String?
-            if let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200 { fetchedSha = Self.validGitSha(String(data: data, encoding: .utf8)) } else { fetchedSha = nil }
+            let fetchedSha = await Self.fetchLatestRemoteReleaseSha()
             let repoDir = NSHomeDirectory() + "/hive"
-            let isAncestor = (fetchedSha != nil && runSha != nil && FileManager.default.fileExists(atPath: repoDir + "/.git"))
-                && ((try? Self.spawnTool("/usr/bin/git", ["-C", repoDir, "merge-base", "--is-ancestor", fetchedSha!, runSha!], wait: true)) == 0)
+            let isAncestor = (fetchedSha != nil && targetSha != nil && FileManager.default.fileExists(atPath: repoDir + "/.git"))
+                && Self.gitIsAncestor(repoDir: repoDir, ancestor: fetchedSha!, descendant: targetSha!)
             await MainActor.run { [weak self] in
                 Self.remoteCheckInFlight = false; Self.lastRemoteReleaseCheck = Date()
-                if let rem = fetchedSha { Self.remoteReleaseSha = rem; Self.remoteReleaseIsAncestor = isAncestor }
+                if let rem = fetchedSha { Self.remoteReleaseSha = rem; Self.remoteReleaseIsAncestor = isAncestor; Self.remoteAncestorTargetSha = targetSha }
                 guard let self else { return }
                 _ = self.evaluateLocalAndCachedUpdate()
                 if announce { self.flash(fetchedSha == nil && !self.macUpdateAvailable && !self.macUpdateNeedsRestart ? "Couldn’t reach GitHub Releases" : self.macUpdateDetail) }
@@ -201,58 +266,67 @@ extension IdeStore {
         return "sleep 0.6; for _ in $(seq 1 60); do pgrep -x HiveIDE >/dev/null || break; sleep 0.1; done; pgrep -x HiveIDE >/dev/null && exit 3; \(trustCheck); staged=\"/Applications/.Hive.app.staging.$$\"; old=\"/Applications/.Hive.app.old.$$\"; rm -rf \"$staged\" \"$old\"; /usr/bin/ditto --noqtn \"$1\" \"$staged\" || exit 1; ([ ! -d /Applications/Hive.app ] || mv /Applications/Hive.app \"$old\") && mv \"$staged\" /Applications/Hive.app || { [ -d \"$old\" ] && [ ! -d /Applications/Hive.app ] && mv \"$old\" /Applications/Hive.app; rm -rf \"$staged\"; exit 1; }; \"\(lsreg)\" -u /Applications/Hive.app.new >/dev/null 2>&1 || true; \"\(lsreg)\" -u \"$1\" >/dev/null 2>&1 || true; rm -rf \"$old\" /Applications/Hive.app.new /Applications/.Hive.app.* \"$HOME/.config/hive/pending-update\"; \"\(lsreg)\" -f /Applications/Hive.app >/dev/null 2>&1 || true; \(pruneSafari); \(regSafari); \(reopenCmd)launchctl kickstart -k \"gui/$(id -u)/app.hive.daemon\" >/dev/null 2>&1 || true"
     }
 
-    /// Runs `automation/desktop/package.sh mac-fast` in background to build, notarize, staple, and stage a local update.
-    func buildLocalFastMacUpdate() {
-        let home = NSHomeDirectory(), pkg = home + "/hive/automation/desktop/package.sh", pending = Self.pendingUpdateBundlePath
-        guard !macUpdateInstalling else { return }
-        guard FileManager.default.fileExists(atPath: pkg) else { flash("Missing local build script at ~/hive/automation/desktop/package.sh"); return }
-        flushAllDraftsSynchronously(); macUpdateInstalling = true
-        flash("Building and notarizing local Hive update in background (Hive will stay open)…")
-        let runDate = (try? FileManager.default.attributesOfItem(atPath: Bundle.main.executableURL?.path ?? "/Applications/Hive.app/Contents/MacOS/HiveIDE")[.modificationDate]) as? Date
-        let minDate = max(Date(), (runDate ?? .distantPast).addingTimeInterval(10))
-        Task.detached(priority: .userInitiated) {
-            let buildPath = "\(home)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
-            let res = Self.runSync("/bin/sh", [pkg, "mac-fast"], cwd: home, pathEnv: buildPath)
-            let errMsg: String? = !res.0 ? "Local build failed: \((res.1.split(whereSeparator: \.isNewline).last.map(String.init) ?? "failed").prefix(120))" : (FileManager.default.fileExists(atPath: pending) ? (Self.isNotarizedAndStapled(at: pending) ? { Self.ensureMinExeDate(at: pending, minDate: minDate); return nil }() : "Local build failed notarization/stapler verification") : "Local build finished but no staged bundle was found")
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.macUpdateInstalling = false
-                if let errMsg { self.flash(errMsg); return }
-                self.refreshMacUpdateAvailability(); self.flash("Update ready — click Restart to Update whenever you’re ready")
-            }
-        }
+    nonisolated private static func runLocalFastBuild(home: String, pkg: String, pending: String, minDate: Date) -> String? {
+        let buildPath = "\(home)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
+        let res = runSync("/bin/sh", [pkg, "mac-fast"], cwd: home, pathEnv: buildPath)
+        guard res.0 else { return "Local build failed: \((res.1.split(whereSeparator: \.isNewline).last.map(String.init) ?? "failed").prefix(120))" }
+        guard FileManager.default.fileExists(atPath: pending) else { return "Local build finished but no staged bundle was found" }
+        guard isNotarizedAndStapled(at: pending) else { return "Local build failed notarization/stapler verification" }
+        ensureMinExeDate(at: pending, minDate: minDate)
+        return nil
     }
 
-    /// Install-only: verifies notarization and stapled ticket, preferring notarized GitHub releases when no notarized local build is ready.
-    func installMacApp() {
+    private func setUpdateInstalling(_ on: Bool) { macUpdateInstalling = on; NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
+
+    /// Runs `automation/desktop/package.sh mac-fast` in background to build, notarize, staple, and stage a local update.
+    func buildLocalFastMacUpdate() {
+        guard FileManager.default.fileExists(atPath: NSHomeDirectory() + "/hive/automation/desktop/package.sh") else { flash("Missing local build script at ~/hive/automation/desktop/package.sh"); return }
+        runMacInstall(forceLocalBuild: true)
+    }
+
+    /// Install-only: re-checks GitHub Releases and local checkout so clicking Install always stages the strictly newest notarized build.
+    func installMacApp() { runMacInstall(forceLocalBuild: false) }
+
+    private func runMacInstall(forceLocalBuild: Bool) {
         guard !macUpdateInstalling else { return }
         flushAllDraftsSynchronously()
         let state = evaluateLocalAndCachedUpdate()
-        let source = NSHomeDirectory() + "/hive/target/Hive.app", pending = Self.pendingUpdateBundlePath, minDate = max(Date(), state.runDate.addingTimeInterval(10))
-        let hasNewerLocal = FileManager.default.fileExists(atPath: source) && state.newerLocalSource
-        let hasRemote = state.remoteAvailable && Self.remoteReleaseSha != nil
-        if !hasNewerLocal && !hasRemote && state.localCheckoutNewer {
-            buildLocalFastMacUpdate()
-            return
-        }
-        guard hasNewerLocal || hasRemote else {
-            if let u = URL(string: "https://github.com/agenticaiuw/hive/releases/latest") { NSWorkspace.shared.open(u); flash("Opened latest Hive release") }
-            return
-        }
-        macUpdateInstalling = true
-        flash(hasNewerLocal ? "Installing update in background (Hive will stay open)…" : "Downloading Hive \(Self.remoteReleaseSha!.prefix(7)) in background (Hive will stay open)…")
+        let home = NSHomeDirectory(), repoDir = home + "/hive", pkg = repoDir + "/automation/desktop/package.sh"
+        let source = repoDir + "/target/Hive.app", pending = Self.pendingUpdateBundlePath
+        let minDate = max(Date(), state.baselineDate.addingTimeInterval(10)), readySha = state.effectiveReadySha ?? state.runSha
+        setUpdateInstalling(true); flash(forceLocalBuild ? "Building and notarizing local Hive update in background (Hive will stay open)…" : "Checking for newest Hive version…")
         Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default, hasGit = fm.fileExists(atPath: repoDir + "/.git"), hasPkg = fm.fileExists(atPath: pkg)
+            let choice: InstallSourceChoice
+            if forceLocalBuild {
+                choice = .buildLocal
+            } else {
+                async let freshRemoteTask = Self.fetchLatestRemoteReleaseSha(timeout: 12)
+                let localInfo = Self.inspectLocalCheckout(repoDir: repoDir), remoteSha = await freshRemoteTask
+                let appValid = fm.fileExists(atPath: source) && Self.isNotarizedAndStapled(at: source)
+                let appDate = appValid ? ((try? fm.attributesOfItem(atPath: source + "/Contents/MacOS/HiveIDE")[.modificationDate]) as? Date) : nil
+                let appSha = appValid ? Self.bundleGitSha(at: source) : nil
+                let anc: (String?, String?) -> Bool = { a, d in hasGit && a != nil && d != nil && Self.gitIsAncestor(repoDir: repoDir, ancestor: a!, descendant: d!) }
+                let remAncReady = anc(remoteSha, readySha), headAncReady = anc(localInfo.headSha, readySha)
+                choice = Self.selectNewestInstallSource(effectiveReadySha: readySha, baselineDate: state.baselineDate, remoteSha: remoteSha, remAncReady: remAncReady, checkoutSha: localInfo.headSha, headAncReady: headAncReady, remAncHead: anc(remoteSha, localInfo.headSha), headAncRem: anc(localInfo.headSha, remoteSha), dirtyDate: localInfo.dirty ? localInfo.dirtyDate : nil, hasBuildScript: hasPkg, localAppSha: appSha, localAppDate: appDate, remAncApp: anc(remoteSha, appSha), headAncApp: anc(localInfo.headSha, appSha))
+                await MainActor.run { [weak self] in
+                    if let rem = remoteSha { Self.remoteReleaseSha = rem; Self.remoteReleaseIsAncestor = remAncReady; Self.remoteAncestorTargetSha = readySha; Self.lastRemoteReleaseCheck = Date() }
+                    Self.localCheckoutSha = localInfo.headSha; Self.localCheckoutIsAncestor = headAncReady; Self.localCheckoutAncestorTargetSha = readySha
+                    Self.localCheckoutDirtyMacSwift = localInfo.dirty; Self.localCheckoutDirtyMacSwiftDate = localInfo.dirtyDate; Self.lastLocalCheckoutCheck = Date()
+                    let msg: String? = switch choice { case .buildLocal: "Building and notarizing newest local Hive update (Hive will stay open)…"; case .stageLocalApp: "Installing newest local Hive build in background (Hive will stay open)…"; case .downloadRemote(let r): "Downloading Hive \(r.prefix(7)) in background (Hive will stay open)…"; case .none: nil }
+                    if let msg { self?.flash(msg) }
+                }
+            }
             let errMsg: String?
-            let useLocal = hasNewerLocal && Self.isNotarizedAndStapled(at: source)
-            if useLocal {
-                errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first")
-            } else if hasRemote {
-                let fm = FileManager.default, dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)"
-                let zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
+            switch choice {
+            case .buildLocal: errMsg = Self.runLocalFastBuild(home: home, pkg: pkg, pending: pending, minDate: minDate)
+            case .stageLocalApp: errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first")
+            case .downloadRemote(let rem):
+                let dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
                 defer { try? fm.removeItem(atPath: dlDir) }
                 do {
                     try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
-                    let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: Self.latestReleaseZipURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
+                    let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: Self.cacheBustedURL(Self.latestReleaseZipURL, key: "v", value: rem), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release from GitHub"]) }
                     try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
                     guard try Self.spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
@@ -260,14 +334,21 @@ extension IdeStore {
                     guard fm.fileExists(atPath: unpackedApp) else { throw NSError(domain: "HiveUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded archive missing Hive.app"]) }
                     errMsg = Self.stageNotarizedApp(from: unpackedApp, to: pending, minExeDate: minDate, unnotarizedError: "Downloaded build failed notarization/stapler verification")
                 } catch { errMsg = error.localizedDescription }
-            } else {
-                errMsg = "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first"
+            case .none: errMsg = nil
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.macUpdateInstalling = false
+                self.setUpdateInstalling(false)
+                if choice == .buildLocal { Self.lastRemoteReleaseCheck = .distantPast; Self.lastLocalCheckoutCheck = .distantPast }
+                if choice == .none {
+                    _ = self.evaluateLocalAndCachedUpdate()
+                    if self.macUpdateNeedsRestart { self.flash("Already staged the newest version — click Restart to Update whenever you’re ready") }
+                    else if let u = URL(string: "https://github.com/agenticaiuw/hive/releases/latest") { NSWorkspace.shared.open(u); self.flash("Opened latest Hive release") }
+                    return
+                }
                 if let errMsg { self.flash(errMsg); return }
-                self.refreshMacUpdateAvailability(); self.flash("Update installed — click Restart Hive whenever you’re ready")
+                self.refreshMacUpdateAvailability()
+                self.flash(self.macUpdateAvailable ? "A newer version appeared — click Install Update again" : "Update installed — click Restart Hive whenever you’re ready")
             }
         }
     }

@@ -74,22 +74,9 @@ enum CalmRailAgentTab: Equatable {
             let lastOutcomeAt = list.reduce(Int64(0)) { max($0, $1.effectiveOutcomeAt) }
             let createdAt = list.compactMap { $0.at > 0 ? $0.at : nil }.min() ?? 0
             agents.append(CalmRailAgentSession(
-                id: k,
-                title: stableSessionTitle(for: list, fallback: rep),
-                harness: rep.harness,
-                projectSlug: slug,
-                representative: rep,
-                tasks: list,
-                waitingCount: w,
-                workingCount: wk,
-                activeCount: act,
-                doneCount: dn,
-                unreadDoneCount: unrd,
-                hasError: err,
-                hasView: view,
-                latestUpdated: latest,
-                lastOutcomeAt: lastOutcomeAt,
-                createdAt: createdAt
+                id: k, title: stableSessionTitle(for: list, fallback: rep), harness: rep.harness, projectSlug: slug,
+                representative: rep, tasks: list, waitingCount: w, workingCount: wk, activeCount: act, doneCount: dn,
+                unreadDoneCount: unrd, hasError: err, hasView: view, latestUpdated: latest, lastOutcomeAt: lastOutcomeAt, createdAt: createdAt
             ))
         }
         agents.sort {
@@ -319,6 +306,40 @@ struct CalmRailV5RootView: View {
         }
     }
 
+    func navigateToAgent(taskId tid: Int) {
+        guard tid > 0 else { return }
+        closeTaskOverlay(restoreSession: false)
+        let t = s.allTasks.first(where: { $0.id == tid }) ?? (s.loadedTask?.id == tid ? s.loadedTask : nil)
+        let matchedSub = s.subagents.first(where: { $0.taskId == tid })
+        if let t {
+            let sl = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects)
+            if t.isSubagentTask || t.parentTaskId > 0 || matchedSub != nil || CalmRailModel.isSecondaryProjectSubagent(t, projects: s.projects) {
+                let subId = matchedSub?.id ?? "\(tid)"
+                let parent = t.parentTaskId > 0 ? s.allTasks.first(where: { $0.id == t.parentTaskId }) : nil
+                let pSlug = CalmRailModel.canonicalProjectSlug((parent ?? t).project, projects: s.projects)
+                if CalmRailModel.isNamedProject(pSlug) {
+                    let lead = CalmRailModel.buildProjectLead(slug: pSlug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
+                    let pTid = parent?.id ?? lead.leadAgent?.representative.id ?? tid
+                    s.pendingInspectSubagentId = subId; route = .project(pSlug); agentTab = .tasks
+                    s.open(task: pTid); s.activeOutcomeTaskId = nil; s.sessionTab = .tasks
+                    s.rightPanelOpen = true; s.rightPanelTab = .subagents
+                    let hit = matchedSub ?? (lead.secondarySubagents + s.subagents).first(where: { $0.taskId == tid || $0.id == subId || $0.id == "task:\(tid)" || $0.id == "task-\(tid)" })
+                    if let hit { s.pendingInspectSubagentId = nil; s.openSubagentHistory(hit, parentTaskId: pTid) } else { s.refreshChat() }
+                } else if let parent {
+                    s.pendingInspectSubagentId = subId
+                    openAgent(sessionKey: parent.groupKey, focusTaskId: parent.id, tab: .tasks, inspectSub: matchedSub)
+                    s.rightPanelOpen = true; s.rightPanelTab = .subagents
+                    if matchedSub == nil, let hit = s.subagents.first(where: { $0.taskId == tid || $0.id == subId || $0.id == "task:\(tid)" || $0.id == "task-\(tid)" }) { s.pendingInspectSubagentId = nil; s.openSubagentHistory(hit, parentTaskId: parent.id) }
+                } else { openAgent(sessionKey: t.groupKey, focusTaskId: t.id, tab: .tasks) }
+                return
+            }
+            if CalmRailModel.isNamedProject(sl) { openProject(sl); return }
+            openAgent(sessionKey: t.groupKey, focusTaskId: t.id, tab: .tasks); return
+        }
+        if let matchedSub { s.rightPanelOpen = true; s.rightPanelTab = .subagents; s.openSubagentHistory(matchedSub, parentTaskId: s.selectedChat ?? tid); return }
+        openAgent(sessionKey: "t:\(tid)", focusTaskId: tid, tab: .tasks)
+    }
+
     func openAgent(sessionKey: String, focusTaskId: Int, tab: CalmRailAgentTab = .tasks, inspectSub: SubagentItem? = nil) {
         closeTaskOverlay(restoreSession: false)
         route = .agent(sessionKey, focusTaskId)
@@ -344,20 +365,11 @@ struct CalmRailV5RootView: View {
         if let prevId = overlayTaskId, prevId != id {
             overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
             if markedReadVisitTaskId == prevId { markedReadVisitTaskId = nil }
-            if let prev = s.allTasks.first(where: { $0.id == prevId }), IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) {
-                s.markPanelTaskReadImmediately(prevId)
-            }
+            if let prev = s.allTasks.first(where: { $0.id == prevId }), IdeStore.shouldAutoMarkReadOnLeave(prev, keptUnread: keepUnreadIds) { s.markPanelTaskReadImmediately(prevId) }
         }
-        keepUnreadIds.remove(id)
-        if markedReadVisitTaskId == id { markedReadVisitTaskId = nil }
-        overlayTaskId = id
-        s.setActiveTaskDraft(id)
-        s.inspectedSubagent = nil
-        s.open(task: id)
-        s.activeOutcomeTaskId = id
-        s.sessionTab = .tasks
-        s.fetchTaskOutcome(id)
-        markOpenedTaskReadIfNeeded(id)
+        keepUnreadIds.remove(id); if markedReadVisitTaskId == id { markedReadVisitTaskId = nil }
+        overlayTaskId = id; s.setActiveTaskDraft(id); s.inspectedSubagent = nil
+        s.open(task: id); s.activeOutcomeTaskId = id; s.sessionTab = .tasks; s.fetchTaskOutcome(id); markOpenedTaskReadIfNeeded(id)
     }
 
     func stepUnread(_ delta: Int) {
@@ -531,7 +543,8 @@ struct CalmRailV5RootView: View {
             canReviewUnread: overlayTaskId == nil && !showSettingsModal,
             onSwitchFilter: { switchFilterTab(index: $0) },
             onReviewUnread: { reviewFirstUnread() },
-            onFocusComposer: { focusActiveComposer() }
+            onFocusComposer: { focusActiveComposer() },
+            onToggleRightPanel: { s.rightPanelOpen.toggle() }
         ))
         .overlay {
             if showSettingsModal {
@@ -655,6 +668,7 @@ struct CalmRailV5RootView: View {
             }
             openTask(tid)
         }
+        .onChange(of: s.agentNavSeq) { _, _ in navigateToAgent(taskId: s.agentNavTaskId) }
         .onChange(of: s.archivedProjectSeq) { _, _ in
             let archived = s.lastArchivedProjectSlug
             if !archived.isEmpty, activeProjectSlug?.caseInsensitiveCompare(archived) == .orderedSame {
@@ -852,12 +866,12 @@ struct CalmRailV5RootView: View {
                             .contentShape(RoundedRectangle(cornerRadius: 8))
                     }.buttonStyle(HandPlain()).handCursor().help("Stop reading aloud (Esc)")
                 }
-                if s.macUpdateNeedsRestart || s.macUpdateAvailable {
-                    let restart = s.macUpdateNeedsRestart
-                    Button { restart ? s.restartToApplyMacUpdate() : s.installMacApp() } label: {
+                if s.macUpdateAvailable || s.macUpdateNeedsRestart {
+                    let installFirst = s.macUpdateAvailable || s.macUpdateInstalling
+                    Button { installFirst ? s.installMacApp() : s.restartToApplyMacUpdate() } label: {
                         HStack(spacing: 8) {
-                            if s.macUpdateInstalling { Spinner() } else { Image(systemName: restart ? "arrow.clockwise.circle" : "arrow.down.circle").font(.system(size: 13)).foregroundStyle(Ink.honey) }
-                            Text(restart ? "Restart to Update" : (s.macUpdateInstalling ? "Installing…" : "Install Update")).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.honey).lineLimit(1)
+                            if s.macUpdateInstalling { Spinner() } else { Image(systemName: installFirst ? "arrow.down.circle" : "arrow.clockwise.circle").font(.system(size: 13)).foregroundStyle(Ink.honey) }
+                            Text(s.macUpdateInstalling ? "Installing…" : (installFirst ? "Install to Update" : "Restart to Update")).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.honey).lineLimit(1)
                             Spacer(minLength: 4)
                         }.padding(.horizontal, 9).frame(height: 31)
                             .background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 8))
@@ -1116,6 +1130,7 @@ struct CalmRailV5RootView: View {
                         }
                     }
                 }
+                rightPanelToggleButton()
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
             centeredCanvas {
@@ -1176,6 +1191,19 @@ struct CalmRailV5RootView: View {
             sessTasks: sessTasks,
             sortedSubs: SubagentItem.sorted(s.subagents)
         )
+    }
+
+    func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
+        Button { s.rightPanelOpen.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sidebar.right").font(.system(size: 12.5, weight: .medium))
+                if ownerWaiting > 0 { Text("Waiting (\(ownerWaiting))").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.honey) }
+                else if activeSubs > 0 { Text("\(activeSubs)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.honey) }
+            }
+            .foregroundStyle(s.rightPanelOpen ? Ink.honey : Ink.muted).padding(.horizontal, 8).frame(height: 28)
+            .background(s.rightPanelOpen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelOpen ? Ink.honey.opacity(0.45) : Ink.line))
+        }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
     }
 
     func reviewUnreadButton() -> some View {
@@ -1242,29 +1270,7 @@ struct CalmRailV5RootView: View {
                     }.padding(3).background(Ink.card, in: Capsule())
                     transferButton(for: item)
                 }
-                Button {
-                    s.rightPanelOpen.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: 12.5, weight: .medium))
-                        if !ownerWaitingSubs.isEmpty {
-                            Text("Waiting (\(ownerWaitingSubs.count))")
-                                .font(Ink.metaFont(.medium).monospacedDigit())
-                                .foregroundStyle(Ink.honey)
-                        } else if !activeSubs.isEmpty {
-                            Text("\(activeSubs.count)")
-                                .font(Ink.metaFont(.medium).monospacedDigit())
-                                .foregroundStyle(Ink.honey)
-                        }
-                    }
-                    .foregroundStyle(s.rightPanelOpen ? Ink.honey : Ink.muted)
-                    .padding(.horizontal, 8).frame(height: 28)
-                    .background(s.rightPanelOpen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelOpen ? Ink.honey.opacity(0.45) : Ink.line))
-                }
-                .buttonStyle(HandPlain()).handCursor()
-                .help(s.rightPanelOpen ? "Hide right panel (Subagents, Files, Changes, Browser)" : "Show right panel (Subagents, Files, Changes, Browser)")
+                rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
             if let item {
@@ -1420,14 +1426,7 @@ struct CalmRailV5RootView: View {
                 Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                 Text(crumbTitle).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.tail).help(crumbTitle)
                 Spacer(minLength: 8)
-                Button { s.rightPanelOpen.toggle() } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(s.rightPanelOpen ? Ink.honey : Ink.muted)
-                        .padding(.horizontal, 8).frame(height: 28)
-                        .background(s.rightPanelOpen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelOpen ? Ink.honey.opacity(0.45) : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Toggle right panel")
+                rightPanelToggleButton()
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
             if let item {
@@ -1460,12 +1459,12 @@ struct CalmRailV5RootView: View {
 
 }
 
-@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {} }
+@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {} }
 private struct CalmRailShortcutsModifier: ViewModifier {
-    let canSwitchFilter, canReviewUnread: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void
+    let canSwitchFilter, canReviewUnread: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void, onToggleRightPanel: () -> Void
     @State private var monitor: Any? = nil; @State private var box = CalmRailShortcutBox()
     func body(content: Content) -> some View {
-        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer }()
+        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel }()
         content.onAppear {
             guard monitor == nil else { return }; let b = box
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
@@ -1476,6 +1475,7 @@ private struct CalmRailShortcutsModifier: ViewModifier {
                         if let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
                         b.onFilt(idx); return true
                     }
+                    if m == .command && ch == "\\" && b.canRev { b.onPanel(); return true }
                     if m == [.command, .shift] && ch == "u" && b.canRev { b.onRev(); return true }
                     if m == [.command, .shift] && ch == "r" { b.onFocus(); return true }
                     return false

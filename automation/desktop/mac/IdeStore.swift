@@ -46,11 +46,16 @@ final class IdeStore: ObservableObject {
     }
     enum RightPanelTab: String, Equatable { case subagents, files, changes, browser }
     @Published var rightPanelOpen = false {
-        didSet { if !rightPanelOpen && rightPanelFullscreen { rightPanelFullscreen = false } }
+        didSet {
+            if !rightPanelOpen && rightPanelFullscreen { rightPanelFullscreen = false }
+            defaults.set(rightPanelOpen, forKey: "hive.rightPanelOpen")
+        }
     }
     @Published var rightPanelFullscreen = false
     @Published var rightPanelWidth: CGFloat = 420
-    @Published var rightPanelTab: RightPanelTab = .subagents
+    @Published var rightPanelTab: RightPanelTab = .subagents {
+        didSet { defaults.set(rightPanelTab.rawValue, forKey: "hive.rightPanelTab") }
+    }
     @Published var rightPanelShowFilesList = false
     @Published var rightPanelProjectFiles: [ProjectFileEntry] = []
     @Published var rightPanelLoadingFiles = false
@@ -67,6 +72,13 @@ final class IdeStore: ObservableObject {
     @Published var notificationNavSeq = 0
     var notificationNavTaskId = 0
     var notificationNavSubagentId = ""
+    @Published var agentNavSeq = 0
+    var agentNavTaskId = 0
+    func openAgentView(forTaskId tid: Int) {
+        guard tid > 0 else { return }
+        agentNavTaskId = tid
+        agentNavSeq += 1
+    }
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
@@ -309,6 +321,8 @@ final class IdeStore: ObservableObject {
         self.defaults = defaults
         self.syncSelection = startPolling
         self.loginPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        if defaults.object(forKey: "hive.rightPanelOpen") != nil { rightPanelOpen = defaults.bool(forKey: "hive.rightPanelOpen") }
+        if let rawTab = defaults.string(forKey: "hive.rightPanelTab"), let t = RightPanelTab(rawValue: rawTab) { rightPanelTab = t }
         restoreSelection(defaults.dictionary(forKey: "chat.selection") ?? [:])
         uiDrafts = (defaults.dictionary(forKey: "hive.ui_drafts") as? [String: String]) ?? [:]
         uiDraftTimestamps = (defaults.dictionary(forKey: "hive.ui_drafts_ts") as? [String: NSNumber])?.mapValues(\.int64Value) ?? [:]

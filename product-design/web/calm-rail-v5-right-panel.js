@@ -47,6 +47,15 @@ export function renderContextMenuHtml(ctx) {
   return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Session actions" style="left:${x}px;top:${y}px">${marItem}${openProjItem}${hasTask ? `<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="${canPause ? 'pause' : 'resume'}">${canPause ? 'Pause session' : 'Resume session'}</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="pin">${ctx.pinned ? 'Unpin from Home' : 'Pin to Home'}</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="rename">Rename session…</button>` : ''}${copyPathItem}${!ctx.hasFolder && hasTask ? '<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="assign-folder">Assign folder → Project…</button>' : ''}${hasTask ? '<div class="v5-ctx-sep"></div><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-mac">Run Local on Mac</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-vm">Hand off to Cloud VM</button><div class="v5-ctx-sep"></div><button type="button" class="v5-ctx-item danger" role="menuitem" data-v5-ctx-act="retire">Retire session…</button>' : (isProj || marItem ? '' : '<div class="v5-rgrp-hd">No active session yet</div>')}${archiveProjItem}</div>`;
 }
 
+export function renderAlwaysOnOverviewHtml({ alwaysOn = [], tasks = [], now = Date.now(), esc }) {
+  const pts = Array.from({ length: 7 }, (_, i) => { const d = 6 - i, s = now - (d + 1) * 864e5, e = now - d * 864e5; return { lbl: new Date(e).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), val: tasks.filter(t => t.updated >= s && t.updated < e).length }; }), maxV = Math.max(5, ...pts.map(p => p.val)), cs = pts.map((p, i) => ({ ...p, x: 40 + (i / 6) * 520, y: 140 - (p.val / maxV) * 120 }));
+  const watchCnt = alwaysOn.filter(a => a.status !== 'paused').length;
+  const rows = alwaysOn.length
+    ? alwaysOn.map(a => `<button type="button" class="v5-srow" data-v5-alwayson="${esc(a.id)}" title="${esc(a.name || a.id)}"><span class="v5-dot${a.status !== 'paused' ? ' good' : ''}"></span><span class="v5-trunc">${esc(cleanLabel(a.name || a.id))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap"><span class="v5-meta">${esc(a.last_run_at ? agoShort(now, a.last_run_at) : (a.status_label || a.status || 'Watching'))}</span><span class="v5-chev">${CHEV}</span></span></button>`).join('')
+    : '<div class="v5-pad"><span class="v5-muted">No background monitors running.</span></div>';
+  return `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">Always-On</h1><span class="v5-muted">${watchCnt} watching</span></div><div class="v5-card" style="margin-bottom:22px">${rows}</div><div class="v5-card v5-pad"><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Tasks updated (7 days)</h2><span class="v5-meta">${pts.reduce((a, p) => a + p.val, 0)} total</span></div><svg viewBox="0 0 600 166" style="width:100%;height:166px;display:block" role="img" aria-label="7 day tasks chart"><line x1="40" y1="20" x2="560" y2="20" stroke="#23262f"/><line x1="40" y1="140" x2="560" y2="140" stroke="#353a47"/><polyline points="${cs.map(c => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ')}" fill="none" stroke="#5b9bf8" stroke-width="1.6"/>${cs.map(c => `<rect x="${(c.x - 3.5).toFixed(1)}" y="${(c.y - 3.5).toFixed(1)}" width="7" height="7" fill="#5b9bf8"/><text x="${c.x.toFixed(1)}" y="158" text-anchor="middle" fill="#6b7280" font-size="12" font-family="Inter,sans-serif">${esc(c.lbl)}</text>`).join('')}</svg></div></div>`;
+}
+
 export function renderAlwaysOnDetailHtml({ alwaysOn = [], alwaysOnId = 'orchestrator', orchestratorLogsHtml = '', now = Date.now(), esc }) {
   const aid = alwaysOnId || 'orchestrator';
   const a = alwaysOn.find(x => x.id === aid) || { id: aid, name: aid === 'orchestrator' ? 'Orchestrator' : (aid === 'continuous_indexer' ? 'Index My Life (Continuous)' : (aid === 'consolidation_manager' ? 'Consolidation Manager' : aid)), status: 'watching', status_label: 'Watching', summary: '' };
@@ -93,13 +102,22 @@ const RP_IC = {
   chevDown: ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8),
 };
 
-const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth';
+const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth', RP_OPEN_KEY = 'hive.v5.rightPanelOpen', RP_TAB_KEY = 'hive.v5.rightPanelTab', RP_TABS = ['subagents', 'files', 'changes', 'browser'];
 const clampRpWidth = w => Math.min(RP_MAX_W, Math.max(RP_MIN_W, Math.round(Number(w) || RP_DEFAULT_W)));
 const readStoredRpWidth = () => {
   try {
     const v = Number(globalThis.localStorage?.getItem?.(RP_W_KEY));
     return Number.isFinite(v) && v >= RP_MIN_W && v <= RP_MAX_W ? Math.round(v) : RP_DEFAULT_W;
   } catch { return RP_DEFAULT_W; }
+};
+const readStoredRpOpen = () => {
+  try { return globalThis.localStorage?.getItem?.(RP_OPEN_KEY) === '1'; } catch { return false; }
+};
+const readStoredRpTab = () => {
+  try {
+    const v = String(globalThis.localStorage?.getItem?.(RP_TAB_KEY) || '');
+    return RP_TABS.includes(v) ? v : 'subagents';
+  } catch { return 'subagents'; }
 };
 
 const agoShort = (now, at) => {
@@ -557,7 +575,13 @@ export function renderRightPanelHtml({
 export function createRightPanelController({
   api, getProjectSlug, getBaseDir, getSessionTasks, openLightbox, onElementPicked, onQuote, onOpenInteractive, onRender, onToast,
 }) {
-  let open = false, tab = 'subagents', fullscreen = false, width = readStoredRpWidth();
+  let open = readStoredRpOpen(), tab = readStoredRpTab(), fullscreen = false, width = readStoredRpWidth();
+  const persistRpState = () => {
+    try {
+      globalThis.localStorage?.setItem?.(RP_OPEN_KEY, open ? '1' : '0');
+      globalThis.localStorage?.setItem?.(RP_TAB_KEY, tab);
+    } catch {}
+  };
   let fileSeq = 0, copyTimer = 0;
   let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '';
   const filesCache = new Map(), dirStateBySlug = new Map();
@@ -651,6 +675,7 @@ export function createRightPanelController({
     const project = String(opts?.project || currentSlug() || '').trim();
     const baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
     open = true; tab = 'files'; fileFindOpen = false; fileFindQuery = '';
+    persistRpState();
     Object.assign(fileState, { path: clean, project, loading: true, error: '', data: null, mode: 'rendered', copied: false });
     onRender?.(true);
     const qs = new URLSearchParams({ path: clean });
@@ -709,7 +734,8 @@ export function createRightPanelController({
   const setOpen = (nextOpen, nextTab = '') => {
     open = Boolean(nextOpen);
     if (!open) fullscreen = false;
-    if (nextTab && ['subagents', 'files', 'changes', 'browser'].includes(nextTab)) tab = nextTab;
+    if (nextTab && RP_TABS.includes(nextTab)) tab = nextTab;
+    persistRpState();
     if (open) {
       if (tab === 'files' && !fileState.path) loadProjectFiles(false);
       if (tab === 'changes') loadChanges(false);

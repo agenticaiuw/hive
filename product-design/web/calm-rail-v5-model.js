@@ -766,6 +766,42 @@ export const isFocusComposerShortcut = e => {
   if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
   return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
 };
+export const isToggleRightPanelShortcut = e => {
+  if (!e || e.isComposing || e.shiftKey || (e.key !== '\\' && e.code !== 'Backslash')) return false;
+  if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;
+  return Boolean(e.altKey && !e.metaKey && !e.ctrlKey && !isEditableKeyTarget(e.target));
+};
+export function resolveAgentNavTarget(id, state, { byId = null, sessionSubs = null, tab = 'tasks' } = {}) {
+  const numId = +id || 0;
+  if (!numId) return null;
+  const st = state || {}, projs = st.projects || [], allTasks = st.tasks || [];
+  const t = byId?.get?.(numId) || allTasks.find(x => +x.id === numId) || null;
+  let liveParentKey = '', liveSub = null;
+  if (sessionSubs) {
+    for (const [sk, list] of sessionSubs.entries()) {
+      const hit = (list || []).find(s => Number(s?.task_id) === numId);
+      if (hit) { liveParentKey = sk; liveSub = hit; break; }
+    }
+  }
+  if (!t) return liveSub && liveParentKey ? { kind: 'live_sub', key: liveParentKey, subId: liveSub.id } : { kind: 'unknown', taskId: numId, tab };
+  if (t.assignee === 'owner') return { kind: 'overlay', taskId: t.id };
+  if (isSub(t, projs) || Number(t.parent_task_id || 0) > 0 || Boolean(liveSub)) {
+    const subId = liveSub?.id || `task-${t.id}`, parentId = Number(t.parent_task_id || t.effective_parent_task_id || 0);
+    const parentT = parentId > 0 ? (byId?.get?.(parentId) || allTasks.find(x => +x.id === parentId)) : null;
+    if (parentT) {
+      const pSlug = canonicalProjectSlug(parentT.project, projs);
+      if (isNamedProject(pSlug)) { const lead = deriveProjectLead(pSlug, st); if (lead.leadAgent) return { kind: 'agent', key: lead.leadAgent.key, repId: lead.leadAgent.rep.id, tab: 'tasks', subId }; }
+      return { kind: 'agent', key: sessionGroupKey(parentT), repId: parentT.id, tab: 'tasks', subId };
+    }
+    if (liveParentKey) return { kind: 'live_sub', key: liveParentKey, subId };
+    const canonSub = canonicalProjectSlug(t.project, projs);
+    if (isNamedProject(canonSub)) { const lead = deriveProjectLead(canonSub, st); if (lead.leadAgent) return { kind: 'agent', key: lead.leadAgent.key, repId: lead.leadAgent.rep.id, tab: 'tasks', subId }; }
+    return { kind: 'agent', key: sessionGroupKey(t), repId: t.id, tab, subId: liveSub ? subId : '' };
+  }
+  const canon = canonicalProjectSlug(t.project, projs);
+  if (isNamedProject(canon)) { const lead = deriveProjectLead(canon, st); if (lead.leadAgent) return { kind: 'agent', key: lead.leadAgent.key, repId: lead.leadAgent.rep.id, tab, subId: '' }; }
+  return { kind: 'agent', key: sessionGroupKey(t), repId: t.id, tab, subId: '' };
+}
 export const firstUnreadTaskId = (tasks = [], projects = [], opts = {}) => buildUnreadTaskQueue(tasks, projects, opts)[0] || 0;
 const stepChev = pts => `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="${pts}"/></svg>`;
 export function renderUnreadStepperHtml(nav, esc) {

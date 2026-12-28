@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { devicesPageHtml, resolveHiveTarget } from './panels.js';
-import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, firstUnreadTaskId, renderUnreadStepperHtml } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml } from './calm-rail-v5.js';
 import { buildProjectFileTree, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -731,5 +731,115 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     // ⌘1 while overlay is open must NOT switch background filter
     press({ key: '4', metaKey: true, target: { tagName: 'DIV' } });
     assert.equal(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'], 'not_started');
+  } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
+});
+
+test('#4080/#4081 Right panel project toggle, localStorage persistence, ⌘\\ shortcut, and clickable agent/subagent navigation', async () => {
+  const now = 1_768_000_000_000;
+  const projects = [
+    { slug: 'hive', name: 'hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 100 },
+    { slug: 'alpha', name: 'alpha', path: '/Users/you/alpha', has_folder: true, lead_agent_id: 20, lead_task_id: 200 },
+  ];
+  const tasks = [
+    { id: 100, agent_id: 10, project: 'hive', title: 'Hive lead', session_title: 'Hive Lead', status: 'working', mode: 'direct', updated: now - 1000 },
+    { id: 200, agent_id: 20, project: 'alpha', title: 'Alpha lead', session_title: 'Alpha Lead', status: 'working', mode: 'direct', updated: now - 900 },
+    { id: 201, agent_id: 21, project: 'alpha', parent_task_id: 200, is_subagent: true, title: 'Alpha Sub Worker', session_title: 'Alpha Sub Worker', status: 'working', mode: 'subagent', updated: now - 800 },
+    { id: 300, agent_id: 30, project: '', title: 'Solo chat', session_title: 'Solo Researcher', status: 'idle', mode: 'direct', updated: now - 700 },
+    { id: 301, agent_id: 31, project: '', parent_task_id: 300, is_subagent: true, title: 'Solo Sub', session_title: 'Solo Sub', status: 'done', mode: 'subagent', updated: now - 600 },
+  ];
+  const st = { now, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+  const derived = deriveProjects(st);
+
+  // 1. Right panel toggle button rendered consistently on project, agent, and task routes with ⌘\ tooltip
+  for (const ui of [
+    { route: 'project', projectSlug: '' },
+    { route: 'agent', projectSlug: 'hive', agentTab: 'tasks' },
+    { route: 'task', taskId: 100 },
+  ]) {
+    const closedH = renderCalmRailShellHtml({ state: st, ui, projects: derived, views: [], market: [], rightPanel: { open: false }, esc });
+    assert.ok(closedH.includes('data-v5-rpanel-toggle="1"') && closedH.includes('Toggle right panel (⌘\\)'), `route ${ui.route} must render right panel toggle button`);
+    const openH = renderCalmRailShellHtml({ state: st, ui, projects: derived, views: [], market: [], rightPanel: { open: true, tab: 'files' }, esc });
+    assert.ok(openH.includes('Hide right panel (⌘\\)') && openH.includes('id="v5-rpanel"'), `route ${ui.route} must render open right panel and Hide tooltip`);
+  }
+
+  // 2. isToggleRightPanelShortcut matches ⌘\, Ctrl+\, Alt+\ (and Backslash code), guards editable inputs on Alt+\, rejects bare \
+  assert.deepEqual([
+    isToggleRightPanelShortcut({ key: '\\', metaKey: true, target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: '\\', ctrlKey: true, target: { tagName: 'INPUT' } }),
+    isToggleRightPanelShortcut({ key: '«', code: 'Backslash', altKey: true, target: { tagName: 'BODY' } }),
+    isToggleRightPanelShortcut({ key: '\\', altKey: true, target: { tagName: 'INPUT' } }),
+    isToggleRightPanelShortcut({ key: '\\', target: { tagName: 'DIV' } }),
+    isToggleRightPanelShortcut({ key: '\\', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
+  ], [true, true, true, false, false, false]);
+
+  // 3. localStorage persistence for rightPanelOpen & rightPanelTab + ⌘\ keydown + openAgentForTask (cross-project, standalone, subagents, overlay close)
+  const dl = new Map(), rl = new Map(), store = new Map(), apiCalls = [];
+  let html = '';
+  const root = {
+    id: 'v5-root', hidden: false,
+    get innerHTML() { return html; }, set innerHTML(v) { html = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: (t, f) => (rl.get(t) || rl.set(t, []).get(t)).push(f),
+  };
+  const od = globalThis.document, oh = globalThis.history, ol = globalThis.location, ols = globalThis.localStorage;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? root : null), querySelector: () => null, addEventListener: (t, f) => (dl.get(t) || dl.set(t, []).get(t)).push(f) };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  try {
+    // Fresh controller defaults to closed when localStorage is empty
+    const rp1 = createRightPanelController({ api: async () => ({ files: [] }), getProjectSlug: () => 'hive', onRender: () => {} });
+    assert.deepEqual([rp1.isOpen(), rp1.getTab()], [false, 'subagents']);
+    rp1.setOpen(true, 'files');
+    assert.deepEqual([store.get('hive.v5.rightPanelOpen'), store.get('hive.v5.rightPanelTab')], ['1', 'files']);
+    // Second controller restores persisted open + tab across reload
+    const rp2 = createRightPanelController({ api: async () => ({ files: [] }), getProjectSlug: () => 'hive', onRender: () => {} });
+    assert.deepEqual([rp2.isOpen(), rp2.getTab()], [true, 'files']);
+    rp2.setOpen(false);
+    assert.equal(store.get('hive.v5.rightPanelOpen'), '0');
+
+    // Controller ⌘\ shortcut toggles right panel and persists state
+    const byId = new Map(tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        apiCalls.push(url);
+        if (url.includes('/subagent/')) return { subagent: { id: 'task-201', task_id: 201, name: 'Alpha Sub Worker', status: 'working' }, log: [{ id: 1, who: 'agent', text: 'Working on subagent task' }] };
+        return { ok: true, log: [], subagents: [{ id: 'sub-201', task_id: 201, name: 'Alpha Sub Worker', status: 'working' }] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderSubagentLogs: rows => rows.map(r => `<div class="msg">${esc(r.text)}</div>`).join(''),
+      renderTaskOutcome: t => `<div>Outcome ${t?.id}</div>`, renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    const press = ev => { let stopped = false, prevented = false; for (const f of dl.get('keydown') || []) f({ ...ev, preventDefault: () => { prevented = true; }, stopPropagation: () => { stopped = true; } }); return { stopped, prevented }; };
+
+    ctl.openProject('hive');
+    assert.ok(!html.includes('id="v5-rpanel"'));
+    const pOpen = press({ key: '\\', metaKey: true, target: { tagName: 'DIV' } });
+    assert.ok(pOpen.prevented && pOpen.stopped && html.includes('id="v5-rpanel"') && store.get('hive.v5.rightPanelOpen') === '1');
+    press({ key: '\\', altKey: true, target: { tagName: 'BODY' } });
+    assert.ok(!html.includes('id="v5-rpanel"') && store.get('hive.v5.rightPanelOpen') === '0');
+
+    // openAgentForTask closes open task overlay & switches cross-project from hive -> alpha
+    ctl.openTaskOverlay(100);
+    assert.ok(html.includes('id="v5-task-overlay"'));
+    ctl.openAgentForTask(200);
+    assert.ok(!html.includes('id="v5-task-overlay"') && ctl.getActiveProject() === 'alpha', 'openAgentForTask must close overlay and navigate cross-project');
+
+    // openAgentForTask on a named-project subagent navigates to parent lead AND opens right panel on subagents inspecting it
+    ctl.openProject('hive');
+    ctl.closeRightPanel();
+    ctl.openAgentForTask(201);
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(ctl.getActiveProject(), 'alpha');
+    assert.ok(html.includes('id="v5-rpanel"') && html.includes('Alpha Sub Worker') && apiCalls.some(u => u.includes('/api/tasks/200/subagent/')), 'subagent task click must open parent session and subagent transcript in right panel');
+
+    // openAgentForTask on a standalone session's subagent opens parent standalone session + right panel subagents
+    ctl.closeRightPanel();
+    ctl.openAgentForTask(301);
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(html.includes('Solo Researcher') && html.includes('id="v5-rpanel"') && apiCalls.some(u => u.includes('/api/tasks/300/subagent/')), 'standalone subagent click must navigate to parent standalone agent and inspect subagent');
+
+    // index.html exposes openAgentView on window
+    const idxSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
+    assert.ok(idxSrc.includes('openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id)'));
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });

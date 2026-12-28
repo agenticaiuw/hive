@@ -933,18 +933,19 @@ struct AgentMessage: Equatable {
 struct AgentMessageCard: View {
     let msg: AgentMessage, at: Int64
     var baseDir: String? = nil, projectSlug: String? = nil
-    let openTask: (Int) -> Void, quoteText: (String) -> Void
+    var openAgent: (Int) -> Void = { IdeStore.shared.openAgentView(forTaskId: $0) }; let quoteText: (String) -> Void
     var body: some View {
-        let ts = Prose.formatTimestamp(at)
+        let ts = Prose.formatTimestamp(at), tip = "View agent: \(msg.senderLabel)"
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.branch").font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.honey)
                 Text("Message from agent").font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                if msg.sourceTaskId > 0 { Button { openTask(msg.sourceTaskId) } label: { Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }.buttonStyle(HandPlain()).handCursor().help("Open \(msg.senderLabel)") }
+                if msg.sourceTaskId > 0 { Button { openAgent(msg.sourceTaskId) } label: { Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }.buttonStyle(HandPlain()).handCursor().help(tip) }
                 else { Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }
                 if !msg.kindLabel.isEmpty { Text(msg.kindLabel).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1) }
                 Spacer(minLength: 8)
                 if !ts.isEmpty { Text(ts).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1) }
+                if msg.sourceTaskId > 0 { Button { openAgent(msg.sourceTaskId) } label: { HStack(spacing: 3) { Text("View agent"); Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)) }.font(inter(11.5, .medium)).foregroundStyle(Ink.honey).padding(.horizontal, 8).frame(height: 22).background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.honey.opacity(0.32))) }.buttonStyle(HandPlain()).handCursor().help(tip) }
             }.padding(.horizontal, 14).padding(.vertical, 9).background(Ink.honeyBg.opacity(0.45))
             Rectangle().fill(Ink.honey.opacity(0.16)).frame(height: 1)
             RichOutcomeView(markdown: msg.body, baseDir: baseDir, projectSlug: projectSlug, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0, projectSlug: projectSlug, baseDir: baseDir) }).padding(.horizontal, 14).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
@@ -989,8 +990,8 @@ struct MessageView: View, Equatable {
                     }.padding(.trailing, 6)
                 }
             }.frame(maxWidth: .infinity, alignment: .trailing)
-        } else if let agentMsg = AgentMessage.parse(e, titleForTask: { tid in IdeStore.shared.allTasks.first(where: { $0.id == tid })?.displayTitle ?? "" }) {
-            AgentMessageCard(msg: agentMsg, at: e.at, baseDir: baseDir, projectSlug: projectSlug, openTask: openTask, quoteText: quoteText)
+        } else if let agentMsg = AgentMessage.parse(e, titleForTask: { tid in IdeStore.shared.allTasks.first(where: { $0.id == tid }).map { !$0.sessionTitle.isEmpty ? $0.sessionTitle : $0.displayTitle } ?? "" }) {
+            AgentMessageCard(msg: agentMsg, at: e.at, baseDir: baseDir, projectSlug: projectSlug, openAgent: { IdeStore.shared.openAgentView(forTaskId: $0) }, quoteText: quoteText)
         } else {
             VStack(alignment: .leading, spacing: 7) {
                 if e.task > 0 || ["done", "needs you", "hive", "orchestrator"].contains(e.who) {

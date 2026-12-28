@@ -483,7 +483,7 @@ final class AppUpdateIndicator {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var dismissedVersion = ""
-    private var shownVersion = ""
+    private var shownStateKey = ""
     private var relaunching = false
     private var pendingAutoRelaunch: DispatchWorkItem?
 
@@ -500,8 +500,18 @@ final class AppUpdateIndicator {
         return (dict["CFBundleShortVersionString"] as? String) ?? (dict["CFBundleVersion"] as? String) ?? ""
     }
 
-    nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool, hasOpenWindow: Bool = false) -> Bool {
-        !appActive && !hasKeyWindow && !hasOpenWindow && !voiceBusy
+    nonisolated static func shouldAutoRelaunch(appActive: Bool, hasKeyWindow: Bool, voiceBusy: Bool, hasOpenWindow: Bool = false, newerAvailable: Bool = false) -> Bool {
+        !appActive && !hasKeyWindow && !hasOpenWindow && !voiceBusy && !newerAvailable
+    }
+
+    nonisolated static func primaryActionTitle(newerAvailable: Bool, installing: Bool) -> String {
+        installing ? "Installing…" : (newerAvailable ? "Install to Update" : "Restart to Update")
+    }
+
+    nonisolated static func headlineText(version: String, newerAvailable: Bool, installing: Bool, stagedPending: Bool = false) -> String {
+        if installing { return "Installing newest Hive update…" }
+        if newerAvailable { return "Newer Hive update available" }
+        return stagedPending ? "Hive update is ready" : "Hive \(version) is ready"
     }
 
     nonisolated static func transition(wasActive: Bool, deadline: TimeInterval?, now: TimeInterval) -> (active: Bool, showToast: Bool) {
@@ -518,28 +528,28 @@ final class AppUpdateIndicator {
             guard let self, !self.relaunching else { return }
             let disk = Self.readBundleVersion(at: HiveInstance.installedApp)
             if let version = Self.pendingVersion(running: running, disk: disk, dismissed: self.dismissedVersion) {
-                let hasKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
-                let hasOpen = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0 !== self.panel && $0.canBecomeMain }
-                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil, hasOpenWindow: hasOpen) {
+                let canAuto = {
+                    let newer = IdeStore.shared.macUpdateAvailable || IdeStore.shared.macUpdateInstalling
+                    let hasKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
+                    let hasOpen = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0 !== self.panel && $0.canBecomeMain }
+                    return Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: hasKey, voiceBusy: VoiceEngine.shared.target != nil, hasOpenWindow: hasOpen, newerAvailable: newer)
+                }
+                if canAuto() {
                     if self.pendingAutoRelaunch == nil {
                         let work = DispatchWorkItem { [weak self] in
                             Task { @MainActor in
                                 guard let self, !self.relaunching else { return }
                                 self.pendingAutoRelaunch = nil
-                                let stillKey = NSApp.windows.contains { $0.isVisible && $0.isKeyWindow && $0 !== self.panel }
-                                let stillOpen = NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0 !== self.panel && $0.canBecomeMain }
-                                if Self.shouldAutoRelaunch(appActive: NSApp.isActive, hasKeyWindow: stillKey, voiceBusy: VoiceEngine.shared.target != nil, hasOpenWindow: stillOpen) {
-                                    self.relaunch()
-                                }
+                                if canAuto() { self.relaunch() }
                             }
                         }
                         self.pendingAutoRelaunch = work
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
                     }
                 } else {
-                    self.pendingAutoRelaunch?.cancel()
-                    self.pendingAutoRelaunch = nil
-                    self.show(version: version)
+                    self.pendingAutoRelaunch?.cancel(); self.pendingAutoRelaunch = nil
+                    let newer = IdeStore.shared.macUpdateAvailable || IdeStore.shared.macUpdateInstalling
+                    self.show(version: version, newerAvailable: newer, installing: IdeStore.shared.macUpdateInstalling, stagedPending: IdeStore.shared.macUpdateStaged)
                 }
             } else if disk == running {
                 self.pendingAutoRelaunch?.cancel()
@@ -562,6 +572,9 @@ final class AppUpdateIndicator {
             forName: Notification.Name("app.hive.mac.update"), object: nil, queue: .main
         ) { _ in Task { @MainActor in check() } })
         observers.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name("app.hive.mac.updateState"), object: nil, queue: .main
+        ) { _ in Task { @MainActor in check() } })
+        observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { _ in Task { @MainActor in check() } })
         observers.append(NotificationCenter.default.addObserver(
@@ -573,9 +586,10 @@ final class AppUpdateIndicator {
         check()
     }
 
-    private func show(version: String) {
-        guard shownVersion != version || panel?.isVisible != true else { return }
-        shownVersion = version
+    private func show(version: String, newerAvailable: Bool = false, installing: Bool = false, stagedPending: Bool = false) {
+        let stateKey = "\(version)|\(newerAvailable)|\(installing)|\(stagedPending)"
+        guard shownStateKey != stateKey || panel?.isVisible != true else { return }
+        shownStateKey = stateKey
         let window = panel ?? NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 56),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
@@ -585,19 +599,27 @@ final class AppUpdateIndicator {
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isOpaque = false; window.backgroundColor = .clear; window.hidesOnDeactivate = false
         window.hasShadow = true; window.ignoresMouseEvents = false
+        let actionTitle = Self.primaryActionTitle(newerAvailable: newerAvailable, installing: installing)
+        let headline = Self.headlineText(version: version, newerAvailable: newerAvailable, installing: installing, stagedPending: stagedPending)
         window.contentView = NSHostingView(rootView:
             HStack(spacing: 12) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(Ink.honey)
-                Text("Hive \(version) is ready").font(Ink.bodyFont(.semibold)).foregroundStyle(Color.white)
+                Text(headline).font(Ink.bodyFont(.semibold)).foregroundStyle(Color.white).lineLimit(1)
                 Spacer(minLength: 4)
                 Button("Later") { [weak self] in
                     self?.dismissedVersion = version
                     self?.hide()
                 }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Color.white.opacity(0.75))
-                Button("Restart to Update") { [weak self] in
-                    self?.relaunch()
+                Button(actionTitle) { [weak self] in
+                    if newerAvailable || installing {
+                        IdeStore.shared.installMacApp()
+                        self?.show(version: version, newerAvailable: true, installing: IdeStore.shared.macUpdateInstalling, stagedPending: IdeStore.shared.macUpdateStaged)
+                    } else {
+                        self?.relaunch()
+                    }
                 }.buttonStyle(HandPlain()).font(Ink.metaFont(.semibold)).foregroundStyle(Color.black)
                     .padding(.horizontal, 10).padding(.vertical, 5).background(Ink.honey, in: Capsule())
+                    .disabled(installing)
             }.padding(.horizontal, 14)
                 .frame(width: 420, height: 56).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
         )
@@ -609,12 +631,20 @@ final class AppUpdateIndicator {
     }
 
     private func hide() {
-        shownVersion = ""
+        shownStateKey = ""
         panel?.orderOut(nil)
     }
 
     private func relaunch() {
         guard !relaunching else { return }
+        if IdeStore.shared.macUpdateStaged {
+            relaunching = true
+            pendingAutoRelaunch?.cancel()
+            pendingAutoRelaunch = nil
+            hide()
+            IdeStore.shared.restartToApplyMacUpdate()
+            return
+        }
         relaunching = true
         pendingAutoRelaunch?.cancel()
         pendingAutoRelaunch = nil

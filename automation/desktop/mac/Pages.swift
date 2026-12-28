@@ -694,11 +694,11 @@ struct DevicesPage: View {
                     }
                     SectionLabel(text: "Hive App & Updates").padding(.leading, -6)
                     Card {
-                        devRow("arrow.down.circle", "Hive for Mac (\(s.appVersionLabel))", (s.macUpdateNeedsRestart || s.macUpdateAvailable) ? s.macUpdateDetail : "Up to date (install stages updates without restarting; drafts save automatically)") {
-                            if s.macUpdateNeedsRestart {
-                                Tag(text: "Restart ready", color: Ink.honey, fill: Ink.honeyBg); Button("Restart Hive") { s.restartToApplyMacUpdate() }.buttonStyle(Pill(primary: true))
-                            } else if s.macUpdateAvailable {
+                        devRow("arrow.down.circle", "Hive for Mac (\(s.appVersionLabel))", (s.macUpdateAvailable || s.macUpdateInstalling || s.macUpdateNeedsRestart) ? s.macUpdateDetail : "Up to date (install stages updates without restarting; drafts save automatically)") {
+                            if s.macUpdateAvailable || s.macUpdateInstalling {
                                 Tag(text: "New version available", color: Ink.honey, fill: Ink.honeyBg); Button(s.macUpdateInstalling ? "Installing…" : "Install Update") { s.installMacApp() }.buttonStyle(Pill(primary: true)).disabled(s.macUpdateInstalling)
+                            } else if s.macUpdateNeedsRestart {
+                                Tag(text: "Restart ready", color: Ink.honey, fill: Ink.honeyBg); Button("Restart Hive") { s.restartToApplyMacUpdate() }.buttonStyle(Pill(primary: true))
                             } else {
                                 Tag(text: "Up to date", color: Ink.good, fill: Ink.goodBg); Button("Check for Updates") { s.refreshMacUpdateAvailability(announce: true) }.buttonStyle(Pill())
                             }

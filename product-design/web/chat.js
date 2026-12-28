@@ -1485,11 +1485,14 @@ export function parseAgentMessage(row, { text, resolveTask } = {}) {
   if (whoLow === 'handoff' || whoLow.startsWith('worker #')) { const id = Number(who.match(/^worker\s+#(\d+)/i)?.[1] || (whoLow === 'handoff' ? raw.match(/\bSubagent\s+#(\d+)/i)?.[1] : 0) || 0); return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Agent'), kindLabel: 'Handoff', body: raw }; }
   return null;
 }
-export function renderAgentMessageHtml(msg, { time = '', renderBody, esc = s => String(s ?? ''), openFn = 'openChat' } = {}) {
+export function renderAgentMessageHtml(msg, { time = '', renderBody, esc = s => String(s ?? ''), openFn = 'openAgentView' } = {}) {
   if (!msg) return '';
-  const tid = Number(msg.sourceTaskId) > 0 ? Number(msg.sourceTaskId) : 0, fn = /^[a-zA-Z_$][\w$]*$/.test(openFn) ? openFn : 'openChat';
-  const sender = tid > 0 ? `<button type="button" class="v5-amsg-sender" onclick="${fn}(${tid})" title="Open ${esc(msg.senderLabel)}">${esc(msg.senderLabel)}</button>` : `<span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
+  const tid = Number(msg.sourceTaskId) > 0 ? Number(msg.sourceTaskId) : 0, fn = /^[a-zA-Z_$][\w$]*$/.test(openFn) ? openFn : 'openAgentView';
+  const tip = `View agent: ${msg.senderLabel}`;
+  const sender = tid > 0 ? `<button type="button" class="v5-amsg-sender" onclick="${fn}(${tid})" title="${esc(tip)}">${esc(msg.senderLabel)}</button>` : `<span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
   const kind = msg.kindLabel ? `<span class="v5-amsg-kind">${esc(msg.kindLabel)}</span>` : '', ts = time ? `<time class="v5-amsg-time">${esc(time)}</time>` : '';
+  const openBtn = tid > 0 ? `<button type="button" class="v5-amsg-open" onclick="${fn}(${tid})" title="${esc(tip)}">View agent ›</button>` : '';
+  const end = (ts || openBtn) ? `<span class="v5-amsg-end">${ts}${openBtn}</span>` : '';
   const body = renderBody ? renderBody(msg.body) : `<div class="md-rich"><p>${esc(msg.body)}</p></div>`;
-  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd"><span class="v5-amsg-ic">${AGENT_BRANCH_SVG}</span><span class="v5-amsg-lbl">Message from agent</span>${sender}${kind}${ts}</header><div class="v5-amsg-body">${body}</div></article>`;
+  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd"><span class="v5-amsg-ic">${AGENT_BRANCH_SVG}</span><span class="v5-amsg-lbl">Message from agent</span>${sender}${kind}${end}</header><div class="v5-amsg-body">${body}</div></article>`;
 }

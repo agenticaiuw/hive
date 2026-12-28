@@ -985,10 +985,12 @@ test('#4051 parseAgentMessage and renderAgentMessageHtml distinguish agent-to-ag
   assert.equal(folded.length, 3, 'agent-to-agent messages must never be collapsed/hidden by foldLogBlocks');
 
   const card = renderAgentMessageHtml(f, { time: '02:51', renderBody: b => renderRichOutcomeHtml(b, esc), esc });
-  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('onclick="openChat(4040)"') && card.includes('>Worker Session A</button>') && card.includes('>Fact</span>') && card.includes('<time class="v5-amsg-time">02:51</time>') && !card.includes('[handoff:fact') && !card.includes('·'));
+  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('onclick="openAgentView(4040)"') && card.includes('>Worker Session A</button>') && card.includes('class="v5-amsg-open"') && card.includes('>View agent ›</button>') && card.includes('title="View agent: Worker Session A"') && card.includes('>Fact</span>') && card.includes('<time class="v5-amsg-time">02:51</time>') && !card.includes('[handoff:fact') && !card.includes('·'));
+  const customFnCard = renderAgentMessageHtml(f, { openFn: 'openChat', esc });
+  assert.ok(customFnCard.includes('onclick="openChat(4040)"') && customFnCard.includes('>View agent ›</button>'));
   const depCard = renderAgentMessageHtml(dep, { time: '02:54', esc });
-  assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick='));
+  assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick=') && !depCard.includes('v5-amsg-open'));
   const xss = renderAgentMessageHtml({ sourceTaskId: 4040, senderLabel: '<img src=x onerror=alert(1)>', kindLabel: '<b>Fact</b>', body: '<script>alert(1)</script>' }, { openFn: 'x);alert(1)//', esc });
-  assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openChat(4040)"'));
+  assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openAgentView(4040)"'));
 });
 

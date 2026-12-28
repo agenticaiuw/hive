@@ -108,12 +108,76 @@ grep -q '"automation/browser", "automation/desktop/package.sh"' "$SYNC" || fail 
 grep -q 'HiveInstance.registerSafariExtension()' "$SYNC" || fail "RuntimeSync.swift didWakeNotification missing registerSafariExtension"
 grep -q 'func buildLocalFastMacUpdate()' "$SYNC" || fail "RuntimeSync.swift missing buildLocalFastMacUpdate"
 grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool)' "$SYNC" || fail "RuntimeSync.swift altered macUpdatePhase signature"
+grep -q 'newerSourceAvailable ? \.available : ((staleOnDisk || stagedPending) ? \.readyToRestart : \.upToDate)' "$SYNC" || fail "RuntimeSync.swift macUpdatePhase must prioritize newerSourceAvailable over staleOnDisk/stagedPending"
+grep -q 'func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool)' "$SYNC" || fail "RuntimeSync.swift missing effectiveReadySha"
+grep -q 'func selectNewestInstallSource(' "$SYNC" || fail "RuntimeSync.swift missing selectNewestInstallSource"
+grep -q 'fetchLatestRemoteReleaseSha' "$SYNC" || fail "RuntimeSync.swift missing uncached fetchLatestRemoteReleaseSha"
+! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
+! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'selectNewestInstallSource' || fail "installMacApp must call selectNewestInstallSource"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fetchLatestRemoteReleaseSha' || fail "installMacApp must perform a fresh remote release check"
 ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
 ! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
+PAGES="$ROOT/automation/desktop/mac/Pages.swift"
+HUD="$ROOT/automation/desktop/mac/ApprovalsHUD.swift"
+avail_line=$(grep -n 'if s\.macUpdateAvailable || s\.macUpdateInstalling {' "$PAGES" | head -n1 | cut -d: -f1)
+restart_line=$(grep -n 'else if s\.macUpdateNeedsRestart {' "$PAGES" | head -n1 | cut -d: -f1)
+[ -n "$avail_line" ] && [ -n "$restart_line" ] && [ "$avail_line" -lt "$restart_line" ] || fail "Pages.swift must check macUpdateAvailable || macUpdateInstalling before macUpdateNeedsRestart"
+grep -q 'newerAvailable: Bool = false) -> Bool' "$HUD" || fail "ApprovalsHUD.swift shouldAutoRelaunch missing newerAvailable guard"
+grep -q 'Install to Update' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator missing Install to Update action"
+grep -q 'IdeStore\.shared\.installMacApp()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must trigger installMacApp"
+grep -q 'IdeStore\.shared\.restartToApplyMacUpdate()' "$HUD" || fail "ApprovalsHUD.swift AppUpdateIndicator must apply staged updates via restartToApplyMacUpdate"
 grep -q 'func staleSafariExtensionPaths(' "$IDE" || fail "HiveIDE.swift missing staleSafariExtensionPaths helper"
 grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing pluginkit -e use"
 grep -q 'lsregisterPath' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing lsregister"
-ok "RuntimeSync.swift ($lines LOC) & HiveIDE.swift strictly enforce notarization+stapling and Safari auto-heal"
+ok "RuntimeSync.swift ($lines LOC), Pages.swift, ApprovalsHUD.swift & HiveIDE.swift enforce notarization, newest-version install, and Install-over-Restart priority"
+
+# 3b. Behavioral Swift unit tests for pure update-phase / version-selection / HUD helpers (when swiftc is available)
+if command -v swiftc >/dev/null 2>&1; then
+  SWIFT_TEST="$TMP/update_logic_test.swift"
+  {
+    echo 'import Foundation'
+    echo 'enum TestNS {'
+    awk '/enum MacUpdatePhase:/,/nonisolated static func effectiveReadySha/' "$SYNC" | sed '/nonisolated static func effectiveReadySha/d'
+    awk '/nonisolated static func effectiveReadySha/,/nonisolated static func isNotarizedAndStapled/' "$SYNC" | sed '/nonisolated static func isNotarizedAndStapled/d'
+    awk '/nonisolated private static func isCandidateNewer/,/nonisolated private static func cacheBustedURL/' "$SYNC" | sed '/nonisolated private static func cacheBustedURL/d'
+    echo '}'
+    echo 'enum TestHUD {'
+    awk '/nonisolated static func shouldAutoRelaunch/,/nonisolated static func transition/' "$HUD" | sed '/nonisolated static func transition/d'
+    echo '}'
+    cat <<'EOF'
+@main struct Runner {
+    static func main() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        func pick(_ ready: String, rem: String?, remAncR: Bool = false, head: String?, headAncR: Bool = false, remAncH: Bool = false, headAncRmt: Bool = false, dirtyAt: TimeInterval? = nil, app: String? = nil, appAt: TimeInterval = 30, remAncA: Bool = false, headAncA: Bool = false) -> TestNS.InstallSourceChoice {
+            TestNS.selectNewestInstallSource(effectiveReadySha: ready, baselineDate: t0, remoteSha: rem, remAncReady: remAncR, checkoutSha: head, headAncReady: headAncR, remAncHead: remAncH, headAncRem: headAncRmt, dirtyDate: dirtyAt.map { t0.addingTimeInterval($0) }, hasBuildScript: true, localAppSha: app, localAppDate: app != nil ? t0.addingTimeInterval(appAt) : nil, remAncApp: remAncA, headAncApp: headAncA)
+        }
+        precondition(TestNS.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: false) == .upToDate)
+        precondition(TestNS.macUpdatePhase(staleOnDisk: true, stagedPending: false, newerSourceAvailable: false) == .readyToRestart)
+        precondition(TestNS.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: false) == .readyToRestart)
+        precondition(TestNS.macUpdatePhase(staleOnDisk: true, stagedPending: false, newerSourceAvailable: true) == .available)
+        precondition(TestNS.macUpdatePhase(staleOnDisk: false, stagedPending: true, newerSourceAvailable: true) == .available)
+        precondition(TestNS.effectiveReadySha(runningSha: "aaaaaaa", diskSha: "bbbbbbb", pendingSha: "ccccccc", staleOnDisk: true, stagedPending: true) == "ccccccc" && TestNS.effectiveReadySha(runningSha: "aaaaaaa", diskSha: "bbbbbbb", pendingSha: "ccccccc", staleOnDisk: true, stagedPending: false) == "bbbbbbb" && TestNS.effectiveReadySha(runningSha: "aaaaaaa", diskSha: nil, pendingSha: nil, staleOnDisk: true, stagedPending: false) == "aaaaaaa")
+        precondition(TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "ccccccc", pendingSha: "bbbbbbb", stagedPending: true, staleOnDisk: false, newerLocalSource: false) && !TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "bbbbbbb", pendingSha: "bbbbbbb", stagedPending: true, staleOnDisk: false, newerLocalSource: false))
+        precondition(TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "ccccccc", pendingSha: nil, stagedPending: false, staleOnDisk: true, newerLocalSource: false, diskSha: "bbbbbbb") && !TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "bbbbbbb", pendingSha: nil, stagedPending: false, staleOnDisk: true, newerLocalSource: false, diskSha: "bbbbbbb"))
+        precondition(TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "ccccccc", pendingSha: nil, stagedPending: false, staleOnDisk: false, newerLocalSource: true) && !TestNS.isRemoteReleaseNewer(runningSha: "aaaaaaa", remoteSha: "bbbbbbb", pendingSha: "ccccccc", stagedPending: true, staleOnDisk: false, newerLocalSource: false, remoteAlreadyAncestor: true))
+        precondition(TestNS.isLocalCheckoutNewer(runningSha: "aaaaaaa", checkoutSha: "ccccccc", pendingSha: nil, stagedPending: false, dirtyMacSwift: false, dirtyDate: nil, baselineDate: t0, hasBuildScript: true, diskSha: "bbbbbbb", staleOnDisk: true) && !TestNS.isLocalCheckoutNewer(runningSha: "aaaaaaa", checkoutSha: "bbbbbbb", pendingSha: nil, stagedPending: false, dirtyMacSwift: false, dirtyDate: nil, baselineDate: t0, hasBuildScript: true, diskSha: "bbbbbbb", staleOnDisk: true) && TestNS.isLocalCheckoutNewer(runningSha: "aaaaaaa", checkoutSha: "bbbbbbb", pendingSha: nil, stagedPending: false, dirtyMacSwift: true, dirtyDate: t0.addingTimeInterval(20), baselineDate: t0, hasBuildScript: true, diskSha: "bbbbbbb", staleOnDisk: true))
+        precondition(pick("aaaaaaa", rem: "ccccccc", head: "bbbbbbb", headAncRmt: true, app: "bbbbbbb", headAncA: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "bbbbbbb") == .buildLocal && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "ddddddd", remAncA: true, headAncA: true) == .stageLocalApp)
+        precondition(pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 40, app: "ccccccc", appAt: 10, remAncA: true, headAncA: true) == .buildLocal && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 20, app: "ccccccc", appAt: 30, remAncA: true, headAncA: true) == .stageLocalApp)
+        precondition(pick("aaaaaaa", rem: "ccccccc", head: "eeeeeee") == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true, app: "ccccccc", remAncA: true, headAncA: true) == .stageLocalApp && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true) == .none)
+        precondition(!TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: true) && TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: false) && TestHUD.primaryActionTitle(newerAvailable: true, installing: false) == "Install to Update" && TestHUD.primaryActionTitle(newerAvailable: true, installing: true) == "Installing…" && TestHUD.primaryActionTitle(newerAvailable: false, installing: false) == "Restart to Update" && TestHUD.headlineText(version: "1.889", newerAvailable: true, installing: false) == "Newer Hive update available" && TestHUD.headlineText(version: "1.889", newerAvailable: false, installing: false, stagedPending: true) == "Hive update is ready")
+        print("SWIFT_OK")
+    }
+}
+EOF
+  } > "$SWIFT_TEST"
+  swiftc -parse-as-library -o "$TMP/update_logic_test" "$SWIFT_TEST" || fail "Swift behavioral update test failed to compile"
+  out="$("$TMP/update_logic_test")"
+  [ "$out" = "SWIFT_OK" ] || fail "Swift behavioral update test did not print SWIFT_OK (got: $out)"
+  ok "Swift behavioral tests for macUpdatePhase, effectiveReadySha, isRemoteReleaseNewer, isLocalCheckoutNewer, selectNewestInstallSource & AppUpdateIndicator pass"
+else
+  echo "SKIP: swiftc not installed in this environment"
+fi
 
 # 4. .github/workflows/release.yml YAML & CI speedup checks
 python3 - "$REL" <<'PY'
