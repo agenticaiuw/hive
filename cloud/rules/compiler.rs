@@ -151,10 +151,10 @@ fn backtick_tokens(s: &str) -> Vec<String> {
 fn str_arr(v: &Value, k: &str) -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).or_else(|| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| vec![s.into()])).unwrap_or_default() }
 fn is_prohib(low: &str) -> bool { ["never ", "do not ", "don't ", "must not ", "must never ", "forbid", "prohibit", "ban ", "no "].iter().any(|p| low.contains(p)) }
 fn dep_ban_pkgs(text: &str, low: &str) -> Vec<String> {
-    if !is_prohib(low) || !["dependency", "dependencies", "package", "crate", "npm install", "cargo add", "pip install", "external library", "external crate"].iter().any(|k| low.contains(k)) { return vec![]; }
-    let mut pkgs: Vec<String> = backtick_tokens(text).into_iter().filter(|t| !t.contains(' ') && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'/' | b'.'))).collect();
+    if !is_prohib(low) || !["dependency", "dependencies", "package ", " crate", "npm install", "cargo add", "pip install", "external library", "external crate"].iter().any(|k| low.contains(k)) { return vec![]; }
+    let mut pkgs: Vec<String> = backtick_tokens(text).into_iter().filter(|t| !t.contains(' ') && !t.ends_with(".sh") && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'@' | b'/' | b'.'))).collect();
     if pkgs.is_empty() {
-        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '@' | '/')).filter(|w| !w.is_empty()).collect();
+        let ws: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '@' | '/' | '.')).filter(|w| !w.is_empty()).collect();
         for (i, w) in ws.iter().enumerate() { if matches!(*w, "crate" | "package" | "dependency" | "library") && i > 0 && ws[i - 1].len() >= 2 && !matches!(ws[i - 1], "external" | "new" | "any" | "a" | "the" | "no" | "third-party" | "heavy" | "extra" | "this" | "that" | "add" | "install" | "use") { pkgs.push(ws[i - 1].into()); } }
     }
     pkgs.sort(); pkgs.dedup(); pkgs
@@ -245,7 +245,7 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     if (low.contains("unique") || low.contains("no duplicate") || low.contains("never duplicate")) && (low.contains("route") || low.contains("endpoint")) { return Some(("route_unique", json!({}))); }
     if is_prohib(&low) {
         let bts = backtick_tokens(text);
-        if !bts.is_empty() && ["never run ", "do not run ", "don't run ", "never execute ", "ban command "].iter().any(|p| low.contains(p)) { return Some(("cmd_guard", json!({"deny_patterns": bts}))); }
+        if !bts.is_empty() && ["never run ", "do not run ", "don't run ", "never execute ", "ban command "].iter().any(|p| low.find(p).is_some_and(|i| low[i + p.len()..].chars().take(24).any(|c| c == '`'))) { return Some(("cmd_guard", json!({"deny_patterns": bts}))); }
         if !bts.is_empty() && ["never use ", "do not use ", "don't use ", "never introduce ", "do not introduce ", "ban "].iter().any(|p| low.contains(p)) {
             let lits: Vec<String> = bts.into_iter().filter(|t| t.len() >= 3 && (t.contains(['(', '<', ':', '_', '-']) || t.chars().any(|c| c.is_ascii_uppercase()))).collect();
             if !lits.is_empty() { return Some(("diff_ban", json!({"literals": lits}))); }

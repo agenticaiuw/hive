@@ -479,6 +479,9 @@ fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
         let row = compiled_mix.iter().find(|r| r["id"] == id).unwrap();
         assert!(is_compiled_rule(row), "rule {id} must compile to executable verifier");
     }
+    // Non-package scripts (package.sh) and allowed CPU flags after non-backticked prohibitions must not miscompile.
+    assert!(verifiers::compile_verifier_for_rule("Never restart Hive.app while active; only reinstall when closed (`package.sh mac-install --if-closed`).").is_none());
+    assert!(verifiers::compile_verifier_for_rule("NEVER run heavy Metal GPU benchmarks locally; strictly enforce CPU-only (`device=cpu`, `nice -n 19`).").is_none());
 
     // Newly compiled #4227 rules catch violations and pass clean code.
     let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers or unstyled Show details links; strip ::-webkit-details-marker."});
