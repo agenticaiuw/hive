@@ -140,7 +140,7 @@ impl Hive {
         {
             let me = self.clone();
             std::thread::spawn(move || {
-                if !me.is_stub() { me.db.prune_ephemeral(); let _ = me.cleanup_ephemeral_state_dir(); }
+                if !me.is_stub() { std::thread::sleep(Duration::from_secs(15)); me.db.prune_ephemeral(); let _ = me.cleanup_ephemeral_state_dir(); }
                 let (mut last_prune, mut last_hyg, mut last_hyg_ev) = (std::time::Instant::now(), Option::<std::time::Instant>::None, 0i64);
                 loop {
                     let seen = *me.changed.0.lock().unwrap();
@@ -1433,7 +1433,7 @@ mod stuck_task_tests {
         let wait_i = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,progress,at,updated) values(0,'hive','I','q','waiting_on',?,'checklist',?,'Waiting',?,?)", args!(a_idle, dep_ok, now_ts, now_ts));
         let stale_d = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Stale','q','working',?,'external','All done',?,?,?)", args!(a_stale, old, old, old));
         let future_q = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,resume_at,at,updated) values(0,'hive','Future retry','q','queued',?,'direct','Prev run',?,?,?,?)", args!(aid2, now_ts - 5000, now_ts + 600_000, now_ts, now_ts));
-        let wait_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,depends_on,at,updated) values(0,'hive','Wait done','q','waiting_on',?,'checklist','Finished',?,?,?,?)", args!(a_idle, now_ts - 5000, wait_i, now_ts, now_ts));
+        let wait_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,depends_on,at,updated) values(0,'hive','Wait done','q','waiting_on',?,'checklist','Finished',?,?,?,?)", args!(a_idle, now_ts - 5000, dep_ok, now_ts, now_ts));
         let cyc_a = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'hive','Cyc A','q','waiting_on',?,'checklist',?,?)", args!(a_work, now_ts, now_ts));
         let cyc_b = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(0,'hive','Cyc B','q','waiting_on',?,'checklist',?,?,?)", args!(a_work, cyc_a, now_ts, now_ts));
         hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(cyc_b, json!([cyc_b]).to_string(), cyc_a));
