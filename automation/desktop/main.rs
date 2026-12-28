@@ -22,62 +22,28 @@ mod os {
     pub const KEYS: &str = "ctrl+c, alt+tab, enter, escape, down";
 
     pub fn host() -> String {
-        std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .or_else(|| std::env::var("HOSTNAME").ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Linux".into())
+        std::fs::read_to_string("/etc/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Linux".into())
     }
-    pub fn shell(cmd: &str) -> Command {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    }
-    fn unsupported<T>() -> Result<T, String> {
-        Err("desktop UI automation is only supported on macOS and Windows".into())
-    }
-    pub fn screenshot(_app: &str) -> Result<Value, String> {
-        unsupported()
-    }
-    pub fn list_apps() -> String {
-        "Open windows: (unsupported on Linux)".into()
-    }
+    pub fn shell(cmd: &str) -> Command { let mut c = Command::new("sh"); c.args(["-c", cmd]); c }
+    fn unsupported<T>() -> Result<T, String> { Err("desktop UI automation is only supported on macOS and Windows".into()) }
+    pub fn screenshot(_app: &str) -> Result<Value, String> { unsupported() }
+    pub fn list_apps() -> String { "Open windows: (unsupported on Linux)".into() }
     pub fn open_app(_app: &str) -> Result<String, String> { unsupported() }
     pub fn close_app(_app: &str) -> Result<String, String> { unsupported() }
     pub fn full_disk_access() -> bool { true }
     pub fn developer_mode() -> bool { false }
     pub fn blocks_automation_popup(_cmd: &str) -> bool { false }
-    pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> {
-        unsupported()
-    }
-    pub fn press_ui(_index: usize) -> Result<String, String> {
-        unsupported()
-    }
-    pub fn set_value_ui(_index: usize, _text: &str) -> Result<String, String> {
-        unsupported()
-    }
-    pub fn click(_x: f64, _y: f64, _right: bool, _count: i64) -> Result<(), String> {
-        unsupported()
-    }
-    pub fn drag(_x: f64, _y: f64, _to_x: f64, _to_y: f64) -> Result<(), String> {
-        unsupported()
-    }
-    pub fn scroll(_x: f64, _y: f64, _dx: i64, _dy: i64) -> Result<(), String> {
-        unsupported()
-    }
-    pub fn type_text(_text: &str, _app: &str) -> Result<(), String> {
-        unsupported()
-    }
-    pub fn type_password(_secret: &str, _app: &str, _index: Option<usize>, _enter: bool) -> Result<String, String> {
-        unsupported()
-    }
-    pub fn tcc_status() -> (bool, bool) {
-        (true, true)
-    }
-    pub fn key(_combo: &str, _app: &str) -> Result<(), String> {
-        unsupported()
-    }
+    pub fn read_ui(_app: &str, _query: &str) -> Result<String, String> { unsupported() }
+    pub fn press_ui(_index: usize) -> Result<String, String> { unsupported() }
+    pub fn set_value_ui(_index: usize, _text: &str) -> Result<String, String> { unsupported() }
+    pub fn click(_x: f64, _y: f64, _right: bool, _count: i64) -> Result<(), String> { unsupported() }
+    pub fn drag(_x: f64, _y: f64, _to_x: f64, _to_y: f64) -> Result<(), String> { unsupported() }
+    pub fn scroll(_x: f64, _y: f64, _dx: i64, _dy: i64) -> Result<(), String> { unsupported() }
+    pub fn type_text(_text: &str, _app: &str) -> Result<(), String> { unsupported() }
+    pub fn type_password(_secret: &str, _app: &str, _index: Option<usize>, _enter: bool) -> Result<String, String> { unsupported() }
+    pub fn tcc_status() -> (bool, bool) { (true, true) }
+    pub fn key(_combo: &str, _app: &str) -> Result<(), String> { unsupported() }
 }
 use harness::{connect, hook, mcp};
 
@@ -87,13 +53,7 @@ fn save(server: &str, token: &str, id: &str) -> Result<(), String> {
 }
 
 pub(crate) fn open(url: &str) {
-    let opener = if cfg!(windows) {
-        "Start-Process"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
+    let opener = if cfg!(windows) { "Start-Process" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     os::shell(&format!("{opener} '{url}'")).status().ok();
 }
 
@@ -443,6 +403,7 @@ fn main() {
             }
             hive_protocol::process::start_orphan_browser_reaper();
             harness::mcp::start_http_daemon();
+            browser_bridge::start();
             connect::auto();
             loop {
                 let raw_server = hive_protocol::load("node").map(|c| c.server).unwrap_or_default();
@@ -562,48 +523,25 @@ mod common {
             "set_value" => {
                 done(&os::set_value_ui(a["index"].as_u64().ok_or("set_value requires index")? as usize, st("text"))?)
             }
-            "click" => {
-                os::click(f("x"), f("y"), a["button"] == "right", a["count"].as_i64().unwrap_or(1).clamp(1, 3))?;
-                done("Clicked.")
-            }
-            "drag" => {
-                os::drag(f("x"), f("y"), f("to_x"), f("to_y"))?;
-                done("Dragged.")
-            }
-            "scroll" => {
-                os::scroll(f("x"), f("y"), f("dx") as i64, f("dy") as i64)?;
-                done("Scrolled.")
-            }
-            "type" => {
-                os::type_text(st("text"), st("app"))?;
-                done("Typed.")
-            }
+            "click" => { os::click(f("x"), f("y"), a["button"] == "right", a["count"].as_i64().unwrap_or(1).clamp(1, 3))?; done("Clicked.") }
+            "drag" => { os::drag(f("x"), f("y"), f("to_x"), f("to_y"))?; done("Dragged.") }
+            "scroll" => { os::scroll(f("x"), f("y"), f("dx") as i64, f("dy") as i64)?; done("Scrolled.") }
+            "type" => { os::type_text(st("text"), st("app"))?; done("Typed.") }
             "type_password" => {
-                if let Some(e) = a["credential_error"].as_str() {
-                    return Err(e.into());
-                }
+                if let Some(e) = a["credential_error"].as_str() { return Err(e.into()); }
                 let pw = a["password"].as_str().ok_or("No saved password delivered.")?;
                 let idx = a["index"].as_u64().or_else(|| a["i"].as_u64()).map(|v| v as usize);
                 done(&os::type_password(pw, st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
             }
-            "key" => {
-                os::key(st("keys"), st("app"))?;
-                done("Pressed.")
-            }
+            "key" => { os::key(st("keys"), st("app"))?; done("Pressed.") }
             #[cfg(target_os = "macos")]
             "take_over" => os::take_over(a),
             #[cfg(target_os = "macos")]
             "apple" => crate::os::apple::run(a),
             #[cfg(target_os = "macos")]
-            "hand_back" => {
-                os::give_back();
-                done("Handed Mac back.")
-            }
+            "hand_back" => { os::give_back(); done("Handed Mac back.") }
             #[cfg(target_os = "macos")]
-            "authenticate" => {
-                let idx = a["index"].as_u64().map(|v| v as usize);
-                done(&os::authenticate(st("app"), idx, a["enter"].as_bool().unwrap_or(false))?)
-            }
+            "authenticate" => { let idx = a["index"].as_u64().map(|v| v as usize); done(&os::authenticate(st("app"), idx, a["enter"].as_bool().unwrap_or(false))?) }
             "generate_app" => {
                 let spec = crate::app_gen::AppSpec::from_json(a)?;
                 let res = crate::app_gen::build_and_sign(&spec, None)?;
@@ -689,35 +627,18 @@ mod local {
     }
 
     pub fn up() -> bool {
-        ureq::get(&format!("{SERVER}/health"))
-            .timeout(Duration::from_secs(2))
-            .call()
-            .ok()
-            .and_then(|r| r.into_string().ok())
-            .and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| v["ok"] == true)
+        ureq::get(&format!("{SERVER}/health")).timeout(Duration::from_secs(2)).call().ok()
+            .and_then(|r| r.into_string().ok()).and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["ok"] == true && v["remote_bridge"] != true)
     }
 
     pub fn service_installed() -> bool {
         #[cfg(target_os = "macos")]
-        {
-            return std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join("Library/LaunchAgents/app.hive.server.plist")
-                .exists();
-        }
+        { return std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/LaunchAgents/app.hive.server.plist").exists(); }
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            return Command::new("reg")
-                .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Hive server"])
-                .creation_flags(0x0800_0000)
-                .output()
-                .is_ok_and(|o| o.status.success());
-        }
+        { use std::os::windows::process::CommandExt; return Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Hive server"]).creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success()); }
         #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            false
-        }
+        { false }
     }
 
     pub fn pair_at(base: &str, code: &str, kind: &str, name: &str) -> Result<String, String> {
@@ -824,45 +745,15 @@ mod status {
     use serde_json::{json, Value};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn now_ms() -> i64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-    }
-
-    fn exe_mtime() -> i64 {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0)
-    }
-
+    fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+    fn exe_mtime() -> i64 { std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0) }
     pub fn write(online: bool, server: &str, error: &str) {
         let p = hive_protocol::conf_path("status");
         let (tcc_ax, tcc_screen, tcc_fda, dev_mode) = (crate::os::tcc_status().0, crate::os::tcc_status().1, crate::os::full_disk_access(), crate::os::developer_mode());
-        let prev_mtime = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v["app_mtime"].as_i64())
-            .unwrap_or(0);
+        let prev_mtime = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["app_mtime"].as_i64()).unwrap_or(0);
         let cur_mtime = exe_mtime();
-        let tcc_stale = cfg!(target_os = "macos")
-            && prev_mtime > 0
-            && cur_mtime != prev_mtime
-            && (!tcc_ax || !tcc_screen);
-        let payload = json!({
-            "online": online,
-            "server": server,
-            "error": error,
-            "tcc_ax": tcc_ax,
-            "tcc_screen": tcc_screen,
-            "tcc_fda": tcc_fda,
-            "dev_mode": dev_mode,
-            "tcc_stale": tcc_stale,
-            "app_mtime": cur_mtime,
-            "updated": now_ms(),
-        });
+        let tcc_stale = cfg!(target_os = "macos") && prev_mtime > 0 && cur_mtime != prev_mtime && (!tcc_ax || !tcc_screen);
+        let payload = json!({"online":online,"server":server,"error":error,"tcc_ax":tcc_ax,"tcc_screen":tcc_screen,"tcc_fda":tcc_fda,"dev_mode":dev_mode,"tcc_stale":tcc_stale,"app_mtime":cur_mtime,"updated":now_ms()});
         let _ = hive_protocol::write_private_atomic(&p, payload.to_string().as_bytes());
     }
 
@@ -870,33 +761,10 @@ mod status {
         let (tcc_ax, tcc_screen) = crate::os::tcc_status();
         let cfg = hive_protocol::load("node");
         let server = cfg.as_ref().map(|c| c.server.clone()).unwrap_or_default();
-        let online = crate::p2p::load()
-            .and_then(|c| {
-                ureq::get(&format!("{}/api/me", c.server))
-                    .timeout(std::time::Duration::from_secs(10))
-                    .set("authorization", &format!("Bearer {}", c.token))
-                    .call()
-                    .ok()
-            })
-            .is_some();
+        let online = crate::p2p::load().and_then(|c| ureq::get(&format!("{}/api/me", c.server)).timeout(std::time::Duration::from_secs(10)).set("authorization", &format!("Bearer {}", c.token)).call().ok()).is_some();
         let legacy_ts = server.contains(".ts.net");
-        let hint = if legacy_ts {
-            "Legacy Tailscale server URL detected in node.json. Switch to your server's https:// URL or run locally."
-        } else if cfg!(target_os = "macos") && (!tcc_ax || !tcc_screen) {
-            "macOS Accessibility or Screen Recording permission is missing (after updates, remove Hive with '-' in Privacy & Security and re-add, or run tccutil reset)."
-        } else {
-            ""
-        };
-        json!({
-            "online": online,
-            "server": server,
-            "legacy_tailscale": legacy_ts,
-            "local_server_up": crate::local::up(),
-            "tcc_ax": tcc_ax,
-            "tcc_screen": tcc_screen,
-            "hint": hint,
-        })
-        .to_string()
+        let hint = if legacy_ts { "Legacy Tailscale server URL detected in node.json. Switch to your server's https:// URL or run locally." } else if cfg!(target_os = "macos") && (!tcc_ax || !tcc_screen) { "macOS Accessibility or Screen Recording permission is missing (after updates, remove Hive with '-' in Privacy & Security and re-add, or run tccutil reset)." } else { "" };
+        json!({"online":online,"server":server,"legacy_tailscale":legacy_ts,"local_server_up":crate::local::up(),"tcc_ax":tcc_ax,"tcc_screen":tcc_screen,"hint":hint}).to_string()
     }
 }
 
@@ -934,11 +802,7 @@ mod p2p {
         let part = bin.join(format!("{name}.part"));
         std::io::copy(&mut r.into_reader(), &mut std::fs::File::create(&part).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).ok();
-        }
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755)).ok(); }
         std::fs::rename(&part, &exe).map_err(|e| e.to_string())?;
         std::fs::write(&stamp, hive_protocol::DEVICES).ok();
         Ok(exe)
@@ -1265,38 +1129,18 @@ mod daemon_guard {
     }
 
     pub struct Lock(File);
-    impl Drop for Lock {
-        fn drop(&mut self) {
-            let _ = &self.0;
-        }
-    }
-
-    fn try_lock(file: &File) -> bool {
-        unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
-    }
-
+    impl Drop for Lock { fn drop(&mut self) { let _ = &self.0; } }
+    fn try_lock(file: &File) -> bool { unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 } }
     fn read_pid(file: &mut File) -> Option<i32> {
-        let mut s = String::new();
-        file.seek(SeekFrom::Start(0)).ok()?;
-        file.read_to_string(&mut s).ok()?;
+        let mut s = String::new(); file.seek(SeekFrom::Start(0)).ok()?; file.read_to_string(&mut s).ok()?;
         s.trim().parse::<i32>().ok().filter(|&p| p > 1)
     }
-
     fn write_pid(file: &mut File) {
-        let _ = file.set_len(0);
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = writeln!(file, "{}", std::process::id());
-        let _ = file.flush();
+        let _ = file.set_len(0); let _ = file.seek(SeekFrom::Start(0)); let _ = writeln!(file, "{}", std::process::id()); let _ = file.flush();
     }
-
     fn wait_for_lock(file: &File, max: Duration) -> bool {
         let end = Instant::now() + max;
-        while Instant::now() < end {
-            if try_lock(file) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        while Instant::now() < end { if try_lock(file) { return true; } std::thread::sleep(Duration::from_millis(50)); }
         try_lock(file)
     }
 
@@ -1334,6 +1178,104 @@ mod daemon_guard {
                 std::process::exit(0);
             }
         });
+    }
+}
+
+mod browser_bridge {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    pub const ADDR: &str = "127.0.0.1:8790";
+    pub fn is_remote(s: &str) -> bool {
+        let l = s.trim().trim_end_matches('/').to_ascii_lowercase();
+        (l.starts_with("https://") || l.starts_with("http://")) && !matches!(l.as_str(), "http://127.0.0.1:8790" | "http://localhost:8790")
+    }
+    fn ext_origin(o: &str) -> bool {
+        let l = o.trim().to_ascii_lowercase();
+        !l.chars().any(char::is_control) && ["safari-web-extension://", "chrome-extension://", "moz-extension://"].iter().any(|p| l.starts_with(p))
+    }
+    fn loopback_origin(o: &str) -> bool {
+        let l = o.trim().to_ascii_lowercase();
+        !l.chars().any(char::is_control) && l.strip_prefix("http://").is_some_and(|r| r.split_once(':').map_or(matches!(r, "127.0.0.1" | "localhost"), |(h, p)| matches!(h, "127.0.0.1" | "localhost") && p.parse::<u16>().is_ok()))
+    }
+    fn remote_node() -> Option<hive_protocol::Conf> { hive_protocol::load("node").filter(|c| is_remote(&c.server) && !c.token.trim().is_empty()) }
+    pub fn start() {
+        std::thread::spawn(|| loop {
+            if remote_node().is_none() { std::thread::sleep(Duration::from_secs(3)); continue; }
+            let Ok(listener) = TcpListener::bind(ADDR) else { std::thread::sleep(Duration::from_secs(3)); continue; };
+            let _ = listener.set_nonblocking(true);
+            let mut last = Instant::now();
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => { std::thread::spawn(move || handle_conn(s)); }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if last.elapsed() >= Duration::from_secs(2) { if remote_node().is_none() { break; } last = Instant::now(); }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    pub fn respond(method: &str, path: &str, host: &str, origin: Option<&str>, body: &[u8], node: Option<hive_protocol::Conf>) -> (u16, String, Option<String>) {
+        if !matches!(host.trim().to_ascii_lowercase().as_str(), "127.0.0.1:8790" | "localhost:8790") { return (403, r#"{"error":"forbidden host"}"#.into(), None); }
+        let check_origin = |allow_loopback: bool| match origin {
+            None => (true, None),
+            Some(o) if ext_origin(o) => (true, Some(o.trim().to_string())),
+            Some(o) if allow_loopback && loopback_origin(o) => (true, Some(o.trim().to_string())),
+            Some(_) => (false, None),
+        };
+        match (method, path) {
+            ("GET", "/health") => (200, r#"{"ok":true,"remote_bridge":true}"#.into(), check_origin(true).1),
+            ("OPTIONS", "/api/pair") => match check_origin(false) { (true, c) => (204, String::new(), c), _ => (403, r#"{"error":"forbidden origin"}"#.into(), None) },
+            ("POST", "/api/pair") => {
+                let (ok, cors) = check_origin(false);
+                if !ok { return (403, r#"{"error":"forbidden origin"}"#.into(), None); }
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                if v["kind"].as_str() != Some("browser") { return (403, r#"{"error":"only browser pairing is allowed"}"#.into(), cors); }
+                let Some(c) = node.filter(|c| is_remote(&c.server) && !c.token.trim().is_empty()) else { return (503, r#"{"error":"no remote node configured"}"#.into(), cors); };
+                let (srv, name) = (c.server.trim().trim_end_matches('/'), v["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Safari"));
+                let r = ureq::post(&format!("{srv}/api/pair")).timeout(Duration::from_secs(10)).set("authorization", &format!("Bearer {}", c.token))
+                    .set("content-type", "application/json").send_string(&serde_json::json!({"kind":"browser","name":name,"code":""}).to_string());
+                match r {
+                    Ok(resp) => match resp.into_string().ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|j| j["token"].as_str().filter(|t| !t.is_empty()).map(String::from)) {
+                        Some(tok) => (200, serde_json::json!({"token":tok,"server":srv}).to_string(), cors),
+                        None => (502, r#"{"error":"upstream returned no token"}"#.into(), cors),
+                    },
+                    Err(ureq::Error::Status(code, _)) => (code, serde_json::json!({"error":format!("upstream answered {code}")}).to_string(), cors),
+                    Err(_) => (502, r#"{"error":"failed to reach remote server"}"#.into(), cors),
+                }
+            }
+            _ => (404, r#"{"error":"not found"}"#.into(), None),
+        }
+    }
+    fn handle_conn(mut stream: TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5))); let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 2048]);
+        let head_end = loop {
+            let Ok(n) = stream.read(&mut tmp) else { return }; if n == 0 { return; }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break i; } if buf.len() > 16 * 1024 { return; }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.lines(); let mut rp = lines.next().unwrap_or("").split_whitespace();
+        let (method, path) = (rp.next().unwrap_or(""), rp.next().unwrap_or("").split('?').next().unwrap_or(""));
+        let (mut clen, mut host, mut origin) = (0usize, String::new(), None::<String>);
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() { "content-length" => clen = v.trim().parse().unwrap_or(0).min(16 * 1024), "host" => host = v.trim().into(), "origin" => origin = Some(v.trim().into()), _ => {} }
+            }
+        }
+        let body_start = head_end + 4;
+        while buf.len() < body_start + clen { let Ok(n) = stream.read(&mut tmp) else { return }; if n == 0 { break; } buf.extend_from_slice(&tmp[..n]); }
+        let (status, resp_body, cors) = respond(method, path, &host, origin.as_deref(), &buf[body_start..buf.len().min(body_start + clen)], remote_node());
+        let reason = match status { 200 => "OK", 204 => "No Content", 403 => "Forbidden", 404 => "Not Found", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Error" };
+        let mut out = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n");
+        if let Some(o) = cors { out.push_str(&format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nVary: Origin\r\n")); }
+        if status != 204 { out.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", resp_body.len())); }
+        out.push_str("\r\n"); let _ = stream.write_all(out.as_bytes());
+        if status != 204 { let _ = stream.write_all(resp_body.as_bytes()); }
     }
 }
 
@@ -1402,6 +1344,43 @@ mod instance_tests {
         let tx = super::wait_for_inbox_dirty_with_heartbeat(&path, &["sess-a".into()], 3, 1, || super::WaitHeartbeat::Transferred);
         assert_eq!(tx, super::WaitOutcome::Transferred);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn browser_bridge_guards_origins_kind_and_proxies_pair() {
+        use std::io::{Read, Write};
+        assert!(!super::browser_bridge::is_remote("http://127.0.0.1:8790") && !super::browser_bridge::is_remote("http://localhost:8790/"));
+        assert!(super::browser_bridge::is_remote("https://cloud.example") && super::browser_bridge::is_remote("http://127.0.0.1:9999"));
+        let respond = super::browser_bridge::respond;
+        assert_eq!(respond("GET", "/health", "evil.example", None, b"", None).0, 403);
+        assert_eq!(respond("GET", "/health", "127.0.0.1:9999", None, b"", None).0, 403);
+        let (hs, hb, hc) = respond("GET", "/health", "127.0.0.1:8790", Some("safari-web-extension://abc"), b"", None);
+        assert_eq!((hs, serde_json::from_str::<serde_json::Value>(&hb).unwrap(), hc.as_deref()), (200, serde_json::json!({"ok":true,"remote_bridge":true}), Some("safari-web-extension://abc")));
+        assert_eq!(respond("GET", "/health", "localhost:8790", Some("https://evil.example"), b"", None).2, None);
+        for o in ["safari-web-extension://abc", "chrome-extension://xyz", "moz-extension://123"] {
+            assert_eq!((respond("OPTIONS", "/api/pair", "127.0.0.1:8790", Some(o), b"", None).0, respond("OPTIONS", "/api/pair", "127.0.0.1:8790", Some(o), b"", None).2.as_deref()), (204, Some(o)));
+        }
+        assert_eq!(respond("OPTIONS", "/api/pair", "127.0.0.1:8790", None, b"", None).0, 204);
+        assert_eq!(respond("OPTIONS", "/api/pair", "127.0.0.1:8790", Some("https://evil.example"), b"", None).0, 403);
+        assert_eq!(respond("POST", "/api/pair", "127.0.0.1:8790", Some("https://evil.example"), br#"{"kind":"browser"}"#, None).0, 403);
+        assert_eq!(respond("POST", "/api/pair", "127.0.0.1:8790", Some("safari-web-extension://abc"), br#"{"kind":"mac","name":"Mac"}"#, None).0, 403);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048]; let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"token":"minted-browser-tok"}"#;
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            req
+        });
+        let node = Some(hive_protocol::Conf { server: addr.clone(), token: "vm-node-tok".into(), id: "mac-1".into() });
+        let (st, rb, rc) = respond("POST", "/api/pair", "localhost:8790", Some("chrome-extension://xyz"), br#"{"kind":"browser","name":"Chrome"}"#, node);
+        assert_eq!((st, rc.as_deref()), (200, Some("chrome-extension://xyz")));
+        let rv: serde_json::Value = serde_json::from_str(&rb).unwrap();
+        assert_eq!((rv["token"].as_str(), rv["server"].as_str()), (Some("minted-browser-tok"), Some(addr.as_str())));
+        let got = srv.join().unwrap();
+        assert!(got.to_ascii_lowercase().contains("authorization: bearer vm-node-tok") && got.contains(r#""kind":"browser""#) && got.contains(r#""name":"Chrome""#) && got.contains(r#""code":"""#), "mock saw: {got}");
     }
 }
 

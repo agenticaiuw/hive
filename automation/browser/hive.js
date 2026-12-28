@@ -92,8 +92,9 @@ export async function reconnectLocal(c) {
   if (!candidates.includes(LOCAL)) candidates.push(LOCAL);
   const canRepairLocal = !configured || configured === LOCAL;
   for (const base of candidates) {
-    if (!(await probeHealth(base))) continue;
-    if (c?.token) {
+    const health = await probeHealth(base);
+    if (!health) continue;
+    if (c?.token && !(base === LOCAL && health.remote_bridge === true)) {
       const me = await directFetch(base, '/api/me', { headers: { authorization: `Bearer ${c.token}` }, timeout: 3000 });
       try {
         if (me.status === 200 && JSON.parse(me.body).ok === true) {
@@ -103,7 +104,7 @@ export async function reconnectLocal(c) {
         }
       } catch {}
     }
-    if (base === LOCAL && canRepairLocal) {
+    if (base === LOCAL && (canRepairLocal || health.remote_bridge === true)) {
       try {
         const paired = await pair(base, '');
         await chrome.storage.local.set({ pairNote: '' });
@@ -130,9 +131,11 @@ async function pair(server, code) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `Hive answered ${r.status}`);
   if (!j.token) throw new Error('Hive did not return a browser pairing.');
+  const rawServer = typeof j.server === 'string' ? j.server.trim() : '';
+  const targetServer = /^https?:\/\//i.test(rawServer) ? rawServer.replace(/\/+$/, '') : server;
   const prev = await conf();
-  const c = { server, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name, engine, platform };
-  await chrome.storage.local.set(prev?.server === server ? { hive: c } : { hive: c, last: [] });
+  const c = { server: targetServer, token: j.token, id: prev?.id || `browser-${crypto.randomUUID().slice(0, 8)}`, name, engine, platform };
+  await chrome.storage.local.set(prev?.server === targetServer ? { hive: c } : { hive: c, last: [] });
   return c;
 }
 

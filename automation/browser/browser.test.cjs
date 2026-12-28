@@ -957,7 +957,7 @@ test('popup task cards support compact and older server responses', async () => 
   assert.equal(elements.workBox.hidden, false);
 });
 
-function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async () => null, pollTimeoutMs = 40, helloIntervalMs = 50, fastRetryMs = 20 } = {}) {
+function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async () => null, joinLocal = async () => null, pollTimeoutMs = 40, helloIntervalMs = 50, fastRetryMs = 20 } = {}) {
   const src = code('worker.js');
   const start = src.indexOf("const KEEPALIVE_ALARM = 'hive-keepalive'"), end = src.indexOf('\nchrome.runtime.onMessage.addListener(', start);
   assert.ok(start >= 0 && end > start, 'keepalive block must exist in worker.js');
@@ -983,7 +983,7 @@ function makeKeepaliveHarness({ initialConf = null, api, reconnectLocal = async 
       navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/18.0 Safari/605.1.15' },
       setTimeout: trackTimeout, clearTimeout: trackClear, setInterval: () => 0,
       REAP_INTERVAL_MS: 10_000, TOOLS: [], NOTES: 'test', agentTabs: new Map(),
-      conf: async () => currentConf, api, reconnectLocal, joinLocal: async () => null,
+      conf: async () => currentConf, api, reconnectLocal, joinLocal,
       run: () => {}, reapAgentTabs: async () => [], pending: () => {}, flushIdeaQueue: () => {},
     },
   );
@@ -1222,6 +1222,64 @@ test('CSP-proof agent-icon.png favicon works on Chromium strict-CSP sites while 
   });
   assert.equal(p4.doc.getElementById('__hive_agent_favicon'), null, 'Safari must remove any legacy __hive_agent_favicon');
   assert.deepEqual(p4.links.map((l) => l.getAttribute('rel')), p4.rels, 'Safari must restore any legacy neutralized icon rels');
+});
+
+test('remote_bridge auto-pairs Safari directly to Cloud VM, heals stale remote tokens, and triggers on alarm wake', async () => {
+  const cloud = 'https://cloud.example';
+  const { lib: lJoin, stored: sJoin } = hive({
+    fetch: async (u) => {
+      if (u === `${lJoin.LOCAL}/health`) return new Response('{"ok":true,"remote_bridge":true}', { status: 200 });
+      if (u === `${lJoin.LOCAL}/api/pair`) return new Response(JSON.stringify({ token: 'vm-fresh-1', server: `${cloud}/` }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const joined = await lJoin.joinLocal();
+  assert.deepEqual([joined?.server, joined?.token, sJoin.hive?.server, sJoin.hive?.token], [cloud, 'vm-fresh-1', cloud, 'vm-fresh-1']);
+
+  const seenUrls = [];
+  const { lib: lHeal, stored: sHeal } = hive({
+    fetch: async (u) => {
+      seenUrls.push(u);
+      if (u === `${cloud}/health`) return new Response('{"ok":true}', { status: 200 });
+      if (u === `${cloud}/api/me`) return new Response('{"error":"unauthorized"}', { status: 401 });
+      if (u === `${lHeal.LOCAL}/health`) return new Response('{"ok":true,"remote_bridge":true}', { status: 200 });
+      if (u === `${lHeal.LOCAL}/api/pair`) return new Response(JSON.stringify({ token: 'vm-healed-2', server: cloud }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const healed = await lHeal.reconnectLocal({ server: cloud, token: 'stale-vm-tok', id: 'b-9', name: 'Safari' });
+  assert.deepEqual([healed?.server, healed?.token, sHeal.hive?.server, sHeal.hive?.token], [cloud, 'vm-healed-2', cloud, 'vm-healed-2']);
+  assert.ok(!seenUrls.includes(`${lHeal.LOCAL}/api/me`), 'remote_bridge must skip spurious LOCAL /api/me probe');
+
+  let joinCalls = 0, daemonReady = false, releasePoll = null;
+  const apiCalls = [];
+  const h = makeKeepaliveHarness({
+    pollTimeoutMs: 500, helloIntervalMs: 500,
+    joinLocal: async () => {
+      joinCalls += 1;
+      if (!daemonReady) return null;
+      const c = { id: 'b-alarm', name: 'Safari', server: cloud, token: 'vm-alarm-3' };
+      h.setConf(c);
+      return c;
+    },
+    api: async (_c, path) => {
+      apiCalls.push(path);
+      if (path === '/api/node/hello') return { ok: true };
+      if (path.startsWith('/api/node/next')) return new Promise((r) => { releasePoll = () => r(null); });
+      return null;
+    },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual([h.ctx.getState().running, apiCalls.length], [false, 0]);
+    const callsBeforeAlarm = joinCalls;
+    daemonReady = true;
+    h.listeners.onAlarm({ name: 'hive-keepalive' });
+    for (let i = 0; i < 30 && !apiCalls.some((p) => p.startsWith('/api/node/next')); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(joinCalls, callsBeforeAlarm + 1, 'concurrent here() + wakeLoop() on alarm must dedupe joinLocal()');
+    assert.deepEqual(apiCalls, ['/api/node/hello', '/api/node/next?id=b-alarm']);
+    assert.equal(h.ctx.getState().running, true);
+  } finally { if (releasePoll) releasePoll(); h.dispose(); }
 });
 
 test('reapAgentTabs preserves tabs while owning agent has any active (working/open/needs) task, rebinds off done task, and honors <5s grace window', async () => {

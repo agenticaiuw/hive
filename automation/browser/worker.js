@@ -714,9 +714,10 @@ async function run(c, call) {
 const KEEPALIVE_ALARM = 'hive-keepalive', POLL_TIMEOUT_MS = 55_000, POLL_STALE_MS = POLL_TIMEOUT_MS + 5_000;
 const HELLO_TIMEOUT_MS = 15_000, HELLO_INTERVAL_MS = 45_000, FAST_RETRY_MS = 1_000, MAX_RETRY_MS = 15_000;
 let running = false, offline = false, lastHelloAt = 0, pollStartedAt = 0, loopGen = 0, retryDelay = 0;
-let activePoll = null, retryTimer = null, helloInFlight = null, alarmReady = false;
+let activePoll = null, retryTimer = null, helloInFlight = null, joinInFlight = null, alarmReady = false;
 const isTransientError = (e) => !e || e.timedOut || e.pollTimeout || e.aborted || e.name === 'TimeoutError' || e.name === 'AbortError'
   || (Number(e.status) ? [408, 502, 503, 504, 520, 521, 522, 523, 524].includes(Number(e.status)) : !/\b(400|401|403|404|410)\b/.test(String(e.message || e)));
+const tryAutoPair = () => (joinInFlight ||= joinLocal().catch(() => null).finally(() => { joinInFlight = null; }));
 const ensureKeepaliveAlarm = () => {
   try {
     const p = chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
@@ -757,7 +758,12 @@ async function loop() {
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
   running = true; const myGen = ++loopGen; let nextDelay = -1;
   try {
-    for (let c = await conf(); c && loopGen === myGen; c = await conf()) {
+    let c = await conf();
+    if (!c && loopGen === myGen) {
+      c = await tryAutoPair();
+      if (c && loopGen === myGen) { offline = false; lastHelloAt = 0; }
+    }
+    for (; c && loopGen === myGen; c = await conf()) {
       await sendHello(c); if (loopGen !== myGen) break;
       offline = false;
       const call = await pollNext(c); if (loopGen !== myGen) break;
@@ -815,7 +821,7 @@ chrome.storage?.onChanged?.addListener?.((ch) => {
 setInterval(() => { if (agentTabs.size) reapNow(false); }, REAP_INTERVAL_MS);
 wakeLoop();
 async function here() {
-  const c = await conf(); if (!c) { if (await joinLocal().catch(() => null)) wakeLoop({ restart: true }); return; }
+  const c = await conf(); if (!c) { if (await tryAutoPair() && !running) wakeLoop({ restart: true }); return; }
   if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; lastHelloAt = 0; wakeLoop({ heartbeat: true }); }
 }
 here();
