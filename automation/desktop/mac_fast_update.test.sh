@@ -179,13 +179,17 @@ else
   echo "SKIP: swiftc not installed in this environment"
 fi
 
-# 4. .github/workflows/release.yml YAML & CI speedup checks
-python3 - "$REL" <<'PY'
+# 4. .github/workflows YAML & CI speedup checks
+python3 - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'PY'
 import sys, yaml
+for wf in sys.argv[1:]:
+    with open(wf, "r", encoding="utf-8") as f:
+        wraw = f.read()
+    yaml.safe_load(wraw)
+    assert "macos-15-intel" not in wraw, f"{wf} still references macos-15-intel"
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     raw = f.read()
 doc = yaml.safe_load(raw)
-assert "macos-15-intel" not in raw, "release.yml still references macos-15-intel"
 mac = doc["jobs"]["mac"]
 assert mac["runs-on"] == "macos-15", f"expected mac runs-on macos-15, got {mac['runs-on']}"
 steps_run = "\n".join(s.get("run", "") for s in mac["steps"])
