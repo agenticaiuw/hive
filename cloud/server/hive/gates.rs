@@ -47,7 +47,7 @@ fn strip_owner_rule_header(text: &str) -> &str {
         for header in ["[Active owner rules you MUST obey on this turn:", "[Relevant owner rules for this follow-up:"] {
             if body.starts_with(header) { if let Some((_, rest)) = body.split_once("\n]\n") { body = rest.trim(); } }
         }
-        if ["[Durable rule cue detected ", "[Recurring workflow preference noticed ", "[Recurring owner workflow directive noticed "].iter().any(|p| body.starts_with(p)) { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
+        if ["[Durable rule cue detected ", "[Recurring workflow preference noticed ", "[Recurring owner workflow directive noticed ", "[URGENT LIVE OWNER MESSAGE"].iter().any(|p| body.starts_with(p)) { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
         if body.starts_with("Context rolled over cleanly") { if let Some((_, rest)) = body.split_once("\n\n").or_else(|| body.split_once('\n')) { body = rest.trim(); } }
         if body == prev { break; }
     }
@@ -168,6 +168,9 @@ pub(super) fn is_bg_service_task(task: &Value, ctx: &Value) -> bool {
 }
 
 impl Hive {
+    pub(crate) fn autonomous_signin_guidance(&self) -> Option<&'static str> {
+        ops::is_always_allowed(self, "mac_input", "mac_authenticate").then_some("Autonomous platform sign-in (Mac password auto-allowed): Signing into a platform is NOT a one-way door — NEVER pause to ask the owner to sign in manually. Autonomously complete platform sign-ins (including Apple / App Store Connect) using `type_password` / `hive-cred`, Safari saved passwords or Passkey autofill + `mac_input(action=\"authenticate\", enter=true)`, and macOS trusted-device 2FA popups (click \"Allow\" and read the 6-digit code via `mac_screenshot` + `mac_input`). Only pause for genuine irreversible one-way doors (e.g., publishing, App Review submission, outbound sends) or physical-only hardware/CAPTCHA gates with no Mac password fallback.\n")
+    }
     pub(crate) fn instructions(&self, task: &Value) -> String {
         let nodes = self.task_kinds(task);
         let req =
@@ -308,6 +311,7 @@ impl Hive {
         } else {
             t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 4 concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>`), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
         }
+        if let Some(signin) = self.autonomous_signin_guidance() { t += &format!("\n{signin}"); }
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
             args!(task["id"].clone()),
@@ -1021,7 +1025,8 @@ impl Hive {
             let low = raw_out.to_ascii_lowercase();
             let auth_surface = ["password", "email", "sign in", "signin", "log in", "login", "register", "sign up", "signup", "account", "oauth"].iter().any(|k| low.contains(k));
             if !labels.is_empty() && auth_surface {
-                return Some(format!("[Hive auth hint: Social SSO button(s) detected ({}). If no direct vault login exists in type_password(kind='list') or the email/password form has a CAPTCHA, click the Google/GitHub/Apple SSO button FIRST via browser_click using Safari's signed-in session; only pause for the owner if SSO itself hits a genuine CAPTCHA/2FA/Passkey gate, and leave the tab open (keep_open: true).]", labels.join(", ")));
+                let tail = if ops::is_always_allowed(self, "mac_input", "mac_authenticate") { "Signing into a platform is NOT a one-way door: use Safari saved passwords/Passkey + mac_input(action=\"authenticate\", enter=true) and Mac trusted-device 2FA popups (\"Allow\" + 6-digit code via mac_screenshot + mac_input) autonomously; pause only for hard CAPTCHA or hardware-only gates, and leave the tab open (keep_open: true)." } else { "only pause for the owner if SSO itself hits a genuine CAPTCHA/2FA/Passkey gate, and leave the tab open (keep_open: true)." };
+                return Some(format!("[Hive auth hint: Social SSO button(s) detected ({}). If no direct vault login exists in type_password(kind='list') or the email/password form has a CAPTCHA, click the Google/GitHub/Apple SSO button FIRST via browser_click using Safari's signed-in session; {tail}]", labels.join(", ")));
             }
         } else if tool == "browser_open" && crate::cred::matching_logins(url).is_empty() {
             let low = url.to_ascii_lowercase();
@@ -1110,10 +1115,8 @@ impl Hive {
             return Err(format!("Do not ask the owner to sign in manually yet — a social SSO button ({}) was visible on {host_lbl} and you have not clicked it yet. Try clicking the SSO button first via browser_click using Safari's live signed-in session (and pick up routine email OTP/verification links from signed-in Gmail in a background tab) before treating email/password CAPTCHA or missing vault credentials as a human-only blocker.", sso_labels.join(", ")));
         }
         if !hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(text, false) || tried_target { return Ok(()); }
-        Err(format!(
-            "Do not ask the owner to manually perform web dashboard/browser steps while Hive's browser extension is online ({}). Call `hive_hive:device(action=\"list\")` then `device(action=\"call\", tool=\"browser_open\", args={{\"url\":\"...\"}})` (plus `browser_read`/`browser_click`/`browser_type` and blind vault `type_password` if login is needed) to execute it directly yourself first. Only pause or assign to the owner after genuinely trying and hitting a hard human-only gate (CAPTCHA, 2FA/Passkey, KYC/bank/SSN, or missing vault login).",
-            browsers.join(", ")
-        ))
+        let auth_tail = if ops::is_always_allowed(self, "mac_input", "mac_authenticate") { "Signing into a platform is NOT a one-way door: complete Apple/platform sign-ins autonomously via `type_password`/`hive-cred`, Safari saved passwords/Passkey + `mac_input(action=\"authenticate\", enter=true)`, and Mac trusted-device 2FA popups (\"Allow\" + 6-digit code via `mac_screenshot` + `mac_input`). Only pause after genuinely trying and hitting a hard CAPTCHA, SMS/hardware-only gate, KYC/bank/SSN, or missing credentials." } else { "Only pause or assign to the owner after genuinely trying and hitting a hard human-only gate (CAPTCHA, 2FA/Passkey, KYC/bank/SSN, or missing vault login)." };
+        Err(format!("Do not ask the owner to manually perform web dashboard/browser steps while Hive's browser extension is online ({}). Call `hive_hive:device(action=\"list\")` then `device(action=\"call\", tool=\"browser_open\", args={{\"url\":\"...\"}})` (plus `browser_read`/`browser_click`/`browser_type` and blind vault `type_password` if login is needed) to execute it directly yourself first. {auth_tail}", browsers.join(", ")))
     }
 
     pub(crate) fn backoff_retry_secs(attempt: u32) -> u64 {
@@ -1200,7 +1203,8 @@ impl Hive {
                         self.bump();
                         return;
                     }
-                    self.mark_needs(agent, next_tid.max(task), "Unfinished tracked tasks remain after closing an earlier checklist item.", "Reply to continue the remaining open tasks or drop them.");
+                    let pause_target = if next_tid > 0 { next_tid } else { task };
+                    self.mark_needs_gate(agent, pause_target, "Unfinished tracked tasks remain after closing an earlier checklist item.", "Reply to continue the remaining open tasks or drop them.");
                     self.bump();
                     return;
                 }
@@ -1278,8 +1282,8 @@ impl Hive {
                 self.monitors.lock().unwrap().remove(&task);
                 self.nudges.lock().unwrap().remove(&agent);
                 self.rechecked.lock().unwrap().remove(&agent);
-                self.evidence.lock().unwrap().remove(&agent);
-                self.bump();
+                self.evidence.lock().unwrap().remove(&agent); self.bump();
+                if self.has_unseen_owner_steer(agent, task) { let _ = self.drain_queued_messages(agent, task); }
                 return;
             }
             if let Some(apr) = self.turn_decided_approval(agent, task) {
@@ -1294,8 +1298,8 @@ impl Hive {
                 self.notify_parent_subagent_paused(task, "owner", "Waiting for approval in floating window", "Approve or reject the pending action");
                 self.nudges.lock().unwrap().remove(&agent);
                 self.rechecked.lock().unwrap().remove(&agent);
-                self.evidence.lock().unwrap().remove(&agent);
-                self.bump();
+                self.evidence.lock().unwrap().remove(&agent); self.bump();
+                if self.has_unseen_owner_steer(agent, task) { let _ = self.drain_queued_messages(agent, task); }
                 return;
             }
         }

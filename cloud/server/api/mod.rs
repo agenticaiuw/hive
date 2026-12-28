@@ -713,8 +713,12 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let fu_id = b["follows_up_task_id"].as_i64().unwrap_or(0);
             let want_queue = b["queue"] == true || s(&b["delivery"]) == "queue";
             let desktop_delivered = !want_queue && s(&b["delivery"]) == "desktop_ui";
-            let auto_queue = !want_queue && !desktop_delivered && b["interrupt"] != true && hive.is_task_agent_running(tid);
-            let res = if want_queue || auto_queue { hive.queue_owner_message(tid, &txt, fu_id) } else { hive.message_task_with_delivery(tid, 0, &txt, "owner", fu_id, desktop_delivered).map(|()| json!({"ok":true,"queued":false,"delivery":if desktop_delivered { "desktop_ui" } else { "server" }})) };
+            let send_now = !want_queue && !desktop_delivered && (b["interrupt"] == true || s(&b["delivery"]) == "now");
+            let res = if want_queue {
+                hive.queue_owner_message(tid, &txt, fu_id)
+            } else {
+                hive.send_owner_message(tid, &txt, fu_id, desktop_delivered, send_now)
+            };
             ok_or(res.map(|out| {
                 crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("msg:{tid}:{cmid}"), out.clone()); }

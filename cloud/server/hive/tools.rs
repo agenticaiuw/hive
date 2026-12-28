@@ -39,6 +39,15 @@ impl Hive {
         Ok(hive_protocol::mcp::answer(m, "", tools, |name, a| {
             if name != "end_turn" { return self.run_tool(name, a, agent, tid); }
             if !a["done"].is_boolean() { return (false, "Give done (true/false), with outcome or why+need.".into(), vec![]); }
+            if let Some(steer_banner) = self.consume_live_owner_steers(agent, tid) {
+                return (
+                    false,
+                    format!(
+                        "Cannot end turn yet — an urgent live owner message arrived mid-turn and must be addressed first.\n\n{steer_banner}"
+                    ),
+                    vec![],
+                );
+            }
             if let Some(infs) = a["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, tid, "end_turn", infs);
             }
@@ -235,7 +244,7 @@ impl Hive {
         let rec = |st: &str, out: &str| self.log(agent, task, 0, "tool-item", &json!({"id":id,"type":"mcpToolCall","tool":name,"arguments":arguments,"status":st,"output":out}).to_string());
         rec("inProgress", "");
         let ev_cmd = if matches!(name, "vm_shell" | "mac_shell" | "windows_shell") { s(&a["command"]) } else { name.into() };
-        match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
+        let (ok, mut text, images) = match self.tool_inner_opts(name, a, agent, task, check_node).and_then(|v| if v["error"].is_null() { Ok(v) } else { Err(s(&v["error"])) }) {
             Ok(v) => {
                 self.record_evidence_for_epoch(agent, call_epoch, false, &ev_cmd, None);
                 let images: Vec<String> = v["images"].as_array().map(|i| i.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -265,7 +274,13 @@ impl Hive {
                 rec("failed", &e);
                 (false, e, vec![])
             }
+        };
+        if agent > 0 && name != "end_turn" && !self.is_external_agent(agent) {
+            if let Some(steer_banner) = self.consume_live_owner_steers(agent, task) {
+                text = if text.trim().is_empty() { steer_banner } else { format!("{text}\n\n{steer_banner}") };
+            }
         }
+        (ok, text, images)
     }
     fn require_node(&self, task: i64, node: &str) -> Result<(), String> {
         if task <= 0 { return Ok(()); }

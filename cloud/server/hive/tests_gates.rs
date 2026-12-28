@@ -1177,22 +1177,37 @@ fn non_blocking_project_lead_never_stops_subagents_or_active_tasks_on_new_prompt
     hive.running.lock().unwrap().insert(lead_aid, lead_slot.clone());
     hive.running.lock().unwrap().insert(sub_aid, sub_slot.clone());
 
-    // 1. New owner prompt arrives via POST /api/tasks/:lead/message while lead & subagent are running.
+    // 1. Explicit queued prompt arrives via POST /api/tasks/:lead/message (queue=true) while lead & subagent are running.
     let res = crate::api::handle(&hive, crate::http::Req {
         method: "POST".into(),
         path: format!("/api/tasks/{lead_root}/message"),
         query: Default::default(),
         headers: [("authorization".into(), "Bearer tok".into()), ("content-type".into(), "application/json".into())].into(),
-        body: json!({"text": "Also check dark mode contrast when you get a chance"}).to_string().into_bytes(),
+        body: json!({"text": "Also check dark mode contrast when you get a chance", "queue": true}).to_string().into_bytes(),
         peer: "127.0.0.1".into(),
     });
     assert_eq!(res.status, 200);
     let body: Value = serde_json::from_slice(&res.body).unwrap();
-    assert_eq!(body["queued"], json!(true), "new prompt to live running lead must queue non-destructively: {body}");
+    assert_eq!(body["queued"], json!(true), "explicit queue=true prompt to live running lead must queue non-destructively: {body}");
     // Neither the lead's live running slot nor the child subagent's live slot was killed/evicted!
     assert!(hive.running.lock().unwrap().get(&lead_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &lead_slot)));
     assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &sub_slot)));
     // Active working tasks & child subagent stay strictly `working` (NEVER stopped or demoted!).
+    assert_eq!((st_of(lead_root).as_str(), st_of(lead_ck).as_str(), st_of(sub_tid).as_str()), ("working", "working", "working"));
+
+    // 1b. Immediate Send (queue omitted / false) creates live `owner_steer` without touching child subagent or demoting tasks.
+    let steer_res = crate::api::handle(&hive, crate::http::Req {
+        method: "POST".into(),
+        path: format!("/api/tasks/{lead_root}/message"),
+        query: Default::default(),
+        headers: [("authorization".into(), "Bearer tok".into()), ("content-type".into(), "application/json".into())].into(),
+        body: json!({"text": "Quick status check on alpha"}).to_string().into_bytes(),
+        peer: "127.0.0.1".into(),
+    });
+    assert_eq!(steer_res.status, 200);
+    let steer_body: Value = serde_json::from_slice(&steer_res.body).unwrap();
+    assert_eq!((&steer_body["queued"], &steer_body["steered"], &steer_body["delivery"]), (&json!(false), &json!(true), &json!("steer")));
+    assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &sub_slot)));
     assert_eq!((st_of(lead_root).as_str(), st_of(lead_ck).as_str(), st_of(sub_tid).as_str()), ("working", "working", "working"));
 
     // 2. Internal subagent handoff arriving while lead is running ALSO queues without killing lead!

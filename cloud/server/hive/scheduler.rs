@@ -250,7 +250,7 @@ impl Hive {
         // Verified completions (completed_at > 0 && non-empty outcome) are settled: explicit reopens clear completed_at=0.
         if completed_at > 0 && has_outcome { return false; }
         let (eff_aid, answered_at, is_ck) = (if aid > 0 { aid } else { task_aid }, completed_at.max(outcome_at), i64::from(mode == "checklist"));
-        self.db.get("select 1 from messages m where m.kind='inbox' and m.seen=0 and m.at>?3 and (m.to_task=?1 or (m.to_task=0 and ?2>0 and m.to_agent=?2)) limit 1", args!(tid, eff_aid, answered_at)).is_some()
+        self.db.get("select 1 from messages m where m.kind in ('inbox','owner_steer') and m.seen=0 and m.at>?3 and (m.to_task=?1 or (m.to_task=0 and ?2>0 and m.to_agent=?2)) limit 1", args!(tid, eff_aid, answered_at)).is_some()
             || self.db.get("select 1 from log l join tasks t on t.id=l.task_id where l.task_id=?1 and l.who='owner' and l.at>?2 and l.id>coalesce((select max(id) from log a where a.task_id=?1 and a.who in ('agent','done')),0) and (exists (select 1 from log a where a.task_id=?1 and a.who in ('agent','done')) or l.at>coalesce(t.at,0)+1000 or trim(coalesce(l.text,''))!=trim(coalesce(t.quote,''))) and not (?3=1 and ?4>0 and exists (select 1 from tasks s where s.agent_id=?4 and s.id!=?1 and s.status!='dropped' and coalesce(s.assignee,'agent')!='owner' and coalesce(s.at,0)>=l.at)) limit 1", args!(tid, answered_at, is_ck, eff_aid)).is_some()
     }
 

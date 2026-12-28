@@ -1456,3 +1456,6 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert!(hlog.contains("Set up staging database") && hlog.contains("Run migrations"));
 }
 
+#[path = "tests_steer.rs"]
+mod steer_tests;
+

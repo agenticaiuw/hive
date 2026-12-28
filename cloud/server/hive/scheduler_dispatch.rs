@@ -5,6 +5,24 @@ use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchOutcome {
+    Delivered,
+    Steered,
+    Deferred,
+    Deduped,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DispatchOpts<'a> {
+    desktop_delivered: bool,
+    skip_dedup: bool,
+    existing_msg_ids: &'a [i64],
+    send_now: bool,
+    skip_owner_log: bool,
+    urgent_banner: bool,
+}
+
 impl Hive {
     pub(super) fn agent_for_session(&self, name: &str, task: i64) -> i64 {
         let (raw, bare) = crate::db::ops::session_args(name);
@@ -145,14 +163,6 @@ impl Hive {
         agent > 0 && self.running.lock().unwrap().contains_key(&agent)
     }
 
-    pub(crate) fn is_task_agent_running(&self, task_id: i64) -> bool {
-        if task_id <= 0 { return false; }
-        let Some(aid) = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()) else {
-            return false;
-        };
-        self.is_agent_running(aid)
-    }
-
     pub fn list_queued_messages(&self, task_id: i64) -> Vec<Value> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
         if aid > 0 { self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and (to_task=? or to_agent=?) order by id asc", args!(task_id, aid)) }
@@ -194,45 +204,379 @@ impl Hive {
         Ok(json!({"ok": true, "queued_messages": self.list_queued_messages(task_id)}))
     }
 
+    pub(crate) fn is_native_project_lead(&self, agent: i64, task_id: i64) -> bool {
+        if agent <= 0 {
+            return false;
+        }
+        let Some(a) = self.db.get("select role, kind, coalesce(task_id,0) as root_tid from agents where id=?", args!(agent)) else {
+            return false;
+        };
+        let role = s(&a["role"]);
+        if role == "external" || role == "subagent" || s(&a["kind"]) == "claude" {
+            return false;
+        }
+        if self.is_subagent_task(agent, task_id) {
+            return false;
+        }
+        let root_tid = a["root_tid"].as_i64().unwrap_or(0);
+        if root_tid > 0 && root_tid != task_id && self.is_subagent_task(agent, root_tid) {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn has_unseen_owner_steer(&self, agent: i64, task_id: i64) -> bool {
+        if agent <= 0 && task_id <= 0 {
+            return false;
+        }
+        if agent > 0 && task_id > 0 {
+            self.db.get(
+                "select 1 from messages where kind='owner_steer' and seen=0 and (to_agent=? or to_task=?) limit 1",
+                args!(agent, task_id),
+            ).is_some()
+        } else if agent > 0 {
+            self.db.get(
+                "select 1 from messages where kind='owner_steer' and seen=0 and to_agent=? limit 1",
+                args!(agent),
+            ).is_some()
+        } else {
+            self.db.get(
+                "select 1 from messages where kind='owner_steer' and seen=0 and to_task=? limit 1",
+                args!(task_id),
+            ).is_some()
+        }
+    }
+
+    /// Collects all unseen `owner_steer` messages for `(agent, task_id)` and marks ONLY those exact
+    /// delivered IDs `seen=1` atomically on injection into a live Hive MCP tool response.
+    pub(crate) fn consume_live_owner_steers(&self, agent: i64, task_id: i64) -> Option<String> {
+        if agent <= 0 && task_id <= 0 {
+            return None;
+        }
+        let _lock = self.assignments.lock().unwrap();
+        let rows = if agent > 0 && task_id > 0 {
+            self.db.all(
+                "select id, from_task, text from messages where kind='owner_steer' and seen=0 and (to_agent=? or to_task=?) order by id asc",
+                args!(agent, task_id),
+            )
+        } else if agent > 0 {
+            self.db.all(
+                "select id, from_task, text from messages where kind='owner_steer' and seen=0 and to_agent=? order by id asc",
+                args!(agent),
+            )
+        } else {
+            self.db.all(
+                "select id, from_task, text from messages where kind='owner_steer' and seen=0 and to_task=? order by id asc",
+                args!(task_id),
+            )
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut msgs = Vec::with_capacity(rows.len());
+        let mut last_fu = 0i64;
+        for r in &rows {
+            let id = r["id"].as_i64().unwrap_or(0);
+            if id > 0 { ids.push(id); }
+            let txt = s(&r["text"]);
+            if !txt.trim().is_empty() { msgs.push(txt.trim().to_string()); }
+            let fu = r["from_task"].as_i64().unwrap_or(0);
+            if fu > 0 { last_fu = fu; }
+        }
+        for id in &ids {
+            self.db.run("update messages set seen=1 where id=?", args!(*id));
+        }
+        if msgs.is_empty() {
+            return None;
+        }
+        if last_fu > 0 && agent > 0 {
+            self.with_evidence_mut(agent, |ev| ev.pending_follows_up = last_fu);
+        }
+        self.bump();
+        Some(format!(
+            "[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\n{}\n[Acknowledge and address this live owner message right now before continuing or finishing your turn.]",
+            msgs.join("\n\n")
+        ))
+    }
+
+    /// Cleanly interrupts ONLY a busy native Project Lead's own turn (NEVER touching child subagents,
+    /// which have distinct `agent_id`s, and NEVER marking tasks as red Error cards) and immediately
+    /// respawns the Lead turn with all unseen `owner_steer` messages at the top. Marks ONLY those
+    /// exact delivered `owner_steer` IDs `seen=1` AFTER `spawn_turn` executes.
+    pub(crate) fn interrupt_lead_for_steer(self: &Arc<Self>, agent: i64, task_id: i64, trigger_steer_id: i64) -> bool {
+        if !self.is_native_project_lead(agent, task_id) {
+            return false;
+        }
+        let _lock = self.assignments.lock().unwrap();
+        if trigger_steer_id > 0
+            && self.db.get("select 1 from messages where id=? and kind='owner_steer' and seen=0", args!(trigger_steer_id)).is_none()
+        {
+            return false;
+        }
+        let rows = self.db.all(
+            "select id, from_task, text from messages where kind='owner_steer' and seen=0 and (to_task=? or (? > 0 and to_agent=?)) order by id asc",
+            args!(task_id, agent, agent),
+        );
+        if rows.is_empty() {
+            return false;
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut texts = Vec::with_capacity(rows.len());
+        let mut last_fu = 0i64;
+        for r in &rows {
+            let id = r["id"].as_i64().unwrap_or(0);
+            if id > 0 { ids.push(id); }
+            let txt = s(&r["text"]);
+            if !txt.trim().is_empty() { texts.push(txt.trim().to_string()); }
+            let fu = r["from_task"].as_i64().unwrap_or(0);
+            if fu > 0 { last_fu = fu; }
+        }
+        if texts.is_empty() {
+            for id in &ids {
+                self.db.run("update messages set seen=1 where id=?", args!(*id));
+            }
+            return false;
+        }
+        let ts = now();
+        let root_tid = self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent))
+            .and_then(|r| r["tid"].as_i64())
+            .unwrap_or(0);
+        let is_ck = self.db.get("select coalesce(mode,'') as m from tasks where id=?", args!(task_id))
+            .is_some_and(|r| s(&r["m"]) == "checklist");
+        // Fence the interrupted Lead turn so its trailing stdout/exit classifies as `superseded` ->
+        // `interrupted` (zero red Error cards, zero child subagent impact).
+        self.bump_runner_epoch(agent);
+        if self.is_stub() {
+            self.kill_running(agent);
+        }
+        self.last.lock().unwrap().remove(&agent);
+        self.nudges.lock().unwrap().remove(&agent);
+        self.rechecked.lock().unwrap().remove(&agent);
+        self.with_evidence_mut(agent, |ev| {
+            ev.gate_rejections = 0;
+            ev.last_gate_tag.clear();
+            if last_fu > 0 { ev.pending_follows_up = last_fu; }
+        });
+        self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
+        self.log(agent, task_id, 0, "hive", "Interrupted Lead turn to deliver urgent owner message immediately (child subagents untouched).");
+        let reminder = self.prepare_owner_redirect_reminder(agent, task_id, ts);
+        let merged = texts.join("\n\n");
+        let prompt = if is_ck && root_tid > 0 && root_tid != task_id {
+            format!("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\nMessage from owner about task #{task_id}: {merged}{reminder}")
+        } else {
+            format!("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\nMessage from owner: {merged}{reminder}")
+        };
+        // On non-stub workers, `spawn_turn` atomically swaps `running[agent]` and terminates ONLY
+        // the old Lead child process before launching the new turn.
+        self.spawn_turn(agent, prompt);
+        for id in &ids {
+            self.db.run("update messages set seen=1 where id=?", args!(*id));
+        }
+        self.bump();
+        true
+    }
+
+    fn schedule_lead_steer_watchdog(self: &Arc<Self>, agent: i64, task_id: i64, steer_id: i64) {
+        if self.is_stub() || steer_id <= 0 || !self.is_native_project_lead(agent, task_id) {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // Give the Lead ~4.5s to consume `owner_steer` naturally on a Hive MCP tool call.
+            for _ in 0..15 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if !me.is_agent_running(agent) {
+                    return;
+                }
+                let still_unseen = me.db
+                    .get("select 1 from messages where id=? and kind='owner_steer' and seen=0", args!(steer_id))
+                    .is_some();
+                if !still_unseen {
+                    return;
+                }
+            }
+            let _ = me.interrupt_lead_for_steer(agent, task_id, steer_id);
+        });
+    }
+
     pub fn send_queued_message_now(self: &Arc<Self>, task_id: i64, msg_id: i64) -> Result<Value, String> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
-        let row = self.db.get("select id, from_task, text from messages where id=? and kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?))", args!(msg_id, task_id, aid, aid)).ok_or("Queued message not found.")?;
-        self.db.run("update messages set seen=1 where id=?", args!(msg_id));
-        self.message_task_with_followup(task_id, 0, &s(&row["text"]), "owner", row["from_task"].as_i64().unwrap_or(0))?;
-        Ok(json!({"ok": true, "queued_messages": self.list_queued_messages(task_id)}))
+        let row = self.db.get(
+            "select id, kind, from_task, text from messages where id=? and kind in ('queued_owner','owner_steer') and seen=0 and (to_task=? or (? > 0 and to_agent=?))",
+            args!(msg_id, task_id, aid, aid),
+        ).ok_or("Queued message not found.")?;
+        let already_logged = s(&row["kind"]) == "owner_steer";
+        // NEVER mark `seen=1` before verified delivery; bypass `is_dup_owner_msg` completely.
+        let outcome = self.message_task_internal(
+            task_id,
+            0,
+            &s(&row["text"]),
+            "owner",
+            row["from_task"].as_i64().unwrap_or(0),
+            DispatchOpts {
+                desktop_delivered: false,
+                skip_dedup: true,
+                existing_msg_ids: &[msg_id],
+                send_now: true,
+                skip_owner_log: already_logged,
+                urgent_banner: true,
+            },
+        )?;
+        Ok(json!({
+            "ok": true,
+            "queued": false,
+            "steered": outcome == DispatchOutcome::Steered,
+            "queued_messages": self.list_queued_messages(task_id)
+        }))
+    }
+
+    pub fn send_owner_message(self: &Arc<Self>, task_id: i64, text: &str, follows_up_task_id: i64, desktop_delivered: bool, send_now: bool) -> Result<Value, String> {
+        let outcome = self.message_task_internal(
+            task_id,
+            0,
+            text,
+            "owner",
+            follows_up_task_id,
+            DispatchOpts {
+                desktop_delivered,
+                skip_dedup: false,
+                existing_msg_ids: &[],
+                send_now,
+                skip_owner_log: false,
+                urgent_banner: send_now,
+            },
+        )?;
+        let delivery = if desktop_delivered {
+            "desktop_ui"
+        } else if outcome == DispatchOutcome::Steered {
+            "steer"
+        } else {
+            "server"
+        };
+        Ok(json!({
+            "ok": true,
+            "queued": false,
+            "steered": outcome == DispatchOutcome::Steered,
+            "delivery": delivery,
+            "queued_messages": self.list_queued_messages(task_id)
+        }))
     }
 
     pub(super) fn drain_queued_messages(self: &Arc<Self>, agent: i64, task_id: i64) -> bool {
         if self.is_agent_running(agent) { return false; }
+        // Never silently auto-resume an agent explicitly paused by the owner via `pause_task`
+        // until a newer message arrives after the pause or the owner clicks Resume.
+        if agent > 0
+            && self.db.get("select status from agents where id=?", args!(agent)).is_some_and(|r| s(&r["status"]) == "idle")
+        {
+            let paused_at = self.db.get(
+                "select max(at) as ma from log where (agent_id=?1 or task_id=?2) and who='hive' and text='Paused by owner.'",
+                args!(agent, task_id),
+            ).and_then(|r| r["ma"].as_i64()).unwrap_or(0);
+            if paused_at > 0
+                && self.db.get(
+                    "select 1 from messages where kind in ('owner_steer','queued_owner','queued_event') and seen=0 and at>?3 and (to_task=?1 or to_agent=?2) limit 1",
+                    args!(task_id, agent, paused_at),
+                ).is_none()
+            {
+                return false;
+            }
+        }
         let rows = self.db.all(
-            "select id, kind, from_task, text from messages where kind in ('queued_owner','queued_event') and seen=0 and (to_task=? or (? > 0 and to_agent=?)) order by id asc",
+            "select id, kind, from_task, text from messages where kind in ('owner_steer','queued_owner','queued_event') and seen=0 and (to_task=? or (? > 0 and to_agent=?)) order by case kind when 'owner_steer' then 0 when 'queued_owner' then 1 else 2 end, id asc",
             args!(task_id, agent, agent),
         );
         if rows.is_empty() { return false; }
-        let (mut owner_msgs, mut event_msgs, mut last_fu) = (Vec::new(), Vec::new(), 0i64);
+        let (mut steer_ids, mut queued_owner_ids, mut event_ids, mut empty_ids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut steer_msgs, mut owner_msgs, mut event_msgs, mut last_fu) = (Vec::new(), Vec::new(), Vec::new(), 0i64);
         for r in &rows {
             let mid = r["id"].as_i64().unwrap_or(0);
-            self.db.run("update messages set seen=1 where id=?", args!(mid));
             let txt = s(&r["text"]);
-            if txt.trim().is_empty() { continue; }
-            if s(&r["kind"]) == "queued_owner" {
-                owner_msgs.push(txt);
-                let fu = r["from_task"].as_i64().unwrap_or(0);
-                if fu > 0 { last_fu = fu; }
-            } else {
-                event_msgs.push(txt);
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                if mid > 0 { empty_ids.push(mid); }
+                continue;
+            }
+            match s(&r["kind"]).as_str() {
+                "owner_steer" => {
+                    if mid > 0 { steer_ids.push(mid); }
+                    steer_msgs.push(trimmed.to_string());
+                    let fu = r["from_task"].as_i64().unwrap_or(0);
+                    if fu > 0 { last_fu = fu; }
+                }
+                "queued_owner" => {
+                    if mid > 0 { queued_owner_ids.push(mid); }
+                    owner_msgs.push(trimmed.to_string());
+                    let fu = r["from_task"].as_i64().unwrap_or(0);
+                    if fu > 0 { last_fu = fu; }
+                }
+                _ => {
+                    if mid > 0 { event_ids.push(mid); }
+                    event_msgs.push(trimmed.to_string());
+                }
             }
         }
-        if owner_msgs.is_empty() && event_msgs.is_empty() { self.bump(); return false; }
-        if !owner_msgs.is_empty() {
+        for id in empty_ids {
+            self.db.run("update messages set seen=1 where id=?", args!(id));
+        }
+        if steer_msgs.is_empty() && owner_msgs.is_empty() && event_msgs.is_empty() {
+            self.bump();
+            return false;
+        }
+        let mut deliver_ids = Vec::with_capacity(steer_ids.len() + queued_owner_ids.len() + event_ids.len());
+        let res = if !steer_msgs.is_empty() || !owner_msgs.is_empty() {
+            deliver_ids.extend_from_slice(&steer_ids);
+            deliver_ids.extend_from_slice(&queued_owner_ids);
+            deliver_ids.extend_from_slice(&event_ids);
+            let mut combined = Vec::with_capacity(steer_msgs.len() + owner_msgs.len() + 1);
+            combined.extend(steer_msgs.iter().cloned());
+            combined.extend(owner_msgs.iter().cloned());
             if !event_msgs.is_empty() {
-                owner_msgs.push(format!("[Queued internal updates]\n{}", event_msgs.join("\n")));
+                combined.push(format!("[Queued internal updates]\n{}", event_msgs.join("\n")));
             }
-            let _ = self.message_task_with_followup(task_id, 0, &owner_msgs.join("\n\n"), "owner", last_fu);
+            // `owner_steer` rows were already logged to `log` as `who='owner'` on arrival; log ONLY
+            // `queued_owner` texts when mixed so chat history shows every owner message once.
+            let skip_owner_log = if !steer_msgs.is_empty() && !owner_msgs.is_empty() {
+                self.log(agent, task_id, 0, "owner", &owner_msgs.join("\n\n"));
+                true
+            } else {
+                owner_msgs.is_empty()
+            };
+            self.message_task_internal(
+                task_id,
+                0,
+                &combined.join("\n\n"),
+                "owner",
+                last_fu,
+                DispatchOpts {
+                    desktop_delivered: false,
+                    skip_dedup: true,
+                    existing_msg_ids: &deliver_ids,
+                    send_now: false,
+                    skip_owner_log,
+                    urgent_banner: !steer_msgs.is_empty(),
+                },
+            )
         } else {
-            let _ = self.message_task(task_id, 0, &event_msgs.join("\n\n"), "handoff");
-        }
-        true
+            deliver_ids.extend_from_slice(&event_ids);
+            self.message_task_internal(
+                task_id,
+                0,
+                &event_msgs.join("\n\n"),
+                "handoff",
+                0,
+                DispatchOpts {
+                    desktop_delivered: false,
+                    skip_dedup: true,
+                    existing_msg_ids: &deliver_ids,
+                    send_now: false,
+                    skip_owner_log: false,
+                    urgent_banner: false,
+                },
+            )
+        };
+        matches!(res, Ok(DispatchOutcome::Delivered))
     }
 
     pub fn message_task(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str) -> Result<(), String> {
@@ -243,10 +587,37 @@ impl Hive {
         self.message_task_with_delivery(task_id, request, text, from, follows_up_task_id, false)
     }
 
-    pub fn message_task_with_delivery(self: &Arc<Self>, mut task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool) -> Result<(), String> {
+    pub fn message_task_with_delivery(self: &Arc<Self>, task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, desktop_delivered: bool) -> Result<(), String> {
+        self.message_task_internal(
+            task_id,
+            request,
+            text,
+            from,
+            follows_up_task_id,
+            DispatchOpts {
+                desktop_delivered,
+                skip_dedup: false,
+                existing_msg_ids: &[],
+                send_now: false,
+                skip_owner_log: false,
+                urgent_banner: false,
+            },
+        ).map(|_| ())
+    }
+
+    fn mark_delivered_msg_ids(&self, ids: &[i64]) {
+        for &mid in ids {
+            if mid > 0 {
+                self.db.run("update messages set seen=1 where id=?", args!(mid));
+            }
+        }
+    }
+
+    fn message_task_internal(self: &Arc<Self>, mut task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, opts: DispatchOpts<'_>) -> Result<DispatchOutcome, String> {
         let mut task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
-        if s(&task["status"]) == "dropped" && from != "owner" { return Ok(()); }
-        if from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(()); }
+        if s(&task["status"]) == "dropped" && from != "owner" { return Ok(DispatchOutcome::Delivered); }
+        // Deduplication applies ONLY to raw duplicate client HTTP posts — NEVER to `send_queued_message_now` or `drain_queued_messages`.
+        if !opts.skip_dedup && from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(DispatchOutcome::Deduped); }
         let (req_id, mut agent_opt) = (task["request_id"].as_i64().unwrap_or(request), task["agent_id"].as_i64());
         if from == "owner" {
             let explicit = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text) };
@@ -256,46 +627,94 @@ impl Hive {
             }
         }
         let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
-        if dep_dropped && from == "owner" && text.starts_with("Clarification selected: Drop this task") { self.drop_task(task_id); return Ok(()); }
+        if dep_dropped && from == "owner" && text.starts_with("Clarification selected: Drop this task") {
+            self.drop_task(task_id);
+            self.mark_delivered_msg_ids(opts.existing_msg_ids);
+            return Ok(DispatchOutcome::Delivered);
+        }
         let Some(agent) = agent_opt else {
-            self.log(0, task_id, request, from, text);
+            if !(from == "owner" && opts.skip_owner_log) {
+                self.log(0, task_id, request, from, text);
+            }
             let ts = now();
             if (dep_dropped && from == "owner") || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued" | "waiting_on") {
                 self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" }, args!(ts, task_id));
             } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
             if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
+            self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();
-            return Ok(());
+            return Ok(DispatchOutcome::Delivered);
         };
         if dep_dropped && (from == "owner" || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done")) { self.db.run("update tasks set depends_on=0, depends_on_json='' where id=?", args!(task_id)); }
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let is_ext_agent = s(&a["role"]) == "external" || s(&a["kind"]) == "claude";
-        // Non-blocking orchestrator invariant (#4191): NEVER abort/kill an active native worker turn
-        // or its running child subagents when a new owner prompt or handoff arrives; acquire
-        // `assignments` so the running check is atomic and queue cleanly until the active turn ends.
+        // Active native worker live-steer path:
+        // - Never mark `queued_owner` / `owner_steer` `seen=1` before verified delivery.
+        // - Immediate owner sends (`queue: false` / `Send now`) become `kind='owner_steer'` (`seen=0`)
+        //   and log immediately to `log` as `who='owner'`, piggybacking onto live MCP tool returns.
+        // - For busy native Project Leads (NOT coding subagents), `Send now` interrupts ONLY the Lead's
+        //   own turn immediately (child subagents untouched), while normal immediate sends give the
+        //   Lead ~4.5s to consume via MCP tool before cleanly interrupting + respawning the Lead turn.
         if !is_ext_agent && !matches!(from, "orchestrator" | "hive") {
-            let _lock = self.assignments.lock().unwrap();
-            if self.is_agent_running(agent) {
-                let ts = now();
-                if from == "owner" {
-                    if !self.is_dup_owner_msg(task_id, text, "queue") {
-                        self.db.run(
-                            "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'queued_owner',1,?,0)",
-                            args!(ts, follows_up_task_id, agent, task_id, text.trim()),
-                        );
+            let live_steer_id: Option<i64> = {
+                let _lock = self.assignments.lock().unwrap();
+                if self.is_agent_running(agent) {
+                    let ts = now();
+                    if from == "owner" {
+                        if !opts.existing_msg_ids.is_empty() && !opts.send_now {
+                            // Concurrent race while `drain_queued_messages` was draining existing
+                            // unseen rows: leave them `seen=0` intact with zero duplication.
+                            self.bump();
+                            return Ok(DispatchOutcome::Deferred);
+                        }
+                        if !opts.skip_owner_log {
+                            self.log(agent, task_id, request, from, text);
+                        }
+                        let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
+                            let mid = opts.existing_msg_ids[0];
+                            self.db.run(
+                                "update messages set kind='owner_steer', seen=0, at=? where id=?",
+                                args!(ts, mid),
+                            );
+                            mid
+                        } else {
+                            self.db.run(
+                                "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'owner_steer',1,?,0)",
+                                args!(ts, follows_up_task_id, agent, task_id, text.trim()),
+                            )
+                        };
+                        ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
+                        self.bump();
+                        Some(sid)
+                    } else {
+                        if opts.existing_msg_ids.is_empty() {
+                            self.log(agent, task_id, request, from, text);
+                            self.db.run(
+                                "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_event',1,?,0)",
+                                args!(ts, agent, task_id, format!("[{from}] {}", text.trim())),
+                            );
+                        }
+                        self.bump();
+                        return Ok(DispatchOutcome::Deferred);
                     }
                 } else {
-                    self.log(agent, task_id, request, from, text);
-                    self.db.run(
-                        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_event',1,?,0)",
-                        args!(ts, agent, task_id, format!("[{from}] {}", text.trim())),
-                    );
+                    None
                 }
-                self.bump();
-                return Ok(());
+            };
+            if let Some(sid) = live_steer_id {
+                if self.is_native_project_lead(agent, task_id) {
+                    if opts.send_now {
+                        let _ = self.interrupt_lead_for_steer(agent, task_id, sid);
+                    } else {
+                        self.schedule_lead_steer_watchdog(agent, task_id, sid);
+                    }
+                }
+                return Ok(DispatchOutcome::Steered);
             }
         }
-        self.log(agent, task_id, request, from, text);
+        if !(from == "owner" && opts.skip_owner_log) {
+            self.log(agent, task_id, request, from, text);
+        }
         let (was_needs, ts) = (s(&task["status"]) == "needs", now());
         let mode = s(&task["mode"]);
         let has_completed_deliverable = s(&task["status"]) == "done"
@@ -305,7 +724,7 @@ impl Hive {
         let explicit_target_reopen = (follows_up_task_id > 0 && follows_up_task_id == task_id) || text.starts_with("Clarification selected:");
         let is_done_item = has_completed_deliverable
             && (mode == "checklist" || (has_other_task && !explicit_target_reopen));
-        if s(&a["role"]) == "external" || s(&a["kind"]) == "claude" {
+        if is_ext_agent {
             let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
             self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
@@ -319,21 +738,27 @@ impl Hive {
                 }
                 ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
             }
-            if desktop_delivered { self.bump(); return Ok(()); }
+            if opts.desktop_delivered {
+                self.mark_delivered_msg_ids(opts.existing_msg_ids);
+                self.bump();
+                return Ok(DispatchOutcome::Delivered);
+            }
             let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
             let msg_text = format!("From {from} about task #{task_id}: {text}{reminder}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
+            self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();
             #[cfg(not(test))]
             self.schedule_external_resume(&s(&a["name"]), task_id, msg_id, &msg_text, was_idle);
             #[cfg(test)]
             let _ = (msg_id, was_idle);
-            return Ok(());
+            return Ok(DispatchOutcome::Delivered);
         }
         if from == "handoff" && was_needs {
             self.db.run("update tasks set updated=? where id=?", args!(ts, task_id));
+            self.mark_delivered_msg_ids(opts.existing_msg_ids);
             self.bump();
-            return Ok(());
+            return Ok(DispatchOutcome::Delivered);
         }
         if !is_done_item && matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") {
             let sql = if was_needs { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
@@ -354,22 +779,55 @@ impl Hive {
             if busy && !is_done_item {
                 self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id));
                 self.bump();
-                return Ok(());
+                return Ok(DispatchOutcome::Deferred);
             }
             if !is_done_item {
                 self.db.run("update agents set task_id=?, updated=? where id=?", args!(task_id, ts, agent));
             }
         }
         let _lock = self.assignments.lock().unwrap();
+        if !matches!(from, "orchestrator" | "hive") && self.is_agent_running(agent) {
+            // Closed TOCTOU window: agent started running before we spawned a new turn.
+            if from == "owner" {
+                let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
+                    let mid = opts.existing_msg_ids[0];
+                    self.db.run("update messages set kind='owner_steer', seen=0, at=? where id=?", args!(ts, mid));
+                    mid
+                } else if opts.existing_msg_ids.is_empty() {
+                    self.db.run(
+                        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'owner_steer',1,?,0)",
+                        args!(ts, follows_up_task_id, agent, task_id, text.trim()),
+                    )
+                } else {
+                    0
+                };
+                self.bump();
+                drop(_lock);
+                if sid > 0 && self.is_native_project_lead(agent, task_id) {
+                    if opts.send_now {
+                        let _ = self.interrupt_lead_for_steer(agent, task_id, sid);
+                    } else {
+                        self.schedule_lead_steer_watchdog(agent, task_id, sid);
+                    }
+                }
+                return Ok(if sid > 0 { DispatchOutcome::Steered } else { DispatchOutcome::Deferred });
+            }
+            self.bump();
+            return Ok(DispatchOutcome::Deferred);
+        }
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         self.bump();
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
         self.with_evidence_mut(agent, |ev| { ev.gate_rejections = 0; ev.last_gate_tag.clear(); });
         let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
-        let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("Message from {from} about task #{task_id}: {text}{reminder}") } else { format!("Message from {from}: {text}{reminder}") };
+        let hdr = if opts.urgent_banner && from == "owner" { "[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]\n" } else { "" };
+        let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("{hdr}Message from {from} about task #{task_id}: {text}{reminder}") } else { format!("{hdr}Message from {from}: {text}{reminder}") };
         self.spawn_turn(agent, prompt);
-        Ok(())
+        // Verified delivery occurred (turn spawned) — only now mark these exact message IDs `seen=1`.
+        self.mark_delivered_msg_ids(opts.existing_msg_ids);
+        self.bump();
+        Ok(DispatchOutcome::Delivered)
     }
 
     fn prepare_owner_redirect_reminder(&self, agent: i64, task_id: i64, _ts: i64) -> String {

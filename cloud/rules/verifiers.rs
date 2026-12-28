@@ -665,9 +665,15 @@ pub fn check_manual_browser_punt_with_sso(text: &str, untried_sso_available: boo
     ];
     if !untried_sso_available && SOFT_GATE.iter().any(|k| low.contains(k)) { return false; }
     let hosts = extract_url_hosts(text);
-    if hosts.iter().any(|h| h.starts_with("dashboard.") || h.starts_with("dash.") || h.starts_with("console.") || h.contains("appstoreconnect")) || low.contains("/settings/payment_methods") {
+    let has_portal_host = hosts.iter().any(|h| h.starts_with("dashboard.") || h.starts_with("dash.") || h.starts_with("console.") || h.contains("appstoreconnect"));
+    if has_portal_host || low.contains("/settings/payment_methods") {
         return true;
     }
+    let is_deploy_review_pause = !untried_sso_available
+        && ["deploy", "production", "promote", "ship to prod", "go live", "release", "staging", "preview"].iter().any(|k| low.contains(k))
+        && ["approv", "confirm", "ready to", "sign off", "sign-off", "go ahead", "proceed"].iter().any(|k| low.contains(k))
+        && !["sign in", "sign into", "signin", "log in", "log into", "login", "register", "create account", "dashboard", "admin console", "cloud console", "developer portal", "app store connect", "play console"].iter().any(|k| low.contains(k));
+    if is_deploy_review_pause { return false; }
     const SURFACES: &[&str] = &[
         "in safari", "safari tab", "open safari", "in chrome", "chrome tab", "in your browser", "browser tab",
         "dashboard", "admin console", "cloud console", "developer portal", "web portal", "payment methods",

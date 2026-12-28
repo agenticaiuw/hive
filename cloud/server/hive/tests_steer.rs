@@ -1,0 +1,282 @@
+//! Regression tests for P0 message vaporization/Send-now, live mid-turn steer, pause_task on
+//! done/idle running agents, autonomy-aware sign-in guidance, and staging deploy approval gates.
+use super::*;
+use crate::ops;
+
+#[test]
+fn send_now_never_vaporizes_or_requeues_and_live_lead_steer_preserves_subagents() {
+    let hive = make_test_hive();
+    let ts = now();
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+
+    // Set up a busy native Project Lead with an active child coding subagent.
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Hive Lead','working',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead session','vm','{\"project\":\"hive\"}','direct',?)", args!(ts));
+    let lead_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Hive Lead','Lead session','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_tid, lead_aid));
+
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Coding Subagent','working',?,?)", args!(ts, ts));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Edit server','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_tid, "project": "hive"}).to_string(), ts));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Coding Subagent','Edit server','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+
+    assert!(hive.is_native_project_lead(lead_aid, lead_tid));
+    assert!(!hive.is_native_project_lead(sub_aid, sub_tid));
+
+    let lead_slot1 = Arc::new(std::sync::Mutex::new(None));
+    let sub_slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(lead_aid, lead_slot1.clone());
+    hive.running.lock().unwrap().insert(sub_aid, sub_slot.clone());
+
+    // (a1) Send now clicked <5s after queueing on busy Coding Subagent:
+    // MUST NOT vaporize via `is_dup_owner_msg`, MUST NOT kill subagent, MUST NOT re-insert duplicate `queued_owner`,
+    // MUST promote in-place to `kind='owner_steer', seen=0` and log immediately as `who='owner'`.
+    let q_sub_fast = hive.queue_owner_message(sub_tid, "Do not touch Swift files", 0).unwrap();
+    let q_sub_fast_id = q_sub_fast["id"].as_i64().unwrap();
+    let sn_sub_fast = hive.send_queued_message_now(sub_tid, q_sub_fast_id).unwrap();
+    assert_eq!((&sn_sub_fast["ok"], &sn_sub_fast["steered"], hive.list_queued_messages(sub_tid).len()), (&json!(true), &json!(true), 0));
+    let sub_row_fast = hive.db.get("select kind, seen, text from messages where id=?", args!(q_sub_fast_id)).unwrap();
+    assert_eq!((s(&sub_row_fast["kind"]).as_str(), sub_row_fast["seen"].as_i64(), s(&sub_row_fast["text"]).as_str()), ("owner_steer", Some(0), "Do not touch Swift files"));
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_owner' and seen=0", args!(sub_tid)).unwrap()["c"], 0);
+    assert!(hive.db.get("select 1 from log where task_id=? and who='owner' and text='Do not touch Swift files'", args!(sub_tid)).is_some());
+    assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| Arc::ptr_eq(cur, &sub_slot)), "coding subagent must NEVER be killed on Send now");
+
+    // (a2) Send now clicked >5s after queueing on busy Coding Subagent:
+    // MUST NOT re-insert a duplicate `queued_owner` row (no-op loop).
+    hive.sent_ids.lock().unwrap().clear();
+    let q_sub_slow = hive.queue_owner_message(sub_tid, "Also verify clippy clean", 0).unwrap();
+    let q_sub_slow_id = q_sub_slow["id"].as_i64().unwrap();
+    hive.db.run("update messages set at=? where id=?", args!(ts - 15_000, q_sub_slow_id));
+    hive.sent_ids.lock().unwrap().clear();
+    let sn_sub_slow = hive.send_queued_message_now(sub_tid, q_sub_slow_id).unwrap();
+    assert_eq!((&sn_sub_slow["ok"], &sn_sub_slow["steered"], hive.list_queued_messages(sub_tid).len()), (&json!(true), &json!(true), 0));
+    assert_eq!(hive.db.get("select kind, seen from messages where id=?", args!(q_sub_slow_id)).unwrap(), json!({"kind": "owner_steer", "seen": 0}));
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_owner'", args!(sub_tid)).unwrap()["c"], 0);
+
+    // (a3) Send now clicked <5s on busy Project Lead:
+    // MUST bypass `is_dup_owner_msg`, interrupt ONLY the Lead's own turn (never touching child subagent!),
+    // NEVER mark any task as red Error (`needs`), respawn Lead turn with urgent owner message at top,
+    // and ONLY mark `seen=1` AFTER verified spawn delivery.
+    let epoch_before = hive.runner_epoch(lead_aid);
+    let q_lead_fast = hive.queue_owner_message(lead_tid, "Answer my deploy question right now", 0).unwrap();
+    let q_lead_fast_id = q_lead_fast["id"].as_i64().unwrap();
+    let sn_lead_fast = hive.send_queued_message_now(lead_tid, q_lead_fast_id).unwrap();
+    assert_eq!((&sn_lead_fast["ok"], &sn_lead_fast["steered"], hive.list_queued_messages(lead_tid).len()), (&json!(true), &json!(true), 0));
+    assert!(hive.runner_epoch(lead_aid) > epoch_before, "Lead epoch must bump cleanly on Send now");
+    assert!(!hive.is_agent_running(lead_aid), "Lead old slot must be interrupted cleanly");
+    assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| Arc::ptr_eq(cur, &sub_slot)), "child subagent must remain completely untouched");
+    assert_eq!((st_of(lead_tid).as_str(), st_of(sub_tid).as_str()), ("working", "working"));
+    assert_eq!(hive.db.get("select coalesce(needs_is_error,0) as e from tasks where id=?", args!(lead_tid)).unwrap()["e"], 0);
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(q_lead_fast_id)).unwrap()["seen"], 1, "seen=1 set only after verified Lead respawn");
+    let lead_input = s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(lead_aid)).unwrap()["text"]);
+    assert!(lead_input.starts_with("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]") && lead_input.contains("Answer my deploy question right now"));
+
+    // (a4) Send now clicked >5s on busy Project Lead also delivers cleanly without re-queue loop.
+    let lead_slot2 = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(lead_aid, lead_slot2);
+    let q_lead_slow = hive.queue_owner_message(lead_tid, "Follow-up >5s later", 0).unwrap();
+    let q_lead_slow_id = q_lead_slow["id"].as_i64().unwrap();
+    hive.db.run("update messages set at=? where id=?", args!(ts - 20_000, q_lead_slow_id));
+    hive.sent_ids.lock().unwrap().clear();
+    hive.send_queued_message_now(lead_tid, q_lead_slow_id).unwrap();
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(q_lead_slow_id)).unwrap()["seen"], 1);
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_owner' and seen=0", args!(lead_tid)).unwrap()["c"], 0);
+    let lead_input2 = s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(lead_aid)).unwrap()["text"]);
+    assert!(lead_input2.contains("Follow-up >5s later"));
+}
+
+#[test]
+fn drain_queued_messages_never_drops_via_dedup_and_marks_seen_only_after_delivery() {
+    let hive = make_test_hive();
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Drain Lead','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Drain Lead','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+
+    let text = "Check production health right now";
+    hive.log(aid, tid, 0, "owner", text);
+    assert!(hive.is_dup_owner_msg(tid, text, "msg"), "precondition: raw HTTP dedup thinks this text is a <5s dup");
+
+    let steer_id = hive.db.run(
+        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'owner_steer',1,?,0)",
+        args!(ts, aid, tid, text),
+    );
+    let queued_id = hive.db.run(
+        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_owner',1,'Also check logs',0)",
+        args!(ts + 1, aid, tid),
+    );
+
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(aid, slot);
+    assert!(!hive.drain_queued_messages(aid, tid));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(steer_id)).unwrap()["seen"], 0);
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(queued_id)).unwrap()["seen"], 0);
+
+    hive.running.lock().unwrap().remove(&aid);
+    assert!(hive.drain_queued_messages(aid, tid));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(steer_id)).unwrap()["seen"], 1);
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(queued_id)).unwrap()["seen"], 1);
+    let mi = s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid)).unwrap()["text"]);
+    assert!(mi.starts_with("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]") && mi.contains(text) && mi.contains("Also check logs"), "got model input: {mi}");
+    assert_eq!(hive.db.get("select count(*) as c from log where task_id=? and who='owner' and text=?", args!(tid, text)).unwrap()["c"], 1, "already-logged owner_steer must not be duplicated in chat log");
+    assert_eq!(hive.db.get("select count(*) as c from log where task_id=? and who='owner' and text='Also check logs'", args!(tid)).unwrap()["c"], 1);
+}
+
+#[test]
+fn mid_turn_mcp_tool_injects_unseen_owner_steer_and_blocks_silent_end_turn() {
+    let hive = make_test_hive();
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Live Worker','working',?,?)", args!(ts, ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Live Worker','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(aid, slot);
+
+    let tok = "live-steer-mcp-tok";
+    hive.mcp.lock().unwrap().insert(tok.into(), (aid, hive.runner_epoch(aid)));
+
+    let resp = hive.send_owner_message(tid, "Switch target port to 8800", 0, false, false).unwrap();
+    assert_eq!((&resp["queued"], &resp["steered"], &resp["delivery"]), (&json!(false), &json!(true), &json!("steer")));
+    let steer1 = hive.db.get("select id, seen from messages where to_agent=? and kind='owner_steer' order by id desc limit 1", args!(aid)).unwrap();
+    let steer1_id = steer1["id"].as_i64().unwrap();
+    assert_eq!(steer1["seen"], 0, "owner_steer MUST stay seen=0 before MCP tool injection");
+
+    let call1 = hive.mcp(tok, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "report_progress", "arguments": {"text": "Checking server config"}}
+    })).unwrap().unwrap();
+    let txt1 = s(&call1["result"]["content"][0]["text"]);
+    assert!(txt1.contains("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]") && txt1.contains("Switch target port to 8800"), "tool response missing live steer: {txt1}");
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(steer1_id)).unwrap()["seen"], 1, "delivered steer1 must now be seen=1");
+
+    let call2 = hive.mcp(tok, &json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "report_progress", "arguments": {"text": "Updated port to 8800"}}
+    })).unwrap().unwrap();
+    assert!(!s(&call2["result"]["content"][0]["text"]).contains("[URGENT LIVE OWNER MESSAGE"));
+
+    hive.send_owner_message(tid, "Also run clippy before finishing", 0, false, false).unwrap();
+    let steer2_id = hive.db.get("select id from messages where to_agent=? and kind='owner_steer' and seen=0 order by id desc limit 1", args!(aid)).unwrap()["id"].as_i64().unwrap();
+    assert_ne!(steer2_id, steer1_id);
+    let blocked_end = hive.mcp(tok, &json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "end_turn", "arguments": {"done": true, "outcome": "Port updated"}}
+    })).unwrap().unwrap();
+    assert_eq!(blocked_end["result"]["isError"], json!(true), "end_turn must reject when unseen owner_steer arrived mid-turn: {blocked_end}");
+    let end_txt = s(&blocked_end["result"]["content"][0]["text"]);
+    assert!(end_txt.contains("[URGENT LIVE OWNER MESSAGE — ADDRESS IMMEDIATELY]") && end_txt.contains("Also run clippy before finishing"));
+    assert!(hive.last.lock().unwrap().get(&aid).is_none(), "blocked end_turn must NOT record self.last");
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(steer2_id)).unwrap()["seen"], 1);
+
+    let ok_end = hive.mcp(tok, &json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "end_turn", "arguments": {"done": true, "outcome": "Port updated and clippy clean"}}
+    })).unwrap().unwrap();
+    assert_ne!(ok_end["result"]["isError"], json!(true));
+    assert!(hive.last.lock().unwrap().get(&aid).is_some());
+}
+
+#[test]
+fn autonomy_aware_signin_guidance_toggles_cleanly_with_mac_authenticate() {
+    let hive = make_test_hive();
+    let ts = now();
+    let req_id = hive.db.run("insert into requests(text,node,context,status,at) values('Check App Store Connect','mac','{}','direct',?)", args!(ts));
+    let tid = hive.add_task(req_id, &json!({"title":"Inspect App Store Connect","quote":"Check App Store Connect","nodes":["vm","mac","browser"],"mode":"direct"}));
+    let task_row = hive.db.get("select * from tasks where id=?", args!(tid)).unwrap();
+
+    assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    assert!(hive.autonomous_signin_guidance().is_none());
+    assert!(!hive.instructions(&task_row).contains("Autonomous platform sign-in (Mac password auto-allowed)"));
+    let sso_el = "Sign in\nhttps://appstoreconnect.apple.com/login\nElements:\n[1] button \"Sign in with Apple\"\n[2] textbox \"Email\"";
+    let default_hint = hive.auth_sso_browser_hint("browser_read", "https://appstoreconnect.apple.com/login", sso_el).unwrap();
+    assert!(default_hint.contains("CAPTCHA/2FA/Passkey") && !default_hint.contains("mac_input(action=\"authenticate\", enter=true)"));
+
+    ops::set_approval_policy(&hive, "mac_input", "mac_authenticate", true).unwrap();
+    assert!(ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    let auto_inst = hive.instructions(&task_row);
+    assert!(
+        auto_inst.contains("Signing into a platform is NOT a one-way door")
+            && auto_inst.contains("App Store Connect")
+            && auto_inst.contains("type_password")
+            && auto_inst.contains("hive-cred")
+            && auto_inst.contains("mac_input(action=\"authenticate\", enter=true)")
+            && auto_inst.contains("trusted-device 2FA popups")
+            && auto_inst.contains("\"Allow\"")
+            && auto_inst.contains("mac_screenshot"),
+        "missing autonomous sign-in guidance: {auto_inst}"
+    );
+    let auto_hint = hive.auth_sso_browser_hint("browser_read", "https://appstoreconnect.apple.com/login", sso_el).unwrap();
+    assert!(auto_hint.contains("NOT a one-way door") && auto_hint.contains("mac_input(action=\"authenticate\", enter=true)") && auto_hint.contains("trusted-device 2FA"));
+
+    ops::set_approval_policy(&hive, "mac_input", "mac_authenticate", false).unwrap();
+    assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    assert!(hive.autonomous_signin_guidance().is_none());
+
+    ops::set_autonomy_mode(&hive, "high").unwrap();
+    assert!(ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+    assert!(hive.instructions(&task_row).contains("Autonomous platform sign-in (Mac password auto-allowed)"));
+    ops::set_autonomy_mode(&hive, "default").unwrap();
+    assert!(!ops::is_always_allowed(&hive, "mac_input", "mac_authenticate"));
+}
+
+#[test]
+fn pause_task_stops_live_running_agent_on_done_representative_task_and_blocks_silent_drain() {
+    let hive = make_test_hive();
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Lead','working',?,?)", args!(ts, ts));
+    let done_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Answered item','q','[\"vm\"]','normal','done',?,'direct','Verified answer',?,?,?)", args!(aid, ts, ts, ts));
+    let sib_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Follow-up checklist','q','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(done_tid, aid));
+
+    // Simulate live running process + an older queued message before the owner clicks Pause.
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(aid, slot);
+    let qid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_owner',1,'Old queued follow-up',0)", args!(ts - 1000, aid, done_tid));
+    let epoch_before = hive.runner_epoch(aid);
+
+    // Pausing the already-`done` representative task MUST succeed, kill the live runner, bump epoch,
+    // set agents.status='idle', preserve the done task as 'done', pause working siblings to 'idle', and log "Paused by owner.".
+    hive.pause_task(done_tid).expect("pause_task must stop live running agent even when representative task is done");
+    assert!(!hive.is_agent_running(aid), "live runner must be killed");
+    assert!(hive.runner_epoch(aid) > epoch_before, "runner epoch must bump");
+    assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "idle");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(done_tid)).unwrap()["status"]), "done", "done task must retain done status");
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(sib_tid)).unwrap()["status"]), "idle");
+    assert_eq!(s(&hive.db.get("select progress from tasks where id=?", args!(sib_tid)).unwrap()["progress"]), "Paused by owner.");
+    assert!(hive.db.get("select 1 from log where agent_id=? and task_id=? and who='hive' and text='Paused by owner.'", args!(aid, done_tid)).is_some());
+
+    // Pre-pause queued messages MUST NOT silently auto-resume the owner-paused agent.
+    assert!(!hive.drain_queued_messages(aid, done_tid));
+    assert_eq!(hive.db.get("select seen from messages where id=?", args!(qid)).unwrap()["seen"], 0);
+
+    // Once a truly idle/done task has NO live agent or active siblings, pause_task still rejects cleanly.
+    hive.db.run("update tasks set status='done' where id=?", args!(sib_tid));
+    assert!(hive.pause_task(done_tid).unwrap_err().contains("cannot pause"));
+}
+
+#[test]
+fn deploy_approval_staging_preview_urls_not_flagged_as_browser_punt_and_unfinished_siblings_stay_non_error() {
+    // #4329: staging/preview deploy approval pauses must NOT be flagged as manual browser punts,
+    // while genuine manual dashboard/sign-in punts remain blocked.
+    assert!(!hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(
+        "Staging preview https://demo-app.pages.dev is verified. Open https://demo-app.pages.dev to inspect and click Approve to deploy to production.",
+        false
+    ));
+    assert!(hive_protocol::rules::verifiers::check_manual_browser_punt_with_sso(
+        "Please open https://dash.cloudflare.com and toggle the DNS setting manually.",
+        false
+    ));
+
+    // #4343: when an already-answered done task closes with an older open checklist sibling after
+    // nudge cap, after_turn must pause the OPEN sibling as a non-error harness gate (NOT turn the done task into a red Error card).
+    let hive = make_test_hive();
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Lead','working',?,?)", args!(ts, ts));
+    let old_open = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'hive','Older open sibling','q','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(aid, ts - 5000, ts - 5000));
+    let answered = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Answered question','q','[\"vm\"]','normal','done',?,'checklist','Answered cleanly',?,?,?)", args!(aid, ts, ts, ts));
+    hive.nudges.lock().unwrap().insert(aid, 3);
+    hive.after_turn(aid, answered, "completed", None);
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(answered)).unwrap()["status"]), "done", "already-answered task must stay done");
+    let sib_row = hive.db.get("select status, coalesce(needs_is_error,0) as is_err, needs_kind from tasks where id=?", args!(old_open)).unwrap();
+    assert_eq!((s(&sib_row["status"]).as_str(), sib_row["is_err"].as_i64(), s(&sib_row["needs_kind"]).as_str()), ("needs", Some(0), "harness"));
+}

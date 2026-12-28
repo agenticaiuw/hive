@@ -235,14 +235,21 @@ impl Hive {
         let st = s(&task["status"]);
         let aid_row = task["agent_id"].as_i64().unwrap_or(0);
         let req_row = task["request_id"].as_i64().unwrap_or(0);
-        if !drop_it && !matches!(st.as_str(), "open" | "queued" | "waiting_on" | "working" | "needs") {
+        let mut aids: Vec<i64> = self.db.all("select id from agents where task_id=?", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
+        if aid_row > 0 && !aids.contains(&aid_row) { aids.push(aid_row); }
+        let has_live_agent = aids.iter().any(|&aid| {
+            self.is_agent_running(aid)
+                || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")
+                || self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('open','queued','waiting_on','working','needs') limit 1", args!(aid, task_id)).is_some()
+        });
+        if !drop_it && !matches!(st.as_str(), "open" | "queued" | "waiting_on" | "working" | "needs") && !has_live_agent {
             return Err(format!("task is {st}, cannot pause"));
         }
         let ts = now();
         let (sql, child_sql) = if drop_it {
             ("update tasks set status='dropped', updated=? where id=?", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs','idle') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
         } else {
-            ("update tasks set status='idle', progress='Paused by owner.', updated=? where id=?", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
+            ("update tasks set status='idle', progress='Paused by owner.', updated=? where id=? and status not in ('done','dropped')", "select t.id from tasks t left join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','queued','waiting_on','working','needs') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1")
         };
         self.db.run(sql, args!(ts, task_id));
         self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, task_id));
@@ -264,15 +271,23 @@ impl Hive {
         for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
             let _ = self.halt_task_locked(cid, drop_it);
         }
-        let mut aids: Vec<i64> = self.db.all("select id from agents where task_id=?", args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()).collect();
-        if let Some(aid) = task["agent_id"].as_i64().filter(|&id| id > 0 && !aids.contains(&id)) { aids.push(aid); }
-        for aid in aids {
+        for &aid in &aids {
             self.kill_running(aid);
             self.bump_runner_epoch(aid);
             self.release_all(aid);
-            self.db.run("update agents set status='idle', updated=? where id=? and task_id=?", args!(ts, aid, task_id));
+            self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, aid));
+            if !drop_it {
+                self.db.run(
+                    "update tasks set status='idle', progress='Paused by owner.', updated=? where agent_id=? and id!=? and status='working' and coalesce(assignee,'agent')!='owner'",
+                    args!(ts, aid, task_id),
+                );
+                self.close_agent_tabs_for_agent(aid, "pause_task", false);
+            }
         }
-        if !drop_it { self.log(0, task_id, 0, "hive", "Paused by owner."); }
+        if !drop_it {
+            let log_aid = aids.first().copied().unwrap_or(0);
+            self.log(log_aid, task_id, 0, "hive", "Paused by owner.");
+        }
         self.bump();
         Ok(())
     }
