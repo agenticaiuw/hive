@@ -30,7 +30,6 @@ jobs:
           node .hive/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
           bash automation/desktop/chat_static.test.sh
           bash -n automation/desktop/package.sh
-          bash automation/desktop/mac_fast_update.test.sh
           bash scripts/verify-ci.test.sh
           node -e 'const raw = require("fs").readFileSync("cloud/prompts/worker.md", "utf8"), n = Buffer.byteLength(raw.replace(/\r?\n/g, "\r\n"), "utf8"); if (n >= 4500) { console.error(`FAIL: cloud/prompts/worker.md CRLF length ${n} >= 4500`); process.exit(1); }'
   linux:

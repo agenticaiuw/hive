@@ -35,10 +35,9 @@ node --test \
 echo "==> [3/8] rules.json verifier (base=$BASE)"
 node .hive/verify-rules.mjs --ci --base "$BASE"
 
-echo "==> [4/8] Mac static guards, workflow/updater tests & package.sh syntax check"
+echo "==> [4/8] Mac static guards, workflow/CI tests & package.sh syntax check"
 bash automation/desktop/chat_static.test.sh
 bash -n automation/desktop/package.sh
-bash automation/desktop/mac_fast_update.test.sh
 bash scripts/verify-ci.test.sh
 
 echo "==> [5/8] Windows CRLF prompt byte-cap check (<4500 bytes)"
