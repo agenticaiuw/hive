@@ -515,6 +515,7 @@ mod tests {
 
     #[test]
     fn edge_tunnel_relays_phone_device_ws_auth_and_disconnect() {
+        let _guard = crate::hive::PHONE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let (hive, tok, dir) = test_hive();
         let phone_tok = "valid-phone-token-0123456789abcdef0123456789abcdef";
         std::fs::write(dir.join("phone-token"), phone_tok).unwrap();
@@ -580,6 +581,42 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(crate::api::handle(&hive, req("POST", "/api/edge/config", &tok, json!({"enabled": false}))).status, 200);
         tunnel_mgr().lock().unwrap().remove(&db_key(&hive.db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_node_waits_briefly_for_phone_rebind_and_errors_when_offline() {
+        let _guard = crate::hive::PHONE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!hive_phone::connected());
+        let (hive, _, dir) = test_hive();
+        let node = json!({"id": crate::hive::PHONE_ID, "kind": "phone", "name": "iPhone"});
+        hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version) values(?,'phone','iPhone','','[]',0,'1')", args!(crate::hive::PHONE_ID));
+
+        let ((in_tx, in_rx), (out_tx, _out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
+        let h_bg = hive.clone();
+        let rebind = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            hive_phone::device_bridge(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "1.2.4".into(), 99);
+            let c = h_bg.wait_until(2_000, || h_bg.db.get("select id from calls where node=? and status='queued' order by id desc limit 1", args!(crate::hive::PHONE_ID))).unwrap();
+            h_bg.db.run("update calls set status='done', result=? where id=?", args!(json!({"text": "ok-rebound"}).to_string(), c["id"].clone()));
+            h_bg.bump();
+        });
+        let t_ok = std::time::Instant::now();
+        let ok = hive.call_node(&node, "phone_screenshot", &json!({}), 1, 5).unwrap();
+        rebind.join().unwrap();
+        assert_eq!(ok["text"], "ok-rebound");
+        assert!(t_ok.elapsed() < Duration::from_millis(2_500));
+
+        drop(in_tx);
+        let t0 = std::time::Instant::now();
+        while hive_phone::connected() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!hive_phone::connected());
+        let t_err = std::time::Instant::now();
+        let err = hive.call_node(&node, "phone_screenshot", &json!({}), 1, 5).unwrap_err();
+        assert_eq!(err, "The iPhone is offline. Open Hive Phone first.");
+        assert!(t_err.elapsed() >= Duration::from_millis(2_800));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

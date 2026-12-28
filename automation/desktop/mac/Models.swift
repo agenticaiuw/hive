@@ -893,7 +893,10 @@ struct RuleItem: Identifiable, Equatable {
         return out
     }
 }
-struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64; var engine = "" }
+struct NodeItem: Identifiable, Equatable {
+    let id, name, kind: String; let seen: Int64; var engine = ""; var online: Bool?
+    func isOnline(now: Int64) -> Bool { online ?? (now - seen < 90_000) }
+}
 struct Fact: Identifiable, Equatable {
     let id: Int; var memId = 0; let section, key, value, group: String; let origin: DataOrigin
     var category = ""; var exposures = 0; var acks = 0

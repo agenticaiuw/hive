@@ -169,7 +169,8 @@ extension IdeStore {
         let nodes: [NodeItem]? = (v["nodes"] as? [[String: Any]]).map { ns in
             ns.map { d -> NodeItem in
                 let meta = (d["meta"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-                return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: meta?["engine"] as? String ?? "")
+                let online = (d["online"] as? Bool) ?? (d["online"] as? NSNumber)?.boolValue
+                return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: meta?["engine"] as? String ?? "", online: online)
             }
         }
         let alwaysOnAgents: [AlwaysOnAgent]? = (v["always_on_agents"] as? [[String: Any]]).map { $0.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty } }

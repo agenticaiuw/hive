@@ -162,7 +162,9 @@ impl Hive {
     }
     pub fn call_node(&self, node: &Value, tool: &str, args: &Value, agent: i64, secs: u64) -> Result<Value, String> {
         let (id, kind) = (s(&node["id"]), s(&node["kind"]));
-        if id == PHONE_ID && !hive_phone::connected() { return Err("The iPhone is offline. Open Hive Phone first.".into()); }
+        if id == PHONE_ID && !hive_phone::connected() && self.wait_until(3_000, || hive_phone::connected().then_some(())).is_none() {
+            return Err("The iPhone is offline. Open Hive Phone first.".into());
+        }
         let seen = || self.db.get("select seen from nodes where id=?", args!(id)).and_then(|n| n["seen"].as_i64()).unwrap_or(0);
         let here = || { let t = seen(); (t >= now() - 90_000).then_some(t) };
         if here().is_none() {

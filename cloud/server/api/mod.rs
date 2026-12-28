@@ -140,6 +140,14 @@ pub(super) fn all_active_rules(hive: &Hive) -> Vec<Value> {
     hive.db.all("select * from rules where active=1 order by id", &[])
 }
 
+pub(super) fn hydrated_nodes(hive: &Hive) -> Vec<Value> {
+    let mut nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
+    for n in &mut nodes {
+        n["online"] = json!(crate::hive::node_online(n));
+    }
+    nodes
+}
+
 fn git_cache_key(dir: &str) -> (String, u128) {
     let mut cur = Some(std::path::Path::new(dir));
     for _ in 0..8 {
@@ -323,6 +331,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("GET", ["phone", "device"]) => {
             if !(phones(hive, &req) || authed(hive, &req)) {
+                eprintln!("phone ws: /phone/device 401 reject (peer={})", req.peer);
                 return Res::err(401, "Invalid iPhone key.");
             }
             let accept = hive_phone::accept(req.headers.get("sec-websocket-key").map(String::as_str).unwrap_or(""));
@@ -490,7 +499,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }), 400),
         ("GET", ["api", "inspect"]) => ok_or(ops::inspect(hive, req.q("kind"), id_q(&req, "id"), req.q("name")).map(|v| hive.annotate_inspect_coordinator(v)), 400),
         ("GET", ["api", "tasks"]) => {
-            let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
+            let nodes = hydrated_nodes(hive);
             let by_session = !req.q("session").is_empty();
             let open_only = req.q("open") == "1";
             let sess_aid = if by_session { ops::resolve_session_agent(hive, req.q("session")).map(|(a, _)| a).unwrap_or(0) } else { 0 };
@@ -586,7 +595,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             };
             sub_rows.reverse();
             for r in log.iter().filter(|r| s(&r["who"]) == "subagent") { sub_rows.push(r.clone()); }
-            let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
+            let nodes = hydrated_nodes(hive);
             let subagents = task_subagents(hive, task.as_ref(), &sub_rows, &nodes);
             let mut delivered_through_id: i64 = 0;
             let queued_from_at: i64 = if aid > 0 {
@@ -1181,9 +1190,11 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             if !plat.trim().is_empty() { nmeta.insert("platform".into(), json!(plat)); }
             if !b["locks"].is_null() { nmeta.insert("locks".into(), b["locks"].clone()); }
             if b["vitals"].is_object() { nmeta.insert("vitals".into(), b["vitals"].clone()); }
+            let phone_live = nid != crate::hive::PHONE_ID || hive_phone::connected();
+            let seen_at = if phone_live { now() } else { 0 };
             hive.db.run(
-                "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=excluded.seen,version=excluded.version,meta=json_patch(case when json_valid(nodes.meta) and json_type(nodes.meta)='object' then nodes.meta else '{}' end, excluded.meta)",
-                args!(nid, s(&b["kind"]), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), now(), s(&b["version"]), Value::Object(nmeta).to_string()),
+                "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=case when excluded.seen>0 then excluded.seen else nodes.seen end,version=excluded.version,meta=json_patch(case when json_valid(nodes.meta) and json_type(nodes.meta)='object' then nodes.meta else '{}' end, excluded.meta)",
+                args!(nid, s(&b["kind"]), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), seen_at, s(&b["version"]), Value::Object(nmeta).to_string()),
             );
             let (th, label) = (hash(&token(&req)), format!("{}:{}", s(&b["kind"]), s(&b["name"])));
             if hive.db.get("select 1 from tokens where hash=? and node=?", args!(th.clone(), label)).is_some() {
@@ -1198,14 +1209,18 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "node", "next"]) => {
             if let Some(d) = hive.moved_to.lock().unwrap().clone() { return Res::new(410, "application/json", json!({"error":"This Hive Server has moved.","moved_to":d}).to_string()); }
             let nid = req.q("id").to_string();
-            hive.db.run("update nodes set seen=? where id=?", args!(now(), nid));
+            if nid != crate::hive::PHONE_ID || hive_phone::connected() {
+                hive.db.run("update nodes set seen=? where id=?", args!(now(), nid.clone()));
+            }
             let call = hive.wait_until(25_000, || {
                 if hive.moved_to.lock().unwrap().is_some() { return Some(json!({"_moved":true})); }
                 let c = hive.db.get("select c.id,c.tool,c.args,t.id as task,t.title from calls c left join agents a on a.id=c.agent_id left join tasks t on t.id=coalesce((select at.id from tasks at where at.agent_id=c.agent_id and at.status in ('working','open','needs') order by case at.status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, at.id desc limit 1), (select at.id from tasks at where at.id=a.task_id and at.status not in ('done','dropped'))) where c.node=? and c.status='queued' order by c.id limit 1", args!(nid))?;
                 hive.db.run("update calls set status='sent' where id=?", args!(c["id"].clone())); Some(c)
             });
             if call.as_ref().is_some_and(|c| c["_moved"] == true) { return Res::new(410, "application/json", json!({"error":"Moved","moved_to":hive.moved_to.lock().unwrap().clone().unwrap_or_else(|| "auto".into())}).to_string()); }
-            hive.db.run("update nodes set seen=? where id=?", args!(now(), nid));
+            if nid != crate::hive::PHONE_ID || hive_phone::connected() {
+                hive.db.run("update nodes set seen=? where id=?", args!(now(), nid.clone()));
+            }
             match call {
                 Some(c) => {
                     let (mut a, tool) = (serde_json::from_str::<Value>(&s(&c["args"])).unwrap_or(json!({})), s(&c["tool"]));

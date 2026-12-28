@@ -1,5 +1,5 @@
 //! `/api/state`, `/api/autonomy`, subagent discovery across Codex/Claude/Antigravity/child Hive tasks, and live CLI provider quotas.
-use super::{all_active_rules, ok_or, rules_payload, s, task_device_label};
+use super::{all_active_rules, hydrated_nodes, ok_or, rules_payload, s, task_device_label};
 use crate::{args, db::now, hive::Hive, http::{Req, Res}, ops};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
@@ -458,7 +458,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     }
     let ((agent_counts, agents_with_checklists), session_titles, call_stats, proj_done_counts, agent_runtime) = (batch_agent_task_counts(hive), batch_agent_session_titles(hive), batch_agent_call_stats(hive), batch_project_done_counts(hive, &projects_list, &lead_map), batch_agent_runtime(hive));
     let (db_proj_last_outcome, db_proj_created) = batch_project_timestamps(hive, &projects_list);
-    let nodes = hive.db.all("select id,kind,coalesce(display_name,name) as name,seen,version,coalesce(meta,'{}') as meta from nodes order by seen desc", &[]);
+    let nodes = hydrated_nodes(hive);
     let pending_approvals = ops::list_approvals(hive, "pending");
     let pending_apr_tasks: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["task_id"].as_i64()).filter(|&id| id > 0).collect();
     let pending_apr_agents: std::collections::HashSet<i64> = pending_approvals.iter().filter_map(|a| a["agent_id"].as_i64()).filter(|&id| id > 0).collect();

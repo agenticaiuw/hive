@@ -238,41 +238,65 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
 }
 
 #if !HIVE_APPSTORE
-/// Keeps Hive alive in the background ONLY while the user switches to Settings → Developer Mode to tap Hive for pairing.
-final class PairingKeepAlive {
-    static let shared = PairingKeepAlive()
+/// Keeps Hive alive in the background while Phone Control is active (`Link.shared.calls != nil`)
+/// or while the user switches to Settings → Developer Mode to tap Hive for pairing.
+final class BackgroundKeepAlive {
+    static let shared = BackgroundKeepAlive()
     private let engine = AVAudioEngine()
     private var node: AVAudioSourceNode?
-    private var running = false
+    private var observersAdded = false
+    private(set) var active = false
+    private(set) var running = false
 
     func setActive(_ on: Bool) {
-        DispatchQueue.main.async {
-            if !on {
+        let apply = {
+            self.installObserversIfNeeded()
+            let shouldRun = on && !WakeWordListener.shared.active
+            self.active = shouldRun
+            if !shouldRun {
                 guard self.running else { return }
                 self.running = false
                 if self.engine.isRunning { self.engine.stop() }
                 if let n = self.node { self.engine.detach(n); self.node = nil }
                 return
             }
-            guard !self.running, !WakeWordListener.shared.active else { return }
-            do {
-                let s = AVAudioSession.sharedInstance()
-                try s.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try s.setActive(true)
-                let src = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
-                    let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-                    for b in abl { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
-                    return noErr
-                }
-                self.node = src
-                self.engine.attach(src)
-                self.engine.connect(src, to: self.engine.mainMixerNode, format: nil)
-                self.engine.mainMixerNode.outputVolume = 0
-                try self.engine.start()
-                self.running = true
-            } catch {
-                self.running = false
+            guard !self.running else { return }
+            self.startSilentEngine()
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    private func installObserversIfNeeded() {
+        guard !observersAdded else { return }
+        observersAdded = true
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self, self.active, !WakeWordListener.shared.active,
+                  let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            self.running = false
+            self.startSilentEngine()
+        }
+    }
+
+    private func startSilentEngine() {
+        do {
+            let s = AVAudioSession.sharedInstance()
+            try s.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try s.setActive(true)
+            if let old = self.node { self.engine.detach(old); self.node = nil }
+            let src = AVAudioSourceNode { _, _, _, audioBufferList -> OSStatus in
+                let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+                for b in abl { if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) } }
+                return noErr
             }
+            self.node = src
+            self.engine.attach(src)
+            self.engine.connect(src, to: self.engine.mainMixerNode, format: nil)
+            self.engine.mainMixerNode.outputVolume = 0
+            try self.engine.start()
+            self.running = true
+        } catch {
+            self.running = false
         }
     }
 }

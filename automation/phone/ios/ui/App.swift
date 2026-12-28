@@ -545,13 +545,13 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     static let changed = Notification.Name("hive.changed")
     static let protocolVersion = 1
 #if !HIVE_APPSTORE
-    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false }; changed() } }
+    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false }; syncKeepAlive(); changed() } }
     @objc public var control = "" { didSet { changed() } }
     @objc public var onRequestPhoneControl: (() -> Void)?
     static let autoStartControlKey = "HiveAutoStartPhoneControl"
     private(set) var phoneControlRequested = false, phoneControlPrompted = false
     private(set) var update: URL?, latestInstallURL: URL?
-    private var lastUpdateCheckAt: Date = .distantPast
+    private var lastUpdateCheckAt: Date = .distantPast, pairingKeepAliveRequested = false
     var autoStartPhoneControl: Bool {
         get { UserDefaults.standard.bool(forKey: Self.autoStartControlKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.autoStartControlKey); changed() }
@@ -668,7 +668,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     func disconnect() {
         Pairing.clear()
 #if !HIVE_APPSTORE
-        update = nil
+        update = nil; pairingKeepAliveRequested = false; syncKeepAlive()
 #endif
         reconnectWork?.cancel(); reconnectWork = nil; probeWork?.cancel(); probeWork = nil; probeGen += 1
         pairing = nil; migrationReason = nil; refused = false; failing = false; hostOffline = false; retry = 0; wsConnected = false; httpConnected = false; activeBase = nil; infoCheckedFor = nil; pairNote = ""
@@ -811,7 +811,8 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
 #if !HIVE_APPSTORE
     @objc public func saveDeveloperIdentity(_ device: String) { UserDefaults.standard.set(device, forKey: "HiveIdentityToSend"); sendDeveloperIdentity() }
-    @objc public func setPairingKeepAlive(_ on: Bool) { PairingKeepAlive.shared.setActive(on) }
+    func syncKeepAlive() { BackgroundKeepAlive.shared.setActive((pairingKeepAliveRequested || calls != nil) && !WakeWordListener.shared.active) }
+    @objc public func setPairingKeepAlive(_ on: Bool) { pairingKeepAliveRequested = on; syncKeepAlive() }
     private func sendDeveloperIdentity() {
         guard connected, let dev = UserDefaults.standard.string(forKey: "HiveIdentityToSend"), let p = pairing, let base = activeBase,
               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first, let id = try? Data(contentsOf: docs.appendingPathComponent("developer-pairing.plist")) else { return }
@@ -830,6 +831,13 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         return connected ? p.label : "Connecting…"
     }
 
+    static func reconnectDelay(retry: Int, pcActive: Bool, refused: Bool, httpConnected: Bool) -> Int {
+        let r = max(retry, 0)
+        if pcActive { return min(10, 1 << min(r, 3)) }
+        if refused { return 60 }
+        return httpConnected ? min(15, 1 << min(r, 4)) : min(15, 1 << min(r, 4))
+    }
+
     private func reconnect(_ ws: URLSessionWebSocketTask) {
         guard ws == socket else { return }; socket = nil; failing = true; wsConnected = false; wsPingPending = false
         let http = ws.response as? HTTPURLResponse, st = http?.statusCode ?? 0
@@ -841,7 +849,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #else
         let pcActive = false
 #endif
-        let delay = pcActive ? min(10, 1 << min(retry, 3)) : (refused ? 60 : (httpConnected ? 45 : min(30, 1 << min(retry, 5)))); retry += 1
+        let delay = Self.reconnectDelay(retry: retry, pcActive: pcActive, refused: refused, httpConnected: httpConnected); retry += 1
         reconnectWork?.cancel(); let work = DispatchWorkItem { [weak self] in guard let self, self.socket == nil, self.pairing != nil else { return }; self.reconnectWork = nil; self.connect() }
         reconnectWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
@@ -1321,6 +1329,9 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
         if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         if engine.isRunning { engine.stop() }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+#if !HIVE_APPSTORE
+        Link.shared.syncKeepAlive()
+#endif
         NotificationCenter.default.post(name: Link.changed, object: nil)
     }
 
@@ -1328,7 +1339,7 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
     private func startEngineAndRecognition() {
         installObserversIfNeeded()
 #if !HIVE_APPSTORE
-        PairingKeepAlive.shared.setActive(false)
+        BackgroundKeepAlive.shared.setActive(false)
 #endif
         cancelTaskOnly()
         do {
@@ -1352,6 +1363,9 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
             rotateRecognitionTask()
         } catch {
             active = false; lastError = error.localizedDescription
+#if !HIVE_APPSTORE
+            Link.shared.syncKeepAlive()
+#endif
             NotificationCenter.default.post(name: Link.changed, object: nil)
         }
     }

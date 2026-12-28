@@ -1023,7 +1023,7 @@ export function renderCalmRailShellHtml({
   const workT = tasks.filter(t => t && t.status === 'working' && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
   const fProjects = folderProjects ?? deriveFolderProjects(state), sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
   const railTab = ui.railTab === 'sessions' ? 'sessions' : 'projects';
-  const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && (now - Number(n?.seen || 0)) < 90000));
+  const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && (typeof n?.online === 'boolean' ? n.online : (now - Number(n?.seen || 0)) < 90000)));
   const allAgents = deriveProjectAgents(tasks, regProjs);
   const waitCnt = waitT.length + aps.length + allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
   const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs);
