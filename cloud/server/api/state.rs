@@ -6,14 +6,108 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 
 const OUTCOME_CAP: usize = 240; const WHY_CAP: usize = 320; const NEED_CAP: usize = 500; const OBJ_CAP: usize = 300;
 const ALWAYS_ON_CACHE_TTL_MS: i64 = 15_000;
-type StateCacheKey = (usize, PathBuf, u64, bool, bool, bool);
-type StateCacheEntry = (StateCacheKey, i64, String, Vec<u8>);
+const STATE_CACHE_TTL_MS: i64 = 3_000;
+type StateCacheKey = (usize, PathBuf, bool, bool, bool);
+type StateCacheEntry = (StateCacheKey, u64, i64, String, Vec<u8>);
 type AlwaysOnCacheMap = HashMap<(usize, PathBuf), (i64, Value)>;
+type DoneTimingStamp = (i64, i64, i64, i64, i64);
+type DoneTimingCacheMap = HashMap<(usize, PathBuf, i64), (DoneTimingStamp, i64, i64, bool)>;
 static STATE_CACHE: OnceLock<Mutex<Vec<StateCacheEntry>>> = OnceLock::new();
 static STATE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ALWAYS_ON_CACHE: OnceLock<Mutex<AlwaysOnCacheMap>> = OnceLock::new();
+static DONE_TIMING_CACHE: OnceLock<Mutex<DoneTimingCacheMap>> = OnceLock::new();
 fn etag_matches(req: &Req, etag: &str) -> bool { req.headers.get("if-none-match").is_some_and(|inm| inm.split(',').map(|x| x.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*")) }
 pub(super) fn handle_autonomy(hive: &Hive) -> Res { Res::json(&json!({"autonomy_mode": ops::autonomy_mode(hive), "approval_policies": ops::approval_policies(hive)})) }
+
+fn lookup_state_cache(cache_key: &StateCacheKey, ver: u64, waiter_req_at: Option<i64>) -> Option<(String, Vec<u8>)> {
+    let cur = now();
+    let g = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock().ok()?;
+    g.iter()
+        .find(|(k, built_ver, finished_at, _, _)| {
+            *k == *cache_key
+                && cur.saturating_sub(*finished_at) < STATE_CACHE_TTL_MS
+                && (*built_ver == ver || waiter_req_at.is_some_and(|r| *finished_at >= r))
+        })
+        .map(|(_, _, _, etag, body)| (etag.clone(), body.clone()))
+}
+
+fn store_state_cache(cache_key: StateCacheKey, ver: u64, finished_at: i64, etag: String, body: Vec<u8>) {
+    if let Ok(mut g) = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        g.retain(|(k, _, at, _, _)| *k != cache_key && finished_at.saturating_sub(*at) < STATE_CACHE_TTL_MS);
+        if g.len() >= 4 { g.remove(0); }
+        g.push((cache_key, ver, finished_at, etag, body));
+    }
+}
+
+fn done_timing_stamp(task: &Value) -> DoneTimingStamp {
+    (
+        task["updated"].as_i64().unwrap_or(0),
+        task["completed_at"].as_i64().unwrap_or(0),
+        task["started_at"].as_i64().unwrap_or(0),
+        task["active_ms"].as_i64().unwrap_or(0),
+        task["human_wait_ms"].as_i64().unwrap_or(0),
+    )
+}
+
+fn enrich_tasks_timing_cached(hive: &Hive, tasks: &mut [Value], ts: i64, cacheable: bool) {
+    if !cacheable {
+        crate::db::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
+        return;
+    }
+    let hive_ptr = hive as *const Hive as usize;
+    let mut miss_indices: Vec<usize> = Vec::new();
+    let mut miss_stamps: Vec<(i64, DoneTimingStamp)> = Vec::new();
+    if let Ok(g) = DONE_TIMING_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        for (idx, task) in tasks.iter_mut().enumerate() {
+            let tid = task["id"].as_i64().unwrap_or(0);
+            if tid > 0 && s(&task["status"]) == "done" {
+                let stamp = done_timing_stamp(task);
+                if let Some(&(cached_stamp, active_ms, human_wait_ms, paused)) = g.get(&(hive_ptr, hive.state.clone(), tid)) {
+                    if cached_stamp == stamp {
+                        task["active_ms"] = json!(active_ms);
+                        task["human_wait_ms"] = json!(human_wait_ms);
+                        task["active_mins"] = json!(((active_ms as f64 / 60_000.0) * 100.0).round() / 100.0);
+                        task["human_wait_mins"] = json!(((human_wait_ms as f64 / 60_000.0) * 100.0).round() / 100.0);
+                        task["timing_paused"] = json!(paused);
+                        continue;
+                    }
+                }
+                miss_indices.push(idx);
+                miss_stamps.push((tid, stamp));
+            } else {
+                miss_indices.push(idx);
+                miss_stamps.push((0, (0, 0, 0, 0, 0)));
+            }
+        }
+    } else {
+        crate::db::manager_autopsy::enrich_tasks_timing(hive, tasks, ts);
+        return;
+    }
+    if miss_indices.is_empty() { return; }
+    let mut miss_rows: Vec<Value> = miss_indices.iter().map(|&idx| tasks[idx].clone()).collect();
+    crate::db::manager_autopsy::enrich_tasks_timing(hive, &mut miss_rows, ts);
+    if let Ok(mut g) = DONE_TIMING_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if g.len() >= 4096 { g.clear(); }
+        for ((idx, (tid, stamp)), enriched) in miss_indices.into_iter().zip(miss_stamps).zip(miss_rows) {
+            if tid > 0 {
+                g.insert(
+                    (hive_ptr, hive.state.clone(), tid),
+                    (
+                        stamp,
+                        enriched["active_ms"].as_i64().unwrap_or(0),
+                        enriched["human_wait_ms"].as_i64().unwrap_or(0),
+                        enriched["timing_paused"].as_bool().unwrap_or(false),
+                    ),
+                );
+            }
+            tasks[idx] = enriched;
+        }
+    } else {
+        for (idx, enriched) in miss_indices.into_iter().zip(miss_rows) {
+            tasks[idx] = enriched;
+        }
+    }
+}
 
 fn cached_always_on_agents(hive: &Hive, cacheable: bool) -> Value {
     if !cacheable {
@@ -330,35 +424,31 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let etag = format!("\"s-{ver}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs));
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     let cacheable = hive.state.join("hive.db").is_file();
-    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), ver, dash, refs, full_objs);
+    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), dash, refs, full_objs);
     if cacheable {
-        let cur = now();
-        if let Ok(g) = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            if let Some((_, _, cached_etag, body)) = g.iter().find(|(k, at, _, _)| *k == cache_key && cur.saturating_sub(*at) < 3_000) {
-                return Res::new(200, "application/json", body.clone()).header("ETag", cached_etag);
-            }
+        if let Some((cached_etag, body)) = lookup_state_cache(&cache_key, ver, None) {
+            return Res::new(200, "application/json", body).header("ETag", &cached_etag);
         }
     }
     // Singleflight guard on real on-disk DBs so concurrent pollers share one build instead of
-    // running N overlapping 4MB /api/state queries in parallel under load.
+    // running N overlapping /api/state queries in parallel (or serializing duplicate rebuilds
+    // when state_ver bumps mid-build under active worker traffic).
+    let req_at = now();
     let _build_guard = cacheable.then(|| STATE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner()));
     let ver = hive.state_ver();
     let etag = format!("\"s-{ver}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs));
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
-    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), ver, dash, refs, full_objs);
     if cacheable {
-        let cur = now();
-        if let Ok(g) = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            if let Some((_, _, cached_etag, body)) = g.iter().find(|(k, at, _, _)| *k == cache_key && cur.saturating_sub(*at) < 3_000) {
-                return Res::new(200, "application/json", body.clone()).header("ETag", cached_etag);
-            }
+        if let Some((cached_etag, body)) = lookup_state_cache(&cache_key, ver, Some(req_at)) {
+            if etag_matches(req, &cached_etag) { return Res::new(304, "application/json", "").header("ETag", &cached_etag); }
+            return Res::new(200, "application/json", body).header("ETag", &cached_etag);
         }
     }
     let planning_folders = hive.planning_folders();
     let mut projects_list = ops::list_projects(hive);
     let archived_projects = ops::archived_project_keys(hive);
     let lead_map = crate::hive::project_lead::annotate_projects_with_leads(hive, &mut projects_list);
-    let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,coalesce(a.session_title,'') as agent_session_title,coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,substr(coalesce(t.outcome,''),1,240) as outcome,length(coalesce(t.outcome,'')) as outcome_len,case when length(trim(coalesce(t.outcome_html,'')))>0 then 1 else 0 end as has_outcome_html,case when length(trim(coalesce(t.outcome_diff,'')))>0 then 1 else 0 end as has_outcome_diff,(select count(*) from task_outcome_revisions orv where orv.task_id=t.id) as outcome_rev_count,case when length(trim(coalesce(t.controls_json,'')))>0 then 1 else 0 end as has_controls,substr(coalesce(t.why,''),1,320) as why,substr(coalesce(t.need,''),1,500) as need,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,t.at,t.updated,coalesce(t.outcome_at,0) as outcome_at,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,coalesce(t.pinned,0) as pinned,(select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,case when t.agent_id>0 and coalesce(a.role,'')='external' and coalesce(a.status,'')!='working' then (select count(*) from messages pm where pm.to_agent=t.agent_id and pm.kind='inbox' and pm.seen=0 and pm.at >= (strftime('%s','now')*1000 - 86400000)) else 0 end as pending_inbox_count,t.every,t.depends_on,coalesce(t.depends_on_json,'') as depends_on_json,coalesce(t.follows_up_id,0) as follows_up_id,coalesce(t.thread_root_id,0) as thread_root_id,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.continue_agent,t.external_ref,substr(coalesce(t.progress,''),1,240) as progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,coalesce((select coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) from requests r where r.id=t.request_id), 0) as parent_task_id,coalesce((select json_extract(r.context,'$.handoff_from') from requests r where r.id=t.request_id), '') as handoff_from,coalesce((select r.node from requests r where r.id=t.request_id), '') as source_node,(select count(*) from log where task_id=t.id and who='check' and lower(text) like 'pass%') as checks_passed,(select count(*) from log where task_id=t.id and who='check' and lower(text) not like 'pass%') as checks_failed,substr(coalesce((select text from log where task_id=t.id and who='diff' order by id desc limit 1),''),1,240) as diff_stat,(select text from log where task_id=t.id and who='context' order by id desc limit 1) as context_inject,(select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1) where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and (t.status!='done' or coalesce(t.pinned,0)=1 or t.id in (with active_agents as (select distinct agent_id from tasks where agent_id>0 and status!='dropped' and (status!='done' or updated > (strftime('%s','now')*1000 - 7*86400000)) union select lead_agent_id from projects where coalesce(lead_agent_id,0)>0), capped_done as (select id from (select id, row_number() over (partition by agent_id order by case when coalesce(reviewed_at,0) <= 0 or coalesce(reviewed_at,0) < coalesce(updated,0) then 0 else 1 end, updated desc, id desc) as rn from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(assignee,'agent')!='owner' and coalesce(mode,'worker')!='subagent' and agent_id in (select agent_id from active_agents)) where rn <= 60) select id from capped_done) or t.id in (select max(id) from tasks where status='done' and coalesce(mode,'worker')!='checklist' and coalesce(quote,'')!='Imported session' group by case when agent_id>0 then 'a'||agent_id else 't'||id end order by max(updated) desc, max(id) desc limit 40)) order by t.id desc"#, &[]);
+    let mut tasks = hive.db.all(r#"select t.id,t.request_id,t.project,t.title,substr(coalesce(t.quote,''),1,240) as quote,t.nodes,t.level,case when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='' then 'done' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' and coalesce(t.mode,'worker')='checklist' then 'open' when t.status='working' and t.agent_id>0 and coalesce(t.assignee,'agent')!='owner' and coalesce(a.status,'')!='working' then 'idle' else t.status end as status,t.agent_id,coalesce(a.role,'') as agent_role,coalesce(a.kind,'') as agent_kind,coalesce(a.name,'') as agent_name,coalesce(a.session_title,'') as agent_session_title,coalesce(nullif(t.model,''),nullif(a.model,''),'') as agent_model,coalesce(nullif(t.effort,''),nullif(a.effort,''),'') as agent_effort,substr(coalesce(t.outcome,''),1,240) as outcome,length(coalesce(t.outcome,'')) as outcome_len,case when length(trim(coalesce(t.outcome_html,'')))>0 then 1 else 0 end as has_outcome_html,case when length(trim(coalesce(t.outcome_diff,'')))>0 then 1 else 0 end as has_outcome_diff,(select count(*) from task_outcome_revisions orv where orv.task_id=t.id) as outcome_rev_count,case when length(trim(coalesce(t.controls_json,'')))>0 then 1 else 0 end as has_controls,substr(coalesce(t.why,''),1,320) as why,substr(coalesce(t.need,''),1,500) as need,coalesce(t.needs_is_error,0) as needs_is_error,coalesce(t.needs_kind,'') as needs_kind,t.at,t.updated,coalesce(t.outcome_at,0) as outcome_at,coalesce(t.reviewed_at,0) as reviewed_at,coalesce(t.checked_at,0) as checked_at,coalesce(t.checked_log_id,0) as checked_log_id,coalesce(t.pinned,0) as pinned,(select count(*) from log ml where ml.task_id=t.id and ml.id>max(coalesce(t.checked_log_id,0), coalesce((select max(ol.id) from log ol where ol.task_id=t.id and ol.who='owner'),0)) and ml.who in ('agent','done','needs you','handoff') and ml.text not like '%{"%') as unread_updates,case when t.agent_id>0 and coalesce(a.role,'')='external' and coalesce(a.status,'')!='working' then (select count(*) from messages pm where pm.to_agent=t.agent_id and pm.kind='inbox' and pm.seen=0 and pm.at >= (strftime('%s','now')*1000 - 86400000)) else 0 end as pending_inbox_count,t.every,t.depends_on,coalesce(t.depends_on_json,'') as depends_on_json,coalesce(t.follows_up_id,0) as follows_up_id,coalesce(t.thread_root_id,0) as thread_root_id,coalesce(t.estimated_mins,0) as estimated_mins,coalesce(t.started_at,0) as started_at,coalesce(t.completed_at,0) as completed_at,coalesce(t.active_ms,0) as active_ms,coalesce(t.human_wait_ms,0) as human_wait_ms,coalesce(t.phase_changed_at,0) as phase_changed_at,coalesce(t.assignee,'agent') as assignee,coalesce(t.due_at,0) as due_at,t.continue_agent,t.external_ref,substr(coalesce(t.progress,''),1,240) as progress,t.provider,coalesce(t.mode,'worker') as mode,case when length(trim(coalesce(t.view_html,'')))>0 then 1 else 0 end as has_view,coalesce(t.view_rev,0) as view_rev,coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0) as parent_task_id,coalesce(json_extract(r.context,'$.handoff_from'), '') as handoff_from,coalesce(r.node, '') as source_node,(select count(*) from log where task_id=t.id and who='check' and lower(text) like 'pass%') as checks_passed,(select count(*) from log where task_id=t.id and who='check' and lower(text) not like 'pass%') as checks_failed,substr(coalesce((select text from log where task_id=t.id and who='diff' order by id desc limit 1),''),1,240) as diff_stat,(select text from log where task_id=t.id and who='context' order by id desc limit 1) as context_inject,(select max(id) from log where task_id=t.id and agent_id>0 and who in ('agent','done','needs you')) as latest_message,substr(l.text,1,240) as last_log,l.who as last_log_who from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id left join log l on l.id=(select id from log where task_id=t.id and who in ('agent','progress','needs you','done') and text not like '%{"%' order by id desc limit 1) where coalesce(t.quote,'')!='Imported session' and t.status!='dropped' and (t.status!='done' or coalesce(t.pinned,0)=1 or t.id in (with active_agents as (select distinct agent_id from tasks where agent_id>0 and status!='dropped' and (status!='done' or updated > (strftime('%s','now')*1000 - 7*86400000)) union select lead_agent_id from projects where coalesce(lead_agent_id,0)>0), capped_done as (select id from (select id, row_number() over (partition by agent_id order by case when coalesce(reviewed_at,0) <= 0 or coalesce(reviewed_at,0) < coalesce(updated,0) then 0 else 1 end, updated desc, id desc) as rn from tasks where status='done' and coalesce(quote,'')!='Imported session' and coalesce(assignee,'agent')!='owner' and coalesce(mode,'worker')!='subagent' and agent_id in (select agent_id from active_agents)) where rn <= 60) select id from capped_done) or t.id in (select max(id) from tasks where status='done' and coalesce(mode,'worker')!='checklist' and coalesce(quote,'')!='Imported session' group by case when agent_id>0 then 'a'||agent_id else 't'||id end order by max(updated) desc, max(id) desc limit 40)) order by t.id desc"#, &[]);
     if !archived_projects.is_empty() {
         tasks.retain(|t| {
             let raw = s(&t["project"]).trim().to_ascii_lowercase();
@@ -502,7 +592,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     }
     crate::hive::session_naming::disambiguate_session_titles(&mut tasks);
     let ts = now();
-    crate::db::manager_autopsy::enrich_tasks_timing(hive, &mut tasks, ts);
+    enrich_tasks_timing_cached(hive, &mut tasks, ts, cacheable);
     let objs = |kind: &str, st: &str, lim: i64, full: bool| -> Vec<Value> { ops::list_objects(hive, kind, "", st, "", lim).into_iter().map(|o| compact_state_object(o, full)).collect() };
     let body = json!({
         "version": hive.version, "planning": !planning_folders.is_empty(), "planning_folders": planning_folders, "projects": projects_list, "locks": hive.locks(), "now": ts,
@@ -514,12 +604,8 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
         "agents": hive.db.all("select a.id,a.task_id,a.kind,a.role,a.name,a.status,a.at,a.updated,a.model,a.effort,a.usage,t.title from agents a left join tasks t on t.id=a.task_id where (a.kind!='claude' or exists (select 1 from tasks real where real.agent_id=a.id and coalesce(real.quote,'')!='Imported session' and coalesce(real.assignee,'agent')!='owner')) and (a.status in ('working','idle') or exists (select 1 from tasks q where q.agent_id=a.id and coalesce(q.assignee,'agent')!='owner' and q.status in ('queued','waiting_on'))) order by a.id desc", &[]),
         "nodes": nodes, "requests": if dash { vec![] } else { hive.db.all("select * from requests order by id desc limit 30", &[]) },
     }).to_string().into_bytes();
-    if cacheable && hive.state_ver() == ver {
-        if let Ok(mut g) = STATE_CACHE.get_or_init(|| Mutex::new(Vec::new())).lock() {
-            g.retain(|(k, at, _, _)| !(k.0 == cache_key.0 && k.1 == cache_key.1 && k.3 == dash && k.4 == refs && k.5 == full_objs) && ts.saturating_sub(*at) < 3_000);
-            if g.len() >= 4 { g.remove(0); }
-            g.push((cache_key, ts, etag.clone(), body.clone()));
-        }
+    if cacheable {
+        store_state_cache(cache_key, ver, now(), etag.clone(), body.clone());
     }
     Res::new(200, "application/json", body).header("ETag", &etag)
 }

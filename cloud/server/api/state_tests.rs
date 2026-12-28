@@ -436,3 +436,43 @@ fn mcp_token_routes_are_classified_as_long_poll_and_batch_deps_match_single_enri
     assert_eq!(batch_rows, single_rows);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn state_cache_coalesces_waiters_across_mid_build_bumps_and_caches_done_timing() {
+    let dir = std::env::temp_dir().join(format!("hive-state-coalesce-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open(&dir.join("hive.db").to_string_lossy());
+    let hive = Hive::new(db, dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into());
+    let key: StateCacheKey = (hive.state.as_os_str().len() + 999_999, dir.clone(), false, false, false);
+    let t_waiter = now();
+    let t_finish = t_waiter + 5;
+    store_state_cache(key.clone(), 10, t_finish, "\"s-10-0-0-0\"".into(), b"{\"ok\":10}".to_vec());
+    // Fast path without waiter timestamp requires exact state_ver match.
+    assert!(lookup_state_cache(&key, 11, None).is_none());
+    assert_eq!(lookup_state_cache(&key, 10, None).map(|(e, _)| e), Some("\"s-10-0-0-0\"".into()));
+    // Waiter that arrived BEFORE the in-flight build finished coalesces even if state_ver bumped to 11.
+    assert_eq!(lookup_state_cache(&key, 11, Some(t_waiter)), Some(("\"s-10-0-0-0\"".into(), b"{\"ok\":10}".to_vec())));
+    // Sequential caller arriving AFTER the build finished invalidates on bump (ver=11).
+    assert!(lookup_state_cache(&key, 11, Some(t_finish + 1)).is_none());
+
+    // Done-task timing cache matches uncached enrich_tasks_timing and invalidates when updated changes.
+    let t0 = now() - 600_000;
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,started_at,completed_at,at,updated) values(0,'hive','Done timed','q','done',?,?,?,?)", args!(t0, t0 + 300_000, t0, t0 + 300_000));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,0,'needs you','Approve?')", args!(t0 + 60_000, tid));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,0,'owner','Approved')", args!(t0 + 180_000, tid));
+    let mut cached_rows = vec![json!({"id": tid, "status": "done", "started_at": t0, "completed_at": t0 + 300_000, "updated": t0 + 300_000, "active_ms": 0, "human_wait_ms": 0, "phase_changed_at": 0})];
+    let mut direct_rows = cached_rows.clone();
+    enrich_tasks_timing_cached(&hive, &mut cached_rows, t0 + 400_000, true);
+    crate::db::manager_autopsy::enrich_tasks_timing(&hive, &mut direct_rows, t0 + 400_000);
+    assert_eq!(cached_rows, direct_rows);
+    assert_eq!((cached_rows[0]["active_ms"].as_i64(), cached_rows[0]["human_wait_ms"].as_i64()), (Some(180_000), Some(120_000)));
+    // Second call serves from DONE_TIMING_CACHE even if log rows are deleted, until updated stamp changes.
+    hive.db.run("delete from log where task_id=?", args!(tid));
+    let mut cached_rows2 = vec![json!({"id": tid, "status": "done", "started_at": t0, "completed_at": t0 + 300_000, "updated": t0 + 300_000, "active_ms": 0, "human_wait_ms": 0, "phase_changed_at": 0})];
+    enrich_tasks_timing_cached(&hive, &mut cached_rows2, t0 + 400_000, true);
+    assert_eq!((cached_rows2[0]["active_ms"].as_i64(), cached_rows2[0]["human_wait_ms"].as_i64()), (Some(180_000), Some(120_000)));
+    let mut invalidated = vec![json!({"id": tid, "status": "done", "started_at": t0, "completed_at": t0 + 300_000, "updated": t0 + 301_000, "active_ms": 0, "human_wait_ms": 0, "phase_changed_at": 0})];
+    enrich_tasks_timing_cached(&hive, &mut invalidated, t0 + 400_000, true);
+    assert_eq!((invalidated[0]["active_ms"].as_i64(), invalidated[0]["human_wait_ms"].as_i64()), (Some(300_000), Some(0)));
+    std::fs::remove_dir_all(&dir).ok();
+}
