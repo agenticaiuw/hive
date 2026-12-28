@@ -246,14 +246,19 @@ fn with_account_defaults(hive: &Hive, mut status: Value) -> Value {
     status
 }
 
-pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
-    let t0 = std::time::Instant::now();
-    let log_req = format!("{} {}", req.method, req.path);
-    let is_long_poll = req.path == "/api/node/next"
+pub(crate) fn is_long_poll_request(req: &Req) -> bool {
+    req.path == "/api/node/next"
         || (req.path == "/api/inbox" && req.q("wait").parse::<u64>().unwrap_or(0) > 0)
         || (req.path.starts_with("/api/apps/") && req.path.ends_with("/state") && req.q("after").parse::<i64>().unwrap_or(0) > 0)
         || (req.path == "/api/requests" && req.q("wait") == "1")
-        || req.path == "/api/mcp";
+        || req.path == "/api/mcp"
+        || req.path.starts_with("/mcp/")
+}
+
+pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
+    let t0 = std::time::Instant::now();
+    let log_req = format!("{} {}", req.method, req.path);
+    let is_long_poll = is_long_poll_request(&req);
     let ext_origin = req.headers.get("origin").filter(|o| {
         let l = o.to_ascii_lowercase();
         l.starts_with("safari-web-extension://") || l.starts_with("chrome-extension://") || l.starts_with("moz-extension://")
