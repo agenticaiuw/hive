@@ -280,3 +280,38 @@ fn deploy_approval_staging_preview_urls_not_flagged_as_browser_punt_and_unfinish
     let sib_row = hive.db.get("select status, coalesce(needs_is_error,0) as is_err, needs_kind from tasks where id=?", args!(old_open)).unwrap();
     assert_eq!((s(&sib_row["status"]).as_str(), sib_row["is_err"].as_i64(), s(&sib_row["needs_kind"]).as_str()), ("needs", Some(0), "harness"));
 }
+
+#[test]
+fn repeating_done_task_fires_at_most_once_per_interval_and_skips_checklist_and_working_agents() {
+    let hive = make_test_hive();
+    let old = now() - 120 * 60_000;
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Watchdog','done',?,?)", args!(old, old));
+    let req_id = hive.db.run("insert into requests(text,node,context,status,at) values('Watchdog','direct',?,'direct',?)", args!(json!({"repeat_every_mins": 60}).to_string(), old));
+    // Primary done task + secondary checklist task sharing `request_id` (exact #3960/#4167 repro:
+    // `is_done_item` keeps `status='done'` on `message_task`, which previously spun forever on every `tick()`).
+    let primary = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,reviewed_at,at,updated) values(?,'demo','Watchdog','q','[\"vm\"]','normal','done',?,'direct','Checked',?,?,?,?)", args!(req_id, aid, old, old, old, old));
+    let secondary = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,reviewed_at,at,updated) values(?,'demo','Watchdog step','q','[\"vm\"]','normal','done',?,'checklist','Done step',?,?,?,?)", args!(req_id, aid, old, old, old, old));
+    hive.db.run("update agents set task_id=? where id=?", args!(primary, aid));
+
+    // Fire 5 consecutive ticks: primary must fire AT MOST ONCE, secondary checklist must NEVER fire,
+    // and `primary.updated` must advance so subsequent ticks are no-ops.
+    for _ in 0..5 {
+        hive.tick();
+    }
+    let primary_fires = hive.db.get("select count(*) as c from log where task_id=? and who='hive' and text like 'Time for this task''s next run%'", args!(primary)).unwrap()["c"].as_i64().unwrap();
+    let secondary_fires = hive.db.get("select count(*) as c from log where task_id=? and who='hive' and text like 'Time for this task''s next run%'", args!(secondary)).unwrap()["c"].as_i64().unwrap();
+    assert_eq!(primary_fires, 1, "primary repeating task must fire exactly once per interval");
+    assert_eq!(secondary_fires, 0, "secondary checklist task sharing request_id must never fire repeat");
+    let p_row = hive.db.get("select updated, reviewed_at from tasks where id=?", args!(primary)).unwrap();
+    assert!(p_row["updated"].as_i64().unwrap() > old, "primary updated timestamp must advance on repeat fire");
+    assert!(p_row["reviewed_at"].as_i64().unwrap() >= p_row["updated"].as_i64().unwrap(), "already-read reviewed_at preserved");
+
+    // If the agent is already running/working when the next interval elapses, tick() must skip without firing.
+    hive.db.run("update tasks set updated=? where id=?", args!(old, primary));
+    hive.db.run("update agents set status='working' where id=?", args!(aid));
+    let live_slot = Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(aid, live_slot);
+    hive.tick();
+    let fires_while_working = hive.db.get("select count(*) as c from log where task_id=? and who='hive' and text like 'Time for this task''s next run%'", args!(primary)).unwrap()["c"].as_i64().unwrap();
+    assert_eq!(fires_while_working, 1, "must not re-fire repeat while agent is already working");
+}

@@ -801,11 +801,20 @@ impl Hive {
             self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
             let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "orchestrator");
         }
+        let rep_now = now();
         for t in self.db.all(
-            "select t.id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
-            args!(now()),
+            "select t.id, coalesce(t.agent_id,0) as agent_id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and coalesce(t.mode,'worker')!='checklist' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
+            args!(rep_now),
         ) {
-            let (id, every, rm) = (t["id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
+            let (id, aid, every, rm) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
+            if aid > 0 && (self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")) {
+                continue;
+            }
+            // Always advance `tasks.updated` (preserving `reviewed_at` if already read) BEFORE firing
+            // so a repeating task triggers at most once per interval even when `message_task` returns
+            // `Ok(())` without changing `status` away from `'done'` (#4392).
+            let bt = now();
+            self.db.run("update tasks set reviewed_at=case when coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else reviewed_at end, updated=? where id=?", args!(bt, bt, id));
             let cad = if rm > 0 { format!("{rm}m") } else { format!("{every}h") };
             if let Err(e) = self.message_task(
                 id,
@@ -814,7 +823,6 @@ impl Hive {
                 "hive",
             ) {
                 eprintln!("couldn't repeat task {id}: {e}");
-                let bt = now(); self.db.run("update tasks set reviewed_at=case when coalesce(reviewed_at,0)>0 and reviewed_at>=coalesce(updated,0) then ? else reviewed_at end, updated=? where id=?", args!(bt, bt, id));
             }
         }
         const ORPHAN_MS: i64 = 120_000;
