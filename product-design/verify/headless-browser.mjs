@@ -111,6 +111,6 @@ export async function runManagedCommand(command, args = [], { cwd = process.cwd(
   return await new Promise(resolve => {
     let timer = null; const fin = (status, signal) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); detach(); resolve({ status, signal, stdout, stderr, timedOut }); };
     if (timeoutMs > 0) timer = setTimeout(async () => { if (settled) return; timedOut = true; if (pid) await terminateProcessGroup(pid, { graceMs }); fin(124, 'SIGTERM'); }, timeoutMs);
-    child.on('error', e => { stderr += `\n${e.message}`; fin(1, null); }); child.on('close', (c, s) => fin(c ?? (s ? 1 : 0), s));
+    child.on('error', e => { if (!timedOut) { stderr += `\n${e.message}`; fin(1, null); } }); child.on('close', (c, s) => { if (!timedOut) fin(c ?? (s ? 1 : 0), s); });
   });
 }

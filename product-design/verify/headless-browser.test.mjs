@@ -43,7 +43,7 @@ test('launchHeadlessBrowser and runManagedCommand tear down process groups and c
     for (let i = 0; i < 40 && (isProcessAlive(info.pid) || isProcessAlive(shPid)); i++) await sleep(25);
     assert.ok(!isProcessAlive(info.pid) && !isProcessAlive(shPid) && !fs.existsSync(info.dir));
     const gcPidF = path.join(work, 'gc.pid');
-    const res = await runManagedCommand('sh', ['-c', `sleep 30 & echo $! > "${gcPidF}"; wait`], { timeoutMs: 350, graceMs: 200 });
+    const res = await runManagedCommand('sh', ['-c', `sh -c 'trap "" TERM; sleep 30' & echo $! > "${gcPidF}"; wait`], { timeoutMs: 350, graceMs: 200 });
     assert.ok(res.timedOut && !isProcessAlive(Number(fs.readFileSync(gcPidF, 'utf8').trim())));
     const stale = path.join(work, 'hive-stale-e2e-1'), keep = path.join(work, 'hive-generated-mac-apps');
     fs.mkdirSync(path.join(stale, 'Default'), { recursive: true }); fs.writeFileSync(path.join(stale, 'Local State'), '{}');
