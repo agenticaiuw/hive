@@ -135,8 +135,8 @@ async function captureVisible(t, required) {
 const agentTabs = new Map();
 const hiveGroupIds = new Map(), groupLocks = new Map(), takenOverTabs = new Set(), lastMarkMeta = new Map();
 const markLocks = new Map(), markPending = new Map(), markRetryTimers = new Map();
-const IDLE_TAB_TTL_MS = 180_000, REAP_INTERVAL_MS = 10_000, REAP_GRACE_MS = 5_000, MAX_TABS_PER_TASK = 4, MARK_TIMEOUT_MS = 4_000;
-const ACTIVE_TASK_STATUSES = new Set(['working', 'open', 'needs']);
+const IDLE_TAB_TTL_MS = 90_000, REAP_INTERVAL_MS = 10_000, REAP_GRACE_MS = 5_000, MAX_TABS_PER_TASK = 4, MARK_TIMEOUT_MS = 4_000;
+const ACTIVE_TASK_STATUSES = new Set(['working', 'open']);
 const taskPriority = (s) => (s === 'working' ? 0 : s === 'needs' ? 1 : s === 'open' ? 2 : 3);
 let agentTabsLoaded = false, lastReapPoll = 0, reaping = false;
 let hiveAgentWindowId = null, agentWindowLock = Promise.resolve(), creatingInAgentWindow = false;
@@ -168,8 +168,8 @@ const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)
 const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
 const taskMatchesLabel = (t, lbl) => { const p = labelPrefix(lbl), ttl = String(t?.title || '').trim().toLowerCase(); return Boolean(p && ttl && (ttl.startsWith(p) || p.startsWith(ttl))); };
 const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
-  ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, agentId: Number(v.agentId) || 0, windowId: Number(v.windowId) || 0, createdAt: Number(v.createdAt) || now, lastUsedAt: Number(v.lastUsedAt) || Number(v.createdAt) || now, keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped && hasNativeTabGroups()) }
-  : { label: cleanLabel(v), taskId: 0, agentId: 0, windowId: 0, createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
+  ? { label: cleanLabel(v.label), taskId: Number(v.taskId) || 0, agentId: Number(v.agentId) || 0, windowId: Number(v.windowId) || 0, url: typeof v.url === 'string' ? v.url : '', createdAt: v.createdAt !== undefined && v.createdAt !== null ? Number(v.createdAt) || 0 : now, lastUsedAt: v.lastUsedAt !== undefined && v.lastUsedAt !== null ? Number(v.lastUsedAt) || 0 : (v.createdAt !== undefined && v.createdAt !== null ? Number(v.createdAt) || 0 : now), keepOpen: Boolean(v.keepOpen), takenOver: Boolean(v.takenOver), grouped: Boolean(v.grouped && hasNativeTabGroups()) }
+  : { label: cleanLabel(v), taskId: 0, agentId: 0, windowId: 0, url: '', createdAt: now, lastUsedAt: now, keepOpen: false, takenOver: false, grouped: false });
 const isActiveAgentTab = (id) => { const tid = Number(id), m = agentTabs.get(tid); return Boolean(tid && !takenOverTabs.has(tid) && m && !m.takenOver); };
 async function isOwnerActiveTab(cur) {
   if (!cur?.active) return false;
@@ -221,7 +221,7 @@ const loadAgentTabs = async () => {
 const trackAgentTab = (tabId, patch = {}) => {
   if (!tabId) return null;
   const now = Date.now(), prev = agentTabs.get(tabId);
-  const meta = { label: patch.label ? cleanLabel(patch.label) : (prev?.label || 'Hive Agent'), taskId: Number(patch.taskId) || prev?.taskId || 0, agentId: Number(patch.agentId) || prev?.agentId || 0, windowId: Number(patch.windowId) || prev?.windowId || 0, createdAt: prev?.createdAt || now, lastUsedAt: now, keepOpen: patch.keepOpen !== undefined ? Boolean(patch.keepOpen) : Boolean(prev?.keepOpen), takenOver: patch.takenOver !== undefined ? Boolean(patch.takenOver) : Boolean(prev?.takenOver), grouped: patch.grouped !== undefined ? Boolean(patch.grouped) : Boolean(prev?.grouped) };
+  const meta = { label: patch.label ? cleanLabel(patch.label) : (prev?.label || 'Hive Agent'), taskId: Number(patch.taskId) || prev?.taskId || 0, agentId: Number(patch.agentId) || prev?.agentId || 0, windowId: Number(patch.windowId) || prev?.windowId || 0, url: patch.url ? String(patch.url) : (prev?.url || ''), createdAt: prev?.createdAt || now, lastUsedAt: now, keepOpen: patch.keepOpen !== undefined ? Boolean(patch.keepOpen) : Boolean(prev?.keepOpen), takenOver: patch.takenOver !== undefined ? Boolean(patch.takenOver) : Boolean(prev?.takenOver), grouped: patch.grouped !== undefined ? Boolean(patch.grouped) : Boolean(prev?.grouped) };
   agentTabs.set(tabId, meta); syncAgentTabs(); return meta;
 };
 const touchAgentTab = (tabId, taskId = 0, agentId = 0) => {
@@ -294,22 +294,48 @@ async function createDedicatedSafariTab(url, metaPatch = null) {
         }
       }
       if (!tab?.id) {
-        let win = await chrome.windows.create({ url, focused: false }).catch(() => null);
-        if (!win?.id) win = await chrome.windows.create({ url }).catch(() => null);
-        if (win?.id != null) {
-          wid = win.id;
-          tab = Array.isArray(win.tabs) ? win.tabs[0] : null;
-          if (!tab?.id && typeof chrome.tabs?.query === 'function') {
-            const q = await chrome.tabs.query({ windowId: wid }).catch(() => []);
-            tab = q?.[0] || null;
+        // On macOS Safari, chrome.windows.create({ focused: false }) ignores focused:false at the AppKit layer
+        // and switches Space/focus to Safari. Whenever any normal Safari window already exists, open a background
+        // tab (active: false) inside it — preferring a window already holding a Hive agent tab, else a non-focused window.
+        const wins = await chrome.windows?.getAll?.({ windowTypes: ['normal'] })?.catch?.(() => null);
+        const list = Array.isArray(wins) ? wins : [];
+        if (list.length > 0) {
+          const agentWinIds = new Set([...agentTabs.values()].filter((m) => !m.takenOver && m.windowId > 0).map((m) => m.windowId));
+          const target = list.find((w) => agentWinIds.has(w.id) && w.state !== 'fullscreen')
+            || list.find((w) => agentWinIds.has(w.id))
+            || list.find((w) => !w.focused && w.state !== 'fullscreen')
+            || list.find((w) => w.state !== 'fullscreen')
+            || list.find((w) => !w.focused)
+            || list[0];
+          if (target?.id != null) {
+            tab = await chrome.tabs.create({ url, active: false, windowId: target.id }).catch(() => null);
+            wid = tab?.windowId ?? target.id;
+            if (tab?.id != null && typeof chrome.tabs?.query === 'function') {
+              const wTabs = await chrome.tabs.query({ windowId: wid }).catch(() => null);
+              const pure = Array.isArray(wTabs) && wTabs.length > 0 && wTabs.every((t) => t.id === tab.id || isActiveAgentTab(t.id));
+              hiveAgentWindowId = pure ? wid : null;
+            }
           }
-          if (tab?.id) hiveAgentWindowId = wid;
+        } else {
+          // Zero normal Safari windows exist: macOS Safari OS limitation requires creating one window.
+          let win = await chrome.windows.create({ url, focused: false }).catch(() => null);
+          if (!win?.id) win = await chrome.windows.create({ url }).catch(() => null);
+          if (win?.id != null) {
+            wid = win.id;
+            tab = Array.isArray(win.tabs) ? win.tabs[0] : null;
+            if (!tab?.id && typeof chrome.tabs?.query === 'function') {
+              const q = await chrome.tabs.query({ windowId: wid }).catch(() => []);
+              tab = q?.[0] || null;
+            }
+            if (tab?.id) hiveAgentWindowId = wid;
+          }
         }
       }
       if (tab?.id != null) {
         const resolvedWid = tab.windowId ?? wid;
-        if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped: false, windowId: resolvedWid });
+        if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, url, grouped: false, windowId: resolvedWid });
         else if (hiveAgentWindowId != null) syncAgentTabs();
+        if (hiveAgentWindowId == null) await moveAdjacentToAgentTabs(tab.id, resolvedWid);
         return { tab, grouped: false, windowId: resolvedWid };
       }
       return null;
@@ -333,7 +359,7 @@ async function createBackgroundTab(url, metaPatch = null) {
   const tab = await chrome.tabs.create(target?.id != null ? { url, active: false, windowId: target.id } : { url, active: false });
   const grouped = hasNativeTabGroups(), wid = tab?.windowId ?? target?.id;
   if (tab?.id != null) {
-    if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, grouped, windowId: wid });
+    if (metaPatch) trackAgentTab(tab.id, { ...metaPatch, url, grouped, windowId: wid });
     if (grouped) await ensureHiveTabGroup(tab.id, wid);
     else await moveAdjacentToAgentTabs(tab.id, wid);
     if (metaPatch) markAgentTab(tab.id, metaPatch.label, { windowId: wid, grouped, skipGroup: true }).catch(() => {});
@@ -375,7 +401,7 @@ chrome.tabs?.onCreated?.addListener?.(async (t) => {
   }
   if (!p || p.takenOver) return;
   const grouped = hasNativeTabGroups();
-  trackAgentTab(t.id, { label: p.label, taskId: p.taskId, agentId: p.agentId, keepOpen: p.keepOpen, grouped, windowId: t.windowId });
+  trackAgentTab(t.id, { label: p.label, taskId: p.taskId, agentId: p.agentId, keepOpen: p.keepOpen, url: t.pendingUrl || t.url || '', grouped, windowId: t.windowId });
   if (!grouped && !(hiveAgentWindowId != null && t.windowId === hiveAgentWindowId)) await moveAdjacentToAgentTabs(t.id, t.windowId);
   markAgentTab(t.id, p.label, { windowId: t.windowId, grouped }).catch(() => {});
 });
@@ -384,13 +410,15 @@ chrome.tabs?.onUpdated?.addListener?.(async (id, ch) => {
   if (!isActiveAgentTab(id)) return;
   const m = agentTabs.get(id);
   const statusHit = ch?.status === 'loading' || ch?.status === 'complete';
+  const urlHit = typeof ch?.url === 'string' && ch.url !== '';
+  if (urlHit && m && m.url !== ch.url) { m.url = ch.url; syncAgentTabs(); }
   const titleHit = typeof ch?.title === 'string' && !ch.title.startsWith('● ');
   const favHit = !isSafariBrowser() && typeof ch?.favIconUrl === 'string' && ch.favIconUrl !== '' && !isHiveFaviconUrl(ch.favIconUrl);
-  if (!statusHit && !titleHit && !favHit) return;
+  if (!statusHit && !urlHit && !titleHit && !favHit) return;
   const now = Date.now(), prev = lastMarkMeta.get(id);
   if (ch?.status !== 'complete' && prev) {
-    if (favHit && !titleHit && !statusHit && prev.fav === ch.favIconUrl && now - prev.at < 1500) return;
-    if (!statusHit && now - prev.at < 200 && (!titleHit || prev.title === ch.title) && (!favHit || prev.fav === ch.favIconUrl)) return;
+    if (favHit && !titleHit && !statusHit && !urlHit && prev.fav === ch.favIconUrl && now - prev.at < 1500) return;
+    if (!statusHit && !urlHit && now - prev.at < 200 && (!titleHit || prev.title === ch.title) && (!favHit || prev.fav === ch.favIconUrl)) return;
   }
   const ok = await markAgentTab(id, m?.label || 'Hive Agent').catch(() => false);
   if (ok) {
@@ -507,18 +535,48 @@ async function findReusableTab(url, label, taskId, agentId = 0) {
   if (owned.length >= MAX_TABS_PER_TASK) { owned.sort((a, b) => a[1] - b[1]); return owned[0][0]; }
   return 0;
 }
+async function rebadgeActiveAgentTabs() {
+  await loadAgentTabs();
+  const tasks = [];
+  for (const [id, meta] of [...agentTabs.entries()]) {
+    if (meta.takenOver) continue;
+    tasks.push(markAgentTab(id, meta.label || 'Hive Agent', { windowId: meta.windowId, grouped: meta.grouped }).catch(() => false));
+  }
+  return Promise.all(tasks);
+}
+async function detectOrphanedAgentTabs() {
+  if (typeof chrome.tabs?.query !== 'function') return [];
+  await loadAgentTabs();
+  const all = (await chrome.tabs.query({}).catch(() => null)) || [];
+  const found = [];
+  let dirty = false;
+  for (const t of all) {
+    if (!t?.id || agentTabs.has(t.id) || takenOverTabs.has(t.id) || t.active) continue;
+    const title = String(t.title || '');
+    const isLegacyOrphan = title.startsWith('[Hive] ');
+    const isAgentWinOrphan = hiveAgentWindowId != null && t.windowId === hiveAgentWindowId && title.startsWith('● ');
+    if (!isLegacyOrphan && !isAgentWinOrphan) continue;
+    agentTabs.set(t.id, normAgentTab({ label: 'Orphaned', windowId: t.windowId, url: t.url || '', createdAt: 0, lastUsedAt: 0 }, 0));
+    found.push(t.id);
+    dirty = true;
+  }
+  if (dirty) syncAgentTabs();
+  return found;
+}
 async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking } = {}) {
   if (reaping) return []; reaping = true;
   try {
     await loadAgentTabs();
+    if (force || now - lastReapPoll >= REAP_INTERVAL_MS) await detectOrphanedAgentTabs();
     const entries = [...agentTabs.entries()].filter(([, m]) => !m.takenOver);
     if (!entries.length) return [];
-    let active = null;
+    let active = null, needsTasks = null;
     if ((c || fetchWorking) && (force || now - lastReapPoll >= REAP_INTERVAL_MS)) {
       lastReapPoll = now;
       const raw = await (fetchWorking ? fetchWorking() : api(c, '/api/tasks?open=1')).catch(() => null);
       const list = Array.isArray(raw) ? raw : Array.isArray(raw?.tasks) ? raw.tasks : null;
       active = list ? list.filter((t) => !t?.status || ACTIVE_TASK_STATUSES.has(t.status)) : null;
+      needsTasks = list ? list.filter((t) => t?.status === 'needs') : null;
     }
     const pickActiveForAgent = (aid) => {
       const hits = active.filter((t) => Number(t?.agent_id ?? t?.agentId) === aid);
@@ -540,7 +598,7 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
           if (Number(byAgent.id) > 0 && meta.taskId !== Number(byAgent.id)) { meta.taskId = Number(byAgent.id); dirty = true; }
         } else if (meta.taskId > 0) {
           taskDone = true;
-        } else if (meta.label && meta.label !== 'Hive Agent') {
+        } else if (meta.label && meta.label !== 'Hive Agent' && meta.label !== 'Orphaned') {
           const hit = active.find((t) => taskMatchesLabel(t, meta.label));
           if (hit?.id) {
             meta.taskId = Number(hit.id);
@@ -552,7 +610,8 @@ async function reapAgentTabs(c, { now = Date.now(), force = false, fetchWorking 
       }
       if (withinGrace) taskDone = false;
       if (meta.keepOpen) {
-        if (taskDone) await releaseAgentTab(id, { markTakenOver: true });
+        const awaitingHuman = Boolean(needsTasks && ((meta.taskId > 0 && needsTasks.some((t) => Number(t?.id) === meta.taskId)) || (meta.agentId > 0 && needsTasks.some((t) => Number(t?.agent_id ?? t?.agentId) === meta.agentId))));
+        if (taskDone && !awaitingHuman) await releaseAgentTab(id, { markTakenOver: true });
         continue;
       }
       const shouldClose = taskDone || now - lastTouch > IDLE_TAB_TTL_MS;
@@ -588,7 +647,7 @@ const RUN = {
         if (cur && !(await isOwnerActiveTab(cur)) && isActiveAgentTab(reqTab)) {
           t = await chrome.tabs.update(reqTab, { url, active: false });
           openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(reqTab)?.grouped);
-          trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen, windowId: openWinId });
+          trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, url, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen, windowId: openWinId });
           markAgentTab(reqTab, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
         } else t = await bgCreate();
       } catch { t = await bgCreate(); }
@@ -597,7 +656,7 @@ const RUN = {
       if (reuse) {
         t = await chrome.tabs.update(reuse, { url, active: false });
         openWinId = t?.windowId ?? agentTabs.get(reuse)?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
-        trackAgentTab(reuse, { label, taskId: tid, agentId: aid, windowId: openWinId });
+        trackAgentTab(reuse, { label, taskId: tid, agentId: aid, url, windowId: openWinId });
         markAgentTab(reuse, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
       } else t = await bgCreate();
     }
@@ -805,7 +864,7 @@ function wakeLoop({ heartbeat = false, restart = false } = {}) {
   loop();
 }
 const reapNow = (force = false) => conf().then((c) => reapAgentTabs(c, { force })).catch(() => {});
-const wakeAll = (forceHello = false) => { if (forceHello) lastHelloAt = 0; here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
+const wakeAll = (forceHello = false) => { if (forceHello) { lastHelloAt = 0; if (typeof rebadgeActiveAgentTabs === 'function') rebadgeActiveAgentTabs().catch(() => {}); } here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
 ensureKeepaliveAlarm();
 chrome.alarms?.onAlarm?.addListener?.((a) => { if (!a?.name || a.name === KEEPALIVE_ALARM || a.name === 'hive') wakeAll(); });
 chrome.runtime?.onStartup?.addListener?.(() => { ensureKeepaliveAlarm(); wakeAll(true); });
@@ -818,7 +877,7 @@ chrome.storage?.onChanged?.addListener?.((ch) => {
   if (ch.hive?.newValue) { const changed = ch.hive.newValue.server !== ch.hive.oldValue?.server || ch.hive.newValue.token !== ch.hive.oldValue?.token; if (changed) lastHelloAt = 0; wakeLoop({ restart: changed }); flushIdeaQueue(); }
   if (ch.joining?.newValue) pending();
 });
-setInterval(() => { if (agentTabs.size) reapNow(false); }, REAP_INTERVAL_MS);
+setInterval(() => { reapNow(false); }, REAP_INTERVAL_MS);
 wakeLoop();
 async function here() {
   const c = await conf(); if (!c) { if (await tryAutoPair() && !running) wakeLoop({ restart: true }); return; }

@@ -214,54 +214,6 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '', 
       if (changed || neutralized > 0 || mine.parentNode !== document.head) { mine.remove?.(); document.head.append(mine); }
     }
   };
-  const apply = () => {
-    if (busy || window.__hiveAgentTakenOver) return;
-    busy = true;
-    try { ensureTitle(); ensureFavicon(); window.__hiveTabTitleObs?.takeRecords?.(); } finally { busy = false; }
-  };
-  const isRelevant = (recs) => {
-    if (!Array.isArray(recs) || !recs.length) return true;
-    if (document.title && !document.title.startsWith(dotTag)) return true;
-    if (!noFavicon && document.head && !document.getElementById?.('__hive_agent_favicon')) return true;
-    for (const r of recs) {
-      const t = r?.target, tag = t?.tagName?.toUpperCase?.() || '';
-      if (tag === 'TITLE' || t?.parentNode?.tagName?.toUpperCase?.() === 'TITLE') return true;
-      if (!noFavicon && tag === 'LINK') return true;
-      for (const n of r?.addedNodes || []) { const nt = n?.tagName?.toUpperCase?.() || ''; if (nt === 'TITLE' || (!noFavicon && nt === 'LINK')) return true; }
-      for (const n of r?.removedNodes || []) { if (n?.tagName?.toUpperCase?.() === 'TITLE' || (!noFavicon && n?.id === '__hive_agent_favicon')) return true; }
-    }
-    return false;
-  };
-  const onMutate = (recs) => {
-    if (busy || window.__hiveAgentTakenOver || !isRelevant(recs)) return;
-    const now = Date.now();
-    if (now - burstAt > 250) { burstAt = now; burst = 0; }
-    if (++burst <= 6 || typeof setTimeout !== 'function') { apply(); return; }
-    if (window.__hiveTabThrottleTimer) return;
-    window.__hiveTabThrottleTimer = setTimeout(() => { delete window.__hiveTabThrottleTimer; burst = 0; apply(); }, 150);
-  };
-  const unbindLifecycle = () => {
-    if (window.__hiveLifecycleFn) {
-      document.removeEventListener?.('DOMContentLoaded', window.__hiveLifecycleFn);
-      window.removeEventListener?.('load', window.__hiveLifecycleFn);
-      delete window.__hiveLifecycleFn;
-    }
-  };
-  const cleanup = () => {
-    window.__hiveAgentTakenOver = true;
-    unbindLifecycle();
-    restoreHead();
-    for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.();
-  };
-  const ensureObserver = () => {
-    const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
-    if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
-      window.__hiveTabTitleObs?.disconnect?.();
-      window.__hiveTabTitleObs = new MutationObserver(onMutate);
-      window.__hiveTabObsTarget = obsTarget;
-      window.__hiveTabTitleObs.observe(obsTarget, noFavicon ? { childList: true, subtree: true, characterData: true } : { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
-    }
-  };
   const ensureOverlay = () => {
     if (window.__hiveAgentTakenOver) return;
     const root = document.documentElement; if (!root) return;
@@ -299,6 +251,62 @@ export function badgeAgentPage(label, tabId, _grouped = false, extIconUrl = '', 
       el.append(dot, txt, take, close); root.append(el);
     }
     const lbl = el.querySelector?.('.__hive_lbl'); if (lbl) lbl.textContent = clean && clean !== 'Hive Agent' ? `Hive: ${clean}` : 'Hive Agent';
+  };
+  const apply = () => {
+    if (busy || window.__hiveAgentTakenOver) return;
+    busy = true;
+    try {
+      ensureTitle();
+      ensureFavicon();
+      if (document.documentElement && (!document.getElementById?.('__hive_agent_viewport_frame') || !document.getElementById?.('__hive_agent_top_bar') || !document.getElementById?.('__hive_agent_tab_badge'))) ensureOverlay();
+      window.__hiveTabTitleObs?.takeRecords?.();
+    } finally { busy = false; }
+  };
+  const isRelevant = (recs) => {
+    if (!Array.isArray(recs) || !recs.length) return true;
+    if (!document.title || !document.title.startsWith(dotTag)) return true;
+    if (document.documentElement && (!document.getElementById?.('__hive_agent_viewport_frame') || !document.getElementById?.('__hive_agent_top_bar') || !document.getElementById?.('__hive_agent_tab_badge'))) return true;
+    if (!noFavicon && document.head && !document.getElementById?.('__hive_agent_favicon')) return true;
+    for (const r of recs) {
+      const t = r?.target, tag = t?.tagName?.toUpperCase?.() || '';
+      if (tag === 'TITLE' || t?.parentNode?.tagName?.toUpperCase?.() === 'TITLE') return true;
+      if (!noFavicon && tag === 'LINK') return true;
+      for (const n of r?.addedNodes || []) { const nt = n?.tagName?.toUpperCase?.() || ''; if (nt === 'TITLE' || (!noFavicon && nt === 'LINK')) return true; }
+      for (const n of r?.removedNodes || []) { if (n?.tagName?.toUpperCase?.() === 'TITLE' || (!noFavicon && n?.id === '__hive_agent_favicon')) return true; }
+    }
+    return false;
+  };
+  const onMutate = (recs) => {
+    if (busy || window.__hiveAgentTakenOver) return;
+    if (document.head && window.__hiveTabObsTarget && window.__hiveTabObsTarget !== document.head) ensureObserver();
+    if (!isRelevant(recs)) return;
+    const now = Date.now();
+    if (now - burstAt > 250) { burstAt = now; burst = 0; }
+    if (++burst <= 6 || typeof setTimeout !== 'function') { apply(); return; }
+    if (window.__hiveTabThrottleTimer) return;
+    window.__hiveTabThrottleTimer = setTimeout(() => { delete window.__hiveTabThrottleTimer; burst = 0; apply(); }, 150);
+  };
+  const unbindLifecycle = () => {
+    if (window.__hiveLifecycleFn) {
+      document.removeEventListener?.('DOMContentLoaded', window.__hiveLifecycleFn);
+      window.removeEventListener?.('load', window.__hiveLifecycleFn);
+      delete window.__hiveLifecycleFn;
+    }
+  };
+  const cleanup = () => {
+    window.__hiveAgentTakenOver = true;
+    unbindLifecycle();
+    restoreHead();
+    for (const id of ['__hive_agent_tab_badge', '__hive_agent_viewport_frame', '__hive_agent_top_bar', '__hive_agent_style']) document.getElementById?.(id)?.remove?.();
+  };
+  const ensureObserver = () => {
+    const obsTarget = document.head || document.querySelector?.('title') || document.documentElement;
+    if (typeof MutationObserver === 'function' && obsTarget && window.__hiveTabObsTarget !== obsTarget) {
+      window.__hiveTabTitleObs?.disconnect?.();
+      window.__hiveTabTitleObs = new MutationObserver(onMutate);
+      window.__hiveTabObsTarget = obsTarget;
+      window.__hiveTabTitleObs.observe(obsTarget, noFavicon ? { childList: true, subtree: true, characterData: true } : { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['rel', 'href'] });
+    }
   };
   window.__hiveAgentCleanup = cleanup;
   if (noFavicon) restoreFavicons();
