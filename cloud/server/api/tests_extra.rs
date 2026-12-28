@@ -716,3 +716,110 @@ fn agy_subagents_in_dirs_deduplicates_symlinked_dirs_and_hides_orchestrator_in_s
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(state_dir).ok();
 }
+
+#[test]
+fn state_reports_honest_iphone_online_status_when_ws_disconnected() {
+    let t0 = std::time::Instant::now();
+    while hive_phone::connected() && t0.elapsed() < std::time::Duration::from_secs(2) { std::thread::sleep(std::time::Duration::from_millis(10)); }
+    assert!(!hive_phone::connected());
+    let (hive, state_dir) = test_hive("phone-online-honest", true);
+    let (auth, ts) = (format!("Bearer {}", new_token(&hive, "test")), now());
+    for (id, kind, name, seen) in [("phone-iphone", "phone", "iPhone", ts), ("mac-live", "mac", "MacBook", ts), ("mac-stale", "mac", "OldMac", ts - 180_000)] {
+        hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,'','[]',?,'dev','{}')", args!(id, kind, name, seen));
+    }
+    let r = handle(&hive, req("GET", "/api/state", &[], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!(r.status, 200);
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    let online = |id: &str| v["nodes"].as_array().unwrap().iter().find(|n| n["id"] == id).unwrap()["online"].as_bool();
+    assert_eq!((online("phone-iphone"), online("mac-live"), online("mac-stale")), (Some(false), Some(true), Some(false)));
+    std::fs::remove_dir_all(state_dir).ok();
+}
+
+#[test]
+fn state_dashboard_slims_payload_while_preserving_compat_fields_and_exact_done_counts() {
+    let (hive, state_dir) = test_hive("state-slim-4534", true);
+    let (auth, ts) = (format!("Bearer {}", new_token(&hive, "test")), now());
+    let get = |p: &str, q: &[(&str, &str)]| -> Value { let r = handle(&hive, req("GET", p, q, &[("authorization", &auth)], &[], "127.0.0.1")); assert_eq!(r.status, 200); serde_json::from_slice(&r.body).unwrap() };
+    let node_meta = json!({"engine":"antigravity","platform":"darwin","power":"awake","power_at":ts,"vitals":{"cpu_pct":22.5,"blob":"x".repeat(2000)}}).to_string();
+    hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version,meta) values('mac-slim','mac','Owner Mac','','[]',?,'dev',?)", args!(ts, node_meta));
+    let rid = ops::add_rule(&hive, "Keep dashboard state lean", &"long owner quote ".repeat(20), "folder:/tmp/demo").unwrap();
+    hive.db.run("update rules set check_cmd='cargo test', when_json='{\"event\":\"pre_tool\"}', verifier_kind='shell', verifier_config=?, hits=7, fails=1, acks=3, exposures=9, overrides=1, last_hit=?, last_ack=? where id=?", args!("v".repeat(300), ts, ts, rid));
+    let ms = json!({"status":"idle","last_run_at":ts,"last_summary":{"retired_rules":1,"changes":[{"kind":"rule","title":"r"}]},"history":[{"at":ts,"summary":{"retired_rules":1,"llm_error":"","changes":[{"kind":"playbook","title":"Verbose"}]}}]});
+    hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('manager_status','','open','Consolidation Manager',?,?,?)", args!(ms.to_string(), ts, ts));
+    hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('note','','open','Architecture note','{\"text\":\"Keep state clean\"}',?,?)", args!(ts, ts));
+    hive.db.run("insert into projects(slug,title,path,status,updated) values('slim-proj','Slim Proj','/tmp/slim-proj','active',?)", args!(ts));
+    let multi_usage = json!({"t1":{"input":1000,"total":1250,"blob":"a".repeat(800)},"t2":{"input":4000,"total":4750,"blob":"b".repeat(800)}}).to_string();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated,usage) values(0,'agy','worker','Lead','working',?,?,?)", args!(ts, ts, multi_usage));
+    let long_title = format!("Working title {}", "detail ".repeat(50));
+    let t_work = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'slim-proj',?,'','[\"vm\"]','working',?,'direct',?,?)", args!(long_title.clone(), aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(t_work, aid));
+    hive.log(aid, t_work, 0, "context", &json!({"trigger":"on_prompt","note":"n".repeat(260),"rule_ids":[rid],"count":1,"raw_prompt":"p".repeat(800)}).to_string());
+    let t_pin = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,depends_on_json,at,updated,completed_at,reviewed_at,pinned) values(0,'slim-proj','Pinned old','','[\"vm\"]','done',?,'checklist',?,?,?,?,?,1)", args!(aid, format!("[{t_work}]"), ts - 90_000, ts - 90_000, ts - 90_000, ts - 90_000));
+    for i in 1..=25i64 { let u = ts - 50_000 + i * 100; hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated,completed_at,reviewed_at) values(0,'slim-proj',?,'','[\"vm\"]','done',?,'checklist',?,?,?,?)", args!(format!("Read {i}"), aid, u, u, u, u)); }
+    let unread_ids: Vec<i64> = (1..=3i64).map(|i| { let u = ts - 2_000 + i * 100; hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated,completed_at,reviewed_at) values(0,'slim-proj',?,'','[\"vm\"]','done',?,'checklist',?,?,?,0)", args!(format!("Unread {i}"), aid, u, u, u)) }).collect();
+
+    let dash = get("/api/state", &[("view", "dashboard")]);
+    assert!(dash.get("notes").is_none() && dash["objects"].as_array().unwrap().iter().any(|o| o["kind"] == "note"));
+    let node = dash["nodes"].as_array().unwrap().iter().find(|n| n["id"] == "mac-slim").unwrap();
+    assert_eq!((node["online"].as_bool(), node["engine"].as_str(), node["platform"].as_str(), node["power"].as_str(), node.get("meta").is_none(), node.get("vitals").is_none()), (Some(true), Some("antigravity"), Some("darwin"), Some("awake"), true, true));
+    let ag = dash["agents"].as_array().unwrap().iter().find(|a| a["id"] == aid).unwrap();
+    assert_eq!((ag["tokens"].as_i64(), ag.get("usage").is_none()), (Some(6000), true));
+    let rule = dash["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap();
+    assert!(["quote", "verifier_kind", "verifier_config", "last_hit", "last_ack", "at", "archived_at", "superseded_by", "active", "code_refs"].iter().all(|k| rule.get(*k).is_none()));
+    assert_eq!((rule["text"].as_str(), rule["check_cmd"].as_str(), rule["hits"].as_i64(), rule["acks"].as_i64(), rule["exposures"].as_i64(), rule["overrides"].as_i64(), rule["noisy"].as_bool()), (Some("Keep dashboard state lean"), Some("cargo test"), Some(7), Some(3), Some(9), Some(1), Some(false)));
+    assert!(get("/api/state", &[("view", "dashboard"), ("include_refs", "1")])["rules"].as_array().unwrap().iter().find(|r| r["id"] == rid).unwrap().get("code_refs").is_some());
+    let tasks = dash["tasks"].as_array().unwrap();
+    let done_rows: Vec<&Value> = tasks.iter().filter(|t| t["project"] == "slim-proj" && t["status"] == "done").collect();
+    assert_eq!(done_rows.len(), 19, "15 read + 3 unread + 1 pinned");
+    assert!(done_rows.iter().any(|t| t["id"] == t_pin) && unread_ids.iter().all(|u| done_rows.iter().any(|t| t["id"] == *u)));
+    let proj = dash["projects"].as_array().unwrap().iter().find(|p| p["slug"] == "slim-proj").unwrap();
+    assert_eq!((proj["done_count"].as_i64(), proj["unread_done_count"].as_i64()), (Some(29), Some(3)));
+    let wrow = tasks.iter().find(|t| t["id"] == t_work).unwrap();
+    assert!(s(&wrow["title"]).chars().count() <= 241 && s(&get(&format!("/api/tasks/{t_work}"), &[])["task"]["title"]) == long_title);
+    assert_eq!((wrow["context_inject"]["trigger"].as_str(), wrow["context_inject"]["rule_ids"].clone(), wrow["context_inject"]["count"].as_i64(), wrow["context_inject"].get("raw_prompt").is_none()), (Some("on_prompt"), json!([rid]), Some(1), true));
+    let pin_row = tasks.iter().find(|t| t["id"] == t_pin).unwrap();
+    assert_eq!((&pin_row["depends_on_ids"], &pin_row["blocked_by"], pin_row.get("depends_on_json").is_none()), (&json!([t_work]), &json!([t_work]), true));
+    assert!(s(&wrow["context_inject"]["note"]).chars().count() <= 161 && ["blocked_by", "depends_on_ids", "depends_on_titles", "dropped_prereq_titles", "depends_on_json"].iter().all(|k| wrow.get(*k).is_none()));
+    let cm_d = dash["always_on_agents"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap();
+    assert!(["live_overruns", "friction_themes", "workflow_preferences", "adaptation_scorecard", "spare_quota_suggestions"].iter().all(|k| cm_d.get(*k).is_none()) && cm_d["history"][0].get("changes").is_none() && cm_d["history"][0].get("summary_text").is_some());
+    let cm_f = get("/api/knowledge/health", &[])["always_on_agents"].as_array().unwrap().iter().find(|a| a["id"] == "consolidation_manager").unwrap().clone();
+    assert!(["live_overruns", "friction_themes", "workflow_preferences", "adaptation_scorecard", "spare_quota_suggestions"].iter().all(|k| cm_f.get(*k).is_some()) && cm_f["history"][0].get("changes").is_some());
+    std::fs::remove_dir_all(state_dir).ok();
+}
+
+#[test]
+fn state_cache_serves_hits_past_3s_precompressed_gzip_etag_304_and_invalidates_on_bump() {
+    use std::io::Read;
+    let (hive, state_dir) = test_hive("state-cache-4534", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let tid = hive.add_task(0, &json!({"title":"Cache initial","project":"cache-proj","status":"open"}));
+    for i in 0..12 { hive.add_task(0, &json!({"title":format!("Padding task {i} to ensure response exceeds gzip threshold"),"project":"cache-proj","status":"open"})); }
+    let hdr = |r: &Res, k: &str| r.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+    let gunzip = |b: &[u8]| -> Value { let mut out = Vec::new(); flate2::read::GzDecoder::new(b).read_to_end(&mut out).unwrap(); serde_json::from_slice(&out).unwrap() };
+    let title_of = |v: &Value| s(&v["tasks"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap()["title"]);
+
+    let r1 = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth), ("accept-encoding", "gzip")], &[], "127.0.0.1"));
+    let etag1 = hdr(&r1, "ETag").unwrap();
+    assert_eq!((r1.status, hdr(&r1, "Content-Encoding").as_deref(), hdr(&r1, "Vary").as_deref(), title_of(&gunzip(&r1.body)).as_str()), (200, Some("gzip"), Some("Accept-Encoding"), "Cache initial"));
+    let r304 = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth), ("if-none-match", &etag1)], &[], "127.0.0.1"));
+    assert_eq!((r304.status, r304.body.len(), hdr(&r304, "ETag").as_deref()), (304, 0, Some(etag1.as_str())));
+
+    // Past 3s old cap (5s < 30s): same state_ver hits STATE_CACHE (both pre-compressed gzip and raw for cf-edge).
+    hive.db.run("update tasks set title='Unbumped edit' where id=?", args!(tid));
+    state::shift_state_cache_timestamp_for_test(&hive, 5_000);
+    let r_hit = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth), ("accept-encoding", "gzip")], &[], "127.0.0.1"));
+    assert_eq!((r_hit.status, hdr(&r_hit, "Content-Encoding").as_deref(), hdr(&r_hit, "ETag").as_deref(), title_of(&gunzip(&r_hit.body)).as_str()), (200, Some("gzip"), Some(etag1.as_str()), "Cache initial"));
+    let r_edge = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth), ("accept-encoding", "gzip")], &[], "cf-edge"));
+    assert_eq!((r_edge.status, hdr(&r_edge, "Content-Encoding"), title_of(&serde_json::from_slice(&r_edge.body).unwrap()).as_str()), (200, None, "Cache initial"));
+
+    // hive.bump() invalidates ETag + cache immediately; 31s safety cap also expires cache without bump.
+    hive.bump();
+    let r_bump = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth), ("if-none-match", &etag1), ("accept-encoding", "gzip")], &[], "127.0.0.1"));
+    assert_eq!((r_bump.status, hdr(&r_bump, "Content-Encoding").as_deref(), title_of(&gunzip(&r_bump.body)).as_str()), (200, Some("gzip"), "Unbumped edit"));
+    assert_ne!(hdr(&r_bump, "ETag").unwrap(), etag1);
+    hive.db.run("update tasks set title='After 30s cap' where id=?", args!(tid));
+    state::shift_state_cache_timestamp_for_test(&hive, 31_000);
+    let r_exp = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth)], &[], "127.0.0.1"));
+    assert_eq!((r_exp.status, title_of(&serde_json::from_slice(&r_exp.body).unwrap()).as_str()), (200, "After 30s cap"));
+    std::fs::remove_dir_all(state_dir).ok();
+}

@@ -63,7 +63,18 @@ proptest! {
                 }
                 DagStep::Finish(idx) => {
                     let tid = tids[idx % tids.len()];
-                    if !done.contains(&tid) { let ok = hive.end_task(tid, &json!({"done": true, "outcome": "verified"})).is_ok(); prop_assert!(ok); done.insert(tid); }
+                    if !done.contains(&tid) {
+                        let has_unresolved = deps_map[&tid].iter().any(|d| !done.contains(d));
+                        let ok = hive.end_task(tid, &json!({"done": true, "outcome": "verified"})).is_ok();
+                        prop_assert!(ok);
+                        let st = hive.db.get("select status from tasks where id=?", hive_server::args!(tid)).unwrap()["status"].as_str().unwrap_or("").to_string();
+                        if has_unresolved {
+                            prop_assert_eq!(st.as_str(), "waiting_on", "task with unresolved deps must hold in waiting_on instead of closing done");
+                        } else {
+                            prop_assert_eq!(st.as_str(), "done");
+                            done.insert(tid);
+                        }
+                    }
                     for row in ops::session_tasks(&hive, sess, false) {
                         let id = row["id"].as_i64().unwrap();
                         let blocked: Vec<i64> = row["blocked_by"].as_array().unwrap().iter().filter_map(Value::as_i64).collect();
@@ -73,7 +84,12 @@ proptest! {
                 }
             }
         }
-        for &tid in &tids { if !done.contains(&tid) { hive.end_task(tid, &json!({"done": true, "outcome": "verified"})).unwrap(); done.insert(tid); } }
+        for _ in 0..tids.len() {
+            let ready: Vec<i64> = tids.iter().copied().filter(|id| !done.contains(id) && deps_map[id].iter().all(|d| done.contains(d))).collect();
+            if ready.is_empty() { break; }
+            for tid in ready { hive.end_task(tid, &json!({"done": true, "outcome": "verified"})).unwrap(); done.insert(tid); }
+        }
+        prop_assert_eq!(done.len(), tids.len(), "acyclic DAG must drain completely in topological waves");
         for row in ops::session_tasks(&hive, sess, false) { prop_assert!(row["blocked_by"].as_array().unwrap().is_empty()); }
     }
 

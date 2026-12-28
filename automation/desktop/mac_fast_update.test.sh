@@ -111,7 +111,9 @@ grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSource
 grep -q 'newerSourceAvailable ? \.available : ((staleOnDisk || stagedPending) ? \.readyToRestart : \.upToDate)' "$SYNC" || fail "RuntimeSync.swift macUpdatePhase must prioritize newerSourceAvailable over staleOnDisk/stagedPending"
 grep -q 'func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool)' "$SYNC" || fail "RuntimeSync.swift missing effectiveReadySha"
 grep -q 'func selectNewestInstallSource(' "$SYNC" || fail "RuntimeSync.swift missing selectNewestInstallSource"
+grep -q 'func isStagedPendingNewerThanInstalled(' "$SYNC" || fail "RuntimeSync.swift missing isStagedPendingNewerThanInstalled"
 grep -q 'func fallbackRemoteReleaseSha(' "$SYNC" || fail "RuntimeSync.swift missing fallbackRemoteReleaseSha"
+grep -q 'func fallbackAfterLocalBuildFailure(' "$SYNC" || fail "RuntimeSync.swift missing fallbackAfterLocalBuildFailure"
 grep -q 'func extractBuildErrorLine(' "$SYNC" || fail "RuntimeSync.swift missing extractBuildErrorLine"
 grep -q 'last-update-build\.log' "$SYNC" || fail "RuntimeSync.swift missing last-update-build.log capture"
 grep -q 'lastInstallError' "$SYNC" || fail "RuntimeSync.swift missing persistent lastInstallError state"
@@ -122,6 +124,8 @@ grep -q 'fetchLatestRemoteReleaseSha' "$SYNC" || fail "RuntimeSync.swift missing
 ! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
 ! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
 awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'selectNewestInstallSource' || fail "installMacApp must call selectNewestInstallSource"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'stagedPendingValidNewer' || fail "installMacApp must pass stagedPendingValidNewer dirty-repo guard"
+awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fallbackAfterLocalBuildFailure' || fail "installMacApp must call fallbackAfterLocalBuildFailure"
 awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -q 'fetchLatestRemoteReleaseSha' || fail "installMacApp must perform a fresh remote release check"
 ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
 ! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
@@ -156,8 +160,8 @@ if command -v swiftc >/dev/null 2>&1; then
 @main struct Runner {
     static func main() {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        func pick(_ ready: String, rem: String?, remAncR: Bool = false, head: String?, headAncR: Bool = false, remAncH: Bool = false, headAncRmt: Bool = false, dirtyAt: TimeInterval? = nil, app: String? = nil, appAt: TimeInterval = 30, remAncA: Bool = false, headAncA: Bool = false) -> TestNS.InstallSourceChoice {
-            TestNS.selectNewestInstallSource(effectiveReadySha: ready, baselineDate: t0, remoteSha: rem, remAncReady: remAncR, checkoutSha: head, headAncReady: headAncR, remAncHead: remAncH, headAncRem: headAncRmt, dirtyDate: dirtyAt.map { t0.addingTimeInterval($0) }, hasBuildScript: true, localAppSha: app, localAppDate: app != nil ? t0.addingTimeInterval(appAt) : nil, remAncApp: remAncA, headAncApp: headAncA)
+        func pick(_ ready: String, rem: String?, remAncR: Bool = false, head: String?, headAncR: Bool = false, remAncH: Bool = false, headAncRmt: Bool = false, dirtyAt: TimeInterval? = nil, app: String? = nil, appAt: TimeInterval = 30, remAncA: Bool = false, headAncA: Bool = false, repoDirty: Bool = false, stagedNewer: Bool = false) -> TestNS.InstallSourceChoice {
+            TestNS.selectNewestInstallSource(effectiveReadySha: ready, baselineDate: t0, remoteSha: rem, remAncReady: remAncR, checkoutSha: head, headAncReady: headAncR, remAncHead: remAncH, headAncRem: headAncRmt, dirtyDate: dirtyAt.map { t0.addingTimeInterval($0) }, hasBuildScript: true, localAppSha: app, localAppDate: app != nil ? t0.addingTimeInterval(appAt) : nil, remAncApp: remAncA, headAncApp: headAncA, repoIsDirty: repoDirty, stagedPendingValidNewer: stagedNewer)
         }
         precondition(TestNS.macUpdatePhase(staleOnDisk: false, stagedPending: false, newerSourceAvailable: false) == .upToDate)
         precondition(TestNS.macUpdatePhase(staleOnDisk: true, stagedPending: false, newerSourceAvailable: false) == .readyToRestart)
@@ -172,6 +176,15 @@ if command -v swiftc >/dev/null 2>&1; then
         precondition(pick("aaaaaaa", rem: "ccccccc", head: "bbbbbbb", headAncRmt: true, app: "bbbbbbb", headAncA: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "bbbbbbb") == .buildLocal && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "ddddddd", remAncA: true, headAncA: true) == .stageLocalApp)
         precondition(pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 40, app: "ccccccc", appAt: 10, remAncA: true, headAncA: true) == .buildLocal && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 20, app: "ccccccc", appAt: 30, remAncA: true, headAncA: true) == .stageLocalApp)
         precondition(pick("aaaaaaa", rem: "ccccccc", head: "eeeeeee") == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true, app: "ccccccc", remAncA: true, headAncA: true) == .stageLocalApp && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true) == .none)
+        // Dirty-repo guard (R636): prefer valid newer staged pending-update or remote release over compiling dirty mid-edit trees.
+        precondition(TestNS.compareBundleVersions("1.0.1302", "1.0.1299") == .orderedDescending && TestNS.compareBundleVersions("1.0.1000", "1.0.999") == .orderedDescending && TestNS.compareBundleVersions("1.0.1299", "1.0.1302") == .orderedAscending && TestNS.compareBundleVersions("1.0.1302", "1.0.1302") == .orderedSame && TestNS.compareBundleVersions("bad", "1.0.1") == nil)
+        precondition(!TestNS.isStagedPendingNewerThanInstalled(pendingValid: false, pendingSha: "bbbbbbb", pendingVersion: "1.0.1302", pendingDate: t0.addingTimeInterval(60), installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0))
+        precondition(TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "aaaaaaa", pendingVersion: "1.0.1302", pendingDate: t0, installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0) && !TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "bbbbbbb", pendingVersion: "1.0.1298", pendingDate: t0.addingTimeInterval(60), installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0))
+        precondition(TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "bbbbbbb", pendingVersion: "1.0.1299", pendingDate: t0, installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0, pendingIsAncestorOfInstalled: false) && !TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "bbbbbbb", pendingVersion: "1.0.1299", pendingDate: t0, installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0, pendingIsAncestorOfInstalled: true))
+        precondition(TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "aaaaaaa", pendingVersion: "1.0.1299", pendingDate: t0.addingTimeInterval(60), installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0) && !TestNS.isStagedPendingNewerThanInstalled(pendingValid: true, pendingSha: "aaaaaaa", pendingVersion: "1.0.1299", pendingDate: t0, installedSha: "aaaaaaa", installedVersion: "1.0.1299", installedDate: t0))
+        precondition(pick("bbbbbbb", rem: "bbbbbbb", remAncR: true, head: "ddddddd", remAncH: true, dirtyAt: 40, repoDirty: true, stagedNewer: true) == .staged && pick("bbbbbbb", rem: "ccccccc", head: "ddddddd", remAncH: true, dirtyAt: nil, repoDirty: true, stagedNewer: true) == .staged)
+        precondition(pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, dirtyAt: 40, app: "bbbbbbb", repoDirty: true, stagedNewer: false) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, dirtyAt: nil, app: "bbbbbbb", repoDirty: true, stagedNewer: false) == .downloadRemote("ccccccc"))
+        precondition(pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 40, app: "ccccccc", appAt: 10, remAncA: true, headAncA: true, repoDirty: true, stagedNewer: false) == .buildLocal && pick("bbbbbbb", rem: "bbbbbbb", remAncR: true, head: "ddddddd", remAncH: true, repoDirty: false, stagedNewer: true) == .buildLocal)
         let cargoLog = """
         [phase 2/5] Building Rust binaries (hive, hive-server)
            Compiling hive-server v0.1.0 (/Users/you/hive/cloud/server)
@@ -205,6 +218,9 @@ if command -v swiftc >/dev/null 2>&1; then
         precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .buildLocal, effectiveReadySha: "ccccccc", remoteSha: "bbbbbbb", remAncReady: true) == nil)
         precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: true, failedChoice: .buildLocal, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == nil)
         precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .downloadRemote("ccccccc"), effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == nil)
+        precondition(TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "aaaaaaa", remAncReady: true) == .staged && TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .staged)
+        precondition(TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: false, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .downloadRemote("ccccccc") && TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .buildLocal, stagedPendingValidNewer: false, effectiveReadySha: "aaaaaaa", remoteSha: "aaaaaaa", remAncReady: true) == .none)
+        precondition(TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: true, failedChoice: .buildLocal, stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .none && TestNS.fallbackAfterLocalBuildFailure(forceLocalBuild: false, failedChoice: .downloadRemote("ccccccc"), stagedPendingValidNewer: true, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == .none)
         precondition(!TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: true) && TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: false) && TestHUD.primaryActionTitle(newerAvailable: true, installing: false) == "Install to Update" && TestHUD.primaryActionTitle(newerAvailable: true, installing: true) == "Installing…" && TestHUD.primaryActionTitle(newerAvailable: false, installing: false) == "Restart to Update" && TestHUD.headlineText(version: "1.889", newerAvailable: true, installing: false) == "Newer Hive update available" && TestHUD.headlineText(version: "1.889", newerAvailable: false, installing: false, stagedPending: true) == "Hive update is ready")
         print("SWIFT_OK")
     }
@@ -219,7 +235,16 @@ else
   echo "SKIP: swiftc not installed in this environment"
 fi
 
-# 4. .github/workflows YAML & CI speedup checks
+# 4. .github/workflows YAML, double-Mac waterfall collapse & local iOS crate CI guards
+VERIFY_SH="$ROOT/scripts/verify-ci.sh"
+PRE_PUSH="$ROOT/.githooks/pre-push"
+bash -n "$VERIFY_SH" || fail "scripts/verify-ci.sh failed bash -n"
+sh -n "$PRE_PUSH" || fail ".githooks/pre-push failed POSIX sh -n"
+grep -q 'automation/phone/ios/Cargo\.toml' "$VERIFY_SH" || fail "verify-ci.sh missing explicit iOS Cargo.toml check"
+grep -q 'cargo metadata --format-version 1 --no-deps' "$VERIFY_SH" || fail "verify-ci.sh missing nested Cargo.toml workspace sweep"
+grep -q 'target_vendor="apple"' "$VERIFY_SH" || fail "verify-ci.sh missing cross-OS Apple target_vendor=apple compile guard"
+grep -q 'scripts/verify-ci\.sh' "$PRE_PUSH" || fail ".githooks/pre-push must invoke scripts/verify-ci.sh"
+
 if python3 -c "import yaml" >/dev/null 2>&1; then
   python3 - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'PY'
 import sys, yaml
@@ -228,20 +253,44 @@ for wf in sys.argv[1:]:
         wraw = f.read()
     yaml.safe_load(wraw)
     assert "macos-15-intel" not in wraw, f"{wf} still references macos-15-intel"
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    raw = f.read()
-doc = yaml.safe_load(raw)
-mac = doc["jobs"]["mac"]
+rel_doc = yaml.safe_load(open(sys.argv[1], "r", encoding="utf-8"))
+chk_doc = yaml.safe_load(open(sys.argv[2], "r", encoding="utf-8"))
+phn_doc = yaml.safe_load(open(sys.argv[3], "r", encoding="utf-8"))
+
+# Collapse check -> release double-Mac waterfall on main pushes
+chk_mac_if = str(chk_doc["jobs"]["mac"].get("if", ""))
+assert "github.event_name == 'push'" in chk_mac_if and "agenticaiuw/hive" in chk_mac_if, "check.yml mac job must skip redundant push build on upstream main"
+chk_linux_run = "\n".join(s.get("run", "") for s in chk_doc["jobs"]["linux"]["steps"])
+assert "hive-phone-launcher" in chk_linux_run and 'target_vendor="apple"' in chk_linux_run, "check.yml linux job must guard hive-phone-launcher + Apple cfg"
+
+# release.yml single-Mac pass: verification + universal build + signing + parallel notarization + spctl
+assert "workflow_run" in str(rel_doc.get("concurrency", {}).get("cancel-in-progress", "")), "release.yml must cancel superseded workflow_run builds"
+gate_run = "\n".join(s.get("run", "") for s in rel_doc["jobs"]["gate"]["steps"])
+assert "release_files=" in gate_run, "release.yml gate must skip commits with no release-affecting file changes"
+mac = rel_doc["jobs"]["mac"]
 assert mac["runs-on"] == "macos-15", f"expected mac runs-on macos-15, got {mac['runs-on']}"
 steps_run = "\n".join(s.get("run", "") for s in mac["steps"])
-assert "aarch64-apple-darwin" in steps_run, "missing aarch64-apple-darwin build"
-assert "x86_64-apple-darwin" in steps_run, "missing x86_64-apple-darwin build"
-assert "lipo -create" in steps_run, "missing lipo universal binary combine"
-assert "spctl -a -vv" in steps_run, "missing spctl verification"
-assert "xcrun stapler validate" in steps_run, "missing stapler validation"
-assert "notarize_pair app.zip notary-app.log server.zip notary-server.log" in steps_run, "zip notarization not parallelized"
-assert "notarize_pair out/Hive-Server.dmg notary-server-dmg.log out/Hive-Mac.dmg notary-mac-dmg.log" in steps_run, "dmg notarization not parallelized"
-assert 'wait "$p1"' in steps_run and 'wait "$p2"' in steps_run, "missing wait in notarize_pair"
+for needle in [
+    "cargo clippy --workspace --all-targets -- -D dead_code",
+    "cargo test --workspace",
+    "cargo test --manifest-path automation/phone/ios/Cargo.toml",
+    "bash automation/desktop/chat.test.sh",
+    "ServerApp.swift",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "lipo -create",
+    "spctl -a -vv",
+    "xcrun stapler validate",
+    "notarize_pair app.zip notary-app.log server.zip notary-server.log",
+    "notarize_pair out/Hive-Server.dmg notary-server-dmg.log out/Hive-Mac.dmg notary-mac-dmg.log",
+    'wait "$p1"',
+    'wait "$p2"',
+]:
+    assert needle in steps_run, f"release.yml mac job missing {needle}"
+
+# phone.yml concurrency isolates workflow_dispatch while cancelling superseded workflow_run/PR builds
+phn_conc = phn_doc.get("concurrency", {})
+assert "workflow_dispatch" in str(phn_conc.get("group", "")) and "workflow_dispatch" in str(phn_conc.get("cancel-in-progress", "")), "phone.yml concurrency must isolate workflow_dispatch and cancel superseded runs"
 PY
 else
   ruby -ryaml - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'RB'
@@ -250,11 +299,27 @@ ARGV.each do |wf|
   YAML.safe_load(wraw, aliases: true)
   abort "#{wf} still references macos-15-intel" if wraw.include?("macos-15-intel")
 end
-doc = YAML.safe_load(File.read(ARGV[0]), aliases: true)
-mac = doc["jobs"]["mac"]
+rel_doc = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+chk_doc = YAML.safe_load(File.read(ARGV[1]), aliases: true)
+phn_doc = YAML.safe_load(File.read(ARGV[2]), aliases: true)
+
+chk_mac_if = chk_doc.dig("jobs", "mac", "if").to_s
+abort "check.yml mac job must skip redundant push build on upstream main" unless chk_mac_if.include?("github.event_name == 'push'") && chk_mac_if.include?("agenticaiuw/hive")
+chk_linux_run = chk_doc.dig("jobs", "linux", "steps").map { |s| s["run"].to_s }.join("\n")
+abort "check.yml linux job must guard hive-phone-launcher + Apple cfg" unless chk_linux_run.include?("hive-phone-launcher") && chk_linux_run.include?('target_vendor="apple"')
+
+abort "release.yml must cancel superseded workflow_run builds" unless rel_doc.dig("concurrency", "cancel-in-progress").to_s.include?("workflow_run")
+gate_run = rel_doc.dig("jobs", "gate", "steps").map { |s| s["run"].to_s }.join("\n")
+abort "release.yml gate must skip commits with no release-affecting file changes" unless gate_run.include?("release_files=")
+mac = rel_doc.dig("jobs", "mac")
 abort "expected mac runs-on macos-15, got #{mac['runs-on']}" unless mac["runs-on"] == "macos-15"
 steps_run = mac["steps"].map { |s| s["run"].to_s }.join("\n")
 [
+  "cargo clippy --workspace --all-targets -- -D dead_code",
+  "cargo test --workspace",
+  "cargo test --manifest-path automation/phone/ios/Cargo.toml",
+  "bash automation/desktop/chat.test.sh",
+  "ServerApp.swift",
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
   "lipo -create",
@@ -264,9 +329,12 @@ steps_run = mac["steps"].map { |s| s["run"].to_s }.join("\n")
   "notarize_pair out/Hive-Server.dmg notary-server-dmg.log out/Hive-Mac.dmg notary-mac-dmg.log",
   'wait "$p1"',
   'wait "$p2"'
-].each { |needle| abort "missing #{needle}" unless steps_run.include?(needle) }
+].each { |needle| abort "release.yml mac job missing #{needle}" unless steps_run.include?(needle) }
+
+phn_conc = phn_doc["concurrency"] || {}
+abort "phone.yml concurrency must isolate workflow_dispatch and cancel superseded runs" unless phn_conc["group"].to_s.include?("workflow_dispatch") && phn_conc["cancel-in-progress"].to_s.include?("workflow_dispatch")
 RB
 fi
-ok "release.yml is valid YAML, uses macos-15, preserves universal builds + spctl, and parallelizes notarization"
+ok "workflows collapse double-Mac waterfall, guard standalone iOS crate + Apple cfg, preserve universal notarized builds, and pass YAML validation"
 
 echo "ALL $pass CHECKS PASSED"

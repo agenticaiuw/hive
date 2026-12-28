@@ -52,9 +52,7 @@ extension IdeStore {
         let usageMap = (v["agents"] as? [[String: Any]] ?? []).reduce(into: [Int: Int]()) { acc, a in
             guard let aid = (a["id"] as? NSNumber)?.intValue, aid > 0 else { return }
             agentMeta[aid] = (a["kind"] as? String ?? "", a["model"] as? String ?? "", a["effort"] as? String ?? "")
-            guard let raw = a["usage"] as? String, let d = raw.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: [String: Any]] else { return }
-            let sum = obj.values.reduce(0) { $0 + (($1["total"] as? NSNumber)?.intValue ?? 0) }
+            let sum = (a["tokens"] as? NSNumber)?.intValue ?? 0
             if sum > 0 { acc[aid] = sum }
         }
         var tasks: [TaskItem]? = nil
@@ -72,9 +70,10 @@ extension IdeStore {
                     ?? usageMap[aid] ?? 0
                 let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
                 var depIds: [Int] = []
-                if let rawDep = r["depends_on_json"] as? String, let dData = rawDep.data(using: .utf8),
-                   let arr = try? JSONSerialization.jsonObject(with: dData) as? [Any] {
-                    for el in arr { if let n = (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) } }
+                for key in ["depends_on_ids", "blocked_by"] {
+                    for el in (r[key] as? [Any]) ?? [] {
+                        if let n = (el as? Int) ?? (el as? NSNumber)?.intValue, n > 0, !depIds.contains(n) { depIds.append(n) }
+                    }
                 }
                 if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !depIds.contains(d0) { depIds.insert(d0, at: 0) }
                 let cl = ClarifyPrompt.parse(r["clarify"])
@@ -168,8 +167,8 @@ extension IdeStore {
         let apps: [AppItem]? = (v["apps"] as? [[String: Any]]).map { $0.map(AppItem.init) }
         let nodes: [NodeItem]? = (v["nodes"] as? [[String: Any]]).map { ns in
             ns.map { d -> NodeItem in
-                let meta = (d["meta"] as? String).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-                return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: meta?["engine"] as? String ?? "")
+                let online: Bool? = (d["online"] as? Bool) ?? (d["online"] as? NSNumber).map { $0.intValue != 0 }
+                return NodeItem(id: d["id"] as? String ?? "", name: d["name"] as? String ?? "", kind: d["kind"] as? String ?? "", seen: (d["seen"] as? NSNumber)?.int64Value ?? 0, engine: d["engine"] as? String ?? "", online: online)
             }
         }
         let alwaysOnAgents: [AlwaysOnAgent]? = (v["always_on_agents"] as? [[String: Any]]).map { $0.map(AlwaysOnAgent.init).filter { !$0.id.isEmpty } }

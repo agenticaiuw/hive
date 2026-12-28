@@ -204,15 +204,17 @@ enum FileMentionLinker {
         return baseOut
     }
 
-    static func extractMentionedPaths(from texts: [String]) -> [String] {
+    static func extractMentionedPaths(from texts: [String], preserveOrder: Bool = false) -> [String] {
         var seen: Set<String> = []
         var out: [String] = []
         let inlineCodeRe = try? NSRegularExpression(pattern: #"`([^`\n]+)`"#)
         let mdLinkRe = try? NSRegularExpression(pattern: #"\[[^\]]+\]\((?:<([^>\n]+)>|([^)\s]+))\)"#)
+        let apiFileRe = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])(/api/files/[^\s<>"'\)\]`]+)"#, options: [.caseInsensitive])
         func add(_ raw: String) {
             var p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if p.hasPrefix("./") && p.count > 2 { p = String(p.dropFirst(2)) }
             if let h = p.firstIndex(of: "#") { p = String(p[..<h]) }
+            if let q = p.firstIndex(of: "?"), p.lowercased().hasPrefix("/api/files/") { p = String(p[..<q]) }
             guard !p.isEmpty, seen.insert(p.lowercased()).inserted else { return }
             out.append(p)
         }
@@ -223,12 +225,19 @@ enum FileMentionLinker {
                     let hr = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
                     guard hr.location != NSNotFound else { continue }
                     let href = ns.substring(with: hr)
-                    if let t = FileViewerTarget.parse(href), !t.isServerApiFile, isValidExtension(t.ext) { add(t.path) }
+                    if let t = FileViewerTarget.parse(href), (t.isServerApiFile || isValidExtension(t.ext)) { add(t.path) }
+                }
+            }
+            if let apiFileRe {
+                for m in apiFileRe.matches(in: txt, range: NSRange(location: 0, length: ns.length)) {
+                    if m.range(at: 1).location != NSNotFound { add(ns.substring(with: m.range(at: 1))) }
                 }
             }
             if let inlineCodeRe {
                 for m in inlineCodeRe.matches(in: txt, range: NSRange(location: 0, length: ns.length)) {
-                    if let hit = matchCodeSpan(ns.substring(with: m.range(at: 1))) { add(hit.path) }
+                    let span = ns.substring(with: m.range(at: 1))
+                    if span.lowercased().hasPrefix("/api/files/") { add(span) }
+                    else if let hit = matchCodeSpan(span) { add(hit.path) }
                 }
             }
             if let re = proseRegex {
@@ -249,6 +258,7 @@ enum FileMentionLinker {
                 }
             }
         }
+        if preserveOrder { return out }
         return out.sorted { a, b in
             let am = ["md", "markdown", "mdx"].contains((a as NSString).pathExtension.lowercased()) ? 0 : 1
             let bm = ["md", "markdown", "mdx"].contains((b as NSString).pathExtension.lowercased()) ? 0 : 1

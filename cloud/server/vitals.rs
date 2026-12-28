@@ -9,6 +9,17 @@ pub enum PressureLevel { Ok, Warn, Crit }
 impl PressureLevel { pub fn as_str(&self) -> &'static str { match self { Self::Ok => "ok", Self::Warn => "warn", Self::Crit => "crit" } } }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackpressureDecision { Allow, Defer { reason: String, retry_ms: i64 } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacNodeInfo { pub id: String, pub name: String }
+struct NodeHw { df: Option<f64>, dt: Option<f64>, ra: Option<f64>, rt: Option<f64>, rp: Option<f64>, cores: u64, l1: Option<f64>, lpc: Option<f64> }
+fn node_hw(v: &Value) -> NodeHw {
+    let (dt, ra, rt) = (v["disk"]["total_gb"].as_f64().or_else(|| v["disk_total_gb"].as_f64()), v["ram"]["avail_gb"].as_f64().or_else(|| v["ram_avail_gb"].as_f64()), v["ram"]["total_gb"].as_f64().or_else(|| v["ram_total_gb"].as_f64()));
+    let df = v["disk"]["free_gb"].as_f64().or_else(|| v["disk_free_gb"].as_f64()).filter(|&g| !(g == 0.0 && dt == Some(0.0)));
+    let rp = v["ram"]["used_pct"].as_f64().or_else(|| v["ram_used_pct"].as_f64()).or_else(|| match (ra, rt) { (Some(a), Some(t)) if t > 0.0 => Some(r1(((t - a) / t * 100.0).clamp(0.0, 100.0))), _ => None });
+    let (cores, l1) = (v["cpu"]["cores"].as_u64().or_else(|| v["cpu_cores"].as_u64()).unwrap_or(0), v["cpu"]["load1"].as_f64().or_else(|| v["load1"].as_f64()));
+    let lpc = v["cpu"]["load_per_cpu"].as_f64().or_else(|| match (l1, cores) { (Some(l), c) if c > 0 => Some(r2(l / c as f64)), _ => None });
+    NodeHw { df, dt, ra, rt, rp, cores, l1, lpc }
+}
 #[derive(Default)]
 pub struct VitalsCache {
     snapshot: Value, refreshed_at: i64, slow_http: VecDeque<(i64, u64, String)>, spin_history: HashMap<i64, VecDeque<i64>>, tripped_spins: HashMap<i64, String>,
@@ -77,13 +88,13 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
     ] { chk_hi(&mut a, &mut p, v, w, c, (id, sc, lbl, u, act)); }
     for n in snap["nodes"].as_array().into_iter().flatten().filter(|n| n["seen_age_s"].as_i64().is_none_or(|x| x <= 600) && n["stale"] != true) {
         let (kind, key) = (n["kind"].as_str().filter(|x| !x.is_empty()).unwrap_or("node"), n["id"].as_str().filter(|x| !x.is_empty()).or_else(|| n["kind"].as_str()).unwrap_or("node"));
-        let (name, tot) = (n["name"].as_str().filter(|x| !x.is_empty()).unwrap_or(kind), n["disk"]["total_gb"].as_f64().or_else(|| n["disk_total_gb"].as_f64()));
-        if let Some(g) = n["disk"]["free_gb"].as_f64().or_else(|| n["disk_free_gb"].as_f64()).filter(|&g| !(g == 0.0 && tot == Some(0.0))) {
+        let (name, hw) = (n["name"].as_str().filter(|x| !x.is_empty()).unwrap_or(kind), node_hw(n));
+        if let Some(g) = hw.df {
             if g < 15.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "crit", format!("node:{kind}"), format!("{name} disk critical: {g:.1}GB free"), format!("Free disk on {name}.")); }
             else if g < 30.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "warn", format!("node:{kind}"), format!("{name} disk low: {g:.1}GB free"), format!("Avoid large downloads on {name}.")); }
         }
-        chk_hi(&mut a, &mut p, n["ram"]["used_pct"].as_f64().or_else(|| match (n["ram_avail_gb"].as_f64(), n["ram_total_gb"].as_f64()) { (Some(av), Some(t)) if t > 0.0 => Some(((t - av) / t * 100.0).clamp(0.0, 100.0)), _ => None }), 85.0, 92.0, (&format!("node_{key}_ram"), &format!("node:{kind}"), &format!("{name} RAM"), "%", "Offload heavy jobs to VM."));
-        if let Some(l) = n["cpu"]["load_per_cpu"].as_f64().or_else(|| match (n["load1"].as_f64(), n["cpu_cores"].as_u64()) { (Some(l), Some(c)) if c > 0 => Some(l / c as f64), _ => None }).filter(|&l| l >= 2.5) { push_a(&mut a, &mut p, format!("node_{key}_cpu"), "warn", format!("node:{kind}"), format!("{name} CPU high: {l:.2}/cpu"), format!("Shift background work off {name}.")); }
+        chk_hi(&mut a, &mut p, hw.rp, 85.0, 92.0, (&format!("node_{key}_ram"), &format!("node:{kind}"), &format!("{name} RAM"), "%", "Offload heavy jobs to VM."));
+        if let Some(l) = hw.lpc.filter(|&l| l >= 2.5) { push_a(&mut a, &mut p, format!("node_{key}_cpu"), "warn", format!("node:{kind}"), format!("{name} CPU high: {l:.2}/cpu"), format!("Shift background work off {name}.")); }
     }
     if let Some(pm) = snap["quotas"]["providers"].as_object() { for (k, v) in pm { eval_quota(&mut a, &mut p, k, v); } }
     else if let Some(arr) = snap["quotas"].as_array() { for (i, v) in arr.iter().enumerate() { eval_quota(&mut a, &mut p, v["provider"].as_str().or_else(|| v["name"].as_str()).unwrap_or(&format!("p{i}")), v); } }
@@ -102,6 +113,59 @@ pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> Ba
     let alerts = match snap["alerts"].as_array() { Some(a) => a.as_slice(), None => { owned = evaluate_alerts_and_pressure(snap).0; owned.as_slice() } };
     let hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
     if hits.is_empty() { BackpressureDecision::Allow } else { BackpressureDecision::Defer { reason: format!("System backpressure (crit): {}", short(&hits.join("; "), 200)), retry_ms: 60_000 } }
+}
+fn mac_gate_reason(n: &Value, hw: &NodeHw, failover: bool) -> Option<(u8, String)> {
+    let power = n["power"].as_str().map(|p| p.trim().to_ascii_lowercase()).unwrap_or_default();
+    if power == "sleeping" { return Some((1, "Mac is sleeping".into())); }
+    if n["online"].as_bool() != Some(true) || n["stale"] == true || power == "offline" { return Some((0, "No online Mac node".into())); }
+    if let Some(age) = n["seen_age_s"].as_i64().filter(|&a| a > 90) { return Some((0, format!("No online Mac node (last seen {age}s ago)"))); }
+    if n["clamshell_closed"].as_bool() == Some(true) { return Some((2, "Mac clamshell closed".into())); }
+    let ((batt_min, disk_min), ps) = (if failover { (20, 15.0) } else { (30, 20.0) }, n["power_source"].as_str().map(str::trim).unwrap_or(""));
+    let batt = n["battery_pct"].as_u64().or_else(|| n["battery_pct"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round().clamp(0.0, 100.0) as u64));
+    if !matches!(ps.to_ascii_lowercase().as_str(), "ac power" | "ac") {
+        if let Some(pct) = batt.filter(|&p| p < batt_min) { return Some((3, format!("Mac on low battery ({pct}%)"))); }
+        if !failover && batt.is_none() && !ps.is_empty() { return Some((3, format!("Mac on {ps} with unknown battery"))); }
+    }
+    if let Some(g) = hw.df.filter(|&g| g < disk_min) { return Some((4, format!("Mac disk free low ({g:.1}GB < {disk_min:.0}GB)"))); }
+    if failover { return None; }
+    if let Some(a) = hw.ra { if a < 4.0 { return Some((5, format!("Mac RAM low ({a:.1}GB avail < 4GB)"))); } }
+    else if let Some(u) = hw.rp.filter(|&u| u >= 85.0) { return Some((5, format!("Mac RAM high ({u:.0}% >= 85%)"))); }
+    if let Some(l) = hw.lpc.filter(|&l| l >= 1.5) { return Some((6, format!("Mac CPU load high ({l:.2}/cpu >= 1.5)"))); }
+    n["heavy_jobs_total"].as_u64().filter(|&j| j >= 4).map(|j| (6, format!("Mac busy ({j} heavy jobs >= 4)")))
+}
+pub fn evaluate_mac_compute_eligibility(nodes_vitals: &[Value]) -> Result<MacNodeInfo, String> {
+    let (mut ok, mut rej) = (Vec::new(), None::<(u8, String)>);
+    for n in nodes_vitals.iter().filter(|n| n["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("mac"))) {
+        let hw = node_hw(n);
+        if let Some(r) = mac_gate_reason(n, &hw, false) { if rej.as_ref().is_none_or(|c| r.0 > c.0) { rej = Some(r); } continue; }
+        let id = n["id"].as_str().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("mac").to_string();
+        let name = n["name"].as_str().map(str::trim).filter(|x| !x.is_empty()).unwrap_or(&id).to_string();
+        ok.push((MacNodeInfo { id, name }, hw.df, hw.lpc.unwrap_or(0.0), n["heavy_jobs_total"].as_u64().unwrap_or(0)));
+    }
+    if ok.is_empty() { return Err(rej.map(|(_, r)| r).unwrap_or_else(|| "No online Mac node".into())); }
+    ok.sort_by(|a, b| b.1.is_some().cmp(&a.1.is_some()).then_with(|| b.1.unwrap_or(0.0).total_cmp(&a.1.unwrap_or(0.0))).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.3.cmp(&b.3)).then_with(|| a.0.id.cmp(&b.0.id)));
+    Ok(ok.swap_remove(0).0)
+}
+pub fn mac_compute_failover_reason(nodes_vitals: &[Value]) -> Option<String> {
+    let (mut saw, mut rej): (bool, Option<(u8, String)>) = (false, None);
+    for n in nodes_vitals.iter().filter(|n| n["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("mac"))) {
+        saw = true;
+        match mac_gate_reason(n, &node_hw(n), true) { None => return None, Some(r) if rej.as_ref().is_none_or(|c| r.0 > c.0) => rej = Some(r), Some(_) => {} }
+    }
+    if !saw { Some("No online Mac node".into()) } else { rej.map(|(_, r)| r) }
+}
+fn has_token(hay: &str, needle: &str) -> bool {
+    let (hb, nb, w) = (hay.as_bytes(), needle.as_bytes(), |b: u8| b.is_ascii_alphanumeric() || b == b'_');
+    hay.match_indices(needle).any(|(p, _)| (p == 0 || !w(hb[p - 1])) && (p + nb.len() == hb.len() || !w(hb[p + nb.len()])))
+}
+pub fn is_compute_heavy_hint(title: &str, prompt: &str, verify_cmd: &str) -> bool {
+    const MARKERS: &[&str] = &["cargo", "rustc", "swiftc", "swift build", "swift test", "swift package", "xcodebuild", "npm run build", "npm test", "npm run test", "pnpm build", "pnpm run build", "yarn build", "bun run build", "pytest", "package.sh", "cmake", "gradle", "gradlew", "bazel", "docker build", "docker compose build", "go build", "go test", "mvn package", "mvn test", "mvn compile", "mvn install", "makefile"];
+    const MAKE_TARGETS: &[&str] = &["run make", "execute make", "make all", "make build", "make test", "make check", "make clean", "make release", "make install", "make dist", "make bench", "make lint", "make dmg", "make app"];
+    if verify_cmd.to_ascii_lowercase().split([';', '|', '&', '\n']).any(|seg| seg.split_whitespace().map(|t| t.trim_matches(|c| matches!(c, '(' | ')' | '\'' | '"'))).find(|t| !t.is_empty() && (!t.contains('=') || t.starts_with('-')) && !matches!(t.rsplit('/').next().unwrap_or(t), "env" | "sudo" | "time" | "nice" | "nohup" | "exec")).is_some_and(|t| matches!(t.rsplit('/').next().unwrap_or(t), "make" | "gmake"))) { return true; }
+    [verify_cmd, title, prompt].into_iter().enumerate().any(|(i, raw)| {
+        let t = raw.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
+        !t.is_empty() && (MARKERS.iter().any(|m| has_token(&t, m)) || (i > 0 && (t == "make" || t == "gmake" || t.contains("`make`") || t.contains("`make ") || MAKE_TARGETS.iter().any(|p| has_token(&t, p)) || ["make -j", "make -c", "make -f"].iter().any(|f| t.match_indices(f).any(|(p, _)| p == 0 || !(t.as_bytes()[p - 1].is_ascii_alphanumeric() || t.as_bytes()[p - 1] == b'_'))))))
+    })
 }
 fn format_vitals_brief(snap: &Value, p: PressureLevel, alerts: &[Value]) -> String {
     let mut parts = vec![format!("pressure={}", p.as_str())];
@@ -139,15 +203,14 @@ fn probe_vm(hive: &Hive) -> Value {
     let agy = std::fs::read_dir(&hive.state).into_iter().flatten().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-"))).count();
     json!({"disk": disk, "ram": ram, "cpu": match l1 { Some(v) => json!({"cores": cores, "load1": r2(v), "load_per_cpu": r2(v / cores as f64)}), None => json!({"cores": cores}) }, "heavy_jobs": jobs.into_iter().take(5).map(|(_, v)| v).collect::<Vec<_>>(), "agy_home_count": agy, "active_workers": aw})
 }
+fn node_vitals_entry(r: &Value, ts: i64) -> Option<Value> {
+    let meta = serde_json::from_str::<Value>(&s(&r["meta"])).ok()?;
+    let mv = Value::Object(meta["vitals"].as_object()?.clone());
+    let (seen, hw, power) = (r["seen"].as_i64().unwrap_or(0), node_hw(&mv), meta["power"].as_str().or_else(|| mv["power"].as_str()));
+    Some(json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": (ts - seen).max(0) / 1000, "online": crate::hive::node_online(r), "power": power, "disk": {"free_gb": hw.df, "total_gb": hw.dt, "used_pct": mv["disk"]["used_pct"].as_f64().or_else(|| mv["disk_used_pct"].as_f64()), "inode_used_pct": mv["disk"]["inode_used_pct"].as_f64().or_else(|| mv["inode_pct"].as_f64())}, "ram": {"avail_gb": hw.ra, "total_gb": hw.rt, "used_pct": hw.rp}, "cpu": {"cores": hw.cores, "load1": hw.l1, "load_per_cpu": hw.lpc}, "battery_pct": mv["battery_pct"], "power_source": mv["power_source"], "clamshell_closed": mv["clamshell_closed"], "heavy_jobs": mv["heavy_jobs"], "heavy_jobs_total": mv["heavy_jobs_total"]}))
+}
 fn collect_nodes_vitals(db: &Db, ts: i64) -> Vec<Value> {
-    db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes order by seen desc limit 16", &[]).into_iter().filter_map(|r| {
-        let mv = Value::Object(serde_json::from_str::<Value>(&s(&r["meta"])).ok()?["vitals"].as_object()?.clone());
-        let (seen, (df, dt), (ra, rt)) = (r["seen"].as_i64().unwrap_or(0), (mv["disk"]["free_gb"].as_f64().or_else(|| mv["disk_free_gb"].as_f64()), mv["disk"]["total_gb"].as_f64().or_else(|| mv["disk_total_gb"].as_f64())), (mv["ram"]["avail_gb"].as_f64().or_else(|| mv["ram_avail_gb"].as_f64()), mv["ram"]["total_gb"].as_f64().or_else(|| mv["ram_total_gb"].as_f64())));
-        let rp = mv["ram"]["used_pct"].as_f64().or_else(|| match (ra, rt) { (Some(a), Some(t)) if t > 0.0 => Some(r1(((t - a) / t * 100.0).clamp(0.0, 100.0))), _ => None });
-        let (cores, l1) = (mv["cpu"]["cores"].as_u64().or_else(|| mv["cpu_cores"].as_u64()).unwrap_or(0), mv["cpu"]["load1"].as_f64().or_else(|| mv["load1"].as_f64()));
-        let lpc = mv["cpu"]["load_per_cpu"].as_f64().or_else(|| match (l1, cores) { (Some(l), c) if c > 0 => Some(r2(l / c as f64)), _ => None });
-        Some(json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": (ts - seen).max(0) / 1000, "online": crate::hive::node_online(&r), "disk": {"free_gb": df.filter(|&g| !(g == 0.0 && dt == Some(0.0))), "total_gb": dt, "used_pct": mv["disk"]["used_pct"].as_f64().or_else(|| mv["disk_used_pct"].as_f64()), "inode_used_pct": mv["disk"]["inode_used_pct"].as_f64().or_else(|| mv["inode_pct"].as_f64())}, "ram": {"avail_gb": ra, "total_gb": rt, "used_pct": rp}, "cpu": {"cores": cores, "load1": l1, "load_per_cpu": lpc}, "battery_pct": mv["battery_pct"], "power_source": mv["power_source"], "clamshell_closed": mv["clamshell_closed"], "heavy_jobs": mv["heavy_jobs"], "heavy_jobs_total": mv["heavy_jobs_total"]}))
-    }).collect()
+    db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes order by seen desc limit 16", &[]).into_iter().filter_map(|r| node_vitals_entry(&r, ts)).collect()
 }
 fn read_egress_and_sleep(db: &Db, is_stub: bool, now_sec: i64) -> (Value, Value) {
     let mut egress = json!({});
@@ -204,6 +267,20 @@ impl Hive {
     pub fn backpressure_decision(&self, is_owner_interactive: bool) -> BackpressureDecision {
         if is_owner_interactive || self.is_stub() { BackpressureDecision::Allow } else { backpressure_for_snapshot(&self.vitals_snapshot(false), false) }
     }
+    fn mac_nodes_for_compute(&self) -> Vec<Value> {
+        let (ts, snap) = (now(), self.vitals_snapshot(false));
+        let mut nodes: Vec<Value> = snap["nodes"].as_array().cloned().unwrap_or_default().into_iter().filter(|n| n["kind"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("mac"))).collect();
+        let mut by_id: HashMap<String, usize> = nodes.iter().enumerate().map(|(i, n)| (s(&n["id"]), i)).collect();
+        for r in self.db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes where lower(kind)='mac' order by seen desc limit 16", &[]) {
+            let (id, seen, meta) = (s(&r["id"]), r["seen"].as_i64().unwrap_or(0), serde_json::from_str::<Value>(&s(&r["meta"])).unwrap_or(Value::Null));
+            let (power, age, online) = (meta["power"].as_str().or_else(|| meta["vitals"]["power"].as_str()), (ts - seen).max(0) / 1000, crate::hive::node_online(&r));
+            if let Some(&idx) = by_id.get(&id) { nodes[idx]["power"] = power.map(|p| json!(p)).unwrap_or(Value::Null); nodes[idx]["online"] = json!(online); nodes[idx]["seen_age_s"] = json!(age); }
+            else { by_id.insert(id, nodes.len()); nodes.push(node_vitals_entry(&r, ts).unwrap_or_else(|| json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": age, "online": online, "power": power}))); }
+        }
+        nodes
+    }
+    pub fn mac_compute_eligible(&self) -> Result<MacNodeInfo, String> { evaluate_mac_compute_eligibility(&self.mac_nodes_for_compute()) }
+    pub fn mac_failover_reason(&self) -> Option<String> { mac_compute_failover_reason(&self.mac_nodes_for_compute()) }
     pub fn check_spin_breaker(&self, task_id: i64) -> Result<(), String> {
         if task_id <= 0 { return Ok(()); }
         let (mut g, ts) = (self.vitals.lock().unwrap(), now());

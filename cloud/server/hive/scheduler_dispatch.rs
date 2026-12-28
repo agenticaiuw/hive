@@ -102,7 +102,11 @@ impl Hive {
                 self.db.run("update tasks set agent_id=?, status='queued' where id=?", args!(aid, task_id));
                 if !self.ready_for_task(aid) { self.bump(); return; }
             }
-            self.db.run("update agents set task_id=?, thread=null, tools='', status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
+            if s(&task["mode"]) == "checklist" {
+                self.db.run("update agents set task_id=?, status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
+            } else {
+                self.db.run("update agents set task_id=?, thread=null, tools='', status='working', updated=?, model=?, effort=? where id=?", args!(task_id, now(), model, effort, aid));
+            }
             aid
         } else {
             let role = super::project_lead::worker_role_for_task(self, &task);

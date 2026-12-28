@@ -435,24 +435,16 @@ try {
   await waitReady('[data-v5-rpanel-toggle]');
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const noLegacyTopSub = !document.querySelector('[data-v5-atab-sess="subagents"]') && !document.querySelector('[data-v5-atab-sess="live"]');
+    const noStandaloneLogs = !document.querySelector('[data-v5-atab-sess="logs"]');
     document.querySelector('[data-v5-rpanel-toggle]')?.click();
     await new Promise(r => setTimeout(r, 200));
     const hasSubTab = Boolean(document.querySelector('#v5-rpanel [data-v5-rptab="subagents"]'));
     document.querySelector('#v5-rpanel [data-v5-sub-id="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 250));
     const subText = document.querySelector('#v5-rpanel')?.innerText || '';
-    document.querySelector('[data-v5-atab-sess="logs"]')?.click();
-    await new Promise(r => setTimeout(r, 250));
-    const imgChip = document.querySelector('.v5-logs-wrap .attachment-img');
-    const chipLabel = imgChip?.textContent || '';
-    imgChip?.click();
-    await new Promise(r => setTimeout(r, 120));
-    const chipOpened = Boolean(window.__hiveLightboxState?.()?.open);
-    document.querySelector('#lb-stage')?.click();
-    return { noLegacyTopSub, hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified'), chipLabel, chipOpened };
+    return { noLegacyTopSub, noStandaloneLogs, hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent right-panel subagent transcript failed (${JSON.stringify(agRes)})`);
-  if (agRes?.chipLabel !== 'Image 1' || !agRes?.chipOpened) failures.push(`interactive: agent Logs Image 1 chip lightbox failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent right-panel subagent transcript failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

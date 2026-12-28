@@ -125,9 +125,8 @@ extension IdeStore {
                 reviewedAt: (r["reviewed_at"] as? NSNumber)?.int64Value ?? 0,
                 dependsOn: {
                     var ids: [Int] = []
-                    if let raw = r["depends_on_json"] as? String, let data = raw.data(using: .utf8),
-                       let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
-                        for el in arr { if let n = (el as? NSNumber)?.intValue, n > 0, !ids.contains(n) { ids.append(n) } }
+                    for key in ["depends_on_ids", "blocked_by"] {
+                        for el in (r[key] as? [Any]) ?? [] { if let n = (el as? Int) ?? (el as? NSNumber)?.intValue, n > 0, !ids.contains(n) { ids.append(n) } }
                     }
                     if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !ids.contains(d0) { ids.insert(d0, at: 0) }
                     return ids
@@ -249,9 +248,7 @@ extension IdeStore {
             return nil
         }()
         if let ipath = interactivePath, let n = node, let srvURL = Self.serverFileURL(for: ipath, base: n.base, token: n.token) {
-            rightPanelOpen = true
-            rightPanelTab = .browser
-            rightPanelBrowserURL = srvURL.absoluteString
+            _ = openBrowserTab(url: srvURL.absoluteString, projectSlug: projectSlug ?? "")
             NotificationCenter.default.post(name: FileMentionLinker.dismissOverlayNotification, object: nil)
             return
         }

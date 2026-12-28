@@ -47,7 +47,9 @@ final class HivePhone: XCTestCase {
         func call(_ m: String, _ p: String, _ b: [String: Any]? = nil, _ want: Int = 200) -> [String: Any] {
             var out: (Int, String)?
             let body = b.flatMap { JSONSerialization.isValidJSONObject($0) ? (try? JSONSerialization.data(withJSONObject: $0)) : nil }.map { String(decoding: $0, as: UTF8.self) } ?? ""
-            Runner.shared.handle(m, p, body) { out = ($0, $1) }
+            let sem = DispatchSemaphore(value: 0)
+            Runner.shared.handle(m, p, body) { out = ($0, $1); sem.signal() }
+            _ = sem.wait(timeout: .now() + 15)
             XCTAssertEqual(out?.0, want, "\(m) \(p): \(out.map { String($0.1.prefix(300)) } ?? "no answer")")
             return (out.flatMap { try? JSONSerialization.jsonObject(with: Data($0.1.utf8)) } as? [String: Any]) ?? [:]
         }
@@ -161,6 +163,7 @@ final class Runner {
     static let shared = Runner(), springboard = "com.apple.springboard"
     static let system = ["com.apple.mobilesafari", "com.apple.Preferences", "com.apple.MobileSMS", "com.apple.mobilemail", "com.apple.mobileslideshow", "com.apple.camera", "com.apple.Maps", "com.apple.mobilenotes", "com.apple.mobilecal", "com.apple.reminders", "com.apple.AppStore", "com.apple.mobilephone", "com.apple.facetime", "com.apple.Music", "com.apple.weather", "com.apple.mobiletimer", "com.apple.DocumentsApp", "com.apple.Health", "com.apple.Passbook", "com.apple.MobileAddressBook", "com.apple.shortcuts", "com.apple.Home", "com.apple.calculator"]
     struct Found { let bundle: String; let type: UInt; let name: String; let frame: CGRect }
+    private static let screenshotQueue = DispatchQueue(label: "app.hive.screenshot", qos: .utility)
     private var session = UUID().uuidString, found: [String: Found] = [:], queue: [(String, String, String, (Int, String) -> Void)] = [], busy = false, failure: String?, stale = Set<String>()
     private(set) var inCall = false
 
@@ -169,11 +172,37 @@ final class Runner {
         queue.append((m, p, b, reply)); guard !busy else { return }; busy = true
         while !queue.isEmpty {
             let (m, p, b, r) = queue.removeFirst(); failure = nil; inCall = true
+            if let img = captureScreenshotIfRequested(m, p) {
+                inCall = false; let sid = session, failMsg = failure
+                Runner.screenshotQueue.async {
+                    let (st, val) = failMsg.map { Runner.fail(500, "unknown error", $0) } ?? Runner.encodeScreenshot(img)
+                    r(st, safeJSONString(["value": val, "sessionId": sid]) ?? "")
+                }
+                continue
+            }
             var (st, val) = answer(m, p, b); inCall = false
             if let f = failure, st < 400 { (st, val) = Runner.fail(500, "unknown error", f) }
             let payload: [String: Any] = ["value": val, "sessionId": session]; r(st, safeJSONString(payload) ?? "")
         }
         busy = false
+    }
+
+    private func captureScreenshotIfRequested(_ m: String, _ path: String) -> UIImage? {
+        guard m == "GET" else { return nil }
+        var c = (path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "").split(separator: "/").map(String.init)
+        if c.first == "session", c.count >= 2 { guard c[1] == session else { return nil }; c.removeFirst(2) }
+        guard c.count == 1 && c[0] == "screenshot" else { return nil }
+        return XCUIScreen.main.screenshot().image
+    }
+
+    private static func encodeScreenshot(_ img: UIImage) -> (Int, Any) {
+        let target: UIImage
+        if img.scale > 1.5 {
+            let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1.0; fmt.opaque = true
+            target = UIGraphicsImageRenderer(size: img.size, format: fmt).image { _ in img.draw(in: CGRect(origin: .zero, size: img.size)) }
+        } else { target = img }
+        guard let data = target.jpegData(compressionQuality: 0.72) ?? target.pngData() ?? img.pngData() else { return Runner.fail(500, "unknown error", "Couldn't encode screenshot") }
+        return (200, data.base64EncodedString())
     }
 
     private static func fail(_ st: Int, _ err: String, _ msg: String) -> (Int, Any) { (st, ["error": err, "message": msg, "traceback": ""]) }
@@ -190,20 +219,7 @@ final class Runner {
         switch (m, c.joined(separator: "/")) {
         case ("GET", "status"): return (200, ["ready": true, "message": "Hive Phone is ready", "state": "success", "os": ["name": "iOS", "version": UIDevice.current.systemVersion]])
         case ("POST", "session"): session = UUID().uuidString; found = [:]; return (200, ["sessionId": session, "capabilities": ["device": "iphone"]])
-        case ("GET", "screenshot"):
-            let shot = XCUIScreen.main.screenshot()
-            let img = shot.image
-            let png: Data
-            if img.scale > 1.5 {
-                let fmt = UIGraphicsImageRendererFormat()
-                fmt.scale = 1.0
-                fmt.opaque = true
-                let scaled = UIGraphicsImageRenderer(size: img.size, format: fmt).image { _ in img.draw(in: CGRect(origin: .zero, size: img.size)) }
-                png = scaled.pngData() ?? shot.pngRepresentation
-            } else {
-                png = shot.pngRepresentation
-            }
-            return (200, png.base64EncodedString())
+        case ("GET", "screenshot"): return Runner.encodeScreenshot(XCUIScreen.main.screenshot().image)
         case ("GET", "window/size"): return (200, ["width": Int(scr.width), "height": Int(scr.height)])
         case ("GET", "source"):
             let qbid = URLComponents(string: "http://x/\(path)")?.queryItems?.first(where: { $0.name == "bundleId" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -407,7 +423,9 @@ enum Probe {
     @discardableResult static func call(_ m: String, _ p: String, _ b: [String: Any]? = nil) -> Int {
         var st = 0, resp = ""
         let body = b.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""
-        Runner.shared.handle(m, p, body) { st = $0; resp = $1 }
+        let sem = DispatchSemaphore(value: 0)
+        Runner.shared.handle(m, p, body) { st = $0; resp = $1; sem.signal() }
+        _ = sem.wait(timeout: .now() + 15)
         if st != 200 { failures.append(["method": m, "path": p, "status": st, "error": String(resp.prefix(512))]) }
         return st
     }

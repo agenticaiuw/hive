@@ -50,10 +50,15 @@ enum ProjectFileTreeBuilder {
             var out: [ProjectFileTreeNode] = []
             var total = 0
             for f in folders.values.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
-                let (kids, cnt) = f.buildChildren()
+                var cur = f, displayName = f.name
+                while cur.files.isEmpty && cur.folders.count == 1, let only = cur.folders.values.first {
+                    displayName += "/\(only.name)"
+                    cur = only
+                }
+                let (kids, cnt) = cur.buildChildren()
                 guard cnt > 0 else { continue }
                 total += cnt
-                out.append(ProjectFileTreeNode(id: "dir:\(f.path.lowercased())", name: f.name, isFolder: true, folderPath: f.path, file: nil, fileCount: cnt, children: kids))
+                out.append(ProjectFileTreeNode(id: "dir:\(cur.path.lowercased())", name: displayName, isFolder: true, folderPath: cur.path, file: nil, fileCount: cnt, children: kids))
             }
             for entry in files.sorted(by: { $0.name.lowercased() < $1.name.lowercased() }) {
                 total += 1
@@ -61,6 +66,56 @@ enum ProjectFileTreeBuilder {
             }
             return (out, total)
         }
+    }
+
+    static func isNonRepoPath(_ raw: String) -> Bool {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/").lowercased()
+        let stripped = p.hasPrefix("/") ? String(p.dropFirst()) : p
+        return stripped.hasPrefix("api/files/") || stripped.hasPrefix("var/lib/hive/") || stripped.hasPrefix("tmp/")
+            || stripped.hasPrefix("private/tmp/") || stripped.hasPrefix("var/folders/")
+            || p.hasPrefix("http://") || p.hasPrefix("https://")
+    }
+
+    @MainActor static func collectMentionedFiles(
+        sessionTasks: [TaskItem], allTasks: [TaskItem], subagents: [SubagentItem],
+        taskOutcomes: [Int: TaskOutcomeDetail], projectSlug: String, projects: [ProjectItem]
+    ) -> [ProjectFileEntry] {
+        let canon = CalmRailModel.canonicalProjectSlug(projectSlug, projects: projects), sessIds = Set(sessionTasks.map(\.id))
+        var seenTaskIds: Set<Int> = [], sources: [(updated: Int64, orderId: Int, texts: [String])] = []
+        func appendTask(_ t: TaskItem) {
+            guard seenTaskIds.insert(t.id).inserted else { return }
+            var txts = [t.outcome, t.progress, t.quote].filter { !$0.isEmpty }
+            if let det = taskOutcomes[t.id] { txts += [det.outcome, det.quote].filter { !$0.isEmpty } }
+            if !txts.isEmpty { sources.append((max(t.effectiveOutcomeAt, t.updated), t.id, txts)) }
+        }
+        for t in sessionTasks { appendTask(t) }
+        for t in allTasks where t.status != "dropped" {
+            if (!canon.isEmpty && CalmRailModel.canonicalProjectSlug(t.project, projects: projects) == canon) || (t.parentTaskId > 0 && sessIds.contains(t.parentTaskId)) { appendTask(t) }
+        }
+        for sub in subagents {
+            var txts = [sub.summary, sub.activity, sub.prompt].filter { !$0.isEmpty }
+            if sub.taskId > 0, let det = taskOutcomes[sub.taskId] { txts += [det.outcome, det.quote].filter { !$0.isEmpty } }
+            if !txts.isEmpty { sources.append((sub.updated, max(0, sub.taskId), txts)) }
+        }
+        sources.sort { ($0.updated, $0.orderId) > ($1.updated, $1.orderId) }
+        var out: [ProjectFileEntry] = [], seenPath: Set<String> = [], seenNonRepoName: [String: Int] = [:]
+        for src in sources {
+            for p in FileMentionLinker.extractMentionedPaths(from: src.texts, preserveOrder: true) {
+                let norm = p.trimmingCharacters(in: .whitespacesAndNewlines), key = norm.lowercased()
+                guard !norm.isEmpty, seenPath.insert(key).inserted else { continue }
+                let entry = ProjectFileEntry(path: norm, isMentioned: true)
+                if isNonRepoPath(norm) {
+                    let bn = entry.name.lowercased()
+                    if let idx = seenNonRepoName[bn] {
+                        if norm.lowercased().hasPrefix("/api/files/") && !out[idx].path.lowercased().hasPrefix("/api/files/") { out[idx] = entry }
+                        continue
+                    }
+                    seenNonRepoName[bn] = out.count
+                }
+                out.append(entry)
+            }
+        }
+        return out
     }
 
     static func relativePath(for raw: String, baseDir: String? = nil) -> String {
@@ -81,7 +136,7 @@ enum ProjectFileTreeBuilder {
         let root = MutableFolder(name: "", path: "")
         var seen: Set<String> = []
         for entry in files {
-            guard seen.insert(entry.id).inserted else { continue }
+            guard !isNonRepoPath(entry.path), seen.insert(entry.id).inserted else { continue }
             let rel = relativePath(for: entry.path, baseDir: baseDir)
             let comps = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." }
             guard !comps.isEmpty else { continue }
@@ -131,29 +186,7 @@ extension IdeStore {
 
     @discardableResult
     func openFileInRightPanel(target raw: String, projectSlug: String? = nil, baseDir: String? = nil) -> Bool {
-        let activeSlug: String? = {
-            if let ps = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !ps.isEmpty { return ps }
-            if let t = task {
-                let c = CalmRailModel.canonicalProjectSlug(t.project, projects: projects)
-                return c.isEmpty ? nil : c
-            }
-            return nil
-        }()
-        let effBaseDir: String? = {
-            if let bd = baseDir?.trimmingCharacters(in: .whitespacesAndNewlines), !bd.isEmpty { return bd }
-            return activeSlug.flatMap { resolvedProjectBaseDir(slug: $0) }
-        }()
-        guard let parsed = FileViewerTarget.parse(raw, baseDir: effBaseDir, projectSlug: activeSlug) else { return false }
-        rightPanelOpen = true
-        rightPanelTab = .files
-        rightPanelShowFilesList = false
-        rightPanelFileModel.load(
-            target: parsed,
-            pushHistory: rightPanelFileModel.target != nil,
-            projectSlug: activeSlug ?? parsed.projectSlug,
-            baseDir: effBaseDir ?? parsed.baseDir
-        )
-        return true
+        openFileTab(path: raw, projectSlug: projectSlug, baseDir: baseDir) != nil
     }
 
     func fetchProjectFiles(slug rawSlug: String, force: Bool = false) {
@@ -287,7 +320,7 @@ private struct RightPanelEscapeModifier: ViewModifier {
                 guard monitor == nil else { return }
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
                     guard ev.keyCode == 53 else { return ev }
-                    guard !blocked, s.rightPanelOpen, s.rightPanelFullscreen else { return ev }
+                    guard !blocked, !VoiceEngine.shared.isActive, s.rightPanelOpen, s.rightPanelFullscreen else { return ev }
                     guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return ev }
                     Task { @MainActor in s.rightPanelFullscreen = false }
                     return nil
@@ -364,6 +397,12 @@ struct ProjectChangesPane: View {
                             .buttonStyle(HandPlain()).handCursor()
                             .font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
                     }
+                    Button("Open file") { _ = s.openFileTab(path: sel.path, projectSlug: projectSlug, baseDir: localBaseDir) }
+                        .buttonStyle(HandPlain()).handCursor()
+                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                        .padding(.horizontal, 7).frame(height: 22)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
                     Button("Quote file") { onQuote("> `\(sel.path)`") }
                         .buttonStyle(HandPlain()).handCursor()
                         .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
@@ -427,7 +466,7 @@ struct ProjectChangesPane: View {
                         } else if files.isEmpty {
                             Text(isGit ? "Working tree clean." : "No recent file changes found.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
                         } else {
-                            Card {
+                            FlatHairlineList {
                                 ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
                                     if idx > 0 { Hair() }
                                     Button {
@@ -454,8 +493,11 @@ struct ProjectChangesPane: View {
                                                 Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
                                             }
                                             Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                        }.padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
+                                        }.padding(.horizontal, 6).padding(.vertical, 8).contentShape(Rectangle())
                                     }.buttonStyle(HandPlain()).handCursor().help(item.path)
+                                    .contextMenu {
+                                        Button("Open file tab") { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
+                                    }
                                 }
                             }
                         }
@@ -538,6 +580,8 @@ struct CalmRailRightPanel: View {
     @State private var fileFilter = ""
     @State private var expandedFolders: Set<String> = []
     @State private var initializedTreeSlug = ""
+    @State private var showAddTabMenu = false
+    @State private var hoveredTabId: String? = nil
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
@@ -551,19 +595,10 @@ struct CalmRailRightPanel: View {
     }
 
     private var mentionedFiles: [ProjectFileEntry] {
-        var texts: [String] = []
-        for t in sessionTasks.prefix(30) {
-            if !t.outcome.isEmpty { texts.append(t.outcome) }
-            if !t.progress.isEmpty { texts.append(t.progress) }
-            if !t.quote.isEmpty { texts.append(t.quote) }
-            if let det = s.taskOutcomes[t.id] {
-                if !det.outcome.isEmpty { texts.append(det.outcome) }
-                if !det.quote.isEmpty { texts.append(det.quote) }
-            }
-        }
-        return FileMentionLinker.extractMentionedPaths(from: texts).map {
-            ProjectFileEntry(path: $0, isMentioned: true)
-        }
+        ProjectFileTreeBuilder.collectMentionedFiles(
+            sessionTasks: sessionTasks, allTasks: s.allTasks, subagents: sortedSubs,
+            taskOutcomes: s.taskOutcomes, projectSlug: projectSlug, projects: s.projects
+        )
     }
 
     private var filteredMentionedFiles: [ProjectFileEntry] {
@@ -573,56 +608,54 @@ struct CalmRailRightPanel: View {
     }
 
     private var filteredTreeFiles: [ProjectFileEntry] {
-        let mentionedIds = Set(mentionedFiles.map(\.id))
         var seen: Set<String> = []
         var out: [ProjectFileEntry] = []
-        for f in s.rightPanelProjectFiles {
-            let entry = mentionedIds.contains(f.id) ? ProjectFileEntry(path: f.path, name: f.name, size: f.size, isMentioned: true) : f
-            if seen.insert(entry.id).inserted { out.append(entry) }
+        for f in s.rightPanelProjectFiles where !ProjectFileTreeBuilder.isNonRepoPath(f.path) {
+            if seen.insert(f.id).inserted { out.append(f) }
         }
-        for f in mentionedFiles where seen.insert(f.id).inserted { out.append(f) }
         let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return q.isEmpty ? out : out.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
     }
 
     var body: some View {
+        let activeTab = s.activeRightPanelTab
         VStack(spacing: 0) {
             panelHeader
             Hair()
-            switch s.rightPanelTab {
-            case .subagents:
-                subagentsBody
-            case .files:
-                filesBody
-            case .changes:
-                ProjectChangesPane(
-                    s: s,
-                    projectSlug: projectSlug,
-                    localBaseDir: localBaseDir,
-                    onQuote: { snippet in
-                        if let onQuote { onQuote(snippet) }
-                        else {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(snippet, forType: .string)
-                            s.flash("Copied quote")
+            if let tab = activeTab {
+                switch tab.kind {
+                case .subagents:
+                    subagentsBody
+                case .subagent:
+                    subagentTabBody(tab)
+                case .files:
+                    filesBody
+                case .file:
+                    fileTabBody(tab)
+                case .changes:
+                    ProjectChangesPane(
+                        s: s, projectSlug: projectSlug, localBaseDir: localBaseDir,
+                        onQuote: { snippet in
+                            if let onQuote { onQuote(snippet) }
+                            else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied quote") }
                         }
-                    }
-                )
-            case .browser:
-                ProjectBrowserPanel(
-                    s: s,
-                    projectSlug: projectSlug,
-                    sessionTasks: sessionTasks,
-                    onPickElement: onPickElement,
-                    onSendConsoleErrors: { snippet in
-                        if let onQuote { onQuote(snippet) }
-                        else {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(snippet, forType: .string)
-                            s.flash("Copied console errors")
+                    )
+                case .browser:
+                    ProjectBrowserPanel(
+                        s: s, tabId: tab.id, initialURL: tab.url, projectSlug: projectSlug, sessionTasks: sessionTasks,
+                        onPickElement: onPickElement,
+                        onURLChanged: { url, title in s.updateBrowserTabURL(tabId: tab.id, url: url, pageTitle: title) },
+                        onSendConsoleErrors: { snippet in
+                            if let onQuote { onQuote(snippet) }
+                            else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied console errors") }
                         }
-                    }
-                )
+                    ).id(tab.id)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Text("No open panel tabs").font(Ink.bodyFont).foregroundStyle(Ink.faint)
+                    Button("Open Files") { _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug) }.buttonStyle(Pill())
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Ink.bg)
@@ -630,37 +663,62 @@ struct CalmRailRightPanel: View {
             if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
         }
         .onChange(of: projectSlug) { _, next in
-            fileFilter = ""
-            expandedFolders = []
-            initializedTreeSlug = ""
+            fileFilter = ""; expandedFolders = []; initializedTreeSlug = ""
+            s.rightPanelFileModel.target = nil; s.rightPanelShowFilesList = true
             if !next.isEmpty { s.fetchProjectFiles(slug: next) }
             else { s.rightPanelProjectFiles = []; s.rightPanelFilesSlug = "" }
         }
-        .onChange(of: s.rightPanelTab) { _, next in
-            if next == .files && !projectSlug.isEmpty {
-                s.fetchProjectFiles(slug: projectSlug)
-            }
+        .onChange(of: s.activeRightPanelTabId) { _, _ in
+            if s.activeRightPanelTab?.kind == .files && !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
         }
     }
 
     private var panelHeader: some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 2) {
-                panelTab("Files", on: s.rightPanelTab == .files) {
-                    s.rightPanelTab = .files
-                    if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
-                }
-                panelTab("Changes", on: s.rightPanelTab == .changes) {
-                    s.rightPanelTab = .changes
-                }
-                panelTab(subagentsTabLabel, on: s.rightPanelTab == .subagents) {
-                    s.rightPanelTab = .subagents
-                }
-                panelTab("Browser", on: s.rightPanelTab == .browser) {
-                    s.rightPanelTab = .browser
+        let tabs = s.rightPanelTabs
+        let activeId = s.activeRightPanelTabId
+        return HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(tabs) { tab in
+                        dynamicPanelTab(tab, on: tab.id == activeId)
+                    }
+                    Button { showAddTabMenu.toggle() } label: {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted)
+                            .frame(width: 24, height: 24).background(showAddTabMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
+                    }
+                    .buttonStyle(HandPlain()).handCursor().help("New panel tab")
+                    .popover(isPresented: $showAddTabMenu, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            DarkPopoverRow(title: "Open File…", icon: "doc.text") {
+                                showAddTabMenu = false
+                                _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug)
+                                if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
+                            }
+                            DarkPopoverRow(title: "New Browser Tab", icon: "globe") {
+                                showAddTabMenu = false
+                                _ = s.openBrowserTab(url: "", projectSlug: projectSlug)
+                            }
+                            DarkPopoverRow(title: "Project Changes", icon: "arrow.left.arrow.right") {
+                                showAddTabMenu = false
+                                _ = s.openBuiltInTab(kind: .changes, projectSlug: projectSlug)
+                            }
+                            DarkPopoverRow(title: "Inspect Subagent", icon: "person.2") {
+                                showAddTabMenu = false
+                                _ = s.openBuiltInTab(kind: .subagents, projectSlug: projectSlug)
+                            }
+                            if !sortedSubs.isEmpty {
+                                Hair().padding(.vertical, 2)
+                                ForEach(sortedSubs.prefix(5)) { sub in
+                                    DarkPopoverRow(title: sub.name.isEmpty ? "Subagent" : sub.name, icon: sub.isWorking ? "bolt" : "person") {
+                                        showAddTabMenu = false
+                                        _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug)
+                                    }
+                                }
+                            }
+                        }.padding(6).frame(minWidth: 196).background(Ink.card).preferredColorScheme(.dark)
+                    }
                 }
             }
-            Spacer(minLength: 4)
             Button { s.rightPanelFullscreen.toggle() } label: {
                 Image(systemName: s.rightPanelFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -680,22 +738,68 @@ struct CalmRailRightPanel: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
             }.buttonStyle(HandPlain()).handCursor().help("Close right panel")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .frame(height: 48)
         .background(Ink.side)
     }
 
-    private func panelTab(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(Ink.metaFont(.medium))
-                .foregroundStyle(on ? Ink.text : Ink.muted)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(RoundedRectangle(cornerRadius: 6))
-        }.buttonStyle(HandPlain()).handCursor().fixedSize()
+    private func dynamicPanelTab(_ tab: RightPanelTabItem, on: Bool) -> some View {
+        let label = tab.kind == .subagents ? subagentsTabLabel : tab.title
+        let showClose = tab.closable && (on || hoveredTabId == tab.id)
+        return HStack(spacing: 4) {
+            Button { s.selectRightPanelTab(id: tab.id) } label: {
+                Text(label).font(Ink.metaFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1).frame(maxWidth: 132, alignment: .leading)
+            }.buttonStyle(HandPlain()).handCursor()
+            if showClose {
+                Button { s.closeRightPanelTab(id: tab.id) } label: {
+                    Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Ink.faint).frame(width: 14, height: 14).contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).handCursor().help("Close tab")
+            }
+        }
+        .padding(.leading, 8).padding(.trailing, showClose ? 4 : 8).frame(height: 26)
+        .background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .onHover { over in hoveredTabId = over ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId) }
+        .fixedSize()
+    }
+
+    @ViewBuilder private func fileTabBody(_ tab: RightPanelTabItem) -> some View {
+        let model = s.fileModel(forTab: tab, localBaseDir: localBaseDir)
+        FileViewerContentView(
+            model: model, embedded: true, projectSlug: projectSlug.isEmpty ? nil : projectSlug,
+            onClose: { s.closeRightPanelTab(id: tab.id) },
+            onOpenLink: { href in
+                let low = href.lowercased()
+                if low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("mailto:") {
+                    if let u = URL(string: href) { NSWorkspace.shared.open(u) }; return
+                }
+                let dir = model.parentDir ?? localBaseDir
+                if !s.openFileInRightPanel(target: href, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: dir) {
+                    s.openHiveTarget(href, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: dir)
+                }
+            },
+            onShowFilesList: { _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug) },
+            onQuote: onQuote
+        ).id(tab.id)
+    }
+
+    @ViewBuilder private func subagentTabBody(_ tab: RightPanelTabItem) -> some View {
+        let matched = sortedSubs.first(where: { $0.id == tab.subId || ($0.taskId > 0 && "\($0.taskId)" == tab.subId) })
+            ?? (s.inspectedSubagent?.id == tab.subId ? s.inspectedSubagent : nil)
+            ?? SubagentItem(["id": tab.subId, "name": tab.title, "task_id": tab.taskId, "status": "done"])
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(matched.name.isEmpty ? tab.title : matched.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                Spacer()
+                if matched.isWorking { Spinner(accent: true) }
+                Button { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
+            }.padding(.horizontal, 12).frame(height: 38).background(Ink.bg)
+            Hair()
+            SubagentHistoryBody(sub: matched, s: s, opened: $openedSubSteps)
+                .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
+        }.id(tab.id)
     }
 
     @ViewBuilder private var subagentsBody: some View {
@@ -814,7 +918,7 @@ struct CalmRailRightPanel: View {
         let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint)))
         return VStack(alignment: .leading, spacing: 6) {
             Button {
-                s.openSubagentHistory(sub, parentTaskId: sessionItem?.id)
+                _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug)
             } label: {
                 HStack(spacing: 8) {
                     TaskStatusIcon(subGlyph)
@@ -858,130 +962,96 @@ struct CalmRailRightPanel: View {
     }
 
     @ViewBuilder private var filesBody: some View {
-        if s.rightPanelFileModel.target != nil && !s.rightPanelShowFilesList {
-            FileViewerContentView(
-                model: s.rightPanelFileModel,
-                embedded: true,
-                projectSlug: projectSlug.isEmpty ? nil : projectSlug,
-                onClose: { s.rightPanelShowFilesList = true },
-                onOpenLink: { href in
-                    let low = href.lowercased()
-                    if low.hasPrefix("http://") || low.hasPrefix("https://") || low.hasPrefix("mailto:") {
-                        if let u = URL(string: href) { NSWorkspace.shared.open(u) }
-                        return
-                    }
-                    let dir = s.rightPanelFileModel.parentDir ?? localBaseDir
-                    if !s.openFileInRightPanel(target: href, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: dir) {
-                        s.openHiveTarget(href, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: dir)
-                    }
-                },
-                onShowFilesList: {
-                    s.rightPanelShowFilesList = true
-                    if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
-                },
-                onQuote: onQuote
-            )
-        } else {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    if let cur = s.rightPanelFileModel.target {
-                        Button { s.rightPanelShowFilesList = false } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold))
-                                Text(cur.name).font(Ink.metaFont(.medium)).lineLimit(1)
-                            }.foregroundStyle(Ink.link)
-                        }.buttonStyle(HandPlain()).handCursor()
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                Spacer(minLength: 4)
+                if !projectSlug.isEmpty {
+                    Button { s.fetchProjectFiles(slug: projectSlug, force: true) } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Ink.muted)
+                            .frame(width: 24, height: 24)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    }.buttonStyle(HandPlain()).handCursor().help("Refresh project files")
+                }
+            }
+            .padding(.horizontal, 12).frame(height: 40)
+            .background(Ink.card)
+            Hair()
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
+                TextField("Filter files…", text: $fileFilter)
+                    .textFieldStyle(.plain)
+                    .font(Ink.metaFont)
+                    .foregroundStyle(Ink.text)
+                if !fileFilter.isEmpty {
+                    Button { fileFilter = "" } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint)
+                    }.buttonStyle(HandPlain()).handCursor()
+                }
+            }
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(Ink.side)
+            Hair()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    let mentioned = filteredMentionedFiles
+                    let treeFiles = filteredTreeFiles
+                    let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let treeNodes = ProjectFileTreeBuilder.buildTree(from: treeFiles, baseDir: localBaseDir)
+                    let effectiveExpanded = initializedTreeSlug == projectSlug ? expandedFolders : ProjectFileTreeBuilder.defaultExpandedFolders(for: treeNodes)
+                    let treeRows = ProjectFileTreeBuilder.flatten(nodes: treeNodes, expanded: effectiveExpanded, forceExpandAll: !q.isEmpty)
+                    if s.rightPanelLoadingFiles && treeFiles.isEmpty && mentioned.isEmpty {
+                        HStack(spacing: 8) {
+                            Spinner()
+                            Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                        }.padding(16)
+                    } else if treeRows.isEmpty && mentioned.isEmpty {
+                        Text("No project or mentioned files found yet.")
+                            .font(Ink.bodyFont).foregroundStyle(Ink.faint)
+                            .padding(14)
                     } else {
-                        Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
-                    }
-                    Spacer(minLength: 4)
-                    if !projectSlug.isEmpty {
-                        Button { s.fetchProjectFiles(slug: projectSlug, force: true) } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Ink.muted)
-                                .frame(width: 24, height: 24)
-                                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                        }.buttonStyle(HandPlain()).handCursor().help("Refresh project files")
-                    }
-                }
-                .padding(.horizontal, 12).frame(height: 40)
-                .background(Ink.card)
-                Hair()
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                    TextField("Filter files…", text: $fileFilter)
-                        .textFieldStyle(.plain)
-                        .font(Ink.metaFont)
-                        .foregroundStyle(Ink.text)
-                    if !fileFilter.isEmpty {
-                        Button { fileFilter = "" } label: {
-                            Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                        }.buttonStyle(HandPlain()).handCursor()
-                    }
-                }
-                .padding(.horizontal, 10).frame(height: 30)
-                .background(Ink.side)
-                Hair()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        let mentioned = filteredMentionedFiles
-                        let treeFiles = filteredTreeFiles
-                        let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let treeNodes = ProjectFileTreeBuilder.buildTree(from: treeFiles, baseDir: localBaseDir)
-                        let effectiveExpanded = initializedTreeSlug == projectSlug ? expandedFolders : ProjectFileTreeBuilder.defaultExpandedFolders(for: treeNodes)
-                        let treeRows = ProjectFileTreeBuilder.flatten(nodes: treeNodes, expanded: effectiveExpanded, forceExpandAll: !q.isEmpty)
-                        if s.rightPanelLoadingFiles && treeFiles.isEmpty && mentioned.isEmpty {
-                            HStack(spacing: 8) {
-                                Spinner()
-                                Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                            }.padding(16)
-                        } else if treeRows.isEmpty && mentioned.isEmpty {
-                            Text("No project or mentioned files found yet.")
-                                .font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                                .padding(14)
-                        } else {
-                            if !mentioned.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack {
-                                        Text("Mentioned in session").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                        Spacer()
-                                        Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                    }.padding(.horizontal, 2)
-                                    Card {
-                                        ForEach(Array(mentioned.prefix(24).enumerated()), id: \.element.id) { idx, file in
-                                            if idx > 0 { Hair() }
-                                            fileRowButton(file, depth: 0, showSubtitle: file.path != file.name)
-                                        }
+                        if !mentioned.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Mentioned in session").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                    Spacer()
+                                    Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                                }.padding(.horizontal, 2)
+                                FlatHairlineList {
+                                    ForEach(Array(mentioned.prefix(24).enumerated()), id: \.element.id) { idx, file in
+                                        if idx > 0 { Hair() }
+                                        fileRowButton(file, depth: 0, showSubtitle: file.path != file.name)
                                     }
                                 }
                             }
-                            if !treeRows.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    if !mentioned.isEmpty {
-                                        HStack {
-                                            Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                            Spacer()
-                                            Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                        }.padding(.horizontal, 2)
-                                    }
-                                    LazyCard {
-                                        ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
-                                            if idx > 0 { Hair() }
-                                            if row.node.isFolder {
-                                                folderRowButton(row, seedExpanded: effectiveExpanded)
-                                            } else if let file = row.node.file {
-                                                fileRowButton(file, depth: row.depth, showSubtitle: false)
-                                            }
+                        }
+                        if !treeRows.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                if !mentioned.isEmpty {
+                                    HStack {
+                                        Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                        Spacer()
+                                        Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                                    }.padding(.horizontal, 2)
+                                }
+                                LazyFlatHairlineList {
+                                    ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
+                                        if idx > 0 { Hair() }
+                                        if row.node.isFolder {
+                                            folderRowButton(row, seedExpanded: effectiveExpanded)
+                                        } else if let file = row.node.file {
+                                            fileRowButton(file, depth: row.depth, showSubtitle: false)
                                         }
                                     }
                                 }
                             }
                         }
-                    }.padding(12)
-                }.scrollIndicators(.never)
-            }
+                    }
+                }.padding(12)
+            }.scrollIndicators(.never)
         }
     }
 

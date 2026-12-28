@@ -246,7 +246,17 @@ fn with_account_defaults(hive: &Hive, mut status: Value) -> Value {
     status
 }
 
+static PHONE_HOOK_HIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn ensure_phone_hook(hive: &Arc<Hive>) {
+    let ptr = Arc::as_ptr(hive) as usize;
+    if PHONE_HOOK_HIVE.load(std::sync::atomic::Ordering::Acquire) == ptr { return; }
+    let weak = Arc::downgrade(hive);
+    hive_phone::set_on_change(Arc::new(move || { if let Some(h) = weak.upgrade() { h.bump(); } }));
+    PHONE_HOOK_HIVE.store(ptr, std::sync::atomic::Ordering::Release);
+}
+
 pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
+    ensure_phone_hook(hive);
     let t0 = std::time::Instant::now();
     let log_req = format!("{} {}", req.method, req.path);
     let is_long_poll = req.path == "/api/node/next"

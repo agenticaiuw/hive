@@ -76,6 +76,36 @@ fi
 
 cd /opt/hive
 export CARGO_TARGET_DIR=/opt/hive/target PATH=/usr/local/cargo/bin:/root/.cargo/bin:$PATH RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/root/.cargo
+# Shared bounded sccache directory (world/hive-writable with sticky bit).
+mkdir -p /var/cache/hive-sccache
+chmod 1777 /var/cache/hive-sccache
+export SCCACHE_DIR=/var/cache/hive-sccache SCCACHE_CACHE_SIZE=4G
+# Best-effort sccache install; never fails offline installs.
+if ! command -v sccache >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends sccache >/dev/null 2>&1 || true
+fi
+if ! command -v sccache >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+  _arch="$(uname -m)"
+  if [ "$_arch" = "x86_64" ] || [ "$_arch" = "aarch64" ]; then
+    _tmp="$(mktemp -d)"
+    _ver="$(curl -fsSL --connect-timeout 10 --max-time 20 https://api.github.com/repos/mozilla/sccache/releases/latest 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+    if [ -n "$_ver" ] && curl -fsSL --connect-timeout 10 --max-time 60 "https://github.com/mozilla/sccache/releases/download/${_ver}/sccache-${_ver}-${_arch}-unknown-linux-musl.tar.gz" -o "$_tmp/sccache.tgz" 2>/dev/null; then
+      if tar -xzf "$_tmp/sccache.tgz" -C "$_tmp" 2>/dev/null && [ -f "$_tmp/sccache-${_ver}-${_arch}-unknown-linux-musl/sccache" ]; then
+        install -m 755 "$_tmp/sccache-${_ver}-${_arch}-unknown-linux-musl/sccache" /usr/local/bin/sccache 2>/dev/null || true
+      fi
+    fi
+    rm -rf "$_tmp"
+  fi
+fi
+if command -v sccache >/dev/null 2>&1 && sccache --version >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="$(command -v sccache)" CARGO_INCREMENTAL=0
+fi
+if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+  _cpus="$(nproc 2>/dev/null || echo 0)"
+  if [ "$_cpus" -gt 0 ] 2>/dev/null && [ "$_cpus" -le 2 ]; then
+    export CARGO_BUILD_JOBS="$_cpus"
+  fi
+fi
 cargo build --release -p hive-server
 printf '#!/bin/sh\nexec sudo /opt/hive/target/release/hive-server cred "$@"\n' >/usr/local/bin/hive-cred && chmod 755 /usr/local/bin/hive-cred
 cat >/etc/systemd/system/hive-server.service <<'EOF'
@@ -86,6 +116,7 @@ After=network-online.target
 Environment=HIVE_ADDR=127.0.0.1:8800 HIVE_STATE=/var/lib/hive HIVE_REPO=/opt/hive HOME=/root
 Environment=PATH=/root/.local/bin:/root/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/root/.cargo
+Environment=SCCACHE_DIR=/var/cache/hive-sccache SCCACHE_CACHE_SIZE=4G
 ExecStart=/opt/hive/target/release/hive-server
 Restart=always
 RestartSec=3
@@ -108,24 +139,56 @@ in_use() {
   done; return 1
 }
 avail_gb() { df -BG --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9'; }
-# Tier 1: leaked agy-home-*/hive-* (>60m, excluding active PIDs), schemas (>60m), CLI logs (>2d), VNC log cap (10MB), journald 150M.
+SCCACHE_DIR="${SCCACHE_DIR:-/var/cache/hive-sccache}"
+SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-4G}"
+parse_size_bytes() {
+  local raw="${1:-4G}" num unit
+  raw="$(printf '%s' "$raw" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+  num="${raw%%[!0-9]*}"
+  unit="${raw#"$num"}"
+  [ -n "$num" ] || { echo 4294967296; return; }
+  case "$unit" in
+    ""|B) echo "$num" ;;
+    K|KB|KI|KIB) echo $((num * 1024)) ;;
+    M|MB|MI|MIB) echo $((num * 1048576)) ;;
+    G|GB|GI|GIB) echo $((num * 1073741824)) ;;
+    T|TB|TI|TIB) echo $((num * 1099511627776)) ;;
+    *) echo 4294967296 ;;
+  esac
+}
+trim_sccache() {
+  local dir="$1" cap="$2" cur sz path
+  [ -d "$dir" ] || return 0
+  cur="$(du -sb "$dir" 2>/dev/null | awk '{print $1}')"
+  [ -n "$cur" ] && [ "$cur" -gt "$cap" ] || return 0
+  while IFS=$'\t' read -r _ sz path; do
+    [ "$cur" -le "$cap" ] && break
+    rm -f -- "$path" 2>/dev/null || continue
+    cur=$((cur - sz))
+  done < <(find "$dir" -type f -mmin +1 -printf '%T@\t%s\t%p\n' 2>/dev/null | sort -n)
+  find "$dir" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+}
+# Tier 1: leaked agy-home-*/hive-* (>60m, excluding active PIDs), schemas (>60m), CLI logs (>2d), VNC log cap (10MB), journald 150M, sccache cap (SCCACHE_CACHE_SIZE).
 while IFS= read -r -d '' d; do in_use "$d" || rm -rf -- "$d" 2>/dev/null || true; done < <(find /tmp /var/lib/hive -maxdepth 1 -mindepth 1 -type d -name 'agy-home-*' -mmin +60 -print0 2>/dev/null)
 while IFS= read -r -d '' p; do in_use "$p" || rm -rf -- "$p" 2>/dev/null || true; done < <(find /tmp -maxdepth 1 -mindepth 1 -name 'hive-*' -mmin +60 -print0 2>/dev/null)
 find /tmp /var/lib/hive -maxdepth 1 -type f \( -name 'end-schema-*.json' -o -name 'plan-schema-*.json' \) -mmin +60 -delete 2>/dev/null || true
 for d in /root/.claude/debug /root/.codex/log /root/.gemini/antigravity/logs /root/.gemini/antigravity-cli/logs /home/ubuntu/.cache/hive /var/log/hive; do [ -d "$d" ] && find "$d" -type f -mtime +2 -delete 2>/dev/null || true; done
 for f in /home/ubuntu/.vnc/*.log; do [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 10485760 ] && truncate -s 0 "$f" 2>/dev/null || true; done
 journalctl --vacuum-size=150M >/dev/null 2>&1 || true
-# Tier 2 (<20G): prune package/browser caches and old CLI transcripts (>7d).
+sccache_cap="$(parse_size_bytes "$SCCACHE_CACHE_SIZE")"
+trim_sccache "$SCCACHE_DIR" "$sccache_cap"
+# Tier 2 (<20G): prune package/browser caches and old CLI transcripts (>7d); preserve warm sccache within SCCACHE_CACHE_SIZE.
 g="$(avail_gb)"
 if [ -n "$g" ] && [ "$g" -lt 20 ]; then
   for d in /root/.npm/_cacache /root/.cache/pip /root/.cache/uv /home/ubuntu/.cache/pip /home/ubuntu/.cache/uv /home/ubuntu/.cache/chromium "/home/ubuntu/.config/vm-chrome/Default/Cache" "/home/ubuntu/.config/vm-chrome/Default/Code Cache"; do [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true; done
   apt-get clean >/dev/null 2>&1 || true
   for d in /root/.claude/projects /root/.codex/sessions /root/.gemini/antigravity/brain /root/.gemini/antigravity-cli/brain; do [ -d "$d" ] && find "$d" -type f -name '*.jsonl' -mtime +7 -delete 2>/dev/null || true; [ -d "$d" ] && find "$d" -mindepth 1 -type d -empty -mtime +7 -delete 2>/dev/null || true; done
 fi
-# Tier 3 (<12G): cargo-idle-safe dev/incremental cleanup (preserves release hive-server binary).
+# Tier 3 (<12G): cargo-idle-safe dev/incremental cleanup (preserves release hive-server binary and trims sccache to half cap).
 g="$(avail_gb)"
 if [ -n "$g" ] && [ "$g" -lt 12 ] && ! pgrep -x cargo >/dev/null 2>&1 && ! pgrep -x rustc >/dev/null 2>&1; then
   for d in /opt/hive/target/debug /opt/hive/target/release/incremental /opt/hive/target/release/deps /root/.cargo/registry/cache /root/.cargo/git/checkouts; do [ -d "$d" ] && rm -rf -- "$d" 2>/dev/null || true; done
+  trim_sccache "$SCCACHE_DIR" "$((sccache_cap / 2))"
 fi
 EOF
 chmod 755 /usr/local/sbin/hive-disk-hygiene.sh

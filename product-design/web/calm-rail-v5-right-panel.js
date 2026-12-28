@@ -1,7 +1,8 @@
-// Unified right-side inspector panel + shell renderer for Hive Web/Mobile: Subagents, Files/Docs, Changes, and Browser.
+// Unified right-side inspector panel + shell renderer for Hive Web/Mobile: Dynamic Tabs & Flat Obsidian UI.
 import { isNeedsError, isPanelTaskUnread } from './chat.js';
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, sessionGroupKey, sortSessionSubagents, matchSubagentRef, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, deriveProjectLead, isBg, isSub, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, renderUnreadStepperHtml } from './calm-rail-v5-model.js';
 import { renderInlineComposerHtml } from './composer-inline.js';
+import { createDynamicTabsState, renderDynamicRpTabBarHtml } from './calm-rail-v5-tabs.js';
 
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 const srDrafts = new Map(), srSubmitted = new Map(), srErrShown = new Set(), srBusy = new Set(), srDetached = new Set(), srKey = (tid, cid) => `${+tid || 0}:${cid || ''}`;
@@ -52,6 +53,12 @@ export function renderContextMenuHtml(ctx) {
   if (ctx.kind === 'task') {
     const isUnread = Boolean(ctx.unread);
     return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Task actions" style="left:${x}px;top:${y}px"><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="toggle-task-read">${isUnread ? 'Mark read' : 'Mark unread'}</button></div>`;
+  }
+  if (ctx.kind === 'runtime') {
+    const safeLbl = String(ctx.runtimeLabel || 'Runtime').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const txItem = ctx.transferId ? `<button type="button" class="v5-ctx-item" role="menuitem" data-v5-transfer="${Number(ctx.transferId)}" data-v5-target="hive">Transfer to Hive</button><div class="v5-ctx-sep"></div>` : '';
+    const hasT = Number(ctx.taskId || 0) > 0;
+    return `<div class="v5-ctx-scrim" data-v5-ctx-close="backdrop"></div><div id="v5-ctx-menu" class="v5-ctx-menu" role="menu" aria-label="Runtime actions" style="left:${x}px;top:${y}px"><div class="v5-rgrp-hd">${safeLbl}</div>${txItem}${hasT ? '<button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-mac">Run Local on Mac</button><button type="button" class="v5-ctx-item" role="menuitem" data-v5-ctx-act="handoff-vm">Hand off to Cloud VM</button>' : ''}</div>`;
   }
   const canPause = ctx.status === 'working' || ctx.status === 'open';
   const hasTask = Number(ctx.taskId || 0) > 0;
@@ -152,6 +159,7 @@ const fmtBytes = n => {
 };
 
 const isMarkdownPath = p => /\.(?:md|markdown|mdx)$/i.test(String(p || ''));
+export const isNonRepoArtifactPath = p => /^\/?(?:api\/files\/|var\/lib\/hive\/|private\/var\/|tmp\/|var\/folders\/)/i.test(String(p || '').replace(/\\/g, '/').trim());
 const MENTION_EXTS = new Set([
   'md', 'markdown', 'mdx', 'txt', 'pdf', 'html', 'htm', 'sh', 'bash', 'zsh',
   'rs', 'swift', 'py', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'svelte',
@@ -160,28 +168,36 @@ const MENTION_EXTS = new Set([
   'mp4', 'm4v', 'mov', 'webm', 'ogv', 'mp3', 'm4a', 'wav', 'ogg', 'flac', 'aac',
 ]);
 const MENTION_RE = /(?<![A-Za-z0-9_@:/])((?:\.\/|\.\.\/|~\/|\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.([A-Za-z0-9]{1,8}))(?![A-Za-z0-9_/])/g;
+const API_FILE_RE = /(?<![A-Za-z0-9_])(\/api\/files\/[A-Za-z0-9_.-]+)(?![A-Za-z0-9_.-])/g;
 
-export function extractSessionMentionedFiles(tasks = []) {
-  const seen = new Set(), out = [];
-  for (const t of (Array.isArray(tasks) ? tasks.slice(0, 30) : [])) {
-    const blob = [t?.outcome, t?.progress, t?.quote].filter(Boolean).join('\n');
+export function extractSessionMentionedFiles(tasks = [], subagents = []) {
+  const byKey = new Map();
+  const addMatch = (rawPath, ts) => {
+    const p = String(rawPath || '').replace(/^\.\//, '').trim();
+    if (!p) return;
+    const key = p.toLowerCase(), cur = byKey.get(key);
+    if (cur) { if (ts > cur.ts) cur.ts = ts; return; }
+    byKey.set(key, { path: p, relPath: p, name: p.split(/[\\/]/).pop() || p, size: 0, ts });
+  };
+  const sources = [
+    ...(Array.isArray(tasks) ? tasks : []).map(t => ({ blob: [t?.outcome, t?.outcome_html, t?.progress, t?.quote].filter(Boolean).join('\n'), ts: Number(t?.updated || t?.completed_at || t?.at || 0) })),
+    ...(Array.isArray(subagents) ? subagents : []).map(s => ({ blob: [s?.outcome, s?.summary, s?.activity, s?.prompt].filter(Boolean).join('\n'), ts: Number(s?.updated || s?.completed_at || s?.at || 0) })),
+  ];
+  for (const { blob, ts } of sources) {
     if (!blob) continue;
     MENTION_RE.lastIndex = 0;
     let m;
     while ((m = MENTION_RE.exec(blob))) {
       const p = m[1].replace(/^\.\//, ''), ext = m[2].toLowerCase();
-      if (!MENTION_EXTS.has(ext)) continue;
-      if (/^v?\d+(?:\.\d+)+$/i.test(p)) continue;
+      if (!MENTION_EXTS.has(ext) || /^v?\d+(?:\.\d+)+$/i.test(p)) continue;
       const before = blob.slice(Math.max(0, m.index - 16), m.index).toLowerCase();
       if (before.includes('://') || before.includes('www.') || before.includes('@')) continue;
-      const key = p.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push({ path: p, relPath: p, name: p.split(/[\\/]/).pop() || p, size: 0 });
-      }
+      addMatch(p, ts);
     }
+    API_FILE_RE.lastIndex = 0;
+    while ((m = API_FILE_RE.exec(blob))) addMatch(m[1], ts);
   }
-  return out.sort((a, b) => (isMarkdownPath(a.name) ? 0 : 1) - (isMarkdownPath(b.name) ? 0 : 1) || a.path.localeCompare(b.path)).slice(0, 24);
+  return [...byKey.values()].sort((a, b) => (b.ts - a.ts) || ((isMarkdownPath(a.name) ? 0 : 1) - (isMarkdownPath(b.name) ? 0 : 1)) || a.path.localeCompare(b.path)).slice(0, 32);
 }
 
 export function normalizeBrowserUrl(raw) {
@@ -217,7 +233,7 @@ export function sortProjectFiles(rawList = []) {
 }
 
 export function buildProjectFileTree(files = []) {
-  const sorted = sortProjectFiles(files);
+  const sorted = sortProjectFiles(files).filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
   const mkNode = (name, dirPath) => ({ name, path: dirPath, dirs: [], files: [], fileCount: 0, _dirMap: new Map() });
   const root = mkNode('', '');
   for (const f of sorted) {
@@ -235,13 +251,15 @@ export function buildProjectFileTree(files = []) {
   }
   const finalize = node => {
     delete node._dirMap;
+    for (const d of node.dirs) finalize(d);
+    while (node.name && node.files.length === 0 && node.dirs.length === 1) {
+      const only = node.dirs[0];
+      node.name = `${node.name}/${only.name}`; node.path = only.path; node.dirs = only.dirs; node.files = only.files;
+    }
     node.dirs.sort((a, b) => a.name.localeCompare(b.name));
-    node.files.sort((a, b) => {
-      const am = isMarkdownPath(a.name) ? 0 : 1, bm = isMarkdownPath(b.name) ? 0 : 1;
-      return am !== bm ? am - bm : a.name.localeCompare(b.name);
-    });
+    node.files.sort((a, b) => ((isMarkdownPath(a.name) ? 0 : 1) - (isMarkdownPath(b.name) ? 0 : 1)) || a.name.localeCompare(b.name));
     let count = node.files.length;
-    for (const d of node.dirs) count += finalize(d);
+    for (const d of node.dirs) count += d.fileCount;
     node.fileCount = count;
     return count;
   };
@@ -436,10 +454,18 @@ function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [
     const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw')));
     return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts">${findBtn}<button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
-  const sorted = sortProjectFiles(projectFiles);
+  const allSorted = sortProjectFiles(projectFiles);
+  const sorted = allSorted.filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
+  const extraScratch = allSorted.filter(f => isNonRepoArtifactPath(f.relPath || f.path));
+  const seenMent = new Set(), mergedMent = [];
+  for (const f of [...mentionedFiles, ...extraScratch]) {
+    const key = String(f?.path || f?.relPath || '').trim().replace(/^\/+/, '').toLowerCase();
+    if (!key || seenMent.has(key)) continue;
+    seenMent.add(key); mergedMent.push(f);
+  }
   const q = String(fileFilter || '').trim().toLowerCase();
   const filtered = q ? sorted.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : sorted;
-  const filteredMent = q ? mentionedFiles.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : mentionedFiles;
+  const filteredMent = q ? mergedMent.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : mergedMent;
   const mentHtml = filteredMent.length
     ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Mentioned in session</span><span class="v5-meta">${filteredMent.length}</span></div><div class="v5-rp-list">${filteredMent.map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.path)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-chev">${CHEV}</span></button>`).join('')}</div>`
     : '';
@@ -566,348 +592,256 @@ function renderBrowserPane({ browserState = {}, esc }) {
 }
 
 export function renderRightPanelHtml({
-  open = false, tab = 'subagents', fullscreen = false, subagents = [], openSubId = '', openSubTranscript = null,
+  open = false, tab = 'subagents', tabs = null, activeTabId = '', addMenuOpen = false, fullscreen = false,
+  subagents = [], openSubId = '', openSubTranscript = null, subTranscriptsById = null,
   fileState = {}, projectFiles = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null,
-  changesState = {}, browserState = {}, projectSlug = '', now = Date.now(), renderMd = null, esc,
+  changesState = {}, browserState = {}, browserStatesById = null, projectSlug = '', now = Date.now(), renderMd = null, esc,
 }) {
   if (!open) return '';
-  const activeTab = ['files', 'changes', 'subagents', 'browser'].includes(tab) ? tab : 'files';
-  const ownerWaitCount = subagents.filter(isSubOwnerWaiting).length;
-  const liveBrowser = Boolean(String(browserState?.url || '').trim());
-  const changedCount = Array.isArray(changesState?.files) ? changesState.files.length : 0;
-  const tabs = [
-    ['files', fileState?.path ? 'Files' : 'Files'],
-    ['changes', changedCount > 0 ? `Changes (${changedCount})` : 'Changes'],
-    ['subagents', ownerWaitCount > 0 ? `Subagents (${ownerWaitCount} waiting)` : (subagents.length ? `Subagents (${subagents.length})` : 'Subagents')],
-    ['browser', liveBrowser ? 'Browser' : 'Browser'],
-  ];
-  const tabsHtml = `<div class="v5-rp-tabs" role="tablist" aria-label="Inspector tabs">${tabs.map(([id, lbl]) => `<button type="button" class="v5-rp-tab${activeTab === id ? ' on' : ''}" data-v5-rptab="${id}" role="tab" aria-selected="${activeTab === id}">${id === 'browser' && liveBrowser ? '<span class="v5-dot good" aria-hidden="true"></span>' : ''}<span>${esc(lbl)}</span></button>`).join('')}</div>`;
+  const { html: tabsHtml, activeTab } = renderDynamicRpTabBarHtml({ tabs, activeTabId, fallbackTab: tab, addMenuOpen, subagents, changesState, browserState, browserStatesById, esc });
+  const kind = activeTab?.kind || tab || 'files';
   let body = '';
-  if (activeTab === 'subagents') body = renderSubagentsPane({ subagents, openSubId, openSubTranscript, now, esc });
-  else if (activeTab === 'files') body = renderFilesPane({ fileState, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
-  else if (activeTab === 'changes') body = renderChangesPane({ changesState, projectSlug, now, esc });
-  else body = renderBrowserPane({ browserState, esc });
+  if (kind === 'subagent') {
+    const sid = activeTab?.subId || openSubId;
+    const tr = subTranscriptsById?.get?.(sid) || openSubTranscript;
+    body = renderSubagentsPane({ subagents, openSubId: sid, openSubTranscript: tr, now, esc });
+  } else if (kind === 'subagents') {
+    const fallbackSid = Array.isArray(tabs) && tabs.some(t => t.kind === 'subagent') ? '' : openSubId;
+    body = renderSubagentsPane({ subagents, openSubId: fallbackSid, openSubTranscript, now, esc });
+  } else if (kind === 'file') {
+    body = renderFilesPane({ fileState, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+  } else if (kind === 'files') {
+    const fsArg = Array.isArray(tabs) ? {} : fileState;
+    body = renderFilesPane({ fileState: fsArg, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+  } else if (kind === 'changes') {
+    body = renderChangesPane({ changesState, projectSlug, now, esc });
+  } else {
+    body = renderBrowserPane({ browserState, esc });
+  }
   const fullBtn = `<button type="button" class="v5-qbtn v5-rp-x${fullscreen ? ' on' : ''}" data-v5-rpanel-full="1" aria-pressed="${Boolean(fullscreen)}" aria-label="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}" title="${fullscreen ? 'Exit full screen' : 'Expand panel to full screen'}">${fullscreen ? RP_IC.collapse : RP_IC.expand}</button>`;
   const panelCls = `v5-rpanel${fullscreen ? ' is-fullscreen v5-rp-full' : ''}`;
   return `<div class="v5-rp-scrim" data-v5-rpanel-close="backdrop"></div><aside id="v5-rpanel" class="${panelCls}" aria-label="Inspector panel"><div class="v5-rp-resizer" data-v5-rp-resizer="1" aria-hidden="true"></div><header class="v5-rp-head">${tabsHtml}<div class="v5-rp-hacts">${fullBtn}<button type="button" class="v5-qbtn v5-rp-x" data-v5-rpanel-close="btn" aria-label="Close panel" title="Close panel">${RP_IC.close}</button></div></header><div class="v5-rp-body">${body}</div></aside>`;
 }
 
 export function createRightPanelController({
-  api, getProjectSlug, getBaseDir, getSessionTasks, openLightbox, onElementPicked, onQuote, onOpenInteractive, onRender, onToast,
+  api, getProjectSlug, getScopeKey, getBaseDir, getSessionTasks, getSessionSubagents, openLightbox, onElementPicked, onQuote, onOpenInteractive, onActivateSubagent, onRender, onToast,
 }) {
-  let open = readStoredRpOpen(), tab = readStoredRpTab(), fullscreen = false, width = readStoredRpWidth();
+  const currentSlug = () => String(getProjectSlug?.() || '').trim();
+  const currentScope = () => String(getScopeKey?.() || currentSlug() || 'global').trim() || 'global';
+  let open = readStoredRpOpen(), fullscreen = false, width = readStoredRpWidth(), copyTimer = 0;
+  const tabStore = createDynamicTabsState(currentScope(), readStoredRpTab());
+  const activeTabKind = () => tabStore.getActiveTab()?.kind || 'subagents';
   const persistRpState = () => {
     try {
       globalThis.localStorage?.setItem?.(RP_OPEN_KEY, open ? '1' : '0');
-      globalThis.localStorage?.setItem?.(RP_TAB_KEY, tab);
+      const k = activeTabKind();
+      globalThis.localStorage?.setItem?.(RP_TAB_KEY, k === 'file' ? 'files' : (k === 'subagent' ? 'subagents' : k));
+      tabStore.persist();
     } catch {}
   };
-  let fileSeq = 0, copyTimer = 0;
-  let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '';
+  let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '';
   const filesCache = new Map(), dirStateBySlug = new Map();
-  const fileState = { path: '', project: '', loading: false, error: '', data: null, mode: 'rendered', copied: false };
-
   let lastChangesSlug = '';
   const changesState = { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false };
-
   let lastLinksSlug = '', linksLoading = false;
   const linksCache = new Map();
-  const browserState = {
-    url: '', draftUrl: '', pickMode: false,
-    history: [], historyIdx: -1, reloadSeq: 0,
-    links: { saved: [], discovered: [] }, linksLoading: false,
-    consoleErrors: [],
-  };
-
-  const currentSlug = () => String(getProjectSlug?.() || '').trim();
-  const sendPickMessage = enabled => {
-    try {
-      const frame = globalThis.document?.getElementById?.('v5-browser-frame');
-      frame?.contentWindow?.postMessage({ type: 'hive-browser-pick', enabled: Boolean(enabled) }, '*');
-    } catch {}
-  };
+  const activeFileState = () => { const t = tabStore.getActiveTab(); return t?.kind === 'file' ? tabStore.getFileState(t.id) : null; };
+  const activeBrowserState = () => { const t = tabStore.getActiveTab(); return t?.kind === 'browser' ? tabStore.getBrowserState(t.id) : null; };
+  const sendPickMessage = enabled => { try { globalThis.document?.getElementById?.('v5-browser-frame')?.contentWindow?.postMessage({ type: 'hive-browser-pick', enabled: Boolean(enabled) }, '*'); } catch {} };
 
   const loadProjectFiles = (force = false) => {
     const slug = currentSlug();
     if (!slug) { lastFilesSlug = ''; filesLoading = false; filesError = ''; return; }
     if (!force && filesCache.has(slug) && lastFilesSlug === slug) return;
-    lastFilesSlug = slug;
-    filesLoading = true; filesError = '';
-    onRender?.(true);
+    lastFilesSlug = slug; filesLoading = true; filesError = ''; onRender?.(true);
     api(`/api/projects/${encodeURIComponent(slug)}/files`).then(r => {
-      const list = Array.isArray(r) ? r : (Array.isArray(r?.files) ? r.files : []);
-      filesCache.set(slug, sortProjectFiles(list));
-      filesLoading = false; filesError = '';
-      onRender?.(true);
-    }).catch(e => {
-      filesLoading = false;
-      filesError = e?.message || 'Could not load project files.';
-      onRender?.(true);
-    });
+      filesCache.set(slug, sortProjectFiles(Array.isArray(r) ? r : (Array.isArray(r?.files) ? r.files : [])));
+      filesLoading = false; filesError = ''; onRender?.(true);
+    }).catch(e => { filesLoading = false; filesError = e?.message || 'Could not load project files.'; onRender?.(true); });
   };
-
   const loadChanges = (force = false) => {
     const slug = currentSlug();
     if (!slug) { lastChangesSlug = ''; Object.assign(changesState, { loading: false, error: '', files: [], isGit: false, branch: '', selectedFile: '', diff: '' }); return; }
     if (!force && lastChangesSlug === slug && (changesState.files.length || changesState.loading)) return;
-    lastChangesSlug = slug;
-    changesState.loading = true; changesState.error = '';
-    onRender?.(true);
+    lastChangesSlug = slug; changesState.loading = true; changesState.error = ''; onRender?.(true);
     api(`/api/projects/${encodeURIComponent(slug)}/changes`).then(r => {
       if (currentSlug() !== slug) return;
-      changesState.loading = false;
-      changesState.isGit = Boolean(r?.is_git);
-      changesState.branch = String(r?.branch || '');
-      changesState.files = Array.isArray(r?.files) ? r.files : [];
+      Object.assign(changesState, { loading: false, isGit: Boolean(r?.is_git), branch: String(r?.branch || ''), files: Array.isArray(r?.files) ? r.files : [] });
       onRender?.(true);
-    }).catch(() => {
-      if (currentSlug() !== slug) return;
-      changesState.loading = false;
-      changesState.error = 'Changes view unavailable right now.';
-      onRender?.(true);
-    });
+    }).catch(() => { if (currentSlug() === slug) { changesState.loading = false; changesState.error = 'Changes view unavailable right now.'; onRender?.(true); } });
   };
-
   const openChangeDiff = filePath => {
-    const slug = currentSlug();
-    if (!slug || !filePath) return;
-    changesState.selectedFile = filePath;
-    changesState.diff = '';
-    changesState.diffLoading = true;
-    onRender?.(true);
+    const slug = currentSlug(); if (!slug || !filePath) return;
+    Object.assign(changesState, { selectedFile: filePath, diff: '', diffLoading: true }); onRender?.(true);
     api(`/api/projects/${encodeURIComponent(slug)}/changes?file=${encodeURIComponent(filePath)}`).then(r => {
-      if (changesState.selectedFile !== filePath) return;
-      changesState.diffLoading = false;
-      changesState.diff = String(r?.diff || '');
-      onRender?.(true);
-    }).catch(() => {
-      if (changesState.selectedFile !== filePath) return;
-      changesState.diffLoading = false;
-      changesState.diff = '';
-      onRender?.(true);
-    });
+      if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = String(r?.diff || ''); onRender?.(true); }
+    }).catch(() => { if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = ''; onRender?.(true); } });
   };
-
-  const openFile = (rawPath, opts = {}) => {
-    const clean = String(rawPath || '').trim();
-    if (!clean) return;
-    const seq = ++fileSeq;
-    const project = String(opts?.project || currentSlug() || '').trim();
-    const baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
-    open = true; tab = 'files'; fileFindOpen = false; fileFindQuery = '';
-    persistRpState();
-    Object.assign(fileState, { path: clean, project, loading: true, error: '', data: null, mode: 'rendered', copied: false });
+  const fetchFileIntoTab = (tabId, rawPath, opts = {}) => {
+    const fs = tabStore.getFileState(tabId), clean = String(rawPath || '').trim();
+    const seq = ++fs.seq, project = String(opts?.project || currentSlug() || '').trim(), baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
+    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: 'rendered', copied: false, findOpen: false, findQuery: '' });
     onRender?.(true);
     const qs = new URLSearchParams({ path: clean });
     if (project) qs.set('project', project);
     if (baseDir) qs.set('base_dir', baseDir);
     api(`/api/file-preview?${qs.toString()}`).then(data => {
-      if (seq !== fileSeq) return;
-      fileState.loading = false;
-      fileState.data = data;
-      fileState.path = data?.path || clean;
+      if (seq !== fs.seq) return;
+      fs.loading = false; fs.data = data; fs.path = data?.path || clean;
+      if (data?.name) tabStore.updateTabMeta(tabId, { title: data.name, fullTitle: fs.path });
       onRender?.(true);
-    }).catch(err => {
-      if (seq !== fileSeq) return;
-      fileState.loading = false;
-      fileState.error = err?.message || 'File not found on Hive server or connected devices.';
-      onRender?.(true);
-    });
+    }).catch(err => { if (seq === fs.seq) { fs.loading = false; fs.error = err?.message || 'File not found on Hive server or connected devices.'; onRender?.(true); } });
   };
-
+  const openFile = (rawPath, opts = {}) => {
+    const clean = String(rawPath || '').trim(); if (!clean) return;
+    const t = tabStore.addTab({ kind: 'file', path: clean });
+    open = true; persistRpState();
+    fetchFileIntoTab(t.id, clean, opts);
+  };
+  const openSubagentTab = (subId, title = '') => {
+    const clean = String(subId || '').trim(); if (!clean) return;
+    tabStore.addTab({ kind: 'subagent', subId: clean, title: title || 'Subagent' });
+    open = true; persistRpState(); onRender?.(true);
+  };
   const loadBrowserLinks = (force = false) => {
-    const slug = currentSlug();
-    if (!slug) { browserState.links = { saved: [], discovered: [] }; browserState.linksLoading = false; lastLinksSlug = ''; return; }
-    if (!force && linksCache.has(slug) && lastLinksSlug === slug) {
-      browserState.links = linksCache.get(slug);
-      return;
-    }
-    lastLinksSlug = slug;
-    linksLoading = true; browserState.linksLoading = true;
-    onRender?.(true);
+    const slug = currentSlug(), bs = activeBrowserState();
+    if (!slug) { if (bs) { bs.links = { saved: [], discovered: [] }; bs.linksLoading = false; } lastLinksSlug = ''; return; }
+    if (!force && linksCache.has(slug) && lastLinksSlug === slug) { if (bs) bs.links = linksCache.get(slug); return; }
+    lastLinksSlug = slug; linksLoading = true; if (bs) bs.linksLoading = true; onRender?.(true);
     api(`/api/projects/${encodeURIComponent(slug)}/links`).then(r => {
-      const norm = normalizeProjectLinks(r);
-      linksCache.set(slug, norm);
-      if (currentSlug() === slug) browserState.links = norm;
-      linksLoading = false; browserState.linksLoading = false;
+      const norm = normalizeProjectLinks(r); linksCache.set(slug, norm); linksLoading = false;
+      const curBs = activeBrowserState(); if (currentSlug() === slug && curBs) { curBs.links = norm; curBs.linksLoading = false; }
       onRender?.(true);
-    }).catch(() => {
-      linksLoading = false; browserState.linksLoading = false;
-      onRender?.(true);
-    });
+    }).catch(() => { linksLoading = false; const curBs = activeBrowserState(); if (curBs) curBs.linksLoading = false; onRender?.(true); });
   };
-
   const navigateBrowser = (rawUrl, { pushHistory = true } = {}) => {
-    const u = normalizeBrowserUrl(rawUrl);
-    if (!u) return;
-    browserState.url = u;
-    browserState.draftUrl = u;
-    browserState.pickMode = false;
-    browserState.consoleErrors = [];
-    if (pushHistory) {
-      const trimmed = browserState.history.slice(0, browserState.historyIdx + 1);
-      if (trimmed.at(-1) !== u) { trimmed.push(u); browserState.history = trimmed; browserState.historyIdx = trimmed.length - 1; }
-    }
+    const u = normalizeBrowserUrl(rawUrl); if (!u) return;
+    if (tabStore.getActiveTab()?.kind !== 'browser') tabStore.addTab({ kind: 'browser', url: u });
+    const t = tabStore.getActiveTab(), bs = tabStore.getBrowserState(t.id);
+    Object.assign(bs, { url: u, draftUrl: u, pickMode: false, consoleErrors: [] });
+    if (pushHistory) { const tr = bs.history.slice(0, bs.historyIdx + 1); if (tr.at(-1) !== u) { tr.push(u); bs.history = tr; bs.historyIdx = tr.length - 1; } }
+    tabStore.updateTabMeta(t.id, { url: u });
     onRender?.(true);
   };
-
+  const activateLazyForCurrent = () => {
+    const t = tabStore.getActiveTab();
+    if (!open || !t) return;
+    if (t.kind === 'files') loadProjectFiles(false);
+    else if (t.kind === 'file') { const fs = tabStore.getFileState(t.id); if (fs.path && !fs.data && !fs.loading && !fs.error) fetchFileIntoTab(t.id, fs.path); }
+    else if (t.kind === 'changes') loadChanges(false);
+    else if (t.kind === 'browser') loadBrowserLinks(false);
+    else if (t.kind === 'subagent' && t.subId) onActivateSubagent?.(t.subId);
+  };
   const setOpen = (nextOpen, nextTab = '') => {
     open = Boolean(nextOpen);
-    if (!open) fullscreen = false;
-    if (nextTab && RP_TABS.includes(nextTab)) tab = nextTab;
-    persistRpState();
-    if (open) {
-      if (tab === 'files' && !fileState.path) loadProjectFiles(false);
-      if (tab === 'changes') loadChanges(false);
-      if (tab === 'browser') loadBrowserLinks(false);
-    } else if (browserState.pickMode) {
-      browserState.pickMode = false;
-      sendPickMessage(false);
+    if (!open) { fullscreen = false; tabStore.setAddMenuOpen(false); }
+    if (nextTab) {
+      if (RP_TABS.includes(nextTab)) tabStore.addTab({ kind: nextTab });
+      else tabStore.activateTab(nextTab);
     }
+    persistRpState();
+    if (open) activateLazyForCurrent();
+    else { const bs = activeBrowserState(); if (bs?.pickMode) { bs.pickMode = false; sendPickMessage(false); } }
     onRender?.(true);
   };
-
-  const setFullscreen = next => {
-    const val = Boolean(next);
-    if (val && !open) return;
-    if (fullscreen !== val) { fullscreen = val; onRender?.(true); }
-  };
-
+  const addTab = spec => { const t = tabStore.addTab(spec); if (t) { open = true; persistRpState(); activateLazyForCurrent(); onRender?.(true); } return t; };
+  const closeTab = tabId => { const ok = tabStore.closeTab(tabId); if (ok) { persistRpState(); activateLazyForCurrent(); onRender?.(true); } return ok; };
+  const setFullscreen = next => { const v = Boolean(next); if (v && !open) return; if (fullscreen !== v) { fullscreen = v; onRender?.(true); } };
   const startResize = e => {
     if (!open || fullscreen || typeof window === 'undefined') return;
     e.preventDefault?.();
     const startX = Number(e.clientX || 0), startW = width;
-    const onMove = mv => {
-      const next = clampRpWidth(startW + (startX - Number(mv.clientX || 0)));
-      if (next === width) return;
-      width = next;
-      const shell = globalThis.document?.querySelector?.('.v5-shell');
-      if (shell?.style) shell.style.setProperty('--v5-rp-w', `${width}px`);
-    };
-    const onUp = () => {
-      window.removeEventListener?.('pointermove', onMove);
-      window.removeEventListener?.('pointerup', onUp);
-      try { globalThis.localStorage?.setItem?.(RP_W_KEY, String(width)); } catch {}
-    };
-    window.addEventListener?.('pointermove', onMove);
-    window.addEventListener?.('pointerup', onUp);
+    const onMove = mv => { const n = clampRpWidth(startW + (startX - Number(mv.clientX || 0))); if (n === width) return; width = n; globalThis.document?.querySelector?.('.v5-shell')?.style?.setProperty?.('--v5-rp-w', `${width}px`); };
+    const onUp = () => { window.removeEventListener?.('pointermove', onMove); window.removeEventListener?.('pointerup', onUp); try { globalThis.localStorage?.setItem?.(RP_W_KEY, String(width)); } catch {} };
+    window.addEventListener?.('pointermove', onMove); window.addEventListener?.('pointerup', onUp);
   };
-
-  const recordConsoleError = msg => {
-    const clean = String(msg || '').trim().slice(0, 240);
-    if (!clean || browserState.consoleErrors.at(-1) === clean) return;
-    browserState.consoleErrors = [...browserState.consoleErrors.slice(-29), clean];
-    onRender?.(true);
-  };
-
+  const recordConsoleError = msg => { const bs = activeBrowserState(), c = String(msg || '').trim().slice(0, 240); if (!bs || !c || bs.consoleErrors.at(-1) === c) return; bs.consoleErrors = [...bs.consoleErrors.slice(-29), c]; onRender?.(true); };
   const handleMessage = e => {
-    const d = e?.data;
-    if (!d || typeof d !== 'object') return;
-    if (d.type === 'hive-console-error' || d.type === 'hive-browser-error') {
-      recordConsoleError(d.message || d.error || '');
-      return;
-    }
+    const d = e?.data; if (!d || typeof d !== 'object') return;
+    if (d.type === 'hive-console-error' || d.type === 'hive-browser-error') return recordConsoleError(d.message || d.error || '');
     if (d.type === 'hive-element-picked') {
-      const el = d.element && typeof d.element === 'object' ? d.element : d;
-      const chip = formatPickedElementChip(el);
-      const picked = {
-        chip,
-        selector: String(el.selector || '').trim(),
-        tag: String(el.tag || el.tagName || '').trim().toLowerCase(),
-        url: String(el.url || browserState.url || '').trim(),
-        text: String(el.text || el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 180),
-      };
-      browserState.pickMode = false;
-      sendPickMessage(false);
-      onElementPicked?.(picked);
-      onRender?.(true);
+      const el = d.element && typeof d.element === 'object' ? d.element : d, bs = activeBrowserState();
+      const picked = { chip: formatPickedElementChip(el), selector: String(el.selector || '').trim(), tag: String(el.tag || el.tagName || '').trim().toLowerCase(), url: String(el.url || bs?.url || '').trim(), text: String(el.text || el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 180) };
+      if (bs) { bs.pickMode = false; sendPickMessage(false); }
+      onElementPicked?.(picked); onRender?.(true);
     }
   };
-
+  const handleAuxClick = e => {
+    if (e?.button !== 1) return false;
+    const wrap = e.target?.closest?.('[data-v5-rp-tab-wrap]');
+    const tid = wrap?.dataset?.v5RpTabWrap || '';
+    if (!tid) return false;
+    e.preventDefault?.();
+    return closeTab(tid);
+  };
   const handleClick = async e => {
-    const b = e.target?.closest?.('[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
-    if (!b) return false;
+    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-rp-add-act],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
+    if (!b) { if (tabStore.isAddMenuOpen()) { tabStore.setAddMenuOpen(false); onRender?.(true); } return false; }
     const d = b.dataset;
-    if (d.v5RpanelToggle) { setOpen(!open); return true; }
+    if (d.v5RpToggle || d.v5RpanelToggle) { setOpen(!open); return true; }
     if (d.v5RpanelFull) { setFullscreen(!fullscreen); return true; }
-    if (d.v5RpanelClose) {
-      if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true;
-      setOpen(false); return true;
+    if (d.v5RpanelClose) { if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true; setOpen(false); return true; }
+    if (d.v5RpAdd) { tabStore.setAddMenuOpen(!tabStore.isAddMenuOpen()); onRender?.(true); return true; }
+    if (d.v5RpAddAct) {
+      const act = d.v5RpAddAct;
+      if (act === 'open-file') { addTab({ kind: 'files' }); setTimeout(() => globalThis.document?.getElementById?.('v5-files-q')?.focus?.(), 0); }
+      else if (act === 'new-browser') addTab({ kind: 'browser', forceNew: true });
+      else if (act === 'inspect-subagent') addTab({ kind: 'subagents' });
+      else if (act === 'changes') addTab({ kind: 'changes' });
+      return true;
     }
+    if (d.v5RpCloseTab) { e.stopPropagation?.(); closeTab(d.v5RpCloseTab); return true; }
+    if (d.v5RpTabId) { open = true; tabStore.activateTab(d.v5RpTabId); persistRpState(); activateLazyForCurrent(); onRender?.(true); return true; }
     if (d.v5Rptab) { setOpen(true, d.v5Rptab); return true; }
     if (d.v5DirToggle !== undefined) {
       const slug = currentSlug(), dirPath = d.v5DirToggle;
       if (!dirStateBySlug.has(slug)) dirStateBySlug.set(slug, new Map());
       const dm = dirStateBySlug.get(slug), total = (filesCache.get(slug) || []).length;
-      const cur = dm.has(dirPath) ? dm.get(dirPath) : (total <= 12);
-      dm.set(dirPath, !cur);
-      onRender?.(true);
-      return true;
+      dm.set(dirPath, !(dm.has(dirPath) ? dm.get(dirPath) : (total <= 12))); onRender?.(true); return true;
     }
-    if (d.v5FileBrowse) { fileState.path = ''; fileState.data = null; fileState.error = ''; fileFindOpen = false; fileFindQuery = ''; loadProjectFiles(false); onRender?.(true); return true; }
-    if (d.v5FileMode) { fileState.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
-    if (d.v5FileFindToggle) { fileFindOpen = !fileFindOpen; if (!fileFindOpen) fileFindQuery = ''; onRender?.(true); return true; }
+    if (d.v5FileBrowse) { addTab({ kind: 'files' }); loadProjectFiles(false); return true; }
+    if (d.v5FileMode) { const fs = activeFileState(); if (fs) fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
+    if (d.v5FileFindToggle) { const fs = activeFileState(); if (fs) { fs.findOpen = !fs.findOpen; if (!fs.findOpen) fs.findQuery = ''; } onRender?.(true); return true; }
     if (d.v5FileCopy) {
-      const val = fileState.data?.path || fileState.path;
+      const fs = activeFileState(), val = fs?.data?.path || fs?.path || '';
       if (val) globalThis.navigator?.clipboard?.writeText?.(val)?.catch?.(() => {});
-      fileState.copied = true; onRender?.(true);
-      clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => { fileState.copied = false; onRender?.(true); }, 1400);
+      if (fs) { fs.copied = true; onRender?.(true); clearTimeout(copyTimer); copyTimer = setTimeout(() => { fs.copied = false; onRender?.(true); }, 1400); }
       return true;
     }
-    if (d.v5FileLightbox && fileState.data?.raw_url) { openLightbox?.(fileState.data.raw_url, fileState.data.name || 'Image'); return true; }
+    if (d.v5FileLightbox) { const fs = activeFileState(); if (fs?.data?.raw_url) openLightbox?.(fs.data.raw_url, fs.data.name || 'Image'); return true; }
     if (d.v5OpenFile) { onOpenInteractive?.(); openFile(d.v5OpenFile); return true; }
     if (d.v5FilesRefresh) { loadProjectFiles(true); return true; }
     if (d.v5ChangesRefresh) { loadChanges(true); return true; }
     if (d.v5ChangesBack) { changesState.selectedFile = ''; changesState.diff = ''; onRender?.(true); return true; }
-    if (d.v5ChangeFile) {
-      if (d.v5ChangeGit === '1') openChangeDiff(d.v5ChangeFile);
-      else openFile(d.v5ChangeFile);
-      return true;
-    }
+    if (d.v5ChangeFile) { if (d.v5ChangeGit === '1') openChangeDiff(d.v5ChangeFile); else openFile(d.v5ChangeFile); return true; }
     if (d.v5QuotePath) {
       const ln = Number(d.v5QuoteLine || 0), txt = String(d.v5QuoteText || '').trim();
       const snippet = ln > 0 ? `> \`${d.v5QuotePath}:${ln}\`${txt ? ` ${txt}` : ''}` : `> \`${d.v5QuotePath}\``;
       if (!onQuote?.(snippet)) globalThis.navigator?.clipboard?.writeText?.(snippet)?.catch?.(() => {});
       return true;
     }
-    if (d.v5SendConsoleErrors) {
-      const errs = browserState.consoleErrors;
-      if (!errs.length) return true;
-      const src = browserState.url || 'browser preview';
-      const snippet = `> Console errors from \`${src}\`\n${errs.slice(0, 12).map(x => `- ${x}`).join('\n')}`;
-      browserState.consoleErrors = [];
+    const bs = activeBrowserState();
+    if (d.v5SendConsoleErrors && bs) {
+      const errs = bs.consoleErrors; if (!errs.length) return true;
+      const snippet = `> Console errors from \`${bs.url || 'browser preview'}\`\n${errs.slice(0, 12).map(x => `- ${x}`).join('\n')}`;
+      bs.consoleErrors = [];
       if (!onQuote?.(snippet)) globalThis.navigator?.clipboard?.writeText?.(snippet)?.catch?.(() => {});
-      onRender?.(true);
-      return true;
+      onRender?.(true); return true;
     }
-    if (d.v5BrowserBack && browserState.historyIdx > 0) { browserState.historyIdx -= 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
-    if (d.v5BrowserFwd && browserState.historyIdx < browserState.history.length - 1) { browserState.historyIdx += 1; navigateBrowser(browserState.history[browserState.historyIdx], { pushHistory: false }); return true; }
-    if (d.v5BrowserReload && browserState.url) {
-      browserState.consoleErrors = [];
-      browserState.reloadSeq += 1;
-      onRender?.(true);
-      return true;
-    }
-    if (d.v5BrowserPick && browserState.url) {
-      browserState.pickMode = !browserState.pickMode;
-      sendPickMessage(browserState.pickMode);
-      onRender?.(true);
-      return true;
-    }
+    if (d.v5BrowserBack && bs && bs.historyIdx > 0) { bs.historyIdx -= 1; navigateBrowser(bs.history[bs.historyIdx], { pushHistory: false }); return true; }
+    if (d.v5BrowserFwd && bs && bs.historyIdx < bs.history.length - 1) { bs.historyIdx += 1; navigateBrowser(bs.history[bs.historyIdx], { pushHistory: false }); return true; }
+    if (d.v5BrowserReload && bs?.url) { bs.consoleErrors = []; bs.reloadSeq += 1; onRender?.(true); return true; }
+    if (d.v5BrowserPick && bs?.url) { bs.pickMode = !bs.pickMode; sendPickMessage(bs.pickMode); onRender?.(true); return true; }
     if (d.v5BrowserOpenUrl) { onOpenInteractive?.(); setOpen(true, 'browser'); navigateBrowser(d.v5BrowserOpenUrl); return true; }
     if (d.v5BrowserSave || d.v5BrowserPinLink) {
-      const slug = currentSlug(), targetUrl = d.v5BrowserPinLink || browserState.url;
+      const slug = currentSlug(), targetUrl = d.v5BrowserPinLink || bs?.url;
       if (!slug || !targetUrl) return true;
-      try {
-        await api(`/api/projects/${encodeURIComponent(slug)}/links`, { url: targetUrl, title: d.v5BrowserPinTitle || '' }, 'POST');
-        loadBrowserLinks(true);
-      } catch (err) { onToast?.({ title: 'Could not save link', detail: err?.message || 'Request failed' }); }
+      try { await api(`/api/projects/${encodeURIComponent(slug)}/links`, { url: targetUrl, title: d.v5BrowserPinTitle || '' }, 'POST'); loadBrowserLinks(true); }
+      catch (err) { onToast?.({ title: 'Could not save link', detail: err?.message || 'Request failed' }); }
       return true;
     }
     if (d.v5BrowserRmLink) {
-      const slug = currentSlug(), lid = String(d.v5BrowserRmId || '').trim();
-      if (!slug) return true;
+      const slug = currentSlug(), lid = String(d.v5BrowserRmId || '').trim(); if (!slug) return true;
       try {
         if (lid) await api(`/api/projects/${encodeURIComponent(slug)}/links/${encodeURIComponent(lid)}`, undefined, 'DELETE');
         else await api(`/api/projects/${encodeURIComponent(slug)}/links`, { url: d.v5BrowserRmLink }, 'DELETE');
@@ -917,92 +851,62 @@ export function createRightPanelController({
     }
     return false;
   };
-
   const handleInput = e => {
     if (e.target?.id === 'v5-files-q') { fileFilter = e.target.value; onRender?.(true); return true; }
-    if (e.target?.id === 'v5-file-find-inp') { fileFindQuery = e.target.value; onRender?.(true); return true; }
-    if (e.target?.id === 'v5-browser-url') { browserState.draftUrl = e.target.value; return true; }
+    if (e.target?.id === 'v5-file-find-inp') { const fs = activeFileState(); if (fs) fs.findQuery = e.target.value; onRender?.(true); return true; }
+    if (e.target?.id === 'v5-browser-url') { const bs = activeBrowserState(); if (bs) bs.draftUrl = e.target.value; return true; }
     return false;
   };
-
   const handleSubmit = e => {
-    if (e.target?.id === 'v5-browser-form') {
-      e.preventDefault();
-      const inp = e.target.querySelector?.('#v5-browser-url');
-      navigateBrowser(inp?.value || browserState.draftUrl);
-      return true;
-    }
+    if (e.target?.id === 'v5-browser-form') { e.preventDefault(); navigateBrowser(e.target.querySelector?.('#v5-browser-url')?.value || activeBrowserState()?.draftUrl); return true; }
     return false;
   };
-
-  const syncProject = slug => {
+  const syncProject = (slug, scope = '') => {
     const s = String(slug || '').trim();
-    if (!open || !s) return;
-    if (tab === 'files' && !fileState.path && lastFilesSlug !== s) loadProjectFiles(false);
-    if (tab === 'changes' && lastChangesSlug !== s) { changesState.selectedFile = ''; changesState.diff = ''; loadChanges(true); }
-    if (tab === 'browser' && lastLinksSlug !== s) loadBrowserLinks(false);
+    const changed = tabStore.switchScope(scope || s || 'global');
+    if (changed) { fileFilter = ''; filesError = ''; }
+    if (s && lastChangesSlug !== s) { changesState.selectedFile = ''; changesState.diff = ''; loadChanges(true); }
+    if (!open || !s) { if (changed) onRender?.(true); return; }
+    activateLazyForCurrent();
+    if (changed) onRender?.(true);
   };
 
   return {
-    isOpen: () => open,
-    isFullscreen: () => fullscreen,
-    getTab: () => tab,
-    getWidth: () => width,
-    setOpen,
-    setFullscreen,
-    startResize,
-    openFile,
-    navigateBrowser,
-    syncProject,
-    handleClick,
-    handleInput,
-    handleSubmit,
-    handleMessage,
+    isOpen: () => open, isFullscreen: () => fullscreen, getTab: () => activeTabKind(), getActiveTabId: () => tabStore.getActiveTabId(),
+    getTabs: () => tabStore.getTabs(), getWidth: () => width, setOpen, setFullscreen, startResize,
+    addTab, closeTab, openFile, openSubagentTab, navigateBrowser, syncProject,
+    handleClick, handleAuxClick, handleInput, handleSubmit, handleMessage,
     getRenderProps: () => {
-      const slug = currentSlug();
+      const slug = currentSlug(), curFs = activeFileState() || {}, curBs = activeBrowserState() || { url: '', draftUrl: '', pickMode: false, history: [], historyIdx: -1, reloadSeq: 0, links: { saved: [], discovered: [] }, linksLoading: false, consoleErrors: [] };
+      const browserStatesById = new Map();
+      for (const t of tabStore.getTabs()) if (t.kind === 'browser') browserStatesById.set(t.id, tabStore.getBrowserState(t.id));
       return {
-        open,
-        tab,
-        fullscreen,
-        width,
-        fileState: { ...fileState },
-        projectFiles: filesCache.get(slug) || [],
-        mentionedFiles: extractSessionMentionedFiles(getSessionTasks?.() || []),
-        filesLoading,
-        filesError,
-        fileFilter,
-        fileFindOpen,
-        fileFindQuery,
-        expandedDirs: dirStateBySlug.get(slug) || new Map(),
-        changesState: { ...changesState },
-        browserState: { ...browserState, links: linksCache.get(slug) || browserState.links },
-        projectSlug: slug,
+        open, tab: activeTabKind(), tabs: tabStore.getTabs(), activeTabId: tabStore.getActiveTabId(), addMenuOpen: tabStore.isAddMenuOpen(),
+        fullscreen, width, fileState: { ...curFs }, projectFiles: filesCache.get(slug) || [], mentionedFiles: extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
+        filesLoading, filesError, fileFilter, fileFindOpen: Boolean(curFs.findOpen), fileFindQuery: String(curFs.findQuery || ''),
+        expandedDirs: dirStateBySlug.get(slug) || new Map(), changesState: { ...changesState },
+        browserState: { ...curBs, links: linksCache.get(slug) || curBs.links, linksLoading }, browserStatesById, projectSlug: slug,
       };
     },
   };
 }
 
 const CHEV_DOWN = ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8);
-const READ_CHK = ico('<polyline points="20 6 9 17 4 12"/>', 12, 2.2);
-const UNREAD_DOT = ico('<circle cx="12" cy="12" r="5"/>', 12, 2.1);
 const BACK_ARROW = ico('<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>', 14, 1.8);
 const IC = {
   home: ico('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/>'),
-  addons: ico('<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'),
+  addons: ico('<path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>'),
   knowledge: ico('<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>'),
   panel: ico('<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>', 14, 1.7),
   gear: ico('<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/>'),
   send: ico('<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>', 14, 1.9),
-  cloud: ico('<path d="M17.5 19H7a4.5 4.5 0 0 1-.4-8.98A5.5 5.5 0 0 1 17.2 8.2 3.8 3.8 0 0 1 17.5 19z"/>', 13, 1.7),
-  device: ico('<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>', 13, 1.7),
 };
-const runtimeBadgeHtml = (rt, esc) => !rt?.label ? '' : `<span class="v5-rt-badge ${rt.tone}" data-v5-runtime="${esc(rt.location || 'unknown')}">${rt.tone !== 'neutral' ? '<span class="v5-rt-dot" aria-hidden="true"></span>' : ''}${rt.icon === 'cloud' ? IC.cloud : IC.device}<span>${esc(rt.label)}</span></span>`;
 const fmtDay = now => { try { return new Date(now || Date.now()).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }); } catch { return 'Today'; } };
-const agoS = (now, at) => !at ? '' : (() => { const m = Math.max(0, (now - at) / 60000); return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : `${m / 1440 | 0}d`; })();
 const v5Tabs = (items, cur, attr, esc) => `<div class="v5-tabs" role="tablist">${items.map(([id, lbl]) => `<button type="button" class="v5-tbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}">${esc(lbl)}</button>`).join('')}</div>`;
 const v5FilterTabs = (items, cur, attr, esc, unreadDone = 0) => `<div class="v5-filter-tabs" role="tablist">${items.map(([id, lbl], i) => {
+  const m = String(lbl).match(/^(.*?)\s+(\d+)$/), name = m ? m[1] : String(lbl), cnt = m ? m[2] : '';
   const dotHtml = id === 'done' && unreadDone > 0 ? `<span class="v5-fbtn-unread" aria-label="${unreadDone} unread"><span class="v5-dot good" aria-hidden="true"></span><span>${unreadDone}</span></span>` : '';
-  return `<button type="button" class="v5-fbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}" title="${esc(`${String(lbl).replace(/\s*\(\d+\)$/, '')} (⌘${i + 1} or Alt+${i + 1})`)}"><span>${esc(lbl)}</span>${dotHtml}</button>`;
+  return `<button type="button" class="v5-fbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}" title="${esc(`${name} (⌘${i + 1} or Alt+${i + 1})`)}"><span>${esc(name)}</span>${cnt !== '' ? `<span class="v5-fbtn-cnt">${esc(cnt)}</span>` : ''}${dotHtml}</button>`;
 }).join('')}</div>`;
 const v5Row = (title, right, attrs, esc, cls = 'v5-srow', lead = '', tip = '') => `<button type="button" class="${cls}" ${attrs} title="${esc(tip || title)}">${lead}<span class="v5-trunc">${esc(cleanLabel(title))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${right}<span class="v5-chev">${CHEV}</span></span></button>`;
 
@@ -1010,7 +914,7 @@ export function renderCalmRailShellHtml({
   state, ui, projects, views, market,
   folderProjects = null, standaloneSessions = null, rightPanel = null, renderMd = null,
   taskOutcomeHtml = '', settingsBodyHtml = '', approvalBannerHtml = '',
-  agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null,
+  agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null, subTranscriptsById = null,
   sessFollowUps = [], sessQuotes = [], sessElements = [], sessAttachments = [], sessDraft = '',
   taskErrorRecoveryHtml = '', orchestratorLogsHtml = '',
   overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '', taskOutcomeText = '', overlayOutcomeText = '',
@@ -1023,114 +927,73 @@ export function renderCalmRailShellHtml({
   const workT = tasks.filter(t => t && t.status === 'working' && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
   const fProjects = folderProjects ?? deriveFolderProjects(state), sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
   const railTab = ui.railTab === 'sessions' ? 'sessions' : 'projects';
-  const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && (now - Number(n?.seen || 0)) < 90000));
+  const nodeOn = n => (n?.online !== undefined ? Boolean(n.online) : (now - Number(n?.seen || 0)) < 90000);
+  const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && nodeOn(n)));
   const allAgents = deriveProjectAgents(tasks, regProjs);
   const waitCnt = waitT.length + aps.length + allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
-  const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs);
-  const hasOverlay = Number(ui.overlayTaskId || 0) > 0;
+  const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs), hasOverlay = Number(ui.overlayTaskId || 0) > 0;
   let leadInfo = null;
   const resolvedAgent = ui.route === 'agent'
-    ? (allAgents.find(a => a.key === ui.agentKey)
-      || (ui.agentRepId ? allAgents.find(a => a.tasks.some(x => +x.id === +ui.agentRepId)) : null)
-      || (isNamedProject(reqProjSlug) ? (leadInfo = deriveProjectLead(reqProjSlug, state, agentSubagents), leadInfo.leadAgent) : null))
+    ? (allAgents.find(a => a.key === ui.agentKey) || (ui.agentRepId ? allAgents.find(a => a.tasks.some(x => +x.id === +ui.agentRepId)) : null) || (isNamedProject(reqProjSlug) ? (leadInfo = deriveProjectLead(reqProjSlug, state, agentSubagents), leadInfo.leadAgent) : null))
     : (ui.route === 'task' && ui.taskId ? (() => { const curT = tasks.find(x => +x.id === +ui.taskId); return curT ? allAgents.find(a => a.key === sessionGroupKey(curT)) || null : null; })() : null);
-  const activeProjSlug = resolvedAgent ? resolvedAgent.projectSlug : reqProjSlug;
-  const activeAgentKey = resolvedAgent?.key || ui.agentKey || '';
-  const locIconHtml = rt => `<span class="v5-rail-loc" data-v5-loc="${rt.isCloud ? 'cloud' : 'local'}" title="${esc(rt.location || (rt.isCloud ? 'Cloud' : 'Local'))}">${rt.icon === 'cloud' ? IC.cloud : IC.device}</span>`;
+  const activeProjSlug = resolvedAgent ? resolvedAgent.projectSlug : reqProjSlug, activeAgentKey = resolvedAgent?.key || ui.agentKey || '';
+
   const pBtn = p => {
-    const actCnt = Number(p.working || 0), waitCntP = Number(p.waiting || 0), unreadDone = Number(p.unreadDone || 0);
-    const sm = sidebarRowMeta({ waiting: waitCntP, unreadDone });
+    const actCnt = Number(p.working || 0), sm = sidebarRowMeta({ waiting: Number(p.waiting || 0), unreadDone: Number(p.unreadDone || 0) });
     const pLead = isNamedProject(p.slug) ? deriveProjectLead(p.slug, state).leadAgent : null;
-    const pRep = isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep;
-    const pTasks = isNamedProject(p.slug) ? (pLead ? pLead.tasks.filter(t => t.assignee !== 'owner') : []) : (p.tasks || []).filter(t => t.assignee !== 'owner');
-    const pRt = sessionRuntimeStatus(pRep, pTasks, { vmConnected, defaultNodes: p.defaultNodes });
-    const tipParts = [unreadDone > 0 ? `${unreadDone} unread` : '', actCnt > 0 ? `${actCnt} running` : ''].filter(Boolean);
-    const tip = tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label;
-    return `<button type="button" class="v5-rbtn${(ui.route === 'project' || ui.route === 'agent' || ui.route === 'task') && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tip)}"><span class="v5-dot${sm.dotCls}"></span>${locIconHtml(pRt)}<span class="v5-trunc">${esc(p.label)}</span>${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    const pRt = sessionRuntimeStatus(isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep, (isNamedProject(p.slug) ? (pLead?.tasks || []) : (p.tasks || [])).filter(t => t.assignee !== 'owner'), { vmConnected, defaultNodes: p.defaultNodes });
+    const tipParts = [pRt.location || '', p.unreadDone > 0 ? `${p.unreadDone} unread` : '', actCnt > 0 ? `${actCnt} running` : ''].filter(Boolean);
+    return `<button type="button" class="v5-rbtn${['project', 'agent', 'task'].includes(ui.route) && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(p.label)}</span>${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
   const sBtn = s => {
-    const sm = sidebarRowMeta({ waiting: s.waiting, unreadDone: s.unreadDone, hasError: s.hasError });
-    const sRt = sessionRuntimeStatus(s.rep, s.tasks, { vmConnected });
-    const tipParts = [s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.working > 0 ? `${s.working} running` : ''].filter(Boolean);
-    const tip = tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title;
-    const isOn = (ui.route === 'agent' || ui.route === 'task') && activeAgentKey === s.key;
-    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tip)}"><span class="v5-dot${sm.dotCls}"></span>${locIconHtml(sRt)}<span class="v5-trunc">${esc(s.title)}</span>${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    const sm = sidebarRowMeta({ waiting: s.waiting, unreadDone: s.unreadDone, hasError: s.hasError }), sRt = sessionRuntimeStatus(s.rep, s.tasks, { vmConnected });
+    const tipParts = [sRt.location || '', s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.working > 0 ? `${s.working} running` : ''].filter(Boolean);
+    const isOn = ['agent', 'task'].includes(ui.route) && activeAgentKey === s.key;
+    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(s.title)}</span>${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
-  const primP = fProjects.slice(0, 6), quietP = fProjects.slice(6);
-  const primS = sSessions.slice(0, 10), quietS = sSessions.slice(10);
-  const railListHtml = railTab === 'projects'
-    ? (fProjects.length
-      ? `${primP.map(pBtn).join('')}${quietP.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide quieter projects' : `Show ${quietP.length} more`}</span></button>${ui.showQuiet ? quietP.map(pBtn).join('') : ''}` : ''}`
-      : '<div class="v5-rgrp-hd">No folder projects yet</div>')
-    : (sSessions.length
-      ? `${primS.map(sBtn).join('')}${quietS.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide older sessions' : `Show ${quietS.length} more`}</span></button>${ui.showQuiet ? quietS.map(sBtn).join('') : ''}` : ''}`
-      : '<div class="v5-rgrp-hd">No standalone sessions yet</div>');
-  const railSegHtml = `<div class="v5-tabs v5-rail-seg" role="tablist" aria-label="Sidebar list"><button type="button" class="v5-tbtn${railTab === 'projects' ? ' on' : ''}" data-v5-railtab="projects">Projects (${fProjects.length})</button><button type="button" class="v5-tbtn${railTab === 'sessions' ? ' on' : ''}" data-v5-railtab="sessions">Sessions (${sSessions.length})</button></div>`;
-  const rail = `<aside id="v5-rail" class="v5-rail" aria-label="Workspace navigation"><div class="v5-flex-sb" style="padding:2px 6px"><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" data-v5-cmd="1" title="Search Hive">⌘K</button></div><nav class="v5-col" aria-label="Primary views"><button type="button" class="v5-rbtn${ui.route === 'home' ? ' on' : ''}" data-v5-route="home">${IC.home}<span>Home</span>${waitCnt ? `<span class="v5-meta">${waitCnt}</span>` : ''}</button><button type="button" class="v5-rbtn${ui.route === 'addons' ? ' on' : ''}" data-v5-route="addons">${IC.addons}<span>Add-ons</span>${apps.length ? `<span class="v5-meta">${apps.length}</span>` : ''}</button></nav><div class="v5-rail-groups">${railSegHtml}<div class="v5-col">${railListHtml}</div></div><div class="v5-foot v5-col"><button type="button" class="v5-rbtn${ui.route === 'view' ? ' on' : ''}" data-v5-route="view">${IC.knowledge}<span>Knowledge</span></button>${alwaysOn.length ? `<button type="button" class="v5-rbtn${ui.route === 'alwayson' || ui.route === 'alwayson_agent' ? ' on' : ''}" data-v5-route="alwayson"><span class="v5-dot"></span><span>Always-On</span><span class="v5-meta">${alwaysOn.filter(a => a.status !== 'paused').length} watching</span></button>` : ''}<button type="button" class="v5-rbtn" data-v5-settings="1">${IC.gear}<span>Settings</span><span class="v5-meta">⌘,</span></button></div></aside>`;
+  const primP = fProjects.slice(0, 6), quietP = fProjects.slice(6), primS = sSessions.slice(0, 10), quietS = sSessions.slice(10);
+  const listHtml = railTab === 'projects'
+    ? (fProjects.length ? `${primP.map(pBtn).join('')}${quietP.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide quieter projects' : `Show ${quietP.length} more`}</span></button>${ui.showQuiet ? quietP.map(pBtn).join('') : ''}` : ''}` : '<div class="v5-rgrp-hd">No folder projects yet</div>')
+    : (sSessions.length ? `${primS.map(sBtn).join('')}${quietS.length ? `<button type="button" class="v5-rbtn" data-v5-quiet="1"><span class="v5-meta" style="margin:0">${ui.showQuiet ? 'Hide older sessions' : `Show ${quietS.length} more`}</span></button>${ui.showQuiet ? quietS.map(sBtn).join('') : ''}` : ''}` : '<div class="v5-rgrp-hd">No standalone sessions yet</div>');
+  const railCtxHtml = `<div class="v5-rail-groups"><div class="v5-tabs v5-rail-seg" role="tablist" aria-label="Sidebar list"><button type="button" class="v5-tbtn${railTab === 'projects' ? ' on' : ''}" data-v5-railtab="projects">Projects</button><button type="button" class="v5-tbtn${railTab === 'sessions' ? ' on' : ''}" data-v5-railtab="sessions">Sessions</button></div><div class="v5-col">${listHtml}</div></div>`;
+  const rail = `<aside id="v5-rail" class="v5-rail" aria-label="Workspace navigation"><div class="v5-flex-sb" style="padding:2px 6px"><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" data-v5-cmd="1" title="Search Hive">⌘K</button></div><nav class="v5-col" aria-label="Primary views"><button type="button" class="v5-rbtn${ui.route === 'home' ? ' on' : ''}" data-v5-route="home">${IC.home}<span>Home</span>${waitCnt ? `<span class="v5-meta">${waitCnt}</span>` : ''}</button><button type="button" class="v5-rbtn${ui.route === 'addons' ? ' on' : ''}" data-v5-route="addons">${IC.addons}<span>Add-ons</span>${apps.length ? `<span class="v5-meta">${apps.length}</span>` : ''}</button></nav>${railCtxHtml}<div class="v5-foot v5-col"><button type="button" class="v5-rbtn${ui.route === 'view' ? ' on' : ''}" data-v5-route="view">${IC.knowledge}<span>Knowledge</span></button><button type="button" class="v5-rbtn" data-v5-settings="1">${IC.gear}<span>Settings</span><span class="v5-meta">⌘,</span></button></div></aside>`;
 
   const taskCtxFor = (subs = []) => ({ allTasks: tasks, subagents: subs, projects: regProjs });
   const taskRightMeta = (t, ctx) => {
-    const dur = formatTaskDurationCompact(t, now, ctx);
-    const durHtml = dur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(dur)}</span>` : '';
+    const dur = formatTaskDurationCompact(t, now, ctx), durHtml = dur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(dur)}</span>` : '';
     if (t.status === 'needs') return `${durHtml}<span class="v5-exc${isNeedsError(t) ? ' alert' : ''}">${isNeedsError(t) ? 'Attention' : 'Waiting'}</span>`;
     if (t.status === 'working') return durHtml;
     if (t.status === 'waiting_on') return `${durHtml}<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>`;
     if (t.status === 'open' || t.status === 'queued') return `${durHtml}<span class="v5-meta">Queued</span>`;
     if (t.status === 'idle' && !isTaskDone(t)) return `${durHtml}<span class="v5-meta">Paused</span>`;
-    return `${durHtml}<span class="v5-meta">${esc(agoS(now, t.updated))}</span>`;
+    return `${durHtml}<span class="v5-meta">${esc(agoShort(now, t.updated))}</span>`;
   };
   const taskRowHtml = (t, { ctx = null, leadHtml = '', threadBtnHtml = '', isChild = false } = {}) => {
-    const isDoneRow = isTaskDone(t), isUnread = isTaskUnreadDone(t), isRead = isDoneRow && !isUnread, readBtn = isDoneRow
-      ? `<button type="button" class="v5-row-read-btn" data-v5-toggle-read="${t.id}" title="${isUnread ? 'Mark read' : 'Mark unread'}" aria-label="${isUnread ? 'Mark read' : 'Mark unread'}">${isUnread ? READ_CHK : UNREAD_DOT}</button>`
-      : '';
-    const right = `${threadBtnHtml}${readBtn}${taskRightMeta(t, ctx)}`;
+    const isDoneRow = isTaskDone(t), isUnread = isTaskUnreadDone(t), isRead = isDoneRow && !isUnread;
+    const moreBtn = isDoneRow ? `<button type="button" class="v5-row-more-btn" data-v5-task-menu="${t.id}" data-v5-task-unread="${isUnread ? '1' : '0'}" title="More actions" aria-label="Task actions">•••</button>` : '';
     const cls = `v5-srow${isRead ? ' is-read' : ''}${isChild ? ' v5-thread-child' : ''}`;
-    const lead = leadHtml || taskStatusIconHtml(t, ctx);
     const title = t.title || t.session_title || 'Task';
-    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${lead}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${right}<span class="v5-chev">${CHEV}</span></span></div>`;
+    return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${leadHtml || taskStatusIconHtml(t, ctx)}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${threadBtnHtml}${moreBtn}${taskRightMeta(t, ctx)}<span class="v5-chev">${CHEV}</span></span></div>`;
   };
-  const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null } = {}) => {
+  const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
     const ph = choicesChip?.label ? 'Add an optional note or question…' : (associatedTask ? 'Follow up on this task…' : 'Message this agent…');
-    const formHtml = renderInlineComposerHtml({
-      formId: active ? 'v5-session-composer' : '',
-      formDataAttr: active ? '' : 'data-v5-bg-comp="1"',
-      formClass: 'v5-sess-comp',
-      formExtraAttrs: associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '',
-      inputId: active ? 'v5-session-inp' : '',
-      target: 'session', scopeKey: associatedTask?.id ? `task:${associatedTask.id}` : scopeKey, placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send,
-      draft, atts, fus, qs, els, choicesChip, cleanLabel, esc,
-    });
-    return `<div class="v5-composer-dock"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in">${formHtml}</div></div>`;
+    const formHtml = renderInlineComposerHtml({ formId: active ? 'v5-session-composer' : '', formDataAttr: active ? '' : 'data-v5-bg-comp="1"', formClass: 'v5-sess-comp', formExtraAttrs: associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '', inputId: active ? 'v5-session-inp' : '', target: 'session', scopeKey: associatedTask?.id ? `task:${associatedTask.id}` : scopeKey, placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, fus, qs, els, choicesChip, cleanLabel, esc });
+    return `<div class="v5-composer-dock${dockClean ? ' v5-dock-clean' : ''}"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in">${formHtml}</div></div>`;
   };
   const renderTaskDetailBody = (t, { aprHtml, outHtml, errRecHtml }) => {
-    if (!t) return '<div class="v5-card v5-pad"><span class="v5-muted">Task not found.</span></div>';
-    const hasPendingApr = Boolean(aprHtml || t.has_pending_approval);
-    const hasStructured = Boolean(hasStructuredReviewFields(t.clarify) || outHtml.includes('id="structured-review"'));
+    if (!t) return '<div class="v5-pad"><span class="v5-muted">Task not found.</span></div>';
     let rendered = outHtml;
-    if (t.status === 'needs' && !hasStructured && !hasPendingApr && isNeedsError(t)) {
-      if (!rendered.includes('switchTaskProvider') && !rendered.includes('data-v5-task-resume')) {
-        const rec = errRecHtml || `<div class="v5-acts" style="margin-top:10px"><button type="button" class="v5-pbtn" data-primary="1" data-v5-task-resume="${t.id}">Resume task</button></div>`;
-        rendered += `<section class="v5-card v5-pad" style="margin-top:12px" aria-label="Recovery actions">${rec}</section>`;
-      }
+    if (t.status === 'needs' && !(hasStructuredReviewFields(t.clarify) || outHtml.includes('id="structured-review"')) && !(aprHtml || t.has_pending_approval) && isNeedsError(t) && !rendered.includes('switchTaskProvider') && !rendered.includes('data-v5-task-resume')) {
+      rendered += `<section class="v5-card v5-pad" style="margin-top:12px" aria-label="Recovery actions">${errRecHtml || `<div class="v5-acts" style="margin-top:10px"><button type="button" class="v5-pbtn" data-primary="1" data-v5-task-resume="${t.id}">Resume task</button></div>`}</section>`;
     }
     return `${aprHtml}${rendered}`;
   };
   const rpOpen = Boolean(rightPanel?.open);
-  const rpToggleBtn = (subCnt = 0, waitSubCnt = 0) => {
-    const badge = waitSubCnt > 0 ? `${waitSubCnt} waiting` : (subCnt ? `${subCnt}` : '');
-    return `<button type="button" class="v5-qbtn${rpOpen ? ' on' : ''}" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" title="${rpOpen ? 'Hide right panel (⌘\\)' : 'Toggle right panel (⌘\\)'}">${IC.panel}<span>Panel${badge ? ` (${badge})` : ''}</span></button>`;
-  };
+  const rpToggleBtn = (waitSubCnt = 0) => `<button type="button" class="v5-rp-toggle-btn${rpOpen ? ' on' : ''}" data-v5-rp-toggle="1" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" aria-label="${rpOpen ? 'Hide right panel' : 'Toggle right panel'}" title="${rpOpen ? 'Hide right panel (⌘\\)' : 'Toggle right panel (⌘\\)'}">${IC.panel}${waitSubCnt > 0 ? '<span class="v5-rp-alert-dot" aria-hidden="true"></span>' : ''}</button>`;
   const taskLimit = Number(ui.taskLimit) > 0 ? Number(ui.taskLimit) : 60;
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
-  const renderStartComposer = ({ slug = '', label = 'General', draft = leadDraft, atts = leadAttachments } = {}) => {
-    const ph = isNamedProject(slug) ? `Message ${label} lead agent…` : `Start a new session in ${label}…`;
-    const formHtml = renderInlineComposerHtml({
-      formId: 'v5-lead-start-composer', formClass: 'v5-sess-comp', formExtraAttrs: ` data-v5-proj-slug="${esc(slug)}"`,
-      inputId: 'v5-lead-start-inp', target: 'lead', placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send,
-      draft, atts, cleanLabel, esc,
-    });
-    return `<div class="v5-composer-dock"><div class="v5-composer-dock-in">${formHtml}</div></div>`;
-  };
+  const renderStartComposer = ({ slug = '', label = 'General', draft = leadDraft, atts = leadAttachments } = {}) => `<div class="v5-composer-dock v5-dock-clean"><div class="v5-composer-dock-in">${renderInlineComposerHtml({ formId: 'v5-lead-start-composer', formClass: 'v5-sess-comp', formExtraAttrs: ` data-v5-proj-slug="${esc(slug)}"`, inputId: 'v5-lead-start-inp', target: 'lead', placeholder: isNamedProject(slug) ? `Message ${label} lead agent…` : `Start a new session in ${label}…`, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, cleanLabel, esc })}</div></div>`;
+
   let main = '', panelSubagents = sortSessionSubagents(agentSubagents);
   if (ui.route === 'home') {
     const waitSessionKeys = new Set(waitT.map(t => sessionGroupKey(t))), subWaitSessions = [], seenSubWaitKeys = new Set();
@@ -1139,26 +1002,26 @@ export function renderCalmRailShellHtml({
       seenSubWaitKeys.add(a.key); subWaitSessions.push(a);
     }
     const waitFeed = [
-      ...aps.map(a => ({ id: a.id, tid: +a.task_id || 0, title: a.summary || a.task_title || a.target_app || 'Approval needed', wait: true, alert: false, meta: 'Approval' })),
-      ...waitT.map(t => ({ id: t.id, tid: t.id, title: t.title || t.session_title, wait: true, alert: isNeedsError(t), meta: isNeedsError(t) ? 'Attention' : 'Waiting' })),
-      ...subWaitSessions.map(a => ({ id: a.rep?.id || a.key, tid: 0, title: a.title || a.rep?.session_title || a.rep?.title || 'Session', wait: true, alert: false, meta: `${a.subOwnerWaiting} ${a.subOwnerWaiting === 1 ? 'subagent waiting' : 'subagents waiting'}`, subAgentKey: a.key, subTaskId: a.rep?.id || 0, subId: a.waitingSubagentIds?.[0] || '' })),
+      ...aps.map(a => ({ id: a.id, tid: +a.task_id || 0, title: a.summary || a.task_title || a.target_app || 'Approval needed', alert: false, meta: 'Approval' })),
+      ...waitT.map(t => ({ id: t.id, tid: t.id, title: t.title || t.session_title, alert: isNeedsError(t), meta: isNeedsError(t) ? 'Attention' : 'Waiting' })),
+      ...subWaitSessions.map(a => ({ id: a.rep?.id || a.key, tid: 0, title: a.title || a.rep?.session_title || a.rep?.title || 'Session', alert: false, meta: `${a.subOwnerWaiting} ${a.subOwnerWaiting === 1 ? 'subagent waiting' : 'subagents waiting'}`, subAgentKey: a.key, subTaskId: a.rep?.id || 0, subId: a.waitingSubagentIds?.[0] || '' })),
     ];
     const waitRows = waitFeed.map(it => {
       const attrs = it.subAgentKey
         ? `data-v5-open-sub-task="${it.subTaskId}" data-v5-open-sub-agent="${esc(it.subAgentKey)}" data-v5-open-sub-id="${esc(it.subId)}"`
         : (it.tid ? `data-v5-task="${it.tid}"` : `data-v5-apr="${esc(it.id)}"`);
-      return v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, attrs, esc, 'v5-row', `<span class="v5-dot${it.alert ? ' alert' : ' cobalt'}"></span>`);
+      return v5Row(it.title, `<span class="v5-exc${it.alert ? ' alert' : ''}">${esc(it.meta)}</span>`, attrs, esc, 'v5-srow', `<span class="v5-dot${it.alert ? ' alert' : ' cobalt'}"></span>`);
     }).join('');
-    const waitSecHtml = waitFeed.length ? `<section><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${waitFeed.length}</span></div><div class="v5-col" style="gap:0">${waitRows}</div></section>` : '';
+    const waitSecHtml = waitFeed.length ? `<section><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Waiting on you</h2><span class="v5-meta v5-accent">${waitFeed.length}</span></div><div class="v5-flat-list">${waitRows}</div></section>` : '';
     const reviewT = tasks.filter(t => t && isTaskUnreadDone(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner').sort((a, b) => (+(b.updated || b.at || 0) - +(a.updated || a.at || 0)) || (+b.id - +a.id));
     const reviewCap = 6, showAllRev = Boolean(ui.showAllReview), visReview = showAllRev ? reviewT : reviewT.slice(0, reviewCap);
     const reviewRows = visReview.map(t => {
       const sl = canonicalProjectSlug(t.project, regProjs), pm = regProjs.find(p => String(p?.slug || '').toLowerCase() === sl.toLowerCase()) || projects.find(p => p.slug === sl);
-      const meta = [projectDisplayLabel(sl, pm), agoS(now, t.updated || t.at)].filter(Boolean).join(', ');
-      return v5Row(t.title || t.session_title || 'Task', `<span class="v5-meta">${esc(meta)}</span>`, `data-v5-task="${t.id}"`, esc, 'v5-row', taskStatusIconHtml(t));
+      const meta = [projectDisplayLabel(sl, pm), agoShort(now, t.updated || t.at)].filter(Boolean).join(', ');
+      return v5Row(t.title || t.session_title || 'Task', `<span class="v5-meta">${esc(meta)}</span>`, `data-v5-task="${t.id}"`, esc, 'v5-srow', taskStatusIconHtml(t));
     }).join('');
-    const moreRevBtn = reviewT.length > reviewCap ? `<button type="button" class="v5-row" data-v5-more-review="1" style="color:var(--muted);font-size:var(--t-meta);font-weight:500">${showAllRev ? 'Show fewer' : `Show all ${reviewT.length}`}</button>` : '';
-    const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts">${reviewT.length >= 2 ? '<button type="button" class="v5-ghost-link" data-v5-mark-all-read="all">Mark all read</button>' : ''}<span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-col" style="gap:0">${reviewRows}${moreRevBtn}</div></section>` : '';
+    const moreRevBtn = reviewT.length > reviewCap ? `<button type="button" class="v5-flat-row v5-flat-more" data-v5-more-review="1">${showAllRev ? 'Show fewer' : `Show all ${reviewT.length}`}</button>` : '';
+    const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts">${reviewT.length >= 2 ? '<button type="button" class="v5-ghost-link" data-v5-mark-all-read="all">Mark all read</button>' : ''}<span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-flat-list">${reviewRows}${moreRevBtn}</div></section>` : '';
     const homeCompHtml = renderInlineComposerHtml({
       formId: 'v5-home-composer', formClass: 'v5-comp',
       inputId: 'v5-compose-inp', target: 'home', placeholder: 'Ask or delegate anything…', sendLabel: 'Send request', sendPrimary: false, sendIconHtml: IC.send,
@@ -1167,108 +1030,70 @@ export function renderCalmRailShellHtml({
     main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${homeCompHtml}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}${reviewSecHtml}</div>`;
   } else if (ui.route === 'project') {
     const p = projects.find(x => x.slug === activeProjSlug) || (!activeProjSlug ? { slug: '', label: 'General', tasks: [], rep: null } : (projects[0] || { slug: activeProjSlug, label: prettySlug(activeProjSlug), tasks: [], rep: null }));
-    const { agents } = groupProjectAgents(p.tasks, regProjs);
-    const pCtx = taskCtxFor([]);
-    const pBuckets = countAgentFilterBuckets(agents, pCtx);
-    const pTabs = buildTaskFilterTabs(pBuckets);
+    const { agents } = groupProjectAgents(p.tasks, regProjs), pCtx = taskCtxFor([]), pBuckets = countAgentFilterBuckets(agents, pCtx), pTabs = buildTaskFilterTabs(pBuckets);
     const q = (ui.projQuery || '').trim().toLowerCase(), flt = effectiveTaskFilter(ui.projFilter, pTabs);
-    const matchQ = a => !q || `${a.title} ${a.harness} ${a.tasks.map(t => `${t.title || ''} ${t.session_title || ''} ${t.outcome || ''} ${t.id}`).join(' ')}`.toLowerCase().includes(q);
-    const shownAgents = agents.filter(a => matchesAgentFilter(a, flt, pCtx) && matchQ(a)).slice(0, 80);
+    const shownAgents = agents.filter(a => matchesAgentFilter(a, flt, pCtx) && (!q || `${a.title} ${a.harness} ${a.tasks.map(t => `${t.title || ''} ${t.session_title || ''} ${t.outcome || ''} ${t.id}`).join(' ')}`.toLowerCase().includes(q))).slice(0, 80);
     const shownTaskCount = shownAgents.reduce((n, a) => n + filterVisibleSessionTasks(a.tasks).length, 0);
     const summary = shownAgents.length ? `${shownAgents.length} ${shownAgents.length === 1 ? 'agent' : 'agents'}, ${shownTaskCount} ${shownTaskCount === 1 ? 'task' : 'tasks'}` : 'No agents';
-    const agentMeta = a => a.waiting > 0 ? `<span class="v5-exc${a.hasError ? ' alert' : ''}">${esc(a.hasError ? 'Attention' : (a.waiting > 1 ? `${a.waiting} waiting` : 'Waiting'))}</span>` : (a.working > 0 ? `<span class="v5-meta">Running, ${a.total} ${a.total === 1 ? 'task' : 'tasks'}</span>` : `<span class="v5-meta">${a.total} ${a.total === 1 ? 'task' : 'tasks'}${agoS(now, a.latest) ? `, ${esc(agoS(now, a.latest))}` : ''}</span>`);
-    const agentRow = a => v5Row(a.title, agentMeta(a), `data-v5-agent="${esc(a.key)}" data-v5-agent-task="${a.rep.id}"`, esc, 'v5-srow', agentStatusIconHtml(a));
-    const agentsSec = shownAgents.length ? `<section class="v5-grp"><div class="v5-card">${shownAgents.map(agentRow).join('')}</div></section>` : `<div class="v5-card v5-pad"><span class="v5-muted">${esc(taskFilterEmptyText(flt))}</span></div>`;
-    const projStartComp = renderStartComposer({ slug: p.slug || '', label: p.label || 'General' });
-    main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${pTabs.length ? v5FilterTabs(pTabs, flt, 'data-v5-pfilt', esc, pBuckets.unread) : ''}${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}</div></div>${projStartComp}</div>`;
+    const agentMeta = a => a.waiting > 0 ? `<span class="v5-exc${a.hasError ? ' alert' : ''}">${esc(a.hasError ? 'Attention' : (a.waiting > 1 ? `${a.waiting} waiting` : 'Waiting'))}</span>` : (a.working > 0 ? `<span class="v5-meta">Running, ${a.total} ${a.total === 1 ? 'task' : 'tasks'}</span>` : `<span class="v5-meta">${a.total} ${a.total === 1 ? 'task' : 'tasks'}${agoShort(now, a.latest) ? `, ${esc(agoShort(now, a.latest))}` : ''}</span>`);
+    const agentsSec = shownAgents.length ? `<section class="v5-grp"><div class="v5-flat-list">${shownAgents.map(a => v5Row(a.title, agentMeta(a), `data-v5-agent="${esc(a.key)}" data-v5-agent-task="${a.rep.id}"`, esc, 'v5-srow', agentStatusIconHtml(a))).join('')}</div></section>` : `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(flt))}</span></div>`;
+    main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${pTabs.length ? v5FilterTabs(pTabs, flt, 'data-v5-pfilt', esc, pBuckets.unread) : ''}${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:20px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}</div></div>${renderStartComposer({ slug: p.slug || '', label: p.label || 'General' })}</div>`;
   } else if (ui.route === 'agent') {
     const namedSlug = isNamedProject(resolvedAgent?.projectSlug || reqProjSlug) ? (resolvedAgent?.projectSlug || reqProjSlug) : '';
     if (namedSlug && !leadInfo) leadInfo = deriveProjectLead(namedSlug, state, agentSubagents);
     const agent = (namedSlug && leadInfo?.leadAgent) ? leadInfo.leadAgent : resolvedAgent;
     const projSlug = agent?.projectSlug || namedSlug || '', projMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === projSlug.toLowerCase()) || projects.find(p => p.slug === projSlug);
     const projLabel = projectDisplayLabel(projSlug, projMeta) || leadInfo?.label || prettySlug(projSlug);
-    const projDefaultNodes = projMeta?.default_nodes ?? projMeta?.defaultNodes ?? [];
+    const projDefaultNodes = projMeta?.default_nodes ?? projMeta?.defaultNodes ?? [], gitBranch = String(rightPanel?.changesState?.branch || projMeta?.branch || '').trim();
     if (!agent && namedSlug) {
       const rt = sessionRuntimeStatus(null, [], { vmConnected, defaultNodes: projDefaultNodes });
-      const startComp = renderStartComposer({ slug: namedSlug, label: projLabel });
-      main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(projLabel)}">${esc(projLabel)}</span>${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2></div><div class="v5-card v5-pad"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section></div></div>${startComp}</div>`;
+      const subLbl = gitBranch || rt.location || rt.label;
+      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(projLabel)}">${esc(projLabel)}</span>${subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" title="${esc(rt.label)}">${esc(subLbl)}</button>` : ''}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2></div><div class="v5-flat-empty"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section></div></div>${renderStartComposer({ slug: namedSlug, label: projLabel })}</div>`;
     } else if (!agent) {
-      main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur">Agent session</span></div></div><div class="v5-canvas"><div class="v5-card v5-pad"><span class="v5-muted">Agent session not found.</span></div></div>`;
+      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title">Agent session</span></div></div><div class="v5-canvas"><div class="v5-flat-empty"><span class="v5-muted">Agent session not found.</span></div></div>`;
     } else {
-      const agentTasks = agent.tasks.filter(t => t.assignee !== 'owner');
-      const tx = sessionTransferMeta(agent.rep), sortedSubs = namedSlug && leadInfo ? leadInfo.secondarySubagents : sortSessionSubagents(agentSubagents), runningSubs = sortedSubs.filter(isSubWorking), ownerWaitingSubs = sortedSubs.filter(isSubOwnerWaiting);
+      const agentTasks = agent.tasks.filter(t => t.assignee !== 'owner'), tx = sessionTransferMeta(agent.rep);
+      const sortedSubs = namedSlug && leadInfo ? leadInfo.secondarySubagents : sortSessionSubagents(agentSubagents), runningSubs = sortedSubs.filter(isSubWorking), ownerWaitingSubs = sortedSubs.filter(isSubOwnerWaiting);
       const waitSubBadgeCnt = Math.max(ownerWaitingSubs.length, Number(agent.subOwnerWaiting || 0));
       panelSubagents = sortedSubs;
-      const tabItems = [['tasks', 'Tasks'], ['logs', 'Logs']];
-      const aTab = ui.agentTab === 'logs' ? 'logs' : 'tasks';
       const rt = sessionRuntimeStatus(agent.rep, agentTasks, { activeSubsCount: runningSubs.length, vmConnected, defaultNodes: projDefaultNodes });
-      const isTransferring = Boolean(Number(ui.transferringTaskId || 0) > 0 && agentTasks.some(x => +x.id === +ui.transferringTaskId));
-      const txStatus = String(ui.transferStatusText || 'Transferring to Cloud…');
+      const isTransferring = Boolean(Number(ui.transferringTaskId || 0) > 0 && agentTasks.some(x => +x.id === +ui.transferringTaskId)), txStatus = String(ui.transferStatusText || 'Transferring to Cloud…');
       const txBanner = isTransferring ? `<div class="v5-tx-banner" role="status" aria-live="polite"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></div>` : '';
-      let body = '';
-      if (aTab === 'tasks') {
-        const visibleAgentTasks = filterVisibleSessionTasks(agentTasks);
-        const taskCtx = taskCtxFor(sortedSubs);
-        const metaTxt = agent.active > 0 && agent.done > 0 ? `${agent.harness}, ${agent.active} active, ${agent.done} completed` : `${agent.harness}, ${visibleAgentTasks.length} ${visibleAgentTasks.length === 1 ? 'task' : 'tasks'}`;
-        const buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
-        const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone);
-        const unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
-        const filterTabs = buildTaskFilterTabs(buckets);
-        const atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
-        const filteredTasks = visibleAgentTasks.filter(t => matchesTaskFilter(t, atf, taskCtx));
-        const orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
-        const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads });
-        const visGroups = threadGroups.slice(0, taskLimit);
-        const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc, unreadDoneCount) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
-        const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))];
-        const marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
-        const markAllBtn = unreadDoneCount >= 2 ? `<button type="button" class="v5-ghost-link" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
-        const headerHtml = namedSlug ? '' : `<div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:18px"><div><h1 class="v5-h1">${esc(agent.title)}</h1><div class="v5-sess-meta"><span class="v5-meta">${esc(metaTxt)}</span></div></div></div>`;
-        const firstWaitSub = ownerWaitingSubs[0];
-        const subWaitRowHtml = ownerWaitingSubs.length > 0
-          ? `<div class="v5-srow v5-sub-wait-row"><span class="v5-dot cobalt"></span><span class="v5-trunc">${ownerWaitingSubs.length === 1 ? '1 subagent waiting for your reply' : `${ownerWaitingSubs.length} subagents waiting for your reply`}</span><button type="button" class="v5-qbtn" data-v5-open-sub="${esc(firstWaitSub.id)}">Open subagent</button></div>`
-          : '';
-        const renderGroupHtml = g => {
-          if (!g.children.length) return taskRowHtml(g.parent, { ctx: taskCtx });
-          const n = g.children.length;
-          const tBtn = `<button type="button" class="v5-thread-btn" data-v5-thread-toggle="${g.rootKey}" aria-expanded="${g.expanded}" title="${g.expanded ? 'Collapse follow-ups' : 'Expand follow-ups'}"><span>${n} ${n === 1 ? 'follow-up' : 'follow-ups'}</span>${g.expanded ? CHEV_DOWN : CHEV}</button>`;
-          const parentHtml = taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn });
-          const kidsHtml = g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : '';
-          return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${parentHtml}${kidsHtml}</div>`;
-        };
-        body = `${headerHtml}${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${filterCtrl}<div class="v5-acts">${markAllBtn}</div></div><div class="v5-card">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-pad"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div></section>`;
-      } else {
-        const loadOlderHtml = hasOlderLogs ? `<div class="v5-load-older-wrap"><button type="button" class="v5-qbtn" data-v5-load-older-logs="1"${loadingOlderLogs ? ' disabled aria-busy="true"' : ''}>${loadingOlderLogs ? 'Loading earlier logs…' : 'Load earlier logs'}</button></div>` : '';
-        body = `${txBanner}<div class="v5-card v5-pad v5-logs-wrap">${loadOlderHtml}${agentLogsHtml || '<span class="v5-muted">No log rows loaded yet.</span>'}</div>`;
-      }
-      const crumb = namedSlug
-        ? `<button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(projLabel)}">${esc(projLabel)}</span>`
-        : `<button type="button" data-v5-route="home">Home</button><span>/</span><button type="button" data-v5-proj="${esc(projSlug)}" title="${esc(projLabel)}">${esc(projLabel)}</button><span>/</span><span class="v5-crumb-cur" title="${esc(agent.title)}">${esc(agent.title)}</span>`;
-      const txBtnHtml = isTransferring
-        ? `<button type="button" class="v5-qbtn on v5-tx-busy" data-v5-transfer="${+ui.transferringTaskId}" data-v5-target="hive" disabled aria-busy="true"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></button>`
-        : (tx ? `<button type="button" class="v5-qbtn" data-v5-transfer="${tx.id}" data-v5-target="${tx.target}">${esc(tx.label)}</button>` : '');
-      const composer = renderSessComposer({ active: !hasOverlay, scopeKey: `sess:${agent.key}` });
-      main = `<div class="v5-sub-bar"><div class="v5-crumb">${crumb}${runtimeBadgeHtml(rt, esc)}</div><div class="v5-acts">${v5Tabs(tabItems, aTab, 'data-v5-atab-sess', esc)}${txBtnHtml}${rpToggleBtn(runningSubs.length, waitSubBadgeCnt)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
+      const visibleAgentTasks = filterVisibleSessionTasks(agentTasks), taskCtx = taskCtxFor(sortedSubs), buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
+      const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
+      const filterTabs = buildTaskFilterTabs(buckets), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
+      const filteredTasks = visibleAgentTasks.filter(t => matchesTaskFilter(t, atf, taskCtx)), orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
+      const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads }), visGroups = threadGroups.slice(0, taskLimit);
+      const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc, unreadDoneCount) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
+      const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))], marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
+      const markAllBtn = unreadDoneCount >= 2 ? `<button type="button" class="v5-ghost-link" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
+      const subWaitRowHtml = ownerWaitingSubs.length > 0 ? `<div class="v5-srow v5-sub-wait-row"><span class="v5-dot cobalt"></span><span class="v5-trunc">${ownerWaitingSubs.length === 1 ? '1 subagent waiting for your reply' : `${ownerWaitingSubs.length} subagents waiting for your reply`}</span><button type="button" class="v5-qbtn" data-v5-open-sub="${esc(ownerWaitingSubs[0].id)}">Open subagent</button></div>` : '';
+      const renderGroupHtml = g => {
+        if (!g.children.length) return taskRowHtml(g.parent, { ctx: taskCtx });
+        const n = g.children.length, tBtn = `<button type="button" class="v5-thread-btn" data-v5-thread-toggle="${g.rootKey}" aria-expanded="${g.expanded}" title="${g.expanded ? 'Collapse follow-ups' : 'Expand follow-ups'}"><span>${n} ${n === 1 ? 'follow-up' : 'follow-ups'}</span>${g.expanded ? CHEV_DOWN : CHEV}</button>`;
+        return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
+      };
+      const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${filterCtrl}${markAllBtn ? `<div class="v5-acts">${markAllBtn}</div>` : ''}</div><div class="v5-flat-list">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div></section>`;
+      const hdrTitle = namedSlug ? projLabel : agent.title;
+      const subLbl = (namedSlug && gitBranch) ? gitBranch : (rt.location || rt.label);
+      const subBtn = subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" data-v5-runtime-task="${agent.rep?.id || 0}" title="${esc(rt.label)}">${esc(subLbl)}</button>` : '';
+      const txBusyBtn = isTransferring ? `<button type="button" class="v5-qbtn on v5-tx-busy" data-v5-transfer="${+ui.transferringTaskId}" data-v5-target="hive" disabled aria-busy="true"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></button>` : '';
+      const composer = renderSessComposer({ active: !hasOverlay, scopeKey: `sess:${agent.key}`, dockClean: true });
+      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(hdrTitle)}">${esc(hdrTitle)}</span>${subBtn}</div><div class="v5-acts">${txBusyBtn}${rpToggleBtn(waitSubBadgeCnt)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
     }
   } else if (ui.route === 'task') {
-    const t = tasks.find(x => +x.id === +ui.taskId);
-    const agent = resolvedAgent;
-    const projSlug = agent?.projectSlug || canonicalProjectSlug(t?.project, regProjs), projMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === projSlug.toLowerCase()) || projects.find(p => p.slug === projSlug);
-    const projLabel = projectDisplayLabel(projSlug, projMeta);
+    const t = tasks.find(x => +x.id === +ui.taskId), agent = resolvedAgent;
+    const projSlug = agent?.projectSlug || canonicalProjectSlug(t?.project, regProjs), projMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === projSlug.toLowerCase()) || projects.find(p => p.slug === projSlug), projLabel = projectDisplayLabel(projSlug, projMeta);
     const body = renderTaskDetailBody(t, { aprHtml: approvalBannerHtml, outHtml: taskOutcomeHtml, errRecHtml: taskErrorRecoveryHtml });
-    const composer = agent ? renderSessComposer({ active: !hasOverlay, associatedTask: t && t.assignee !== 'owner' ? t : null, scopeKey: `sess:${agent.key}`, choicesChip: taskChoicesChip }) : '';
+    const composer = agent ? renderSessComposer({ active: !hasOverlay, associatedTask: t && t.assignee !== 'owner' ? t : null, scopeKey: `sess:${agent.key}`, choicesChip: taskChoicesChip, dockClean: false }) : '';
     const backBtn = `<button type="button" class="v5-back-btn" data-v5-proj="${esc(projSlug)}" title="${esc(`Back to ${projLabel}`)}">${BACK_ARROW}<span>${esc(projLabel)}</span></button>`;
-    const taskDur = t ? formatTaskDurationCompact(t, now, taskCtxFor(panelSubagents)) : '';
-    const taskDurHtml = taskDur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(taskDur)}</span>` : '';
-    const content = composer
-      ? `<div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`
-      : `<div class="v5-canvas">${body}</div>`;
-    main = `<div id="v5-task-canvas" class="v5-task-canvas"><div class="v5-sub-bar"><div class="v5-crumb">${backBtn}<span>/</span><span class="v5-crumb-cur" title="${esc(t?.title || '')}">${esc(cleanLabel(t?.title || 'Task'))}</span></div><div class="v5-acts">${taskDurHtml}${unreadNav ? renderUnreadStepperHtml(unreadNav, esc) : ''}${rpToggleBtn(0)}</div></div>${content}</div>`;
+    const content = composer ? `<div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>` : `<div class="v5-canvas">${body}</div>`;
+    main = `<div id="v5-task-canvas" class="v5-task-canvas"><div class="v5-sub-bar"><div class="v5-crumb">${backBtn}</div><div class="v5-acts">${unreadNav ? renderUnreadStepperHtml(unreadNav, esc) : ''}${rpToggleBtn(0)}</div></div>${content}</div>`;
   } else if (ui.route === 'addons') {
     const tab = ui.addonsTab === 'marketplace' ? 'marketplace' : 'installed', list = tab === 'installed' ? apps : (market || []), have = new Set(apps.map(a => a.slug));
-    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">Add-ons</h1>${v5Tabs([['installed', `Installed (${apps.length})`], ['marketplace', `Marketplace (${(market || []).length})`]], tab, 'data-v5-atab', esc)}</div><div class="v5-card">${list.length ? list.map(a => { const exp = ui.expKey === `a:${a.slug}`, inst = have.has(a.slug); return `<div class="v5-srow" data-v5-exp="a:${esc(a.slug)}" role="button" tabindex="0" title="${esc(a.title || a.slug)}"><span class="v5-trunc">${esc(cleanLabel(a.title || a.slug))}</span><span class="v5-acts" style="flex:none">${tab === 'marketplace' && !inst ? `<button type="button" class="v5-qbtn" data-v5-install="${esc(a.slug)}">Install</button>` : `<span class="v5-meta">${inst && tab === 'marketplace' ? 'Installed' : (a.kind === 'addon' ? 'Add-on' : 'Interface')}</span>`}<span class="v5-chev">${CHEV}</span></span></div>${exp ? `<div class="v5-exp"><div>${esc(a.description || 'Hive workspace interface.')}</div><div class="v5-acts" style="margin-top:10px">${inst ? `<a class="v5-qbtn" href="/app/${esc(a.slug)}" target="_blank" rel="noopener">Open add-on ↗</a>` : ''}<span class="v5-meta">${esc(a.slug)}</span></div></div>` : ''}`; }).join('') : `<div class="v5-pad"><span class="v5-muted">${tab === 'marketplace' && !market ? 'Loading marketplace…' : 'No add-ons yet.'}</span></div>`}</div></div>`;
+    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">Add-ons</h1>${v5Tabs([['installed', `Installed (${apps.length})`], ['marketplace', `Marketplace (${(market || []).length})`]], tab, 'data-v5-atab', esc)}</div><div class="v5-flat-list">${list.length ? list.map(a => { const exp = ui.expKey === `a:${a.slug}`, inst = have.has(a.slug); return `<div class="v5-srow" data-v5-exp="a:${esc(a.slug)}" role="button" tabindex="0" title="${esc(a.title || a.slug)}"><span class="v5-trunc">${esc(cleanLabel(a.title || a.slug))}</span><span class="v5-acts" style="flex:none">${tab === 'marketplace' && !inst ? `<button type="button" class="v5-qbtn" data-v5-install="${esc(a.slug)}">Install</button>` : `<span class="v5-meta">${inst && tab === 'marketplace' ? 'Installed' : (a.kind === 'addon' ? 'Add-on' : 'Interface')}</span>`}<span class="v5-chev">${CHEV}</span></span></div>${exp ? `<div class="v5-exp"><div>${esc(a.description || 'Hive workspace interface.')}</div><div class="v5-acts" style="margin-top:10px">${inst ? `<a class="v5-qbtn" href="/app/${esc(a.slug)}" target="_blank" rel="noopener">Open add-on ↗</a>` : ''}<span class="v5-meta">${esc(a.slug)}</span></div></div>` : ''}`; }).join('') : `<div class="v5-flat-empty"><span class="v5-muted">${tab === 'marketplace' && !market ? 'Loading marketplace…' : 'No add-ons yet.'}</span></div>`}</div></div>`;
   } else if (ui.route === 'view') {
-    const v = views.find(x => x.id === ui.viewId) || views[0], q = (ui.viewQuery || '').trim().toLowerCase(), lens = ui.viewLens === 'table' ? 'table' : 'list', items = (v?.items || []).filter(o => !q || `${o.title || ''} ${o.summary || ''} ${o.scope || ''}`.toLowerCase().includes(q)), list = !items.length ? '<div class="v5-card v5-pad"><span class="v5-muted">No items in this view yet.</span></div>' : lens === 'table' ? `<div class="v5-card"><table class="v5-tbl"><thead><tr><th>Title</th><th>Kind</th><th>Updated</th></tr></thead><tbody>${items.slice(0, 60).map(o => `<tr data-v5-exp="o:${o.id}"><td>${esc(cleanLabel(o.title || o.kind))}</td><td style="color:var(--muted)">${esc(prettySlug(o.kind))}</td><td class="v5-meta">${esc(agoS(now, o.updated))}</td></tr>`).join('')}</tbody></table></div>` : `<div class="v5-card">${items.slice(0, 60).map(o => v5Row(o.title || o.kind, `<span class="v5-meta">${esc(o.scope || agoS(now, o.updated))}</span>`, `data-v5-exp="o:${o.id}"`, esc) + (ui.expKey === `o:${o.id}` ? `<div class="v5-exp">${esc(o.data?.text || o.summary || JSON.stringify(o.data || {}, null, 2))}</div>` : '')).join('')}</div>`;
+    const v = views.find(x => x.id === ui.viewId) || views[0], q = (ui.viewQuery || '').trim().toLowerCase(), lens = ui.viewLens === 'table' ? 'table' : 'list', items = (v?.items || []).filter(o => !q || `${o.title || ''} ${o.summary || ''} ${o.scope || ''}`.toLowerCase().includes(q)), list = !items.length ? '<div class="v5-flat-empty"><span class="v5-muted">No items in this view yet.</span></div>' : lens === 'table' ? `<div class="v5-flat-list" style="overflow-x:auto"><table class="v5-tbl"><thead><tr><th>Title</th><th>Kind</th><th>Updated</th></tr></thead><tbody>${items.slice(0, 60).map(o => `<tr data-v5-exp="o:${o.id}"><td>${esc(cleanLabel(o.title || o.kind))}</td><td style="color:var(--muted)">${esc(prettySlug(o.kind))}</td><td class="v5-meta">${esc(agoShort(now, o.updated))}</td></tr>`).join('')}</tbody></table></div>` : `<div class="v5-flat-list">${items.slice(0, 60).map(o => v5Row(o.title || o.kind, `<span class="v5-meta">${esc(o.scope || agoShort(now, o.updated))}</span>`, `data-v5-exp="o:${o.id}"`, esc) + (ui.expKey === `o:${o.id}` ? `<div class="v5-exp">${esc(o.data?.text || o.summary || JSON.stringify(o.data || {}, null, 2))}</div>` : '')).join('')}</div>`;
     const viewTabsHtml = views.length ? `<div class="v5-view-tabs">${v5Tabs(views.map(x => [x.id, `${x.label} (${x.items.length})`]), v?.id || '', 'data-v5-view', esc)}</div>` : '';
     main = `<div class="v5-canvas">${viewTabsHtml}<div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div class="v5-acts"><h1 class="v5-h1">${esc(v?.label || 'Knowledge')}</h1><span class="v5-meta">${items.length}</span></div><div class="v5-acts"><input id="v5-view-q" class="v5-in" type="search" value="${esc(ui.viewQuery || '')}" placeholder="Filter ${esc((v?.label || '').toLowerCase())}…" aria-label="Filter view">${v5Tabs([['list', 'List'], ['table', 'Table']], lens, 'data-v5-vlens', esc)}<button type="button" class="v5-qbtn" data-v5-add-obj="1">+ New</button></div></div>${ui.addingObj ? `<form id="v5-add-obj-form" class="v5-acts" style="margin-bottom:14px;width:100%"><input id="v5-add-obj-inp" class="v5-in" style="flex:1" type="text" placeholder="Add to ${esc(v?.label || 'Knowledge')}…" aria-label="New view item"><button type="submit" class="v5-pbtn">Create item</button></form>` : ''}${list}</div>`;
   } else if (ui.route === 'alwayson') {
@@ -1278,33 +1103,20 @@ export function renderCalmRailShellHtml({
   }
   let taskOverlayHtml = '';
   if (hasOverlay) {
-    const ovT = tasks.find(x => +x.id === +ui.overlayTaskId);
-    const ovTitle = cleanLabel(ovT?.title || ovT?.session_title || 'Task');
-    const ovSlug = canonicalProjectSlug(ovT?.project, regProjs);
-    const ovProjMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === ovSlug.toLowerCase()) || projects.find(p => p.slug === ovSlug);
-    const ovProjLabel = projectDisplayLabel(ovSlug, ovProjMeta);
-    const ovAgent = ovT && ovT.assignee !== 'owner'
-      ? (allAgents.find(a => a.key === sessionGroupKey(ovT)) || (isNamedProject(ovSlug) ? deriveProjectLead(ovSlug, state).leadAgent : null))
-      : null;
+    const ovT = tasks.find(x => +x.id === +ui.overlayTaskId), ovTitle = cleanLabel(ovT?.title || ovT?.session_title || 'Task'), ovSlug = canonicalProjectSlug(ovT?.project, regProjs);
+    const ovProjMeta = regProjs.find(p => String(p?.slug || '').toLowerCase() === ovSlug.toLowerCase()) || projects.find(p => p.slug === ovSlug), ovProjLabel = projectDisplayLabel(ovSlug, ovProjMeta);
+    const ovAgent = ovT && ovT.assignee !== 'owner' ? (allAgents.find(a => a.key === sessionGroupKey(ovT)) || (isNamedProject(ovSlug) ? deriveProjectLead(ovSlug, state).leadAgent : null)) : null;
     const backLabel = ui.route === 'home' ? 'Home' : (isNamedProject(ovSlug) ? ovProjLabel : (ovAgent?.title || ovProjLabel || 'Back'));
     const ovBody = `<div class="v5-task-ov-inner">${renderTaskDetailBody(ovT, { aprHtml: overlayApprovalHtml || '', outHtml: overlayOutcomeHtml ?? taskOutcomeHtml, errRecHtml: overlayErrorRecoveryHtml || taskErrorRecoveryHtml })}</div>`;
-    const ovComp = ovT && ovT.assignee !== 'owner' && ovAgent
-      ? renderSessComposer({ active: true, fus: overlayFollowUps ?? [], qs: overlayQuotes ?? [], els: overlayElements ?? [], atts: overlayAttachments ?? [], draft: overlayDraft ?? '', associatedTask: ovT, choicesChip: taskChoicesChip })
-      : '';
-    const ovOwnerAct = ovT && ovT.assignee === 'owner' && ovT.status !== 'done'
-      ? `<button type="button" class="v5-qbtn" data-v5-owner-done="${ovT.id}">Mark complete</button>`
-      : '';
-    const runningSubsCnt = panelSubagents.filter(isSubWorking).length;
+    const ovComp = ovT && ovT.assignee !== 'owner' && ovAgent ? renderSessComposer({ active: true, fus: overlayFollowUps ?? [], qs: overlayQuotes ?? [], els: overlayElements ?? [], atts: overlayAttachments ?? [], draft: overlayDraft ?? '', associatedTask: ovT, choicesChip: taskChoicesChip, dockClean: false }) : '';
+    const ovOwnerAct = ovT && ovT.assignee === 'owner' && ovT.status !== 'done' ? `<button type="button" class="v5-qbtn" data-v5-owner-done="${ovT.id}">Mark complete</button>` : '';
     const waitSubsCnt = panelSubagents.filter(isSubOwnerWaiting).length;
-    const ovDur = ovT ? formatTaskDurationCompact(ovT, now, taskCtxFor(panelSubagents)) : '';
-    const ovDurHtml = ovDur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(ovDur)}</span>` : '';
-    main = `<div id="v5-task-canvas" class="v5-task-canvas" data-v5-task-canvas="${ui.overlayTaskId}"><header class="v5-sub-bar v5-task-ov-head"><div class="v5-crumb"><button type="button" class="v5-back-btn" data-v5-close-task-overlay="btn" title="${esc(`Back to ${backLabel} (Esc)`)}">${BACK_ARROW}<span>${esc(backLabel)}</span></button><span>/</span><span class="v5-crumb-cur" title="${esc(ovTitle)}">${esc(ovTitle)}</span></div><div class="v5-acts" style="flex:none">${ovDurHtml}${ovOwnerAct}${renderUnreadStepperHtml(unreadNav, esc)}${rpToggleBtn(runningSubsCnt, waitSubsCnt)}</div></header><div class="v5-agent-wrap"><div class="v5-agent-scroll v5-task-ov-body">${ovBody}</div>${ovComp}</div></div>`;
+    main = `<div id="v5-task-canvas" class="v5-task-canvas" data-v5-task-canvas="${ui.overlayTaskId}"><header class="v5-sub-bar v5-task-ov-head"><div class="v5-crumb"><button type="button" class="v5-back-btn" data-v5-close-task-overlay="btn" title="${esc(`Back to ${backLabel} (Esc)`)}">${BACK_ARROW}<span>${esc(backLabel)}</span></button></div><div class="v5-acts" style="flex:none">${ovOwnerAct}${renderUnreadStepperHtml(unreadNav, esc)}${rpToggleBtn(waitSubsCnt)}</div></header><div class="v5-agent-wrap"><div class="v5-agent-scroll v5-task-ov-body">${ovBody}</div>${ovComp}</div></div>`;
   }
-  const rightPanelHtml = renderRightPanelHtml({ ...(rightPanel || {}), subagents: panelSubagents, openSubId: ui.openSubId || '', openSubTranscript, projectSlug: rightPanel?.projectSlug || activeProjSlug, now, renderMd, esc });
+  const rightPanelHtml = renderRightPanelHtml({ ...(rightPanel || {}), subagents: panelSubagents, openSubId: ui.openSubId || '', openSubTranscript, subTranscriptsById, projectSlug: rightPanel?.projectSlug || activeProjSlug, now, renderMd, esc });
   const ctxMenuHtml = renderContextMenuHtml(ui.ctxMenu);
   const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn">Esc</button></div></div><div class="v5-modal-body">${settingsBodyHtml}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
-  const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen);
-  const rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
+  const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
   return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}${rpFull ? ' rpanel-full' : ''}"${rpStyle}><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-cmd="1" aria-label="Search">⌘K</button></div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main" role="main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div>${modal}${toast}`;
 }

@@ -101,7 +101,7 @@ private struct TaskOverlayUnreadKeyModifier: ViewModifier {
                 if ev.keyCode == 53 && ev.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
                     return MainActor.assumeIsolated {
                         guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
-                        if ImageLightboxPanel.shared.isVisible { return false }
+                        if ImageLightboxPanel.shared.isVisible || VoiceEngine.shared.isActive { return false }
                         b.onEscape(); return true
                     } ? nil : ev
                 }
@@ -138,7 +138,6 @@ struct TaskDetailOverlayCard: View {
 
     var body: some View {
         let item = s.allTasks.first { $0.id == tid } ?? (s.loadedTask?.id == tid ? s.loadedTask : nil) ?? s.task
-        let title = item.map { CalmRailModel.cleanTitle($0.title.isEmpty ? $0.displayTitle : $0.title) } ?? "Task"
         let rawSessTasks = item.map { t in
             s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && $0.groupKey == t.groupKey }
         } ?? []
@@ -152,35 +151,19 @@ struct TaskDetailOverlayCard: View {
                         Text(backLabel).font(Ink.metaFont(.medium)).lineLimit(1).truncationMode(.tail)
                     }
                     .foregroundStyle(Ink.muted)
-                    .frame(maxWidth: 180, alignment: .leading)
+                    .frame(maxWidth: 240, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(HandPlain()).handCursor()
                 .help("Back to \(backLabel) (Esc)")
-                Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                if let item {
-                    TaskStatusIcon(task: item)
-                }
-                Text(title)
-                    .font(Ink.bodyFont(.medium))
-                    .foregroundStyle(Ink.text)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(title)
                 Spacer(minLength: 8)
-                if let item {
-                    let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, projects: s.projects)
-                    if !durText.isEmpty {
-                        Text(durText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
-                    }
-                }
                 UnreadNavStepper(nav: unreadNav, onStep: onStepUnread)
                 Button { s.rightPanelOpen.toggle() } label: {
-                    Image(systemName: "sidebar.right").font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(s.rightPanelOpen ? Ink.honey : Ink.muted)
-                        .padding(.horizontal, 8).frame(height: 28)
-                        .background(s.rightPanelOpen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelOpen ? Ink.honey.opacity(0.45) : Ink.line))
+                    Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
+                        .frame(width: 28, height: 28)
+                        .background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
             }
             .padding(.horizontal, 24).frame(height: 48)

@@ -72,24 +72,36 @@ fn backfill_pass_changes(hive: &Hive, pass_at: i64) -> Vec<Value> {
     }
     out
 }
-pub fn always_on_agents(hive: &Hive) -> Value {
+fn always_on_agents_inner(hive: &Hive, summary_only: bool) -> Value {
     let cnt = |sql: &str| hive.db.get(sql, &[]).and_then(|r| r["n"].as_i64()).unwrap_or(0);
     let (ms, il, pending) = (manager_status_row(hive).1, index_life_config(hive), cnt("select count(*) as n from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'"));
     let gap_rows = hive.db.all("select id, scope, updated, coalesce(json_extract(data_json,'$.summary'),title) as summary from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')='index_gap' order by id desc limit 10", &[]);
     let recent_runs: Vec<Value> = hive.db.all("select t.id, t.title, t.status, t.updated, substr(coalesce(t.outcome, t.progress, ''), 1, 200) as summary from tasks t left join requests r on r.id=t.request_id left join agents a on a.id=t.agent_id where coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='' or (coalesce(a.role,'')!='external' and (lower(t.title) like 'index my life%' or lower(t.title) like 'learn about me%')) order by t.updated desc, t.id desc limit 8", &[]);
     let (cm_run, active_idx) = (s(&ms["status"]) == "running", recent_runs.iter().find(|r| matches!(s(&r["status"]).as_str(), "open" | "working")));
     let (idx_st, idx_lbl, idx_tid, idx_sum) = if let Some(r) = active_idx { ("indexing", "Indexing live", r["id"].as_i64().unwrap_or(0), short(&s(&r["summary"]), 90)) } else if il["enabled"] == true { ("watching", "Watching", 0, String::new()) } else { ("paused", "Paused", 0, String::new()) };
-    let history: Vec<Value> = ms["history"].as_array().into_iter().flatten().map(|h| { let at = h["at"].as_i64().unwrap_or(0); let stored = h["summary"]["changes"].as_array().cloned().unwrap_or_default(); let changes = if !stored.is_empty() { stored } else { backfill_pass_changes(hive, at) }; json!({"at": at, "summary_text": format_pass_summary(&h["summary"]), "llm_error": s(&h["summary"]["llm_error"]), "changes": changes}) }).collect();
+    let history: Vec<Value> = ms["history"].as_array().into_iter().flatten().map(|h| {
+        let at = h["at"].as_i64().unwrap_or(0);
+        let mut e = json!({"at": at, "summary_text": format_pass_summary(&h["summary"]), "llm_error": s(&h["summary"]["llm_error"])});
+        if !summary_only { let stored = h["summary"]["changes"].as_array().cloned().unwrap_or_default(); e["changes"] = json!(if !stored.is_empty() { stored } else { backfill_pass_changes(hive, at) }); }
+        e
+    }).collect();
     let cm_sum = { let t = format_pass_summary(&ms["last_summary"]); if t.is_empty() { "Consolidates knowledge, reconciles rules, and runs offline sleep-time log reflection".into() } else { t } };
     let orch_last = hive.db.get("select at, who, text from log where agent_id=0 and who in ('monitor','worker','orchestrator','hive','handoff') order by id desc limit 1", &[]);
     let orch_at = orch_last.as_ref().and_then(|r| r["at"].as_i64()).unwrap_or(0);
     let (orch_active, orch_sum) = (orch_at > 0 && now().saturating_sub(orch_at) < 20_000, orch_last.as_ref().map(|r| short(&s(&r["text"]), 100)).unwrap_or_else(|| "Routes ambient requests and monitors running workers".into()));
-    let spare_quota = spare_quota_suggestions(hive, &latest_quota_snapshot(hive));
-    let (live_overruns, friction_themes, mut scorecard) = crate::db::manager_autopsy::autopsy_bundle(hive);
-    let workflow_preferences = crate::db::habit_miner::mine_recurring_workflow_preferences(hive, now());
-    scorecard["workflow_preferences_count"] = json!(workflow_preferences.len());
-    json!([{"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run{"consolidating"}else{"watching"},"status_label":if cm_run{"Consolidating…"}else{"Watching"},"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"retrospective_cursor_ms":ms["retrospective_cursor_ms"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_decisions(hive,"").len(),"summary":cm_sum,"last_summary":ms["last_summary"],"history":history,"spare_quota_suggestions":spare_quota,"adaptation_scorecard":scorecard,"live_overruns":live_overruns,"friction_themes":friction_themes,"workflow_preferences":workflow_preferences},{"id":"continuous_indexer","name":"Index My Life (Continuous)","enabled":il["enabled"],"status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gap_rows.len(),"gaps":gap_rows,"recent_runs":recent_runs},{"id":"orchestrator","name":"Orchestrator","status":if orch_active{"working"}else{"watching"},"status_label":if orch_active{"Routing…"}else{"Watching"},"last_run_at":orch_at,"summary":orch_sum}])
+    let open_dec = if summary_only { cnt("select count(*) as n from objects where kind='manager_decision' and status='open'") as usize } else { open_decisions(hive, "").len() };
+    let mut last_sum = ms["last_summary"].clone();
+    if summary_only { if let Some(m) = last_sum.as_object_mut() { m.remove("changes"); } }
+    let mut cm = json!({"id":"consolidation_manager","name":"Consolidation Manager","status":if cm_run{"consolidating"}else{"watching"},"status_label":if cm_run{"Consolidating…"}else{"Watching"},"last_run_at":ms["last_run_at"].as_i64().unwrap_or(0),"pending_events":pending,"open_decisions":open_dec,"summary":cm_sum,"last_summary":last_sum,"history":history});
+    if !summary_only {
+        let (spare_quota, (live_overruns, friction_themes, mut scorecard), workflow_preferences) = (spare_quota_suggestions(hive, &latest_quota_snapshot(hive)), crate::db::manager_autopsy::autopsy_bundle(hive), crate::db::habit_miner::mine_recurring_workflow_preferences(hive, now()));
+        scorecard["workflow_preferences_count"] = json!(workflow_preferences.len());
+        for (k, v) in [("retrospective_cursor_ms", json!(ms["retrospective_cursor_ms"].as_i64().unwrap_or(0))), ("spare_quota_suggestions", json!(spare_quota)), ("adaptation_scorecard", scorecard), ("live_overruns", json!(live_overruns)), ("friction_themes", json!(friction_themes)), ("workflow_preferences", json!(workflow_preferences))] { cm[k] = v; }
+    }
+    json!([cm, {"id":"continuous_indexer","name":"Index My Life (Continuous)","enabled":il["enabled"],"status":idx_st,"status_label":idx_lbl,"active_task_id":idx_tid,"summary":idx_sum,"last_run_at":il["last_run_at"].as_i64().unwrap_or(0),"open_gaps":gap_rows.len(),"gaps":gap_rows,"recent_runs":recent_runs}, {"id":"orchestrator","name":"Orchestrator","status":if orch_active{"working"}else{"watching"},"status_label":if orch_active{"Routing…"}else{"Watching"},"last_run_at":orch_at,"summary":orch_sum}])
 }
+pub fn always_on_agents(hive: &Hive) -> Value { always_on_agents_inner(hive, false) }
+pub fn always_on_agents_summary(hive: &Hive) -> Value { always_on_agents_inner(hive, true) }
 const SPARE_QUOTA_MIN_PCT: f64 = 35.0;
 const SPARE_QUOTA_MAX_HOURS: f64 = 48.0;
 fn parse_iso_utc_ms(raw: &str) -> Option<i64> {

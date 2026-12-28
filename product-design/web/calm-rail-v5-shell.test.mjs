@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
-import { devicesPageHtml, resolveHiveTarget } from './panels.js';
+import { devicesPageHtml, taskOutcomeWorkspaceHtml, resolveHiveTarget } from './panels.js';
 import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml, isSubagentBackedWorking, waitingBlockerLabel, isTaskInProgress, isTaskNotStarted, countTaskFilterBuckets, sortDoneTasks, groupFollowUpThreads } from './calm-rail-v5.js';
-import { buildProjectFileTree, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
+import { buildProjectFileTree, isNonRepoArtifactPath, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
@@ -249,16 +249,16 @@ test('#3741/#3711 Sidebar vs header isCloud parity on external Mac checklist ses
   const html = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'hive', agentTab: 'tasks', railTab: 'projects' }, projects: derived, views: [], market: [], esc });
   const railSlice = html.slice(html.indexOf('id="v5-rail"'), html.indexOf('</aside>'));
   const mainSlice = html.slice(html.indexOf('id="v5-main"'));
-  assert.ok(railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-loc="local"') && !railSlice.includes('data-v5-loc="cloud"'), 'sidebar project icon must match local Mac lead and never show Cloud');
-  assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('Running on Mac'), 'header runtime pill must match sidebar');
-  assert.ok(mainSlice.includes('<span class="v5-crumb-cur" title="hive">hive</span>') && !mainSlice.includes('<h1 class="v5-h1">') && !mainSlice.includes('v5-sess-meta') && !mainSlice.includes('Divergent Agent Title'), 'folder-backed named project must show exact folder basename in breadcrumb without repeating H1 title or subtitle header');
+  assert.ok(railSlice.includes('data-v5-proj="hive"') && railSlice.includes('title="hive (Mac,') && !railSlice.includes('v5-rail-loc') && !railSlice.includes('(Cloud'), 'v2 sidebar project row omits noisy per-row location icons and keeps local Mac runtime in tooltip');
+  assert.ok(mainSlice.includes('data-v5-runtime="Mac"') && mainSlice.includes('title="Running on Mac"') && mainSlice.includes('data-v5-runtime-menu="1"') && !mainSlice.includes('v5-rt-badge'), 'v2 header renders quiet clickable muted runtime subtitle (no green/heavy runtime pill)');
+  assert.ok(mainSlice.includes('<span class="v5-hdr-title" title="hive">hive</span>') && !mainSlice.includes('<h1 class="v5-h1">') && !mainSlice.includes('v5-sess-meta') && !mainSlice.includes('Divergent Agent Title'), 'folder-backed named project renders minimal header title without redundant H1 or breadcrumb clutter');
   assert.ok(!mainSlice.includes('data-v5-add-proj-owner') && !mainSlice.includes('Your tasks') && !mainSlice.includes('Owner tasks') && mainSlice.includes('data-v5-atfilt="done"'), 'named project lead page must omit Your tasks/Owner tasks and + Your task control (#4022)');
   const emptyProjSt = { ...st, projects: [{ slug: 'emptyproj', name: 'Empty Project', path: '/Users/you/emptyproj', has_folder: true }], tasks: [] };
   const emptyProjHtml = renderCalmRailShellHtml({ state: emptyProjSt, ui: { route: 'agent', projectSlug: 'emptyproj', agentTab: 'tasks', railTab: 'projects' }, projects: deriveProjects(emptyProjSt), views: [], market: [], esc });
   const emptyMainSlice = emptyProjHtml.slice(emptyProjHtml.indexOf('id="v5-main"'));
-  assert.ok(emptyMainSlice.includes('<span class="v5-crumb-cur" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && !emptyMainSlice.includes('data-v5-add-proj-owner') && !emptyMainSlice.includes('Your tasks') && !emptyMainSlice.includes('Owner tasks'), 'empty named project lead page must omit redundant H1, Lead agent subtitle, and Your tasks (#4022)');
+  assert.ok(emptyMainSlice.includes('<span class="v5-hdr-title" title="emptyproj">emptyproj</span>') && !emptyMainSlice.includes('<h1 class="v5-h1">') && !emptyMainSlice.includes('Lead agent') && emptyMainSlice.includes('Agent tasks') && !emptyMainSlice.includes('data-v5-add-proj-owner') && !emptyMainSlice.includes('Your tasks') && !emptyMainSlice.includes('Owner tasks'), 'empty named project lead page must omit redundant H1, Lead agent subtitle, and Your tasks (#4022)');
   const soloHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', agentKey: 'a:99', agentTab: 'tasks' }, projects: derived, views: [], market: [], esc });
-  assert.ok(soloHtml.includes('<h1 class="v5-h1">Solo Brainstorm</h1>'), 'standalone sessions must keep agent.title as header H1');
+  assert.ok(soloHtml.includes('<span class="v5-hdr-title" title="Solo Brainstorm">Solo Brainstorm</span>'), 'standalone sessions must display agent.title in minimal 48px header');
 });
 
 test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indicator and state transition', async () => {
@@ -300,7 +300,7 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
 
     ctl.openProject('hive');
     assert.ok(htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Mark all read'));
-    assert.ok(!htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"') && htmlNow.includes('Done (2)'), 'project view with unread done tasks must expose unified Done (2) filter tab without separate Unread tab');
+    assert.ok(!htmlNow.includes('data-v5-atfilt="unread"') && htmlNow.includes('data-v5-atfilt="done"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>'), 'project view with unread done tasks must expose unified Done 2 filter tab without parens or separate Unread tab');
     assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"'));
     assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'), 'filter bar must omit All and Waiting tabs');
     assert.ok(htmlNow.includes('data-v5-task="502" title="Unread done 1"><span class="v5-st v5-st-unread"'));
@@ -324,7 +324,7 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
     const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');
     assert.ok(marCall && marCall.body.project === 'hive' && marCall.body.agent_id === 50);
     assert.ok(tasks[1].reviewed_at >= tasks[1].updated && tasks[2].reviewed_at >= tasks[2].updated && st.projects[0].unread_done_count === 0);
-    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('Done (2)') && htmlNow.includes('is-read'), 'Mark all read must clear unread state in-place inside unified Done tab without disappearing tasks');
+    assert.ok(!htmlNow.includes('data-v5-mark-all-read="1"') && htmlNow.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>') && htmlNow.includes('is-read'), 'Mark all read must clear unread state in-place inside unified Done tab without disappearing tasks');
     await clickAttr({ v5Atfilt: 'in_progress' });
 
     // Transfer to Cloud shows in-flight spinner + disabled button, blocks double-clicks, and transitions to Cloud on completion
@@ -426,7 +426,10 @@ test('#3717/#3718 Life Coach completely removed from Web while keeping Owner tas
   assert.ok(!devHtml.includes('Life Coach') && devHtml.includes('Parakeet dictation') && devHtml.includes('Kokoro TTS') && devHtml.includes('tab=transcripts'));
   const ownerState = { now: Date.now(), tasks: [{ id: 1, assignee: 'owner', status: 'open', project: 'hive', title: 'Buy coffee' }, { id: 2, assignee: 'owner', status: 'needs', project: 'hive', title: 'Review doc' }], approvals: [], apps: [], always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }], projects: [{ slug: 'hive', name: 'Hive', has_folder: true }], objects: [] };
   const homeHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'home' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
-  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Buy coffee') && !homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && homeHtml.includes('Always-On') && homeHtml.includes('Knowledge') && homeHtml.includes('Add-ons'));
+  const railFoot = homeHtml.slice(homeHtml.indexOf('class="v5-foot'), homeHtml.indexOf('</aside>'));
+  assert.ok(!homeHtml.includes('Life Coach') && !homeHtml.includes('Your day') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Buy coffee') && !homeHtml.includes('Waiting on you') && !homeHtml.includes('data-v5-more-act') && !homeHtml.includes('data-v5-add-day') && !homeHtml.includes('data-v5-more-day') && homeHtml.includes('id="v5-home-composer"') && !railFoot.includes('Always-On') && railFoot.includes('Knowledge') && railFoot.includes('Settings') && homeHtml.includes('Add-ons') && !homeHtml.includes('data-v5-route="chat"') && !homeHtml.includes('data-v5-route="work"') && !homeHtml.includes('data-v5-route="objects"'));
+  const advHtml = devicesPageHtml({ state: { nodes: [], rules: [] }, settingsTab: 'advanced', accountList: [], sources: [], ago: () => 'now', esc });
+  assert.ok(advHtml.includes('Always-On Monitors') && advHtml.includes('openAlwaysOnRoute'), 'Always-On remains accessible from Settings Advanced tab');
   assert.ok(/data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><\/button>/.test(homeHtml), 'Home sidebar badge must be omitted when only owner tasks exist');
   const projHtml = renderCalmRailShellHtml({ state: ownerState, ui: { route: 'agent', projectSlug: 'hive' }, projects: deriveProjects(ownerState), views: [], market: [], esc });
   assert.ok(!projHtml.includes('Your tasks') && !projHtml.includes('Owner tasks') && !projHtml.includes('Buy coffee'), 'Project view must never render Your tasks or Owner tasks (#4022)');
@@ -897,7 +900,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   };
   const h1Unread = renderCalmRailShellHtml({ state: st1Unread, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(st1Unread), views: [], market: [], esc });
   assert.ok(!h1Unread.includes('data-v5-mark-all-read="1"'), 'Mark all read must stay hidden when fewer than 2 unread items exist');
-  assert.ok(h1Unread.includes('data-v5-toggle-read="601"') && h1Unread.includes('data-v5-toggle-read="602"') && !h1Unread.includes('data-v5-atfilt="unread"'));
+  assert.ok(h1Unread.includes('data-v5-task-menu="601"') && h1Unread.includes('data-v5-task-menu="602"') && !h1Unread.includes('data-v5-toggle-read=') && !h1Unread.includes('data-v5-atfilt="unread"'), 'Done rows expose quiet hover ••• menu without repeating first-layer read buttons');
 
   // 3. #4273 & #4274: Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
   const tV3 = { id: 700, agent_id: 10, project: 'hive', title: 'Ship v3', status: 'done', mode: 'checklist', thread_root_id: 700, updated: now - 4000, reviewed_at: now - 3000 };
@@ -959,21 +962,21 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   const hDurOpen = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'not_started' }, projects: deriveProjects(stDur), views: [], market: [], esc });
   const hDurWork = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'in_progress' }, projects: deriveProjects(stDur), views: [], market: [], esc });
   const hDurDone = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', agentTaskFilter: 'done' }, projects: deriveProjects(stDur), views: [], market: [], esc });
-  const hDurDetail = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 902 }, projects: deriveProjects(stDur), views: [], market: [], esc });
+  const hDurDetail = renderCalmRailShellHtml({ state: stDur, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 902 }, projects: deriveProjects(stDur), views: [], market: [], overlayOutcomeHtml: taskOutcomeWorkspaceHtml({ inspected: durWork, det: null, pTasks: [durWork], hasCanvas: false, kept: false, now, ago: () => 'now', stepInfo: () => ({ label: '' }), esc }), esc });
   assert.ok(hDurOpen.includes('~22m') && hDurOpen.includes('data-v5-duration="1"'), '#4371 Not started row must show ~22m duration estimate');
   assert.ok(hDurWork.includes('4m / ~22m'), '#4371 In progress row must show elapsed / ~est');
   assert.ok(hDurDone.includes('Took 6m'), '#4371 Done row must show actual duration');
-  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('4m / ~22m'), '#4371 Task Detail header must show quiet duration summary');
+  assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('Est 22m / Elapsed 4m') && !hDurDetail.slice(hDurDetail.indexOf('v5-task-ov-head'), hDurDetail.indexOf('</header>')).includes('Working estimate'), '#4371 Task Detail renders quiet duration in single metadata row under H1 without repeating title in top nav');
 });
 
-test('R620/Logs/Composer: /api/orchestrator bare array, Logs cache, client_msg_id, and in-flight refresh queue', async () => {
+test('R620/Composer: /api/orchestrator bare array, client_msg_id, and in-flight refresh queue (no standalone Logs tab)', async () => {
   const now = 1_767_200_000_000, urls = [], posts = [], listeners = new Map();
-  let htmlNow = '', logRenders = 0, deliveryState = { queued_from_at: now - 1000, delivered_through_id: 0 }, chatFetches = 0, releaseInFlight = null;
+  let htmlNow = '', chatFetches = 0, releaseInFlight = null;
   const st = {
     now, approvals: [], apps: [], objects: [], nodes: [],
     always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }],
     projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 701 }],
-    tasks: [{ id: 701, agent_id: 10, project: 'hive', title: 'Logs perf', status: 'working', mode: 'direct', updated: now - 100 }],
+    tasks: [{ id: 701, agent_id: 10, project: 'hive', title: 'Composer perf', status: 'working', mode: 'direct', updated: now - 100 }],
   };
   const fakeRoot = {
     id: 'v5-root', hidden: false, get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
@@ -992,36 +995,109 @@ test('R620/Logs/Composer: /api/orchestrator bare array, Logs cache, client_msg_i
         if (url === '/api/orchestrator?page=recent&tail=80') return [{ id: 1, who: 'hive', text: 'Watcher ready' }];
         if (url.startsWith('/api/tasks/701?session=1&after=')) {
           chatFetches += 1;
-          if (chatFetches === 4) await new Promise(r => { releaseInFlight = r; });
+          if (chatFetches === 2) await new Promise(r => { releaseInFlight = r; });
           const after = Number(url.split('after=')[1] || 0);
-          const log = after === 0 ? [{ id: 10, who: 'owner', text: 'Hi', at: now, delivery: 'queued' }] : (chatFetches >= 5 ? [{ id: 11, who: 'owner', text: 'Follow-up', at: now + 1 }] : []);
-          return { log, delivery_state: deliveryState, subagents: [], has_older: false };
+          const log = after === 0 ? [{ id: 10, who: 'owner', text: 'Hi', at: now }] : (chatFetches >= 3 ? [{ id: 11, who: 'owner', text: 'Follow-up', at: now + 1 }] : []);
+          return { log, subagents: [], has_older: false };
         }
         return { ok: true, log: [], subagents: [] };
       },
       esc, byId: () => byId, getState: () => st,
-      renderSessionLogs: rows => { logRenders += 1; return rows.map(r => `<p>${r.text}:${r.delivery || ''}</p>`).join(''); },
+      renderSessionLogs: rows => rows.map(r => `<p>${r.text}</p>`).join(''),
       renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
     });
     ctl.onHash(); await new Promise(r => setTimeout(r, 15));
     assert.ok(urls.includes('/api/orchestrator?page=recent&tail=80') && !urls.some(u => u.includes('/api/chat?id=0')) && htmlNow.includes('Watcher ready'));
-    globalThis.location.hash = '#project/hive?tab=logs';
+    globalThis.location.hash = '#project/hive';
     ctl.onHash(); await new Promise(r => setTimeout(r, 15));
-    const afterFirst = logRenders;
-    ctl.sync(); await new Promise(r => setTimeout(r, 15));
-    ctl.render(true);
-    assert.equal(logRenders, afterFirst, 'Unchanged Logs poll must skip renderSessionLogs');
-    deliveryState = { queued_from_at: 0, delivered_through_id: 10 };
-    ctl.sync(); await new Promise(r => setTimeout(r, 15));
-    assert.ok(logRenders > afterFirst, 'Delivery-state change must invalidate Logs HTML cache');
+    assert.ok(!htmlNow.includes('data-v5-atab-sess="logs"') && !htmlNow.includes('>Logs<'), 'standalone Logs tab must not render');
     const mkForm = (id, txt) => { const ed = { isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null), setAttribute() {}, innerHTML: txt, childNodes: [{ nodeType: 3, nodeValue: txt }], querySelectorAll: () => [] }; return { id, querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) }; };
     for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('v5-home-composer', 'New session') });
     ctl.sync(); await new Promise(r => setTimeout(r, 10));
-    assert.equal(chatFetches, 4);
+    assert.equal(chatFetches, 2);
     for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('v5-session-composer', 'Follow-up') });
     assert.ok(posts[0]?.body?.client_msg_id && posts[1]?.body?.client_msg_id && posts[0].body.client_msg_id !== posts[1].body.client_msg_id);
     releaseInFlight(); await new Promise(r => setTimeout(r, 20));
-    assert.equal(chatFetches, 5, 'Queued follow-up refresh must run in .finally after in-flight poll');
-    assert.ok(htmlNow.includes('Follow-up'));
+    assert.equal(chatFetches, 3, 'Queued follow-up refresh must run in .finally after in-flight poll');
   } finally { globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; }
+});
+
+test('v2 Files fixes: cross-project file tab isolation, exclude non-repo scratch paths & compact chains, newest-first subagent deliverables', async () => {
+  const now = 1_769_500_000_000;
+  // Fix 2: Exclude /var/lib/hive, /api/files, /tmp from Project files tree + compact single-child dir chains + dedupe in Mentioned in session
+  assert.ok(isNonRepoArtifactPath('/var/lib/hive/work/4407/v34/demo-v3.4.mp4') && isNonRepoArtifactPath('/api/files/881-clip.mp4') && isNonRepoArtifactPath('/tmp/scratch.txt') && !isNonRepoArtifactPath('src/app.js'));
+  const mixedFiles = [
+    { path: '/var/lib/hive/work/4407/v34/vocals/track.wav', rel_path: 'var/lib/hive/work/4407/v34/vocals/track.wav', size: 400 },
+    { path: '/api/files/912-preview.mp4', rel_path: '/api/files/912-preview.mp4', size: 900 },
+    { path: '/tmp/debug.log', rel_path: '/tmp/debug.log', size: 120 },
+    { path: '/repo/packages/core/src/index.js', rel_path: 'packages/core/src/index.js', size: 250 },
+    { path: '/repo/README.md', rel_path: 'README.md', size: 100 },
+  ];
+  const tree = buildProjectFileTree(mixedFiles);
+  assert.equal(tree.fileCount, 2, 'non-repo scratch/API paths must be excluded from Project files tree');
+  assert.deepEqual(tree.dirs.map(d => [d.name, d.path, d.fileCount]), [['packages/core/src', 'packages/core/src', 1]], 'single-child dir chain must compact to packages/core/src');
+  assert.ok(!tree.dirs.some(d => /var|api|tmp/.test(d.name)));
+
+  // Fix 3: Mentioned in session collects paths across ALL project tasks + subagent outcomes sorted newest-first
+  const tasks = [
+    { id: 1, agent_id: 10, project: 'demo', title: 'Old export', status: 'done', updated: now - 60_000, outcome: 'Built /var/lib/hive/work/4407/v34/demo-v3.4.mp4 and README.md' },
+    { id: 2, agent_id: 11, project: 'demo', parent_task_id: 1, is_subagent: true, title: 'Render v3.5', status: 'done', updated: now - 5_000, outcome: 'Delivered /var/lib/hive/work/4407/v35/demo-v3.5.mp4' },
+  ];
+  const subagents = [
+    { id: 'sub-9', name: 'Final muxer', status: 'done', updated: now - 1_000, summary: 'Uploaded /api/files/912-preview.mp4 and /var/lib/hive/work/4407/v35/demo-v3.5.mp4' },
+  ];
+  const mentioned = extractSessionMentionedFiles(tasks, subagents);
+  assert.equal(mentioned[0].name, '912-preview.mp4');
+  assert.equal(mentioned[1].name, 'demo-v3.5.mp4', 'newest subagent deliverable must sort ahead of older v3.4');
+  assert.ok(mentioned.findIndex(f => f.name === 'demo-v3.5.mp4') < mentioned.findIndex(f => f.name === 'demo-v3.4.mp4'));
+  const filesPaneHtml = renderRightPanelHtml({ open: true, tab: 'files', projectSlug: 'demo', projectFiles: mixedFiles, mentionedFiles: mentioned, esc });
+  assert.ok(filesPaneHtml.includes('Mentioned in session') && filesPaneHtml.includes('demo-v3.5.mp4') && filesPaneHtml.includes('packages/core/src'));
+  assert.equal((filesPaneHtml.match(/data-v5-open-file="\/api\/files\/912-preview\.mp4"/g) || []).length, 1, '912-preview.mp4 must appear once, never duplicated between Mentioned and Project files');
+  assert.ok(!filesPaneHtml.includes('data-v5-dir-toggle="var"'), 'var/lib/hive 7-level pyramid must never appear in Project files');
+
+  // Fix 1: Switching projects clears/scopes open file tab so Project A file breadcrumb never leaks into Project B
+  const store = new Map(), listeners = new Map();
+  let htmlNow = '';
+  const fakeRoot = {
+    id: 'v5-root', hidden: false, get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (listeners.get(t) || listeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location, origLS = globalThis.localStorage;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+  try {
+    const st = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      projects: [
+        { slug: 'proj-a', name: 'Proj A', path: '/Users/you/proj-a', has_folder: true, lead_agent_id: 10, lead_task_id: 1 },
+        { slug: 'proj-b', name: 'Proj B', path: '/Users/you/proj-b', has_folder: true, lead_agent_id: 20, lead_task_id: 3 },
+      ],
+      tasks: [
+        ...tasks.map(t => ({ ...t, project: 'proj-a' })),
+        { id: 3, agent_id: 20, project: 'proj-b', title: 'B work', status: 'working', updated: now - 2000 },
+      ],
+    };
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        if (url.startsWith('/api/file-preview')) return { path: '/var/lib/hive/work/4407/demo-v3.4.mp4', name: 'demo-v3.4.mp4', kind: 'video', raw_url: '/api/file-preview?raw=1' };
+        if (url.includes('/files')) return { files: [{ path: '/Users/you/proj-b/app.js', rel_path: 'app.js', size: 50 }] };
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('proj-a');
+    ctl.openFile('/var/lib/hive/work/4407/demo-v3.4.mp4');
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(htmlNow.includes('demo-v3.4.mp4') && ctl.getRightPanelTabs().some(t => t.kind === 'file' && t.title === 'demo-v3.4.mp4'));
+    ctl.openProject('proj-b');
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(!ctl.getRightPanelTabs().some(t => t.kind === 'file'), 'switching to proj-b must not inherit proj-a open file tab');
+    assert.ok(!htmlNow.includes('demo-v3.4.mp4'), 'proj-a file breadcrumb must NEVER leak into proj-b');
+    ctl.openProject('proj-a');
+    assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'file' && t.title === 'demo-v3.4.mp4'), 'returning to proj-a restores its own scoped tabs');
+  } finally { globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.localStorage = origLS; }
 });

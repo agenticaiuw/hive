@@ -124,7 +124,8 @@ struct HomeComposer: View {
                     VoiceMic(target: .composer)
                     ChatEditor(text: $s.input, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, fontSize: 13.5, onMarkedChange: { imeMarked = $0 }, submit: { submit($0) }, attach: { _ in focused = true }, attachmentError: { s.statusNote = "Couldn't read picture" })
                         .frame(height: expanded ? 48 : 26)
-                        .overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text("Ask or delegate anything…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
+                        .overlay(alignment: .topLeading) { if s.input.isEmpty && !imeMarked { Text("Ask Hive anything…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.leading, 5).padding(.top, 2).allowsHitTesting(false) } }
+                    Text("fn").font(mono(10.5)).foregroundStyle(Ink.faint).padding(.horizontal, 6).frame(height: 22).background(Ink.bg, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line)).help("Hold fn to dictate")
                     Button { _ = submit() } label: { Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.on : Ink.honey, in: Circle()) }.buttonStyle(HandPlain()).disabled(blank).help("Send")
                 }
                 if expanded && (!inlineFolder.isEmpty || s.developerMode) {
@@ -704,6 +705,8 @@ struct DevicesPage: View {
                             }
                         }
                         Hair()
+                        navRow("dot.radiowaves.left.and.right", "Always-On Monitors", "Background monitors, Consolidation Manager & Index My Life", badge: s.alwaysOnAgents.isEmpty ? "" : "\(s.alwaysOnAgents.count)") { s.requestWorkspaceRoute("alwaysOn") }
+                        Hair()
                         devRow("square.and.arrow.up", "Share & Migrate Hive Setup", "Export PII-scrubbed Apps, rules & theme, or import with automatic migration") {
                             Button("Export Setup") { s.exportHiveSetup() }.buttonStyle(Pill())
                             Button("Import Setup") { s.importHiveSetup() }.buttonStyle(Pill())
@@ -786,7 +789,7 @@ struct DevicesPage: View {
                                 Image(systemName: icon(n.kind)).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                                 Text(n.name.isEmpty ? n.kind : n.name).font(Ink.bodyFont(.medium)).lineLimit(1)
                                 Spacer()
-                                if s.now - n.seen < 90_000 { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(IdeStore.ago(s.now, n.seen)).font(Ink.metaFont).foregroundStyle(Ink.faint) }
+                                if n.isOnline(now: s.now) { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(n.seen > 0 ? "Offline, \(IdeStore.ago(s.now, n.seen))" : "Offline").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             }.padding(.horizontal, 14).frame(height: 48)
                         }
                     }

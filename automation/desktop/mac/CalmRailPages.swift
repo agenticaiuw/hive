@@ -23,7 +23,7 @@ extension CalmRailV5RootView {
                         Spacer()
                         Text("\(waiting.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.honey)
                     }
-                    Card {
+                    FlatHairlineList {
                         ForEach(Array(waiting.enumerated()), id: \.element.id) { idx, t in
                             if idx > 0 { Hair() }
                             let m = CalmRailModel.rowMeta(for: t, now: s.now, projectLabel: CalmRailModel.projectLabel(for: t.project, projects: s.projects))
@@ -49,7 +49,7 @@ extension CalmRailV5RootView {
                         }
                         Text("\(readyToReview.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.good)
                     }
-                    Card {
+                    FlatHairlineList {
                         ForEach(Array(shownReview.enumerated()), id: \.element.id) { idx, t in
                             if idx > 0 { Hair() }
                             let title = CalmRailModel.cleanTitle(t.title.isEmpty ? t.displayTitle : t.title)
@@ -113,8 +113,8 @@ extension CalmRailV5RootView {
                         Spacer()
                         FilterField(prompt: "Filter \(col.label.lowercased())…", text: $viewQuery)
                     }
-                    Card {
-                        if rows.isEmpty { Text("No items yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
+                    FlatHairlineList {
+                        if rows.isEmpty { Text("No items yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 14) }
                         ForEach(Array(rows.prefix(80).enumerated()), id: \.element.id) { idx, e in
                             if idx > 0 { Hair() }
                             let exp = expandedKey == e.id
@@ -146,8 +146,8 @@ extension CalmRailV5RootView {
                             filterPill("Marketplace (\((s.market ?? []).count))", active: addonsTab == 1) { addonsTab = 1; expandedKey = nil; if s.market == nil { s.searchMarket("") } }
                         }
                     }
-                    Card {
-                        if list.isEmpty { Text(addonsTab == 0 ? "No installed add-ons yet." : "Loading Marketplace…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
+                    FlatHairlineList {
+                        if list.isEmpty { Text(addonsTab == 0 ? "No installed add-ons yet." : "Loading Marketplace…").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 14) }
                         ForEach(Array(list.enumerated()), id: \.element.id) { idx, a in
                             if idx > 0 { Hair() }
                             let exp = expandedKey == "app:\(a.slug)", inst = s.apps.contains { $0.slug == a.slug }
@@ -321,8 +321,8 @@ extension CalmRailV5RootView {
                 Spacer()
                 Text("\(watchingCount) watching").font(Ink.bodyFont.monospacedDigit()).foregroundStyle(Ink.muted)
             }
-            Card {
-                if s.alwaysOnAgents.isEmpty { Text("No background monitors running.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14) }
+            FlatHairlineList {
+                if s.alwaysOnAgents.isEmpty { Text("No background monitors running.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 14) }
                 ForEach(Array(s.alwaysOnAgents.enumerated()), id: \.element.id) { idx, a in
                     if idx > 0 { Hair() }
                     zeroSubtitleRow(dot: a.status != "paused" ? Ink.good : Ink.strong, title: a.name, right: a.lastRunAt > 0 ? IdeStore.ago(s.now, a.lastRunAt) : a.statusLabel) {
@@ -337,7 +337,7 @@ extension CalmRailV5RootView {
                         Spacer()
                         Text("\(s.specialists.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                     }
-                    Card {
+                    FlatHairlineList {
                         ForEach(Array(s.specialists.enumerated()), id: \.element.itemKey) { idx, sp in
                             if idx > 0 { Hair() }
                             let exp = expandedKey == sp.itemKey

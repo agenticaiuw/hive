@@ -54,8 +54,18 @@ final class IdeStore: ObservableObject {
     @Published var rightPanelFullscreen = false
     @Published var rightPanelWidth: CGFloat = 420
     @Published var rightPanelTab: RightPanelTab = .subagents {
-        didSet { defaults.set(rightPanelTab.rawValue, forKey: "hive.rightPanelTab") }
+        didSet {
+            defaults.set(rightPanelTab.rawValue, forKey: "hive.rightPanelTab")
+            if !syncingRightPanelTab { syncRightPanelTabFromLegacy(rightPanelTab) }
+        }
     }
+    @Published var rightPanelScopeKey = "global"
+    @Published var rightPanelTabsByScope: [String: [RightPanelTabItem]] = [:]
+    @Published var activeRightPanelTabIdByScope: [String: String] = [:]
+    var rightPanelFileModelsByTab: [String: FileViewerModel] = [:]
+    var syncingRightPanelTab = false
+    @Published var workspaceRouteNavSeq = 0
+    var workspaceRouteNavTarget = ""
     @Published var rightPanelShowFilesList = false
     @Published var rightPanelProjectFiles: [ProjectFileEntry] = []
     @Published var rightPanelLoadingFiles = false

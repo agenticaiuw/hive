@@ -393,3 +393,94 @@ fn scheduler_steer_dedup_followup_premature_done_redirect_reconcile_resume_and_s
     hive.message_task(s_tid, 0, "Owner override", "owner").unwrap();
     assert!(hive.check_spin_breaker(s_tid).is_ok());
 }
+
+#[test]
+fn end_turn_anchor_protection_and_reopen_to_waiting_on_survives_reconcile() {
+    let (hive, ts) = (make_test_hive(), now());
+    let mk_a = |k: &str, r: &str, nm: &str, st: &str| hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,?,?,?,?,?,?)", args!(k, r, nm, st, ts, ts));
+    let mk_t = |rid: i64, p: &str, ti: &str, q: &str, st: &str, a: i64, m: &str, tr: i64, out: &str, comp: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,completed_at,at,updated) values(?,?,?,?,'[\"vm\"]','normal',?,?,?,?,?,?,?,?)", args!(rid, p, ti, q, st, a, m, tr, out, comp, ts - 10_000, ts - 10_000));
+    let (aid, interim) = (mk_a("antigravity", "worker", "Bopomo Lead", "working"), "Track A Studio TTS 714-utterance corpus verified; background timer waiting for Colab GPU.");
+    let train_tid = mk_t(0, "bopomo", "Build & train Track A studio TTS", "Train Track A", "working", aid, "checklist", 1, interim, 0);
+    hive.db.run("update agents set task_id=? where id=?", args!(train_tid, aid)); hive.with_evidence_mut(aid, |ev| ev.turn_started_at = ts - 1_000);
+    let q_tid = mk_t(0, "bopomo", "Explain how to type phrase", "how do i say it?", "done", aid, "checklist", 1, "Full phonetic answer.", ts);
+    hive.db.run("update tasks set updated=? where id=?", args!(ts, q_tid));
+    hive.last.lock().unwrap().insert(aid, json!({"done": true, "reply": "", "outcome": "Answered question; Track A training still running.", "_from_mcp_end_turn": true}).to_string());
+    hive.after_turn(aid, train_tid, "completed", None);
+    let r1 = hive.db.get("select status, outcome, completed_at from tasks where id=?", args!(train_tid)).unwrap();
+    assert!(s(&r1["status"]) != "done" && r1["completed_at"].as_i64() == Some(0) && s(&r1["outcome"]) == interim);
+    hive.db.run("update tasks set status='idle' where id=?", args!(train_tid)); hive.tick();
+    let r1a = hive.db.get("select status, outcome from tasks where id=?", args!(train_tid)).unwrap();
+    assert!(s(&r1a["status"]) != "done" && s(&r1a["outcome"]) == interim);
+    let (lead_aid, sub_aid) = (mk_a("antigravity", "worker", "Project Lead", "working"), mk_a("antigravity", "subagent", "Backend Worker", "working"));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Ship v2','vm','{\"project\":\"demo\"}','direct',?)", args!(ts));
+    let lead_root = mk_t(lead_req, "demo", "Ship v2", "Ship v2", "working", lead_aid, "direct", 0, "", 0);
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Build API','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "demo"}).to_string(), ts));
+    let (sub_tid, wait_ck) = (mk_t(sub_req, "demo", "Build API", "Build API", "working", sub_aid, "direct", 0, "", 0), mk_t(lead_req, "demo", "Ship API", "Ship v2", "waiting_on", lead_aid, "checklist", 0, "", 0));
+    hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(sub_tid, json!([sub_tid]).to_string(), wait_ck));
+    hive.last.lock().unwrap().insert(lead_aid, json!({"done": true, "reply": "", "outcome": "Delegated API track to subagent.", "_from_mcp_end_turn": true}).to_string());
+    hive.after_turn(lead_aid, lead_root, "completed", None);
+    let lr = hive.db.get("select status, outcome, completed_at from tasks where id=?", args!(lead_root)).unwrap();
+    assert!(s(&lr["status"]) != "done" && lr["completed_at"].as_i64() == Some(0) && s(&lr["outcome"]).is_empty());
+    let premature = mk_t(lead_req, "demo", "Rename mismatched identifiers", "Rename identifiers", "done", lead_aid, "checklist", 1, "Stale premature wrap-up", ts - 500);
+    hive.db.run("update tasks set reviewed_at=? where id=?", args!(ts - 400, premature));
+    hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "why": "Track 1 running"}), lead_aid, lead_root).unwrap();
+    let r2 = hive.db.get("select status, completed_at, reviewed_at, outcome from tasks where id=?", args!(premature)).unwrap();
+    assert_eq!((s(&r2["status"]).as_str(), r2["completed_at"].as_i64(), r2["reviewed_at"].as_i64(), s(&r2["outcome"]).as_str()), ("waiting_on", Some(0), Some(0), ""));
+    hive.db.run("update tasks set outcome='Interim note', completed_at=? where id=?", args!(ts - 500, premature));
+    hive.reconcile_statuses(); hive.tick();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(premature)).unwrap()["status"]), "waiting_on");
+    hive.db.run("update tasks set status='done', completed_at=?, outcome='Old summary' where id=?", args!(ts, premature));
+    hive.tool_inner("end_tasks", &json!({"task": premature, "done": false, "depends_on": [sub_tid], "outcome": "Track 1 running; Track 2 queued."}), lead_aid, lead_root).unwrap();
+    let r3 = hive.db.get("select status, completed_at, outcome from tasks where id=?", args!(premature)).unwrap();
+    hive.reconcile_statuses();
+    assert_eq!((s(&r3["status"]).as_str(), r3["completed_at"].as_i64(), s(&r3["outcome"]).as_str(), s(&hive.db.get("select status from tasks where id=?", args!(premature)).unwrap()["status"]).as_str()), ("waiting_on", Some(0), "Track 1 running; Track 2 queued.", "waiting_on"));
+}
+
+#[test]
+fn backlog_prevention_unmet_deps_same_project_auth_lead_priority_and_thread_safe_wakeup() {
+    let (hive, ts) = (make_test_hive(), now());
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+    let mk_a = |k: &str, r: &str, nm: &str, st: &str, th: &str| hive.db.run("insert into agents(task_id,kind,role,name,status,thread,at,updated) values(0,?,?,?,?,?,?,?)", args!(k, r, nm, st, th, ts, ts));
+    let mk_t = |rid: i64, p: &str, ti: &str, q: &str, st: &str, a: i64, m: &str, dep: i64, out: &str, comp: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,outcome,completed_at,at,updated) values(?,?,?,?,'[\"vm\"]','normal',?,?,?,?,?,?,?,?)", args!(rid, p, ti, q, st, a, m, dep, out, comp, ts, ts));
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('alpha','Alpha','/tmp/alpha','mac',?),('beta','Beta','/tmp/beta','mac',?)", args!(ts, ts));
+    let aid = mk_a("antigravity", "worker", "Lead", "working", "");
+    let prereq = mk_t(0, "alpha", "Prereq", "q", "working", aid, "direct", 0, "", 0);
+    let (dep_d, dep_ck) = (mk_t(0, "alpha", "Deploy", "q", "working", aid, "direct", prereq, "", 0), mk_t(0, "alpha", "Publish", "q", "working", aid, "checklist", prereq, "", 0));
+    assert!(hive.finish(aid, dep_d, &json!({"done": true, "outcome": "Staging verified", "outcome_html": "<div>Preview</div>"})));
+    let dr = hive.db.get("select status, completed_at, outcome, outcome_html from tasks where id=?", args!(dep_d)).unwrap();
+    assert_eq!((s(&dr["status"]).as_str(), dr["completed_at"].as_i64(), s(&dr["outcome"]).as_str(), s(&dr["outcome_html"]).as_str()), ("waiting_on", Some(0), "Staging verified", "<div>Preview</div>"));
+    let end_ck: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": dep_ck, "done": true, "outcome": "Pkg built"}), aid, prereq).unwrap())).unwrap();
+    assert_eq!((s(&end_ck["updated"][0]["status"]).as_str(), st_of(dep_ck).as_str(), hive.db.get("select completed_at from tasks where id=?", args!(dep_ck)).unwrap()["completed_at"].as_i64()), ("waiting_on", "waiting_on", Some(0)));
+    hive.db.run("update tasks set status='done', completed_at=? where id=?", args!(ts, dep_ck));
+    hive.tool_inner("end_tasks", &json!({"task": dep_ck, "done": false, "why": "Need confirmation", "need": "Confirm rollout", "outcome": "Rollout plan ready with staged checks and rollback.", "options": [{"label": "Proceed", "recommended": true}]}), aid, prereq).unwrap();
+    assert_eq!(hive.db.get("select completed_at from tasks where id=?", args!(dep_ck)).unwrap()["completed_at"].as_i64(), Some(0));
+    let (ck_ready, ck_tgt) = (mk_t(0, "alpha", "Ready ck", "q", "idle", aid, "checklist", 0, "Shipped", ts), mk_t(0, "alpha", "Tgt ck", "q", "idle", aid, "checklist", 0, "Shipped", ts));
+    let sreq = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": prereq, "target_tasks": [ck_tgt]}).to_string(), ts));
+    mk_t(sreq, "alpha", "Sub", "q", "working", 0, "direct", 0, "", 0); hive.reconcile_statuses();
+    assert_eq!((st_of(ck_ready).as_str(), st_of(ck_tgt).as_str(), st_of(dep_d).as_str()), ("done", "idle", "waiting_on"));
+    let old_l = mk_a("claude", "external", "antigravity:oldlead123", "idle", "");
+    for i in 0..4 { mk_t(0, "beta", &format!("Done {i}"), "q", "done", old_l, "checklist", 0, "ok", ts - 8000); }
+    let old_ck = mk_t(0, "beta", "Stale beta ck", "Ship fix", "open", old_l, "checklist", 0, "", 0);
+    let live_e = mk_a("claude", "external", "antigravity:liveext456", "working", "");
+    let live_t = mk_t(0, "beta", "Live ext", "Ship fix and build A and B", "working", live_e, "external", 0, "", 0);
+    hive.db.run("update projects set lead_agent_id=? where slug='beta'", args!(old_l)); hive.db.run("update agents set task_id=? where id=?", args!(live_t, live_e));
+    assert_eq!(super::project_lead::resolve_project_lead(&hive, "beta").map(|(a, _)| a), Some(live_e));
+    hive.db.run("update agents set status='working' where id=?", args!(old_l)); hive.db.run("update projects set lead_agent_id=? where slug='beta'", args!(old_l));
+    assert_eq!(super::project_lead::resolve_project_lead(&hive, "beta").map(|(a, _)| a), Some(old_l));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck_tgt, "done": true, "outcome": "Cross project"}), live_e, live_t).is_err());
+    assert!(hive.tool_inner("end_tasks", &json!({"task": old_ck, "done": true, "outcome": "Reconciled in beta"}), live_e, live_t).is_ok() && st_of(old_ck) == "done");
+    let old_ck2 = mk_t(0, "beta", "Superseded ck", "Ship fix", "open", old_l, "checklist", 0, "", 0);
+    for i in 0..6 { mk_t(0, "beta", &format!("W {i}"), "q", "waiting_on", live_e, "checklist", 0, "", 0); }
+    let added: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Build A", "quote": "Ship fix", "writes": ["src/a.rs"], "replaces": old_ck2}, {"title": "Build B", "quote": "build A and B", "writes": ["src/b.rs"], "after": 0}]}), live_e, live_t).unwrap())).unwrap();
+    assert!(st_of(old_ck2) == "dropped" && added["warnings"].as_array().is_some_and(|w| w.iter().any(|x| s(x).contains("do not overlap"))) && s(&added["backlog_warning"]).contains("Backlog alert"));
+    let sub_r: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &json!({"title": "Sub", "prompt": "Check", "provider": "codex", "model": "gpt-6.2-sol", "effort": "low", "depends_on": [old_ck]}), live_e, live_t).unwrap())).unwrap();
+    assert!(s(&sub_r["warning"]).contains("depends_on"));
+    let lead_a = mk_a("codex", "worker", "Native Lead", "idle", "thr-keep-99");
+    let (lead_r, open_ck) = (mk_t(0, "beta", "Lead root", "q", "done", lead_a, "direct", 0, "Done", ts), mk_t(0, "beta", "Next unblocked", "q", "open", lead_a, "checklist", 0, "", 0));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_r, lead_a)); hive.tick();
+    let ag = hive.db.get("select status, thread from agents where id=?", args!(lead_a)).unwrap();
+    assert!(s(&ag["status"]) == "working" && s(&ag["thread"]) == "thr-keep-99" && hive.db.get("select 1 from log where agent_id=? and task_id=? and who='hive-dependency'", args!(lead_a, open_ck)).is_some());
+    hive.db.run("update agents set status='idle' where id=?", args!(lead_a)); hive.start_agent(open_ck);
+    assert_eq!(s(&hive.db.get("select thread from agents where id=?", args!(lead_a)).unwrap()["thread"]), "thr-keep-99");
+}

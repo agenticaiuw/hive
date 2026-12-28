@@ -130,9 +130,16 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
         }
         let mut path = crate::db::canonical_folder(&s(&row["path"]));
         if path.is_empty() {
-            if let Some(tf) = task_folders.get(&slug.to_ascii_lowercase()) {
-                path = tf.clone();
-                row["path"] = json!(path);
+            let slug_low = slug.to_ascii_lowercase();
+            if let Some(tf) = task_folders.get(&slug_low) {
+                let tf_norm = norm_p(tf);
+                let tf_base = folder_basename(tf).to_ascii_lowercase();
+                let owned_by_other = path_to_slug.get(&tf_norm).is_some_and(|owner| owner != &slug_low)
+                    || (!tf_base.is_empty() && tf_base != slug_low && named_slugs.contains(&tf_base));
+                if !owned_by_other {
+                    path = tf.clone();
+                    row["path"] = json!(path);
+                }
             } else if (slug.contains('/') || slug.contains('\\')) && !hive_protocol::is_ephemeral_workspace_dir(&slug) {
                 path = crate::db::canonical_folder(&slug);
                 row["path"] = json!(path);

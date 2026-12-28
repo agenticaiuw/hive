@@ -229,6 +229,23 @@ func quietFilterTab(_ title: String, active: Bool, action: @escaping () -> Void)
     }.buttonStyle(HandPlain()).handCursor()
 }
 
+func quietFilterTab(_ title: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(Ink.metaFont(.medium))
+                .foregroundStyle(active ? Ink.text : Ink.muted)
+            Text("\(count)")
+                .font(Ink.metaFont(.medium).monospacedDigit())
+                .foregroundStyle(active ? Ink.muted : Ink.faint)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 9).frame(height: 26)
+        .background(active ? Ink.on.opacity(0.9) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(RoundedRectangle(cornerRadius: 6))
+    }.buttonStyle(HandPlain()).handCursor()
+}
+
 // A top-bar tab; `count` is one quiet grey number (never an alert color) for what is waiting on you.
 func tabButton(_ title: String, on: Bool, count: Int = 0, urgent: Bool = false, tap: @escaping () -> Void) -> some View {
     Button(action: tap) {
@@ -237,6 +254,28 @@ func tabButton(_ title: String, on: Bool, count: Int = 0, urgent: Bool = false, 
             if count > 0 { Text("\(count)").font(Ink.metaFont(.semibold)).foregroundStyle(urgent ? Ink.honey : Ink.muted).padding(.horizontal, 6).padding(.vertical, 1).background(urgent ? Ink.honeyBg : Ink.hover, in: Capsule()) }
         }.padding(.horizontal, 11).frame(height: 28).background(on ? Ink.on : Color.clear, in: Capsule()).contentShape(Capsule())
     }.buttonStyle(HandPlain())
+}
+
+struct FlatHairlineList<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Hair()
+            content
+            Hair()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct LazyFlatHairlineList<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Hair()
+            LazyVStack(alignment: .leading, spacing: 0) { content }
+            Hair()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
 }
 
 struct Card<Content: View>: View {
@@ -445,39 +484,4 @@ class QuickBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func noResponder(for eventSelector: Selector) {} // never trigger macOS alert beeps on floating panels
-}
-
-struct SpecialistsFooter: View {
-    @ObservedObject var s: IdeStore; @State private var open = false
-    var body: some View {
-        if !s.specialists.isEmpty {
-            let activeN = s.specialists.filter { $0.status == "active" }.count, dormantN = s.specialists.count - activeN
-            let summary = [activeN > 0 ? "\(activeN) active" : "", dormantN > 0 ? "\(dormantN) dormant" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
-            VStack(alignment: .leading, spacing: 0) {
-                Hair()
-                Button { open.toggle() } label: {
-                    HStack(spacing: 12) { Text(summary.isEmpty ? "\(s.specialists.count) available" : summary).font(Ink.metaFont).foregroundStyle(Ink.faint); Spacer(); HStack(spacing: 5) { Text("Specialists").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted) } }.padding(.vertical, 12).contentShape(Rectangle())
-                }.buttonStyle(HandPlain()).handCursor()
-                if open {
-                    Card {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(s.specialists.enumerated()), id: \.element.itemKey) { idx, sp in
-                                if idx > 0 { Hair() }
-                                let active = sp.status == "active", sub = !sp.description.isEmpty ? sp.description : sp.projects.joined(separator: ", ")
-                                HStack(spacing: 8) {
-                                    Button { s.summonSpecialist(sp) } label: {
-                                        HStack(spacing: 10) {
-                                            VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sp.title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1); if !active { Tag(text: "Dormant", color: Ink.muted, fill: Ink.hover).fixedSize() } }; if !sub.isEmpty { Text(sub).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) } }; Spacer(minLength: 6)
-                                            if sp.lastUsedAt > 0 { Text(IdeStore.ago(s.now, sp.lastUsedAt)).font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
-                                        }.contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor().help("Summon specialist")
-                                    OverflowMenuButton(help: "Specialist actions") { close in DarkPopoverRow(title: sp.taskId > 0 ? "Open session" : "Summon", icon: sp.taskId > 0 ? "arrow.up.right" : "play") { close(); s.summonSpecialist(sp) }; if sp.id > 0 && active { DarkPopoverRow(title: "Mark dormant", icon: "moon") { close(); s.setSpecialistState(sp, status: "dormant") } }; if sp.id > 0 { Hair().padding(.vertical, 2); DarkPopoverRow(title: "Archive", icon: "archivebox", destructive: true) { close(); s.setSpecialistState(sp, status: "archived") } } }
-                                }.padding(.horizontal, 12).padding(.vertical, 9).contextMenu { Button(sp.taskId > 0 ? "Open session" : "Summon") { s.summonSpecialist(sp) }; if sp.id > 0 && active { Button("Mark dormant") { s.setSpecialistState(sp, status: "dormant") } }; if sp.id > 0 { Divider(); Button("Archive", role: .destructive) { s.setSpecialistState(sp, status: "archived") } } }
-                            }
-                        }
-                    }
-                }
-            }.padding(.top, 16)
-        }
-    }
 }

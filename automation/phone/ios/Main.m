@@ -134,6 +134,11 @@ static uint16_t pairingPort(void) {
 - (void)maybeStartOnActive {
 #if TARGET_OS_SIMULATOR
     if (NSProcessInfo.processInfo.environment[@"HIVE_PROBE"] || NSProcessInfo.processInfo.environment[@"HIVE_SMOKE"]) { [self start]; return; }
+#else
+    if (!self.started && !self.phoneControlRequested && HiveLink.shared.autoStartPhoneControl) {
+        NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+        if ([NSFileManager.defaultManager fileExistsAtPath:[docs URLByAppendingPathComponent:@"developer-pairing.plist"].path]) { [HiveLink.shared requestPhoneControl]; return; }
+    }
 #endif
     if (self.phoneControlRequested) [self start];
 }
@@ -147,8 +152,10 @@ static uint16_t pairingPort(void) {
 }
 - (void)endBg { if (self.backgroundTask != UIBackgroundTaskInvalid) { [UIApplication.sharedApplication endBackgroundTask:self.backgroundTask]; self.backgroundTask = UIBackgroundTaskInvalid; } }
 - (void)keepBg { if (self.backgroundTask == UIBackgroundTaskInvalid) self.backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Hive Phone Control" expirationHandler:^{ [self endBg]; }]; }
-- (void)applicationWillResignActive:(UIApplication *)a { [self keepBg]; }
-- (void)sceneWillResignActive:(UIScene *)s { [(HiveLauncher *)UIApplication.sharedApplication.delegate keepBg]; }
+- (void)applicationWillResignActive:(UIApplication *)a { [self keepBg]; [HiveLink.shared appWillResignActive]; }
+- (void)sceneWillResignActive:(UIScene *)s { [(HiveLauncher *)UIApplication.sharedApplication.delegate keepBg]; [HiveLink.shared appWillResignActive]; }
+- (void)applicationDidEnterBackground:(UIApplication *)a { [self keepBg]; [HiveLink.shared appDidEnterBackground]; }
+- (void)sceneDidEnterBackground:(UIScene *)s { [(HiveLauncher *)UIApplication.sharedApplication.delegate keepBg]; [HiveLink.shared appDidEnterBackground]; }
 - (void)applicationDidBecomeActive:(UIApplication *)a { [self endBg]; [HiveLink.shared appDidBecomeActive]; [self maybeStartOnActive]; }
 - (void)sceneDidBecomeActive:(UIScene *)s { HiveLauncher *a = (HiveLauncher *)UIApplication.sharedApplication.delegate; [a endBg]; [HiveLink.shared appDidBecomeActive]; [a maybeStartOnActive]; }
 

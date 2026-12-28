@@ -152,7 +152,7 @@ export function deriveProjects(state) {
   const isArchived = p => String(p?.status || '').toLowerCase() === 'archived';
   const hasFolderOf = p => Boolean(p?.has_folder || p?.hasFolder || String(p?.path || '').trim() || String(p?.vm_path || p?.vmPath || '').trim());
   const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
-  const ensure = (sl, p) => map.get(sl) || (map.set(sl, { slug: sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, ownWaiting: 0, subWaitFromTasks: 0, subOwnerWaiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0, lastOutcomeAt: Number(p?.last_outcome_at || 0), createdAt: Number(p?.created_at || 0) }), map.get(sl));
+  const ensure = (sl, p) => { const k = String(sl || '').toLowerCase(); return map.get(k) || (map.set(k, { slug: p?.slug || sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, ownWaiting: 0, subWaitFromTasks: 0, subOwnerWaiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0, lastOutcomeAt: Number(p?.last_outcome_at || 0), createdAt: Number(p?.created_at || 0) }), map.get(k)); };
   const namedReg = reg.filter(p => { const s = String(p?.slug || '').trim(); return s && !isPathLike(normFsPath(s)); });
   for (const p of reg) {
     if (isArchived(p)) continue;
@@ -416,7 +416,7 @@ export function groupProjectTasks(rows = []) {
 
 const V_GROUPS = [['goals', 'Goals', ['life_goal']], ['publishing', 'Publishing', ['content_pipeline', 'x_publishing_queue']], ['notes', 'Notes', ['note']], ['knowledge', 'Knowledge', ['knowledge_node']], ['signals', 'Life Signals', ['life_signal']], ['opportunities', 'Opportunities', ['opportunity', 'nudge']], ['relationships', 'Relationships', ['relationships', 'contact']], ['playbooks', 'Playbooks & Facts', ['playbook', 'fact', 'feedback', 'code_audit', 'launch_readiness', 'life_timeline', 'research_result']]], V_SKIP = new Set(V_GROUPS.flatMap(g => g[2]).concat(['clarification_trajectory', 'hive_config', 'approval_allow', 'calendar_sync', 'life_pulse', 'intent_audit']));
 export function deriveViews(state) {
-  const objs = (state?.objects || []).concat((state?.notes || []).filter(n => !(state?.objects || []).some(o => o.id === n.id))), byK = new Map();
+  const objs = state?.objects || [], byK = new Map();
   for (const o of objs) { const k = String(o?.kind || ''); if (k) (byK.get(k) || (byK.set(k, []), byK.get(k))).push(o); }
   const out = V_GROUPS.map(([id, label, kinds]) => ({ id, label, kinds, items: kinds.flatMap(k => byK.get(k) || []) })).filter(v => v.items.length > 0);
   for (const k of new Set([...byK.keys(), ...(state?.object_kinds || []).map(x => String(x?.kind || x || ''))])) if (k && !V_SKIP.has(k) && (byK.get(k) || []).length) out.push({ id: `kind:${k}`, label: prettySlug(k), kinds: [k], items: byK.get(k) });
@@ -534,9 +534,6 @@ export function parseTaskDependsOnIds(t) {
   const push = v => { const n = Number(v); if (n > 0 && !out.includes(n)) out.push(n); };
   if (Array.isArray(t.depends_on_ids)) for (const x of t.depends_on_ids) push(x);
   if (Array.isArray(t.blocked_by)) for (const x of t.blocked_by) push(x);
-  if (typeof t.depends_on_json === 'string' && t.depends_on_json.trim()) {
-    try { const arr = JSON.parse(t.depends_on_json); if (Array.isArray(arr)) for (const x of arr) push(x); } catch {}
-  }
   push(t.depends_on);
   return out;
 }
@@ -739,9 +736,9 @@ export const matchesAgentFilter = (a, filter, ctx = null) => {
 export function buildTaskFilterTabs({ notStarted = 0, inProgress = 0, unread = 0, done = 0 } = {}) {
   if (!(notStarted + inProgress + unread + done > 0)) return [];
   return [
-    ['not_started', `Not started (${notStarted})`],
-    ['in_progress', `In progress (${inProgress})`],
-    ['done', `Done (${done})`],
+    ['not_started', `Not started ${notStarted}`],
+    ['in_progress', `In progress ${inProgress}`],
+    ['done', `Done ${done}`],
   ];
 }
 export const effectiveTaskFilter = (current, _tabs = []) => TASK_FILTER_IDS.includes(current) ? current : 'done';

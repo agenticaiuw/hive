@@ -67,9 +67,11 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     h2.db.run("insert into apps(slug,title,description,html,meta,updated) values('bad-meta','Bad','d','<p>x</p>','{malformed',9999999999999)", &[]);
     assert_eq!((h2.db.get("select project from tasks where id=?", args!(t1)).unwrap()["project"].as_str(), h2.db.get("select path from projects where slug='sensor-app'", &[]).unwrap()["path"].as_str(), list_apps(&h2).iter().any(|a| a["slug"] == "bad-meta"), list_apps(&h2).iter().any(|a| a["slug"] == "life-coach")), (Some("sensor-app"), Some("/Users/you/sensor-app"), true, false));
     // Project folder discovery from request context + raw-path deduplication + exact folder basename title (#3711/#3761)
-    h2.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','Hive','','[]','active','/Users/you/hive',10),('/Users/you/hive','/Users/you/hive','','[]','active','/Users/you/hive',5),('type-foundry','Type Foundry','','[]','active','/Users/you/type-foundry',9),('machine-browser','','','[]','active','',8)", &[]);
+    h2.db.run("insert into projects(slug,title,summary,default_nodes,status,path,updated) values('hive','Hive','','[]','active','/Users/you/hive',10),('/Users/you/hive','/Users/you/hive','','[]','active','/Users/you/hive',5),('type-foundry','Type Foundry','','[]','active','/Users/you/type-foundry',9),('machine-browser','','','[]','active','',8),('side-app','side-app','','[]','active','',7)", &[]);
     let rm = h2.db.run("insert into requests(at,node,agent,text,context) values(8,'mac','','build browser','{\"folder\":\"/Users/you/machine-browser\",\"project\":\"machine-browser\"}')", &[]);
     let _tm = h2.add_task(rm, &json!({"title":"Browser","project":"machine-browser","mode":"direct"}));
+    let rs = h2.db.run("insert into requests(at,node,agent,text,context) values(7,'mac','','refiled task','{\"folder\":\"/Users/you/hive\",\"project\":\"side-app\"}')", &[]);
+    let _ts = h2.add_task(rs, &json!({"title":"Refiled","project":"side-app","mode":"direct"}));
     let up = upsert_project_full(&h2, Actor::owner(), "demo-repo", "Demo Pretty Title", "", None, (Some("/Users/you/demo_repo"), None)).unwrap();
     assert_eq!(up["title"].as_str(), Some("demo_repo"), "folder-backed upsert must store exact folder basename");
     let projs = list_projects(&h2);
@@ -77,8 +79,10 @@ fn pii_scrubber_and_workspace_publish_strip_personal_data() {
     let hv = projs.iter().find(|p| p["slug"] == "hive").expect("hive project");
     let tf = projs.iter().find(|p| p["slug"] == "type-foundry").expect("type-foundry project");
     let mb = projs.iter().find(|p| p["slug"] == "machine-browser").expect("machine-browser project");
+    let sa = projs.iter().find(|p| p["slug"] == "side-app").expect("side-app project");
     assert_eq!((hv["title"].as_str(), tf["title"].as_str()), (Some("hive"), Some("type-foundry")));
     assert_eq!((mb["has_folder"].as_bool(), mb["path"].as_str(), mb["title"].as_str()), (Some(true), Some("/Users/you/machine-browser"), Some("machine-browser")));
+    assert_eq!((sa["has_folder"].as_bool(), sa["path"].as_str(), sa["title"].as_str()), (Some(false), Some(""), Some("side-app")), "project without path must never steal another named project's folder or duplicate its sidebar title");
     let _ = std::fs::remove_dir_all(&state);
 }
 

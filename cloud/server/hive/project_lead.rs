@@ -232,7 +232,7 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
              and trim(coalesce(json_extract(r.context,'$.handoff_from'),''))=''
            group by t.agent_id
            order by errored_only asc,
-                    case when prio >= 2 then 1 else 0 end desc,
+                    case when prio >= 3 then 2 when prio >= 2 then 1 else 0 end desc,
                     case when task_count >= 3 then 1 else 0 end desc,
                     prio desc,
                     task_count desc,
@@ -262,7 +262,11 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
                 let c_cnt = c["task_count"].as_i64().unwrap_or(0);
                 c["agent_id"].as_i64() == Some(stored)
                     && c_err <= top_err
-                    && (c_prio >= 2 || c_prio >= top_prio || c_cnt >= 3)
+                    && if top_prio >= 3 {
+                        c_prio >= top_prio
+                    } else {
+                        c_prio >= top_prio || c_prio >= 2 || c_cnt >= 3
+                    }
             })
             .unwrap_or(&candidates[0])
     } else {

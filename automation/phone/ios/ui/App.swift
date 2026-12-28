@@ -545,14 +545,14 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     static let changed = Notification.Name("hive.changed")
     static let protocolVersion = 1
 #if !HIVE_APPSTORE
-    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false }; changed() } }
+    var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false } else { phoneControlKeepAliveActive = false }; syncKeepAlive(); changed() } }
     @objc public var control = "" { didSet { changed() } }
     @objc public var onRequestPhoneControl: (() -> Void)?
     static let autoStartControlKey = "HiveAutoStartPhoneControl"
     private(set) var phoneControlRequested = false, phoneControlPrompted = false
     private(set) var update: URL?, latestInstallURL: URL?
-    private var lastUpdateCheckAt: Date = .distantPast
-    var autoStartPhoneControl: Bool {
+    private var lastUpdateCheckAt: Date = .distantPast, pairingKeepAliveActive = false, phoneControlKeepAliveActive = false
+    @objc public var autoStartPhoneControl: Bool {
         get { UserDefaults.standard.bool(forKey: Self.autoStartControlKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.autoStartControlKey); changed() }
     }
@@ -569,7 +569,10 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     }
 #endif
     private(set) var pairing: Pairing?, wsConnected = false, httpConnected = false, hostOffline = false, refused = false, wsRefused = false, pairNote = "", migrationReason: PairingMigrationReason?
-    private var wsSession: URLSession?, httpSession: URLSession?, socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false, probeGen = 0, infoCheckedFor: String?
+    private let socketLock = NSLock(), wsDispatchQueue = DispatchQueue(label: "app.hive.ws", qos: .userInitiated)
+    private lazy var wsQueue: OperationQueue = { let q = OperationQueue(); q.name = "app.hive.ws"; q.maxConcurrentOperationCount = 1; q.underlyingQueue = wsDispatchQueue; return q }()
+    private var wsSession: URLSession?, httpSession: URLSession?, _socket: URLSessionWebSocketTask?, failing = false, retry = 0, busy = false, probeGen = 0, infoCheckedFor: String?
+    private var socket: URLSessionWebSocketTask? { get { socketLock.lock(); defer { socketLock.unlock() }; return _socket } set { socketLock.lock(); _socket = newValue; socketLock.unlock() } }
     private var reconnectWork: DispatchWorkItem?, probeWork: DispatchWorkItem?, observersInstalled = false, wsPingPending = false, pathMonitor: NWPathMonitor?
     private(set) var activeBase: URL?
     static var version: String { (Bundle.main.object(forInfoDictionaryKey: "HiveVersion") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "dev" }
@@ -591,6 +594,10 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         if !observersInstalled {
             observersInstalled = true
             for n in [UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] { NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.appDidBecomeActive() } }
+#if !HIVE_APPSTORE
+            NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.appWillResignActive() }
+            NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.appDidEnterBackground() }
+#endif
             NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.syncManagedConfig() }
             let mon = NWPathMonitor()
             mon.pathUpdateHandler = { [weak self] path in
@@ -619,6 +626,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     @objc public func appDidBecomeActive() {
         syncManagedConfig()
 #if !HIVE_APPSTORE
+        phoneControlKeepAliveActive = false; syncKeepAlive()
         if Date().timeIntervalSince(lastUpdateCheckAt) > 300 { checkPublishedUpdate() }
 #endif
         guard pairing != nil else { return }; retry = 0; retryNow(); probeServerNow()
@@ -668,7 +676,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     func disconnect() {
         Pairing.clear()
 #if !HIVE_APPSTORE
-        update = nil
+        update = nil; phoneControlKeepAliveActive = false; syncKeepAlive()
 #endif
         reconnectWork?.cancel(); reconnectWork = nil; probeWork?.cancel(); probeWork = nil; probeGen += 1
         pairing = nil; migrationReason = nil; refused = false; failing = false; hostOffline = false; retry = 0; wsConnected = false; httpConnected = false; activeBase = nil; infoCheckedFor = nil; pairNote = ""
@@ -725,7 +733,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
             pairing = nil; migrationReason = boot.migrationReason ?? .unreachableLoopback; pairNote = boot.note ?? "Pair again to reconnect."; changed(); return
         }
         activeBase = base; changed(); probeServerNow()
-        if wsSession == nil { let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.timeoutIntervalForResource = 30; cfg.waitsForConnectivity = true; wsSession = URLSession(configuration: cfg, delegate: self, delegateQueue: .main) }
+        if wsSession == nil { let cfg = URLSessionConfiguration.ephemeral; cfg.timeoutIntervalForRequest = 25; cfg.waitsForConnectivity = true; wsSession = URLSession(configuration: cfg, delegate: self, delegateQueue: wsQueue) }
         var comps = URLComponents(url: base.appendingPathComponent("phone/device"), resolvingAgainstBaseURL: false)!; comps.scheme = base.scheme == "https" ? "wss" : "ws"
         var r = URLRequest(url: comps.url!)
         r.setValue("Bearer \(p.token)", forHTTPHeaderField: "Authorization"); r.setValue("phone:iphone", forHTTPHeaderField: "X-Hive-Node")
@@ -803,15 +811,28 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     }
 
     public func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol p: String?) {
-        guard webSocketTask == socket else { return }; wsConnected = true; wsRefused = false; wsPingPending = false; hostOffline = false; failing = false; retry = 0; refused = false; changed(); probeServerNow()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, webSocketTask == self.socket else { return }
+            self.wsConnected = true; self.wsRefused = false; self.wsPingPending = false; self.hostOffline = false; self.failing = false; self.retry = 0; self.refused = false; self.changed(); self.probeServerNow()
 #if !HIVE_APPSTORE
-        sendDeveloperIdentity()
+            self.sendDeveloperIdentity()
 #endif
+        }
+    }
+    public func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        DispatchQueue.main.async { [weak self] in self?.reconnect(webSocketTask) }
+    }
+    public func urlSession(_ s: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let ws = task as? URLSessionWebSocketTask else { return }
+        DispatchQueue.main.async { [weak self] in self?.reconnect(ws) }
     }
 
 #if !HIVE_APPSTORE
     @objc public func saveDeveloperIdentity(_ device: String) { UserDefaults.standard.set(device, forKey: "HiveIdentityToSend"); sendDeveloperIdentity() }
-    @objc public func setPairingKeepAlive(_ on: Bool) { PairingKeepAlive.shared.setActive(on) }
+    func syncKeepAlive() { PairingKeepAlive.shared.setActive((pairingKeepAliveActive || (phoneControlKeepAliveActive && calls != nil && pairing != nil)) && !WakeWordListener.shared.active) }
+    @objc public func setPairingKeepAlive(_ on: Bool) { pairingKeepAliveActive = on; syncKeepAlive() }
+    @objc public func appWillResignActive() { phoneControlKeepAliveActive = calls != nil && pairing != nil; syncKeepAlive() }
+    @objc public func appDidEnterBackground() { phoneControlKeepAliveActive = calls != nil && pairing != nil; syncKeepAlive() }
     private func sendDeveloperIdentity() {
         guard connected, let dev = UserDefaults.standard.string(forKey: "HiveIdentityToSend"), let p = pairing, let base = activeBase,
               let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first, let id = try? Data(contentsOf: docs.appendingPathComponent("developer-pairing.plist")) else { return }
@@ -848,28 +869,30 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
     private func receive(_ ws: URLSessionWebSocketTask) {
         ws.receive { [weak self] res in
-            DispatchQueue.main.async {
-                guard let self, ws == self.socket else { return }
-                switch res {
-                case .failure: self.reconnect(ws)
-                case .success(let msg):
-                    self.refused = false; self.failing = false
-                    let data: Data? = switch msg { case .string(let s): s.data(using: .utf8); case .data(let d): d; @unknown default: nil }
-                    if let data, let cmd = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                        if cmd["moved_to"] != nil || cmd["edge_url"] != nil { self.applyCanonicalURLHint(movedTo: cmd["moved_to"] as? String, edgeURL: cmd["edge_url"] as? String) }
-                        else if cmd.keys.contains("update") {
+            guard let self, ws == self.socket else { return }
+            switch res {
+            case .failure: DispatchQueue.main.async { self.reconnect(ws) }
+            case .success(let msg):
+                let data: Data? = switch msg { case .string(let s): s.data(using: .utf8); case .data(let d): d; @unknown default: nil }
+                if let data, let cmd = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                    if let ping = cmd["ping"], !(ping is NSNull) {
+                        if let pong = safeJSONString(["pong": ping]) { ws.send(.string(pong)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } } }
+                        DispatchQueue.main.async { guard ws == self.socket else { return }; self.refused = false; self.failing = false; self.wsConnected = true; self.retry = 0 }
+                    } else if cmd["pong"] != nil {
+                        DispatchQueue.main.async { guard ws == self.socket else { return }; self.refused = false; self.failing = false; self.wsConnected = true; self.retry = 0 }
+                    } else {
+                        DispatchQueue.main.async {
+                            guard ws == self.socket else { return }; self.refused = false; self.failing = false
+                            if cmd["moved_to"] != nil || cmd["edge_url"] != nil { self.applyCanonicalURLHint(movedTo: cmd["moved_to"] as? String, edgeURL: cmd["edge_url"] as? String) }
+                            else if cmd.keys.contains("update") {
 #if !HIVE_APPSTORE
-                            self.update = (cmd["update"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "itms-services" ? $0 : nil }; self.changed()
+                                self.update = (cmd["update"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "itms-services" ? $0 : nil }; self.changed()
 #endif
-                        } else if let ping = cmd["ping"], !(ping is NSNull) {
-                            self.wsConnected = true; self.retry = 0
-                            if let pong = safeJSONString(["pong": ping]) {
-                                ws.send(.string(pong)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
-                            }
-                        } else { self.forward(cmd, ws) }
+                            } else { self.forward(cmd, ws) }
+                        }
                     }
-                    self.receive(ws)
                 }
+                self.receive(ws)
             }
         }
     }
@@ -904,38 +927,33 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     static func performControl(_ work: @escaping () -> Void) { CFRunLoopPerformBlock(CFRunLoopGetMain(), RunLoop.Mode.common.rawValue as CFString, work); CFRunLoopWakeUp(CFRunLoopGetMain()) }
 
     private func reply(_ id: String, _ st: Int, _ txt: String, _ ws: URLSessionWebSocketTask) {
-        let (s, t) = txt.utf8.count > 12 << 20 ? (502, "{\"error\":\"response too large\"}") : (st, txt)
-        // Stay strictly below Cloudflare Workers' 1 MiB incoming WebSocket frame limit by chunking large payloads.
-        let chunkLimit = 384 * 1024
-        if t.utf8.count <= chunkLimit {
-            guard let str = safeJSONString(["id": id, "status": s, "body": t]) else { return }
-            ws.send(.string(str)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
-            return
-        }
-        var chunks: [String] = []
-        var idx = t.startIndex
-        while idx < t.endIndex {
-            var bytes = 0
-            var end = idx
-            while end < t.endIndex {
-                let next = t.index(after: end)
-                let step = t[end..<next].utf8.count
-                if bytes + step > chunkLimit && end > idx { break }
-                bytes += step; end = next
+        wsDispatchQueue.async { [weak self] in
+            guard let self, ws == self.socket else { return }
+            let (s, t) = txt.utf8.count > 12 << 20 ? (502, "{\"error\":\"response too large\"}") : (st, txt)
+            // Stay strictly below Cloudflare Edge's WS_TEXT_INLINE_BYTES (350 KiB) to avoid 3x re-chunking.
+            let chunkLimit = 256 * 1024, utf8 = Array(t.utf8)
+            if utf8.count <= chunkLimit {
+                guard let str = safeJSONString(["id": id, "status": s, "body": t]) else { return }
+                ws.send(.string(str)) { [weak self] err in if err != nil { DispatchQueue.main.async { self?.reconnect(ws) } } }
+                return
             }
-            chunks.append(String(t[idx..<end])); idx = end
-        }
-        func sendNext(_ i: Int) {
-            guard i < chunks.count, ws == self.socket else { return }
-            guard let frame = safeJSONString(["id": id, "status": s, "chunk_idx": i, "chunk_total": chunks.count, "chunk": chunks[i]]) else { return }
-            ws.send(.string(frame)) { [weak self] err in
-                DispatchQueue.main.async {
+            var chunks: [String] = [], pos = 0
+            chunks.reserveCapacity((utf8.count + chunkLimit - 1) / chunkLimit)
+            while pos < utf8.count {
+                var end = min(pos + chunkLimit, utf8.count)
+                if end < utf8.count { while end > pos && (utf8[end] & 0xC0) == 0x80 { end -= 1 }; if end == pos { end = min(pos + chunkLimit, utf8.count) } }
+                chunks.append(String(decoding: utf8[pos..<end], as: UTF8.self)); pos = end
+            }
+            func sendNext(_ i: Int) {
+                guard i < chunks.count, ws == self.socket else { return }
+                guard let frame = safeJSONString(["id": id, "status": s, "chunk_idx": i, "chunk_total": chunks.count, "chunk": chunks[i]]) else { return }
+                ws.send(.string(frame)) { [weak self] err in
                     guard let self else { return }
-                    if err != nil { self.reconnect(ws) } else { sendNext(i + 1) }
+                    if err != nil { DispatchQueue.main.async { self.reconnect(ws) } } else { self.wsDispatchQueue.async { sendNext(i + 1) } }
                 }
             }
+            sendNext(0)
         }
-        sendNext(0)
     }
 
     func sendVoiceRequest(_ text: String) async -> String {
@@ -1321,6 +1339,9 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
         if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         if engine.isRunning { engine.stop() }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+#if !HIVE_APPSTORE
+        Link.shared.syncKeepAlive()
+#endif
         NotificationCenter.default.post(name: Link.changed, object: nil)
     }
 

@@ -20,6 +20,12 @@ use tokio::net::TcpStream;
 
 const PHONE: [u8; 4] = [10, 7, 0, 1];
 const HIVE: [u8; 4] = [10, 7, 1, 1];
+const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn timed<T, E>(dur: Duration, err: Failure, fut: impl std::future::Future<Output = Result<T, E>>) -> Result<T, Failure> {
+    match tokio::time::timeout(dur, fut).await { Ok(Ok(v)) => Ok(v), Ok(Err(_)) => Err(err), Err(_) => Err(Failure::Timeout) }
+}
 
 #[repr(i32)]
 #[derive(Debug, PartialEq, Eq)]
@@ -40,19 +46,13 @@ pub enum Failure {
 pub async fn ensure_mounted(port: u16, identity: &Path, assets: &Path, cryptex: bool) -> Result<(), Failure> {
     let mut id = RpPairingFile::read_from_file(identity).await.map_err(|_| Failure::Identity)?;
     let ep = SocketAddr::from((Ipv4Addr::from(PHONE), port));
-    let mut pairing = RemotePairingClient::new(
-        RpPairingSocket::new(TcpStream::connect(ep).await.map_err(|_| Failure::Unreachable)?),
-        "Hive",
-    );
-    pairing.attempt_pair_verify().await.map_err(|_| Failure::Verification)?;
-    pairing.validate_pairing(&mut id).await.map_err(|_| Failure::Verification)?;
-    let tport = pairing.create_tcp_listener().await.map_err(|_| Failure::Tunnel)?;
-    let tunnel = connect_tls_psk_tunnel_native(
-        TcpStream::connect(SocketAddr::new(ep.ip(), tport)).await.map_err(|_| Failure::Tunnel)?,
-        pairing.encryption_key(),
-    )
-    .await
-    .map_err(|_| Failure::Tunnel)?;
+    let stream = timed(STEP_TIMEOUT, Failure::Unreachable, TcpStream::connect(ep)).await?;
+    let mut pairing = RemotePairingClient::new(RpPairingSocket::new(stream), "Hive");
+    timed(STEP_TIMEOUT, Failure::Verification, pairing.attempt_pair_verify()).await?;
+    timed(STEP_TIMEOUT, Failure::Verification, pairing.validate_pairing(&mut id)).await?;
+    let tport = timed(STEP_TIMEOUT, Failure::Tunnel, pairing.create_tcp_listener()).await?;
+    let tstream = timed(STEP_TIMEOUT, Failure::Tunnel, TcpStream::connect(SocketAddr::new(ep.ip(), tport))).await?;
+    let tunnel = timed(HANDSHAKE_TIMEOUT, Failure::Tunnel, connect_tls_psk_tunnel_native(tstream, pairing.encryption_key())).await?;
     let (cip, sip, mtu, rsd) = (
         tunnel.info.client_address.parse().map_err(|_| Failure::Tunnel)?,
         tunnel.info.server_address.parse().map_err(|_| Failure::Tunnel)?,
@@ -65,9 +65,8 @@ pub async fn ensure_mounted(port: u16, identity: &Path, assets: &Path, cryptex: 
     let mut adp = Adapter::new(Box::new(tunnel.into_inner()), cip, sip);
     adp.set_mss(mtu.min(8192) - 60);
     let mut adp = adp.to_async_handle();
-    let mut hs = RsdHandshake::new(adp.connect(rsd).await.map_err(|_| Failure::Discovery)?)
-        .await
-        .map_err(|_| Failure::Discovery)?;
+    let rsd_s = timed(HANDSHAKE_TIMEOUT, Failure::Discovery, adp.connect(rsd)).await?;
+    let mut hs = timed(HANDSHAKE_TIMEOUT, Failure::Discovery, RsdHandshake::new(rsd_s)).await?;
     if cryptex {
         if cryptexd::installed_ddi(&mut adp, &mut hs).await.map_err(|_| Failure::Mount)?.is_some() {
             return Ok(());
@@ -420,6 +419,15 @@ mod tests {
                 && has_developer_image(&[m("/System/Developer")])
                 && has_developer_image(&[m("/Developer")])
         );
+    }
+    #[test]
+    fn timed_step_bounds_stalled_handshake_and_maps_inner_errors() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            assert_eq!(timed(Duration::from_millis(50), Failure::Tunnel, async { Ok::<_, ()>(42) }).await, Ok(42));
+            assert_eq!(timed(Duration::from_millis(50), Failure::Verification, async { Err::<(), _>(()) }).await, Err(Failure::Verification));
+            assert_eq!(timed(Duration::from_millis(25), Failure::Unreachable, std::future::pending::<Result<(), ()>>()).await, Err(Failure::Timeout));
+        });
     }
     #[test]
     fn invalid_identity_returns_without_touching_network() {

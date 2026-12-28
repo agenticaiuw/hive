@@ -48,9 +48,11 @@ test('taskOutcomeWorkspaceHtml preserves existing outcome when working and surfa
     { id: 3, at: 4600, who: 'tool-item', text: '{"tool":"mac_shell"}' },
   ] };
   const html = taskOutcomeWorkspaceHtml({ inspected, det, now: 5000, ago: () => '1m ago', stepInfo: st => ({ kind: 'tool', label: st.text, added: 0, removed: 0 }), esc });
-  assert.ok(html.includes('Full root-cause diagnosis with metrics and verified fix.') && html.includes('class="live-prog"') && html.includes('Running verification pass'));
+  assert.ok(html.includes('Full root-cause diagnosis with metrics and verified fix.') && !html.includes('class="live-prog"'), 'must preserve outcome when working and NEVER render bordered progress callout box over outcome');
   assert.ok(html.includes('class="sub-live-card"') && html.includes('SvelteKit Engineer') && html.includes('Editing src/App.svelte') && html.includes('Activity &amp; logs</span><i class="badge">2</i>'));
   assert.ok(!html.includes('In progress — updates will appear here.'));
+  const htmlNoOut = taskOutcomeWorkspaceHtml({ inspected: { ...inspected, outcome: '' }, det: { id: 2684, outcome: '', updated: 5000, steps: [] }, now: 5000, ago: () => '1m ago', stepInfo: st => ({ kind: 'tool', label: st.text, added: 0, removed: 0 }), esc });
+  assert.ok(htmlNoOut.includes('class="live-prog"') && htmlNoOut.includes('Running verification pass'), 'live progress renders when no outcome body text is present yet');
 });
 
 test('ask_owner / needs decision cards render inline inside scrollable Task Outcomes without clipping the viewport', () => {
@@ -153,7 +155,7 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.deepEqual(sessionRuntimeStatus({ id: 906, status: 'working', device: 'This Mac' }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
   assert.deepEqual(sessionRuntimeStatus({ id: 907, status: 'working', agent_role: 'external', device: "Evan's MacBook" }), { label: 'Running on Mac', location: 'Mac', isCloud: false, isRunning: true, icon: 'device', tone: 'running' });
   assert.deepEqual(sessionRuntimeStatus({ id: 908, status: 'done', agent_role: 'external' }), { label: 'Idle locally', location: 'Local', isCloud: false, isRunning: false, icon: 'device', tone: 'neutral' });
-  const checkNoSubs = html => { const rows = html.match(/<(?:button|div)[^>]*class="[^"]*\bv5-(?:row|srow)\b[^"]*"[^>]*>[\s\S]*?<\/(?:button|div)>/g) || []; assert.ok(rows.length > 0); for (const r of rows) assert.ok(!/<(?:small|p)\b|class="[^"]*(?:subtitle|preview)/.test(r)); };
+  const checkNoSubs = html => { const rows = html.match(/<(?:button|div)[^>]*class="[^"]*\bv5-(?:row|srow|flat-row)\b[^"]*"[^>]*>[\s\S]*?<\/(?:button|div)>/g) || []; assert.ok(rows.length > 0); for (const r of rows) assert.ok(!/<(?:small|p)\b|class="[^"]*(?:subtitle|preview)/.test(r)); };
   const homeHtml = renderCalmRailShellHtml({ state, ui: { route: 'home' }, projects, views, market: [], esc });
   const pExt = renderCalmRailShellHtml({ state, ui: { route: 'project', projectSlug: 'alpha-proj', projFilter: 'in_progress' }, projects, views, market: [], esc });
   const aExt = renderCalmRailShellHtml({ state, ui: { route: 'agent', agentKey: sessionGroupKey(state.tasks[0]), agentTab: 'tasks' }, projects, views, market: [], agentSubagents: subs, rightPanel: { open: true, tab: 'subagents' }, sessFollowUps: [{ id: 401, title: 'Review external PR' }], sessAttachments: [{ name: 'shot.png', preview: 'blob:1' }], esc });
@@ -165,12 +167,12 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   const addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
   assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Classic layout'));
   assert.ok(pExt.includes('1 agent, 2 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && !pExt.includes('Owner tasks') && !pExt.includes('Your tasks') && !pExt.includes('Approve budget') && !pExt.includes('·'));
-  assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('Transfer to Hive') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
-  assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('Running in Cloud') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('·') && aExt.includes('Running locally'));
+  assert.ok(!aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('data-v5-runtime-menu="1"') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
+  assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('title="Running in Cloud"') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('v5-rt-badge') && !aNat.includes('·') && aExt.includes('title="Running locally"'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
   assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['not_started', 'Not started (2)'], ['in_progress', 'In progress (3)'], ['done', 'Done (5)']]);
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['not_started', 'Not started (0)'], ['in_progress', 'In progress (0)'], ['done', 'Done (4)']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 5']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done 4']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 0 }), []);
   assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'done');
   assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'done');
@@ -394,9 +396,9 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   });
   // Option A (#4186): Full-canvas Task Detail renders directly inside #v5-main without dimmed modal backdrop.
   assert.ok(html.includes('id="v5-task-canvas"') && html.includes('Verified outcome') && !html.includes('v5-task-backdrop') && !html.includes('data-v5-ov-pane'));
-  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="changes"') && html.includes('data-v5-rptab="browser"'));
+  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="changes"') && html.includes('data-v5-rp-add="1"'));
   assert.ok(!html.includes('Your tasks') && !html.includes('Owner tasks') && !html.includes('Approve App Store metadata'));
-  assert.ok(html.includes('Ship core API'));
+  assert.ok(html.includes('data-v5-close-task-overlay="btn"') && html.includes('>demo-app<') && !html.includes('v5-crumb-cur'), 'Task Detail top nav bar must keep back link only without repeating task title');
 
   // #3288 Inspecting child_task subagent renders transcript inside right-side Subagents inspector
   const subDeepHtml = renderCalmRailShellHtml({
@@ -435,68 +437,11 @@ test('renderRichOutcomeHtml renders inline & display LaTeX math to native MathML
 });
 
 
-test('#3358 Logs view auto-scrolls to latest messages on open and after async fetch, without fighting manual scroll-up', async () => {
-  const listeners = new Map();
-  const makeScrollEl = (cls, id = '') => ({
-    id, scrollTop: 0, scrollHeight: 2400, clientHeight: 500, isConnected: true,
-    classList: { contains: c => c === cls },
-    innerHTML: '',
-  });
-  let agentScroll = makeScrollEl('v5-agent-scroll'), mainEl = makeScrollEl('v5-main', 'v5-main');
-  let htmlNow = '';
-  const fakeRoot = {
-    id: 'v5-root', hidden: false,
-    get innerHTML() { return htmlNow; },
-    set innerHTML(v) {
-      htmlNow = v;
-      agentScroll = makeScrollEl('v5-agent-scroll');
-      mainEl = makeScrollEl('v5-main', 'v5-main');
-    },
-    contains: () => false,
-    querySelector: sel => {
-      if (sel === '.v5-agent-scroll') return htmlNow.includes('v5-agent-scroll') ? agentScroll : null;
-      if (sel === '#v5-main') return mainEl;
-      if (sel === '.v5-shell') return htmlNow.includes('v5-shell') ? {} : null;
-      return null;
-    },
-    querySelectorAll: () => [],
-    addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
-  };
-  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location, origRaf = globalThis.requestAnimationFrame;
-  globalThis.document = {
-    body: { classList: { add() {}, remove() {} }, append() {} },
-    activeElement: null,
-    getElementById: id => (id === 'v5-root' ? fakeRoot : null),
-    addEventListener() {},
-    querySelector: () => null,
-  };
-  globalThis.history = { replaceState() {} };
-  globalThis.location = { hash: '' };
-  globalThis.requestAnimationFrame = fn => fn();
-  try {
-    let resolveLogs;
-    const tasks = [{ id: 10, agent_id: 1, project: 'demo', title: 'Audit logs', session_title: 'Demo', status: 'working', mode: 'direct', updated: 5000 }];
-    const byId = new Map(tasks.map(t => [t.id, t]));
-    const st = { now: 5000, projects: [{ slug: 'demo', title: 'Demo', lead_agent_id: 1, lead_task_id: 10 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
-    const ctl = createCalmRailV5Controller({
-      api: url => url.includes('session=1') ? new Promise(res => { resolveLogs = res; }) : Promise.resolve({}),
-      esc, byId: () => byId, getState: () => st,
-      renderSessionLogs: rows => rows.map(r => `<div class="msg">${esc(r.text)}</div>`).join(''),
-      renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
-    });
-    ctl.openAgent('a:1', 10, 'logs');
-    assert.equal(agentScroll.scrollTop, 2400, 'opening Logs tab must jump straight to bottom immediately');
-    resolveLogs({ log: [{ id: 1, who: 'owner', text: 'Oldest' }, { id: 2, who: 'agent', text: 'Latest reply' }], subagents: [] });
-    await new Promise(r => setTimeout(r, 0));
-    assert.ok(htmlNow.includes('Latest reply') && agentScroll.scrollTop === 2400, 'completing async log load must stay pinned at latest message');
-    // User scrolls up manually -> subsequent background refresh must respect their scroll position
-    agentScroll.scrollTop = 320;
-    for (const fn of listeners.get('scroll') || []) fn({ target: agentScroll });
-    ctl.render(false);
-    assert.equal(agentScroll.scrollTop, 320, 'manual scroll-up in Logs must not be yanked back to bottom');
-  } finally {
-    globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; globalThis.requestAnimationFrame = origRaf;
-  }
+test('Standalone Logs tab/button is completely removed from project/session view', () => {
+  const tasks = [{ id: 10, agent_id: 1, project: 'demo', title: 'Audit session', session_title: 'Demo', status: 'working', mode: 'direct', updated: 5000 }];
+  const st = { now: 5000, projects: [{ slug: 'demo', title: 'Demo', path: '/Users/you/demo', has_folder: true, lead_agent_id: 1, lead_task_id: 10 }], tasks, approvals: [], apps: [], always_on_agents: [], objects: [], facts: [] };
+  const html = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'demo', agentKey: 'a:1', agentTab: 'logs' }, projects: deriveProjects(st), views: [], market: [], esc });
+  assert.ok(!html.includes('data-v5-atab-sess="logs"') && !html.includes('>Logs<') && !html.includes('data-v5-load-older-logs') && html.includes('data-v5-atfilt="in_progress"'), 'standalone Logs view and button must stay removed');
 });
 
 
@@ -736,10 +681,10 @@ test('#3421/#3422 Always-On agents open consistent full pages and waiting/idle i
   assert.equal(genAgents.filter(a => a.active > 0).length, 0, 'Waiting/idle sessions must not appear active');
   assert.equal(genAgents.filter(a => a.waiting > 0).length, 1);
 
-  // Sidebar & Home show Waiting on you only (never Active tasks or Your tasks) and never show "active" for waiting-only General
-  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects, views: [], market: [], esc });
-  assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'General sidebar badge must say 1 waiting, not 2 active');
-  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'), 'Home must show Waiting on you and composer without Active tasks or Your tasks');
+  // Sidebar & Home show Waiting on you without inflating Active counts
+  const homeHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects, views: [], market: [], esc });
+  assert.ok(homeHtml.includes('1 waiting') && !homeHtml.includes('2 active'), 'Standalone waiting session sidebar badge must say 1 waiting, not 2 active');
+  assert.ok(homeHtml.includes('Waiting on you') && homeHtml.includes('Waiting General Session') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks'), 'Home must show Waiting on you and composer without Active tasks or Your tasks');
   assert.ok(homeHtml.includes('data-v5-route="home"') && /data-v5-route="home"[^>]*>[\s\S]*?<span>Home<\/span><span class="v5-meta">1<\/span>/.test(homeHtml), 'Home sidebar badge must count waiting non-owner items only (1)');
 
   // Always-On list makes all 3 monitors consistently clickable with data-v5-alwayson
@@ -786,15 +731,15 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.deepEqual(sessionRuntimeStatus(null, [], { defaultNodes: ['vm'] }), { label: 'Idle in Cloud', location: 'Cloud', isCloud: true, isRunning: false, icon: 'cloud', tone: 'neutral' });
   assert.deepEqual(sessionRuntimeStatus(null, [], { defaultNodes: ['mac'] }), { label: 'Idle on Mac', location: 'Mac', isCloud: false, isRunning: false, icon: 'device', tone: 'neutral' });
 
-  // 3. Left sidebar nav order: Home -> Add-ons (NO New Session button), Projects | Sessions toggle, NO Views in rail, Knowledge in footer, Cloud/Local icons
+  // 3. Left sidebar nav order: ONLY Home -> Add-ons, Projects | Sessions toggle (without parens counts), Knowledge + Settings in footer (ZERO Chat/Work/Objects/Always-On or per-row loc icons)
   const views = deriveViews(st);
   const projRailHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'hive', agentTab: 'tasks', railTab: 'projects' }, projects: allProjs, views, market: [], esc });
   const railSlice = projRailHtml.slice(projRailHtml.indexOf('id="v5-rail"'), projRailHtml.indexOf('</aside>'));
-  assert.ok(railSlice.indexOf('data-v5-route="home"') < railSlice.indexOf('data-v5-route="addons"') && !railSlice.includes('data-v5-route="new_session"') && !railSlice.includes('New Session'));
-  assert.ok(railSlice.includes('Projects (2)') && railSlice.includes('Sessions (2)') && railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-proj="local-tool"'));
+  assert.ok(railSlice.indexOf('data-v5-route="home"') < railSlice.indexOf('data-v5-route="addons"') && !railSlice.includes('data-v5-route="chat"') && !railSlice.includes('data-v5-route="work"') && !railSlice.includes('data-v5-route="objects"') && !railSlice.includes('data-v5-route="new_session"') && !railSlice.includes('New Session'));
+  assert.ok(railSlice.includes('>Projects</button>') && railSlice.includes('>Sessions</button>') && !railSlice.includes('Projects (') && !railSlice.includes('Sessions (') && railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-proj="local-tool"'));
   assert.ok(railSlice.includes('>hive<') && railSlice.includes('>local-tool<'), 'folder-backed projects must display exact folder basename only');
-  assert.ok(railSlice.includes('data-v5-loc="cloud"') && railSlice.includes('data-v5-loc="local"'));
-  assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && railSlice.includes('data-v5-route="view"') && railSlice.includes('Knowledge'));
+  assert.ok(!railSlice.includes('v5-rail-loc') && railSlice.includes('title="hive (Cloud, 1 running)"') && railSlice.includes('title="local-tool (Mac)"'));
+  assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && railSlice.includes('data-v5-route="view"') && railSlice.includes('Knowledge') && !railSlice.includes('Always-On'));
 
   // Sessions tab in rail lists standalone sessions with Cloud/Local icons
   const sessRailHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects: allProjs, views, market: [], esc });
@@ -816,10 +761,10 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   const localBtn = doneRail.match(/data-v5-proj="local-tool"[\s\S]*?<\/button>/)?.[0] || '';
   assert.ok(doneRail.includes('v5-meta v5-good">1</span>') && !doneRail.includes('1 done') && localBtn && !localBtn.includes('v5-meta') && !doneRail.includes(' active</span>'));
 
-  // 4. Top bar has ONLY Tasks | Logs + Panel toggle + Cloud/Local badge, NO Live App, NO top Subagents, NO top ov-menu, NO Open Folder
+  // 4. v2 minimal 48px header has title + clickable muted runtime subtitle + icon-only Panel toggle (NO standalone Logs tab, NO header segmented pills, NO Live App, NO ov-menu)
   const subBarSlice = projRailHtml.slice(projRailHtml.indexOf('class="v5-sub-bar"'), projRailHtml.indexOf('class="v5-agent-wrap"'));
-  assert.ok(subBarSlice.includes('data-v5-atab-sess="tasks"') && subBarSlice.includes('data-v5-atab-sess="logs"') && subBarSlice.includes('data-v5-rpanel-toggle="1"') && subBarSlice.includes('data-v5-runtime="Cloud"'));
-  assert.ok(!subBarSlice.includes('Live App') && !subBarSlice.includes('Subagents') && !subBarSlice.includes('ov-menu') && !projRailHtml.includes('Open Folder'));
+  assert.ok(subBarSlice.includes('v5-hdr-title') && subBarSlice.includes('data-v5-runtime-menu="1"') && subBarSlice.includes('data-v5-runtime="Cloud"') && subBarSlice.includes('data-v5-rp-toggle="1"') && !subBarSlice.includes('v5-rt-badge') && !subBarSlice.includes('data-v5-atab-sess='));
+  assert.ok(!projRailHtml.includes('data-v5-atab-sess="logs"') && !subBarSlice.includes('Live App') && !subBarSlice.includes('Subagents') && !subBarSlice.includes('ov-menu') && !projRailHtml.includes('Open Folder'));
   const idxSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
   const v5Src = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.js'), 'utf8');
   assert.ok(!idxSrc.includes('Open Folder') && !v5Src.includes('Open Folder') && !v5Src.includes('Live App'));
@@ -1076,7 +1021,7 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
     inspected: { id: 3001, title: 'Deploy API', status: 'needs', depends_on_ids: [2999], depends_on_titles: ['Set up staging database'], updated: 100 },
     det: null, pTasks: [{ id: 2999, status: 'dropped', title: '' }], now: 200, ago: () => 'now', esc,
   });
-  assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite chip must show real prerequisite title from depends_on_titles');
-  assert.ok(wsHtml.includes('var(--alert)') && wsHtml.includes('>×<'), 'dropped prerequisite must show alert × indicator');
+  assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite link must show real prerequisite title from depends_on_titles');
+  assert.ok(wsHtml.includes('class="task-ws-dep-link is-dropped"') && !wsHtml.includes('dep-chip'), 'dropped prerequisite must render compact clickable link with dropped indicator and no pill chip');
 });
 

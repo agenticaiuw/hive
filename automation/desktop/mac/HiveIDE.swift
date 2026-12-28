@@ -230,6 +230,12 @@ struct WorkspaceSearch: View {
             Hair()
             ScrollView {
                 LazyVStack(alignment: .leading) {
+                    ForEach([
+                        ("Home", "Waiting on you and ready to review", "home"),
+                        ("Always-On", "Background monitors and specialists", "alwaysOn"),
+                    ].filter { matches("\($0.0) \($0.1)") }, id: \.2) { label, desc, target in
+                        hit(label, desc) { s.requestWorkspaceRoute(target) }
+                    }
                     ForEach(sessions.filter(matchesSession)) { g in
                         hit(s.sessionTag(for: g.focus)?.name ?? "Session", g.title) { s.open(task: g.focus.id) }
                     }

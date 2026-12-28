@@ -1002,85 +1002,81 @@ struct TaskOutcomeWorkspaceView: View {
         let bodyText = archivedRev?.outcome ?? w.bodyText, hasClarifyCard = archivedRev == nil && w.hasClarifyCard
         let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), activeSubs = folded.activeSubs, stepRows = folded.rows
         let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
+        let statusLabel: String = {
+            if isDone { return "Done" }
+            if isWaitingOn { return "Up next" }
+            if isErr { return "Needs attention" }
+            if isNeeds { return item.needsKind == "parent" || item.needsKind == "harness" ? item.needsStatusLabel : "Waiting on you" }
+            if isWorking { return "In progress" }
+            if item.status == "idle" { return "Paused" }
+            return "Queued"
+        }()
+        let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : (isNeeds || isWorking ? Ink.honey : Ink.muted))
+        let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
+        let agoRaw = item.updated > 0 ? IdeStore.ago(s.now, item.updated) : ""
+        let agoText = agoRaw.isEmpty ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
+        let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
+        let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
+        let lookupDep: (Int) -> TaskItem? = { did in sessionTasks.first(where: { $0.id == did }) ?? s.allTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }
+        let blockingDeps: [(id: Int, label: String)] = depIds.enumerated().compactMap { idx, did in
+            let depTask = lookupDep(did)
+            if depTask?.status == "done" { return nil }
+            let fallbackTitle = idx < depTitles.count ? depTitles[idx].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let lbl = (depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task"))
+            return (did, CalmRailModel.cleanTitle(lbl))
+        }
         ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                if isWaitingOn {
-                    HStack(spacing: 4) { Image(systemName: Self.sidebarIconName(for: item)).font(.system(size: 11, weight: .medium)); Text("Up next").font(Ink.metaFont(.semibold)).lineLimit(1) }
-                        .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
-                } else if isNeeds || isWorking {
-                    Tag(text: isErr ? "Error" : (isNeeds ? "Waiting" : "Working"), color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize()
-                } else if isDone {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Ink.good).accessibilityLabel("Completed")
-                }
-                let timing = item.timingBadge(nowMs: s.now)
-                if !timing.isEmpty {
-                    Text(timing).font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).fixedSize()
-                }
-                if item.updated > 0 { Text(IdeStore.ago(s.now, item.updated)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
-                if let dec = inlineDecision {
-                    let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
-                    Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: picked != nil ? "checkmark.circle.fill" : "arrow.down").font(.system(size: 10, weight: .semibold))
-                            Text(picked != nil ? "Choice selected" : (!dec.clarifyFields.isEmpty ? "Review" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision"))).font(Ink.metaFont(.semibold))
-                        }.foregroundStyle(Ink.honey).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.honeyBg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.honey.opacity(0.45)))
-                    }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Jump to pending decision below")
-                }
-                Spacer(minLength: 8)
-                Button { s.speakTaskOutcome(item) } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
-                        Text(s.ttsSpeaking ? "Stop" : "Listen").font(Ink.metaFont(.medium))
-                        Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.85) : Ink.faint)
-                            .padding(.horizontal, 4).padding(.vertical, 1).background(s.ttsSpeaking ? Ink.alert.opacity(0.18) : Ink.hover, in: RoundedRectangle(cornerRadius: 4))
-                    }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).padding(.horizontal, 10).frame(height: 28)
-                        .background(s.ttsSpeaking ? Ink.alertBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(s.ttsSpeaking ? Ink.alertLine : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
-                if isDone || isNeeds {
-                    Button {
-                        if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
-                        else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
-                    } label: {
-                        HStack(spacing: 5) { Image(systemName: isUnread ? "envelope.open" : "envelope.badge").font(.system(size: 11)); Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium)) }
-                            .foregroundStyle(isUnread ? Ink.honey : Ink.muted).padding(.horizontal, 10).frame(height: 28)
-                            .background(isUnread ? Ink.honeyBg : Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(isUnread ? Ink.honey.opacity(0.45) : Ink.line))
-                    }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
-                } else { Button("Mark done") { s.settleTask(item.id) }.buttonStyle(Pill()).fixedSize() }
-            }
-            .padding(.horizontal, 24).padding(.vertical, 10)
-            Hair()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(item.title).font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
-                    let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
-                    let lookupDep: (Int) -> TaskItem? = { did in sessionTasks.first(where: { $0.id == did }) ?? s.allTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }
-                    let unmetDeps = depIds.compactMap(lookupDep).filter { $0.status != "done" }
-                    let upNextText = Self.upNextSummary(for: item, unmetDeps: unmetDeps)
-                    if upNextText != nil || !depIds.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let upNextText {
-                                HStack(spacing: 6) { Image(systemName: "clock").font(.system(size: 12)).foregroundStyle(Ink.muted); Text(upNextText).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(2) }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(CalmRailModel.cleanTitle(item.title.isEmpty ? item.displayTitle : item.title))
+                            .font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 10) {
+                            Text(statusLabel).font(Ink.metaFont(.medium)).foregroundStyle(statusColor)
+                            if !durText.isEmpty { Text(durText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                            if !agoText.isEmpty { Text(agoText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                            if let dec = inlineDecision {
+                                let picked = s.selectedClarifyOption.flatMap { dec.clarifyOptions.contains($0) ? $0 : nil }
+                                Button { withAnimation(.easeOut(duration: 0.2)) { scrollProxy.scrollTo("inline-decision", anchor: .bottom) } } label: {
+                                    Text(picked != nil ? "Choice selected" : (!dec.clarifyFields.isEmpty ? "Review" : (dec.clarifyOptions.isEmpty ? "Reply needed" : "Decision")))
+                                        .font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                }.buttonStyle(HandPlain()).handCursor().help("Jump to pending decision below")
                             }
-                            if !depIds.isEmpty {
-                                HStack(spacing: 6) {
-                                    if upNextText == nil { Image(systemName: "link").font(.system(size: 11)).foregroundStyle(Ink.faint); Text("Depends on:").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint) }
-                                    ForEach(Array(depIds.enumerated()), id: \.element) { idx, did in
-                                        let depTask = lookupDep(did), depDone = depTask?.status == "done", depDropped = depTask?.status == "dropped"
-                                        let fallbackTitle = idx < depTitles.count ? depTitles[idx].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-                                        let depLabel = (depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task"))
-                                        Button {
-                                            if let onSelectTask, sessionTasks.contains(where: { $0.id == did }) { onSelectTask(did) } else { s.open(task: did) }
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: depDone ? "checkmark.circle.fill" : (depDropped ? "xmark.circle" : "link")).font(.system(size: 10)).foregroundStyle(depDone ? Ink.good : (depDropped ? Ink.alert : Ink.muted))
-                                                Text(depLabel).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
-                                            }.padding(.horizontal, 8).padding(.vertical, 3).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                                        }.buttonStyle(HandPlain()).handCursor()
-                                    }
+                            Spacer(minLength: 8)
+                            Button { s.speakTaskOutcome(item) } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: s.ttsSpeaking ? "stop.fill" : "speaker.wave.2").font(.system(size: 11))
+                                    Text(s.ttsSpeaking ? "Stop" : "Listen").font(Ink.metaFont(.medium))
+                                    Text("⌘L").font(mono(9.5)).foregroundStyle(s.ttsSpeaking ? Ink.alert.opacity(0.8) : Ink.faint)
+                                }.foregroundStyle(s.ttsSpeaking ? Ink.alert : Ink.muted).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().keyboardShortcut("l", modifiers: .command).help(s.ttsSpeaking ? "Stop reading aloud (⌘L or Esc)" : "Read this outcome out loud (⌘L)")
+                            if isDone || isNeeds {
+                                Button {
+                                    if isUnread { if keptUnread { onToggleKeepUnread() }; s.markPanelTaskReadImmediately(item.id) }
+                                    else { s.recordOptimisticUnread(item.id); onToggleKeepUnread() }
+                                } label: {
+                                    Text(isUnread ? "Mark read" : "Mark unread").font(Ink.metaFont(.medium))
+                                        .foregroundStyle(isUnread ? Ink.honey : Ink.muted).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark this task as read" : "Mark this task as unread")
+                            } else {
+                                Button { s.settleTask(item.id) } label: {
+                                    Text("Mark done").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor()
+                            }
+                        }
+                        if (isWaitingOn || !blockingDeps.isEmpty) && !blockingDeps.isEmpty {
+                            HStack(spacing: 4) {
+                                Text("Waiting on").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                                ForEach(Array(blockingDeps.enumerated()), id: \.element.id) { idx, dep in
+                                    Button {
+                                        if let onSelectTask, sessionTasks.contains(where: { $0.id == dep.id }) { onSelectTask(dep.id) } else { s.open(task: dep.id) }
+                                    } label: {
+                                        Text(idx + 1 < blockingDeps.count ? "\(dep.label)," : dep.label)
+                                            .font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).underline().lineLimit(1)
+                                    }.buttonStyle(HandPlain()).handCursor()
                                 }
+                                Spacer(minLength: 0)
                             }
                         }
                     }
@@ -1140,8 +1136,12 @@ struct TaskOutcomeWorkspaceView: View {
                         let hasPinnedContent = pinnedRev != nil && revState.displayed != nil && (!bodyText.isEmpty || !fullHtml.isEmpty || !fullDiff.isEmpty)
                         let stale = !hasPinnedContent && archivedRev == nil && (!item.outcomeComplete || (isNeeds && (detail?.outcome.isEmpty != false) && item.outcome.isEmpty)) && detailMissing
                         let timedOut = loadTimedOut && stale
-                        if !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent")) {
-                            HStack(spacing: 8) { if item.status == "working" { Spinner() }; Text(w.liveProgress).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled) }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                        let showQuietProgress = bodyText.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && !w.liveProgress.isEmpty && !(!activeSubs.isEmpty && w.liveProgress.hasPrefix("Subagent"))
+                        if showQuietProgress {
+                            HStack(spacing: 8) {
+                                if item.status == "working" { Spinner() }
+                                Text(w.liveProgress).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
+                            }
                         }
                         ForEach(activeSubs) { sub in
                             Button { s.openSubagentHistory(sub) } label: {

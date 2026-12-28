@@ -3,11 +3,26 @@
 //! with zero hardcoded stale model tables.
 
 use super::{resolve_agy_model, strip_effort_suffix, Hive};
-use hive_protocol::str_val as s;
+use hive_protocol::{short, str_val as s};
 use serde_json::Value;
 
 const EFFORT_WORDS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "fast", "deep"];
 const VENDOR_FILLER: &[&str] = &["google", "anthropic", "openai"];
+const INLINE_EFFORTS: &[(&str, &str)] = &[
+    ("-xhigh", "xhigh"), ("(xhigh)", "xhigh"), (" xhigh", "xhigh"), ("-high", "high"), ("(high)", "high"), (" high", "high"),
+    ("-medium", "medium"), ("(medium)", "medium"), (" medium", "medium"), ("-low", "low"), ("(low)", "low"), (" low", "low"),
+    ("-max", "max"), ("(max)", "max"), (" max", "max"), ("-ultra", "ultra"), ("(ultra)", "ultra"), (" ultra", "ultra"),
+    ("-minimal", "minimal"), ("(minimal)", "minimal"), (" minimal", "minimal"), ("-none", "none"), ("(none)", "none"), (" none", "none"),
+];
+
+/// Early-rollover thresholds (~45–55% context window, capped at 220k tokens to prevent multi-million-token bloat).
+pub const EARLY_ROLLOVER_TOKEN_CEILING: u64 = 220_000;
+pub const EARLY_ROLLOVER_RATIO_BASE_PCT: u64 = 55;
+pub const EARLY_ROLLOVER_RATIO_MID_PCT: u64 = 50;
+pub const EARLY_ROLLOVER_RATIO_LONG_PCT: u64 = 45;
+pub const EARLY_ROLLOVER_MID_TURNS: u32 = 6;
+pub const EARLY_ROLLOVER_LONG_TURNS: u32 = 12;
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 400_000;
 
 fn alpha_tokens(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_ascii_alphanumeric())
@@ -37,21 +52,7 @@ fn versions_compatible(req: &str, cand: &str) -> bool {
 /// (e.g., `"gemini-helium-low"` -> `Some("low")`, `"Gemini Helium (Medium)"` -> `Some("medium")`).
 pub fn extract_inline_effort(raw_model: &str) -> Option<&'static str> {
     let low = raw_model.trim().to_ascii_lowercase();
-    for (suffix, eff) in [
-        ("-xhigh", "xhigh"), ("(xhigh)", "xhigh"), (" xhigh", "xhigh"),
-        ("-high", "high"), ("(high)", "high"), (" high", "high"),
-        ("-medium", "medium"), ("(medium)", "medium"), (" medium", "medium"),
-        ("-low", "low"), ("(low)", "low"), (" low", "low"),
-        ("-max", "max"), ("(max)", "max"), (" max", "max"),
-        ("-ultra", "ultra"), ("(ultra)", "ultra"), (" ultra", "ultra"),
-        ("-minimal", "minimal"), ("(minimal)", "minimal"), (" minimal", "minimal"),
-        ("-none", "none"), ("(none)", "none"), (" none", "none"),
-    ] {
-        if low.ends_with(suffix) {
-            return Some(eff);
-        }
-    }
-    None
+    INLINE_EFFORTS.iter().find_map(|&(sfx, eff)| low.ends_with(sfx).then_some(eff))
 }
 
 fn is_display_model_name(raw: &str) -> bool {
@@ -63,26 +64,10 @@ fn is_display_model_name(raw: &str) -> bool {
 /// while leaving canonical/pinned slugs untouched.
 pub(crate) fn canonicalize_display_model(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !is_display_model_name(trimmed) {
-        return trimmed.to_string();
-    }
-    let mut base = trimmed;
-    let low = base.to_ascii_lowercase();
-    for suffix in [
-        "(xhigh)", "(high)", "(medium)", "(low)", "(max)", "(ultra)", "(minimal)", "(none)",
-        "-xhigh", "-high", "-medium", "-low", "-max", "-ultra", "-minimal", "-none",
-        " xhigh", " high", " medium", " low", " max", " ultra", " minimal", " none",
-    ] {
-        if low.ends_with(suffix) {
-            base = base[..base.len() - suffix.len()].trim();
-            break;
-        }
-    }
-    let parts: Vec<String> = base
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
+    if !is_display_model_name(trimmed) { return trimmed.to_string(); }
+    let low = trimmed.to_ascii_lowercase();
+    let base = INLINE_EFFORTS.iter().find_map(|&(sfx, _)| low.ends_with(sfx).then(|| trimmed[..trimmed.len() - sfx.len()].trim())).unwrap_or(trimmed);
+    let parts: Vec<String> = base.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase()).collect();
     if parts.is_empty() { trimmed.to_string() } else { parts.join("-") }
 }
 
@@ -427,17 +412,157 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
          - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted buckets such as Antigravity third-party Claude quota to healthy Gemini models).\n\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort to match task complexity and latency needs instead of inheriting blindly. Use faster/lighter models and `low`/`medium` effort for latency-sensitive, interactive, routine coding, fetching, search, or extraction work; reserve flagship models and `high`/`xhigh`/`max` effort for complex architecture, deep debugging, or subtle reasoning.\n\
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort to match task complexity and latency needs instead of inheriting blindly. Use faster/lighter models (e.g. flash/helium/haiku/mini) and `medium` effort ONLY for strictly bounded read-only lookup, research, triage, or scan subagents with empty `writes` (honoring R357); preserve flagship models and `high`/`xhigh`/`max` effort for all code editing, implementation, architecture, deep debugging, reviews, verification, and user-requested tasks.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 
 
-/// Resolves (provider, model, effort) for a new direct session or child subagent.
-/// Preserves parent inheritance when omitted, avoids inheriting incompatible models on provider
-/// switch, normalizes display names to canonical slugs, and defaults effort to inline suffix
-/// or "medium" when a different model is chosen.
-pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
+/// Principled routing tier under R357: `FullRigor` by default; `FastReadOnlyScan` ONLY for bounded read-only/lookup/research/triage subagent scans with empty `writes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingTier { FullRigor, FastReadOnlyScan }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveRoute { pub tier: RoutingTier, pub provider: String, pub model: String, pub effort: String, pub reason: &'static str }
+const HIGH_RIGOR_ROLES: &[&str] = &["coder", "coding", "engineer", "developer", "implementer", "implementation", "architect", "architecture", "debugger", "debugging", "verifier", "verification", "reviewer", "review", "tester", "testing", "writer", "editor", "builder", "security", "fix", "patch", "refactor", "migration", "deploy", "deployment"];
+const HIGH_RIGOR_TOKENS: &[&str] = &["implement", "implementation", "implementing", "edit", "editing", "modify", "modifying", "modification", "mutate", "mutating", "write", "writing", "rewrite", "rewriting", "patch", "patching", "refactor", "refactoring", "migrate", "migration", "migrating", "fix", "fixing", "hotfix", "bugfix", "coding", "deploy", "deploying", "deployment", "release", "releasing", "commit", "committing", "push", "pushing", "architect", "architecture", "architectural", "design", "redesign", "rfc", "debug", "debugging", "debugger", "diagnose", "diagnosis", "rootcause", "crash", "deadlock", "race", "regression", "bisect", "repro", "reproduce", "verify", "verifying", "verification", "verifier", "validate", "validation", "test", "tests", "testing", "unittest", "e2e", "review", "reviewing", "reviewer", "security", "vulnerability", "vulnerabilities", "exploit", "cve", "pentest", "compliance", "correctness", "proof", "prove", "formal", "benchmark", "benchmarks"];
+const HIGH_RIGOR_PHRASES: &[&str] = &["root cause", "code review", "pr review", "pull request", "security audit", "architecture review", "write code", "edit file", "edit files", "fix bug", "make changes", "apply patch"];
+const FAST_SCAN_ROLES: &[&str] = &["read_only", "read-only", "readonly", "research", "researcher", "lookup", "triage", "scan", "scanner", "explorer", "scout", "index", "catalog"];
+const FAST_SCAN_KINDS: &[&str] = &["read_only", "read-only", "readonly", "research", "lookup", "triage", "scan", "audit", "inventory", "index", "summary", "summarize", "classify", "extract", "metadata"];
+fn is_unset_runtime(raw: &str) -> bool { matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "auto" | "default") }
+fn has_non_empty_writes(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Array(a) => a.iter().any(|v| v.as_str().map(|x| !x.trim().is_empty()).unwrap_or(!v.is_null())),
+        Value::String(st) => match st.trim() { "" | "[]" => false, t if t.starts_with('[') => serde_json::from_str::<Value>(t).map(|v| has_non_empty_writes(&v)).unwrap_or(true), _ => true },
+        _ => true,
+    }
+}
+fn classify_routing_tier_with_reason(spec: &Value, is_subagent: bool) -> (RoutingTier, &'static str) {
+    if !is_subagent { return (RoutingTier::FullRigor, "top-level owner task -> full rigor (R357)"); }
+    if spec["owner_override"] == true || spec["preserve_rigor"] == true || spec["full_rigor"] == true
+        || !is_unset_runtime(&s(&spec["model"])) || !is_unset_runtime(&s(&spec["effort"])) { return (RoutingTier::FullRigor, "explicit model/effort override preserved"); }
+    if spec["read_only"] == false || spec["readonly"] == false || has_non_empty_writes(&spec["writes"]) { return (RoutingTier::FullRigor, "writable task -> full rigor (R357)"); }
+    let (role, kind) = (s(&spec["role"]).trim().to_ascii_lowercase(), s(&spec["kind"]).trim().to_ascii_lowercase());
+    let prompt = { let p = s(&spec["prompt"]); if p.trim().is_empty() { s(&spec["quote"]) } else { p } };
+    let combined = format!("{role} {kind} {} {prompt}", s(&spec["title"])).to_ascii_lowercase();
+    if HIGH_RIGOR_ROLES.contains(&role.as_str()) || HIGH_RIGOR_ROLES.contains(&kind.as_str()) || HIGH_RIGOR_PHRASES.iter().any(|p| combined.contains(p))
+        || combined.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| !t.is_empty() && HIGH_RIGOR_TOKENS.contains(&t)) { return (RoutingTier::FullRigor, "coding/architecture/verification/review intent -> full rigor (R357)"); }
+    if spec["read_only"] == true || spec["readonly"] == true || FAST_SCAN_ROLES.contains(&role.as_str()) || FAST_SCAN_KINDS.contains(&kind.as_str()) {
+        return (RoutingTier::FastReadOnlyScan, "strictly bounded read-only/research/triage scan");
+    }
+    (RoutingTier::FullRigor, "default full rigor (R357)")
+}
+pub fn classify_routing_tier(spec: &Value, is_subagent: bool) -> RoutingTier { classify_routing_tier_with_reason(spec, is_subagent).0 }
+fn fast_tier_rank(provider: &str, model: &str) -> Option<u8> {
+    let low = model.trim().to_ascii_lowercase();
+    let toks: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    if toks.is_empty() || toks.iter().any(|t| matches!(*t, "orchestrator" | "opus" | "neon" | "pro"))
+        || !toks.iter().any(|t| matches!(*t, "helium" | "flash" | "haiku" | "mini" | "nano" | "lite" | "fast" | "small" | "spark")) { return None; }
+    if provider.eq_ignore_ascii_case("antigravity") {
+        return Some(if super::router::is_antigravity_third_party_model(&low) { 3 } else if toks.iter().any(|t| matches!(*t, "helium" | "flash")) { 0 } else { 1 });
+    }
+    Some(if toks.iter().any(|t| matches!(*t, "flash" | "helium" | "haiku" | "mini")) { 0 } else { 1 })
+}
+pub fn is_fast_tier_model(model: &str) -> bool { fast_tier_rank("", model).is_some() }
+fn ranked_fast_families(provider: &str, raw_models: &[String]) -> Vec<String> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let (mut seen, mut out): (Vec<String>, Vec<(u8, usize, String)>) = (Vec::new(), Vec::new());
+    for (idx, raw) in raw_models.iter().enumerate() {
+        let fam = canonicalize_display_model(if prov == "antigravity" { strip_effort_suffix(raw) } else { raw.as_str() });
+        if !fam.is_empty() && !seen.iter().any(|x| x.eq_ignore_ascii_case(&fam)) { seen.push(fam.clone()); if let Some(rank) = fast_tier_rank(&prov, &fam) { out.push((rank, idx, fam)); } }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().map(|(_, _, fam)| fam).collect()
+}
+pub fn pick_fast_catalog_model(provider: &str, raw_models: &[String]) -> Option<String> { ranked_fast_families(provider, raw_models).into_iter().next() }
+fn pick_healthy_fast_model(hive: &Hive, provider: &str) -> Option<String> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let fams = ranked_fast_families(&prov, &hive.provider_models(&prov));
+    if prov.is_empty() || fams.is_empty() { return None; }
+    let (quotas, db_drops, quarantined) = (crate::api::provider_quotas(hive, false), super::router::recent_db_quota_drops(hive), super::router::quarantined_models_7d(hive));
+    fams.into_iter().find(|fam| !quarantined.contains(&(prov.clone(), fam.to_ascii_lowercase())) && matches!(super::router::model_quota_status(hive, &prov, fam, &quotas, &db_drops), super::router::ModelQuotaState::Healthy { .. }))
+}
+/// Principled adaptive router (R357): healthy fast catalog tier + `medium` ONLY for bounded read-only/research/triage subagents; full rigor otherwise.
+pub fn select_adaptive_route(hive: &Hive, spec: &Value, parent_row: Option<&Value>, is_subagent: bool) -> AdaptiveRoute {
+    let (tier, reason) = classify_routing_tier_with_reason(spec, is_subagent);
+    if tier == RoutingTier::FullRigor {
+        let (mut prov, mut mdl, mut eff) = resolve_direct_runtime_base(hive, spec, parent_row);
+        if prov.is_empty() { prov = hive.engine_name().into(); }
+        let exp_eff = !is_unset_runtime(&s(&spec["effort"])) || extract_inline_effort(&s(&spec["model"])).is_some();
+        if let Ok(eng) = hive.resolve_engine(&prov) {
+            prov = Hive::engine_id(&eng).into();
+            if !exp_eff && eff.trim().is_empty() { eff = super::normalize_effort(&eng, "high", "high"); }
+            if mdl.trim().is_empty() { if let Ok((rm, re)) = hive.resolve_worker_selection(&eng, "", &eff) { mdl = canonicalize_display_model(super::model_family(&eng, &rm)); if !exp_eff { eff = re; } } }
+        } else if !exp_eff && eff.trim().is_empty() { eff = "high".into(); }
+        return AdaptiveRoute { tier, provider: prov, model: mdl, effort: eff, reason };
+    }
+    let (p_prov, p_mod, p_eff) = parent_row.map(|r| (s(&r["provider"]), s(&r["model"]), s(&r["effort"]))).unwrap_or_default();
+    let exp_prov = s(&spec["provider"]).trim().to_string();
+    let raw_prov = if !is_unset_runtime(&exp_prov) { exp_prov.clone() } else if !p_prov.trim().is_empty() { p_prov.clone() } else { hive.engine_name().into() };
+    let target_eff = if p_eff.trim().eq_ignore_ascii_case("low") { "low" } else { "medium" };
+    let (canon_prov, eng_opt) = match hive.resolve_engine(&raw_prov) { Ok(eng) => (Hive::engine_id(&eng).into(), Some(eng)), Err(_) => (raw_prov, None) };
+    let resolve_pair = |base_m: &str| eng_opt.as_ref().map(|eng| {
+        hive.resolve_worker_selection(eng, base_m, target_eff).map(|(rm, re)| (canonicalize_display_model(super::model_family(eng, &rm)), re))
+            .unwrap_or_else(|_| (if base_m.is_empty() { String::new() } else { canonicalize_display_model(base_m) }, super::normalize_effort(eng, target_eff, target_eff)))
+    }).unwrap_or_else(|| (if base_m.is_empty() { String::new() } else { canonicalize_display_model(base_m) }, target_eff.into()));
+    if let Some(fast_fam) = pick_healthy_fast_model(hive, &canon_prov) {
+        let (model, effort) = resolve_pair(&fast_fam);
+        return AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: "bounded read-only/research scan -> healthy fast catalog tier" };
+    }
+    let prov_changed = !is_unset_runtime(&exp_prov) && !p_prov.trim().is_empty() && !exp_prov.eq_ignore_ascii_case(&p_prov);
+    let (model, effort) = resolve_pair(if prov_changed { "" } else { &p_mod });
+    AdaptiveRoute { tier, provider: canon_prov, model, effort, reason: "bounded read-only/research scan -> medium effort on primary model" }
+}
+pub fn rollover_ratio_pct(turn_count: u32) -> u64 { if turn_count >= EARLY_ROLLOVER_LONG_TURNS { EARLY_ROLLOVER_RATIO_LONG_PCT } else if turn_count >= EARLY_ROLLOVER_MID_TURNS { EARLY_ROLLOVER_RATIO_MID_PCT } else { EARLY_ROLLOVER_RATIO_BASE_PCT } }
+pub fn rollover_token_threshold(context_window: u64, turn_count: u32) -> u64 { if context_window == 0 { EARLY_ROLLOVER_TOKEN_CEILING } else { (context_window.saturating_mul(rollover_ratio_pct(turn_count)) / 100).clamp(1, EARLY_ROLLOVER_TOKEN_CEILING) } }
+pub fn default_context_window_tokens(provider: &str, model: &str) -> u64 {
+    let (prov, low) = (provider.trim().to_ascii_lowercase(), model.trim().to_ascii_lowercase());
+    if low.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "1m") { return 1_000_000; }
+    if prov == "antigravity" || low.contains("gemini") { return if super::router::is_antigravity_third_party_model(&low) { 200_000 } else { 1_000_000 }; }
+    if prov == "claude" || ["claude", "opus", "sonnet", "haiku"].iter().any(|k| low.contains(k)) { return 200_000; }
+    if prov == "codex" || low.contains("gpt") || low.contains("codex") { 400_000 } else { DEFAULT_CONTEXT_WINDOW_TOKENS }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloverDecision { pub should_rollover: bool, pub input_tokens: u64, pub context_window: u64, pub threshold_tokens: u64, pub utilization_pct: u64, pub target_ratio_pct: u64, pub turn_count: u32, pub reason: &'static str }
+pub fn evaluate_context_rollover(input_tokens: u64, context_window: u64, turn_count: u32) -> RolloverDecision {
+    let (target_ratio_pct, threshold_tokens) = (rollover_ratio_pct(turn_count), rollover_token_threshold(context_window, turn_count));
+    let utilization_pct = if context_window > 0 { input_tokens.saturating_mul(100) / context_window } else { 0 };
+    let should_rollover = input_tokens > 0 && input_tokens >= threshold_tokens;
+    let reason = if !should_rollover { "within context budget" } else if context_window == 0 || context_window.saturating_mul(target_ratio_pct) / 100 > EARLY_ROLLOVER_TOKEN_CEILING { "hit early-rollover token ceiling (220k)" } else { "reached context window rollover ratio" };
+    RolloverDecision { should_rollover, input_tokens, context_window, threshold_tokens, utilization_pct, target_ratio_pct, turn_count, reason }
+}
+pub fn should_rollover_context(input_tokens: u64, context_window: u64, turn_count: u32) -> bool { evaluate_context_rollover(input_tokens, context_window, turn_count).should_rollover }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RolloverHandoffState { pub task_id: i64, pub task_title: String, pub decision: RolloverDecision, pub completed_checklist: Vec<String>, pub open_checklist: Vec<String>, pub active_subagents: Vec<String>, pub recent_handoffs: Vec<String>, pub modified_files: Vec<String> }
+pub fn capture_rollover_handoff_state(hive: &Hive, agent: i64, task_id: i64, decision: RolloverDecision, modified_files: Vec<String>) -> RolloverHandoffState {
+    let task_title = (task_id > 0).then(|| hive.db.get("select title from tasks where id=?", crate::args!(task_id)).map(|r| s(&r["title"]))).flatten().unwrap_or_default();
+    let (mut completed_checklist, mut open_checklist) = (Vec::new(), Vec::new());
+    if agent > 0 {
+        for r in hive.db.all("select id, status, title from tasks where agent_id=? and mode='checklist' and status!='dropped' order by id asc limit 24", crate::args!(agent)) {
+            let (id, st, ttl) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]), short(s(&r["title"]).trim(), 80));
+            if id > 0 && !ttl.is_empty() { if st == "done" { completed_checklist.push(format!("#{id} {ttl}")); } else { open_checklist.push(format!("#{id} [{st}] {ttl}")); } }
+        }
+    }
+    let active_subagents = if agent > 0 { hive.session_active_subagents(agent, task_id).into_iter().filter_map(|sub| { let (id, ttl) = (sub["id"].as_i64().unwrap_or(0), short(s(&sub["title"]).trim(), 72)); (id > 0 && !ttl.is_empty()).then(|| format!("#{id} [{}] {ttl}", s(&sub["status"]))) }).take(8).collect() } else { Vec::new() };
+    let mut hf_rows = hive.db.all("select from_task, kind, text from messages where kind in ('fact','artifact','question','lock_release') and (to_task=?1 or (?2>0 and (to_agent=?2 or to_task in (select id from tasks where agent_id=?2)))) order by seen asc, id desc limit 10", crate::args!(task_id, agent));
+    hf_rows.reverse();
+    let recent_handoffs = hf_rows.into_iter().filter_map(|m| { let txt = short(s(&m["text"]).trim(), 320); (!txt.is_empty()).then(|| format!("[{} from #{}] {txt}", s(&m["kind"]), m["from_task"])) }).collect();
+    RolloverHandoffState { task_id, task_title, decision, completed_checklist, open_checklist, active_subagents, recent_handoffs, modified_files }
+}
+pub fn build_rollover_handoff_prompt(state: &RolloverHandoffState) -> String {
+    let d = &state.decision;
+    let win = if d.context_window > 0 { format!("{}% of {}k window, ", d.utilization_pct, d.context_window / 1000) } else { String::new() };
+    let mut out = format!("Context rolled over cleanly to a fresh thread at {}k tokens (threshold {}k, {win}turn {}; {}). Continue from preserved structured state without duplicating completed deliverables.", d.input_tokens / 1000, d.threshold_tokens / 1000, d.turn_count, d.reason);
+    if state.task_id > 0 || !state.task_title.trim().is_empty() { out.push_str(&format!("\n- Active task: #{} {}", state.task_id, short(state.task_title.trim(), 96))); }
+    for (lbl, items, lim, sep) in [("Completed checklist items (do NOT redo)", &state.completed_checklist, 12usize, "; "), ("Remaining open checklist items", &state.open_checklist, 12, "; "), ("Active/queued subagents (do NOT duplicate)", &state.active_subagents, 8, "; "), ("Modified files in progress", &state.modified_files, 16, ", ")] {
+        if !items.is_empty() { out.push_str(&format!("\n- {lbl}: {}", items.iter().take(lim).cloned().collect::<Vec<_>>().join(sep))); }
+    }
+    if !state.recent_handoffs.is_empty() { out.push_str("\n- Preserved handoffs:"); for h in state.recent_handoffs.iter().take(8) { out.push_str(&format!("\n  - {}", short(h.trim(), 320))); } }
+    out
+}
+
+fn resolve_direct_runtime_base(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
     let p_prov = parent_row.map(|r| s(&r["provider"])).unwrap_or_default();
     let p_mod = parent_row.map(|r| s(&r["model"])).unwrap_or_default();
     let p_eff = parent_row.map(|r| s(&r["effort"])).unwrap_or_default();
@@ -468,6 +593,19 @@ pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<
             (canon_prov, fallback_m, super::normalize_effort(&eng, &raw_effort, ""))
         }
     }
+}
+
+/// Resolves (provider, model, effort) for a new direct session or child subagent.
+/// Preserves parent inheritance when omitted, routes strictly bounded read-only/research/triage
+/// subagent scans to a healthy fast tier (R357-compliant) when no explicit override is set,
+/// avoids inheriting incompatible models on provider switch, normalizes display names to
+/// canonical slugs, and defaults effort to inline suffix or "medium" when a different model is chosen.
+pub(crate) fn resolve_direct_runtime(hive: &Hive, b: &Value, parent_row: Option<&Value>) -> (String, String, String) {
+    if parent_row.is_some() && classify_routing_tier(b, true) == RoutingTier::FastReadOnlyScan {
+        let route = select_adaptive_route(hive, b, parent_row, true);
+        return (route.provider, route.model, route.effort);
+    }
+    resolve_direct_runtime_base(hive, b, parent_row)
 }
 
 pub(crate) fn reconfigure_subagent(hive: &std::sync::Arc<Hive>, to_tid: i64, a: &Value) -> Result<Value, String> {
@@ -638,5 +776,73 @@ mod tests {
         // 5. Failover automatically excludes exhausted claude-opus-5-5 and low-quota gemini-helium in favor of healthy gemini-4-neon.
         let next = crate::hive::router::pick_best_failover_target(&hive, "antigravity", "claude-opus-5-5", "high").unwrap();
         assert_eq!(next, ("antigravity".into(), "gemini-4-neon".into(), "high".into()));
+    }
+
+    #[test]
+    fn adaptive_routing_honors_r357_and_routes_bounded_readonly_scans_to_healthy_fast_tier() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-low", "gemini-helium-medium", "claude-haiku-4-5-medium"]);
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "xhigh"});
+        assert!(is_fast_tier_model("gemini-helium-medium") && is_fast_tier_model("claude-haiku-4-5") && is_fast_tier_model("gpt-5-mini") && !is_fast_tier_model("gemini-4-neon-xhigh") && !is_fast_tier_model("claude-opus-5-5") && !is_fast_tier_model("gemini-pro-orchestrator-neon"));
+        assert_eq!(pick_fast_catalog_model("antigravity", &["claude-haiku-4-5-medium".to_string(), "gemini-4-neon-xhigh".to_string(), "gemini-helium-medium".to_string()]).as_deref(), Some("gemini-helium"));
+        assert_eq!(pick_fast_catalog_model("codex", &["gpt-6.1-sol".to_string(), "gpt-5-nano".to_string(), "gpt-5-mini".to_string()]).as_deref(), Some("gpt-5-mini"));
+        for spec in [
+            json!({"read_only": true, "title": "Scan config layout", "prompt": "List Cargo.toml paths", "writes": []}),
+            json!({"role": "research", "title": "Lookup callers", "prompt": "Read source code to list callers of resolve_direct_runtime"}),
+            json!({"kind": "triage", "title": "Categorize inbox", "prompt": "Group unread threads by topic", "writes": "[]"}),
+            json!({"kind": "audit", "title": "Inventory plugins", "prompt": "Scan installed plugin directories and summarize versions"}),
+        ] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), true);
+            assert_eq!((r.tier, r.provider.as_str(), r.model.as_str(), r.effort.as_str()), (RoutingTier::FastReadOnlyScan, "antigravity", "gemini-helium", "medium"), "spec={spec}");
+            assert_eq!(resolve_direct_runtime(&hive, &spec, Some(&parent)), ("antigravity".into(), "gemini-helium".into(), "medium".into()));
+        }
+        for (is_sub, spec) in [
+            (false, json!({"read_only": true, "role": "research", "title": "Scan repo", "prompt": "List files"})),
+            (true, json!({"read_only": true, "title": "Scan repo", "model": "gemini-4-neon", "effort": "xhigh"})),
+            (true, json!({"role": "research", "title": "Scan repo", "effort": "high"})),
+            (true, json!({"role": "research", "title": "Scan repo", "owner_override": true})),
+            (true, json!({"role": "research", "title": "Scan repo", "writes": ["README.md"]})),
+            (true, json!({"role": "research", "read_only": false, "title": "Scan repo"})),
+            (true, json!({"role": "subagent", "title": "Scan repo", "prompt": "List files"})),
+            (true, json!({"read_only": true, "title": "Implement router", "prompt": "Edit model_routing.rs"})),
+            (true, json!({"role": "research", "title": "Architecture design", "prompt": "Design lock protocol"})),
+            (true, json!({"read_only": true, "title": "Verify build", "prompt": "Run cargo test and verify zero regressions"})),
+            (true, json!({"read_only": true, "title": "Code review", "prompt": "Review runner.rs diff for correctness"})),
+            (true, json!({"role": "research", "title": "Debug crash", "prompt": "Find root cause of token bloat"})),
+            (true, json!({"kind": "audit", "title": "Security audit", "prompt": "Check auth handler for vulnerabilities"})),
+        ] {
+            let r = select_adaptive_route(&hive, &spec, Some(&parent), is_sub);
+            assert_eq!((r.tier, r.model.as_str()), (RoutingTier::FullRigor, "gemini-4-neon"), "must keep FullRigor for is_sub={is_sub} spec={spec}");
+        }
+        let _ = crate::ops::put_object(&hive, &json!({"kind": "quota_snapshot", "scope": "", "status": "open", "title": "Q", "data": {"providers": {"antigravity": {"available": true, "buckets": [{"group": "Gemini", "id": "gemini-flash", "label": "Gemini Flash", "remaining_pct": 8, "reset_time": "2h"}, {"group": "Claude", "id": "claude", "label": "Claude", "remaining_pct": 0, "reset_time": "4h"}]}}}}));
+        let fb = select_adaptive_route(&hive, &json!({"read_only": true, "title": "Lookup endpoints"}), Some(&parent), true);
+        let ch = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Claude { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        ch.model_cache.lock().unwrap().insert("claude".into(), (std::time::Instant::now(), vec!["claude-opus-5-5".into(), "claude-haiku-4-5".into()], std::collections::HashMap::new()));
+        let cr = select_adaptive_route(&ch, &json!({"role": "lookup", "title": "List routes"}), Some(&json!({"provider": "claude", "model": "claude-opus-5-5", "effort": "high"})), true);
+        let xh = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let xr = select_adaptive_route(&xh, &json!({"role": "triage", "title": "Group logs"}), Some(&json!({"provider": "codex", "model": "gpt-6.1-sol", "effort": "high"})), true);
+        let top = select_adaptive_route(&xh, &json!({"title": "Implement parser", "prompt": "Edit lib.rs"}), None, false);
+        assert_eq!((fb.model.as_str(), fb.effort.as_str(), cr.model.as_str(), cr.effort.as_str(), xr.model.as_str(), xr.effort.as_str(), top.tier, top.effort.as_str()), ("gemini-4-neon", "medium", "claude-haiku-4-5", "medium", "gpt-6.1-sol", "medium", RoutingTier::FullRigor, "high"));
+    }
+
+    #[test]
+    fn early_rollover_thresholds_prevent_bloat_and_preserve_structured_handoff_state() {
+        assert_eq!((rollover_ratio_pct(0), rollover_ratio_pct(6), rollover_ratio_pct(12)), (55, 50, 45));
+        assert_eq!((rollover_token_threshold(400_000, 1), rollover_token_threshold(400_000, 6), rollover_token_threshold(400_000, 12), rollover_token_threshold(1_000_000, 1), rollover_token_threshold(0, 1)), (220_000, 200_000, 180_000, 220_000, 220_000));
+        assert!(!should_rollover_context(0, 400_000, 15) && !should_rollover_context(0, 0, 0) && should_rollover_context(u64::MAX, 1_000_000, 20) && !should_rollover_context(109_999, 200_000, 2) && should_rollover_context(110_000, 200_000, 2) && !should_rollover_context(99_999, 200_000, 6) && should_rollover_context(100_000, 200_000, 6));
+        assert!(!should_rollover_context(89_999, 200_000, 12) && should_rollover_context(90_000, 200_000, 12) && !should_rollover_context(219_999, 1_000_000, 3) && should_rollover_context(220_000, 1_000_000, 3) && should_rollover_context(1_958_000, 1_000_000, 10));
+        assert_eq!((default_context_window_tokens("antigravity", "gemini-4-neon"), default_context_window_tokens("antigravity", "claude-opus-5-5"), default_context_window_tokens("claude", "claude-opus-5-5-1m"), default_context_window_tokens("codex", "gpt-6.1-sol")), (1_000_000, 200_000, 1_000_000, 400_000));
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let ts = crate::db::now();
+        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Ship #4486','{}','direct')", crate::args!(ts));
+        let aid = hive.db.run("insert into agents(kind,role,name,status,at,updated) values('antigravity','worker','lead','working',?,?)", crate::args!(ts, ts));
+        let root_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Ship adaptive routing','Ship #4486','working',?,'direct',?,?)", crate::args!(req_id, aid, ts, ts));
+        hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Add fast router','q','done',?,'checklist',?,?)", crate::args!(req_id, aid, ts, ts));
+        hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,at,updated) values(?,'Add rollover helper','q','working',?,'checklist',?,?)", crate::args!(req_id, aid, ts, ts));
+        hive.db.run("insert into messages(at,from_task,to_agent,to_task,kind,text,seen) values(?,?,?,?,'fact','Verified 220k ceiling stops 1958k bloat',0)", crate::args!(ts, root_tid, aid, root_tid));
+        let dec = evaluate_context_rollover(235_000, 1_000_000, 8);
+        assert!(dec.should_rollover && dec.threshold_tokens == 220_000 && dec.utilization_pct == 23);
+        let prompt = build_rollover_handoff_prompt(&capture_rollover_handoff_state(&hive, aid, root_tid, dec, vec!["cloud/server/hive/model_routing.rs".into()]));
+        assert!(prompt.contains("235k tokens") && prompt.contains("threshold 220k") && prompt.contains("Add fast router") && prompt.contains("Add rollover helper") && prompt.contains("cloud/server/hive/model_routing.rs") && prompt.contains("Verified 220k ceiling stops 1958k bloat"));
     }
 }

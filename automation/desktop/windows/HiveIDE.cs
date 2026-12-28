@@ -509,13 +509,8 @@ public sealed partial class MainWindow : Window {
                 if (obj["projects"] is JsonArray ps) foreach (var n in ps) { var slug = Str(n, "slug"); var title = Str(n, "title"); _projects.Add(new(slug, string.IsNullOrWhiteSpace(title) ? slug : title, Str(n, "path"))); }
                 var usageMap = new Dictionary<int, long>();
                 if (obj["agents"] is JsonArray ags) foreach (var a in ags) {
-                    var aid = (int)Num(a, "id"); if (aid <= 0 || Str(a, "usage") is not { Length: > 0 } raw) continue;
-                    try {
-                        if (JsonNode.Parse(raw) is JsonObject uo) {
-                            var sum = uo.Sum(kv => Num(kv.Value, "total"));
-                            if (sum > 0) usageMap[aid] = sum;
-                        }
-                    } catch { }
+                    var aid = (int)Num(a, "id"); var sum = Num(a, "tokens");
+                    if (aid > 0 && sum > 0) usageMap[aid] = sum;
                 }
                 var prevTok = _tasks.GroupBy(t => t.Id).ToDictionary(g => g.Key, g => g.Max(t => t.Tokens));
                 _tasks.Clear();

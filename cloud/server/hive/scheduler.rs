@@ -377,10 +377,10 @@ impl Hive {
         let deps_pruned = self.prune_deadlocked_deps();
         let live: std::collections::HashSet<i64> = self.running.lock().unwrap().keys().copied().collect();
         // Self-heal already-completed tasks stuck in 'working' before any idle demotion pass.
-        for row in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''", &[]) {
+        for row in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(a.status,'') as a_status, coalesce(a.task_id,0) as a_task_id, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!=''", &[]) {
             let (tid, aid, mode, a_status, a_task_id) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0), s(&row["mode"]), s(&row["a_status"]), row["a_task_id"].as_i64().unwrap_or(0));
             let is_live = live.contains(&aid) && a_task_id == tid;
-            let should_heal = tid > 0 && !self.has_unanswered_owner_messages(tid, aid) && match mode.as_str() {
+            let should_heal = tid > 0 && self.unresolved_deps(&self.task_deps(&row)).is_empty() && !self.has_unanswered_owner_messages(tid, aid) && match mode.as_str() {
                 "checklist" => true,
                 "external" => a_status != "working" || (a_task_id > 0 && a_task_id != tid) || self.db.get("select 1 from tasks n where n.agent_id=? and n.id!=? and n.status!='dropped' and coalesce(n.assignee,'agent')!='owner' and (n.status in ('working','open','needs','waiting_on') or n.id>?) limit 1", args!(aid, tid, tid)).is_some(),
                 _ => !is_live && (a_status != "working" || (a_task_id > 0 && a_task_id != tid) || (aid > 0 && self.db.get("select 1 from tasks c where c.agent_id=? and c.id!=? and coalesce(c.mode,'worker')='checklist' and c.status!='dropped' limit 1", args!(aid, tid)).is_some())),
@@ -397,15 +397,17 @@ impl Hive {
             if aid <= 0 || live.contains(&aid) { continue; }
             self.db.run("update agents set status=? where id=?", args!(if s(&a["t_status"]) == "done" { "done" } else { "idle" }, aid));
         }
-        for row in self.db.all("select t.id, t.agent_id, coalesce(t.completed_at,0) as completed_at, trim(coalesce(t.outcome,'')) as outcome from tasks t join agents a on a.id=t.agent_id left join tasks pt on pt.id=a.task_id where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.assignee,'agent')!='owner' and (a.status='done' or pt.status in ('done','needs','dropped','idle'))", &[]) {
+        for row in self.db.all("select t.id, t.agent_id, coalesce(t.completed_at,0) as completed_at, trim(coalesce(t.outcome,'')) as outcome, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t join agents a on a.id=t.agent_id left join tasks pt on pt.id=a.task_id where t.status='working' and coalesce(t.mode,'worker')='checklist' and coalesce(t.assignee,'agent')!='owner' and (a.status='done' or pt.status in ('done','needs','dropped','idle'))", &[]) {
             let (tid, aid) = (row["id"].as_i64().unwrap_or(0), row["agent_id"].as_i64().unwrap_or(0));
             if tid <= 0 || live.contains(&aid) { continue; }
-            if row["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&row["outcome"]).is_empty() { self.heal_task_done(&row, &mut healed_ids); }
+            if row["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&row["outcome"]).is_empty() && self.unresolved_deps(&self.task_deps(&row)).is_empty() { self.heal_task_done(&row, &mut healed_ids); }
             else { self.db.run("update tasks set status='idle' where id=?", args!(tid)); }
         }
-        for t in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join requests r on r.id=t.request_id where ((t.status in ('idle','queued') and trim(coalesce(t.outcome,''))!='' and coalesce(t.progress,'')!='Paused by owner.') or (t.status='waiting_on' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='')) and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=? and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?", args!(ts, ts)) {
+        for t in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join requests r on r.id=t.request_id where ((t.status in ('idle','queued') and (coalesce(t.completed_at,0)>0 or (coalesce(t.mode,'worker')!='checklist' and not exists (select 1 from tasks c where c.agent_id=t.agent_id and c.id!=t.id and c.mode='checklist' and c.status!='dropped'))) and coalesce(t.progress,'')!='Paused by owner.' and trim(coalesce(t.outcome,''))!='') or (t.status='waiting_on' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='')) and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=? and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?", args!(ts, ts)) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
-            if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) && (t["completed_at"].as_i64().unwrap_or(0) > 0 || self.unresolved_deps(&self.task_deps(&t)).is_empty()) && self.session_subagent_counts(tid).0 == 0 { self.heal_task_done(&t, &mut healed_ids); }
+            if tid <= 0 || !self.unresolved_deps(&self.task_deps(&t)).is_empty() { continue; }
+            let has_open_children = if s(&t["mode"]) == "checklist" { self.has_active_checklist_subagent(tid, ts) } else { !self.is_subagent_task(aid, tid) && (!self.non_done_child_subagents(tid, aid, false).is_empty() || self.session_subagent_counts(tid).0 > 0) };
+            if !has_open_children && !self.has_unanswered_owner_messages(tid, aid) { self.heal_task_done(&t, &mut healed_ids); }
         }
         for t in self.db.all("select t.id, t.agent_id, coalesce(t.outcome,'') as outcome, coalesce(t.completed_at,0) as completed_at from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.status='done'", &[]) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
@@ -708,10 +710,30 @@ impl Hive {
         (kept, next_st.to_string())
     }
 
+    pub(crate) fn check_mac_vitals_failover(self: &Arc<Self>) -> Vec<i64> {
+        let rows = self.db.all("select t.id, r.context from tasks t join requests r on r.id=t.request_id where t.status in ('working','open','queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and instr(coalesce(r.context,''), 'auto_failover')>0 order by t.id", &[]);
+        let is_eligible = |raw: &str| serde_json::from_str::<Value>(raw).ok().is_some_and(|c| (s(&c["execution_target"]).eq_ignore_ascii_case("mac") || s(&c["edit_on_device"]).eq_ignore_ascii_case("mac")) && c["auto_failover"].as_bool() == Some(true));
+        let cands: Vec<i64> = rows.into_iter().filter_map(|r| (is_eligible(&s(&r["context"]))).then(|| r["id"].as_i64().filter(|&id| id > 0)).flatten()).collect();
+        if cands.is_empty() { return Vec::new(); }
+        #[cfg(not(test))]
+        {
+            let mut g = self.sent_ids.lock().unwrap();
+            if g.get("mac_vitals_failover").is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(20)) { return Vec::new(); }
+            g.insert("mac_vitals_failover".into(), (std::time::Instant::now(), Value::Null));
+        }
+        let Some(reason) = self.mac_failover_reason() else { return Vec::new(); };
+        let (msg, mut moved) = (format!("Automatic vitals failover: {reason}"), Vec::new());
+        for tid in cands {
+            if self.db.get("select r.context from tasks t join requests r on r.id=t.request_id where t.id=?", args!(tid)).is_some_and(|r| is_eligible(&s(&r["context"]))) && self.handoff_task_node(tid, "vm", &msg).is_ok() { moved.push(tid); }
+        }
+        moved
+    }
+
     pub(crate) fn tick(self: &Arc<Self>) {
         self.reconcile_statuses();
         self.demote_stale_working_tasks();
         self.sweep_terminal_agent_tabs();
+        let _ = self.check_mac_vitals_failover();
         let stale_ext = now() - 600_000;
         let stale_done: Vec<i64> = self.db.all("select id from tasks where status='working' and coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='' and agent_id in (select id from agents where kind='claude' and coalesce(updated,at,0)<?)", args!(stale_ext))
             .into_iter().filter_map(|r| r["id"].as_i64()).filter(|&id| id > 0).collect();
@@ -816,15 +838,16 @@ impl Hive {
                 std::thread::spawn(move || me.start_agent(id));
             }
         }
-        for a in self.db.all("select id from agents where kind!='claude' and coalesce(role,'')!='external' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks where agent_id=agents.id and status in ('queued','waiting_on') and coalesce(assignee,'agent')!='owner')", &[]) {
-            for t in self.db.all("select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.agent_id=? and t.status in ('queued','waiting_on') and coalesce(t.assignee,'agent')!='owner' order by t.id", args!(a["id"].as_i64().unwrap_or(0))) {
+        let wake_ts = now();
+        for a in self.db.all("select id from agents where coalesce(kind,'')!='claude' and coalesce(role,'')!='external' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks t left join requests r on r.id=t.request_id where t.agent_id=agents.id and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?1 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?1 and coalesce(t.progress,'')!='Paused by owner.')", args!(wake_ts)) {
+            let aid = a["id"].as_i64().unwrap_or(0);
+            if aid <= 0 || self.is_agent_running(aid) { continue; }
+            for t in self.db.all("select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.agent_id=?1 and t.status in ('queued','waiting_on') and coalesce(t.mode,'worker')!='checklist' and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=?2 and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?2 and coalesce(t.progress,'')!='Paused by owner.' order by t.id", args!(aid, wake_ts)) {
                 if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
-                if self.unresolved_deps(&self.task_deps(&t)).is_empty() {
-                    self.start_agent(t["id"].as_i64().unwrap_or(0));
-                    break;
-                }
+                if self.unresolved_deps(&self.task_deps(&t)).is_empty() { self.start_agent(t["id"].as_i64().unwrap_or(0)); break; }
             }
         }
+        self.wake_idle_lead_checklists(wake_ts, bp_defer, &mut woken_agents);
         for t in self.db.all("select t.id, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
             let id = t["id"].as_i64().unwrap_or(0);
             if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
@@ -1226,32 +1249,22 @@ impl Hive {
                 }
             }
         }
-        let parent_exec_target = s(&parent_ctx["execution_target"]).trim().to_ascii_lowercase();
-        let parent_edit_dev = s(&parent_ctx["edit_on_device"]).trim().to_string();
-        let req_exec_target = s(&b["execution_target"]).trim().to_ascii_lowercase();
-        let exec_target = if !req_exec_target.is_empty() {
-            req_exec_target
-        } else if parent_tid > 0 && !parent_exec_target.is_empty() {
-            parent_exec_target
-        } else {
-            String::new()
-        };
-        let explicit_edit_dev = b["edit_on_device"].as_bool() == Some(true)
-            || b["edit_on_device"].as_str().is_some_and(|x| !x.trim().is_empty());
-        let parent_cloud_vm = parent_tid > 0 && exec_target == "vm" && parent_edit_dev.is_empty() && !explicit_edit_dev;
-        let dev_node = if parent_cloud_vm {
-            String::new()
-        } else {
-            let n = s(&b["node"]);
-            if !n.trim().is_empty() { n } else { parent_edit_dev.clone() }
-        };
-        let transferred = b["workspace_transferred"].as_bool().unwrap_or(false);
-        let on_device = !parent_cloud_vm
-            && !transferred
-            && !folder.is_empty()
-            && matches!(dev_node.as_str(), "mac" | "windows")
-            && (explicit_edit_dev || !parent_edit_dev.is_empty() || !std::path::Path::new(&folder).is_dir());
-        if parent_cloud_vm && !nodes.iter().any(|n| n == "vm") { nodes.insert(0, "vm".into()); }
+        let (parent_exec_target, parent_edit_dev, req_exec_target, transferred) = (s(&parent_ctx["execution_target"]).trim().to_ascii_lowercase(), s(&parent_ctx["edit_on_device"]).trim().to_string(), s(&b["execution_target"]).trim().to_ascii_lowercase(), b["workspace_transferred"].as_bool().unwrap_or(false));
+        let edit_dev_arg = b["edit_on_device"].as_str().map(str::trim).unwrap_or("");
+        let explicit_edit_dev = b["edit_on_device"].as_bool() == Some(true) || !edit_dev_arg.is_empty();
+        let mut exec_target = if !req_exec_target.is_empty() { req_exec_target.clone() } else if parent_tid > 0 && !parent_exec_target.is_empty() { parent_exec_target.clone() } else { String::new() };
+        let mut auto_failover = b["auto_failover"].as_bool().or_else(|| (parent_tid > 0 && req_exec_target.is_empty()).then(|| parent_ctx["auto_failover"].as_bool()).flatten());
+        let want_auto = !transferred && (exec_target == "auto" || (exec_target.is_empty() && !explicit_edit_dev && parent_edit_dev.is_empty() && crate::vitals::is_compute_heavy_hint(&title, &prompt, &s(&b["verify_cmd"]))));
+        let mac_offload = if want_auto {
+            match self.mac_compute_eligible() {
+                Ok(mac) => { exec_target = "mac".into(); auto_failover = Some(b["auto_failover"].as_bool().unwrap_or(true)); Some(mac) }
+                Err(_) => { exec_target = "vm".into(); None }
+            }
+        } else { None };
+        let force_vm = !explicit_edit_dev && (req_exec_target == "vm" || (want_auto && mac_offload.is_none()) || (parent_tid > 0 && exec_target == "vm" && parent_edit_dev.is_empty()));
+        let dev_node = if mac_offload.is_some() || (exec_target == "mac" && !transferred) { "mac".into() } else if force_vm { String::new() } else if !edit_dev_arg.is_empty() { edit_dev_arg.into() } else { let n = s(&b["node"]); if !n.trim().is_empty() { n } else { parent_edit_dev.clone() } };
+        let on_device = mac_offload.is_some() || (!force_vm && !transferred && ((exec_target == "mac" && dev_node == "mac") || (!folder.is_empty() && matches!(dev_node.as_str(), "mac" | "windows") && (explicit_edit_dev || !parent_edit_dev.is_empty() || !std::path::Path::new(&folder).is_dir()))));
+        if force_vm && !nodes.iter().any(|n| n == "vm") { nodes.insert(0, "vm".into()); }
         if on_device && !nodes.iter().any(|n| n == &dev_node) { nodes.push(dev_node.clone()); }
         if !folder.is_empty() && self.repo.as_deref().is_some_and(|r| crate::db::folder_matches(&folder, &r.to_string_lossy())) && !nodes.iter().any(|n| n == "hive") { nodes.push("hive".into()); }
         let (provider, model, mut effort) = super::model_routing::resolve_direct_runtime(self, b, parent_row.as_ref());
@@ -1267,12 +1280,9 @@ impl Hive {
         let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0 || pa_plan.is_some() || b["audit_plan"].is_object());
         let target_tasks = Self::parse_depends_on(&b["target_tasks"]);
         let mut ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
-        if !target_tasks.is_empty() {
-            ctx["target_tasks"] = json!(target_tasks);
-        }
-        if !exec_target.is_empty() {
-            ctx["execution_target"] = json!(exec_target);
-        }
+        if !target_tasks.is_empty() { ctx["target_tasks"] = json!(target_tasks); }
+        if !exec_target.is_empty() { ctx["execution_target"] = json!(exec_target); }
+        if let Some(af) = auto_failover { ctx["auto_failover"] = json!(af); }
         let rid = self.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,?,'',?,?,'direct','')", args!(now_ms, if s(&b["node"]).is_empty() { "direct".into() } else { s(&b["node"]) }, prompt.trim(), ctx));
         let wait_mins = if run_at > now_ms { ((run_at - now_ms) / 60_000).max(1) } else { 0 };
         let mut req_deps = Self::parse_depends_on(&b["depends_on"]);
@@ -1304,13 +1314,14 @@ impl Hive {
             let _ = crate::db::manager::save_index_life_config(self, &patch);
         }
         self.log(0, tid, 0, "owner", prompt.trim());
+        if let Some(mac) = mac_offload { self.log(0, tid, 0, "hive", &format!("Vitals-gated Mac compute offload: routed to {} ({}).", mac.name, mac.id)); }
         if let Some(msg) = delay_msg {
             self.log(0, tid, 0, "hive", &msg); self.bump();
-            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": init_st, "run_at": run_at, "delay_minutes": wait_mins, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}));
+            return Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": init_st, "run_at": run_at, "delay_minutes": wait_mins, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft, "execution_target": exec_target, "auto_failover": auto_failover}));
         }
         self.bump();
         if self.is_stub() { self.start_agent(tid); } else { let me = self.clone(); std::thread::spawn(move || me.start_agent(tid)); }
-        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": "open", "run_at": 0, "delay_minutes": 0, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft}))
+        Ok(json!({"id": tid, "request_id": rid, "title": title, "project": proj, "provider": provider, "model": model, "effort": effort, "mode": "direct", "status": "open", "run_at": 0, "delay_minutes": 0, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft, "execution_target": exec_target, "auto_failover": auto_failover}))
     }
     pub fn parse_schedule_ms(v: &Value, now_ms: i64) -> i64 {
         if let Some(n) = v.as_i64() { return if n > 1_000_000_000_000 { n } else if n > 1_000_000_000 { n * 1000 } else { 0 }; }
@@ -1433,7 +1444,7 @@ mod stuck_task_tests {
         let wait_i = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,progress,at,updated) values(0,'hive','I','q','waiting_on',?,'checklist',?,'Waiting',?,?)", args!(a_idle, dep_ok, now_ts, now_ts));
         let stale_d = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Stale','q','working',?,'external','All done',?,?,?)", args!(a_stale, old, old, old));
         let future_q = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,resume_at,at,updated) values(0,'hive','Future retry','q','queued',?,'direct','Prev run',?,?,?,?)", args!(aid2, now_ts - 5000, now_ts + 600_000, now_ts, now_ts));
-        let wait_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,depends_on,at,updated) values(0,'hive','Wait done','q','waiting_on',?,'checklist','Finished',?,?,?,?)", args!(a_idle, now_ts - 5000, wait_i, now_ts, now_ts));
+        let wait_done = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,outcome,completed_at,depends_on,at,updated) values(0,'hive','Wait done','q','waiting_on',?,'checklist','Finished',?,?,?,?)", args!(a_idle, now_ts - 5000, dep_ok, now_ts, now_ts));
         let cyc_a = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(0,'hive','Cyc A','q','waiting_on',?,'checklist',?,?)", args!(a_work, now_ts, now_ts));
         let cyc_b = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,depends_on,at,updated) values(0,'hive','Cyc B','q','waiting_on',?,'checklist',?,?,?)", args!(a_work, cyc_a, now_ts, now_ts));
         hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(cyc_b, json!([cyc_b]).to_string(), cyc_a));

@@ -122,7 +122,7 @@ export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], tar
 export function renderInlineComposerHtml({
   formId = '', formDataAttr = '', formClass = 'v5-sess-comp', formExtraAttrs = '',
   inputId = '', target = 'session', scopeKey = '', placeholder = '', sendLabel = 'Send message',
-  sendPrimary = true, sendIconHtml = '', draft = '', atts = [], fus = [], qs = [], els = [],
+  sendPrimary = true, sendIconHtml = '', showVoiceHint = false, draft = '', atts = [], fus = [], qs = [], els = [],
   choicesChip = null, cleanLabel, esc,
 }) {
   const chipsHtml = buildComposerChips({ atts, fus, qs, els, target, cleanLabel, esc }).map(c => c.html).join(' ');
@@ -137,8 +137,9 @@ export function renderInlineComposerHtml({
     : '';
   const attachBtn = `<label class="v5-att-btn" for="v5-file-picker" data-v5-attach="${esc(target)}" role="button" tabindex="0" aria-label="Attach pictures or files" title="Attach pictures or files">＋</label>`;
   const editor = `<div ${iAttr} class="v5-comp-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${esc(placeholder)}" data-placeholder="${esc(placeholder)}" data-target="${esc(target)}"${scAttr} data-empty="${empty ? '1' : '0'}" enterkeyhint="send" spellcheck="true">${inner}</div>`;
+  const voiceHint = showVoiceHint ? '<span class="v5-fn-hint" title="Hold fn on Mac to dictate"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg><kbd class="v5-fn-kbd">fn</kbd></span>' : '';
   const sendBtn = `<button type="submit" class="v5-send"${sendPrimary ? ' data-primary="1"' : ''} aria-label="${esc(sendLabel)}">${sendIconHtml}</button>`;
-  return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}>${choiceBar}<div class="v5-comp-row">${attachBtn}${editor}${sendBtn}</div></form>`;
+  return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}>${choiceBar}<div class="v5-comp-row">${attachBtn}${editor}${voiceHint}${sendBtn}</div></form>`;
 }
 
 export function readInlineComposerText(el) {

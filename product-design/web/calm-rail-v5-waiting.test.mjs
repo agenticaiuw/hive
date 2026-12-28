@@ -54,7 +54,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.equal(computeOwnerWaitCount(stWait), 1);
 
   const homeWaitHtml = renderCalmRailShellHtml({ state: stWait, ui: { route: 'home' }, projects: deriveProjects(stWait), views: [], market: [], esc });
-  assert.ok(homeWaitHtml.includes('Waiting on you') && homeWaitHtml.includes('1 subagent waiting') && homeWaitHtml.includes('data-v5-open-sub-id="3789"') && homeWaitHtml.includes('1 waiting on you'), 'Home Waiting on you must include parent session once');
+  assert.ok(homeWaitHtml.includes('Waiting on you') && homeWaitHtml.includes('1 subagent waiting') && homeWaitHtml.includes('data-v5-open-sub-id="3789"') && homeWaitHtml.includes('1 waiting on you') && homeWaitHtml.includes('v5-flat-list'), 'Home Waiting on you must include parent session once');
   assert.ok(!homeWaitHtml.includes('Needs Owner'), 'Home must never render child subagent as a top-level row');
 
   const sessWaitHtml = renderCalmRailShellHtml({
@@ -65,11 +65,11 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     rightPanel: { open: true, tab: 'subagents' },
     esc,
   });
-  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('Not started (0)') && sessWaitHtml.includes('In progress (1)') && sessWaitHtml.includes('Done (0)') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 3 tabs without Unread');
+  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('<span>Not started</span><span class="v5-fbtn-cnt">0</span>') && sessWaitHtml.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && sessWaitHtml.includes('<span>Done</span><span class="v5-fbtn-cnt">0</span>') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 3 tabs with plain counts without parens or Unread');
   assert.ok(sessWaitHtml.includes('Not started (⌘1 or Alt+1)') && sessWaitHtml.includes('Done (⌘3 or Alt+3)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
   assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
-  assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks card must show quiet nested row with Open subagent');
-  assert.ok(sessWaitHtml.includes('Panel (1 waiting)'), 'rpToggleBtn must show owner-waiting count ahead of running');
+  assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks list must show quiet nested row with Open subagent');
+  assert.ok(sessWaitHtml.includes('data-v5-rp-toggle="1"') && sessWaitHtml.includes('v5-rp-alert-dot') && !sessWaitHtml.includes('Panel (1 waiting)'), 'v2 icon-only right-sidebar toggle shows tiny dot only when subagent waits (no Panel (N) pill)');
   assert.ok(sessWaitHtml.includes('Subagents (1 waiting)') && sessWaitHtml.includes('Waiting on you'), 'Right panel Subagents tab must reflect owner-waiting count and label');
   assert.ok(sessWaitHtml.includes('data-v5-sub-resume-all="1"') && sessWaitHtml.includes('Resume paused (1)') && sessWaitHtml.includes('data-v5-sub-dismiss-all="1"') && sessWaitHtml.includes('Dismiss paused'), 'Right panel must render bulk resume/dismiss controls for paused subagents');
   assert.ok(sessWaitHtml.includes('class="v5-srow v5-sub-row"') && sessWaitHtml.includes('data-v5-sub-retry="3789">Resume</button>') && sessWaitHtml.includes('data-v5-sub-dismiss="3789">Dismiss</button>'), 'Paused subagent row must render inline Resume & Dismiss without nested buttons');
@@ -98,7 +98,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   assert.ok(!sessPausedHtml.includes('subagent waiting for your reply') && !sessPausedHtml.includes('Waiting (1)'), 'parent/harness pauses must not show owner-waiting row or Waiting (1)');
   assert.ok(sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on lead') && sessPausedHtml.includes('Paused by check'), 'right panel must label parent/harness pauses accurately');
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
-  assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('<span>Panel</span>'), 'rpToggleBtn must not count parent/harness pauses as waiting');
+  assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 
   // 5. #3820: Subagent detail renders why/need summary + Send reply, Retry subagent, Dismiss when task_id > 0
   const subDetailHtml = renderRightPanelHtml({
@@ -119,16 +119,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
   });
   assert.ok(subDetailHydratedHtml.includes('Choose read or write scope') && subDetailHydratedHtml.includes('data-v5-sub-task-id="3789"') && subDetailHydratedHtml.includes('Send reply'));
 
-  // 6. #3815: Load earlier logs button renders when hasOlderLogs is true and controller paginates + wires subagent actions & transfer routing & document.title
-  const logsHtml = renderCalmRailShellHtml({
-    state: stWait,
-    ui: { route: 'agent', projectSlug: 'hive', agentTab: 'logs' },
-    projects: deriveProjects(stWait), views: [], market: [],
-    agentLogsHtml: '<div class="msg">Recent row</div>', hasOlderLogs: true, loadingOlderLogs: false,
-    esc,
-  });
-  assert.ok(logsHtml.includes('data-v5-load-older-logs="1"') && logsHtml.includes('Load earlier logs'));
-
+  // 6. Controller wires subagent actions & transfer routing & document.title (standalone Logs tab removed)
   const rootListeners = new Map(), apiCalls = [];
   let htmlNow = '';
   const fakeRoot = {
@@ -171,16 +162,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     ctl.openProject('demo-app');
     await new Promise(r => setTimeout(r, 0));
     assert.equal(fakeDoc.title, '(1) Hive', 'document.title must show owner-waiting badge');
-
-    // Switch to Logs tab -> Load earlier logs visible -> click prepends deduplicated older rows and hides button
-    await clickAttr({ v5AtabSess: 'logs' });
-    await new Promise(r => setTimeout(r, 0));
-    assert.ok(htmlNow.includes('data-v5-load-older-logs="1"') && htmlNow.includes('50:Row 50'));
-    await clickAttr({ v5LoadOlderLogs: '1' });
-    await new Promise(r => setTimeout(r, 0));
-    assert.ok(apiCalls.some(c => c.url === '/api/tasks/2908?session=1&before=50&tail=200'));
-    assert.ok(htmlNow.includes('48:Row 48') && htmlNow.includes('49:Row 49') && (htmlNow.match(/50:Row 50/g) || []).length === 1);
-    assert.ok(!htmlNow.includes('data-v5-load-older-logs="1"'), 'Load earlier logs must hide when has_older becomes false');
+    assert.ok(!htmlNow.includes('data-v5-atab-sess="logs"') && !htmlNow.includes('>Logs<'), 'standalone Logs button must not render');
 
     // Context menu handoff-vm on external task invokes /transfer instead of /handoff-node
     for (const fn of rootListeners.get('contextmenu') || []) {
@@ -278,9 +260,9 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
     tasks: [tProg1, tOpen, tDep1, tDep3].map(t => ({ ...t, agent_id: 1, project: 'demo', title: `Task ${t.id}` })),
   };
   const homeHtml4190 = renderCalmRailShellHtml({ state: homeSt4190, ui: { route: 'home' }, projects: deriveProjects(homeSt4190), views: [], market: [], esc });
-  assert.ok(homeHtml4190.includes('0 waiting on you, 1 running'), 'Home running count must include ONLY status===working tasks (never open/queued/waiting_on)');
+  assert.ok(homeHtml4190.includes('title="Demo (1 running)"'), 'Home sidebar running tooltip must include ONLY status===working tasks (never open/queued/waiting_on)');
   const agentHtml4190 = renderCalmRailShellHtml({ state: homeSt4190, ui: { route: 'agent', projectSlug: 'demo', agentKey: 'a:1', agentTab: 'tasks', agentTaskFilter: 'not_started' }, projects: deriveProjects(homeSt4190), views: [], market: [], esc });
-  assert.ok(agentHtml4190.includes('>Queued<') && agentHtml4190.includes('>Waiting<') && agentHtml4190.includes('In progress (1)'), 'open/queued must label Queued and waiting_on must label Waiting');
+  assert.ok(agentHtml4190.includes('>Queued<') && agentHtml4190.includes('>Waiting<') && agentHtml4190.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>'), 'open/queued must label Queued and waiting_on must label Waiting');
 
   // 4. #3906: isExtTask / sessionTransferMeta never flag Hive-native workers/subagents/orchestrators
   assert.equal(isExtTask(null), false);
@@ -547,7 +529,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'not_started' },
     projects: deriveProjects(st3969), views: [], market: [], esc,
   });
-  assert.ok(html3969.includes('Not started (1)') && html3969.includes('In progress (1)') && html3969.includes('Done (2)') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread indicator');
+  assert.ok(html3969.includes('<span>Not started</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && html3969.includes('<span>Done</span><span class="v5-fbtn-cnt">2</span>') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread indicator');
   assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
   assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
 
@@ -572,7 +554,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     state: st3970, ui: { route: 'agent', agentKey: 'x:antigravity:a1', agentTab: 'tasks' },
     projects: deriveProjects(st3970), views: [], market: [], esc,
   });
-  assert.ok(htmlAgent.includes('>General</button>') && !htmlAgent.includes('>scratch<') && !htmlAgent.includes('>Scratch<'), 'standalone scratch session breadcrumb must show General, never scratch');
+  assert.ok(htmlAgent.includes('<span class="v5-hdr-title" title="Camera-tracked Chinese Checkers game">Camera-tracked Chinese Checkers game</span>') && !htmlAgent.includes('>scratch<') && !htmlAgent.includes('>Scratch<'), 'standalone scratch session header must show session title without scratch clutter');
   const htmlTask = renderCalmRailShellHtml({
     state: st3970, ui: { route: 'task', taskId: 901 },
     projects: deriveProjects(st3970), views: [], market: [], esc,

@@ -185,7 +185,8 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
     + `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v4h3.2L10 14V4L6.2 7H3z"/><path d="M12.8 6.4a3.6 3.6 0 0 1 0 5.2M14.8 4.4a6.4 6.4 0 0 1 0 9.2"/></svg><span>Read aloud voice (Kokoro TTS) <i class="pill${tReady ? ' done' : ''}">${tBadge}</i><small>${tReady ? 'Natural neural voice ready for Listen' : `Download Kokoro-82M (~${tSize} MB, one-time) for natural Read Aloud`}</small></span><div class="voice-ctl">${tAction}</div></div></div>`
     + `<div class="label">Voice Transcriptions</div><div class="card" style="overflow:hidden"><iframe src="/api/knowledge/view?tab=transcripts&chrome=single" title="Voice Transcriptions" style="width:100%;height:460px;border:0;display:block;background:var(--bg)"></iframe></div>`;
   const loc = globalThis.location || { port: '', hostname: '127.0.0.1' };
-  const hasVm = state.nodes.some(n => n.kind === 'vm' && now - n.seen < 90000) || !/^(localhost|127\.0\.0\.1)$/i.test(loc.hostname);
+  const nodeIsOnline = n => (n.online !== undefined ? Boolean(n.online) : (now - n.seen < 90000));
+  const hasVm = state.nodes.some(n => n.kind === 'vm' && nodeIsOnline(n)) || !/^(localhost|127\.0\.0\.1)$/i.test(loc.hostname);
   const vmRow = hasVm
     ? `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM</span><i class="pill done">Connected</i></div>`
     : `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 13.5h9.5a3 3 0 0 0 .4-6A4.5 4.5 0 0 0 5.7 6a3.5 3.5 0 0 0-1.2 7.5z"/></svg><span>24/7 Cloud VM (Free on Oracle)</span><button class="btn" ${pairTicket ? '' : 'disabled'} onclick="deployOracleVm()">Deploy to Oracle</button><details class="ov-menu"><summary aria-label="Cloud VM actions">•••</summary><div class="ov-pop"><button type="button" ${pairTicket ? '' : 'disabled'} onclick="copyOracleRetry();this.closest('details').open=false">Copy retry script</button></div></details></div>`;
@@ -201,11 +202,12 @@ export function devicesPageHtml({ state, settingsTab = 'general', voiceStatus, v
   const devAdv = `<div class="label">Advanced</div><div class="card">`
     + `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Developer Mode<small>Shows raw AI model/effort selectors on Home and rule IDs</small></span><button type="button" class="btn" onclick="toggleDevMode()">${state.developer_mode ? 'On (Disable)' : 'Enable'}</button></div>`
     + `<div class="app-row"><button type="button" class="app-row-main" onclick="openAutopilotDialog()"><span class="app-ico"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 2l6 2.5v4.8c0 3.7-2.6 6.2-6 7.2-3.4-1-6-3.5-6-7.2V4.5z"/></svg></span><span class="app-row-body"><strong>Autopilot &amp; Device Management <i class="badge" style="margin-left:4px">Optional</i></strong><small>Zero-prompt Mac permissions, silent browser extensions, Santa guardrails &amp; Supervised iOS</small></span><small style="color:var(--faint)">›</small></button></div>`
+    + `<div class="app-row"><button type="button" class="app-row-main" onclick="openAlwaysOnRoute?.()"><span class="app-ico"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="9" cy="9" r="6.5"/><polyline points="9 5.5 9 9 11.5 10.5"/></svg></span><span class="app-row-body"><strong>Always-On Monitors</strong><small>Inspect background consolidation, continuous indexing, and monitor activity</small></span><small style="color:var(--faint)">›</small></button></div>`
     + `<div class="app-row"><button type="button" class="app-row-main" onclick="openSingleKbDialog('diagnostics','Archived &amp; Tool Telemetry')"><span class="app-ico"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 13V9M7.5 13V5M12 13V7M15.5 13v-2"/></svg></span><span class="app-row-body"><strong>Archived &amp; Tool Telemetry</strong><small>Restore archived memories and inspect feature &amp; tool usage counts</small></span><small style="color:var(--faint)">›</small></button></div>`
     + `</div>`;
   const srv = `<div class="label">Hive Server &amp; Setup</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${COMPUTER}</svg><span>Automatic server updates</span><i class="pill done">Auto</i></div><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v8M5.5 6.5 9 3l3.5 3.5M3 13.5v1a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1"/></svg><span>Share &amp; Migrate Hive Setup<small>Export PII-scrubbed Apps &amp; rules for friends, or import with automatic version migration</small></span><a class="btn" href="/api/setup/export" download="my-hive.hive-setup.json">Export Setup</a><button type="button" class="btn" onclick="importHiveSetup()">Import Setup</button></div></div>`;
   const ext = `<div class="label">Browser Extensions</div><div class="card"><div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND.browser}</svg><span>Chrome, Edge &amp; Brave<small>Safari extension is bundled in the Mac &amp; iPhone apps.</small></span><a class="btn" href="https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip">Hive-Browser.zip</a></div></div>`;
-  const devs = `<div class="label">Connected Devices</div><div class="card">` + (state.nodes.length ? state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${now - n.seen < 90000 ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') : '<div class="row"><span style="color:var(--faint)">No connected devices yet.</span></div>') + `</div>`;
+  const devs = `<div class="label">Connected Devices</div><div class="card">` + (state.nodes.length ? state.nodes.map(n => `<div class="row"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">${KIND[n.kind] || COMPUTER}</svg><span>${esc(n.name || n.kind)}</span>${nodeIsOnline(n) ? '<i class="pill done">Connected</i>' : `<small>${ago(now, n.seen)}</small>`}</div>`).join('') : '<div class="row"><span style="color:var(--faint)">No connected devices yet.</span></div>') + `</div>`;
   const log = build?.changes.length ? `<div class="label">Version &amp; Changelog</div><div class="card"><details style="padding:10px 16px"><summary style="cursor:pointer;font-size:var(--t-body);color:var(--muted)">${esc(build.head)} (${build.changes.length})</summary><ul class="changes" style="padding:8px 0 4px 20px">${build.changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></details></div>` : '';
   const harnesses = `<div class="label">Coding Harnesses (MCP &amp; Hooks)</div><div class="card"><div class="row"><span>${sources.map(([, name]) => name).join(', ')}<small><code>/Applications/Hive.app/Contents/MacOS/hive connect</code></small></span></div></div>`;
   const quotaHtml = pid => {
@@ -281,12 +283,8 @@ export function appsPageHtml({ state, appsTab, market, marketQuery, ruleTab, sco
 
 export function parseDependsOn(t) {
   const out = [];
-  if (Array.isArray(t?.depends_on_ids)) for (const x of t.depends_on_ids) { const n = Number(x); if (n > 0 && !out.includes(n)) out.push(n); }
-  if (t?.depends_on_json) {
-    try {
-      const arr = JSON.parse(t.depends_on_json);
-      if (Array.isArray(arr)) for (const x of arr) { const n = Number(x); if (n > 0 && !out.includes(n)) out.push(n); }
-    } catch {}
+  for (const list of [t?.depends_on_ids, t?.blocked_by]) {
+    if (Array.isArray(list)) for (const x of list) { const n = Number(x); if (n > 0 && !out.includes(n)) out.push(n); }
   }
   const d0 = Number(t?.depends_on || 0);
   if (d0 > 0 && !out.includes(d0)) out.unshift(d0);
@@ -321,15 +319,9 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
 export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null, baseDir = '', project = '' }) {
   const mdOpts = { baseDir: baseDir || '', project: project || String(inspected?.project || '') };
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
-  const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Waiting' : (inspected.status === 'idle' ? 'Paused' : 'Queued'))));
+  const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued'))));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
   const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L';
-  const topActions = `<div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">`
-    + `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 55%,transparent)' : 'var(--line-strong)'};background:${ttsSpeaking ? 'color-mix(in srgb,var(--alert) 14%,transparent)' : 'transparent'};color:${ttsSpeaking ? 'var(--alert)' : 'var(--fg)'}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}<span class="kbd">${listenKey}</span></button>`
-    + ((isDone || isNeeds)
-      ? `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:${kept && unread ? 'var(--honey)' : 'var(--line-strong)'};color:${kept && unread ? 'var(--honey)' : 'var(--muted)'}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
-      : `<button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta);border-color:var(--line-strong)" onclick="markDone(this,${inspected.id})">Mark done</button>`)
-    + `</div>`;
   const revState = resolveOutcomeRevisionView(det, revView), archivedRev = (!revState.showAll && revState.displayed && !revState.displayed.is_current) ? revState.displayed : null;
   const detailOut = String(det?.outcome || '').trim(), itemOut = String(inspected.outcome || '').trim();
   const detailMissing = !det || (Number(inspected.updated) > 0 && Number(det.updated || 0) < Number(inspected.updated));
@@ -349,14 +341,16 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const showNeed = archivedRev ? (cNeed && !isDupW(cNeed, [showWhy, fullOutcome]) ? cNeed : '') : (isNeeds && !hasPendingApr && cNeed && !isDupW(cNeed, [showWhy]) && !(hasClarify && isDupW(cNeed, [cPrompt])) ? cNeed : '');
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
   const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome));
-  const liveProgress = (!isDone && !isNeeds && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || ''])) ? cleanProg : '';
   const depIds = parseDependsOn(det || inspected), depTitles = Array.isArray(det?.depends_on_titles) && det.depends_on_titles.length ? det.depends_on_titles : (Array.isArray(inspected?.depends_on_titles) ? inspected.depends_on_titles : []);
-  const depHtml = depIds.length
-    ? `<div class="dep-bar"><span>Depends on:</span>${depIds.map((did, idx) => {
-        const dt = pTasks.find(x => Number(x.id) === did), ok = dt?.status === 'done', dropped = dt?.status === 'dropped';
-        const dTitle = String(dt?.title || depTitles[idx] || '').trim() || 'Prerequisite task';
-        return `<button type="button" class="dep-chip${ok ? '' : ' wait'}" onclick="openPanelTask(${did})"><span style="color:${ok ? 'var(--good)' : (dropped ? 'var(--alert)' : 'var(--honey)')}">${ok ? '✓' : (dropped ? '×' : '◷')}</span><span>${esc(dTitle)}</span></button>`;
-      }).join('')}</div>`
+  const blockingDeps = !isDone ? depIds.map((did, idx) => {
+    const dt = pTasks.find(x => Number(x.id) === did);
+    if (dt && dt.status === 'done') return null;
+    const dTitle = String(dt?.title || depTitles[idx] || '').trim() || `Task #${did}`;
+    return { did, dTitle, dropped: dt?.status === 'dropped' };
+  }).filter(Boolean) : [];
+  const liveProgress = (!isDone && !isNeeds && !bodyText && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || '']) && !(blockingDeps.length && /^(?:waiting on|up next)/i.test(cleanProg))) ? cleanProg : '';
+  const depHtml = blockingDeps.length
+    ? `<div class="task-ws-deps"><span>Waiting on </span>${blockingDeps.map(({ did, dTitle, dropped }) => `<button type="button" class="task-ws-dep-link${dropped ? ' is-dropped' : ''}" onclick="openPanelTask(${did})">${esc(dTitle)}</button>`).join('<span>, </span>')}</div>`
     : '';
   // Tasks stay flat on the first layer (no nested cross-task dropdowns or follow-up sub-chains inside Task detail).
   const controls = Array.isArray(det?.controls) ? det.controls : [];
@@ -388,7 +382,11 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   }
   for (const e of foldedSubs) { const lv = (subagents || []).find(x => x.id === e.id || (e.cid && x.id === e.cid) || (e.np.length >= 16 && normSP(x.prompt) === e.np)); if (lv) { if (lv.status && (lv.status !== 'working' || !/^(done|error)$/i.test(e.status) || Number(lv.updated || 0) >= e.at)) e.status = lv.status; if (!isGenSub(lv.activity || lv.summary)) e.summary = String(lv.activity || lv.summary).trim(); if (lv.name && lv.name !== 'Subagent') e.name = lv.name; e.at = Math.max(e.at, Number(lv.updated || 0)); } }
   const activeSubs = !isDone ? foldedSubs.filter(e => isSubWork(e.status)) : [];
-  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent'))) ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:var(--t-meta);color:var(--muted)">${inspected.status === 'working' ? '<i class="spin"></i>' : ''}<span>${esc(liveProgress)}</span></div>` : '';
+  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent')))
+    ? (inspected.status === 'working'
+      ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:var(--t-meta);color:var(--muted)"><i class="spin"></i><span>${esc(liveProgress)}</span></div>`
+      : `<div class="task-ws-note">${esc(liveProgress)}</div>`)
+    : '';
   const activeSubsHtml = activeSubs.map(e => `<div class="sub-live-card" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px"><strong style="font-size:var(--t-meta)">${esc(e.name)}</strong><i class="pill working">Working</i>${e.at ? `<small style="color:var(--faint)">${esc(ago(now, e.at))}</small>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`).join('');
   const stepsHtml = steps.length
     ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
@@ -416,13 +414,25 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
   const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Waiting — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`)) : '');
-  const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
-  const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
+  const timing = formatHonestTiming(inspected, det, now || Date.now());
+  const timingTxt = [timing.activeText, (!isNeeds && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
+  const agoTxt = inspected.updated ? String(ago(now, inspected.updated) || '').trim() : '';
+  const metaLeft = [
+    `<span class="task-ws-st${isDone ? ' is-done' : (isNeeds ? ' is-wait' : (inspected.status === 'working' ? ' is-work' : ''))}">${esc(stLbl)}</span>`,
+    timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
+    agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
+  ].filter(Boolean).join('');
+  const metaRight = `<span class="task-ws-meta-r">${jumpDecisionHtml}`
+    + `<button type="button" class="task-ws-ghost${ttsSpeaking ? ' is-stop' : ''}" onclick="speakTaskOutcome(${inspected.id})" title="${ttsSpeaking ? `Stop reading aloud (${listenKey} or Esc)` : `Read this outcome out loud (${listenKey})`}">${ttsSpeaking ? '■ Stop' : 'Listen'}</button>`
+    + ((isDone || isNeeds)
+      ? `<button type="button" class="task-ws-ghost${kept && unread ? ' is-on' : ''}" onclick="toggleKeepUnreadTask(${inspected.id})">${keepLbl}</button>`
+      : `<button type="button" class="task-ws-ghost" onclick="markDone(this,${inspected.id})">Mark done</button>`)
+    + `</span>`;
   const bodyHtml = `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;
   return `<div class="task-ws">
-    <div class="task-ws-head">${statusEl}${timingHtml}${inspected.updated ? `<small style="font-size:var(--t-meta);color:var(--faint)">${ago(now, inspected.updated)}</small>` : ''}${jumpDecisionHtml}${topActions}</div>
-    <h2 class="task-ws-title">${esc(inspected.title)}</h2>
+    <h1 class="task-ws-title">${esc(inspected.title)}</h1>
+    <div class="task-ws-meta"><span class="task-ws-meta-l">${metaLeft}</span>${metaRight}</div>
     ${depHtml}
     ${controlsHtml}
     ${newUpdateBarHtml}

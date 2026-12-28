@@ -690,7 +690,7 @@ struct SubagentItem: Identifiable, Equatable {
         prompt = s("prompt"); summary = s("summary"); activity = s("activity"); device = s("device")
         model = s("model"); effort = s("effort")
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
         needsKind = s("needs_kind").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         needsIsError = (r["needs_is_error"] as? Bool) ?? ((r["needs_is_error"] as? NSNumber)?.intValue == 1)
@@ -786,7 +786,7 @@ struct ObjectItem: Identifiable, Equatable {
         title = str("title"); hasView = (r["has_view"] as? NSNumber)?.boolValue ?? false
         summary = Self.cleanSummary(kind: kind, server: str("summary"), data: data)
         text = data["text"] as? String ?? title; taskId = num(data["task_id"]); requestId = num(data["request_id"])
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
         why = data["why"] as? String ?? ""; action = data["action"] as? String ?? ""
         actionLabel = str("action_label"); actionSummary = str("action_summary")
         origin = DataOrigin((r["origin"] as? [String: Any]) ?? (data["_origin"] as? [String: Any]))
@@ -893,7 +893,10 @@ struct RuleItem: Identifiable, Equatable {
         return out
     }
 }
-struct NodeItem: Identifiable, Equatable { let id, name, kind: String; let seen: Int64; var engine = "" }
+struct NodeItem: Identifiable, Equatable {
+    let id, name, kind: String; let seen: Int64; var engine = ""; var online: Bool? = nil
+    func isOnline(now: Int64) -> Bool { online ?? (now - seen < 90_000) }
+}
 struct Fact: Identifiable, Equatable {
     let id: Int; var memId = 0; let section, key, value, group: String; let origin: DataOrigin
     var category = ""; var exposures = 0; var acks = 0
@@ -911,7 +914,7 @@ struct AlwaysOnRun: Identifiable, Equatable {
         title = r["title"] as? String ?? "Run"
         status = r["status"] as? String ?? ""
         summary = r["summary"] as? String ?? ""
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
     }
 }
 struct AlwaysOnHistoryItem: Identifiable, Equatable {
@@ -929,7 +932,7 @@ struct AlwaysOnGap: Identifiable, Equatable {
         id = (r["id"] as? NSNumber)?.intValue ?? 0
         scope = r["scope"] as? String ?? ""
         summary = r["summary"] as? String ?? ""
-        updated = (r["updated"] as? NSNumber)?.int64Value ?? 0
+        updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
     }
 }
 struct AlwaysOnAgent: Identifiable, Equatable {

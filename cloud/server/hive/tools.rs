@@ -717,8 +717,12 @@ impl Hive {
                 }
                 let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
                 let queue_for_balance = (active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS || bp_defer) && a["depends_on"].is_null();
+                let dep_warning = (!Self::parse_depends_on(&a["depends_on"]).is_empty() && !a.get("writes").is_some_and(|w| match w { Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())), Value::String(s) => !s.trim().is_empty(), _ => false })).then_some("Warning: `depends_on` was passed without `writes` — only serialize subagents that modify overlapping files/resources; launch disjoint subagents in parallel.");
                 let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
                 for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
+                for k in ["execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+                if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
+                if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
                 if !target_tasks.is_empty() { req["target_tasks"] = json!(target_tasks); }
                 let started = self.start_direct_session(&req)?;
@@ -733,7 +737,11 @@ impl Hive {
                 } else {
                     format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
                 };
-                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note}).to_string()));
+                let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note});
+                if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }
+                if started["auto_failover"].is_boolean() { resp["auto_failover"] = started["auto_failover"].clone(); }
+                if let Some(w) = dep_warning { resp["warning"] = json!(w); }
+                return Ok(json!(resp.to_string()));
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
@@ -859,9 +867,7 @@ impl Hive {
                     if assignee != "owner" && !owner_prompts.is_empty() {
                         let mut corpus = owner_prompts.clone();
                         if replaces_id > 0 {
-                            if let Some(old_q) = self.db.get("select quote from tasks where id=? and agent_id=?", args!(replaces_id, agent)).map(|r| s(&r["quote"])).filter(|q| !q.trim().is_empty()) {
-                                corpus.push(old_q);
-                            }
+                            if let Some(old_q) = self.replace_authorized_checklist_quote(agent, task, replaces_id) { corpus.push(old_q); }
                         }
                         if !Self::is_quote_grounded_in_prompts(&quote, &corpus) {
                             return Err(format!(
@@ -901,8 +907,7 @@ impl Hive {
                 }
                 let pending_fu = self.current_evidence(agent).pending_follows_up;
                 let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
-                let mut active_fps = self.active_footprints(agent, &parent_proj, &folder_norm);
-                let ts = now();
+                let (mut active_fps, mut batch_fps, mut warnings, ts) = (self.active_footprints(agent, &parent_proj, &folder_norm), HashMap::new(), Vec::new(), now());
                 let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes, mut task_pairs): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for (spec_idx, spec) in specs.into_iter().enumerate() {
                     let title = short(s(&spec["title"]).trim(), 160);
@@ -917,7 +922,9 @@ impl Hive {
                     else if let Some(arr) = spec["depends_on"].as_array() { for v in arr { if let Some(n) = v.as_i64() { push_dep(&mut dep_ids, n); } } }
                     if let Some(idx) = spec["after"].as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } }
                     else if let Some(arr) = spec["after"].as_array() { for v in arr { if let Some(idx) = v.as_u64() { if let Some(&bid) = batch_ids.get(idx as usize) { push_dep(&mut dep_ids, bid); } } } }
+                    let explicit_deps = dep_ids.clone();
                     let (writes, reads) = (Self::parse_footprints(&spec["writes"], &folder_norm), Self::parse_footprints(&spec["reads"], &folder_norm));
+                    self.collect_disjoint_dep_warnings(&title, &explicit_deps, (&writes, &reads), &batch_fps, &active_fps, &mut warnings);
                     let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
                     if !writes.is_empty() || !reads.is_empty() {
                         for (other_tid, other_writes, other_reads) in &active_fps {
@@ -1008,13 +1015,11 @@ impl Hive {
                         (new_tid, init_status)
                     };
                     self.save_task_footprint_with_auto((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps);
+                    if !writes.is_empty() || !reads.is_empty() { batch_fps.insert(tid, (writes.clone(), reads.clone())); }
                     batch_ids.push(tid);
                     if !adopt_here {
                         if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
-                            let note = format!("Superseded by [task #{tid}](hive://task/{tid}): {title}");
-                            self.db.run("update tasks set status='dropped', outcome=?, progress=?, updated=? where id=? and agent_id=? and mode='checklist' and status!='done'", args!(note.clone(), note, ts, old_id, agent));
-                            self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{old_id}")));
-                            active_fps.retain(|(id, _, _)| *id != old_id);
+                            self.supersede_replaced_checklist((agent, task, old_id, tid, ts), &title, &mut active_fps);
                         }
                     }
                     let mut entry = json!({"id": tid, "title": title, "status": eff_status, "assignee": assignee});
@@ -1054,6 +1059,8 @@ impl Hive {
                 let mut resp = json!({"ok": true, "tasks": created, "rules": saved_rules});
                 if !rule_errors.is_empty() { resp["rule_errors"] = json!(rule_errors); }
                 if !auto_wired_notes.is_empty() { resp["auto_wired"] = json!(auto_wired_notes); }
+                if !warnings.is_empty() { resp["warnings"] = json!(warnings); }
+                if let Some(bw) = self.backlog_warning_for_session(agent, &parent_proj) { resp["backlog_warning"] = json!(bw); }
                 let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 let bc = self.matching_bug_classes_for_project(&parent_proj, &folder, &discover_texts, 5);
@@ -1084,20 +1091,23 @@ impl Hive {
                 for item in items {
                     let tid = item["task"].as_i64().unwrap_or(0);
                     if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
-                    let Some(row) = self.db.get("select id, title, coalesce(quote,'') as quote, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at from tasks where id=?", args!(tid)) else {
+                    let Some(row) = self.db.get("select id, title, coalesce(project,'') as project, coalesce(quote,'') as quote, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)) else {
                         return Err(format!("No such task #{tid}."));
                     };
                     let allow_root = tid == task && matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker");
                     let is_assigned_target = matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker") && self.is_assigned_target_task(task, tid);
                     let row_aid = row["agent_id"].as_i64().unwrap_or(0);
-                    if !is_assigned_target && (row_aid != agent || (s(&row["mode"]) != "checklist" && !allow_root)) {
+                    let is_same_named_project_authorized = s(&row["mode"]) == "checklist" && self.is_same_named_project_checklist_authorized(agent, task, &s(&row["project"]));
+                    if !is_assigned_target && !is_same_named_project_authorized && (row_aid != agent || (s(&row["mode"]) != "checklist" && !allow_root)) {
                         return Err(format!("Task #{tid} is not a checklist item of this session; use `end_turn` to close the session itself."));
                     }
-                    let owner_agent = if is_assigned_target && row_aid > 0 { row_aid } else { agent };
+                    let owner_agent = if (is_assigned_target || is_same_named_project_authorized) && row_aid > 0 { row_aid } else { agent };
                     if item["done"] == true {
                         let res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts)?;
                         if is_assigned_target {
                             self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}."));
+                        } else if is_same_named_project_authorized && row_aid != agent {
+                            self.log(agent, task, 0, "hive", &format!("Reconciled same-project checklist task #{tid}."));
                         }
                         closed.push(res);
                     } else {
@@ -1401,7 +1411,8 @@ impl Hive {
         let (title, prompt) = (s(&a["title"]), s(&a["prompt"]));
         if title.trim().is_empty() || prompt.trim().is_empty() { return Err("Give both title and prompt for launch_agent.".into()); }
         let mut req = json!({"title": short(title.trim(), 72), "prompt": prompt.trim(), "folder": s(&a["folder"]), "project": s(&a["project"]), "estimated_mins": a["estimated_mins"]});
-        for k in ["provider", "model", "effort"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+        for k in ["provider", "model", "effort", "execution_target", "verify_cmd"] { if !s(&a[k]).trim().is_empty() { req[k] = json!(s(&a[k]).trim()); } }
+        if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
         if a["nodes"].as_array().is_some_and(|v| !v.is_empty()) { req["nodes"] = a["nodes"].clone(); }
         if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
         super::model_routing::apply_origin_runtime(self, &mut req, origin_task);

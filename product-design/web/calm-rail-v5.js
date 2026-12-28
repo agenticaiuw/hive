@@ -1,15 +1,16 @@
 // Hive unified shell (Project -> Agent Session -> Task) + Structured Multi-Field Review.
 import { isNeedsError, isPanelTaskUnread, reconcileLogDelivery, MAX_ATTACHMENT } from './chat.js';
 import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, matchSubagentRef, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isBg, isSub, isSubError, isSubWorking, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isSubagentBackedWorking, activeBackingSubagent, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, loadSavedTaskFilter, saveTaskFilter, createUnreadReviewSession, renderUnreadStepperHtml, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, resolveAgentNavTarget, firstUnreadTaskId, TASK_FILTER_IDS } from './calm-rail-v5-model.js';
-import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, buildProjectFileTree, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderAlwaysOnOverviewHtml, renderAlwaysOnDetailHtml, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
+import { renderRightPanelHtml, createRightPanelController, formatPickedElementPrompt, buildProjectFileTree, isNonRepoArtifactPath, extractSessionMentionedFiles, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderContextMenuHtml, renderAlwaysOnOverviewHtml, renderAlwaysOnDetailHtml, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
 import { buildComposerChips, renderInlineComposerHtml, readInlineComposerText, syncComposerDockChips, syncInlineEditorEmpty, handleInlineComposerKeydown, insertPlainTextIntoEditor, insertChipIntoEditor, removeChipNodeFromEditor, clearLiveComposer, getComposerFieldValue, isComposerEditorEl, saveEditorCaret, appendFilesToComposerList, uploadSessionFiles, revokeComposerPreviews } from './composer-inline.js';
 export { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, isSecondaryProjectSubagent, sessionGroupKey, sortSessionSubagents, stableSessionTitle, canonicalProjectSlug, ACTIVE_AGENT_STATUSES, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, mergeProjectSubagents, deriveProjectLead, groupProjectTasks, deriveViews, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, isExtTask, taskOutcomeAt, filterVisibleSessionTasks, isTaskNotStarted, isTaskInProgress, isTaskUnreadDone, isTaskDone, isSubagentBackedWorking, activeBackingSubagent, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, matchesTaskFilter, countTaskFilterBuckets, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, normalizeReviewField, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, formatStructuredReviewSummary, buildStructuredReviewPayload, createOptimisticWaitingGuard, isUnreadQueueTask, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, filterShortcutIndex, isReviewUnreadShortcut, isFocusComposerShortcut, isToggleRightPanelShortcut, firstUnreadTaskId, renderUnreadStepperHtml } from './calm-rail-v5-model.js';
-export { renderRightPanelHtml, buildProjectFileTree, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
+export { renderRightPanelHtml, buildProjectFileTree, isNonRepoArtifactPath, extractSessionMentionedFiles, renderContextMenuHtml, getStructuredDraft, getStructuredSelectionSummary, isStructuredDetached, setStructuredDetached, structuredReviewHtml, bindStructuredReviewHandlers, renderCalmRailShellHtml } from './calm-rail-v5-right-panel.js';
+export { createDynamicTabsState, renderDynamicRpTabBarHtml, scopeStorageKey, RP_TABS_KEY_PREFIX } from './calm-rail-v5-tabs.js';
 export { createWebDraftStore } from './composer-inline.js';
 
 export function createCalmRailV5Controller(deps) {
-  let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', pendingLogsBottomKey = '', logsPinnedBottom = true, lastRenderedShellHtml = '', patchCache = new Map(), unreadNav = createUnreadReviewSession();
-  const sessionLogs = new Map(), sessionHasOlder = new Map(), sessionLoadingOlder = new Set(), sessionSubs = new Map(), sessionLoading = new Set(), sessionPendingRefresh = new Set(), sessionLogsHtmlCache = new Map(), subTranscripts = new Map();
+  let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', lastRenderedShellHtml = '', patchCache = new Map(), unreadNav = createUnreadReviewSession();
+  const sessionLogs = new Map(), sessionSubs = new Map(), sessionLoading = new Set(), sessionPendingRefresh = new Set(), sessionLogsHtmlCache = new Map(), subTranscripts = new Map();
   let orchestratorLogs = [], orchestratorLoading = false;
   const makeClientMsgId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
   const cachedLogsHtml = (cacheKey, rows, rep = null) => {
@@ -39,6 +40,7 @@ export function createCalmRailV5Controller(deps) {
     const a = findAgent();
     return String(a?.projectSlug || ui.projectSlug || '').trim();
   };
+  const getScopeKey = () => getActiveProject() || ui.agentKey || 'global';
   const getProjectBaseDir = slug => {
     const sl = String(slug || getActiveProject() || '').trim().toLowerCase();
     const p = sl ? (deps.getState?.()?.projects || []).find(x => String(x?.slug || '').toLowerCase() === sl) : null;
@@ -47,10 +49,18 @@ export function createCalmRailV5Controller(deps) {
   const rightPanel = createRightPanelController({
     api: deps.api,
     getProjectSlug: getActiveProject,
+    getScopeKey,
     getBaseDir: getProjectBaseDir,
-    getSessionTasks: () => findAgent()?.tasks || [],
+    getSessionTasks: () => {
+      const st = deps.getState?.() || {}, proj = getActiveProject(), a = findAgent(), byIdMap = new Map();
+      for (const t of a?.tasks || []) if (t?.id) byIdMap.set(t.id, t);
+      if (isNamedProject(proj)) for (const t of st.tasks || []) if (t?.id && canonicalProjectSlug(t.project, st.projects || []) === proj) byIdMap.set(t.id, t);
+      return [...byIdMap.values()];
+    },
+    getSessionSubagents: () => getMergedSubs(findAgent()),
     openLightbox: deps.openLightbox,
     onOpenInteractive: () => { if (ui.overlayTaskId) closeTaskOverlay(); },
+    onActivateSubagent: sid => { ui.openSubId = sid || ''; const a = findAgent(); if (a && sid) loadSubTranscript(a.key, a.rep.id, sid, getMergedSubs(a).find(x => matchSub(x, sid))); },
     onQuote: snippet => quoteText(snippet),
     onElementPicked: picked => {
       const dk = composerDraftKey(); if (!dk) return;
@@ -92,20 +102,7 @@ export function createCalmRailV5Controller(deps) {
   const applyBody = () => { if (typeof document === 'undefined') return; document.body.classList.add('v5-on'); const r = ensureRoot(); if (r) r.hidden = false; };
   const setHash = h => { try { history.replaceState(null, '', h); } catch {} };
   const activeTaskId = () => Number(ui.overlayTaskId || (ui.route === 'task' ? ui.taskId : 0) || 0);
-  const isLogsView = () => ui.route === 'agent' && ui.agentTab === 'logs';
-  const scrollElForLogs = () => root?.querySelector('.v5-agent-scroll') || root?.querySelector('#v5-main');
-  const hasLoadedLogsContent = () => {
-    if (ui.route === 'agent' && ui.agentTab === 'logs') { const a = findAgent(); return Boolean(a && (sessionLogs.get(a.key) || []).length > 0); }
-    return false;
-  };
-  const snapLogsToBottom = el => {
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => { if (el.isConnected && isLogsView() && (logsPinnedBottom || pendingLogsBottomKey)) el.scrollTop = el.scrollHeight; });
-    }
-  };
-  const findAgent = (key = ui.agentKey, repId = ui.agentRepId) => {
+  function findAgent(key = ui.agentKey, repId = ui.agentRepId) {
     const st = deps.getState?.() || {}, list = deriveProjectAgents(st.tasks || [], st.projects || []);
     if (ui.overlayTaskId && !key && !repId) {
       const ovT = (st.tasks || []).find(x => +x.id === +ui.overlayTaskId);
@@ -121,7 +118,7 @@ export function createCalmRailV5Controller(deps) {
       || (ui.route === 'agent' && isNamedProject(ui.projectSlug) ? deriveProjectLead(ui.projectSlug, st).leadAgent : null)
       || (ui.route === 'task' && ui.taskId ? list.find(a => a.tasks.some(x => +x.id === +ui.taskId)) : null)
       || null;
-  };
+  }
   const leaveTaskId = (id, nextId = 0) => { const num = +id || 0; if (num && num !== +nextId) { deps.markTaskReadOnLeave?.(num); if (markedVisitTaskId === num) markedVisitTaskId = 0; } };
   const leaveCurrentTask = (nextTaskId = 0) => { if (ui.overlayTaskId) { leaveTaskId(ui.overlayTaskId, nextTaskId); ui.overlayTaskId = 0; unreadNav.reset(); } if (ui.route === 'task' && ui.taskId) leaveTaskId(ui.taskId, nextTaskId); };
   const markVisitReadIfNeeded = id => { const num = +id || 0; if (!num || markedVisitTaskId === num || !deps.byId?.().has(num)) return; markedVisitTaskId = num; deps.markTaskRead?.(num); };
@@ -132,7 +129,6 @@ export function createCalmRailV5Controller(deps) {
     if (ui.route === 'task' && ui.taskId) base = `#task=${ui.taskId}`;
     else if (ui.route === 'agent') {
       base = isNamedProject(ui.projectSlug) ? `#project/${encodeURIComponent(ui.projectSlug)}` : `#agent/${encodeURIComponent(ui.agentKey || '')}`;
-      if (ui.agentTab === 'logs') p.set('tab', 'logs');
       if (ui.openSubId) p.set('sub', ui.openSubId);
     } else if (ui.route === 'project') base = `#project/${encodeURIComponent(ui.projectSlug || 'general')}`;
     else if (ui.route === 'view') base = `#view/${encodeURIComponent(ui.viewId || 'notes')}`;
@@ -161,41 +157,10 @@ export function createCalmRailV5Controller(deps) {
         else if (r?.delivery_state && reconcileLogDelivery(cur, r.delivery_state)) changed = true;
       } else if (!sessionLogs.has(key)) { sessionLogs.set(key, []); changed = true; }
       else if (r?.delivery_state && reconcileLogDelivery(sessionLogs.get(key), r.delivery_state)) changed = true;
-      if (after === 0) { const nextOlder = Boolean(r?.has_older); if (sessionHasOlder.get(key) !== nextOlder) changed = true; sessionHasOlder.set(key, nextOlder); }
       if (Array.isArray(r?.subagents)) { const nextSubs = sortSessionSubagents(r.subagents); if (JSON.stringify(sessionSubs.get(key) || null) !== JSON.stringify(nextSubs)) changed = true; sessionSubs.set(key, nextSubs); }
       else if (!sessionSubs.has(key)) { sessionSubs.set(key, []); changed = true; }
       if (changed) render(false);
     }).catch(() => {}).finally(() => { sessionLoading.delete(key); if (sessionPendingRefresh.delete(key)) loadSessionData(key, id, true); });
-  };
-
-  const loadOlderSessionLogs = (key, repId) => {
-    const id = Number(repId) || Number(findAgent(key)?.rep?.id || 0);
-    const cur = sessionLogs.get(key) || [];
-    const oldest = Number(cur[0]?.id) || 0;
-    if (!id || !key || !oldest || sessionLoadingOlder.has(key)) return;
-    sessionLoadingOlder.add(key);
-    logsPinnedBottom = false;
-    pendingLogsBottomKey = '';
-    const scrollEl = scrollElForLogs();
-    const prevH = scrollEl?.scrollHeight || 0;
-    const prevTop = scrollEl?.scrollTop || 0;
-    render(true);
-    deps.api(`/api/tasks/${id}?session=1&before=${oldest}&tail=200`).then(r => {
-      if (Array.isArray(r?.log)) {
-        const latest = sessionLogs.get(key) || [];
-        const seen = new Set(latest.map(x => x.id));
-        const older = r.log.filter(x => !seen.has(x.id));
-        sessionLogs.set(key, [...older, ...latest]);
-      }
-      sessionHasOlder.set(key, Boolean(r?.has_older));
-    }).catch(() => {}).finally(() => {
-      sessionLoadingOlder.delete(key);
-      render(true);
-      const nextEl = scrollElForLogs();
-      if (nextEl && prevH > 0 && nextEl.scrollHeight > prevH) {
-        nextEl.scrollTop = prevTop + (nextEl.scrollHeight - prevH);
-      }
-    });
   };
 
   const loadSubTranscript = (key, repId, subId, subObj = null) => {
@@ -223,7 +188,7 @@ export function createCalmRailV5Controller(deps) {
     if (tm) { ui.route = 'task'; ui.taskId = +tm[1]; }
     else if (am) {
       ui.route = 'agent'; ui.agentKey = decodeURIComponent(am[1]); ui.agentRepId = 0; ui.projectSlug = '';
-      ui.agentTab = params.get('tab') === 'logs' ? 'logs' : 'tasks';
+      ui.agentTab = 'tasks';
       ui.agentTaskFilter = loadSavedTaskFilter(`agent:${ui.agentKey}`, filterMem);
       ui.openSubId = params.get('sub') || '';
       if (ui.openSubId) rightPanel.setOpen(true, 'subagents');
@@ -231,7 +196,7 @@ export function createCalmRailV5Controller(deps) {
     else if (sm) {
       ui.route = 'agent'; ui.agentRepId = +sm[1]; ui.projectSlug = '';
       const t = deps.byId?.().get(+sm[1]); ui.agentKey = t ? sessionGroupKey(t) : '';
-      ui.agentTab = params.get('tab') === 'logs' ? 'logs' : 'tasks';
+      ui.agentTab = 'tasks';
       ui.agentTaskFilter = loadSavedTaskFilter(ui.agentKey ? `agent:${ui.agentKey}` : 'general', filterMem);
       ui.openSubId = '';
     }
@@ -241,7 +206,7 @@ export function createCalmRailV5Controller(deps) {
       if (isNamedProject(slug)) {
         const lead = deriveProjectLead(slug, deps.getState?.() || {});
         ui.route = 'agent'; ui.agentKey = lead.leadAgent?.key || ''; ui.agentRepId = lead.leadAgent?.rep?.id || 0;
-        ui.agentTab = params.get('tab') === 'logs' ? 'logs' : 'tasks';
+        ui.agentTab = 'tasks';
         ui.agentTaskFilter = loadSavedTaskFilter(`project:${slug}`, filterMem);
         ui.openSubId = params.get('sub') || '';
         if (ui.openSubId) rightPanel.setOpen(true, 'subagents');
@@ -251,6 +216,7 @@ export function createCalmRailV5Controller(deps) {
       }
     }
     else if (vm) { ui.route = 'view'; ui.viewId = decodeURIComponent(vm[1]); }
+    else if (baseHash === '#home') ui.route = 'home';
     else if (baseHash === '#addons') ui.route = 'addons';
     else if (baseHash.startsWith('#alwayson/')) { ui.route = 'alwayson_agent'; ui.alwaysOnId = decodeURIComponent(baseHash.slice('#alwayson/'.length)); }
     else if (baseHash === '#alwayson') { ui.route = 'alwayson'; ui.alwaysOnId = ''; }
@@ -288,29 +254,29 @@ export function createCalmRailV5Controller(deps) {
       ui.route = 'project';
       setHash(buildHash());
     }
-    rightPanel.syncProject(canon);
+    rightPanel.syncProject(canon, canon || ui.agentKey || 'global');
     render(true);
   };
 
-  const openAgent = (key, repId = 0, tab = 'tasks', subId = '') => {
+  const openAgent = (key, repId = 0, _tab = 'tasks', subId = '') => {
     const a = findAgent(key, repId);
     const k = a?.key || key;
     if (!k) return;
     leaveCurrentTask();
     ui.route = 'agent'; ui.agentKey = k; ui.agentRepId = Number(a?.rep?.id || repId || 0);
-    ui.agentTab = tab === 'logs' ? 'logs' : 'tasks';
+    ui.agentTab = 'tasks';
     if (a) ui.projectSlug = a.projectSlug;
     ui.agentTaskFilter = loadSavedTaskFilter(isNamedProject(ui.projectSlug) ? `project:${ui.projectSlug}` : `agent:${k}`, filterMem);
     ui.taskLimit = 60; ui.openSubId = subId || ''; ui.drawerOpen = false; ui.ctxMenu = null;
     setHash(buildHash());
     loadSessionData(k, ui.agentRepId, true);
+    rightPanel.syncProject(ui.projectSlug, ui.projectSlug || k || 'global');
     if (ui.openSubId) {
-      rightPanel.setOpen(true, 'subagents');
       const s = getMergedSubs(a).find(x => matchSub(x, ui.openSubId));
       if (s?.id) ui.openSubId = s.id;
+      rightPanel.openSubagentTab(ui.openSubId, cleanLabel(s?.name || 'Subagent'));
       loadSubTranscript(k, ui.agentRepId, ui.openSubId, s);
     }
-    rightPanel.syncProject(ui.projectSlug);
     render(true);
   };
 
@@ -380,7 +346,8 @@ export function createCalmRailV5Controller(deps) {
     const s = typeof idOrIdx === 'number' ? subs[idOrIdx] : subs.find(x => matchSub(x, idOrIdx));
     const sid = s?.id || (typeof idOrIdx === 'string' ? idOrIdx : '');
     ui.openSubId = sid;
-    rightPanel.setOpen(true, 'subagents');
+    if (sid) rightPanel.openSubagentTab(sid, cleanLabel(s?.name || 'Subagent'));
+    else rightPanel.setOpen(true, 'subagents');
     if (ui.overlayTaskId) closeTaskOverlay();
     if (sid) loadSubTranscript(k, rid, sid, s);
     setHash(buildHash());
@@ -517,6 +484,7 @@ export function createCalmRailV5Controller(deps) {
       }
     };
     root.addEventListener('pointerdown', setAttachFrom, { passive: true });
+    root.addEventListener('auxclick', e => { rightPanel.handleAuxClick(e); });
     root.addEventListener('keydown', e => {
       if (handleInlineComposerKeydown(e, {
         onRemoveChip: (info, ed) => { removeChipByInfo(info, ed); render(true); },
@@ -526,15 +494,6 @@ export function createCalmRailV5Controller(deps) {
       const lbl = e.target?.closest?.('[data-v5-attach]');
       if (lbl) { e.preventDefault(); activeAttachTarget = lbl.dataset.v5Attach || 'session'; ensureFilePicker()?.click(); }
     });
-    root.addEventListener('scroll', e => {
-      if (!isLogsView()) return;
-      const el = e.target;
-      if (!el || (!el.classList?.contains('v5-agent-scroll') && el.id !== 'v5-main')) return;
-      if (el.scrollHeight <= el.clientHeight + 24) return;
-      const near = (el.scrollHeight - el.scrollTop - el.clientHeight) < 80;
-      logsPinnedBottom = near;
-      if (!near) pendingLogsBottomKey = '';
-    }, { capture: true, passive: true });
     root.addEventListener('contextmenu', e => {
       const taskRow = e.target?.closest?.('[data-v5-task-row]');
       if (taskRow && taskRow.dataset?.v5TaskDone === '1') {
@@ -592,8 +551,10 @@ export function createCalmRailV5Controller(deps) {
           return openSubagent(hit ? hit.id : nm, k, t.id);
         }
       }
-      const b = e.target.closest('[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-toggle-read],[data-v5-thread-toggle],[data-v5-choices-rm],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-unread-prev],[data-v5-unread-next],[data-v5-review-unread],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-apr],[data-v5-pfilt],[data-v5-atab-sess],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-review],[data-v5-more-tasks],[data-v5-load-older-logs],[data-v5-open-sub],[data-v5-open-sub-agent],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-sub-retry],[data-v5-sub-dismiss],[data-v5-sub-resume-all],[data-v5-sub-dismiss-all],[data-v5-attach],[data-v5-att-preview],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
+      const b = e.target.closest('[data-v5-ctx-close],[data-v5-ctx-act],[data-v5-task-menu],[data-v5-runtime-menu],[data-v5-toggle-read],[data-v5-thread-toggle],[data-v5-choices-rm],[data-v5-railtab],[data-v5-session],[data-v5-el-rm],[data-v5-unread-prev],[data-v5-unread-next],[data-v5-review-unread],[data-v5-close-task-overlay],[data-v5-route],[data-v5-alwayson],[data-v5-run-consolidation],[data-v5-toggle-index-life],[data-v5-run-index-sync],[data-v5-orch-refresh],[data-v5-proj],[data-v5-view],[data-v5-agent],[data-v5-agent-task],[data-v5-task],[data-v5-apr],[data-v5-pfilt],[data-v5-atfilt],[data-v5-mark-all-read],[data-v5-more-review],[data-v5-more-tasks],[data-v5-open-sub],[data-v5-open-sub-agent],[data-v5-sub-id],[data-v5-sub-back],[data-v5-sub-refresh],[data-v5-sub-retry],[data-v5-sub-dismiss],[data-v5-sub-resume-all],[data-v5-sub-dismiss-all],[data-v5-attach],[data-v5-att-preview],[data-v5-att-rm],[data-v5-fu-rm],[data-v5-q-rm],[data-v5-task-resume],[data-v5-atab],[data-v5-vlens],[data-v5-exp],[data-v5-install],[data-v5-transfer],[data-v5-owner-done],[data-v5-drawer],[data-v5-cmd],[data-v5-settings],[data-v5-close-modal],[data-v5-quiet],[data-v5-add-obj],[data-v5-toast-close],[data-v5-copy-toast]'); if (!b) { if (ui.ctxMenu) { ui.ctxMenu = null; render(true); } return; }
       const d = b.dataset;
+      if (d.v5TaskMenu) { e.stopPropagation(); const r = b.getBoundingClientRect?.() || { right: 240, bottom: 120 }, vw = globalThis.innerWidth || 1280, vh = globalThis.innerHeight || 800; ui.ctxMenu = { x: Math.min(Math.max(8, (r.right || 240) - 200), Math.max(8, vw - 220)), y: Math.min(Math.max(8, (r.bottom || 120) + 4), Math.max(8, vh - 120)), kind: 'task', taskId: +d.v5TaskMenu, unread: d.v5TaskUnread === '1' }; return render(true); }
+      if (d.v5RuntimeMenu) { e.stopPropagation(); const r = b.getBoundingClientRect?.() || { left: 260, bottom: 52 }, vw = globalThis.innerWidth || 1280, vh = globalThis.innerHeight || 800, a = findAgent(), rep = a?.rep || deps.byId?.().get(+d.v5RuntimeTask), tx = sessionTransferMeta(rep); ui.ctxMenu = { x: Math.min(Math.max(8, r.left || 260), Math.max(8, vw - 248)), y: Math.min(Math.max(8, (r.bottom || 52) + 4), Math.max(8, vh - 160)), kind: 'runtime', taskId: Number(rep?.id || d.v5RuntimeTask || 0), transferId: Number(tx?.id || 0), runtimeLabel: b.title || b.textContent || '' }; return render(true); }
       if (d.v5ToggleRead) {
         e.stopPropagation();
         const tid = +d.v5ToggleRead || 0;
@@ -626,6 +587,7 @@ export function createCalmRailV5Controller(deps) {
         const ctx = ui.ctxMenu; ui.ctxMenu = null; render(true);
         if (!ctx) return;
         if (d.v5CtxAct === 'toggle-task-read' && ctx.taskId) { globalThis.toggleKeepUnreadTask?.(ctx.taskId); return render(true); }
+        if (d.v5CtxAct === 'transfer-hive' && ctx.taskId) return doTransfer(ctx.taskId, 'hive');
         if (d.v5CtxAct === 'mark-all-read' && ctx.slug) return doMarkAllRead(ctx.slug, 0);
         if (d.v5CtxAct === 'open-project' && ctx.slug) return openProject(ctx.slug);
         if (d.v5CtxAct === 'copy-path' && ctx.path) {
@@ -706,19 +668,14 @@ export function createCalmRailV5Controller(deps) {
       else if (d.v5Task) return openTask(d.v5Task);
       else if (d.v5Apr) ui.openAprId = ui.openAprId === d.v5Apr ? '' : d.v5Apr;
       else if (d.v5Pfilt) { ui.projFilter = effectiveTaskFilter(d.v5Pfilt); saveTaskFilter(`project:${ui.projectSlug || 'general'}`, ui.projFilter, filterMem); ui.taskLimit = 60; }
-      else if (d.v5AtabSess) {
-        ui.agentTab = d.v5AtabSess === 'logs' ? 'logs' : 'tasks';
-        const a = findAgent(); if (a) { setHash(buildHash()); if (ui.agentTab === 'logs') loadSessionData(a.key, a.rep.id, true); }
-      }
       else if (d.v5Atfilt) { ui.agentTaskFilter = effectiveTaskFilter(d.v5Atfilt); saveTaskFilter(filterScopeKey(), ui.agentTaskFilter, filterMem); ui.taskLimit = 60; }
       else if (d.v5MarkAllRead) return doMarkAllRead(d.v5MarProj || '', +d.v5MarAgent || 0, d.v5MarkAllRead === 'all');
       else if (d.v5MoreReview) ui.showAllReview = !ui.showAllReview;
       else if (d.v5MoreTasks) ui.taskLimit = (Number(ui.taskLimit) || 60) + 60;
-      else if (d.v5LoadOlderLogs) { const a = findAgent(); if (a) loadOlderSessionLogs(a.key, a.rep.id); return; }
       else if (d.v5OpenSub) return openSubagent(d.v5OpenSub);
       else if (d.v5OpenSubAgent) { openAgent(d.v5OpenSubAgent, +d.v5OpenSubTask || 0, 'tasks', d.v5OpenSubId || ''); if (!d.v5OpenSubId) rightPanel.setOpen(true, 'subagents'); return; }
       else if (d.v5SubId) return openSubagent(d.v5SubId);
-      else if (d.v5SubBack) { ui.openSubId = ''; setHash(buildHash()); }
+      else if (d.v5SubBack) { ui.openSubId = ''; rightPanel.addTab({ kind: 'subagents' }); setHash(buildHash()); }
       else if (d.v5SubRefresh) { const a = findAgent(); if (a && ui.openSubId) return loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(x => matchSub(x, ui.openSubId))); }
       else if (d.v5SubResumeAll || d.v5SubDismissAll) {
         e.stopPropagation();
@@ -923,7 +880,6 @@ export function createCalmRailV5Controller(deps) {
             const payload = { text: body, client_msg_id: makeClientMsgId(), ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
             try { await deps.api(`/api/tasks/${targetId}/message`, payload, 'POST', { idempotent: true }); } catch (sendErr) { deps.rollbackWaitingCleared?.(wg); throw sendErr; }
             revokeComposerPreviews(batch);
-            if (isLogsView()) { logsPinnedBottom = true; pendingLogsBottomKey = lastShellKey || `agent:${a.key}:${ui.projectSlug}:${ui.agentTab}`; }
             await deps.tick?.();
             loadSessionData(a.key, a.rep.id, true);
           } catch (err) {
@@ -964,37 +920,37 @@ export function createCalmRailV5Controller(deps) {
     if (ui.route === 'agent' && !ui.agentKey) { const a0 = findAgent(); if (a0) ui.agentKey = a0.key; }
     const ae = document.activeElement, isCompFocus = isComposerEditorEl(ae), fid = root.contains(ae) && (['INPUT', 'TEXTAREA'].includes(ae?.tagName) || isCompFocus) ? ae.id : '';
     const rpProps = rightPanel.getRenderProps();
-    const shellKey = ui.overlayTaskId > 0 ? `task-canvas:${ui.overlayTaskId}` : (ui.route === 'task' ? `task:${ui.taskId}` : ui.route === 'agent' ? `agent:${ui.agentKey}:${ui.projectSlug}:${ui.agentTab}` : `${ui.route}:${ui.projectSlug}:${ui.viewId}`);
+    const shellKey = ui.overlayTaskId > 0 ? `task-canvas:${ui.overlayTaskId}` : (ui.route === 'task' ? `task:${ui.taskId}` : ui.route === 'agent' ? `agent:${ui.agentKey}:${ui.projectSlug}` : `${ui.route}:${ui.projectSlug}:${ui.viewId}`);
     const overlayKey = `${ui.overlayTaskId}`;
     const sameShell = shellKey === lastShellKey && Boolean(root.querySelector('.v5-shell'));
     const sameOverlay = overlayKey === lastOverlayKey;
     const isFocusedComposerId = fid === 'v5-session-inp' || fid === 'v5-compose-inp' || fid === 'v5-lead-start-inp';
     const keepComposerLive = !force && sameShell && isFocusedComposerId && Boolean(root.querySelector('.v5-composer-dock, #v5-home-composer'));
-    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || fid === 'v5-decision-inp' || fid === 'v5-sub-reply-inp' || fid === 'v5-new-session-prompt' || fid === 'v5-new-session-folder' || fid === 'v5-browser-url' || fid === 'v5-files-q' || fid === 'v5-file-find-inp')) || ui.ctxMenu)) return;
+    if (!force && !keepComposerLive && ((fid && (fid.startsWith('sr-inp-') || isFocusedComposerId || ['v5-decision-inp', 'v5-sub-reply-inp', 'v5-new-session-prompt', 'v5-new-session-folder', 'v5-browser-url', 'v5-files-q', 'v5-file-find-inp'].includes(fid))) || ui.ctxMenu)) return;
     const ss = fid && !isCompFocus ? ae.selectionStart : 0, se = fid && !isCompFocus ? ae.selectionEnd : 0;
-    const logsMode = isLogsView();
-    const bgScrollEl = (logsMode ? scrollElForLogs() : null) || root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
+    const bgScrollEl = root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
     const bgTop = bgScrollEl?.scrollTop || 0;
-    if (!sameShell) {
-      if (logsMode) { pendingLogsBottomKey = shellKey; logsPinnedBottom = true; }
-      else { pendingLogsBottomKey = ''; }
-    } else if (logsMode && bgScrollEl && bgScrollEl.scrollHeight > bgScrollEl.clientHeight + 24 && pendingLogsBottomKey !== shellKey) {
-      logsPinnedBottom = (bgScrollEl.scrollHeight - bgScrollEl.scrollTop - bgScrollEl.clientHeight) < 80;
-    }
     const ovScrollEl = root.querySelector('.v5-task-ov-body');
     const ovTop = ovScrollEl?.scrollTop || 0;
     const st = deps.getState(), projects = deriveProjects(st), fProjects = deriveFolderProjects(st), sSessions = deriveStandaloneSessions(st), views = deriveViews(st);
     const waitCnt = computeOwnerWaitCount(st);
     if (typeof document !== 'undefined') document.title = waitCnt > 0 ? `(${waitCnt}) Hive` : 'Hive';
-    let taskOutcomeHtml = '', taskOutcomeText = '', approvalBannerHtml = '', agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null, sessFollowUpsList = [], sessQuotesList = [], sessElList = [], sessAttList = [], sessDraftStr = '', taskErrorRecoveryHtml = '';
+    let taskOutcomeHtml = '', taskOutcomeText = '', approvalBannerHtml = '', agentSubagents = [], openSubTranscript = null, sessFollowUpsList = [], sessQuotesList = [], sessElList = [], sessAttList = [], sessDraftStr = '', taskErrorRecoveryHtml = '';
     let overlayOutcomeHtml = null, overlayOutcomeText = '', overlayApprovalHtml = '', overlayErrorRecoveryHtml = '', ovFu = null, ovQ = null, ovEl = null, ovAtt = null, ovDraft = null;
     if (ui.route === 'home' && ui.openAprId) { const a = (st.approvals || []).find(x => x.id === ui.openAprId); if (a) approvalBannerHtml = deps.renderApprovals([a]); else ui.openAprId = ''; }
-    const activeA = findAgent();
+    const activeA = findAgent(), subTranscriptsById = new Map();
     if (activeA) {
       agentSubagents = sessionSubs.get(activeA.key) || [];
-      if (rpProps.open && rpProps.tab === 'subagents' && ui.openSubId) {
-        const rec = subTranscripts.get(`${activeA.key}:${ui.openSubId}`);
-        if (rec) openSubTranscript = { loading: rec.loading, name: rec.name, subagent: rec.subagent || null, html: deps.renderSubagentLogs ? deps.renderSubagentLogs(rec.rows, rec.name, rec.subagent, activeA.rep) : '' };
+      if (rpProps.open) {
+        const subIds = new Set([ui.openSubId, ...(rpProps.tabs || []).filter(t => t.kind === 'subagent' && t.subId).map(t => t.subId)].filter(Boolean));
+        for (const sid of subIds) {
+          const rec = subTranscripts.get(`${activeA.key}:${sid}`);
+          if (rec) {
+            const tr = { loading: rec.loading, name: rec.name, subagent: rec.subagent || null, html: deps.renderSubagentLogs ? deps.renderSubagentLogs(rec.rows, rec.name, rec.subagent, activeA.rep) : '' };
+            subTranscriptsById.set(sid, tr);
+            if (sid === ui.openSubId) openSubTranscript = tr;
+          }
+        }
       }
       sessFollowUpsList = sessFollowUps.get(activeA.key) || [];
       sessQuotesList = sessQuotes.get(activeA.key) || [];
@@ -1008,11 +964,6 @@ export function createCalmRailV5Controller(deps) {
       const tIds = new Set(activeA.tasks.map(x => +x.id)), aIds = new Set(activeA.tasks.map(x => +x.agent_id).filter(n => n > 0));
       const aps = (st.approvals || []).filter(ap => tIds.has(+ap.task_id) || aIds.has(+ap.agent_id));
       approvalBannerHtml = aps.length ? deps.renderApprovals(aps) : '';
-      if (ui.agentTab === 'logs') {
-        agentLogsHtml = cachedLogsHtml(activeA.key, sessionLogs.get(activeA.key) || [], activeA.rep);
-        hasOlderLogs = Boolean(sessionHasOlder.get(activeA.key));
-        loadingOlderLogs = sessionLoadingOlder.has(activeA.key);
-      }
     }
     if (ui.route === 'task' && ui.taskId) {
       const t = (st.tasks || []).find(x => +x.id === +ui.taskId);
@@ -1070,7 +1021,7 @@ export function createCalmRailV5Controller(deps) {
       state: st, ui, projects, folderProjects: fProjects, standaloneSessions: sSessions, views, market,
       rightPanel: rpProps, renderMd: deps.renderMd || null,
       taskOutcomeHtml, settingsBodyHtml: ui.settingsOpen ? deps.renderSettingsBody() : '',
-      approvalBannerHtml, agentLogsHtml, hasOlderLogs, loadingOlderLogs, agentSubagents, openSubTranscript,
+      approvalBannerHtml, agentSubagents, openSubTranscript, subTranscriptsById,
       sessFollowUps: sessFollowUpsList, sessQuotes: sessQuotesList, sessElements: sessElList, sessAttachments: sessAttList, sessDraft: sessDraftStr,
       taskErrorRecoveryHtml, orchestratorLogsHtml,
       overlayOutcomeHtml, overlayApprovalHtml, overlayErrorRecoveryHtml, taskOutcomeText, overlayOutcomeText,
@@ -1081,10 +1032,6 @@ export function createCalmRailV5Controller(deps) {
     });
     if (!opts.overlayOnly && !(force && fid) && lastRenderedShellHtml && nextHtml === lastRenderedShellHtml && Boolean(root.innerHTML)) {
       lastShellKey = shellKey; lastOverlayKey = overlayKey;
-      if (logsMode && (pendingLogsBottomKey === shellKey || logsPinnedBottom)) {
-        snapLogsToBottom(scrollElForLogs());
-        if (pendingLogsBottomKey === shellKey && hasLoadedLogsContent()) pendingLogsBottomKey = '';
-      }
       return;
     }
     const patchInner = (cacheKey, curEl, nxtEl, { scrollHost = null, keepDetails = false } = {}) => {
@@ -1156,11 +1103,11 @@ export function createCalmRailV5Controller(deps) {
       patchInner('sub-bar', root.querySelector('.v5-sub-bar'), tpl.content.querySelector('.v5-sub-bar'));
       const curAgentScroll = root.querySelector('.v5-agent-scroll'), nxtAgentScroll = tpl.content.querySelector('.v5-agent-scroll');
       if (curAgentScroll && nxtAgentScroll) {
-        const curCanvas = curAgentScroll.querySelector('.v5-canvas'), nxtCanvas = nxtAgentScroll.querySelector('.v5-canvas');
-        if (curCanvas && nxtCanvas) patchInner('bg-canvas', curCanvas, nxtCanvas, { scrollHost: curAgentScroll, keepDetails: true });
+        const curCanvas = curAgentScroll.querySelector('.v5-canvas, .v5-canvas-wide'), nxtCanvas = nxtAgentScroll.querySelector('.v5-canvas, .v5-canvas-wide');
+        if (curCanvas && nxtCanvas && curCanvas.className === nxtCanvas.className) patchInner('bg-canvas', curCanvas, nxtCanvas, { scrollHost: curAgentScroll, keepDetails: true });
         else patchInner('bg-scroll', curAgentScroll, nxtAgentScroll, { scrollHost: curAgentScroll, keepDetails: true });
         const curDock = root.querySelector('.v5-shell .v5-composer-dock'), nxtDock = tpl.content.querySelector('.v5-shell .v5-composer-dock');
-        const bgFocused = Boolean(curDock && (fid === 'v5-session-inp' || fid === 'v5-lead-start-inp') && curDock.contains?.(ae));
+        const bgFocused = Boolean(curDock && ['v5-session-inp', 'v5-lead-start-inp', 'v5-compose-inp'].includes(fid) && curDock.contains?.(ae));
         if (curDock && nxtDock) { if (!bgFocused && patchCache.get('bg-dock') !== nxtDock.outerHTML) { curDock.outerHTML = nxtDock.outerHTML; patchCache.set('bg-dock', nxtDock.outerHTML); } else if (bgFocused) syncChips(curDock, nxtDock, 'bg-dock', true); }
         else if (!curDock && nxtDock) { curAgentScroll.parentElement?.appendChild?.(nxtDock.cloneNode(true)); patchCache.set('bg-dock', nxtDock.outerHTML); }
         else if (curDock && !nxtDock) { curDock.remove(); patchCache.delete('bg-dock'); }
@@ -1211,8 +1158,6 @@ export function createCalmRailV5Controller(deps) {
       else if (!curToast && nxtToast) { root.appendChild(nxtToast.cloneNode(true)); patchCache.set('toast', nxtToast.innerHTML); }
       else if (curToast && !nxtToast) { curToast.remove(); patchCache.delete('toast'); }
       lastOverlayKey = overlayKey; lastRenderedShellHtml = nextHtml;
-      const nextBg = (logsMode ? scrollElForLogs() : null) || root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
-      if (logsMode && (pendingLogsBottomKey === shellKey || logsPinnedBottom)) { snapLogsToBottom(nextBg); if (pendingLogsBottomKey === shellKey && hasLoadedLogsContent()) pendingLogsBottomKey = ''; }
       return;
     }
     if (nextHtml !== lastRenderedShellHtml || !root.innerHTML) {
@@ -1226,18 +1171,14 @@ export function createCalmRailV5Controller(deps) {
       }
       patchCache.set('ov-body', root.querySelector('.v5-task-ov-inner')?.innerHTML ?? root.querySelector('.v5-task-ov-body')?.innerHTML ?? '');
     }
-    const nextBg = (logsMode ? scrollElForLogs() : null) || root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
-    if (logsMode && (pendingLogsBottomKey === shellKey || logsPinnedBottom)) {
-      snapLogsToBottom(nextBg);
-      if (pendingLogsBottomKey === shellKey && hasLoadedLogsContent()) pendingLogsBottomKey = '';
-    } else if (nextBg && sameShell) nextBg.scrollTop = bgTop;
+    const nextBg = root.querySelector('.v5-agent-scroll') || root.querySelector('#v5-main');
+    if (nextBg && sameShell) nextBg.scrollTop = bgTop;
     const nextOv = root.querySelector('.v5-task-ov-body');
     if (nextOv && sameOverlay) nextOv.scrollTop = ovTop;
     if (fid && (sameShell || sameOverlay)) { const nxt = root.querySelector(`#${CSS.escape(fid)}`); if (nxt) { nxt.focus(); if (!isCompFocus) { try { nxt.setSelectionRange(ss, se); } catch {} } } }
   }
 
   if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('resize', () => { if (isLogsView() && logsPinnedBottom) snapLogsToBottom(scrollElForLogs()); });
     window.addEventListener('message', e => rightPanel.handleMessage(e));
   }
   if (typeof document !== 'undefined') document.addEventListener('keydown', e => {
@@ -1271,9 +1212,13 @@ export function createCalmRailV5Controller(deps) {
     openRightPanel: tab => rightPanel.setOpen(true, tab || ''),
     closeRightPanel: () => rightPanel.setOpen(false),
     toggleRightPanel: () => rightPanel.setOpen(!rightPanel.isOpen()),
+    addRightPanelTab: spec => rightPanel.addTab(spec),
+    closeRightPanelTab: id => rightPanel.closeTab(id),
+    getRightPanelTabs: () => rightPanel.getTabs(),
     getTaskId: () => activeTaskId(),
     getFollowUpsFor: t => (t ? (sessFollowUps.get(sessionGroupKey(t)) || []) : []),
     openSettings: () => { ui.settingsOpen = true; ui.drawerOpen = false; deps.ensureSettingsData?.(); render(true); },
+    closeSettings: () => { ui.settingsOpen = false; render(true); },
     openRoute: r => { leaveCurrentTask(); ui.route = r; ui.drawerOpen = false; setHash(buildHash()); if (r === 'addons') loadMarket(); render(true); },
     openView: id => { leaveCurrentTask(); ui.route = 'view'; ui.viewId = id; ui.drawerOpen = false; setHash(buildHash()); render(true); },
     sync: () => {
@@ -1303,6 +1248,7 @@ export function createCalmRailV5Controller(deps) {
       const prevTask = activeTaskId(); parseHash(); const nextTask = activeTaskId();
       if (prevTask && nextTask !== prevTask) leaveTaskId(prevTask, nextTask);
       if (nextTask) { markVisitReadIfNeeded(nextTask); loadTask(nextTask); }
+      rightPanel.syncProject(ui.projectSlug, getScopeKey());
       if (ui.route === 'agent') {
         const a = findAgent();
         if (a) { loadSessionData(a.key, a.rep.id, true); if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(s => matchSub(s, ui.openSubId))); }

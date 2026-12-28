@@ -644,9 +644,20 @@ extension CalmRailModel {
         }
 
         var grouped: [String: [TaskItem]] = [:]
+        var canonByLow: [String: String] = [:]
+        let keyFor: (String) -> String = { slug in
+            let low = slug.lowercased()
+            if let existing = canonByLow[low] { return existing }
+            canonByLow[low] = slug
+            return slug
+        }
+        for p in projects where !p.slug.isEmpty && p.status.lowercased() != "archived" {
+            let canon = resolveSlug(p.slug)
+            if !canon.isEmpty { _ = keyFor(canon) }
+        }
         for t in tasks {
             guard t.status != "dropped", !t.isSubagentTask, (!t.isBackgroundService || t.status == "needs") else { continue }
-            let canon = resolveSlug(t.project)
+            let canon = keyFor(resolveSlug(t.project))
             if !t.isOwnerTask && !isHealthyExternalProjectTask(t) && isNamedProject(canon),
                let proj = projBySlug[canon.lowercased()] {
                 if proj.leadAgentId > 0, t.agentId > 0 {
@@ -660,7 +671,7 @@ extension CalmRailModel {
 
         var slugs = Set(grouped.keys)
         for p in projects where !p.slug.isEmpty && p.status.lowercased() != "archived" {
-            let canon = resolveSlug(p.slug)
+            let canon = keyFor(resolveSlug(p.slug))
             if !canon.isEmpty { slugs.insert(canon) }
         }
         return slugs.compactMap { slug in
@@ -889,9 +900,9 @@ extension CalmRailModel {
     static func taskFilterTabs(notStarted: Int, inProgress: Int, unread: Int = 0, done: Int) -> [(id: String, label: String)] {
         guard notStarted + inProgress + done > 0 else { return [] }
         return [
-            ("not_started", "Not started (\(notStarted))"),
-            ("in_progress", "In progress (\(inProgress))"),
-            ("done", "Done (\(done))"),
+            ("not_started", "Not started \(notStarted)"),
+            ("in_progress", "In progress \(inProgress)"),
+            ("done", "Done \(done)"),
         ]
     }
 

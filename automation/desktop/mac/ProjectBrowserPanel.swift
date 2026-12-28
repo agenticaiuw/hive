@@ -335,9 +335,12 @@ private struct ProjectBrowserWebView: NSViewRepresentable {
 
 struct ProjectBrowserPanel: View {
     @ObservedObject var s: IdeStore
+    var tabId: String = ""
+    var initialURL: String = ""
     let projectSlug: String
     let sessionTasks: [TaskItem]
     let onPickElement: (WorkspaceElementRef) -> Void
+    var onURLChanged: ((String, String) -> Void)? = nil
     var onSendConsoleErrors: ((String) -> Void)? = nil
 
     @StateObject private var browser = ProjectBrowserController()
@@ -403,11 +406,15 @@ struct ProjectBrowserPanel: View {
         .onChange(of: browser.currentURL) { _, next in
             if !next.isEmpty {
                 urlDraft = next
-                s.rightPanelBrowserURL = next
+                if tabId.isEmpty { s.rightPanelBrowserURL = next }
+                onURLChanged?(next, browser.pageTitle)
             }
         }
+        .onChange(of: browser.pageTitle) { _, title in
+            if !browser.currentURL.isEmpty { onURLChanged?(browser.currentURL, title) }
+        }
         .onChange(of: s.rightPanelBrowserURL) { _, next in
-            if !next.isEmpty && next != browser.currentURL {
+            if tabId.isEmpty && !next.isEmpty && next != browser.currentURL {
                 urlDraft = next
                 browser.navigate(to: next)
             }
@@ -565,14 +572,16 @@ struct ProjectBrowserPanel: View {
         let norm = ProjectBrowserController.normalizedURLString(raw)
         guard !norm.isEmpty else { return }
         urlDraft = norm
-        s.rightPanelBrowserURL = norm
+        if tabId.isEmpty { s.rightPanelBrowserURL = norm }
+        onURLChanged?(norm, browser.pageTitle)
         browser.navigate(to: norm)
     }
 
     private func syncProject() {
-        if !s.rightPanelBrowserURL.isEmpty && browser.currentURL != s.rightPanelBrowserURL {
-            urlDraft = s.rightPanelBrowserURL
-            browser.navigate(to: s.rightPanelBrowserURL)
+        let seed = !tabId.isEmpty ? initialURL : s.rightPanelBrowserURL
+        if !seed.isEmpty && browser.currentURL != seed {
+            urlDraft = seed
+            browser.navigate(to: seed)
         }
         guard !projectSlug.isEmpty, projectSlug != loadedSlug else { return }
         loadedSlug = projectSlug

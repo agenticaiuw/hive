@@ -1300,7 +1300,8 @@ const renderV5SubagentLogsHtml = (subRows, subName = 'Subagent', subObj = null, 
 };
 const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project); if ((!det || (Number(t.updated) > 0 && Number(det.updated || 0) < Number(t.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
 bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); tick(); }, note, rerender: () => { viewSig = null; v5.render(true); } });
-Object.assign(window, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
+const openAlwaysOnRoute = () => { v5?.closeSettings?.(); v5?.openRoute?.('alwayson'); };
+Object.assign(window, { openAlwaysOnRoute, openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
   openAgentView: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id),
   openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
@@ -1338,7 +1339,8 @@ $('#search').onclick = async () => {
     results.innerHTML = matches.map(h => `<button class="row"><span>${esc(h.label)}</span><small>${h.type}</small></button>`).join('') || '<div class="row">No matches</div>';
     results.querySelectorAll('button').forEach((b,i) => b.onclick = () => { spot.close(); matches[i].open(); });
   }
-  add('View','Logs',() => go('chat',0,'chat'));
+  add('View','Home',() => v5.isActive() ? v5.openRoute('home') : go('agents'));
+  add('View','Always-On',() => v5.isActive() ? v5.openRoute('alwayson') : go('agents'),'monitors background orchestrator');
   if (screenAvailable) add('View','Screen',() => go('screen'));
   for (const ts of sessions) ts.forEach((t,i) => add(i ? 'Task' : 'Session', `#${t.id} ${t.title}`, () => v5.isActive() ? (i ? v5.openTask(t.id) : v5.openAgentForTask(t.id)) : go('chat',t.id), [t.project,t.agent_name,t.quote,t.progress,t.outcome,sourceLabel(t)].join(' ')));
   const data = (tab,id,label,detail) => add('Knowledge Base',label,() => { if (v5.isActive()) return v5.openView(tab.startsWith('obj:') ? `kind:${tab.slice(4)}` : 'notes'); dataTab = tab; return jump('knowledge',id); },detail);
@@ -1367,27 +1369,37 @@ if (!/Mac|iPhone|iPad/.test(navigator.platform)) {
   if ($('#sel-reply .kbd')) $('#sel-reply .kbd').textContent = 'Ctrl+E';
   if ($('#queue-btn .kbd')) { $('#queue-btn .kbd').textContent = 'Alt+↵'; $('#queue-btn').title = 'Queue message for after this turn finishes (Alt+↵)'; }
 }
+let stateEtag = '';
 async function tick() {
   if (tickInFlight) { tickQueued = true; return; }
   tickInFlight = true;
   accounts();
   const wasOffline = !!offline, reqGen = waitingGuard.gen();
+  let notModified = false;
   try {
-    const s = await api('/api/state?view=dashboard');
-    for (const t of s.tasks || []) {
-      const prev = byId.get(t.id);
-      if (!t.tokens && prev?.tokens) t.tokens = prev.tokens;
-      if (!t.context_inject && prev?.context_inject) t.context_inject = prev.context_inject;
-    }
-    lastStateReqGen = reqGen;
-    state = s; offline = ''; indexTasks(); renderTop();
-    flushPendingViewState(api);
-    if (openPanelTaskId && (wasOffline || taskOutcomeErrors.has(openPanelTaskId)) && !taskOutcomeLoading.has(openPanelTaskId)) {
-      fetchPanelTaskOutcome(openPanelTaskId, true);
+    const res = await fetch('/api/state?view=dashboard', { headers: stateEtag ? { 'If-None-Match': stateEtag } : {} });
+    if (res.status === 304) {
+      state.now = Date.now(); offline = ''; notModified = true;
+      flushPendingViewState(api);
+    } else {
+      const s = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(s.error || `Hive answered ${res.status}`);
+      const et = res.headers.get('etag'); if (et) stateEtag = et;
+      for (const t of s.tasks || []) {
+        const prev = byId.get(t.id);
+        if (!t.tokens && prev?.tokens) t.tokens = prev.tokens;
+        if (!t.context_inject && prev?.context_inject) t.context_inject = prev.context_inject;
+      }
+      lastStateReqGen = reqGen;
+      state = s; offline = ''; indexTasks(); renderTop();
+      flushPendingViewState(api);
+      if (openPanelTaskId && (wasOffline || taskOutcomeErrors.has(openPanelTaskId)) && !taskOutcomeLoading.has(openPanelTaskId)) {
+        fetchPanelTaskOutcome(openPanelTaskId, true);
+      }
     }
   } catch (e) { offline = e.message || String(e); }
   finally { tickInFlight = false; }
-  renderBar(); refresh();
+  if (!notModified || wasOffline) { renderBar(); refresh(); }
   if (tickQueued) { tickQueued = false; tick(); }
 }
 addEventListener('online', () => tick());

@@ -1,0 +1,218 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+private struct RuntimeSubtitleButton: View {
+    let label, fullStatus: String
+    let isBusy, vmConnected: Bool
+    let item: TaskItem?
+    let onMac, onCloud, onTransfer: () -> Void
+    @State private var open = false
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                if isBusy { Spinner() }
+                Text(label).font(Ink.metaFont).foregroundStyle(isBusy ? Ink.honey : Ink.faint).lineLimit(1)
+            }.padding(.horizontal, 4).frame(height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(HandPlain()).handCursor().help(fullStatus)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(fullStatus).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 10).padding(.vertical, 5)
+                if let item {
+                    if item.isExternalSession {
+                        Hair().padding(.vertical, 2)
+                        DarkPopoverRow(title: "Transfer to Hive", icon: "arrow.down.left.circle") { open = false; onTransfer() }
+                    }
+                    if vmConnected {
+                        Hair().padding(.vertical, 2)
+                        DarkPopoverRow(title: "Run Local on Mac", icon: "laptopcomputer") { open = false; onMac() }
+                        DarkPopoverRow(title: "Hand off to Cloud VM", icon: "cloud") { open = false; onCloud() }
+                    }
+                }
+            }.padding(6).frame(minWidth: 200).background(Ink.card).preferredColorScheme(.dark)
+        }
+    }
+}
+
+extension CalmRailV5RootView {
+    @ViewBuilder func projectCanvas(slug: String) -> some View {
+        let canon = CalmRailModel.canonicalProjectSlug(slug, projects: s.projects)
+        if CalmRailModel.isNamedProject(canon) { projectLeadCanvas(slug: canon) } else { generalProjectCanvas(canon: canon) }
+    }
+
+    func projectLeadCanvas(slug: String) -> some View {
+        let lead = CalmRailModel.buildProjectLead(slug: slug, allTasks: s.allTasks, projects: s.projects, liveSubagents: s.subagents)
+        return agentSessionBody(
+            agentTitle: lead.label, projSlug: lead.slug, projLabel: lead.label, isNamedProjectLead: true,
+            item: lead.leadAgent?.representative, sessTasks: lead.leadAgent?.tasks ?? [], sortedSubs: lead.secondarySubagents
+        )
+    }
+
+    func generalProjectCanvas(canon: String) -> some View {
+        let label = CalmRailModel.projectLabel(for: canon, projects: s.projects)
+        let all = s.allTasks.filter {
+            $0.status != "dropped" && !$0.isSubagentTask && (!$0.isBackgroundService || $0.status == "needs")
+                && CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) == canon
+        }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
+        let builtAll = CalmRailModel.buildProjectAgents(all, projects: s.projects), scopeKey = "proj:\(canon.lowercased())"
+        let nsA = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains { CalmRailModel.isTaskNotStarted($0, allTasks: s.allTasks, projects: s.projects) } }
+        let ipA = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, projects: s.projects) } }
+        let unA = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskUnreadDone) }
+        let dnA = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskDone) }
+        let projTabs = CalmRailModel.taskFilterTabs(notStarted: nsA.count, inProgress: ipA.count, unread: unA.count, done: dnA.count)
+        let eff = CalmRailModel.effectiveTaskFilter(current: projFilter, tabs: projTabs)
+        let base = eff == "not_started" ? nsA : (eff == "in_progress" ? ipA : dnA)
+        let q = projQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shown = q.isEmpty ? base : base.filter { ag in
+            ag.title.lowercased().contains(q) || ag.harness.lowercased().contains(q) || ag.tasks.contains { "\($0.title) \($0.displayTitle)".lowercased().contains(q) }
+        }
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(label).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1)
+                Spacer(minLength: 8)
+                rightPanelToggleButton()
+            }.padding(.horizontal, 24).frame(height: 48)
+            Hair()
+            centeredCanvas {
+                HStack(spacing: 8) {
+                    if !projTabs.isEmpty {
+                        HStack(spacing: 4) {
+                            ForEach(Array(projTabs.enumerated()), id: \.element.id) { idx, tab in
+                                let cnt = tab.id == "not_started" ? nsA.count : (tab.id == "in_progress" ? ipA.count : dnA.count)
+                                let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
+                                quietFilterTab(nm, count: cnt, active: eff == tab.id) { projFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
+                            }
+                        }
+                    }
+                    Spacer()
+                    FilterField(prompt: "Filter \(label)…", text: $projQuery)
+                }
+                if shown.isEmpty {
+                    FlatHairlineList { Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 14) }
+                } else {
+                    FlatHairlineList {
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { idx, ag in
+                            if idx > 0 { Hair() }
+                            let rm = CalmRailModel.agentRowRightMeta(for: ag, now: s.now)
+                            zeroSubtitleRow(statusIcon: CalmRailModel.agentStatusGlyph(for: ag), title: ag.title, right: rm.text, exception: rm.isException, alert: rm.isAlert) {
+                                openAgent(sessionKey: ag.id, focusTaskId: ag.representative.id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func agentCanvas(sessionKey: String, focusTaskId: Int) -> some View {
+        let rk = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask })?.groupKey ?? sessionKey
+        let sessTasks = IdeStore.sortPanelTasks(s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !$0.isOwnerTask && ($0.groupKey == rk || $0.groupKey == sessionKey) })
+        let fb = s.allTasks.first(where: { $0.id == focusTaskId && !$0.isOwnerTask }) ?? (s.loadedTask?.id == focusTaskId && s.loadedTask?.isOwnerTask == false ? s.loadedTask : nil) ?? s.task
+        let item = sessTasks.first(where: { $0.id == focusTaskId }) ?? sessTasks.first(where: { $0.countsAsWaiting }) ?? sessTasks.first(where: { $0.status == "working" }) ?? sessTasks.first ?? fb
+        let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects), projLabel = CalmRailModel.projectLabel(for: slug, projects: s.projects)
+        let agentTitle = CalmRailModel.stableSessionTitle(for: sessTasks, fallback: item)
+        let named = CalmRailModel.isNamedProject(slug) && (CalmRailModel.projectHasFolder(slug, projects: s.projects) || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
+        return agentSessionBody(agentTitle: named ? projLabel : agentTitle, projSlug: slug, projLabel: projLabel, isNamedProjectLead: named, item: item, sessTasks: sessTasks, sortedSubs: SubagentItem.sorted(s.subagents))
+    }
+
+    func rightPanelToggleButton(ownerWaiting: Int = 0, activeSubs: Int = 0) -> some View {
+        Button { s.rightPanelOpen.toggle() } label: {
+            Image(systemName: "sidebar.right").font(.system(size: 13, weight: .medium)).foregroundStyle(s.rightPanelOpen ? Ink.text : Ink.muted)
+                .frame(width: 28, height: 28).background(s.rightPanelOpen ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                .overlay(alignment: .topTrailing) { if ownerWaiting > 0 { Circle().fill(Ink.honey).frame(width: 6, height: 6).offset(x: -4, y: 4) } }
+        }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
+    }
+
+    func agentSessionBody(agentTitle: String, projSlug slug: String, projLabel: String, isNamedProjectLead: Bool, item: TaskItem?, sessTasks: [TaskItem], sortedSubs: [SubagentItem]) -> some View {
+        let activeSubs = sortedSubs.filter(\.isWorking), ownerWaitingSubs = sortedSubs.filter(\.isOwnerWaiting)
+        let projItem = s.projects.first(where: { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
+        let rt = CalmRailModel.sessionRuntimeStatus(for: item, tasks: sessTasks, activeSubsCount: activeSubs.count, project: projItem, vmConnected: s.vmConnected)
+        let visible = CalmRailModel.filterVisibleSessionTasks(sessTasks), scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
+        let nsT = visible.filter { CalmRailModel.isTaskNotStarted($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let ipT = visible.filter { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let dnT = visible.filter { CalmRailModel.isTaskDone($0) }, unT = visible.filter { CalmRailModel.isTaskUnreadDone($0) }
+        let unreadCnt = max(unT.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
+        let isXfer = item != nil && transferringId == item?.id
+        let filterTabs = CalmRailModel.taskFilterTabs(notStarted: nsT.count, inProgress: ipT.count, unread: unT.count, done: dnT.count)
+        let eff = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
+        let filtered = visible.filter { CalmRailModel.matchesTaskFilter($0, filter: eff, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let ordered = eff == "done" ? CalmRailModel.sortDoneTasks(filtered) : filtered
+        let groups = CalmRailModel.groupFollowUpThreads(ordered, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads)
+        let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(isNamedProjectLead ? projLabel : agentTitle).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.tail)
+                RuntimeSubtitleButton(
+                    label: mutedRt, fullStatus: rt.label, isBusy: isXfer, vmConnected: s.vmConnected, item: item,
+                    onMac: { if let item { s.handoffSession(taskId: item.id, target: "mac") } },
+                    onCloud: { if let item { if item.isExternalSession { runTransfer(item) } else { s.handoffSession(taskId: item.id, target: "vm") } } },
+                    onTransfer: { if let item { runTransfer(item) } }
+                )
+                Spacer(minLength: 8)
+                rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
+            }.padding(.horizontal, 24).frame(height: 48)
+            Hair()
+            if let item {
+                centeredCanvas {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 8) {
+                            if !filterTabs.isEmpty {
+                                HStack(spacing: 4) {
+                                    ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
+                                        let cnt = tab.id == "not_started" ? nsT.count : (tab.id == "in_progress" ? ipT.count : dnT.count)
+                                        let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
+                                        quietFilterTab(nm, count: cnt, active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
+                                    }
+                                }
+                            } else { Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text) }
+                            Spacer()
+                            if unreadCnt >= 2 {
+                                Button {
+                                    let ids = unT.map(\.id)
+                                    if isNamedProjectLead && !slug.isEmpty { s.markAllDoneTasksRead(projectSlug: slug, taskIds: ids.isEmpty ? nil : ids) }
+                                    else if item.agentId > 0 { s.markAllDoneTasksRead(projectSlug: slug.isEmpty ? nil : slug, agentId: item.agentId, taskIds: ids.isEmpty ? nil : ids) }
+                                    else { s.markAllDoneTasksRead(taskIds: ids) }
+                                } label: { Text("Mark all read").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle()) }
+                                .buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
+                            }
+                        }
+                        let shownGroups = Array(groups.prefix(taskVisibleLimit))
+                        LazyFlatHairlineList {
+                            if !ownerWaitingSubs.isEmpty {
+                                let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
+                                HStack(spacing: 10) {
+                                    Circle().fill(Ink.honey).frame(width: 6, height: 6)
+                                    Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                    Button { s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item.id, projectSlug: slug) } label: {
+                                        Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                    }.buttonStyle(HandPlain()).handCursor()
+                                }.padding(.horizontal, 4).frame(minHeight: 44)
+                                if !shownGroups.isEmpty { Hair() }
+                            }
+                            if groups.isEmpty && ownerWaitingSubs.isEmpty {
+                                Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16)
+                            }
+                            ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
+                                if idx > 0 { Hair() }
+                                CalmRailThreadGroupView(group: grp, s: s, sortedSubs: sortedSubs, keepUnreadIds: $keepUnreadIds, expandedThreads: $expandedThreads, collapsedThreads: $collapsedThreads, onOpenTask: { openTask($0) })
+                            }
+                            if groups.count > taskVisibleLimit {
+                                Hair()
+                                Button { taskVisibleLimit += 60 } label: {
+                                    HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor()
+                            }
+                        }
+                    }
+                }
+            } else if isNamedProjectLead {
+                centeredCanvas { FlatHairlineList { Text("No agent tasks in \(projLabel) yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16) } }
+            } else {
+                VStack(spacing: 10) { Spinner(); Text("Loading agent session…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}

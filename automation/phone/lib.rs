@@ -1,6 +1,6 @@
 //! iPhone node driver (hosted inside hive-server): WebSocket relay, WDA tools, pairing identity store, OTA updates.
 use hive_protocol::{n, s, tool};
-pub use link::{accept, connected, device, device_bridge};
+pub use link::{accept, connected, device, device_bridge, set_on_change};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -123,7 +123,7 @@ mod link {
         sync::{
             atomic::{AtomicU64, Ordering},
             mpsc::{channel, RecvTimeoutError, Sender},
-            Mutex,
+            Arc, Mutex,
         },
         time::{Duration, Instant},
     };
@@ -147,33 +147,28 @@ mod link {
         fn stale(&self) -> bool { self.last_rx.elapsed() > self.stale_after }
     }
     static LINK: Mutex<Option<Link>> = Mutex::new(None);
+    static ON_CHANGE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     #[cfg(test)]
     pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
 
-    fn touch_rx(me: u64) {
-        if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me) {
-            l.last_rx = Instant::now();
-            l.rx_seq = l.rx_seq.wrapping_add(1);
-        }
-    }
+    pub fn set_on_change(cb: Arc<dyn Fn() + Send + Sync>) { *ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb); }
+    fn notify_change() { if let Some(cb) = ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()).clone() { cb(); } }
+    fn touch_rx(me: u64) { if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me) { l.last_rx = Instant::now(); l.rx_seq = l.rx_seq.wrapping_add(1); } }
     fn fresh(me: u64) -> bool {
-        let mut g = LINK.lock().unwrap();
-        if g.as_ref().is_some_and(|l| l.id == me && l.stale()) { *g = None; }
-        g.as_ref().is_some_and(|l| l.id == me)
+        let (ok, ev) = { let mut g = LINK.lock().unwrap(); let ev = g.as_ref().is_some_and(|l| l.id == me && l.stale()); if ev { *g = None; } (g.as_ref().is_some_and(|l| l.id == me), ev) };
+        if ev { notify_change(); }
+        ok
     }
     fn clear_if(me: u64) {
-        let mut g = LINK.lock().unwrap();
-        if g.as_ref().is_some_and(|l| l.id == me) { *g = None; }
+        let ev = { let mut g = LINK.lock().unwrap(); let hit = g.as_ref().is_some_and(|l| l.id == me); if hit { *g = None; } hit };
+        if ev { notify_change(); }
     }
-    fn send_to(me: u64, msg: String) -> bool {
-        LINK.lock().unwrap().as_ref().filter(|l| l.id == me).is_some_and(|l| l.out.send(msg).is_ok())
-    }
-
+    fn send_to(me: u64, msg: String) -> bool { LINK.lock().unwrap().as_ref().filter(|l| l.id == me).is_some_and(|l| l.out.send(msg).is_ok()) }
     pub fn connected() -> bool {
-        let mut g = LINK.lock().unwrap();
-        if g.as_ref().is_some_and(Link::stale) { *g = None; }
-        g.is_some()
+        let (ok, ev) = { let mut g = LINK.lock().unwrap(); let ev = g.as_ref().is_some_and(Link::stale); if ev { *g = None; } (g.is_some(), ev) };
+        if ev { notify_change(); }
+        ok
     }
 
     pub fn accept(key: &str) -> String {
@@ -193,36 +188,35 @@ mod link {
 
     pub(crate) fn call_timeout(method: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
         let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let (link_id, rx_before) = {
+        let send_res: Result<(u64, u64), (&'static str, bool)> = {
             let mut g = LINK.lock().unwrap();
-            if g.as_ref().is_some_and(Link::stale) { *g = None; }
-            let l = g.as_mut().ok_or("phone offline: Hive Phone isn't connected")?;
-            if l.pending.len() >= 4 { return Err("the phone is busy".into()); }
-            let (lid, seq) = (l.id, l.rx_seq);
-            l.pending.insert(id, tx);
-            if l.out.send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string()).is_err() {
-                *g = None;
-                return Err("phone disconnected".into());
+            let ev = g.as_ref().is_some_and(Link::stale);
+            if ev { *g = None; }
+            match g.as_mut() {
+                None => Err(("phone offline: Hive Phone isn't connected", ev)),
+                Some(l) if l.pending.len() >= 4 => Err(("the phone is busy", false)),
+                Some(l) => {
+                    let (lid, seq) = (l.id, l.rx_seq);
+                    l.pending.insert(id, tx);
+                    if l.out.send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string()).is_err() { *g = None; Err(("phone disconnected", true)) } else { Ok((lid, seq)) }
+                }
             }
-            (lid, seq)
         };
+        let (link_id, rx_before) = send_res.map_err(|(m, ev)| { if ev { notify_change(); } m.to_string() })?;
         match rx.recv_timeout(timeout) {
             Ok(v) => Ok(v),
             Err(RecvTimeoutError::Timeout) => {
-                let mut g = LINK.lock().unwrap();
-                let mut evicted = false;
-                if let Some(l) = g.as_mut().filter(|l| l.id == link_id) {
-                    l.pending.remove(&id);
-                    l.chunks.remove(&id);
-                    if l.rx_seq == rx_before { *g = None; evicted = true; }
-                }
+                let evicted = {
+                    let mut g = LINK.lock().unwrap();
+                    let mut ev = false;
+                    if let Some(l) = g.as_mut().filter(|l| l.id == link_id) { l.pending.remove(&id); l.chunks.remove(&id); if l.rx_seq == rx_before { *g = None; ev = true; } }
+                    ev
+                };
+                if evicted { notify_change(); }
                 Err(if evicted { "phone unresponsive: timed out with no response" } else { "phone request timed out" }.into())
             }
             Err(RecvTimeoutError::Disconnected) => {
-                if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == link_id) {
-                    l.pending.remove(&id);
-                    l.chunks.remove(&id);
-                }
+                if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == link_id) { l.pending.remove(&id); l.chunks.remove(&id); }
                 Err("phone disconnected".into())
             }
         }
@@ -249,6 +243,7 @@ mod link {
     pub(crate) fn device_with_timeouts(mut conn: TcpStream, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
+        notify_change();
         spawn_update_check(me, version, build);
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
         conn.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -293,6 +288,7 @@ mod link {
     pub(crate) fn device_bridge_with_timeouts(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
+        notify_change();
         spawn_update_check(me, version, build);
         let (edge_rx, edge_tx) = (bridge.rx, bridge.tx);
         let poll = (ping_every / 3).min(stale_after / 3).min(Duration::from_millis(250)).max(Duration::from_millis(10));
@@ -676,15 +672,17 @@ mod phone {
         fn screenshot(&self) -> Result<String, String> {
             let b64 = self.wda("/screenshot", "GET", None, TIMEOUT_SCREENSHOT)?["value"]
                 .as_str().filter(|s| !s.is_empty()).ok_or("no screenshot")?.to_string();
-            if self.scale.lock().unwrap().is_none() {
-                if let Some(h) = hive_protocol::b64::decode(&b64[..b64.len().min(44)]).filter(|h| h.len() >= 24) {
-                    let w_px = u32::from_be_bytes([h[16], h[17], h[18], h[19]]) as f64;
+            let need_scale = self.scale.lock().unwrap().is_none();
+            let decoded = hive_protocol::b64::decode(if need_scale { &b64 } else { &b64[..b64.len().min(16)] }).unwrap_or_default();
+            let (mime, w_px) = detect_image(&decoded);
+            if need_scale {
+                if let Some(w_px) = w_px {
                     if let Some(pw) = self.in_session("/window/size", "GET", None, TIMEOUT_FAST).ok().and_then(|v| v["value"]["width"].as_f64()).filter(|x| *x > 0.0) {
-                        *self.scale.lock().unwrap() = Some(w_px / pw);
+                        *self.scale.lock().unwrap() = Some(w_px as f64 / pw);
                     }
                 }
             }
-            Ok(format!("data:image/png;base64,{b64}"))
+            Ok(format!("data:{mime};base64,{b64}"))
         }
 
         fn points(&self, x: f64, y: f64) -> Result<(i64, i64), String> {
@@ -883,6 +881,32 @@ mod phone {
         }
     }
 
+    fn jpeg_width(b: &[u8]) -> Option<u32> {
+        let mut i = if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 { 2 } else { return None };
+        while i + 1 < b.len() {
+            while i < b.len() && b[i] != 0xFF { i += 1; }
+            while i < b.len() && b[i] == 0xFF { i += 1; }
+            if i >= b.len() { break; }
+            let m = b[i]; i += 1;
+            if matches!(m, 0xD9 | 0xDA) { break; }
+            if matches!(m, 0x00 | 0x01 | 0xD0..=0xD8) { continue; }
+            if i + 2 > b.len() { break; }
+            let len = u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+            if len < 2 || i + len > b.len() { break; }
+            if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
+                return Some(u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32).filter(|&w| w > 0);
+            }
+            i += len;
+        }
+        None
+    }
+
+    fn detect_image(b: &[u8]) -> (&'static str, Option<u32>) {
+        if b.starts_with(b"\x89PNG") { ("image/png", (b.len() >= 20).then(|| u32::from_be_bytes([b[16], b[17], b[18], b[19]])).filter(|&w| w > 0)) }
+        else if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 { ("image/jpeg", jpeg_width(b)) }
+        else { ("image/png", None) }
+    }
+
     fn unescape_xml(s: &str) -> String {
         s.replace("&quot;", "\"")
             .replace("&apos;", "'")
@@ -1068,6 +1092,56 @@ mod phone {
                     && filtered.contains("[2] button \"Continue\" @(195,242)")
                     && !filtered.contains("topsecret")
             );
+        }
+        #[test]
+        fn screenshot_detects_jpeg_png_survives_size_failure_and_alive_ping_not_evicted() {
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+            png.extend_from_slice(&786u32.to_be_bytes()); png.extend_from_slice(&1704u32.to_be_bytes());
+            let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F', 0xFF, 0xE2, 0x00, 0x06, 0, 0, 0, 0, 0xFF, 0xC0, 0x00, 0x0B, 8];
+            jpg.extend_from_slice(&852u16.to_be_bytes()); jpg.extend_from_slice(&393u16.to_be_bytes()); jpg.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+            assert_eq!((detect_image(&png), detect_image(&jpg)), (("image/png", Some(786)), ("image/jpeg", Some(393))));
+            let _guard = link::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            let changes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c2 = changes.clone();
+            link::set_on_change(std::sync::Arc::new(move || { c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            let ((in_tx, in_rx), (out_tx, out_rx)) = (std::sync::mpsc::channel::<String>(), std::sync::mpsc::channel::<String>());
+            link::device_bridge_with_timeouts(hive_protocol::p2p::EdgeWsBridge { rx: in_rx, tx: out_tx }, "dev".into(), 0, Duration::from_millis(40), Duration::from_secs(5));
+            assert!(changes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+            let _ = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (jpg_b64, png_b64) = (hive_protocol::b64::encode(&jpg), hive_protocol::b64::encode(&png));
+            let (j2, p2, stop) = (jpg_b64.clone(), png_b64.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let stop2 = stop.clone();
+            let h = std::thread::spawn(move || {
+                let mut shot_n = 0;
+                while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                    let Ok(raw) = out_rx.recv_timeout(Duration::from_millis(50)) else { continue };
+                    let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                    if !v["ping"].is_null() { let _ = in_tx.send(json!({"pong": v["ping"]}).to_string()); continue; }
+                    let Some(id) = v["id"].as_str() else { continue };
+                    match v["path"].as_str().unwrap_or("") {
+                        "/screenshot" if shot_n == 0 => { shot_n = 1; let _ = in_tx.send(json!({"id": id, "status": 200, "body": json!({"value": &j2}).to_string()}).to_string()); }
+                        "/screenshot" if shot_n == 1 => { shot_n = 2; let _ = in_tx.send(json!({"id": id, "status": 200, "body": json!({"value": &p2}).to_string()}).to_string()); }
+                        "/status" if shot_n == 1 => { let _ = in_tx.send(json!({"id": id, "status": 500, "body": "{\"error\":\"busy\"}"}).to_string()); }
+                        "/status" => { let _ = in_tx.send(json!({"id": id, "status": 200, "body": "{\"sessionId\":\"s1\",\"value\":{\"ready\":true}}"}).to_string()); }
+                        "/session/s1/window/size" => { let _ = in_tx.send(json!({"id": id, "status": 200, "body": "{\"value\":{\"width\":393,\"height\":852}}"}).to_string()); }
+                        _ => {}
+                    }
+                }
+                drop(in_tx);
+            });
+            let p = Phone::new(std::env::temp_dir());
+            assert_eq!(p.screenshot().unwrap(), format!("data:image/jpeg;base64,{jpg_b64}"));
+            assert!(p.scale.lock().unwrap().is_none());
+            assert_eq!(p.screenshot().unwrap(), format!("data:image/png;base64,{png_b64}"));
+            assert_eq!(*p.scale.lock().unwrap(), Some(2.0));
+            // Slow call while pong advances rx_seq must time out WITHOUT evicting link.
+            assert_eq!(link::call_timeout("GET", "/screenshot", "", Duration::from_millis(160)).unwrap_err(), "phone request timed out");
+            assert!(link::connected());
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            h.join().unwrap();
+            let t0 = Instant::now();
+            while link::connected() && t0.elapsed() < Duration::from_secs(2) { std::thread::sleep(Duration::from_millis(10)); }
+            assert!(!link::connected());
         }
         #[test]
         fn hung_wda_request_times_out_within_budget_and_evicts_unresponsive_link() {

@@ -319,16 +319,7 @@ export function createOptimisticReadGuard() {
 }
 export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
   let out = String(html || '').replace(/<i class="pill waiting_on">(?:Open|Waiting)<\/i>/, '<i class="pill waiting_on">◷ Up next</i>').replace(/>Keep(?:ing)? unread<\/button>/g, '>Mark read</button>');
-  if (!inspected || inspected.status === 'done') return out;
-  const depIds = [];
-  if (inspected.depends_on_json) { try { for (const x of JSON.parse(inspected.depends_on_json)) { const n = Number(x); if (n > 0 && !depIds.includes(n)) depIds.push(n); } } catch {} }
-  const d0 = Number(inspected.depends_on || 0); if (d0 > 0 && !depIds.includes(d0)) depIds.unshift(d0);
-  const unmet = depIds.map(id => (pTasks || []).find(x => Number(x.id) === id && x.status !== 'done')).filter(Boolean);
-  if (inspected.status === 'waiting_on' || unmet.length) {
-    const label = unmet.length ? `Up next — after ${unmet.map(x => x.title).join(', ')}` : 'Up next';
-    out = out.replace(/(<h2 class="task-ws-title">[\s\S]*?<\/h2>)/, `$1<div class="up-next-note" style="font-size:var(--t-meta);color:var(--muted);display:flex;align-items:center;gap:6px"><span>◷</span><span>${esc(label)}</span></div>`);
-    if (inspected.status === 'waiting_on') out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
-  }
+  if (inspected?.status === 'waiting_on') out = out.replace('In progress — updates will appear here.', 'Up next — starts automatically once its prerequisite finishes.');
   return out;
 }
 export const isNeedsError = task => task?.status === 'waiting_on' ? false : (task?.needs_is_error === true || (task?.status === 'queued' && !!task?.why));
@@ -1308,8 +1299,8 @@ export function taskProof(t, agents) {
   else if (failed > 0) { const s = `${plural(failed, 'check')} failed`; parts.push(s); help.push(`Checks: ${failed} failed`); }
   if (diff) { parts.push(diff.split(' across ')[0]); help.push(`Diff: ${diff}`); }
   const directTok = Number(t?.tokens || t?.total_tokens || t?.usage?.total || 0);
-  const aid = Number(t?.agent_id || 0), ag = aid && (agents || []).find(a => Number(a.id) === aid), u = parseObj(ag?.usage);
-  const tokens = directTok > 0 ? directTok : (u ? Object.values(u).reduce((s, x) => s + Number(x?.total || 0), 0) : 0);
+  const aid = Number(t?.agent_id || 0), ag = aid && (agents || []).find(a => Number(a.id) === aid);
+  const tokens = directTok > 0 ? directTok : Number(ag?.tokens || 0);
   if (tokens > 0) { parts.push(fmtTokens(tokens)); help.push(`Tokens: ${tokens.toLocaleString()}`); }
   const ci = parseObj(t.context_inject) || {}, trig = trigLabel(ci.trigger || ''), note = String(ci.note || '').trim();
   const rawIds = Array.isArray(ci.rule_ids) ? ci.rule_ids : (Array.isArray(ci.rules) ? ci.rules : []);

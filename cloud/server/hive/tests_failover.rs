@@ -503,3 +503,101 @@ fn task_followup_clarification_short_question_and_done_false_gates() {
     let (root_row, req_row) = (hive.db.get("select * from tasks where id=?", args!(root)).unwrap(), hive.db.get("select context, text from requests where id=?", args!(rid)).unwrap());
     assert_eq!((hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: update on training???"), hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: Clarification selected: Approve & build")), (Some("update on training???".into()), None));
 }
+
+#[test]
+fn vitals_gated_mac_compute_offload_respects_eligibility_and_explicit_targets() {
+    let state = std::env::temp_dir().join(format!("hive-mac-offload-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let parent = hive.start_direct_session(&json!({"prompt": "Lead coordinator", "project": "hive"})).unwrap();
+    let p_tid = parent["id"].as_i64().unwrap();
+    let p_aid = hive.db.get("select agent_id from tasks where id=?", args!(p_tid)).unwrap()["agent_id"].as_i64().unwrap();
+    let ctx_of = |tid: i64| serde_json::from_str::<Value>(&s(&hive.db.get("select r.context from tasks t join requests r on r.id=t.request_id where t.id=?", args!(tid)).unwrap()["context"])).unwrap();
+    let nodes_of = |tid: i64| list(&hive.db.get("select nodes from tasks where id=?", args!(tid)).unwrap()["nodes"]);
+    let mac_meta = |power: &str, disk_gb: f64, load1: f64| json!({"power": power, "vitals": {"disk_free_gb": disk_gb, "disk_total_gb": 512.0, "ram_avail_gb": 14.0, "ram_total_gb": 32.0, "cpu_cores": 8, "load1": load1, "battery_pct": 95, "power_source": "AC Power", "clamshell_closed": false, "heavy_jobs_total": 0}}).to_string();
+    let spawn = |extra: Value| -> (i64, Value) {
+        let mut a = json!({"title": "Build crate", "prompt": "Run cargo test -p hive-server", "provider": "codex", "model": "gpt-6.1-sol", "effort": "high"});
+        for (k, v) in extra.as_object().unwrap() { a[k] = v.clone(); }
+        let r: Value = serde_json::from_str(&s(&hive.tool_inner("spawn_subagent", &a, p_aid, p_tid).unwrap())).unwrap();
+        (r["task_id"].as_i64().unwrap(), r)
+    };
+
+    // 1. Offline / absent Mac -> execution_target="auto" stays on Cloud VM.
+    let (t_off, r_off) = spawn(json!({"execution_target": "auto"}));
+    assert_eq!((r_off["execution_target"].as_str(), ctx_of(t_off)["execution_target"].as_str(), ctx_of(t_off)["edit_on_device"].as_str()), (Some("vm"), Some("vm"), Some("")));
+
+    // 2. Awake & healthy Mac -> execution_target="auto" AND omitted-target compute-heavy tasks route to Mac with auto_failover=true.
+    hive.db.run("insert into nodes(id, kind, name, seen, version, meta) values('mac-1','mac','Dev MacBook',?,'1.0',?)", args!(now(), mac_meta("awake", 120.0, 1.6)));
+    let _ = hive.refresh_vitals();
+    let (t_auto, r_auto) = spawn(json!({"execution_target": "auto"}));
+    assert_eq!((r_auto["execution_target"].as_str(), r_auto["auto_failover"].as_bool()), (Some("mac"), Some(true)));
+    let c_auto = ctx_of(t_auto);
+    assert_eq!((c_auto["execution_target"].as_str(), c_auto["edit_on_device"].as_str(), c_auto["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(true)));
+    assert!(nodes_of(t_auto).iter().any(|n| n == "mac"));
+    let (t_omitted, _) = spawn(json!({"title": "Verify build", "prompt": "Inspect module", "verify_cmd": "cargo clippy"}));
+    let c_om = ctx_of(t_omitted);
+    assert_eq!((c_om["execution_target"].as_str(), c_om["edit_on_device"].as_str(), c_om["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(true)));
+
+    // 3. Explicit execution_target="vm" is NEVER overridden to Mac even when compute-heavy + Mac eligible.
+    let (t_vm, r_vm) = spawn(json!({"execution_target": "vm"}));
+    assert_eq!((r_vm["execution_target"].as_str(), ctx_of(t_vm)["execution_target"].as_str(), ctx_of(t_vm)["edit_on_device"].as_str()), (Some("vm"), Some("vm"), Some("")));
+
+    // 4. Lightweight task with omitted execution_target does NOT offload to Mac.
+    let (t_light, _) = spawn(json!({"title": "Check notes", "prompt": "Summarize README links"}));
+    assert_eq!(ctx_of(t_light)["edit_on_device"].as_str(), Some(""));
+
+    // 5. Sleeping, hot (high CPU load), low-disk, or stale-offline Mac keeps execution_target="auto" on Cloud VM.
+    for (lbl, pw, df, l1, seen) in [("sleeping", "sleeping", 120.0, 1.6, now()), ("hot", "awake", 120.0, 16.0, now()), ("low_disk", "awake", 14.0, 1.6, now()), ("offline", "awake", 120.0, 1.6, now() - 180_000)] {
+        hive.db.run("update nodes set seen=?, meta=? where id='mac-1'", args!(seen, mac_meta(pw, df, l1)));
+        let _ = hive.refresh_vitals();
+        let (tid, _) = spawn(json!({"execution_target": "auto"}));
+        let c = ctx_of(tid);
+        assert_eq!((c["execution_target"].as_str(), c["edit_on_device"].as_str()), (Some("vm"), Some("")), "{lbl} should stay on vm: {c}");
+    }
+    // Explicit execution_target="mac" with auto_failover=false is NEVER overridden even when Mac is offline.
+    let (t_pin, _) = spawn(json!({"execution_target": "mac", "auto_failover": false}));
+    let c_pin = ctx_of(t_pin);
+    assert_eq!((c_pin["execution_target"].as_str(), c_pin["edit_on_device"].as_str(), c_pin["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(false)));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn periodic_tick_fails_over_auto_failover_mac_tasks_and_preserves_pinned_tasks() {
+    let state = std::env::temp_dir().join(format!("hive-mac-failover-tick-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "dev".into(), String::new());
+    let ts = now();
+    let mac_meta = |power: &str, disk_gb: f64| json!({"power": power, "vitals": {"disk_free_gb": disk_gb, "disk_total_gb": 512.0, "ram_avail_gb": 14.0, "ram_total_gb": 32.0, "cpu_cores": 8, "load1": 1.2, "battery_pct": 95, "power_source": "AC Power", "clamshell_closed": false, "heavy_jobs_total": 0}}).to_string();
+    hive.db.run("insert into nodes(id, kind, name, seen, version, meta) values('mac-1','mac','Dev MacBook',?,'1.0',?)", args!(ts, mac_meta("awake", 120.0)));
+    let _ = hive.refresh_vitals();
+
+    let mk = |title: &str, status: &str, mode: &str, ctx: Value| -> (i64, i64) {
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','',?,?,'direct','')", args!(ts, title, ctx.to_string()));
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker',?,'working',?,?)", args!(title, ts, ts));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo',?,?,?,'normal',?,?,?, ?,?)", args!(rid, title, title, "[\"mac\"]", status, aid, mode, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+        (tid, rid)
+    };
+    let (t_auto_work, r_auto_work) = mk("Auto work", "working", "direct", json!({"execution_target": "mac", "edit_on_device": "mac", "auto_failover": true}));
+    let (t_auto_q, r_auto_q) = mk("Auto queued", "queued", "direct", json!({"edit_on_device": "mac", "auto_failover": true}));
+    let (t_pinned, r_pinned) = mk("Pinned Mac", "working", "direct", json!({"execution_target": "mac", "edit_on_device": "mac", "auto_failover": false}));
+    let (t_ck, r_ck) = mk("Checklist", "working", "checklist", json!({"execution_target": "mac", "edit_on_device": "mac", "auto_failover": true}));
+    let ctx_of = |rid: i64| serde_json::from_str::<Value>(&s(&hive.db.get("select context from requests where id=?", args!(rid)).unwrap()["context"])).unwrap();
+
+    // 1. Healthy Mac -> tick() leaves all tasks on Mac.
+    hive.tick();
+    assert_eq!((ctx_of(r_auto_work)["execution_target"].as_str(), ctx_of(r_auto_q)["edit_on_device"].as_str(), ctx_of(r_pinned)["execution_target"].as_str()), (Some("mac"), Some("mac"), Some("mac")));
+
+    // 2. Mac degrades (disk < 15GB) -> tick() fails over active non-checklist auto_failover=true tasks to VM while leaving auto_failover=false and checklist untouched.
+    hive.db.run("update nodes set meta=? where id='mac-1'", args!(mac_meta("awake", 12.5)));
+    let _ = hive.refresh_vitals();
+    hive.tick();
+    assert_eq!((ctx_of(r_auto_work)["execution_target"].as_str(), ctx_of(r_auto_work)["edit_on_device"].as_str()), (Some("vm"), Some("")));
+    assert_eq!((ctx_of(r_auto_q)["execution_target"].as_str(), ctx_of(r_auto_q)["edit_on_device"].as_str()), (Some("vm"), Some("")));
+    assert!(list(&hive.db.get("select nodes from tasks where id=?", args!(t_auto_work)).unwrap()["nodes"]).iter().any(|n| n == "vm"));
+    assert!(hive.db.get("select 1 from log where task_id=? and text like '%Automatic vitals failover:%'", args!(t_auto_work)).is_some());
+    assert_eq!((ctx_of(r_pinned)["execution_target"].as_str(), ctx_of(r_pinned)["edit_on_device"].as_str(), ctx_of(r_pinned)["auto_failover"].as_bool()), (Some("mac"), Some("mac"), Some(false)));
+    assert_eq!(ctx_of(r_ck)["execution_target"].as_str(), Some("mac"));
+    let _ = (t_pinned, t_ck, t_auto_q);
+    std::fs::remove_dir_all(state).ok();
+}
