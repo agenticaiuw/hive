@@ -44,8 +44,8 @@ enum CalmRailRoute: Equatable {
         return "Agent session"
     }
 
-    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = []) -> (agents: [CalmRailAgentSession], taskCount: Int) {
-        let agentRows = rows.filter { !$0.isOwnerTask && !$0.isSubagentTask }
+    static func buildProjectAgents(_ rows: [TaskItem], projects: [ProjectItem] = [], allTasks: [TaskItem] = [], subagents: [SubagentItem] = []) -> (agents: [CalmRailAgentSession], taskCount: Int) {
+        let agentRows = rows.filter { !$0.isOwnerTask && !$0.isSubagentTask }, pool = allTasks.isEmpty ? rows : allTasks
         var order: [String] = []
         var buckets: [String: [TaskItem]] = [:]
         for t in agentRows {
@@ -59,8 +59,9 @@ enum CalmRailRoute: Equatable {
             let list = IdeStore.sortPanelTasks(rawList)
             let rep = list.first { $0.countsAsWaiting } ?? list.first { $0.status == "working" } ?? list[0]
             let w = list.filter { $0.countsAsWaiting }.count
-            let wk = list.filter { $0.status == "working" }.count
-            let act = list.filter { activeAgentStatuses.contains($0.status) }.count
+            let visible = filterVisibleSessionTasks(list, allTasks: pool, subagents: subagents, projects: projects)
+            let wk = visible.filter { isTaskInProgress($0, allTasks: pool, subagents: subagents, projects: projects) }.count
+            let act = wk
             let dn = list.filter { $0.status == "done" }.count
             let unrd = list.filter { $0.status == "done" && IdeStore.isPanelTaskUnread($0) }.count
             let err = list.contains { $0.status == "needs" && !$0.isPausedNonOwner && $0.effectiveNeedsIsError }
@@ -182,7 +183,7 @@ extension IdeStore {
 struct CalmRailV5RootView: View {
     @ObservedObject var s: IdeStore
     @State var route: CalmRailRoute = .home
-    @State var agentTaskFilter = "done"
+    @State var agentTaskFilter = "prompts"
     @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
     @State var activeViewId = "goals"
@@ -211,9 +212,9 @@ struct CalmRailV5RootView: View {
     @State var overlayPendingAttachments: [PendingAttachmentItem] = []
     @State var focusToken = 0
 
-    var folderProjectsList: [CalmRailProjectSummary] { CalmRailModel.buildFolderProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected) }
-    var standaloneSessionsList: [CalmRailAgentSession] { CalmRailModel.buildStandaloneSessions(tasks: s.allTasks, projects: s.projects) }
-    var projectsList: [CalmRailProjectSummary] { CalmRailModel.buildProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected) }
+    var folderProjectsList: [CalmRailProjectSummary] { CalmRailModel.buildFolderProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents) }
+    var standaloneSessionsList: [CalmRailAgentSession] { CalmRailModel.buildStandaloneSessions(tasks: s.allTasks, projects: s.projects, subagents: s.subagents) }
+    var projectsList: [CalmRailProjectSummary] { CalmRailModel.buildProjects(tasks: s.allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents) }
     var viewsList: [CalmRailViewCollection] { CalmRailModel.buildViews(objects: s.objects, facts: s.facts, now: s.now) }
     var activeProjectSlug: String? {
         switch route {
@@ -273,7 +274,7 @@ struct CalmRailV5RootView: View {
                 s.refreshChat()
             }
         } else {
-            projFilter = CalmRailModel.savedTaskFilter(for: "proj:\(canon.lowercased())")
+            projFilter = CalmRailModel.savedTaskFilter(for: "proj:\(canon.lowercased())", defaultFilter: "done")
             route = .project(canon)
         }
     }
@@ -455,16 +456,18 @@ struct CalmRailV5RootView: View {
         else if route == .home { NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }
     }
     func switchFilterTab(index: Int) {
-        let ids = ["not_started", "in_progress", "done"]
-        guard overlayTaskId == nil, !showSettingsModal, ids.indices.contains(index) else { return }
-        let target = ids[index]
+        let allIds = ["prompts", "not_started", "in_progress", "done"], genIds = ["not_started", "in_progress", "done"]
+        guard overlayTaskId == nil, !showSettingsModal else { return }
         switch route {
         case .project(let sl):
-            let canon = CalmRailModel.canonicalProjectSlug(sl, projects: s.projects)
+            let canon = CalmRailModel.canonicalProjectSlug(sl, projects: s.projects), ids = CalmRailModel.isNamedProject(canon) ? allIds : genIds
+            guard ids.indices.contains(index) else { return }
+            let target = ids[index]
             if CalmRailModel.isNamedProject(canon) { agentTaskFilter = target } else { projFilter = target }
             CalmRailModel.saveTaskFilter(target, for: "proj:\(canon.lowercased())")
         case .agent(let key, let fid):
-            let item = s.allTasks.first(where: { $0.id == fid && !$0.isOwnerTask }) ?? s.task
+            guard allIds.indices.contains(index) else { return }
+            let target = allIds[index], item = s.allTasks.first(where: { $0.id == fid && !$0.isOwnerTask }) ?? s.task
             let slug = CalmRailModel.canonicalProjectSlug(item?.project ?? "", projects: s.projects)
             let named = CalmRailModel.isNamedProject(slug) && (CalmRailModel.projectHasFolder(slug, projects: s.projects) || !s.projects.contains { $0.slug.caseInsensitiveCompare(slug) == .orderedSame })
             agentTaskFilter = target; CalmRailModel.saveTaskFilter(target, for: named ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? key)")
@@ -545,10 +548,17 @@ struct CalmRailV5RootView: View {
         .modifier(CalmRailShortcutsModifier(
             canSwitchFilter: overlayTaskId == nil && !showSettingsModal && { switch route { case .project, .agent: return true; default: return false } }(),
             canReviewUnread: overlayTaskId == nil && !showSettingsModal,
+            canQuickOpen: !showSettingsModal && !s.searching,
             onSwitchFilter: { switchFilterTab(index: $0) },
             onReviewUnread: { reviewFirstUnread() },
             onFocusComposer: { focusActiveComposer() },
-            onToggleRightPanel: { s.rightPanelOpen.toggle() }
+            onToggleRightPanel: { s.rightPanelOpen.toggle() },
+            onQuickOpenFile: {
+                s.rightPanelOpen = true
+                let slug = activeSessionContext.slug
+                if !slug.isEmpty && s.rightPanelFilesSlug.caseInsensitiveCompare(slug) != .orderedSame { s.fetchProjectFiles(slug: slug) }
+                s.rightPanelQuickOpen.toggle()
+            }
         ))
         .overlay {
             if showSettingsModal {
@@ -593,8 +603,9 @@ struct CalmRailV5RootView: View {
             s.setRightPanelScope(rightPanelScope, projectSlug: activeProjectSlug ?? "")
             if case .view(let vid) = newRoute { activeViewId = vid }
             if case .project(let sl) = newRoute {
-                let f = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())")
-                if CalmRailModel.isNamedProject(sl) { agentTaskFilter = f } else { projFilter = f }
+                let named = CalmRailModel.isNamedProject(sl)
+                let f = CalmRailModel.savedTaskFilter(for: "proj:\(sl.lowercased())", defaultFilter: named ? "prompts" : "done")
+                if named { agentTaskFilter = f } else { projFilter = f }
             } else if case .agent(let key, _) = newRoute {
                 agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(key)")
             }
@@ -633,7 +644,6 @@ struct CalmRailV5RootView: View {
         }
         .onChange(of: s.inspectedSubagent?.id) { _, nextId in
             if nextId != nil {
-                if overlayTaskId != nil { closeTaskOverlay(restoreSession: false) }
                 s.rightPanelOpen = true
                 s.rightPanelTab = .subagents
             }
@@ -736,8 +746,8 @@ struct CalmRailV5RootView: View {
 
     var leftRail: some View {
         let allTasks = s.allTasks
-        let projs = CalmRailModel.buildFolderProjects(tasks: allTasks, projects: s.projects, vmConnected: s.vmConnected)
-        let sessions = CalmRailModel.buildStandaloneSessions(tasks: allTasks, projects: s.projects)
+        let projs = CalmRailModel.buildFolderProjects(tasks: allTasks, projects: s.projects, vmConnected: s.vmConnected, subagents: s.subagents)
+        let sessions = CalmRailModel.buildStandaloneSessions(tasks: allTasks, projects: s.projects, subagents: s.subagents)
         let waitN = allTasks.filter { $0.countsAsWaiting && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && !$0.isOwnerTask }.count
         let curProjectSlug = activeProjectSlug
         let isViewRoute: Bool = { if case .view = route { return true }; return false }()
@@ -1077,23 +1087,24 @@ struct CalmRailV5RootView: View {
 
 }
 
-@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {} }
+@MainActor private final class CalmRailShortcutBox { var canFilt = false, canRev = false, canQuick = false; var onFilt: (Int) -> Void = { _ in }, onRev: () -> Void = {}, onFocus: () -> Void = {}, onPanel: () -> Void = {}, onQuickOpen: () -> Void = {} }
 private struct CalmRailShortcutsModifier: ViewModifier {
-    let canSwitchFilter, canReviewUnread: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void, onToggleRightPanel: () -> Void
+    let canSwitchFilter, canReviewUnread, canQuickOpen: Bool; let onSwitchFilter: (Int) -> Void, onReviewUnread: () -> Void, onFocusComposer: () -> Void, onToggleRightPanel: () -> Void, onQuickOpenFile: () -> Void
     @State private var monitor: Any? = nil; @State private var box = CalmRailShortcutBox()
     func body(content: Content) -> some View {
-        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel }()
+        let _ = { box.canFilt = canSwitchFilter; box.canRev = canReviewUnread; box.canQuick = canQuickOpen; box.onFilt = onSwitchFilter; box.onRev = onReviewUnread; box.onFocus = onFocusComposer; box.onPanel = onToggleRightPanel; box.onQuickOpen = onQuickOpenFile }()
         content.onAppear {
             guard monitor == nil else { return }; let b = box
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
                 let m = ev.modifierFlags.intersection([.command, .option, .control, .shift]), ch = ev.charactersIgnoringModifiers?.lowercased() ?? ""
                 return MainActor.assumeIsolated {
                     guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
-                    if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2][ch] {
+                    if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2, "4": 3][ch] {
                         if let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
                         b.onFilt(idx); return true
                     }
                     if m == .command && ch == "\\" && b.canRev { b.onPanel(); return true }
+                    if m == .command && ch == "p" && b.canQuick { b.onQuickOpen(); return true }
                     if m == [.command, .shift] && ch == "u" && b.canRev { b.onRev(); return true }
                     if m == [.command, .shift] && ch == "r" { b.onFocus(); return true }
                     return false

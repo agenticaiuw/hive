@@ -95,14 +95,15 @@ struct HomeComposer: View {
         guard !parsed.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || !f.isEmpty else { return false }
         let composed = parsed.text, dk = f.isEmpty ? "chat:new" : "folder:\(f)", maxIdBefore = s.tasks.map(\.id).max() ?? 0
         s.selectedChat = nil; s.direct = true; s.attachedPath = f; s.runTarget = f.isEmpty ? "all" : "local"; s.selectedProject = slug
-        s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
-        s.clearDraftNow(dk); if dk != "chat:new" { s.clearDraftNow("chat:new") }
-        s.setDraftFiles([], forKey: dk); folder = ""; focused = false; imeMarked = false
+        let extraKeys = dk != "chat:new" ? ["chat:new"] : []
+        let sendId = s.beginOptimisticSend(draftKey: dk, extraDraftKeys: extraKeys, raw: raw, draftFiles: batch, text: composed, uploadFiles: uploadFiles, taskId: nil, projectSlug: slug, folder: f, forceNewSession: !f.isEmpty)
+        folder = ""; focused = false; imeMarked = false
         let tempId = Self.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: f, project: slug)
         Task {
-            let ok = await s.send(composed, files: uploadFiles)
+            let ok = await s.send(composed, files: uploadFiles, draftKeyOverride: dk)
             Self.finishOptimisticSession(in: s, tempId: tempId, ok: ok, maxIdBefore: maxIdBefore)
-            if !ok { s.direct = false; s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk); if s.activeDraftKey == dk { folder = f } }
+            s.finishOptimisticSend(clientMsgId: sendId, draftKey: dk, extraDraftKeys: extraKeys, raw: raw, draftFiles: batch, ok: ok)
+            if !ok { s.direct = false; if s.activeDraftKey == dk && !DurableOutboxStore.shared.hasPending { folder = f } }
         }
         return true
     }
@@ -225,117 +226,6 @@ struct EmbeddedSingleKBView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
             } else if loading { Spinner() }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct KnowledgePage: View {
-    @ObservedObject var s: IdeStore
-    @State private var learnFocus = ""
-    @State private var learnExclude: Set<String> = []
-    @State private var learnProvider = ""
-    @State private var learnModel = ""
-    @State private var learnEffort = "xhigh"
-    @State private var showLearnModelPop = false
-    @State private var showLearnEffortPop = false
-    private var learnReadyProviders: [ProviderInfo] { let r = s.providers.filter(\.signedIn); return r.isEmpty ? s.providers : r }
-    private var activeLearnProvider: String {
-        if !learnProvider.isEmpty { return learnProvider }
-        return s.providers.first { $0.isDefault && $0.signedIn }?.id ?? learnReadyProviders.first?.id ?? s.provider
-    }
-    private var activeLearnModel: String {
-        if !learnModel.isEmpty { return learnModel }
-        return s.providers.first { $0.id == activeLearnProvider }?.defaultModel ?? s.models[activeLearnProvider]?.first ?? ""
-    }
-    private static let learnExclusions: [(id: String, title: String)] = [
-        ("photos", "Photos"), ("finances", "Finances"), ("messages", "Private messages"), ("public_web", "Public web"),
-    ]
-    @State private var kbLoading = false
-    @State private var kbFailed = ""
-    @State private var kbAttempt = 0
-    var body: some View {
-        VStack(spacing: 0) {
-            if s.showIndexLife {
-                let syncOn = s.knowledgeHealth?.indexLifeEnabled ?? true
-                Card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Index My Life").font(Ink.subheadFont)
-                            Spacer()
-                            Button { s.setIndexLifeContinuous(!syncOn) } label: {
-                                HStack(spacing: 5) {
-                                    Circle().fill(syncOn ? Ink.good : Ink.faint).frame(width: 6, height: 6)
-                                    Text(syncOn ? "Continuous sync: On" : "Continuous sync: Off").font(Ink.metaFont(.medium)).foregroundStyle(syncOn ? Ink.text : Ink.muted)
-                                }.padding(.horizontal, 9).frame(height: 24).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(syncOn ? Ink.good.opacity(0.45) : Ink.line))
-                            }.buttonStyle(HandPlain()).handCursor()
-                            Button { s.showIndexLife = false } label: { Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain())
-                        }
-                        HStack(spacing: 6) {
-                            Text("Exclude:").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                            ForEach(Self.learnExclusions, id: \.id) { ex in
-                                let off = learnExclude.contains(ex.id)
-                                Button { if off { learnExclude.remove(ex.id) } else { learnExclude.insert(ex.id) } } label: {
-                                    Text(ex.title).strikethrough(off).font(Ink.metaFont(.medium))
-                                        .foregroundStyle(off ? Ink.alert : Ink.muted)
-                                        .padding(.horizontal, 9).frame(height: 24)
-                                        .background(off ? Ink.alertBg : Ink.bg, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(off ? Ink.alert.opacity(0.45) : Ink.line))
-                                }.buttonStyle(HandPlain())
-                            }
-                        }
-                        TextField("Focus or extra exclusions…", text: $learnFocus)
-                            .textFieldStyle(.plain).font(Ink.bodyFont).padding(.horizontal, 10).frame(height: 32)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                        Text("Read-only. Account numbers, card numbers, and secrets are never stored.")
-                            .font(Ink.metaFont).foregroundStyle(Ink.muted)
-                        HStack(spacing: 8) {
-                            let pInfo = s.providers.first { $0.id == activeLearnProvider }
-                            let mList = s.models[activeLearnProvider] ?? (activeLearnModel.isEmpty ? [] : [activeLearnModel])
-                            let effList = s.efforts(for: activeLearnProvider, model: activeLearnModel)
-                            let curEff = effList.contains(learnEffort) ? learnEffort : (effList.last ?? learnEffort)
-                            Button("Start indexing") {
-                                s.showIndexLife = false; let f = learnFocus; learnFocus = ""
-                                s.startPersonalAudit(exclude: Array(learnExclude).sorted(), focus: f, continuous: syncOn, provider: activeLearnProvider, model: activeLearnModel, effort: curEff)
-                            }.buttonStyle(Pill(primary: true))
-                            if s.developerMode {
-                                Button { showLearnModelPop.toggle() } label: {
-                                    HStack(spacing: 5) { Image(systemName: "slider.horizontal.3").font(.system(size: 11.5)); Text([pInfo?.label ?? activeLearnProvider.capitalized, activeLearnModel].filter { !$0.isEmpty }.joined(separator: " ")).font(Ink.metaFont) }
-                                        .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                                }.buttonStyle(HandPlain()).fixedSize().handCursor()
-                                .popover(isPresented: $showLearnModelPop, arrowEdge: .bottom) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text("AI").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.top, 4)
-                                        ForEach(learnReadyProviders) { p in DarkPopoverRow(title: p.label, selected: p.id == activeLearnProvider) { learnProvider = p.id; learnModel = ""; showLearnModelPop = false } }
-                                        Hair().padding(.vertical, 4)
-                                        Text("Model").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.faint).padding(.horizontal, 10)
-                                        ForEach(mList, id: \.self) { m in DarkPopoverRow(title: m, selected: m == activeLearnModel) { learnModel = m; showLearnModelPop = false } }
-                                    }.padding(8).frame(minWidth: 220).background(Ink.card).preferredColorScheme(.dark)
-                                }
-                                Button { showLearnEffortPop.toggle() } label: {
-                                    HStack(spacing: 4) { Image(systemName: "gauge.medium").font(.system(size: 11.5)); Text(Composer.effortLabel(curEff)).font(Ink.metaFont) }
-                                        .foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 28).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
-                                }.buttonStyle(HandPlain()).fixedSize().handCursor()
-                                .popover(isPresented: $showLearnEffortPop, arrowEdge: .bottom) {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        ForEach(effList, id: \.self) { eff in DarkPopoverRow(title: Composer.effortLabel(eff), selected: eff == curEff) { learnEffort = eff; showLearnEffortPop = false } }
-                                    }.padding(8).frame(minWidth: 160).background(Ink.card).preferredColorScheme(.dark)
-                                }
-                            }
-                            Button("Close") { s.showIndexLife = false }.buttonStyle(Pill())
-                        }
-                    }.padding(14)
-                }.padding(.horizontal, 18).padding(.top, 10)
-            }
-            ZStack {
-                TaskDashboard(id: -1, version: s.kbViewRev, loading: $kbLoading, onFailed: { kbFailed = $0 }).id(kbAttempt)
-                if !kbFailed.isEmpty {
-                    VStack(spacing: 12) {
-                        Text("Couldn’t load Knowledge Base").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                        Text(kbFailed).font(Ink.metaFont).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
-                        Button("Retry") { kbFailed = ""; kbLoading = true; kbAttempt += 1 }.buttonStyle(Pill(primary: true))
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-                } else if kbLoading { Spinner() }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
     }
 }
 

@@ -167,15 +167,15 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   const addonsHtml = renderCalmRailShellHtml({ state, ui: { route: 'addons', addonsTab: 'installed' }, projects, views, market: [], esc }), addonsMain = addonsHtml.slice(addonsHtml.indexOf('id="v5-main"'));
   assert.ok((homeHtml.match(/<aside\b/g) || []).length === 1 && homeHtml.includes('id="v5-rail"') && homeHtml.includes('id="v5-home-composer"') && !homeHtml.includes('Active tasks') && !homeHtml.includes('Your tasks') && !homeHtml.includes('Classic layout'));
   assert.ok(pExt.includes('1 agent, 2 tasks') && pExt.includes('data-v5-agent="x:codex:a1"') && pExt.includes('Alpha Sprint') && !pExt.includes('Owner tasks') && !pExt.includes('Your tasks') && !pExt.includes('Approve budget') && !pExt.includes('·'));
-  assert.ok(!aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('data-v5-runtime-menu="1"') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
+  assert.ok(!aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (1)') && aExt.includes('Live helper') && aExt.includes('data-v5-runtime-menu="1"') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('title="Running in Cloud"') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('v5-rt-badge') && !aNat.includes('·') && aExt.includes('title="Running locally"'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
   assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 5']]);
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done 4']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['prompts', 'Prompts'], ['not_started', 'Not started 2'], ['in_progress', 'In progress 3'], ['done', 'Done 5']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['prompts', 'Prompts'], ['not_started', 'Not started 0'], ['in_progress', 'In progress 0'], ['done', 'Done 4']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 0 }), []);
-  assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'done');
-  assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'done');
+  assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'prompts');
+  assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'prompts');
   assert.equal(effectiveTaskFilter('unread', buildTaskFilterTabs({ done: 4 })), 'done');
   assert.equal(effectiveTaskFilter('in_progress', buildTaskFilterTabs({ done: 4 })), 'in_progress');
   assert.ok(taskNeedsHtml.includes('id="v5-task-canvas"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && !taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
@@ -396,7 +396,7 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
   });
   // Option A (#4186): Full-canvas Task Detail renders directly inside #v5-main without dimmed modal backdrop.
   assert.ok(html.includes('id="v5-task-canvas"') && html.includes('Verified outcome') && !html.includes('v5-task-backdrop') && !html.includes('data-v5-ov-pane'));
-  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="changes"') && html.includes('data-v5-rp-add="1"'));
+  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rp-add="1"'));
   assert.ok(!html.includes('Your tasks') && !html.includes('Owner tasks') && !html.includes('Approve App Store metadata'));
   assert.ok(html.includes('data-v5-close-task-overlay="btn"') && html.includes('>demo-app<') && !html.includes('v5-crumb-cur'), 'Task Detail top nav bar must keep back link only without repeating task title');
 
@@ -1023,5 +1023,13 @@ test('#4159/#3001 createImageLightboxController navigates multi-image galleries 
   });
   assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite link must show real prerequisite title from depends_on_titles');
   assert.ok(wsHtml.includes('class="task-ws-dep-link is-dropped"') && !wsHtml.includes('dep-chip'), 'dropped prerequisite must render compact clickable link with dropped indicator and no pill chip');
+
+  // #4543 Web iframe autoplay/fullscreen permissions, eager right-panel media preload, and hive-kit/mcp-tasks media readiness
+  const panelsSrc = fs.readFileSync(new URL('./panels.js', import.meta.url), 'utf8');
+  assert.ok(panelsSrc.includes('allow="autoplay; fullscreen" allowfullscreen'), 'outcome-frame iframe in panels.js must allow autoplay & fullscreen');
+  const rpSrc = fs.readFileSync(new URL('./calm-rail-v5-right-panel.js', import.meta.url), 'utf8');
+  assert.ok(rpSrc.includes('v5-rp-video" controls playsinline preload="auto"') && rpSrc.includes('v5-rp-audio" controls preload="auto"'), 'right-panel video/audio preview must use preload="auto"');
+  const kitSrc = fs.readFileSync(new URL('./hive-kit.html', import.meta.url), 'utf8');
+  assert.ok(kitSrc.includes('primeMedia') && kitSrc.includes("preload', 'auto'"), 'hive-kit.html must upgrade deferred media preload before first play');
 });
 

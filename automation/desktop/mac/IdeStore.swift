@@ -44,7 +44,7 @@ final class IdeStore: ObservableObject {
                           "human_required":$0.isOwnerWaitingTask])
         })
     }
-    enum RightPanelTab: String, Equatable { case subagents, files, changes, browser }
+    enum RightPanelTab: String, Equatable { case subagents, files, changes, browser, terminal }
     @Published var rightPanelOpen = false {
         didSet {
             if !rightPanelOpen && rightPanelFullscreen { rightPanelFullscreen = false }
@@ -68,8 +68,10 @@ final class IdeStore: ObservableObject {
     var workspaceRouteNavTarget = ""
     @Published var rightPanelShowFilesList = false
     @Published var rightPanelProjectFiles: [ProjectFileEntry] = []
+    @Published var rightPanelProjectArtifacts: [ProjectFileEntry] = []
     @Published var rightPanelLoadingFiles = false
     @Published var rightPanelFilesSlug = ""
+    @Published var rightPanelQuickOpen = false
     @Published var rightPanelBrowserURL = ""
     let rightPanelFileModel = FileViewerModel()
     @Published var inspectedSubagent: SubagentItem? = nil
@@ -268,7 +270,7 @@ final class IdeStore: ObservableObject {
 
     private var timer: Timer?
     private var stateFailures = 0
-    var lastFailure = ""
+    var lastFailure = ""; var lastApiFailureWasTransient = false
     var appBuild = 0
     var privacyPane = "Privacy_Accessibility"
     private(set) var loginPath: String
@@ -502,33 +504,25 @@ final class IdeStore: ObservableObject {
     }()
 
     func apiData(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 15, idempotent: Bool = false, silent: Bool = false) async -> Data? {
-        guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; return nil }
+        lastApiFailureWasTransient = false
+        guard var req = request(method, path, timeout: timeout) else { lastFailure = "This Mac isn’t set up with a Hive Server yet."; lastApiFailureWasTransient = true; return nil }
         if let body { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = safeJSONData(body) }
         var data: Data?, resp: URLResponse?
-        let delays: [UInt64] = timeout <= 10 ? [350_000_000] : [350_000_000, 1_000_000_000]
+        let delays: [UInt64] = timeout <= 10 ? [350_000_000] : [350_000_000, 1_000_000_000, 2_000_000_000]
         for attempt in 0...delays.count {
             do {
-                let pair = try await Self.apiSession.data(for: req)
-                data = pair.0; resp = pair.1
-                break
+                let pair = try await Self.apiSession.data(for: req); let status = (pair.1 as? HTTPURLResponse)?.statusCode ?? 0
+                if attempt < delays.count && (method == "GET" || idempotent) && Self.shouldRetryTransientHTTPStatus(status) { try? await Task.sleep(nanoseconds: delays[attempt]); continue }
+                data = pair.0; resp = pair.1; break
             } catch {
-                let code = (error as NSError).code
-                let canRetry = attempt < delays.count && (
-                    code == NSURLErrorCannotConnectToHost
-                    || ((method == "GET" || idempotent) && [NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost].contains(code))
-                )
-                if canRetry {
-                    try? await Task.sleep(nanoseconds: delays[attempt])
-                    continue
-                }
-                lastFailure = error.localizedDescription
-                return nil
+                let code = (error as NSError).code, tr = [NSURLErrorCannotConnectToHost, NSURLErrorTimedOut, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost].contains(code)
+                if attempt < delays.count && (code == NSURLErrorCannotConnectToHost || ((method == "GET" || idempotent) && tr)) { try? await Task.sleep(nanoseconds: delays[attempt]); continue }
+                lastApiFailureWasTransient = tr; lastFailure = error.localizedDescription; return nil
             }
         }
-        guard let data, let resp else { return nil }
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 200 { return data }
-        let obj = try? JSONSerialization.jsonObject(with: data)
+        guard let data, let resp else { lastApiFailureWasTransient = true; return nil }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0; if code == 200 { lastApiFailureWasTransient = false; return data }
+        lastApiFailureWasTransient = Self.shouldRetryTransientHTTPStatus(code) || code == 0; let obj = try? JSONSerialization.jsonObject(with: data)
         let err = (obj as? [String: Any])?["error"] as? String ?? ""
         lastFailure = err.isEmpty ? "Hive Server answered \(code)." : err
         if !err.isEmpty && !silent { flash(err) }
@@ -743,10 +737,11 @@ final class IdeStore: ObservableObject {
         let st = Self.config("status")
         stateFailures = ok ? 0 : stateFailures + 1
         if (stateFailures < 4) != serverOnline { serverOnline = stateFailures < 4 }
-        if ok && (!pendingViewState.isEmpty || !dirtyDraftKeys.isEmpty) {
+        if ok && (!pendingViewState.isEmpty || !dirtyDraftKeys.isEmpty || DurableOutboxStore.shared.hasPending) {
             Task {
                 await flushPendingViewState()
                 await flushDirtyDrafts()
+                await drainDurableOutbox()
             }
         }
         let address = (st["server"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Self.config("node")["server"] as? String ?? ""

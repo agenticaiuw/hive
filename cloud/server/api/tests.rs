@@ -982,8 +982,6 @@ fn rule_code_refs_orphans_overrides_and_intent_audit_endpoints_work_end_to_end()
     assert!(st_after["tasks"].as_array().unwrap().iter().any(|t| t["id"] == dtid && t["reviewed_at"].as_i64().unwrap_or(0) > 0));
     let (_, restored) = call("POST", &format!("/api/tasks/{dtid}/review"), &[], json!({"reviewed":false}));
     assert_eq!(restored["reviewed_at"], 0);
-    let (_, caught) = call("POST", &format!("/api/tasks/{dtid}/catchup/action"), &[], json!({"kind":"mark_caught_up"}));
-    assert_eq!(caught["snapshot"]["reviewed_at"], 0);
     std::fs::remove_dir_all(state).ok();
 }
 

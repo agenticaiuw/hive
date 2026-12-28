@@ -353,7 +353,7 @@ extension IdeStore {
     func flushAllDraftsSynchronously() {
         let k = sessionDraftKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !k.isEmpty, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { uiDrafts[k] = input; uiDraftTimestamps[k] = Int64(Date().timeIntervalSince1970 * 1000) }
-        defaults.set(uiDrafts, forKey: "hive.ui_drafts"); defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts"); defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys"); defaults.synchronize()
+        persistDraftsToDefaultsNow(); persistDraftFiles(); DurableOutboxStore.shared.persist(); defaults.synchronize()
     }
 
     nonisolated private static func spawnTool(_ path: String, _ args: [String], extraEnv: [String: String] = [:], wait: Bool = false) throws -> Int32 {
@@ -584,26 +584,38 @@ extension IdeStore {
 
     /// Explicit user-triggered restart to apply an installed/staged or on-disk update.
     func restartToApplyMacUpdate() {
+        guard !applyingUpdateRestart else { return }
         flushAllDraftsSynchronously(); applyingUpdateRestart = true
         let pending = Self.pendingUpdateBundlePath, src = FileManager.default.fileExists(atPath: pending) ? pending : (NSHomeDirectory() + "/hive/target/Hive.app")
         let pkg = NSHomeDirectory() + "/hive/automation/desktop/package.sh", logPath = NSHomeDirectory() + "/.config/hive/last-install.log"
         if FileManager.default.fileExists(atPath: src) {
             let hasPkg = FileManager.default.fileExists(atPath: pkg)
-            flash("Restarting Hive to apply update…")
+            flash(hasInFlightSends ? "Finishing pending send before restarting Hive…" : "Restarting Hive to apply update…")
             Task { [weak self] in
-                _ = await self?.api("POST", "/api/approvals/resolve-event", body: ["event": "restart_hive", "detail": "Owner clicked Restart Hive to apply installed update"], timeout: 3)
+                guard let self else { return }
+                if self.hasInFlightSends { _ = await self.waitForInFlightSends(maxWaitSeconds: 4.0) }
+                self.flushAllDraftsSynchronously()
+                _ = await self.api("POST", "/api/approvals/resolve-event", body: ["event": "restart_hive", "detail": "Owner clicked Restart Hive to apply installed update"], timeout: 3)
                 do {
                     if hasPkg { _ = try Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.4; HIVE_APPROVE_RESTART=1 /bin/sh \"$1\" mac-install \"$2\" >\"$3\" 2>&1' _ \"$1\" \"$2\" \"$3\" </dev/null >/dev/null 2>&1 &", "_", pkg, src, logPath], extraEnv: ["HIVE_APPROVE_RESTART": "1"]) }
                     else { _ = try Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c '\(Self.standaloneInstallScript(reopen: true))' _ \"$1\" >\"$2\" 2>&1 </dev/null &", "_", src, logPath]) }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { AppDelegate.quitCompletely() }
-                } catch { self?.applyingUpdateRestart = false; self?.flash("Restart failed: \(error.localizedDescription)") }
+                } catch { self.applyingUpdateRestart = false; self.flash("Restart failed: \(error.localizedDescription)") }
             }
             return
         }
         if VoiceEngine.isExecutableStaleOnDisk(), FileManager.default.fileExists(atPath: "/Applications/Hive.app") {
-            flash("Restarting Hive…"); _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.5; open /Applications/Hive.app' </dev/null >/dev/null 2>&1 &"])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { AppDelegate.quitCompletely() }
+            flash(hasInFlightSends ? "Finishing pending send before restarting Hive…" : "Restarting Hive…")
+            Task { [weak self] in
+                guard let self else { return }
+                if self.hasInFlightSends { _ = await self.waitForInFlightSends(maxWaitSeconds: 4.0) }
+                self.flushAllDraftsSynchronously()
+                _ = try? Self.spawnTool("/bin/sh", ["-c", "nohup /bin/sh -c 'sleep 0.5; open /Applications/Hive.app' </dev/null >/dev/null 2>&1 &"])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { AppDelegate.quitCompletely() }
+            }
+            return
         }
+        applyingUpdateRestart = false
     }
 
     func applyStagedUpdateOnQuitIfPending() {
@@ -621,10 +633,13 @@ extension IdeStore {
             Task { @MainActor [weak self] in guard let self else { return }; self.flushAllDraftsSynchronously(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "sleeping"], timeout: 5) }
         }
         nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in guard let self else { return }; HiveInstance.registerSafariExtension(); await self.ensureDaemonOnWake(); self.refreshMacUpdateAvailability(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "awake"], timeout: 8); self.refreshState() }
+            Task { @MainActor [weak self] in guard let self else { return }; HiveInstance.registerSafariExtension(); await self.ensureDaemonOnWake(); self.refreshMacUpdateAvailability(); _ = await self.api("POST", "/api/nodes/power", body: ["node": "mac", "state": "awake"], timeout: 8); self.refreshState(); await self.drainDurableOutbox() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.flushAllDraftsSynchronously() }
+        }
+        if DurableOutboxStore.shared.hasPending {
+            Task { @MainActor [weak self] in try? await Task.sleep(for: .milliseconds(900)); await self?.drainDurableOutbox() }
         }
     }
 

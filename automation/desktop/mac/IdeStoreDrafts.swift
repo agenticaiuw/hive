@@ -74,9 +74,7 @@ extension IdeStore {
             dirtyDraftKeys.remove(a)
         }
         if persistImmediately {
-            defaults.set(uiDrafts, forKey: "hive.ui_drafts")
-            defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-            defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+            persistDraftsToDefaultsNow()
         } else {
             scheduleDraftDefaultsPersist()
         }
@@ -141,10 +139,26 @@ extension IdeStore {
     }
     func draft(for key: String) -> String { uiDrafts[key] ?? "" }
     func files(for key: String) -> [URL] { draftFiles[key] ?? [] }
-    func persistDraftFiles() {
-        let encoded = draftFiles.mapValues { $0.map(\.path) }.filter { !$0.value.isEmpty }
-        defaults.set(encoded, forKey: "hive.ui_draft_files")
+    func mergedPersistedDrafts() -> [String: String] {
+        var out = uiDrafts
+        for (k, raw) in DurableOutboxStore.shared.stashedDrafts() where !raw.isEmpty {
+            let cur = out[k] ?? ""
+            out[k] = cur.isEmpty ? raw : (cur == raw ? raw : Composer.mergeRestoredDraft(raw, current: cur))
+        }
+        return out
     }
+    func mergedPersistedDraftFiles() -> [String: [String]] {
+        var out = draftFiles.mapValues { $0.map(\.path) }.filter { !$0.value.isEmpty }
+        for (k, urls) in DurableOutboxStore.shared.stashedFiles() {
+            var list = out[k] ?? []; for p in urls.map(\.path) where !list.contains(p) { list.insert(p, at: 0) }
+            if !list.isEmpty { out[k] = list }
+        }
+        return out
+    }
+    func persistDraftsToDefaultsNow() {
+        defaults.set(mergedPersistedDrafts(), forKey: "hive.ui_drafts"); defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts"); defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+    }
+    func persistDraftFiles() { defaults.set(mergedPersistedDraftFiles(), forKey: "hive.ui_draft_files") }
     func setDraftFiles(_ urls: [URL], forKey key: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
@@ -197,9 +211,7 @@ extension IdeStore {
                 keysToSync.append(dk)
             }
         }
-        defaults.set(uiDrafts, forKey: "hive.ui_drafts")
-        defaults.set(uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-        defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        persistDraftsToDefaultsNow()
         guard syncSelection else { return }
         for dk in keysToSync {
             Task {
@@ -220,8 +232,39 @@ extension IdeStore {
             input = Composer.mergeRestoredDraft(raw, current: input)
         } else {
             saveDraft(k, Composer.mergeRestoredDraft(raw, current: uiDrafts[k] ?? ""))
-            if k.hasPrefix("task:") { objectWillChange.send() }
+            if k.hasPrefix("task:") || k.hasPrefix("project:") { objectWillChange.send() }
         }
+        persistDraftsToDefaultsNow()
+    }
+    @discardableResult
+    func beginOptimisticSend(draftKey: String, extraDraftKeys: [String] = [], raw: String, draftFiles batch: [URL], text: String, uploadFiles: [URL], taskId: Int?, projectSlug: String, folder: String = "", forceNewSession: Bool = false, queue: Bool = false, persistOutbox: Bool = true) -> String {
+        let k = draftKey.trimmingCharacters(in: .whitespacesAndNewlines), cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var clientMsgId = UUID().uuidString
+        if persistOutbox && (!cleanText.isEmpty || !uploadFiles.isEmpty) {
+            let entry = DurableOutboxEntry(clientMsgId: clientMsgId, draftKey: k, taskId: taskId, projectSlug: projectSlug, text: text, attachmentPaths: uploadFiles.map(\.path), createdAt: Int64(Date().timeIntervalSince1970 * 1000), attempts: 0, folder: folder.isEmpty ? nil : folder, rawDraft: raw.isEmpty ? nil : raw, forceNewSession: forceNewSession ? true : nil, queue: queue ? true : nil)
+            clientMsgId = DurableOutboxStore.shared.enqueue(entry).clientMsgId
+        }
+        DurableOutboxStore.shared.markInFlight(clientMsgId, draftKey: k, raw: raw, files: batch)
+        for key in ([k] + extraDraftKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && $0 != k }) {
+            draftSaveTasks[key]?.cancel(); draftSaveTasks.removeValue(forKey: key); uiDrafts.removeValue(forKey: key)
+            if !key.hasPrefix("task:") && sessionDraftKey == key { suppressingDraftSave = true; input = ""; suppressingDraftSave = false }
+            if !batch.isEmpty, var cur = self.draftFiles[key] { cur.removeAll { batch.contains($0) }; if cur.isEmpty { self.draftFiles.removeValue(forKey: key) } else { self.draftFiles[key] = cur } }
+        }
+        if k.hasPrefix("task:") || k.hasPrefix("project:") { objectWillChange.send() }
+        return clientMsgId
+    }
+    func finishOptimisticSend(clientMsgId: String, draftKey: String, extraDraftKeys: [String] = [], raw: String, draftFiles batch: [URL], ok: Bool) {
+        let k = draftKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ok {
+            DurableOutboxStore.shared.markDelivered(clientMsgId: clientMsgId)
+            for key in ([k] + extraDraftKeys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && $0 != k }) where (uiDrafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(key) }
+            persistDraftsToDefaultsNow(); persistDraftFiles(); return
+        }
+        if applyingUpdateRestart || lastApiFailureWasTransient {
+            DurableOutboxStore.shared.endInFlight(clientMsgId, keepPersistedOutbox: true); persistDraftsToDefaultsNow(); persistDraftFiles()
+            if !applyingUpdateRestart { flash("Saved to outbox — will send automatically when Hive reconnects") }; return
+        }
+        DurableOutboxStore.shared.endInFlight(clientMsgId, keepPersistedOutbox: false); restoreFailedDraft(raw, forKey: k); restoreFailedFiles(batch, forKey: k); persistDraftsToDefaultsNow()
     }
 
     // MARK: - Optimistic Waiting / Approval Guard (#3958)
@@ -300,9 +343,7 @@ extension IdeStore {
         draftDefaultsPersistWork?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.defaults.set(self.uiDrafts, forKey: "hive.ui_drafts")
-            self.defaults.set(self.uiDraftTimestamps, forKey: "hive.ui_drafts_ts")
-            self.defaults.set(Array(self.dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+            self.persistDraftsToDefaultsNow()
         }
         draftDefaultsPersistWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
@@ -310,7 +351,10 @@ extension IdeStore {
     func saveDraft(_ key: String, _ text: String) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { return }
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(k); return }
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if DurableOutboxStore.shared.hasInFlightDraft(forKey: k) { uiDrafts.removeValue(forKey: k); return }
+            clearDraftNow(k); return
+        }
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         uiDrafts[k] = text; uiDraftTimestamps[k] = ts
         for alias in draftAliasKeys(for: k) where alias != k {
@@ -389,6 +433,7 @@ extension IdeStore {
             }
         }
         defaults.set(Array(dirtyDraftKeys), forKey: "hive.dirty_draft_keys")
+        if DurableOutboxStore.shared.hasPending { await drainDurableOutbox() }
     }
 
     nonisolated static func resolveLocalSubagent(_ sub: SubagentItem, parentAgent: String, home: String = NSHomeDirectory()) -> (kind: String, id: String, prompt: String) {

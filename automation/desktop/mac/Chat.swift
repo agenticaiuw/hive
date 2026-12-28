@@ -752,40 +752,24 @@ struct SelectableText: View {
 }
 
 struct LogInputView: View {
-    let entry: ChatEntry
-    @Binding var open: Bool
-    @State private var fullText: String?
-    @State private var failed = false
-    @State private var attempt = 0
+    let entry: ChatEntry; @Binding var open: Bool; @State private var fullText: String?; @State private var failed = false; @State private var attempt = 0
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { open.toggle() } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0))
-                    Text(entry.inputLabel ?? "Input").font(inter(13, .medium))
-                    Spacer()
+                    Text(entry.inputLabel ?? "Input").font(inter(13, .medium)); Spacer()
                     Text(open ? "Hide" : "Show").font(inter(12)).foregroundStyle(Ink.faint)
                 }.foregroundStyle(Ink.muted).frame(minHeight: 28).contentShape(Rectangle())
             }.buttonStyle(HandPlain()).accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
-                Text("The task, rules and context Hive gave the agent.")
-                    .font(inter(12)).foregroundStyle(Ink.muted)
+                Text("The task, rules and context Hive gave the agent.").font(inter(12)).foregroundStyle(Ink.muted)
                 ScrollView {
-                    Text(verbatim: fullText ?? entry.text).font(mono(12)).foregroundStyle(Ink.text)
-                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    Text(verbatim: fullText ?? entry.text).font(mono(12)).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 }.frame(maxHeight: 300).fixedSize(horizontal: false, vertical: true).background(Ink.card, in: RoundedRectangle(cornerRadius: 10))
                 if let path = entry.fullInputPath, fullText == nil {
-                    if failed {
-                        Button("Retry loading full input") { failed = false; attempt += 1 }.buttonStyle(Pill())
-                    } else {
-                        Text("Loading full input…").font(inter(12)).foregroundStyle(Ink.faint)
-                            .task(id: attempt) {
-                                let result = await IdeStore.shared.api("GET", path, timeout: 30) as? [String: Any]
-                                guard !Task.isCancelled else { return }
-                                fullText = result?["text"] as? String
-                                failed = fullText == nil
-                            }
-                    }
+                    if failed { Button("Retry loading full input") { failed = false; attempt += 1 }.buttonStyle(Pill()) }
+                    else { Text("Loading full input…").font(inter(12)).foregroundStyle(Ink.faint).task(id: attempt) { let res = await IdeStore.shared.api("GET", path, timeout: 30) as? [String: Any]; guard !Task.isCancelled else { return }; fullText = res?["text"] as? String; failed = fullText == nil } }
                 }
             }
         }
@@ -990,12 +974,7 @@ struct MessageView: View, Equatable {
         } else if e.inputLabel != nil {
             LogInputView(entry: e, open: $inputOpen)
         } else if e.who == "thinking" {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Thinking").font(inter(11.5, .semibold)).foregroundStyle(Ink.faint)
-                Text(e.text).font(inter(13).italic()).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled)
-            }.padding(.leading, 10).overlay(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 1).fill(Ink.line).frame(width: 2)
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            ThinkingGroupView(entries: [e], durationMs: 0, open: $inputOpen)
         } else if e.who == "image" {
             AttachmentPreview(path: e.text).frame(maxWidth: .infinity, alignment: .leading)
         } else if e.who.hasPrefix("owner") {
@@ -1132,47 +1111,40 @@ struct InfluenceDisclosureView: View {
 
 // A run of tool calls reads as one quiet line that opens on a click to reveal args & outputs.
 struct StepsView: View {
-    let steps: [ChatEntry]
-    @Binding var open: Bool
-    @State private var openSteps: Set<Int> = []
+    let steps: [ChatEntry]; var projectSlug: String? = nil; var baseDir: String? = nil
+    @Binding var open: Bool; @State private var openSteps: Set<Int> = []
     private func icon(for kind: String) -> String {
-        switch kind {
-        case "edit": return "pencil"
-        case "read": return "doc.text"
-        case "cmd": return "terminal"
-        case "agent": return "arrow.turn.up.right"
-        case "subagent": return "person.2"
-        case "task": return "checklist"
-        case "browser": return "globe"
-        default: return "wrench"
-        }
+        ["edit": "pencil", "read": "doc.text", "cmd": "terminal", "agent": "arrow.turn.up.right", "subagent": "person.2", "task": "checklist", "browser": "globe"][kind] ?? "wrench"
+    }
+    private func openFile(_ p: String) {
+        if IdeStore.shared.openFileTab(path: p, projectSlug: projectSlug, baseDir: baseDir) == nil { IdeStore.shared.openHiveTarget(p, projectSlug: projectSlug, baseDir: baseDir) }
     }
     private func displayOutput(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines), low = t.lowercased()
-        if t.isEmpty || IdeStore.isRawJSONPayload(t) || low.hasPrefix("<!doctype html") || low.hasPrefix("<html") { return "" }
-        return IdeStore.stripTrailingEndTurn(t)
+        return (t.isEmpty || IdeStore.isRawJSONPayload(t) || low.hasPrefix("<!doctype html") || low.hasPrefix("<html")) ? "" : IdeStore.stripTrailingEndTurn(t)
     }
-    private func hasBody(_ s: ChatEntry) -> Bool {
-        !s.stepInput.isEmpty || !displayOutput(s.stepOutput).isEmpty || (!s.detail.isEmpty && !IdeStore.isRawJSONPayload(s.detail))
+    private func hasBody(_ s: ChatEntry) -> Bool { !s.stepInput.isEmpty || !displayOutput(s.stepOutput).isEmpty || (!s.detail.isEmpty && !IdeStore.isRawJSONPayload(s.detail)) }
+    @ViewBuilder private func terminalText(_ raw: String, fallbackColor: Color = Ink.muted) -> some View {
+        Text(TraceCraftHelpers.renderAnsiTerminalOutput(raw, projectSlug: projectSlug, baseDir: baseDir))
+            .font(mono(11.5)).foregroundStyle(fallbackColor).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.openURL, OpenURLAction { url in IdeStore.shared.openHiveTarget(url.absoluteString, projectSlug: projectSlug, baseDir: baseDir); return .handled })
     }
-    @ViewBuilder private func stepHeader(_ step: ChatEntry, expandable: Bool, expanded: Bool) -> some View {
+    @ViewBuilder private func stepRow(_ step: ChatEntry, expandable: Bool, expanded: Bool, toggle: @escaping () -> Void) -> some View {
+        let fp = TraceCraftHelpers.stepFilePath(for: step)
         HStack(spacing: 6) {
             if expandable {
-                Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
-                    .rotationEffect(.degrees(expanded ? 90 : 0)).foregroundStyle(Ink.faint)
+                Button(action: toggle) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(expanded ? 90 : 0)).foregroundStyle(Ink.faint).frame(width: 14, height: 18).contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor()
             }
-            Image(systemName: icon(for: step.stepKind)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Ink.muted)
-            Text(step.text).font(step.stepKind == "cmd" ? mono(11.5) : inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1)
-            if step.stepAdded > 0 {
-                Text("+\(step.stepAdded)").font(mono(11)).foregroundStyle(Ink.good)
+            if let fp {
+                Button { openFile(fp) } label: { HStack(spacing: 5) { FileTypeIcon(path: fp, size: 12); Text(step.text).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1) }.contentShape(Rectangle()) }.buttonStyle(HandPlain()).handCursor().help("Open \(fp)")
+            } else {
+                Button { if expandable { toggle() } } label: {
+                    HStack(spacing: 6) { Image(systemName: icon(for: step.stepKind)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(Ink.muted); Text(step.text).font(step.stepKind == "cmd" ? mono(11.5) : inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1) }.contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).disabled(!expandable)
             }
-            if step.stepRemoved > 0 {
-                Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert)
-            }
-            if !step.stepBadge.isEmpty {
-                let err = step.stepBadge == "failed" || step.stepBadge == "error"
-                Tag(text: step.stepBadge, color: err ? Ink.alert : Ink.honey, fill: err ? Ink.alertBg : Ink.honeyBg).fixedSize()
-            }
+            if step.stepAdded > 0 { Text("+\(step.stepAdded)").font(mono(11)).foregroundStyle(Ink.good) }
+            if step.stepRemoved > 0 { Text("-\(step.stepRemoved)").font(mono(11)).foregroundStyle(Ink.alert) }
+            if !step.stepBadge.isEmpty { let err = step.stepBadge == "failed" || step.stepBadge == "error"; Tag(text: step.stepBadge, color: err ? Ink.alert : Ink.honey, fill: err ? Ink.alertBg : Ink.honeyBg).fixedSize() }
             Spacer(minLength: 0)
         }
     }
@@ -1180,65 +1152,35 @@ struct StepsView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !step.stepInput.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(step.stepKind == "agent" ? "Sent input" : (step.stepKind == "subagent" ? "Brief" : (step.stepKind == "task" ? "Tasks" : "Input")))
-                        .font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
-                    Text(step.stepInput).font(step.stepKind == "agent" || step.stepKind == "subagent" || step.stepKind == "task" ? inter(12) : mono(11.5))
-                        .foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(step.stepKind == "agent" ? "Sent input" : (step.stepKind == "subagent" ? "Brief" : (step.stepKind == "task" ? "Tasks" : "Input"))).font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
+                    if step.stepKind == "edit" || step.stepKind == "read" {
+                        let paths = step.stepInput.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                        ForEach(Array(paths.enumerated()), id: \.offset) { _, p in Button { openFile(p) } label: { Text(p).font(mono(11.5)).foregroundStyle(Ink.link).underline().lineLimit(1).truncationMode(.middle) }.buttonStyle(HandPlain()).handCursor().help("Open \(p)") }
+                    } else {
+                        Text(step.stepInput).font(["agent", "subagent", "task"].contains(step.stepKind) ? inter(12) : mono(11.5)).foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
             let cleanOut = displayOutput(step.stepOutput)
-            if !cleanOut.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Output").font(inter(10.5, .semibold)).foregroundStyle(Ink.faint)
-                    Text(cleanOut).font(mono(11.5)).foregroundStyle(Ink.muted)
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            if step.stepInput.isEmpty && cleanOut.isEmpty && !step.detail.isEmpty && !IdeStore.isRawJSONPayload(step.detail) {
-                Text(step.detail).font(mono(11.5)).foregroundStyle(Ink.faint)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .padding(.leading, 12).padding(.vertical, 3)
-        .overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
+            if !cleanOut.isEmpty { VStack(alignment: .leading, spacing: 3) { Text("Output").font(inter(10.5, .semibold)).foregroundStyle(Ink.faint); terminalText(cleanOut) } }
+            if step.stepInput.isEmpty && cleanOut.isEmpty && !step.detail.isEmpty && !IdeStore.isRawJSONPayload(step.detail) { terminalText(step.detail, fallbackColor: Ink.faint) }
+        }.padding(.leading, 12).padding(.vertical, 3).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
     }
     var body: some View {
         let single = steps.count == 1
-        let canOpen = !single || hasBody(steps[0])
         VStack(alignment: .leading, spacing: 6) {
-            if canOpen {
+            if single { stepRow(steps[0], expandable: hasBody(steps[0]), expanded: open) { open.toggle() } }
+            else {
                 Button { open.toggle() } label: {
-                    if single {
-                        stepHeader(steps[0], expandable: true, expanded: open).contentShape(Rectangle())
-                    } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
-                            Text("\(steps.count) steps").font(inter(12.5, .medium))
-                            Spacer(minLength: 0)
-                        }.foregroundStyle(Ink.faint).contentShape(Rectangle())
-                    }
+                    HStack(spacing: 6) { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0)); Text(TraceCraftHelpers.summarizeStepGroup(steps)).font(inter(12.5, .medium)); Spacer(minLength: 0) }.foregroundStyle(Ink.faint).contentShape(Rectangle())
                 }.buttonStyle(HandPlain()).handCursor()
-            } else {
-                stepHeader(steps[0], expandable: false, expanded: false)
             }
             if open {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
                         VStack(alignment: .leading, spacing: 4) {
-                            if !single {
-                                if hasBody(step) {
-                                    Button {
-                                        if openSteps.contains(index) { openSteps.remove(index) } else { openSteps.insert(index) }
-                                    } label: {
-                                        stepHeader(step, expandable: true, expanded: openSteps.contains(index)).contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor()
-                                } else {
-                                    stepHeader(step, expandable: false, expanded: false)
-                                }
-                            }
-                            if hasBody(step) && (single || openSteps.contains(index)) {
-                                stepBody(step)
-                            }
+                            if !single { stepRow(step, expandable: hasBody(step), expanded: openSteps.contains(index)) { if openSteps.contains(index) { openSteps.remove(index) } else { openSteps.insert(index) } } }
+                            if hasBody(step) && (single || openSteps.contains(index)) { stepBody(step) }
                         }
                     }
                 }.padding(.leading, 8)
@@ -1309,8 +1251,9 @@ struct ChatView: View {
     @State private var visibleCount = 35
 
     enum Row: Identifiable, Equatable {
-        case message(ChatEntry), steps(Int, [ChatEntry])
-        var id: Int { switch self { case .message(let e): return e.id; case .steps(let id, _): return id } }
+        case message(ChatEntry), steps(Int, [ChatEntry]), thinking(Int, [ChatEntry], Int64)
+        var id: Int { switch self { case .message(let e): return e.id; case .steps(let id, _): return id; case .thinking(let id, _, _): return id } }
+        var firstAt: Int64 { switch self { case .message(let e): return e.at; case .steps(_, let l): return l.first?.at ?? 0; case .thinking(_, let l, _): return l.first?.at ?? 0 } }
     }
     private var hasChecklistTasks: Bool {
         guard let gk = s.task?.groupKey else { return false }
@@ -1338,6 +1281,13 @@ struct ChatView: View {
                 if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) } else { out.append(.steps(e.id, [e])) }
                 continue
             }
+            if raw.who == "thinking" {
+                let cleaned = IdeStore.stripTrailingEndTurn(raw.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.isEmpty || IdeStore.isRawJSONPayload(cleaned) { continue }
+                var e = raw; e.text = cleaned
+                if case .thinking(let id, let list, _)? = out.last { out[out.count - 1] = .thinking(id, list + [e], 0) } else { out.append(.thinking(e.id, [e], 0)) }
+                continue
+            }
             var entry = raw
             if !entry.who.hasPrefix("owner") && entry.who != "influence" && entry.who != "image" && entry.inputLabel == nil {
                 let cleaned = IdeStore.stripTrailingEndTurn(entry.text)
@@ -1348,6 +1298,11 @@ struct ChatView: View {
             if ["hive", "system"].contains(entry.who) && !norm.isEmpty && !seenBanners.insert("\(entry.who)|\(norm)").inserted { continue }
             if !norm.isEmpty && norm == lastMsg && !entry.who.hasPrefix("owner") && entry.inputLabel == nil { continue }
             lastMsg = norm; out.append(.message(entry))
+        }
+        for i in out.indices {
+            if case .thinking(let id, let list, _) = out[i] {
+                out[i] = .thinking(id, list, TraceCraftHelpers.thoughtDurationMs(for: list, nextAt: i + 1 < out.count ? out[i + 1].firstAt : nil))
+            }
         }
         return out
     }
@@ -1367,8 +1322,8 @@ struct ChatView: View {
 
     private func focusTarget(in list: [Row], lid: Int) -> Int? {
         guard lid > 0 else { return nil }
-        let hit = list.first { switch $0 { case .message(let e): return e.id == lid; case .steps(_, let st): return st.contains { $0.id == lid } } }
-        return (hit ?? list.first { switch $0 { case .message(let e): return e.id >= lid; case .steps(_, let st): return st.contains { $0.id >= lid } } })?.id
+        let hit = list.first { switch $0 { case .message(let e): return e.id == lid; case .steps(_, let l), .thinking(_, let l, _): return l.contains { $0.id == lid } } }
+        return (hit ?? list.first { switch $0 { case .message(let e): return e.id >= lid; case .steps(_, let l), .thinking(_, let l, _): return l.contains { $0.id >= lid } } })?.id
     }
 
     var body: some View {
@@ -1410,21 +1365,18 @@ struct ChatView: View {
                         Spacer()
                     }.padding(.bottom, 4)
                 }
+                let pSlug = s.task.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { $0.isEmpty ? nil : $0 }
+                let pDir = pSlug.flatMap { s.resolvedProjectBaseDir(slug: $0) }
                 ForEach(shown) { row in
                     let isFocused = focusedId == row.id
                     Group { switch row {
                     case .message(let e):
-                        if e.inputLabel != nil {
-                            LogInputView(entry: e, open: Binding(get: { opened.contains(e.id) }, set: { isOpen in
-                                if isOpen { opened.insert(e.id); following = false } else { opened.remove(e.id) }
-                            }))
-                        } else {
-                            let pSlug = s.task.map { CalmRailModel.canonicalProjectSlug($0.project, projects: s.projects) }.flatMap { $0.isEmpty ? nil : $0 }
-                            let pDir = pSlug.flatMap { s.resolvedProjectBaseDir(slug: $0) }
-                            MessageView(e: e, source: s.sourceLabel(e.task), projectSlug: pSlug, baseDir: pDir, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
-                        }
+                        if e.inputLabel != nil { LogInputView(entry: e, open: Binding(get: { opened.contains(e.id) }, set: { if $0 { opened.insert(e.id); following = false } else { opened.remove(e.id) } })) }
+                        else { MessageView(e: e, source: s.sourceLabel(e.task), projectSlug: pSlug, baseDir: pDir, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable() }
                     case .steps(let id, let steps):
-                        StepsView(steps: steps, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                        StepsView(steps: steps, projectSlug: pSlug, baseDir: pDir, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                    case .thinking(let id, let entries, let dur):
+                        ThinkingGroupView(entries: entries, durationMs: dur, live: s.waiting && row.id == shown.last?.id, open: Binding(get: { opened.contains(id) || isFocused }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                     } }
                     .padding(isFocused ? 8 : 0)
                     .background(isFocused ? Ink.honeyBg : Color.clear, in: RoundedRectangle(cornerRadius: 12))

@@ -401,6 +401,14 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
     // HEAD with wrong file_pass is still rejected with 401
     assert_eq!(handle(&hive, req("HEAD", &format!("/api/files/badkey/{fid}"), &[], &[], &[], "127.0.0.1")).status, 401);
 
+    // /api/files/:id?key=:token must serve 206 Partial Content directly (no 302 redirect breaking Range probes or stripping Authorization)
+    let r_key_range = handle(&hive, req("GET", &format!("/api/files/{fid}"), &[("key", &token)], &[("range", "bytes=0-3")], &[], "127.0.0.1"));
+    assert_eq!((r_key_range.status, r_key_range.body.as_slice()), (206, b"0123".as_slice()));
+    assert!(r_key_range.headers.contains(&("Content-Range".into(), "bytes 0-3/16".into())));
+    assert!(r_key_range.headers.contains(&("Accept-Ranges".into(), "bytes".into())));
+    let r_key_auth_range = handle(&hive, req("GET", &format!("/api/files/{fid}"), &[("key", &token)], &[("authorization", &auth), ("range", "bytes=4-7")], &[], "127.0.0.1"));
+    assert_eq!((r_key_auth_range.status, r_key_auth_range.body.as_slice()), (206, b"4567".as_slice()));
+
     // /api/tasks/:id/outcome/view CSP includes 'self' for img-src, media-src, frame-src, font-src
     let tid = hive.add_task(0, &json!({"title":"Video outcome"}));
     hive.db.run(
@@ -821,5 +829,58 @@ fn state_cache_serves_hits_past_3s_precompressed_gzip_etag_304_and_invalidates_o
     state::shift_state_cache_timestamp_for_test(&hive, 31_000);
     let r_exp = handle(&hive, req("GET", "/api/state", &[("view", "dashboard")], &[("authorization", &auth)], &[], "127.0.0.1"));
     assert_eq!((r_exp.status, title_of(&serde_json::from_slice(&r_exp.body).unwrap()).as_str()), (200, "After 30s cap"));
+    std::fs::remove_dir_all(state_dir).ok();
+}
+
+#[test]
+fn prompt_timeline_backfills_aliases_prevents_id_collisions_and_parses_agy_thinking_and_files() {
+    let (hive, state_dir) = test_hive("timeline-4564", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |path: &str, q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200, "GET {path} failed: {}", String::from_utf8_lossy(&r.body));
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let ts = now();
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('demo-app','DemoApp','/Users/you/DemoApp','mac',?)", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,thread,model,effort,at,updated) values(0,'agy','worker','DemoLead','working','conv-da-1','gemini-4-neon','high',?,?)", args!(ts, ts));
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Ship DemoApp feed filter',?,'done')", args!(ts - 10_000, json!({"project":"DemoApp"}).to_string()));
+    let ck_id = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'demoapp','Build feed filter','Ship DemoApp feed filter','working',?,'checklist',?,?)", args!(rid, aid, ts - 9_500, ts - 1_000));
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'codex','subagent','Feed Sub','working','gpt-6.2-sol','medium',?,?)", args!(ts - 8_000, ts));
+    let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'vm','','Implement filter',?,'direct')", args!(ts - 8_000, json!({"parent_task_id":ck_id,"target_tasks":[ck_id]}).to_string()));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,progress,at,updated) values(?,'demo-app','Feed Sub','Implement filter','working',?,'direct','Editing feed.ts',?,?)", args!(sub_req, sub_aid, ts - 8_000, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'files',?)", args!(ts - 7_000, aid, ck_id, rid, json!({"path":"src/feed.ts","kind":"edit","added":18,"removed":4}).to_string()));
+    let log_prompt_id = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Also add unit tests for filter')", args!(ts - 2_000, aid, ck_id));
+    let brain_logs = state_dir.join(".gemini/antigravity-cli/brain/conv-da-1/.system_generated/logs");
+    std::fs::create_dir_all(&brain_logs).unwrap();
+    std::fs::write(brain_logs.join("transcript_full.jsonl"), format!("{}\n{}\n",
+        json!({"type":"USER_INPUT","at":ts - 9_900,"content":"<USER_REQUEST>Ship DemoApp feed filter</USER_REQUEST>"}),
+        json!({"type":"PLANNER_RESPONSE","at":ts - 6_900,"thinking":"Checking filter edge cases before editing src/feed.ts"})
+    )).unwrap();
+
+    // Alias-tolerant project timeline returns both req & log prompts with typed IDs and 1:1 subagent link.
+    let tl = get("/api/projects/demo-app/timeline", &[]);
+    let prompts = tl["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 2, "got prompts: {prompts:?}");
+    assert_eq!(s(&prompts[0]["id"]), format!("req:{rid}"));
+    assert_eq!(s(&prompts[1]["id"]), format!("log:{log_prompt_id}"));
+    assert_eq!(prompts[0]["tasks"][0]["id"].as_i64(), Some(ck_id));
+    assert_eq!(s(&prompts[0]["tasks"][0]["active_subagent_id"]), sub_tid.to_string());
+    assert!(prompts[0]["trace_summary"]["thinking_duration_ms"].as_i64().unwrap_or(0) >= 3_000);
+
+    // Per-prompt trace resolves cleanly by typed ID with zero query params, unpacking `files` + Antigravity thinking + subagent model.
+    let tr = get(&format!("/api/prompts/req:{rid}/trace"), &[]);
+    assert_eq!(s(&tr["prompt_id"]), format!("req:{rid}"));
+    assert!(tr["thinking"].as_array().unwrap().iter().any(|t| s(&t["text"]).contains("Checking filter edge cases") && t["duration_ms"].as_i64().unwrap_or(0) >= 3_000));
+    assert!(tr["steps"].as_array().unwrap().iter().any(|st| s(&st["who"]) == "files" && s(&st["path"]) == "src/feed.ts" && st["added"].as_i64() == Some(18)));
+    assert!(tr["subagents"].as_array().unwrap().iter().any(|su| su["task_id"].as_i64() == Some(sub_tid) && s(&su["model"]) == "gpt-6.2-sol"));
+
+    // Historical fallback: project with only a root task (zero requests/owner logs) is NEVER empty.
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('legacy-hive','Hive','/opt/hive','vm',?)", args!(ts));
+    let legacy_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,at,updated) values(0,'/opt/hive','Shipped v1','Imported session','done','Shipped',?,?)", args!(ts - 5_000, ts - 4_000));
+    let leg_tl = get("/api/projects/legacy-hive/timeline", &[]);
+    assert_eq!(leg_tl["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(s(&leg_tl["prompts"][0]["id"]), format!("task:{legacy_t}"));
     std::fs::remove_dir_all(state_dir).ok();
 }

@@ -288,6 +288,7 @@ impl Hive {
             let log_aid = aids.first().copied().unwrap_or(0);
             self.log(log_aid, task_id, 0, "hive", "Paused by owner.");
         }
+        self.demote_assigned_target_tasks(task_id, ts);
         self.bump();
         Ok(())
     }
@@ -373,6 +374,7 @@ impl Hive {
                 "Resume where you left off.".to_string()
             };
             self.message_task(task_id, 0, &prompt, "owner")?;
+            self.activate_assigned_target_tasks(task_id, ts);
             return Ok(json!({"ok": true, "status": "working", "provider": cur_p, "model": cur_m, "effort": cur_e, "switched": switched}));
         }
 
@@ -407,13 +409,47 @@ impl Hive {
         else { self.db.run("update agents set status=?, updated=? where id=?", args!(fallback_status, now(), agent)); }
     }
 
-    pub(crate) fn has_active_checklist_subagent(&self, task_id: i64, ts: i64) -> bool {
-        if task_id <= 0 { return false; }
-        if self.has_active_task_subagent(task_id, ts) { return true; }
-        self.db.all("select coalesce(r.context,'') as ctx from tasks t join requests r on r.id=t.request_id where t.id!=?1 and t.status in ('open','working') and coalesce(t.mode,'worker')!='checklist' and (cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1 or instr(coalesce(r.context,''), '\"target_tasks\"')>0)", args!(task_id)).into_iter().any(|row| {
-            let ctx: Value = serde_json::from_str(&s(&row["ctx"])).unwrap_or(Value::Null);
-            ctx["parent_task_id"].as_i64() == Some(task_id) || Self::parse_depends_on(&ctx["target_tasks"]).contains(&task_id)
+    pub(crate) fn is_pure_lead_agent(&self, aid: i64) -> bool {
+        aid > 0 && self.db.get("select coalesce(role,'') as role, coalesce(kind,'') as kind from agents where id=?", args!(aid)).is_some_and(|a| {
+            let r = s(&a["role"]);
+            r.eq_ignore_ascii_case("lead") || r.eq_ignore_ascii_case("project_lead")
+                || (!matches!(r.as_str(), "external" | "subagent") && s(&a["kind"]) != "claude" && self.db.get("select 1 from projects where lead_agent_id=? limit 1", args!(aid)).is_some())
         })
+    }
+    pub(crate) fn checklist_working_cap(&self, aid: i64) -> usize {
+        if aid <= 0 { return 0; }
+        let subs = self.active_subagents_for_agent(aid).max(0) as usize;
+        if subs > 0 { subs } else if self.is_pure_lead_agent(aid) { 0 } else { usize::from(self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")) }
+    }
+    pub(crate) fn live_subagent_for_target_task(&self, target_tid: i64, exclude_sub_tid: i64, match_parent: bool) -> Option<Value> {
+        if target_tid <= 0 { return None; }
+        self.db.all("select t.id, t.title, t.status, coalesce(t.agent_id,0) as agent_id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce(r.context,'') as ctx from tasks t left join agents a on a.id=t.agent_id join requests r on r.id=t.request_id where t.id!=?1 and t.id!=?2 and t.status in ('open','working') and coalesce(t.mode,'worker')!='checklist' and (coalesce(t.agent_id,0)=0 or coalesce(a.status,'')='working') and (cast(coalesce(json_extract(r.context,'$.backing_task_id'),0) as integer)=?1 or instr(coalesce(r.context,''), '\"target_tasks\"')>0 or (?3=1 and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)=?1)) order by case t.status when 'working' then 0 else 1 end, t.id desc", args!(target_tid, exclude_sub_tid, i64::from(match_parent)))
+            .into_iter().find(|row| (s(&row["status"]) != "open" || self.unresolved_deps(&self.task_deps(row)).is_empty()) && {
+                let ctx: Value = serde_json::from_str(&s(&row["ctx"])).unwrap_or(Value::Null);
+                ctx["backing_task_id"].as_i64() == Some(target_tid) || Self::parse_depends_on(&ctx["target_tasks"]).contains(&target_tid) || (match_parent && ctx["parent_task_id"].as_i64() == Some(target_tid))
+            })
+    }
+    pub(crate) fn has_other_active_checklist_subagent(&self, task_id: i64, exclude_sub_tid: i64, ts: i64) -> bool {
+        task_id > 0 && (self.has_active_task_subagent(task_id, ts) || self.live_subagent_for_target_task(task_id, exclude_sub_tid, true).is_some())
+    }
+    pub(crate) fn has_active_checklist_subagent(&self, task_id: i64, ts: i64) -> bool { self.has_other_active_checklist_subagent(task_id, 0, ts) }
+    pub(crate) fn activate_assigned_target_tasks(&self, subagent_tid: i64, ts: i64) {
+        for ttid in self.assigned_target_tasks(subagent_tid) { self.db.run("update tasks set status='working', started_at=case when coalesce(started_at,0)=0 then ?1 else started_at end, updated=?1 where id=?2 and status not in ('done','dropped')", args!(ts, ttid)); }
+    }
+    pub(crate) fn demote_assigned_target_tasks(&self, subagent_tid: i64, ts: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        for ttid in self.assigned_target_tasks(subagent_tid) {
+            let Some(tr) = self.db.get("select status, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(ttid)) else { continue };
+            let tst = s(&tr["status"]);
+            if matches!(tst.as_str(), "done" | "dropped") { continue; }
+            let deps_clear = self.unresolved_deps(&self.task_deps(&tr)).is_empty();
+            if !self.has_other_active_checklist_subagent(ttid, subagent_tid, ts) {
+                if tst == "working" { self.db.run("update tasks set status=?, updated=? where id=? and status='working'", args!(if deps_clear { "open" } else { "waiting_on" }, ts, ttid)); }
+                else if tst == "waiting_on" && deps_clear { self.db.run("update tasks set status='open', progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=? and status='waiting_on'", args!(ts, ttid)); }
+            }
+            out.push(ttid);
+        }
+        out
     }
 
     pub(super) fn wake_idle_lead_checklists(self: &Arc<Self>, wake_ts: i64, bp_defer: bool, woken_agents: &mut HashSet<i64>) {
@@ -440,7 +476,9 @@ impl Hive {
             .map(|r| s(&r["ctx"]))
         else { return Vec::new(); };
         let ctx: Value = serde_json::from_str(&raw_ctx).unwrap_or(Value::Null);
-        Self::parse_depends_on(&ctx["target_tasks"])
+        let mut out = Self::parse_depends_on(&ctx["target_tasks"]);
+        if let Some(bt) = ctx["backing_task_id"].as_i64().filter(|&n| n > 0 && !out.contains(&n)) { out.push(bt); }
+        out
     }
 
     pub(crate) fn is_assigned_target_task(&self, subagent_task_id: i64, target_task_id: i64) -> bool {
@@ -535,6 +573,7 @@ impl Hive {
                 self.db.run("update tasks set status='queued', needs_is_error=?, needs_kind='', resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
                     args!(err_flag, resume_at, why, format!("Auto-resuming in {mins}m — switch provider/model anytime to retry immediately"), format!("[queued] Auto-retrying in {mins}m"), now(), task));
                 self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                self.demote_assigned_target_tasks(task, now());
                 let mode_lbl = if is_goal { "Goal mode" } else { "Subagent auto-recovery" };
                 self.log(agent, task, 0, "hive", &format!("Provider error ({why}). {mode_lbl} retrying in {mins}m (attempt {n}/{max_n})."));
                 self.schedule_quota_resume(task, wait_secs);
@@ -561,6 +600,7 @@ impl Hive {
     }
 
     pub(super) fn notify_parent_subagent_paused(self: &Arc<Self>, task: i64, kind: &str, why: &str, need: &str) {
+        self.demote_assigned_target_tasks(task, now());
         let Some(row) = self.db.get(
             "select t.title, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer), 0) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?",
             args!(task),
@@ -680,16 +720,16 @@ impl Hive {
             }
             self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{task}")));
             self.unblock_dependents(task);
-            let mut open_targets = Vec::new();
             for ttid in self.assigned_target_tasks(task) {
                 let Some(tr) = self.db.get("select status, coalesce(completed_at,0) as completed_at, trim(coalesce(outcome,'')) as outcome, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(ttid)) else { continue };
                 let tst = s(&tr["status"]);
-                if tst == "done" { self.unblock_dependents(ttid); } else if tst != "dropped" {
-                    let deps_clear = self.unresolved_deps(&self.task_deps(&tr)).is_empty();
-                    if tr["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&tr["outcome"]).is_empty() && deps_clear { self.db.run("update tasks set status='done', needs_kind='', why=null, need=null where id=?", args!(ttid)); self.unblock_dependents(ttid); }
-                    else { if tst == "working" && !self.has_active_checklist_subagent(ttid, ts) { self.db.run("update tasks set status='open', updated=? where id=? and status='working'", args!(ts, ttid)); } else if tst == "waiting_on" && deps_clear { self.db.run("update tasks set status='open', progress=case when lower(coalesce(progress,'')) like 'waiting%' then '' else progress end, updated=? where id=? and status='waiting_on'", args!(ts, ttid)); } open_targets.push(format!("#{ttid}")); }
+                if tst == "done" { self.unblock_dependents(ttid); }
+                else if tst != "dropped" && tr["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&tr["outcome"]).is_empty() && self.unresolved_deps(&self.task_deps(&tr)).is_empty() {
+                    self.db.run("update tasks set status='done', needs_kind='', why=null, need=null where id=?", args!(ttid));
+                    self.unblock_dependents(ttid);
                 }
             }
+            let open_targets: Vec<String> = self.demote_assigned_target_tasks(task, ts).into_iter().map(|id| format!("#{id}")).collect();
             if let Some(pid) = self.db.get("select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from requests r where r.id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0 && p != task) {
                 let handoff_out = if delivered_in_checklist && !out.trim().is_empty() { out.as_str() } else { eff_out.as_str() };
                 self.promote_queued_subagents(pid);
@@ -700,6 +740,15 @@ impl Hive {
             if !reply_txt.trim().is_empty() {
                 let prev = self.db.get("select text from log where task_id=? and who='agent' order by id desc limit 1", args!(task)).map(|r| s(&r["text"])).unwrap_or_default();
                 if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
+            }
+            if is_session_anchor && !is_repeating && s(&info["status"]) == "done" && info["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&info["outcome"]).trim().is_empty() && !self.is_subagent_task(agent, task) {
+                ops::expire_takeover_approvals(self, agent);
+                self.advance_or_set_agent_status(agent, "idle");
+                self.close_agent_tabs(task, "finish_done_anchor");
+                self.monitors.lock().unwrap().remove(&task); self.nudges.lock().unwrap().remove(&agent);
+                self.rechecked.lock().unwrap().remove(&agent); self.evidence.lock().unwrap().remove(&agent);
+                self.bump(); let _ = self.drain_queued_messages(agent, task);
+                return true;
             }
             let unresolved = self.unresolved_deps(&self.task_deps(&info));
             if !unresolved.is_empty() {
@@ -712,6 +761,7 @@ impl Hive {
                 ops::resolve_open_clarifications(self, task, agent, "waiting_on");
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
+                self.demote_assigned_target_tasks(task, now());
                 self.close_agent_tabs(task, "waiting_on");
                 self.log(agent, task, 0, "progress", &prog);
                 self.log(0, task, 0, "worker", &format!("Task #{task} ({}) waiting on {wait_lbl}", short(&title, 100)));

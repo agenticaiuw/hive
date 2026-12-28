@@ -94,6 +94,34 @@ proptest! {
     }
 
     #[test]
+    fn prop_subagent_parity_invariant(ops_seq in prop::collection::vec(0u8..5, 4..18)) {
+        let (hive, ts, tok) = (mem_hive(), db::now(), "inv-parity-tok");
+        hive.db.run("insert into tokens(hash, node, at) values(?,?,?)", &[json!(api::hash(tok)), json!("test"), json!(ts)]);
+        let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','Lead tasks','{}','direct','')", &[json!(ts)]);
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", &[json!(ts), json!(ts)]);
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'inv-proj','Root','q','[\"vm\"]','normal','working',?,'direct',?,?)", &[json!(rid), json!(aid), json!(ts), json!(ts)]);
+        hive.db.run("update agents set task_id=? where id=?", &[json!(root), json!(aid)]);
+        hive.db.run("insert into projects(slug,title,lead_agent_id,updated) values('inv-proj','Inv Proj',?,?)", &[json!(aid), json!(ts)]);
+        let cks: Vec<i64> = (0..3).map(|i| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'inv-proj',?,'q','[\"vm\"]','normal','open',?,'checklist',?,?)", &[json!(rid), json!(format!("CK{i}")), json!(aid), json!(ts), json!(ts)])).collect();
+        let mut subs: Vec<i64> = Vec::new();
+        for (step, op) in ops_seq.into_iter().enumerate() {
+            let ck = cks[step % cks.len()];
+            match op {
+                0 => { let _ = db::catchup_view::start_tasks_batch(&hive, &json!({"task": ck})); }
+                1 => { let (ok, txt, _) = hive.run_tool("spawn_subagent", &json!({"title": format!("S{step}"), "prompt": "Work", "provider": "codex", "model": "gpt-6.1-sol", "effort": "low", "target_tasks": [ck]}), aid, root); if ok { if let Some(id) = serde_json::from_str::<Value>(&txt).ok().and_then(|v| v["task_id"].as_i64()) { subs.push(id); } } }
+                2 => { if let Some(sid) = subs.pop() { let _ = hive.pause_task(sid); } }
+                3 => { if let Some(sid) = subs.pop() { let _ = hive.end_task(sid, &json!({"done": false, "is_error": true, "why": "Err", "need": "Fix"})); } }
+                _ => { hive.db.run("update tasks set status='working', updated=? where id=?", &[json!(db::now()), json!(ck)]); }
+            }
+            hive.tick(); hive.bump();
+            let active_subs = hive.db.get("select count(*) as n from tasks t left join agents a on a.id=t.agent_id join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and (coalesce(t.agent_id,0)=0 or coalesce(a.status,'')='working') and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where agent_id=?)", &[json!(aid)]).unwrap()["n"].as_i64().unwrap_or(0) as usize;
+            let state: Value = serde_json::from_slice(&api::handle(&hive, http::Req { method: "GET".into(), path: "/api/state".into(), query: HashMap::new(), headers: [("authorization".into(), format!("Bearer {tok}"))].into(), body: Vec::new(), peer: "127.0.0.1".into() }).body).unwrap();
+            let vis_working = state["tasks"].as_array().unwrap().iter().filter(|t| t["agent_id"].as_i64() == Some(aid) && t["mode"] == "checklist" && t["status"] == "working").count();
+            prop_assert!(vis_working <= active_subs, "1:1 parity violated: vis_working={vis_working} > active_subs={active_subs}");
+        }
+    }
+
+    #[test]
     fn prop_scope_isolation_and_rule_citations(
         slug_a in "[a-z][a-z0-9]{2,8}",
         slug_b in "[a-z][a-z0-9]{2,8}",

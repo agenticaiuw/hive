@@ -1,4 +1,7 @@
 // Shared web/mobile/extension attachment composer. Keep drafts until sending succeeds.
+const _tc = import.meta.url.startsWith('data:') ? null : await import('./trace-craft.js').catch(() => null);
+export const summarizeStepGroup = (...a) => (_tc ? _tc.summarizeStepGroup(...a) : `${(a[0] || []).length} steps`);
+export const renderAnsiAndFileLinksHtml = (...a) => (_tc ? _tc.renderAnsiAndFileLinksHtml(...a) : (a[1] ? a[1](a[0]) : String(a[0] ?? '')));
 export const MAX_ATTACHMENT = 25 * 1024 * 1024;
 const isEndTurnObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v) && (typeof v.done === 'boolean' || v.tool === 'end_turn' || v.name === 'end_turn'));
 export function stripTrailingEndTurn(raw) {
@@ -1337,7 +1340,12 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
       } else lastNonOwnerNorm = '';
       row = tx === r.text ? r : { ...r, text: tx };
     }
-    if (!isStep) { out.push(repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row); continue; }
+    if (!isStep) {
+      const item = repTaskId ? { ...row, task_id: row.task_id || repTaskId } : row;
+      if (who === 'thinking' || who === 'thought') { const p = out.at(-1); if (p?.thinking) { p.entries.push(item); p.text += `\n\n${item.text}`; } else out.push({ id: item.id || out.length + 1, who: 'thinking', thinking: true, ...(item.task_id ? { task_id: item.task_id } : {}), at: Number(item.at || 0), text: item.text, entries: [item], durationMs: 0 }); }
+      else out.push(item);
+      continue;
+    }
     if (!rawSub && (who === 'tool-item' || who === 'tool') && rawTxt.startsWith('{')) { try { const v = JSON.parse(rawTxt); if (LOG_SKIP_TOOLS.has(String(v.tool || v.command || v.type || '').toLowerCase())) continue; } catch {} }
     const st = stepInfoFn(row);
     if (!rawSub && (!st.label || isRawJsonBlob(st.label) || (st.label.startsWith('{') && clean && !clean(st.label)))) continue;
@@ -1346,6 +1354,7 @@ export function foldLogBlocks(list, { hidden, steps, clean, repTaskId = 0, rawSu
     if (!out.at(-1)?.steps) out.push({ id: row.id || out.length + 1, steps: [] });
     out.at(-1).steps.push(step);
   }
+  for (const b of out) if (b.steps) b.summaryLabel = summarizeStepGroup(b.steps); else if (b.thinking) { const d = b.entries.reduce((n, e) => n + Math.max(0, Number(e.durationMs ?? e.duration_ms ?? 0)), 0), ts = b.entries.map(e => Number(e.at || 0)).filter(n => n > 0); b.durationMs = d > 0 ? d : (ts.length >= 2 ? Math.max(...ts) - Math.min(...ts) : 0); }
   return out;
 }
 

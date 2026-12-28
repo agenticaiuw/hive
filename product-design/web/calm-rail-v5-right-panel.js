@@ -1,8 +1,10 @@
 // Unified right-side inspector panel + shell renderer for Hive Web/Mobile: Dynamic Tabs & Flat Obsidian UI.
 import { isNeedsError, isPanelTaskUnread } from './chat.js';
-import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, sessionGroupKey, sortSessionSubagents, matchSubagentRef, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, deriveProjectLead, isBg, isSub, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, renderUnreadStepperHtml } from './calm-rail-v5-model.js';
+import { cleanLabel, prettySlug, projectDisplayLabel, isNamedProject, sessionGroupKey, sortSessionSubagents, matchSubagentRef, canonicalProjectSlug, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveProjectAgents, groupProjectAgents, deriveProjectLead, isBg, isSub, isSubWorking, isSubError, isSubOwnerWaiting, subNeedsLabel, isTaskOwnerWaiting, sessionTransferMeta, sessionRuntimeStatus, hasStructuredReviewFields, resolveReviewFields, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, statusIconHtml, taskStatusIconHtml, formatTaskDurationCompact, agentStatusIconHtml, filterVisibleSessionTasks, isTaskDone, isTaskUnreadDone, isTaskInProgress, isSubagentBackedWorking, waitingBlockerLabel, sortDoneTasks, groupFollowUpThreads, buildTaskFilterTabs, effectiveTaskFilter, countTaskFilterBuckets, matchesTaskFilter, countAgentFilterBuckets, matchesAgentFilter, taskFilterEmptyText, renderUnreadStepperHtml, fileTypeIconSvg } from './calm-rail-v5-model.js';
 import { renderInlineComposerHtml } from './composer-inline.js';
 import { createDynamicTabsState, renderDynamicRpTabBarHtml } from './calm-rail-v5-tabs.js';
+import { renderPromptTimelineHtml } from './calm-rail-v5-timeline.js';
+import { parseFileLineTarget, renderAnsiAndFileLinksHtml, renderBreadcrumbsHtml } from './trace-craft.js';
 
 const CHECK_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
 const srDrafts = new Map(), srSubmitted = new Map(), srErrShown = new Set(), srBusy = new Set(), srDetached = new Set(), srKey = (tid, cid) => `${+tid || 0}:${cid || ''}`;
@@ -121,13 +123,16 @@ const RP_IC = {
   search: ico('<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>', 13, 1.8),
   alert: ico('<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>', 12, 1.8),
   file: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>', 14, 1.6),
-  md: ico('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>', 14, 1.6),
   folder: ico('<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>', 14, 1.6),
+  terminal: ico('<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>', 14, 1.7),
+  browser: ico('<circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>', 14, 1.6),
+  changes: ico('<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h5a4.5 4.5 0 0 1 4.5 4.5v5"/><path d="M6 8.5v9"/>', 14, 1.6),
+  subagents: ico('<circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/>', 14, 1.6),
   chevRight: ico('<polyline points="9 18 15 12 9 6"/>', 13, 1.8),
   chevDown: ico('<polyline points="6 9 12 15 18 9"/>', 13, 1.8),
 };
 
-const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth', RP_OPEN_KEY = 'hive.v5.rightPanelOpen', RP_TAB_KEY = 'hive.v5.rightPanelTab', RP_TABS = ['subagents', 'files', 'changes', 'browser'];
+const RP_MIN_W = 320, RP_MAX_W = 860, RP_DEFAULT_W = 400, RP_W_KEY = 'hive.v5.rightPanelWidth', RP_OPEN_KEY = 'hive.v5.rightPanelOpen', RP_TAB_KEY = 'hive.v5.rightPanelTab', RP_TABS = ['empty', 'subagents', 'files', 'changes', 'browser', 'terminal'];
 const clampRpWidth = w => Math.min(RP_MAX_W, Math.max(RP_MIN_W, Math.round(Number(w) || RP_DEFAULT_W)));
 const readStoredRpWidth = () => {
   try {
@@ -141,22 +146,12 @@ const readStoredRpOpen = () => {
 const readStoredRpTab = () => {
   try {
     const v = String(globalThis.localStorage?.getItem?.(RP_TAB_KEY) || '');
-    return RP_TABS.includes(v) ? v : 'subagents';
-  } catch { return 'subagents'; }
+    return RP_TABS.includes(v) ? v : '';
+  } catch { return ''; }
 };
 
-const agoShort = (now, at) => {
-  if (!at) return '';
-  const m = Math.max(0, (now - at) / 60000);
-  return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : `${m / 1440 | 0}d`;
-};
-
-const fmtBytes = n => {
-  const b = Number(n) || 0;
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
-};
+const agoShort = (now, at) => { if (!at) return ''; const m = Math.max(0, (now - at) / 60000); return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : `${m / 1440 | 0}d`; };
+const fmtBytes = n => { const b = Number(n) || 0; return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1).replace(/\.0$/, '')} KB` : `${(b / 1048576).toFixed(1).replace(/\.0$/, '')} MB`; };
 
 const isMarkdownPath = p => /\.(?:md|markdown|mdx)$/i.test(String(p || ''));
 export const isNonRepoArtifactPath = p => /^\/?(?:api\/files\/|var\/lib\/hive\/|private\/var\/|tmp\/|var\/folders\/)/i.test(String(p || '').replace(/\\/g, '/').trim());
@@ -382,92 +377,70 @@ function renderSubagentsPane({ subagents = [], openSubId = '', openSubTranscript
   return `${bulkBar}<div class="v5-rp-scroll"><div class="v5-rp-list">${rows}</div></div>`;
 }
 
-function renderCodeLinesHtml(text, cleanPath, findQuery, esc) {
-  const lines = String(text || '').split('\n');
-  const q = String(findQuery || '').trim().toLowerCase();
-  const capped = lines.slice(0, 1200);
+function renderCodeLinesHtml(text, cleanPath, findQuery, esc, targetLine = null, targetLineEnd = null) {
+  const lines = String(text || '').split('\n'), q = String(findQuery || '').trim().toLowerCase(), tl = Number(targetLine || 0) > 0 ? Number(targetLine) : null, tle = tl ? Math.max(tl, Number(targetLineEnd || tl)) : null;
+  const capped = lines.slice(0, tl && tl > 1200 ? Math.min(lines.length, tl + 100) : 1200);
   const rows = capped.map((line, idx) => {
-    const ln = idx + 1;
-    const hit = q && line.toLowerCase().includes(q);
-    const snip = line.trim().slice(0, 140);
-    return `<div class="v5-code-line${hit ? ' is-match' : ''}"><span class="v5-code-ln">${ln}</span><code class="v5-code-txt">${esc(line || ' ')}</code><button type="button" class="v5-line-quote" data-v5-quote-path="${esc(cleanPath)}" data-v5-quote-line="${ln}" data-v5-quote-text="${esc(snip)}" title="Quote line into composer">Quote</button></div>`;
+    const ln = idx + 1, hit = q && line.toLowerCase().includes(q), isTarget = Boolean(tl && ln >= tl && ln <= tle);
+    return `<div id="v5-code-line-${ln}" data-v5-line="${ln}" class="v5-code-line${hit ? ' is-match' : ''}${isTarget ? ' is-target' : ''}"><span class="v5-code-ln">${ln}</span><code class="v5-code-txt">${esc(line || ' ')}</code><button type="button" class="v5-line-quote" data-v5-quote-path="${esc(cleanPath)}" data-v5-quote-line="${ln}" data-v5-quote-text="${esc(line.trim().slice(0, 140))}" title="Quote line into composer">Quote</button></div>`;
   }).join('');
-  const tail = lines.length > capped.length ? `<div class="v5-rp-empty">Showing first ${capped.length} of ${lines.length} lines.</div>` : '';
-  return `<div class="v5-code-lines">${rows}${tail}</div>`;
+  return `<div class="v5-code-lines">${rows}${lines.length > capped.length ? `<div class="v5-rp-empty">Showing first ${capped.length} of ${lines.length} lines.</div>` : ''}</div>`;
 }
 
-function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
-  const { path = '', loading = false, error = '', data = null, mode = 'rendered', copied = false } = fileState;
+function renderFilesPane({ fileState = {}, projectFiles = [], projectArtifacts = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null, projectSlug = '', renderMd, esc }) {
+  const { path = '', loading = false, error = '', data = null, mode = 'rendered', copied = false, targetLine = null, targetLineEnd = null } = fileState;
   if (path) {
-    const cleanPath = String(data?.path || path).split('#')[0];
-    const name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
+    const cleanPath = parseFileLineTarget(data?.path || path).path, name = data?.name || cleanPath.split(/[\\/]/).filter(Boolean).pop() || 'File';
     const hasToggle = Boolean(data && (data.kind === 'markdown' || (data.kind === 'html' && typeof data.content === 'string')));
     const canFind = Boolean(data && ['markdown', 'code', 'text'].includes(data.kind) && typeof data.content === 'string' && data.content.length > 0);
     const srcLbl = data?.source === 'mac' ? 'Mac' : data?.source === 'windows' ? 'Windows' : (data?.source === 'vm' || data?.source === 'server' ? 'Cloud' : '');
     const dlHref = data?.raw_url ? `${data.raw_url}${String(data.raw_url).includes('?') ? '&' : '?'}download=1` : '';
-    const toggleHtml = hasToggle
-      ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${mode !== 'raw' ? ' on' : ''}" data-v5-file-mode="rendered">Rendered</button><button type="button" class="v5-tbtn${mode === 'raw' ? ' on' : ''}" data-v5-file-mode="raw">Raw</button></div>`
-      : '';
+    const toggleHtml = hasToggle ? `<div class="v5-tabs" role="group" aria-label="View mode"><button type="button" class="v5-tbtn${mode !== 'raw' ? ' on' : ''}" data-v5-file-mode="rendered">Rendered</button><button type="button" class="v5-tbtn${mode === 'raw' ? ' on' : ''}" data-v5-file-mode="raw">Raw</button></div>` : '';
     const findBtn = canFind ? `<button type="button" class="v5-qbtn v5-br-ibtn${fileFindOpen ? ' on' : ''}" data-v5-file-find-toggle="1" aria-label="Search in file" title="Search in file">${RP_IC.search}</button>` : '';
-    const fq = String(fileFindQuery || '').trim().toLowerCase();
-    const matchCount = canFind && fq ? String(data.content || '').split('\n').filter(l => l.toLowerCase().includes(fq)).length : 0;
-    const findBar = canFind && fileFindOpen
-      ? `<div class="v5-rp-find">${RP_IC.search}<input id="v5-file-find-inp" class="v5-in" type="search" value="${esc(fileFindQuery)}" placeholder="Search in file…" aria-label="Search in file">${fq ? `<span class="v5-meta">${matchCount} ${matchCount === 1 ? 'line' : 'lines'}</span>` : ''}</div>`
-      : '';
-    const metaBits = [
-      `<span class="v5-rp-fpath" title="${esc(cleanPath)}">${esc(cleanPath)}</span>`,
-      data && Number.isFinite(Number(data.size)) ? `<span class="v5-meta">${esc(fmtBytes(data.size))}</span>` : '',
-      srcLbl ? `<span class="v5-meta">${esc(srcLbl)}</span>` : '',
-      data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : '',
-    ].filter(Boolean).join('');
+    const lineJumpForm = canFind ? `<form id="v5-file-line-form" class="v5-line-jump-form"><input id="v5-file-line-inp" class="v5-in v5-line-jump-in" type="text" inputmode="numeric" value="${targetLine ? String(targetLine) : ''}" placeholder=":line" aria-label="Jump to line" title="Jump to line number" autocomplete="off"></form>` : '';
+    const fq = String(fileFindQuery || '').trim().toLowerCase(), matchCount = canFind && fq ? String(data.content || '').split('\n').filter(l => l.toLowerCase().includes(fq)).length : 0;
+    const findBar = canFind && fileFindOpen ? `<div class="v5-rp-find">${RP_IC.search}<input id="v5-file-find-inp" class="v5-in" type="search" value="${esc(fileFindQuery)}" placeholder="Search in file…" aria-label="Search in file">${fq ? `<span class="v5-meta">${matchCount} ${matchCount === 1 ? 'line' : 'lines'}</span>` : ''}</div>` : '';
+    const crumbsHtml = renderBreadcrumbsHtml(cleanPath, esc);
+    const metaBits = [data && Number.isFinite(Number(data.size)) ? `<span class="v5-meta">${esc(fmtBytes(data.size))}</span>` : '', srcLbl ? `<span class="v5-meta">${esc(srcLbl)}</span>` : '', targetLine ? `<span class="v5-meta">L${targetLine}${targetLineEnd && targetLineEnd > targetLine ? `-${targetLineEnd}` : ''}</span>` : '', data?.truncated ? '<span class="v5-exc alert">Truncated</span>' : ''].filter(Boolean).join('');
     let body = '';
-    if (loading && !data) {
-      body = '<div class="v5-rp-empty">Loading file…</div>';
-    } else if (error) {
-      body = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(error)}</div><code class="fv-err-path">${esc(cleanPath)}</code><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button><button type="button" class="v5-qbtn" data-v5-file-browse="1">Browse project files</button></div></div></div>`;
-    } else if (data) {
-      const baseDir = cleanPath.startsWith('/') && !cleanPath.startsWith('/api/files/') && cleanPath.includes('/')
-        ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/')
-        : '';
-      if (data.kind === 'markdown') {
-        body = (mode === 'raw' || fq)
-          ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc)
-          : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc)}</div>`;
-      } else if (data.kind === 'code' || data.kind === 'text') {
-        body = renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc);
-      } else if (data.kind === 'image' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
-      } else if (data.kind === 'video' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="metadata" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
-      } else if (data.kind === 'audio' && data.raw_url) {
-        body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="metadata" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
-      } else if (data.kind === 'pdf') {
-        body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
-      } else if (data.kind === 'html') {
-        body = mode === 'raw' && typeof data.content === 'string'
-          ? renderCodeLinesHtml(data.content, cleanPath, fileFindQuery, esc)
-          : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
-      } else {
-        body = `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
-      }
+    if (loading && !data) body = '<div class="v5-rp-empty">Loading file…</div>';
+    else if (error) body = `<div class="v5-rp-pad"><div class="fv-err"><div class="fv-err-msg">${esc(error)}</div><code class="fv-err-path">${esc(cleanPath)}</code><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button><button type="button" class="v5-qbtn" data-v5-file-browse="1">Browse project files</button></div></div></div>`;
+    else if (data) {
+      const baseDir = cleanPath.startsWith('/') && !cleanPath.startsWith('/api/files/') && cleanPath.includes('/') ? (cleanPath.slice(0, cleanPath.lastIndexOf('/')) || '/') : '';
+      if (data.kind === 'markdown') body = (mode === 'raw' || fq || targetLine) ? renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<div class="v5-rp-pad fv-md">${renderMd ? renderMd(data.content || '', esc, { baseDir, project: projectSlug }) : renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd)}</div>`;
+      else if (data.kind === 'code' || data.kind === 'text') body = renderCodeLinesHtml(data.content || '', cleanPath, fileFindQuery, esc, targetLine, targetLineEnd);
+      else if (data.kind === 'image' && data.raw_url) body = `<div class="v5-rp-pad"><button type="button" class="ev-shot" data-v5-file-lightbox="1" style="display:inline-flex;flex-direction:column;align-items:flex-start;max-width:100%"><img src="${esc(data.raw_url)}" alt="${esc(name)}" style="width:auto;height:auto;max-width:100%;max-height:480px;object-fit:contain;align-self:flex-start;background:var(--bg)"><span>${esc(name)}</span></button></div>`;
+      else if (data.kind === 'video' && data.raw_url) body = `<div class="v5-rp-pad"><video class="v5-rp-video" controls playsinline preload="auto" src="${esc(data.raw_url)}" style="width:100%;max-height:70vh;border-radius:10px;background:#090b10;display:block"></video></div>`;
+      else if (data.kind === 'audio' && data.raw_url) body = `<div class="v5-rp-pad"><audio class="v5-rp-audio" controls preload="auto" src="${esc(data.raw_url)}" style="width:100%"></audio></div>`;
+      else if (data.kind === 'pdf') body = `<iframe class="v5-rp-frame" src="${esc(data.raw_url)}" title="${esc(name)}" allowfullscreen></iframe>`;
+      else if (data.kind === 'html') body = mode === 'raw' && typeof data.content === 'string' ? renderCodeLinesHtml(data.content, cleanPath, fileFindQuery, esc, targetLine, targetLineEnd) : `<iframe class="v5-rp-frame" sandbox="allow-scripts allow-popups" allow="fullscreen; autoplay" allowfullscreen src="${esc(data.raw_url)}" title="${esc(name)}"></iframe>`;
+      else body = `<div class="v5-rp-empty"><p style="margin:0 0 10px">Binary file preview is not supported inline.</p>${dlHref ? `<a class="v5-pbtn" href="${esc(dlHref)}" download="${esc(name)}">Download file</a>` : ''}</div>`;
     }
     const isFrame = Boolean(data && (data.kind === 'pdf' || (data.kind === 'html' && mode !== 'raw')));
-    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button><span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div><div class="v5-rp-fmeta">${metaBits}</div><div class="v5-acts">${findBtn}<button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
+    const openAct = data?.raw_url ? `<a class="v5-qbtn" href="${esc(data.raw_url)}" target="_blank" rel="noopener" title="Open file in new tab">Open</a>` : '';
+    const revealAct = !isNonRepoArtifactPath(cleanPath) ? `<button type="button" class="v5-qbtn" data-v5-file-reveal="${esc(cleanPath)}" title="Reveal in project files">Reveal</button>` : '';
+    return `<div class="v5-rp-fhead"><div class="v5-flex-sb" style="gap:6px;flex-wrap:wrap"><div class="v5-acts" style="min-width:0;flex:1 1 160px;flex-wrap:nowrap"><button type="button" class="v5-qbtn" data-v5-file-browse="1" title="Browse project files">← Files</button>${fileTypeIconSvg(cleanPath)}<span class="v5-rp-stitle" title="${esc(name)}">${esc(name)}</span></div>${toggleHtml}</div>${(crumbsHtml || metaBits) ? `<div class="v5-rp-fmeta">${crumbsHtml}${metaBits}</div>` : ''}<div class="v5-acts">${findBtn}${lineJumpForm}${revealAct}${openAct}<button type="button" class="v5-qbtn" data-v5-file-copy="1">${copied ? 'Copied' : 'Copy path'}</button>${dlHref ? `<a class="v5-qbtn" href="${esc(dlHref)}" download="${esc(name)}">Download</a>` : ''}<button type="button" class="v5-qbtn" data-v5-file-browse="1">Project files</button></div></div>${findBar}<div class="v5-rp-scroll${isFrame ? ' is-frame' : ''}">${body}</div>`;
   }
   const allSorted = sortProjectFiles(projectFiles);
   const sorted = allSorted.filter(f => !isNonRepoArtifactPath(f.relPath || f.path));
   const extraScratch = allSorted.filter(f => isNonRepoArtifactPath(f.relPath || f.path));
-  const seenMent = new Set(), mergedMent = [];
-  for (const f of [...mentionedFiles, ...extraScratch]) {
-    const key = String(f?.path || f?.relPath || '').trim().replace(/^\/+/, '').toLowerCase();
+  const isApiFile = p => String(p || '').trim().toLowerCase().startsWith('/api/files/');
+  const combinedMent = [...(Array.isArray(projectArtifacts) ? projectArtifacts : []), ...(Array.isArray(mentionedFiles) ? mentionedFiles : []), ...extraScratch].sort((a, b) => (Number(b?.ts || b?.modified || b?.at || 0) - Number(a?.ts || a?.modified || a?.at || 0)) || ((isApiFile(b?.path) ? 1 : 0) - (isApiFile(a?.path) ? 1 : 0)));
+  const seenMent = new Set(), seenArtBase = new Set(), mergedMent = [];
+  for (const f of combinedMent) {
+    const fp = String(f?.path || f?.url || f?.relPath || '').trim(), key = fp.replace(/^\/+/, '').toLowerCase();
     if (!key || seenMent.has(key)) continue;
-    seenMent.add(key); mergedMent.push(f);
+    const base = String(f?.name || fp).split(/[\\/]/).pop().replace(/^\d+-/, '').toLowerCase();
+    const isArt = isNonRepoArtifactPath(fp) || Boolean(f?.source);
+    if (isArt && base && seenArtBase.has(base)) continue;
+    seenMent.add(key); if (isArt && base) seenArtBase.add(base);
+    mergedMent.push({ ...f, path: fp, name: String(f?.name || fp.split(/[\\/]/).pop() || fp).trim(), relPath: String(f?.relPath || f?.name || fp).trim() });
   }
   const q = String(fileFilter || '').trim().toLowerCase();
   const filtered = q ? sorted.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : sorted;
-  const filteredMent = q ? mergedMent.filter(f => `${f.name} ${f.relPath}`.toLowerCase().includes(q)) : mergedMent;
+  const filteredMent = q ? mergedMent.filter(f => `${f.name} ${f.relPath} ${f.path}`.toLowerCase().includes(q)) : mergedMent;
   const mentHtml = filteredMent.length
-    ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Mentioned in session</span><span class="v5-meta">${filteredMent.length}</span></div><div class="v5-rp-list">${filteredMent.map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.path)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-chev">${CHEV}</span></button>`).join('')}</div>`
+    ? `<div class="v5-rp-sec-hd"><span class="v5-meta">Mentioned in session</span><span class="v5-meta">${filteredMent.length}</span></div><div class="v5-rp-list">${filteredMent.map(f => `<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" title="${esc(f.taskTitle ? `${f.name} — ${f.taskTitle}` : f.path)}">${fileTypeIconSvg(f.name || f.relPath || f.path)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`).join('')}</div>`
     : '';
   const tree = buildProjectFileTree(filtered);
   const forceExpand = Boolean(q), smartExpand = filtered.length <= 12, hasAnyDirs = tree.dirs.length > 0;
@@ -491,7 +464,7 @@ function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [
     for (const f of node.files) {
       if (rowsArr.length >= MAX_ROWS) return;
       const fPad = 12 + depth * 14 + (hasAnyDirs ? 14 : 0);
-      rowsArr.push(`<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" style="padding-left:${fPad}px" title="${esc(f.relPath)}">${isMarkdownPath(f.name) ? RP_IC.md : RP_IC.file}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`);
+      rowsArr.push(`<button type="button" class="v5-srow v5-tree-file" data-v5-open-file="${esc(f.path)}" style="padding-left:${fPad}px" title="${esc(f.relPath)}">${fileTypeIconSvg(f.relPath || f.path || f.name)}<span class="v5-trunc">${esc(f.name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${f.size ? `<span class="v5-meta">${esc(fmtBytes(f.size))}</span>` : ''}<span class="v5-chev">${CHEV}</span></span></button>`);
     }
   };
   walkTree(tree, 0);
@@ -500,7 +473,7 @@ function renderFilesPane({ fileState = {}, projectFiles = [], mentionedFiles = [
   const listBody = filesLoading && !sorted.length && !mentHtml
     ? '<div class="v5-rp-empty">Loading project files…</div>'
     : (filesError && !sorted.length && !mentHtml ? `<div class="v5-rp-empty">${esc(filesError)}</div>` : ((mentHtml || rows) ? `${mentHtml}${treeHead}${rows ? `<div class="v5-rp-list v5-file-tree" role="tree" aria-label="Project files">${rows}</div>` : ''}` : `<div class="v5-rp-empty">${projectSlug ? 'No project files found.' : 'Select a project or click any file path in an outcome to open it here.'}</div>`));
-  return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
+  return `<div class="v5-rp-subhead"><input id="v5-files-q" class="v5-in" style="flex:1;height:30px" type="search" value="${esc(fileFilter)}" placeholder="Filter project files…" aria-label="Filter project files"><button type="button" class="v5-qbtn" data-v5-qopen-open="1" title="Quick open file (⌘P)">⌘P</button><button type="button" class="v5-qbtn" data-v5-files-refresh="1">Refresh</button></div><div class="v5-rp-scroll">${listBody}</div>`;
 }
 
 function renderDiffLinesHtml(diffText, filePath, esc) {
@@ -533,7 +506,7 @@ function renderChangesPane({ changesState = {}, projectSlug = '', now = Date.now
     const body = diffLoading
       ? '<div class="v5-rp-empty">Loading diff…</div>'
       : (diff ? renderDiffLinesHtml(diff, selectedFile, esc) : `<div class="v5-rp-empty">No diff available for ${esc(selectedFile)}.</div>`);
-    return `<div class="v5-rp-subhead"><div class="v5-acts" style="min-width:0;flex:1"><button type="button" class="v5-qbtn" data-v5-changes-back="1">← Changes</button><span class="v5-rp-stitle" title="${esc(selectedFile)}">${esc(name)}</span></div><button type="button" class="v5-qbtn" data-v5-quote-path="${esc(selectedFile)}" data-v5-quote-line="0" data-v5-quote-text="">Quote file</button></div><div class="v5-rp-scroll">${body}</div>`;
+    return `<div class="v5-rp-subhead"><div class="v5-acts" style="min-width:0;flex:1"><button type="button" class="v5-qbtn" data-v5-changes-back="1">← Changes</button><span class="v5-rp-stitle" title="${esc(selectedFile)}">${esc(name)}</span></div><div class="v5-acts" style="flex:none"><button type="button" class="v5-qbtn" data-v5-open-file="${esc(selectedFile)}">Open file</button><button type="button" class="v5-qbtn" data-v5-quote-path="${esc(selectedFile)}" data-v5-quote-line="0" data-v5-quote-text="">Quote file</button></div></div><div class="v5-rp-scroll">${body}</div>`;
   }
   const label = isGit ? (branch ? `Changes (${branch})` : 'Changes') : 'Recent files';
   const rows = (files || []).map(f => {
@@ -542,7 +515,7 @@ function renderChangesPane({ changesState = {}, projectSlug = '', now = Date.now
     const metaHtml = isGit
       ? `${added > 0 ? `<span class="v5-diff-stat-add">+${added}</span>` : ''}${removed > 0 ? `<span class="v5-diff-stat-del">-${removed}</span>` : ''}${!added && !removed ? `<span class="v5-meta">${esc(f.status || 'modified')}</span>` : ''}`
       : (f.modified_ms ? `<span class="v5-meta">${esc(agoShort(now, f.modified_ms))}</span>` : '');
-    return `<button type="button" class="v5-srow v5-tree-file" data-v5-change-file="${esc(p)}" data-v5-change-git="${isGit ? '1' : '0'}" title="${esc(p)}">${RP_IC.file}<span class="v5-trunc">${esc(name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${metaHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
+    return `<button type="button" class="v5-srow v5-tree-file" data-v5-change-file="${esc(p)}" data-v5-change-git="${isGit ? '1' : '0'}" title="${esc(p)}">${fileTypeIconSvg(p)}<span class="v5-trunc">${esc(name)}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${metaHtml}<span class="v5-chev">${CHEV}</span></span></button>`;
   }).join('');
   const body = !projectSlug
     ? '<div class="v5-rp-empty">Open a project to inspect modified files.</div>'
@@ -591,17 +564,54 @@ function renderBrowserPane({ browserState = {}, esc }) {
   return `${toolbar}${linksBar}${viewHtml}`;
 }
 
+function renderEmptyLauncherPane({ tabId = 'empty:1', subagents = [], esc }) {
+  const actions = [
+    ['files', 'Open File', RP_IC.file],
+    ['terminal', 'Terminal', RP_IC.terminal],
+    ['browser', 'Browser', RP_IC.browser],
+    ['changes', 'Review Changes', RP_IC.changes],
+    ['subagents', 'Subagents', RP_IC.subagents],
+  ];
+  const actHtml = actions.map(([kind, label, icon]) => `<button type="button" class="v5-rp-launch-row" data-v5-launcher-act="${kind}" data-v5-launcher-tab="${esc(tabId)}" title="${esc(label)}"><span class="v5-rp-launch-ic">${icon}</span><span class="v5-trunc">${esc(label)}</span><span class="v5-chev">${CHEV}</span></button>`).join('');
+  const activeSubs = sortSessionSubagents((subagents || []).filter(s => isSubWorking(s) || isSubOwnerWaiting(s) || s?.status === 'needs'));
+  const subRowsHtml = activeSubs.length
+    ? activeSubs.map(s => {
+        const isWork = isSubWorking(s), isErr = isSubError(s), isWait = isSubOwnerWaiting(s);
+        const lead = statusIconHtml(isWork ? 'running' : (isErr ? 'error' : (isWait ? 'waiting' : 'dependency')));
+        const stLbl = isWork ? 'Running' : (subNeedsLabel(s) || 'Waiting');
+        const snip = String(s.activity || s.summary || '').trim();
+        return `<button type="button" class="v5-rp-launch-sub" data-v5-launcher-sub="${esc(s.id)}" data-v5-launcher-tab="${esc(tabId)}" title="${esc([s.name || 'Subagent', snip].filter(Boolean).join(' — '))}"><span class="v5-rp-launch-sub-top">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="${isWait || isErr ? `v5-exc${isErr ? ' alert' : ''}` : 'v5-meta'}">${esc(stLbl)}</span><span class="v5-chev">${CHEV}</span></span>${snip ? `<span class="v5-rp-launch-snip" title="${esc(snip)}">${esc(snip)}</span>` : ''}</button>`;
+      }).join('')
+    : `<div class="v5-rp-empty v5-rp-launch-empty">No active subagents right now.${(subagents || []).length ? ` <button type="button" class="v5-link" data-v5-launcher-act="subagents" data-v5-launcher-tab="${esc(tabId)}">View all ${subagents.length}</button>` : ''}</div>`;
+  return `<div class="v5-rp-scroll"><div class="v5-rp-launcher"><div class="v5-rp-launch-list" role="list" aria-label="Open in panel">${actHtml}</div><div class="v5-rp-sec-hd"><span class="v5-meta">Active Subagents</span>${activeSubs.length ? `<span class="v5-meta">${activeSubs.length}</span>` : ''}</div><div class="v5-rp-launch-subs">${subRowsHtml}</div></div></div>`;
+}
+
+function renderTerminalPane({ tabId = 'terminal', terminalState = {}, projectSlug = '', esc }) {
+  const entries = Array.isArray(terminalState.entries) ? terminalState.entries : [];
+  const running = Boolean(terminalState.running), cwd = String(terminalState.cwd || projectSlug || '').trim();
+  const clearBtn = entries.length ? `<button type="button" class="v5-qbtn" data-v5-term-clear="${esc(tabId)}">Clear</button>` : '';
+  const logHtml = entries.length
+    ? entries.map(en => `<div class="v5-term-entry"><div class="v5-term-cmd"><span class="v5-term-ps">$</span><code>${esc(en.command)}</code>${en.running ? '<span class="v5-meta">running</span>' : (Number(en.exitCode || 0) !== 0 ? `<span class="v5-exc alert">exit ${Number(en.exitCode)}</span>` : '')}</div>${en.stdout ? `<pre class="v5-term-out">${renderAnsiAndFileLinksHtml(en.stdout, esc, { project: projectSlug })}</pre>` : ''}${en.stderr ? `<pre class="v5-term-err">${renderAnsiAndFileLinksHtml(en.stderr, esc, { project: projectSlug })}</pre>` : ''}</div>`).join('')
+    : `<div class="v5-rp-empty">${projectSlug ? `Run a command in ${esc(projectSlug)}…` : 'Select a project to run terminal commands.'}</div>`;
+  const formHtml = `<form id="v5-term-form" class="v5-term-form" data-v5-term-tab="${esc(tabId)}"><span class="v5-term-ps" aria-hidden="true">$</span><input id="v5-term-inp" class="v5-in v5-term-in" type="text" value="${esc(terminalState.cmdDraft || '')}" placeholder="${projectSlug ? 'Enter command…' : 'Open a project first'}" aria-label="Terminal command" autocomplete="off" spellcheck="false"${!projectSlug || running ? ' disabled' : ''}><button type="submit" class="v5-pbtn"${!projectSlug || running ? ' disabled' : ''}>${running ? 'Running…' : 'Run'}</button></form>`;
+  return `<div class="v5-rp-subhead"><span class="v5-meta v5-trunc" title="${esc(cwd || 'Terminal')}">${esc(cwd ? `Terminal (${cwd})` : 'Terminal')}</span>${clearBtn}</div><div class="v5-rp-scroll"><div class="v5-term-log">${logHtml}</div></div>${formHtml}`;
+}
+
 export function renderRightPanelHtml({
-  open = false, tab = 'subagents', tabs = null, activeTabId = '', addMenuOpen = false, fullscreen = false,
+  open = false, tab = '', tabs = null, activeTabId = '', fullscreen = false,
   subagents = [], openSubId = '', openSubTranscript = null, subTranscriptsById = null,
-  fileState = {}, projectFiles = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null,
-  changesState = {}, browserState = {}, browserStatesById = null, projectSlug = '', now = Date.now(), renderMd = null, esc,
+  fileState = {}, projectFiles = [], projectArtifacts = [], mentionedFiles = [], filesLoading = false, filesError = '', fileFilter = '', fileFindOpen = false, fileFindQuery = '', expandedDirs = null,
+  changesState = {}, browserState = {}, browserStatesById = null, terminalState = {}, terminalStatesById = null, projectSlug = '', now = Date.now(), renderMd = null, esc,
 }) {
   if (!open) return '';
-  const { html: tabsHtml, activeTab } = renderDynamicRpTabBarHtml({ tabs, activeTabId, fallbackTab: tab, addMenuOpen, subagents, changesState, browserState, browserStatesById, esc });
-  const kind = activeTab?.kind || tab || 'files';
+  const { html: tabsHtml, activeTab } = renderDynamicRpTabBarHtml({ tabs, activeTabId, fallbackTab: tab, subagents, changesState, browserState, browserStatesById, esc });
+  const kind = activeTab?.kind || tab || 'empty';
   let body = '';
-  if (kind === 'subagent') {
+  if (kind === 'empty') {
+    body = renderEmptyLauncherPane({ tabId: activeTab?.id || 'empty:1', subagents, esc });
+  } else if (kind === 'terminal') {
+    body = renderTerminalPane({ tabId: activeTab?.id || 'terminal', terminalState: terminalStatesById?.get?.(activeTab?.id) || terminalState || {}, projectSlug, esc });
+  } else if (kind === 'subagent') {
     const sid = activeTab?.subId || openSubId;
     const tr = subTranscriptsById?.get?.(sid) || openSubTranscript;
     body = renderSubagentsPane({ subagents, openSubId: sid, openSubTranscript: tr, now, esc });
@@ -609,10 +619,10 @@ export function renderRightPanelHtml({
     const fallbackSid = Array.isArray(tabs) && tabs.some(t => t.kind === 'subagent') ? '' : openSubId;
     body = renderSubagentsPane({ subagents, openSubId: fallbackSid, openSubTranscript, now, esc });
   } else if (kind === 'file') {
-    body = renderFilesPane({ fileState, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+    body = renderFilesPane({ fileState, projectFiles, projectArtifacts, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
   } else if (kind === 'files') {
     const fsArg = Array.isArray(tabs) ? {} : fileState;
-    body = renderFilesPane({ fileState: fsArg, projectFiles, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
+    body = renderFilesPane({ fileState: fsArg, projectFiles, projectArtifacts, mentionedFiles, filesLoading, filesError, fileFilter, fileFindOpen, fileFindQuery, expandedDirs, projectSlug, renderMd, esc });
   } else if (kind === 'changes') {
     body = renderChangesPane({ changesState, projectSlug, now, esc });
   } else {
@@ -624,13 +634,13 @@ export function renderRightPanelHtml({
 }
 
 export function createRightPanelController({
-  api, getProjectSlug, getScopeKey, getBaseDir, getSessionTasks, getSessionSubagents, openLightbox, onElementPicked, onQuote, onOpenInteractive, onActivateSubagent, onRender, onToast,
+  api, getProjectSlug, getScopeKey, getBaseDir, getSessionTasks, getSessionSubagents, openLightbox, onElementPicked, onQuote, onOpenInteractive, onActivateSubagent, onFilesLoaded, onRender, onToast,
 }) {
   const currentSlug = () => String(getProjectSlug?.() || '').trim();
   const currentScope = () => String(getScopeKey?.() || currentSlug() || 'global').trim() || 'global';
   let open = readStoredRpOpen(), fullscreen = false, width = readStoredRpWidth(), copyTimer = 0;
   const tabStore = createDynamicTabsState(currentScope(), readStoredRpTab());
-  const activeTabKind = () => tabStore.getActiveTab()?.kind || 'subagents';
+  const activeTabKind = () => tabStore.getActiveTab()?.kind || 'empty';
   const persistRpState = () => {
     try {
       globalThis.localStorage?.setItem?.(RP_OPEN_KEY, open ? '1' : '0');
@@ -640,14 +650,33 @@ export function createRightPanelController({
     } catch {}
   };
   let lastFilesSlug = '', filesLoading = false, filesError = '', fileFilter = '';
-  const filesCache = new Map(), dirStateBySlug = new Map();
+  const filesCache = new Map(), artifactsCache = new Map(), dirStateBySlug = new Map();
+  const normArtifacts = raw => (Array.isArray(raw) ? raw : []).map(a => { const p = String(a?.path || a?.url || '').trim(), nm = String(a?.name || p.split(/[\\/]/).pop() || '').trim(); return p ? { id: Number(a?.id || 0), path: p, relPath: nm || p, name: nm || p, size: Number(a?.size || 0), ts: Number(a?.modified || a?.at || 0), kind: String(a?.kind || ''), taskTitle: String(a?.task_title || ''), source: String(a?.source || 'disk') } : null; }).filter(Boolean).sort((a, b) => (b.ts - a.ts) || (b.id - a.id));
   let lastChangesSlug = '';
   const changesState = { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false };
   let lastLinksSlug = '', linksLoading = false;
   const linksCache = new Map();
   const activeFileState = () => { const t = tabStore.getActiveTab(); return t?.kind === 'file' ? tabStore.getFileState(t.id) : null; };
   const activeBrowserState = () => { const t = tabStore.getActiveTab(); return t?.kind === 'browser' ? tabStore.getBrowserState(t.id) : null; };
+  const activeTerminalState = () => { const t = tabStore.getActiveTab(); return t?.kind === 'terminal' ? tabStore.getTerminalState(t.id) : null; };
   const sendPickMessage = enabled => { try { globalThis.document?.getElementById?.('v5-browser-frame')?.contentWindow?.postMessage({ type: 'hive-browser-pick', enabled: Boolean(enabled) }, '*'); } catch {} };
+  const runTerminalCommand = async (tabId, rawCmd) => {
+    const cmd = String(rawCmd || '').trim(), slug = currentSlug();
+    if (!cmd || !slug) return;
+    const ts = tabStore.getTerminalState(tabId);
+    if (ts.running) return;
+    const entry = { id: Date.now(), command: cmd, stdout: '', stderr: '', exitCode: 0, running: true };
+    ts.cmdDraft = ''; ts.running = true; ts.entries = [...ts.entries.slice(-39), entry];
+    onRender?.(true);
+    try {
+      const r = await api(`/api/projects/${encodeURIComponent(slug)}/terminal`, { cmd, command: cmd }, 'POST');
+      entry.stdout = String(r?.stdout ?? r?.output ?? '').trimEnd();
+      entry.stderr = String(r?.stderr ?? r?.error ?? '').trimEnd();
+      entry.exitCode = Number(r?.exit_code ?? r?.code ?? 0);
+      if (r?.cwd) ts.cwd = String(r.cwd);
+    } catch (err) { entry.stderr = err?.message || 'Command failed.'; entry.exitCode = 1; }
+    finally { entry.running = false; ts.running = false; onRender?.(true); }
+  };
 
   const loadProjectFiles = (force = false) => {
     const slug = currentSlug();
@@ -656,47 +685,68 @@ export function createRightPanelController({
     lastFilesSlug = slug; filesLoading = true; filesError = ''; onRender?.(true);
     api(`/api/projects/${encodeURIComponent(slug)}/files`).then(r => {
       filesCache.set(slug, sortProjectFiles(Array.isArray(r) ? r : (Array.isArray(r?.files) ? r.files : [])));
-      filesLoading = false; filesError = ''; onRender?.(true);
-    }).catch(e => { filesLoading = false; filesError = e?.message || 'Could not load project files.'; onRender?.(true); });
+      artifactsCache.set(slug, normArtifacts(r?.artifacts));
+      if (currentSlug() !== slug) return;
+      filesLoading = false; filesError = ''; onFilesLoaded?.(slug); onRender?.(true);
+    }).catch(e => { if (currentSlug() === slug) { filesLoading = false; filesError = e?.message || 'Could not load project files.'; onRender?.(true); } });
   };
   const loadChanges = (force = false) => {
     const slug = currentSlug();
     if (!slug) { lastChangesSlug = ''; Object.assign(changesState, { loading: false, error: '', files: [], isGit: false, branch: '', selectedFile: '', diff: '' }); return; }
     if (!force && lastChangesSlug === slug && (changesState.files.length || changesState.loading)) return;
     lastChangesSlug = slug; changesState.loading = true; changesState.error = ''; onRender?.(true);
-    api(`/api/projects/${encodeURIComponent(slug)}/changes`).then(r => {
-      if (currentSlug() !== slug) return;
-      Object.assign(changesState, { loading: false, isGit: Boolean(r?.is_git), branch: String(r?.branch || ''), files: Array.isArray(r?.files) ? r.files : [] });
-      onRender?.(true);
-    }).catch(() => { if (currentSlug() === slug) { changesState.loading = false; changesState.error = 'Changes view unavailable right now.'; onRender?.(true); } });
+    api(`/api/projects/${encodeURIComponent(slug)}/changes`).then(r => { if (currentSlug() === slug) { Object.assign(changesState, { loading: false, isGit: Boolean(r?.is_git), branch: String(r?.branch || ''), files: Array.isArray(r?.files) ? r.files : [] }); onRender?.(true); } }).catch(() => { if (currentSlug() === slug) { changesState.loading = false; changesState.error = 'Changes view unavailable right now.'; onRender?.(true); } });
   };
   const openChangeDiff = filePath => {
     const slug = currentSlug(); if (!slug || !filePath) return;
     Object.assign(changesState, { selectedFile: filePath, diff: '', diffLoading: true }); onRender?.(true);
-    api(`/api/projects/${encodeURIComponent(slug)}/changes?file=${encodeURIComponent(filePath)}`).then(r => {
-      if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = String(r?.diff || ''); onRender?.(true); }
-    }).catch(() => { if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = ''; onRender?.(true); } });
+    api(`/api/projects/${encodeURIComponent(slug)}/changes?file=${encodeURIComponent(filePath)}`).then(r => { if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = String(r?.diff || ''); onRender?.(true); } }).catch(() => { if (changesState.selectedFile === filePath) { changesState.diffLoading = false; changesState.diff = ''; onRender?.(true); } });
+  };
+  const scrollTargetLine = ln => { if (Number(ln) > 0 && typeof globalThis.document !== 'undefined') setTimeout(() => globalThis.document?.getElementById?.(`v5-code-line-${Number(ln)}`)?.scrollIntoView?.({ block: 'center', behavior: 'instant' }), 0); };
+  const jumpToLine = rawVal => {
+    const fs = activeFileState(), m = String(rawVal || '').trim().match(/^#?L?:?(\d+)(?:[-–]L?(\d+))?$/i);
+    if (!fs || !m) return false;
+    const ln = Math.max(1, +m[1]), lnEnd = m[2] ? Math.max(ln, +m[2]) : null;
+    Object.assign(fs, { targetLine: ln, targetLineEnd: lnEnd, jumpSeq: (fs.jumpSeq || 0) + 1, ...(fs.data?.kind === 'markdown' || fs.data?.kind === 'html' ? { mode: 'raw' } : {}) });
+    onRender?.(true); scrollTargetLine(ln); return true;
+  };
+  const revealFileInTree = (rawTarget, isDir = false) => {
+    const slug = currentSlug(), clean = parseFileLineTarget(rawTarget).path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+    let rel = clean;
+    if (slug && clean) {
+      const base = String(getBaseDir?.(slug) || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (base && rel.toLowerCase().startsWith(`${base.toLowerCase()}/`)) rel = rel.slice(base.length + 1);
+      rel = rel.replace(/^\/+/, '');
+      const parts = rel.split('/').filter(Boolean), dirParts = isDir ? parts : parts.slice(0, -1);
+      const dm = dirStateBySlug.get(slug) || (dirStateBySlug.set(slug, new Map()), dirStateBySlug.get(slug));
+      for (let i = 0; i < dirParts.length; i++) dm.set(dirParts.slice(0, i + 1).join('/'), true);
+      const walk = node => { for (const d of node.dirs) if (rel === d.path || rel.startsWith(`${d.path}/`) || (dirParts.length && d.path.startsWith(`${dirParts.join('/')}/`))) { dm.set(d.path, true); walk(d); } };
+      walk(buildProjectFileTree(filesCache.get(slug) || []));
+    }
+    fileFilter = isDir ? rel : ''; addTab({ kind: 'files' }); loadProjectFiles(false); onRender?.(true);
   };
   const fetchFileIntoTab = (tabId, rawPath, opts = {}) => {
-    const fs = tabStore.getFileState(tabId), clean = String(rawPath || '').trim();
+    const fs = tabStore.getFileState(tabId), parsed = parseFileLineTarget(rawPath), clean = parsed.path, line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null;
+    if (!opts?.force && fs.data && !fs.loading && !fs.error && parseFileLineTarget(fs.path).path === clean) {
+      if (line) Object.assign(fs, { targetLine: line, targetLineEnd: lineEnd, mode: 'raw', jumpSeq: (fs.jumpSeq || 0) + 1 });
+      onRender?.(true); if (line) scrollTargetLine(line); return;
+    }
     const seq = ++fs.seq, project = String(opts?.project || currentSlug() || '').trim(), baseDir = String(opts?.baseDir || getBaseDir?.(project) || '').trim();
-    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: 'rendered', copied: false, findOpen: false, findQuery: '' });
+    Object.assign(fs, { path: clean, project, loading: true, error: '', data: null, mode: line ? 'raw' : 'rendered', copied: false, findOpen: false, findQuery: '', targetLine: line, targetLineEnd: lineEnd, jumpSeq: line ? (fs.jumpSeq || 0) + 1 : 0 });
     onRender?.(true);
-    const qs = new URLSearchParams({ path: clean });
-    if (project) qs.set('project', project);
-    if (baseDir) qs.set('base_dir', baseDir);
+    const qs = new URLSearchParams({ path: clean, ...(project ? { project } : {}), ...(baseDir ? { base_dir: baseDir } : {}) });
     api(`/api/file-preview?${qs.toString()}`).then(data => {
       if (seq !== fs.seq) return;
       fs.loading = false; fs.data = data; fs.path = data?.path || clean;
       if (data?.name) tabStore.updateTabMeta(tabId, { title: data.name, fullTitle: fs.path });
-      onRender?.(true);
+      onRender?.(true); if (fs.targetLine) scrollTargetLine(fs.targetLine);
     }).catch(err => { if (seq === fs.seq) { fs.loading = false; fs.error = err?.message || 'File not found on Hive server or connected devices.'; onRender?.(true); } });
   };
   const openFile = (rawPath, opts = {}) => {
-    const clean = String(rawPath || '').trim(); if (!clean) return;
-    const t = tabStore.addTab({ kind: 'file', path: clean });
-    open = true; persistRpState();
-    fetchFileIntoTab(t.id, clean, opts);
+    const parsed = parseFileLineTarget(rawPath), clean = parsed.path; if (!clean) return;
+    const line = Number(opts?.line || parsed.line || 0) || null, lineEnd = Number(opts?.lineEnd || parsed.lineEnd || 0) || null;
+    const t = tabStore.addTab({ kind: 'file', path: clean, line, lineEnd }); open = true; persistRpState();
+    fetchFileIntoTab(t.id, clean, { ...opts, line, lineEnd });
   };
   const openSubagentTab = (subId, title = '') => {
     const clean = String(subId || '').trim(); if (!clean) return;
@@ -744,6 +794,8 @@ export function createRightPanelController({
     else { const bs = activeBrowserState(); if (bs?.pickMode) { bs.pickMode = false; sendPickMessage(false); } }
     onRender?.(true);
   };
+  const openEmptyTab = () => { const t = tabStore.openEmptyTab(); open = true; persistRpState(); onRender?.(true); return t; };
+  const replaceTab = (tabId, spec) => { const t = tabStore.replaceTab(tabId, spec); if (t) { open = true; persistRpState(); activateLazyForCurrent(); onRender?.(true); } return t; };
   const addTab = spec => { const t = tabStore.addTab(spec); if (t) { open = true; persistRpState(); activateLazyForCurrent(); onRender?.(true); } return t; };
   const closeTab = tabId => { const ok = tabStore.closeTab(tabId); if (ok) { persistRpState(); activateLazyForCurrent(); onRender?.(true); } return ok; };
   const setFullscreen = next => { const v = Boolean(next); if (v && !open) return; if (fullscreen !== v) { fullscreen = v; onRender?.(true); } };
@@ -775,21 +827,28 @@ export function createRightPanelController({
     return closeTab(tid);
   };
   const handleClick = async e => {
-    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-rp-add-act],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
-    if (!b) { if (tabStore.isAddMenuOpen()) { tabStore.setAddMenuOpen(false); onRender?.(true); } return false; }
+    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
+    if (!b) return false;
     const d = b.dataset;
     if (d.v5RpToggle || d.v5RpanelToggle) { setOpen(!open); return true; }
     if (d.v5RpanelFull) { setFullscreen(!fullscreen); return true; }
     if (d.v5RpanelClose) { if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true; setOpen(false); return true; }
-    if (d.v5RpAdd) { tabStore.setAddMenuOpen(!tabStore.isAddMenuOpen()); onRender?.(true); return true; }
-    if (d.v5RpAddAct) {
-      const act = d.v5RpAddAct;
-      if (act === 'open-file') { addTab({ kind: 'files' }); setTimeout(() => globalThis.document?.getElementById?.('v5-files-q')?.focus?.(), 0); }
-      else if (act === 'new-browser') addTab({ kind: 'browser', forceNew: true });
-      else if (act === 'inspect-subagent') addTab({ kind: 'subagents' });
-      else if (act === 'changes') addTab({ kind: 'changes' });
+    if (d.v5RpAdd) { openEmptyTab(); return true; }
+    if (d.v5LauncherAct) {
+      const act = d.v5LauncherAct, tid = d.v5LauncherTab || tabStore.getActiveTabId();
+      replaceTab(tid, { kind: act });
+      if (act === 'files') setTimeout(() => globalThis.document?.getElementById?.('v5-files-q')?.focus?.(), 0);
+      else if (act === 'terminal') setTimeout(() => globalThis.document?.getElementById?.('v5-term-inp')?.focus?.(), 0);
+      else if (act === 'browser') setTimeout(() => globalThis.document?.getElementById?.('v5-browser-url')?.focus?.(), 0);
       return true;
     }
+    if (d.v5LauncherSub) {
+      const sid = d.v5LauncherSub, tid = d.v5LauncherTab || tabStore.getActiveTabId();
+      const hit = (getSessionSubagents?.() || []).find(s => matchSubagentRef(s, sid));
+      replaceTab(tid, { kind: 'subagent', subId: sid, title: cleanLabel(hit?.name || 'Subagent') });
+      return true;
+    }
+    if (d.v5TermClear) { const ts = tabStore.getTerminalState(d.v5TermClear); if (ts) ts.entries = []; onRender?.(true); return true; }
     if (d.v5RpCloseTab) { e.stopPropagation?.(); closeTab(d.v5RpCloseTab); return true; }
     if (d.v5RpTabId) { open = true; tabStore.activateTab(d.v5RpTabId); persistRpState(); activateLazyForCurrent(); onRender?.(true); return true; }
     if (d.v5Rptab) { setOpen(true, d.v5Rptab); return true; }
@@ -799,6 +858,8 @@ export function createRightPanelController({
       const dm = dirStateBySlug.get(slug), total = (filesCache.get(slug) || []).length;
       dm.set(dirPath, !(dm.has(dirPath) ? dm.get(dirPath) : (total <= 12))); onRender?.(true); return true;
     }
+    if (d.v5CrumbDir) { revealFileInTree(d.v5CrumbDir, true); return true; }
+    if (d.v5FileReveal) { revealFileInTree(d.v5FileReveal, false); return true; }
     if (d.v5FileBrowse) { addTab({ kind: 'files' }); loadProjectFiles(false); return true; }
     if (d.v5FileMode) { const fs = activeFileState(); if (fs) fs.mode = d.v5FileMode === 'raw' ? 'raw' : 'rendered'; onRender?.(true); return true; }
     if (d.v5FileFindToggle) { const fs = activeFileState(); if (fs) { fs.findOpen = !fs.findOpen; if (!fs.findOpen) fs.findQuery = ''; } onRender?.(true); return true; }
@@ -809,7 +870,7 @@ export function createRightPanelController({
       return true;
     }
     if (d.v5FileLightbox) { const fs = activeFileState(); if (fs?.data?.raw_url) openLightbox?.(fs.data.raw_url, fs.data.name || 'Image'); return true; }
-    if (d.v5OpenFile) { onOpenInteractive?.(); openFile(d.v5OpenFile); return true; }
+    if (d.v5OpenFile) { e.preventDefault?.(); e.stopPropagation?.(); if (d.v5KeepOverlay !== '1') onOpenInteractive?.(); openFile(d.v5OpenFile); return true; }
     if (d.v5FilesRefresh) { loadProjectFiles(true); return true; }
     if (d.v5ChangesRefresh) { loadChanges(true); return true; }
     if (d.v5ChangesBack) { changesState.selectedFile = ''; changesState.diff = ''; onRender?.(true); return true; }
@@ -855,37 +916,45 @@ export function createRightPanelController({
     if (e.target?.id === 'v5-files-q') { fileFilter = e.target.value; onRender?.(true); return true; }
     if (e.target?.id === 'v5-file-find-inp') { const fs = activeFileState(); if (fs) fs.findQuery = e.target.value; onRender?.(true); return true; }
     if (e.target?.id === 'v5-browser-url') { const bs = activeBrowserState(); if (bs) bs.draftUrl = e.target.value; return true; }
+    if (e.target?.id === 'v5-term-inp') { const ts = activeTerminalState(); if (ts) ts.cmdDraft = e.target.value; return true; }
     return false;
   };
   const handleSubmit = e => {
+    if (e.target?.id === 'v5-file-line-form') { e.preventDefault(); jumpToLine(e.target.querySelector?.('#v5-file-line-inp')?.value); return true; }
     if (e.target?.id === 'v5-browser-form') { e.preventDefault(); navigateBrowser(e.target.querySelector?.('#v5-browser-url')?.value || activeBrowserState()?.draftUrl); return true; }
+    if (e.target?.id === 'v5-term-form') { e.preventDefault(); const tid = e.target.dataset?.v5TermTab || tabStore.getActiveTabId(); runTerminalCommand(tid, e.target.querySelector?.('#v5-term-inp')?.value ?? activeTerminalState()?.cmdDraft ?? ''); return true; }
     return false;
   };
   const syncProject = (slug, scope = '') => {
-    const s = String(slug || '').trim();
-    const changed = tabStore.switchScope(scope || s || 'global');
-    if (changed) { fileFilter = ''; filesError = ''; }
-    if (s && lastChangesSlug !== s) { changesState.selectedFile = ''; changesState.diff = ''; loadChanges(true); }
+    const s = String(slug || '').trim(), changed = tabStore.switchScope(scope || s || 'global');
+    if (changed || s !== lastFilesSlug) { fileFilter = ''; filesError = ''; filesLoading = false; }
+    if (s !== lastChangesSlug) { Object.assign(changesState, { loading: false, error: '', isGit: false, branch: '', files: [], selectedFile: '', diff: '', diffLoading: false }); if (s) loadChanges(true); else lastChangesSlug = ''; }
     if (!open || !s) { if (changed) onRender?.(true); return; }
-    activateLazyForCurrent();
-    if (changed) onRender?.(true);
+    activateLazyForCurrent(); if (changed) onRender?.(true);
   };
 
   return {
     isOpen: () => open, isFullscreen: () => fullscreen, getTab: () => activeTabKind(), getActiveTabId: () => tabStore.getActiveTabId(),
     getTabs: () => tabStore.getTabs(), getWidth: () => width, setOpen, setFullscreen, startResize,
-    addTab, closeTab, openFile, openSubagentTab, navigateBrowser, syncProject,
+    openEmptyTab, replaceTab, addTab, closeTab, openFile, openSubagentTab, navigateBrowser, syncProject, jumpToLine, revealFileInTree,
+    ensureProjectFiles: () => loadProjectFiles(false), getProjectFiles: () => filesCache.get(currentSlug()) || [], getProjectArtifacts: () => artifactsCache.get(currentSlug()) || [], isFilesLoading: () => filesLoading,
+    getMentionedFiles: () => extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
     handleClick, handleAuxClick, handleInput, handleSubmit, handleMessage,
     getRenderProps: () => {
       const slug = currentSlug(), curFs = activeFileState() || {}, curBs = activeBrowserState() || { url: '', draftUrl: '', pickMode: false, history: [], historyIdx: -1, reloadSeq: 0, links: { saved: [], discovered: [] }, linksLoading: false, consoleErrors: [] };
-      const browserStatesById = new Map();
-      for (const t of tabStore.getTabs()) if (t.kind === 'browser') browserStatesById.set(t.id, tabStore.getBrowserState(t.id));
+      const curTs = activeTerminalState() || { cmdDraft: '', running: false, entries: [], cwd: '' };
+      const browserStatesById = new Map(), terminalStatesById = new Map();
+      for (const t of tabStore.getTabs()) {
+        if (t.kind === 'browser') browserStatesById.set(t.id, tabStore.getBrowserState(t.id));
+        if (t.kind === 'terminal') terminalStatesById.set(t.id, tabStore.getTerminalState(t.id));
+      }
       return {
-        open, tab: activeTabKind(), tabs: tabStore.getTabs(), activeTabId: tabStore.getActiveTabId(), addMenuOpen: tabStore.isAddMenuOpen(),
-        fullscreen, width, fileState: { ...curFs }, projectFiles: filesCache.get(slug) || [], mentionedFiles: extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
+        open, tab: activeTabKind(), tabs: tabStore.getTabs(), activeTabId: tabStore.getActiveTabId(),
+        fullscreen, width, fileState: { ...curFs }, projectFiles: filesCache.get(slug) || [], projectArtifacts: artifactsCache.get(slug) || [], mentionedFiles: extractSessionMentionedFiles(getSessionTasks?.() || [], getSessionSubagents?.() || []),
         filesLoading, filesError, fileFilter, fileFindOpen: Boolean(curFs.findOpen), fileFindQuery: String(curFs.findQuery || ''),
         expandedDirs: dirStateBySlug.get(slug) || new Map(), changesState: { ...changesState },
-        browserState: { ...curBs, links: linksCache.get(slug) || curBs.links, linksLoading }, browserStatesById, projectSlug: slug,
+        browserState: { ...curBs, links: linksCache.get(slug) || curBs.links, linksLoading }, browserStatesById,
+        terminalState: { ...curTs }, terminalStatesById, projectSlug: slug,
       };
     },
   };
@@ -914,22 +983,24 @@ export function renderCalmRailShellHtml({
   state, ui, projects, views, market,
   folderProjects = null, standaloneSessions = null, rightPanel = null, renderMd = null,
   taskOutcomeHtml = '', settingsBodyHtml = '', approvalBannerHtml = '',
-  agentLogsHtml = '', hasOlderLogs = false, loadingOlderLogs = false, agentSubagents = [], openSubTranscript = null, subTranscriptsById = null,
-  sessFollowUps = [], sessQuotes = [], sessElements = [], sessAttachments = [], sessDraft = '',
+  agentSubagents = [], openSubTranscript = null, subTranscriptsById = null,
+  sessFollowUps = [], sessQuotes = [], sessElements = [], sessAttachments = [], sessMentions = [], sessDraft = '',
   taskErrorRecoveryHtml = '', orchestratorLogsHtml = '',
-  overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '', taskOutcomeText = '', overlayOutcomeText = '',
-  overlayFollowUps = null, overlayQuotes = null, overlayElements = null, overlayAttachments = null, overlayDraft = null, unreadNav = null,
+  overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '',
+  overlayFollowUps = null, overlayQuotes = null, overlayElements = null, overlayAttachments = null, overlayMentions = null, overlayDraft = null, unreadNav = null,
   taskChoicesChip = null, expandedThreads = null, collapsedThreads = null,
-  homeAttachments = [], homeDraft = '', leadAttachments = [], leadDraft = '', esc,
+  promptTimeline = null, promptTimelineLoading = false, promptTimelineLoadingOlder = false, expandedTraces = null, expandedSteps = null, traceCache = null, sessionLogsRows = [],
+  homeAttachments = [], homeMentions = [], homeDraft = '', leadAttachments = [], leadMentions = [], leadDraft = '', quickOpenHtml = '', esc,
 }) {
   const now = state?.now || Date.now(), tasks = state?.tasks || [], aps = state?.approvals || [], apps = state?.apps || [], alwaysOn = state?.always_on_agents || [], regProjs = state?.projects || [];
   const waitT = tasks.filter(t => t && isTaskOwnerWaiting(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
-  const workT = tasks.filter(t => t && t.status === 'working' && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
   const fProjects = folderProjects ?? deriveFolderProjects(state), sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
   const railTab = ui.railTab === 'sessions' ? 'sessions' : 'projects';
   const nodeOn = n => (n?.online !== undefined ? Boolean(n.online) : (now - Number(n?.seen || 0)) < 90000);
   const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && nodeOn(n)));
-  const allAgents = deriveProjectAgents(tasks, regProjs);
+  const allAgents = deriveProjectAgents(tasks, regProjs, tasks);
+  const homeCtx = { allTasks: tasks, projects: regProjs };
+  const workCnt = allAgents.reduce((n, a) => n + filterVisibleSessionTasks(a.tasks, homeCtx).filter(t => isTaskInProgress(t, homeCtx)).length, 0);
   const waitCnt = waitT.length + aps.length + allAgents.reduce((n, a) => n + (Number(a.subOwnerWaiting) || 0), 0);
   const reqProjSlug = canonicalProjectSlug(ui.projectSlug, regProjs), hasOverlay = Number(ui.overlayTaskId || 0) > 0;
   let leadInfo = null;
@@ -963,7 +1034,7 @@ export function renderCalmRailShellHtml({
     const dur = formatTaskDurationCompact(t, now, ctx), durHtml = dur ? `<span class="v5-meta v5-dur" data-v5-duration="1">${esc(dur)}</span>` : '';
     if (t.status === 'needs') return `${durHtml}<span class="v5-exc${isNeedsError(t) ? ' alert' : ''}">${isNeedsError(t) ? 'Attention' : 'Waiting'}</span>`;
     if (t.status === 'working') return durHtml;
-    if (t.status === 'waiting_on') return `${durHtml}<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>`;
+    if (t.status === 'waiting_on' || isSubagentBackedWorking(t, ctx)) return `${durHtml}<span class="v5-meta">${esc(waitingBlockerLabel(t, ctx))}</span>`;
     if (t.status === 'open' || t.status === 'queued') return `${durHtml}<span class="v5-meta">Queued</span>`;
     if (t.status === 'idle' && !isTaskDone(t)) return `${durHtml}<span class="v5-meta">Paused</span>`;
     return `${durHtml}<span class="v5-meta">${esc(agoShort(now, t.updated))}</span>`;
@@ -975,9 +1046,9 @@ export function renderCalmRailShellHtml({
     const title = t.title || t.session_title || 'Task';
     return `<div class="${cls}" data-v5-task-row="${t.id}" data-v5-task-done="${isDoneRow ? '1' : '0'}" data-v5-task-unread="${isUnread ? '1' : '0'}"><button type="button" class="v5-srow-hit${isRead ? ' is-read' : ''}" data-v5-task="${t.id}" title="${esc(title)}">${leadHtml || taskStatusIconHtml(t, ctx)}<span class="v5-trunc">${esc(cleanLabel(title))}</span></button><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${threadBtnHtml}${moreBtn}${taskRightMeta(t, ctx)}<span class="v5-chev">${CHEV}</span></span></div>`;
   };
-  const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
+  const renderSessComposer = ({ active = true, fus = sessFollowUps, qs = sessQuotes, els = sessElements, atts = sessAttachments, mentions = sessMentions, draft = sessDraft, associatedTask = null, scopeKey = '', choicesChip = null, dockClean = true } = {}) => {
     const ph = choicesChip?.label ? 'Add an optional note or question…' : (associatedTask ? 'Follow up on this task…' : 'Message this agent…');
-    const formHtml = renderInlineComposerHtml({ formId: active ? 'v5-session-composer' : '', formDataAttr: active ? '' : 'data-v5-bg-comp="1"', formClass: 'v5-sess-comp', formExtraAttrs: associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '', inputId: active ? 'v5-session-inp' : '', target: 'session', scopeKey: associatedTask?.id ? `task:${associatedTask.id}` : scopeKey, placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, fus, qs, els, choicesChip, cleanLabel, esc });
+    const formHtml = renderInlineComposerHtml({ formId: active ? 'v5-session-composer' : '', formDataAttr: active ? '' : 'data-v5-bg-comp="1"', formClass: 'v5-sess-comp', formExtraAttrs: associatedTask?.id ? ` data-v5-assoc-task="${associatedTask.id}"` : '', inputId: active ? 'v5-session-inp' : '', target: 'session', scopeKey: associatedTask?.id ? `task:${associatedTask.id}` : scopeKey, placeholder: ph, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, fus, qs, els, mentions, choicesChip, cleanLabel, esc });
     return `<div class="v5-composer-dock${dockClean ? ' v5-dock-clean' : ''}"${active ? '' : ' aria-hidden="true"'}><div class="v5-composer-dock-in">${formHtml}</div></div>`;
   };
   const renderTaskDetailBody = (t, { aprHtml, outHtml, errRecHtml }) => {
@@ -992,7 +1063,7 @@ export function renderCalmRailShellHtml({
   const rpToggleBtn = (waitSubCnt = 0) => `<button type="button" class="v5-rp-toggle-btn${rpOpen ? ' on' : ''}" data-v5-rp-toggle="1" data-v5-rpanel-toggle="1" aria-pressed="${rpOpen}" aria-label="${rpOpen ? 'Hide right panel' : 'Toggle right panel'}" title="${rpOpen ? 'Hide right panel (⌘\\)' : 'Toggle right panel (⌘\\)'}">${IC.panel}${waitSubCnt > 0 ? '<span class="v5-rp-alert-dot" aria-hidden="true"></span>' : ''}</button>`;
   const taskLimit = Number(ui.taskLimit) > 0 ? Number(ui.taskLimit) : 60;
   const moreTasksBtn = rem => rem > 0 ? `<button type="button" class="v5-srow" data-v5-more-tasks="1" style="color:var(--honey);font-size:var(--t-meta);font-weight:500">Show ${rem} more</button>` : '';
-  const renderStartComposer = ({ slug = '', label = 'General', draft = leadDraft, atts = leadAttachments } = {}) => `<div class="v5-composer-dock v5-dock-clean"><div class="v5-composer-dock-in">${renderInlineComposerHtml({ formId: 'v5-lead-start-composer', formClass: 'v5-sess-comp', formExtraAttrs: ` data-v5-proj-slug="${esc(slug)}"`, inputId: 'v5-lead-start-inp', target: 'lead', placeholder: isNamedProject(slug) ? `Message ${label} lead agent…` : `Start a new session in ${label}…`, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, cleanLabel, esc })}</div></div>`;
+  const renderStartComposer = ({ slug = '', label = 'General', draft = leadDraft, atts = leadAttachments, mentions = leadMentions } = {}) => `<div class="v5-composer-dock v5-dock-clean"><div class="v5-composer-dock-in">${renderInlineComposerHtml({ formId: 'v5-lead-start-composer', formClass: 'v5-sess-comp', formExtraAttrs: ` data-v5-proj-slug="${esc(slug)}"`, inputId: 'v5-lead-start-inp', target: 'lead', placeholder: isNamedProject(slug) ? `Message ${label} lead agent…` : `Start a new session in ${label}…`, sendLabel: 'Send message', sendPrimary: true, sendIconHtml: IC.send, draft, atts, mentions, cleanLabel, esc })}</div></div>`;
 
   let main = '', panelSubagents = sortSessionSubagents(agentSubagents);
   if (ui.route === 'home') {
@@ -1025,9 +1096,9 @@ export function renderCalmRailShellHtml({
     const homeCompHtml = renderInlineComposerHtml({
       formId: 'v5-home-composer', formClass: 'v5-comp',
       inputId: 'v5-compose-inp', target: 'home', placeholder: 'Ask or delegate anything…', sendLabel: 'Send request', sendPrimary: false, sendIconHtml: IC.send,
-      draft: homeDraft, atts: homeAttachments, cleanLabel, esc,
+      draft: homeDraft, atts: homeAttachments, mentions: homeMentions, cleanLabel, esc,
     });
-    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workT.length} running</span></div>${homeCompHtml}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}${reviewSecHtml}</div>`;
+    main = `<div class="v5-canvas"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><h1 class="v5-h1">${esc(fmtDay(now))}</h1><span class="v5-muted">${waitCnt} waiting on you, ${workCnt} running</span></div>${homeCompHtml}${approvalBannerHtml ? `<div style="margin-bottom:20px">${approvalBannerHtml}</div>` : ''}${waitSecHtml}${reviewSecHtml}</div>`;
   } else if (ui.route === 'project') {
     const p = projects.find(x => x.slug === activeProjSlug) || (!activeProjSlug ? { slug: '', label: 'General', tasks: [], rep: null } : (projects[0] || { slug: activeProjSlug, label: prettySlug(activeProjSlug), tasks: [], rep: null }));
     const { agents } = groupProjectAgents(p.tasks, regProjs), pCtx = taskCtxFor([]), pBuckets = countAgentFilterBuckets(agents, pCtx), pTabs = buildTaskFilterTabs(pBuckets);
@@ -1059,9 +1130,9 @@ export function renderCalmRailShellHtml({
       const rt = sessionRuntimeStatus(agent.rep, agentTasks, { activeSubsCount: runningSubs.length, vmConnected, defaultNodes: projDefaultNodes });
       const isTransferring = Boolean(Number(ui.transferringTaskId || 0) > 0 && agentTasks.some(x => +x.id === +ui.transferringTaskId)), txStatus = String(ui.transferStatusText || 'Transferring to Cloud…');
       const txBanner = isTransferring ? `<div class="v5-tx-banner" role="status" aria-live="polite"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></div>` : '';
-      const visibleAgentTasks = filterVisibleSessionTasks(agentTasks), taskCtx = taskCtxFor(sortedSubs), buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
+      const taskCtx = taskCtxFor(sortedSubs), visibleAgentTasks = filterVisibleSessionTasks(agentTasks, taskCtx), buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
       const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
-      const filterTabs = buildTaskFilterTabs(buckets), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
+      const filterTabs = buildTaskFilterTabs({ ...buckets, prompts: promptTimeline?.prompts?.length || (visibleAgentTasks.length > 0 ? 1 : 0) }), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
       const filteredTasks = visibleAgentTasks.filter(t => matchesTaskFilter(t, atf, taskCtx)), orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
       const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads }), visGroups = threadGroups.slice(0, taskLimit);
       const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc, unreadDoneCount) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
@@ -1073,7 +1144,10 @@ export function renderCalmRailShellHtml({
         const n = g.children.length, tBtn = `<button type="button" class="v5-thread-btn" data-v5-thread-toggle="${g.rootKey}" aria-expanded="${g.expanded}" title="${g.expanded ? 'Collapse follow-ups' : 'Expand follow-ups'}"><span>${n} ${n === 1 ? 'follow-up' : 'follow-ups'}</span>${g.expanded ? CHEV_DOWN : CHEV}</button>`;
         return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
       };
-      const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${filterCtrl}${markAllBtn ? `<div class="v5-acts">${markAllBtn}</div>` : ''}</div><div class="v5-flat-list">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div></section>`;
+      const mainListHtml = atf === 'prompts'
+        ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, projectSlug: projSlug, expandedTraces, expandedSteps, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, esc })}`
+        : `<div class="v5-flat-list">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div>`;
+      const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${filterCtrl}${markAllBtn ? `<div class="v5-acts">${markAllBtn}</div>` : ''}</div>${mainListHtml}</section>`;
       const hdrTitle = namedSlug ? projLabel : agent.title;
       const subLbl = (namedSlug && gitBranch) ? gitBranch : (rt.location || rt.label);
       const subBtn = subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" data-v5-runtime-task="${agent.rep?.id || 0}" title="${esc(rt.label)}">${esc(subLbl)}</button>` : '';
@@ -1108,7 +1182,7 @@ export function renderCalmRailShellHtml({
     const ovAgent = ovT && ovT.assignee !== 'owner' ? (allAgents.find(a => a.key === sessionGroupKey(ovT)) || (isNamedProject(ovSlug) ? deriveProjectLead(ovSlug, state).leadAgent : null)) : null;
     const backLabel = ui.route === 'home' ? 'Home' : (isNamedProject(ovSlug) ? ovProjLabel : (ovAgent?.title || ovProjLabel || 'Back'));
     const ovBody = `<div class="v5-task-ov-inner">${renderTaskDetailBody(ovT, { aprHtml: overlayApprovalHtml || '', outHtml: overlayOutcomeHtml ?? taskOutcomeHtml, errRecHtml: overlayErrorRecoveryHtml || taskErrorRecoveryHtml })}</div>`;
-    const ovComp = ovT && ovT.assignee !== 'owner' && ovAgent ? renderSessComposer({ active: true, fus: overlayFollowUps ?? [], qs: overlayQuotes ?? [], els: overlayElements ?? [], atts: overlayAttachments ?? [], draft: overlayDraft ?? '', associatedTask: ovT, choicesChip: taskChoicesChip, dockClean: false }) : '';
+    const ovComp = ovT && ovT.assignee !== 'owner' && ovAgent ? renderSessComposer({ active: true, fus: overlayFollowUps ?? [], qs: overlayQuotes ?? [], els: overlayElements ?? [], atts: overlayAttachments ?? [], mentions: overlayMentions ?? [], draft: overlayDraft ?? '', associatedTask: ovT, choicesChip: taskChoicesChip, dockClean: false }) : '';
     const ovOwnerAct = ovT && ovT.assignee === 'owner' && ovT.status !== 'done' ? `<button type="button" class="v5-qbtn" data-v5-owner-done="${ovT.id}">Mark complete</button>` : '';
     const waitSubsCnt = panelSubagents.filter(isSubOwnerWaiting).length;
     main = `<div id="v5-task-canvas" class="v5-task-canvas" data-v5-task-canvas="${ui.overlayTaskId}"><header class="v5-sub-bar v5-task-ov-head"><div class="v5-crumb"><button type="button" class="v5-back-btn" data-v5-close-task-overlay="btn" title="${esc(`Back to ${backLabel} (Esc)`)}">${BACK_ARROW}<span>${esc(backLabel)}</span></button></div><div class="v5-acts" style="flex:none">${ovOwnerAct}${renderUnreadStepperHtml(unreadNav, esc)}${rpToggleBtn(waitSubsCnt)}</div></header><div class="v5-agent-wrap"><div class="v5-agent-scroll v5-task-ov-body">${ovBody}</div>${ovComp}</div></div>`;
@@ -1118,5 +1192,5 @@ export function renderCalmRailShellHtml({
   const modal = ui.settingsOpen ? `<div class="v5-backdrop" data-v5-close-modal="backdrop" role="dialog" aria-modal="true" aria-label="Settings"><div class="v5-modal"><div class="v5-modal-head v5-flex-sb"><span class="v5-h2">Settings</span><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-close-modal="btn">Esc</button></div></div><div class="v5-modal-body">${settingsBodyHtml}</div></div></div>` : '';
   const toast = ui.toast ? `<div class="v5-toast" role="status"><div class="v5-flex-sb"><span class="v5-h2">${esc(ui.toast.title)}</span><button type="button" class="v5-qbtn" data-v5-toast-close="1">Dismiss</button></div>${ui.toast.detail ? `<div class="v5-muted">${esc(ui.toast.detail)}</div>` : ''}${ui.toast.cmd ? `<div class="v5-cmd">${esc(ui.toast.cmd)}</div>` : ''}<div class="v5-acts">${ui.toast.cmd ? '<button type="button" class="v5-pbtn" data-v5-copy-toast="1">Copy command</button>' : ''}${ui.toast.taskId ? `<button type="button" class="v5-qbtn" data-v5-agent-task="${ui.toast.taskId}">Open session</button>` : ''}</div></div>` : '';
   const rpFull = Boolean(rightPanel?.open && rightPanel?.fullscreen), rpStyle = rightPanel?.width ? ` style="--v5-rp-w:${Math.round(Number(rightPanel.width))}px"` : '';
-  return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}${rpFull ? ' rpanel-full' : ''}"${rpStyle}><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-cmd="1" aria-label="Search">⌘K</button></div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main" role="main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div>${modal}${toast}`;
+  return `<div class="v5-shell${ui.drawerOpen ? ' drawer-open' : ''}${rpOpen ? ' rpanel-open' : ''}${rpFull ? ' rpanel-full' : ''}"${rpStyle}><div class="v5-mob-bar"><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-drawer="1" aria-label="Open navigation">Menu</button><button type="button" class="v5-brand" data-v5-route="home"><img src="icon.png" alt=""><span>Hive</span></button><button type="button" class="v5-qbtn" style="min-height:36px" data-v5-cmd="1" aria-label="Search">⌘K</button></div><div class="v5-scrim" data-v5-drawer="0"></div>${rail}<div id="v5-main" class="v5-main" role="main">${main}</div>${rightPanelHtml}</div><div id="v5-overlay-slot">${taskOverlayHtml}</div><div id="v5-ctx-slot">${ctxMenuHtml}</div><div id="v5-qopen-slot">${quickOpenHtml}</div>${modal}${toast}`;
 }

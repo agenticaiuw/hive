@@ -8,17 +8,25 @@ struct ProjectFileEntry: Identifiable, Equatable {
     let name: String
     let ext: String
     let size: Int
+    let modified: Int64
     let isMarkdown: Bool
     let isMentioned: Bool
+    let taskTitle: String
+    let source: String
+    var iconHint: String { !ext.isEmpty ? "f.\(ext)" : ((name as NSString).pathExtension.isEmpty ? path : name) }
 
-    init(path: String, name: String? = nil, size: Int = 0, isMentioned: Bool = false) {
+    init(path: String, name: String? = nil, size: Int = 0, isMentioned: Bool = false, modified: Int64 = 0, ext: String? = nil, taskTitle: String = "", source: String = "") {
         self.path = path
         let nm = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? (path as NSString).lastPathComponent
         self.name = nm.isEmpty ? path : nm
-        self.ext = (self.name as NSString).pathExtension.lowercased()
+        let cleanExt = (ext?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.isEmpty ? nil : $0 }
+        self.ext = cleanExt ?? (self.name as NSString).pathExtension.lowercased()
         self.size = size
+        self.modified = modified
         self.isMarkdown = ["md", "markdown", "mdx"].contains(self.ext)
         self.isMentioned = isMentioned
+        self.taskTitle = taskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.source = source.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -71,9 +79,70 @@ enum ProjectFileTreeBuilder {
     static func isNonRepoPath(_ raw: String) -> Bool {
         let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/").lowercased()
         let stripped = p.hasPrefix("/") ? String(p.dropFirst()) : p
-        return stripped.hasPrefix("api/files/") || stripped.hasPrefix("var/lib/hive/") || stripped.hasPrefix("tmp/")
-            || stripped.hasPrefix("private/tmp/") || stripped.hasPrefix("var/folders/")
+        return stripped.hasPrefix("api/files/") || stripped.hasPrefix("var/lib/hive/") || stripped.hasPrefix("private/var/lib/hive/")
+            || stripped.hasPrefix("tmp/") || stripped.hasPrefix("private/tmp/") || stripped.hasPrefix("var/folders/") || stripped.hasPrefix("private/var/folders/")
             || p.hasPrefix("http://") || p.hasPrefix("https://")
+    }
+
+    private static func normalizedArtifactBasename(_ raw: String) -> String {
+        let base = (raw as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let dash = base.firstIndex(of: "-"), dash > base.startIndex, base[..<dash].allSatisfy(\.isNumber) else { return base }
+        let rest = String(base[base.index(after: dash)...])
+        return rest.isEmpty ? base : rest
+    }
+    private static func apiFileRefKey(_ raw: String) -> String? {
+        let p = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/").lowercased()
+        let stripped = p.hasPrefix("/") ? String(p.dropFirst()) : p
+        guard stripped.hasPrefix("api/files/") else { return nil }
+        let tail = String(stripped.dropFirst("api/files/".count)).split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        return tail.isEmpty ? nil : tail
+    }
+    static func parseServerArtifacts(_ rawItems: [Any]) -> [ProjectFileEntry] {
+        var parsed: [(order: Int, entry: ProjectFileEntry)] = []
+        for (idx, item) in rawItems.enumerated() {
+            guard let d = item as? [String: Any] else { continue }
+            let idVal = (d["id"] as? NSNumber)?.int64Value ?? 0
+            let name = (d["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var path = (d["path"] as? String ?? d["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if path.isEmpty { path = idVal > 0 ? "/api/files/\(idVal)" : (!name.isEmpty ? "/api/files/\(name)" : "") }
+            if path.lowercased().hasPrefix("api/files/") { path = "/\(path)" }
+            guard !path.isEmpty else { continue }
+            let ext = d["ext"] as? String
+            let sz = (d["size"] as? NSNumber)?.intValue ?? 0
+            let mod = (d["modified"] as? NSNumber)?.int64Value ?? (d["at"] as? NSNumber)?.int64Value ?? 0
+            let tt = d["task_title"] as? String ?? "", src = d["source"] as? String ?? ""
+            parsed.append((idx, ProjectFileEntry(path: path, name: name.isEmpty ? nil : name, size: sz, isMentioned: true, modified: mod, ext: ext, taskTitle: tt, source: src)))
+        }
+        parsed.sort { a, b in a.entry.modified != b.entry.modified ? a.entry.modified > b.entry.modified : a.order < b.order }
+        var out: [ProjectFileEntry] = [], seenPath: Set<String> = [], seenRef: Set<String> = [], seenBase: Set<String> = []
+        for (_, e) in parsed {
+            let rk = apiFileRefKey(e.path), bn = normalizedArtifactBasename(e.name)
+            if !seenPath.insert(e.id).inserted { continue }
+            if let rk, !seenRef.insert(rk).inserted { continue }
+            if !bn.isEmpty && !seenBase.insert(bn).inserted { continue }
+            out.append(e)
+        }
+        return out
+    }
+    static func mergeArtifactsAndMentioned(serverArtifacts: [ProjectFileEntry], mentionedFiles: [ProjectFileEntry]) -> [ProjectFileEntry] {
+        var out: [ProjectFileEntry] = [], seenPath: Set<String> = [], seenRef: Set<String> = [], seenArtifactBase: Set<String> = []
+        for a in serverArtifacts {
+            let rk = apiFileRefKey(a.path), bn = normalizedArtifactBasename(a.name)
+            guard seenPath.insert(a.id).inserted else { continue }
+            if let rk, !seenRef.insert(rk).inserted { continue }
+            if !bn.isEmpty { seenArtifactBase.insert(bn) }
+            out.append(a)
+        }
+        for m in mentionedFiles {
+            guard seenPath.insert(m.id).inserted else { continue }
+            if let rk = apiFileRefKey(m.path), !seenRef.insert(rk).inserted { continue }
+            if isNonRepoPath(m.path) {
+                let bn = normalizedArtifactBasename(m.name)
+                if !bn.isEmpty && !seenArtifactBase.insert(bn).inserted { continue }
+            }
+            out.append(m)
+        }
+        return out
     }
 
     @MainActor static func collectMentionedFiles(
@@ -185,19 +254,21 @@ extension IdeStore {
     }
 
     @discardableResult
-    func openFileInRightPanel(target raw: String, projectSlug: String? = nil, baseDir: String? = nil) -> Bool {
-        openFileTab(path: raw, projectSlug: projectSlug, baseDir: baseDir) != nil
+    func openFileInRightPanel(target raw: String, projectSlug: String? = nil, baseDir: String? = nil, title: String? = nil) -> Bool {
+        openFileTab(path: raw, projectSlug: projectSlug, baseDir: baseDir, title: title) != nil
     }
 
     func fetchProjectFiles(slug rawSlug: String, force: Bool = false) {
         let slug = CalmRailModel.canonicalProjectSlug(rawSlug, projects: projects)
         guard !slug.isEmpty else {
             rightPanelProjectFiles = []
+            rightPanelProjectArtifacts = []
             rightPanelFilesSlug = ""
             return
         }
-        if !force && rightPanelFilesSlug == slug && !rightPanelProjectFiles.isEmpty { return }
+        if !force && rightPanelFilesSlug == slug && (!rightPanelProjectFiles.isEmpty || !rightPanelProjectArtifacts.isEmpty) { return }
         if rightPanelLoadingFiles && rightPanelFilesSlug == slug { return }
+        if rightPanelFilesSlug != slug { rightPanelProjectFiles = []; rightPanelProjectArtifacts = [] }
         rightPanelFilesSlug = slug
         rightPanelLoadingFiles = true
         let enc = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
@@ -211,6 +282,7 @@ extension IdeStore {
                 }
                 return (res as? [Any]) ?? []
             }()
+            let rawArtifacts: [Any] = (res as? [String: Any])?["artifacts"] as? [Any] ?? []
             var parsed: [ProjectFileEntry] = []
             var seen: Set<String> = []
             for item in rawItems {
@@ -222,7 +294,8 @@ extension IdeStore {
                     guard !p.isEmpty else { continue }
                     let nm = d["name"] as? String
                     let sz = (d["size"] as? NSNumber)?.intValue ?? 0
-                    let entry = ProjectFileEntry(path: p, name: nm, size: sz)
+                    let mod = (d["modified"] as? NSNumber)?.int64Value ?? 0
+                    let entry = ProjectFileEntry(path: p, name: nm, size: sz, modified: mod, ext: d["ext"] as? String)
                     if seen.insert(entry.id).inserted { parsed.append(entry) }
                 }
             }
@@ -231,6 +304,7 @@ extension IdeStore {
                 return a.path.lowercased() < b.path.lowercased()
             }
             rightPanelProjectFiles = parsed
+            rightPanelProjectArtifacts = ProjectFileTreeBuilder.parseServerArtifacts(rawArtifacts)
         }
     }
 
@@ -469,35 +543,31 @@ struct ProjectChangesPane: View {
                             FlatHairlineList {
                                 ForEach(Array(files.enumerated()), id: \.element.id) { idx, item in
                                     if idx > 0 { Hair() }
-                                    Button {
-                                        if item.isGit { loadDiff(for: item) }
-                                        else { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: "doc.text").font(.system(size: 12)).foregroundStyle(Ink.muted).frame(width: 14)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
-                                                if item.path != item.name {
-                                                    Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
-                                                }
-                                            }.frame(maxWidth: .infinity, alignment: .leading)
-                                            if item.isGit {
-                                                HStack(spacing: 4) {
-                                                    if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
-                                                    if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
-                                                    if item.added == 0 && item.removed == 0 {
-                                                        Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint)
-                                                    }
-                                                }.fixedSize()
-                                            } else if item.modifiedMs > 0 {
-                                                Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
-                                            }
-                                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                        }.padding(.horizontal, 6).padding(.vertical, 8).contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor().help(item.path)
-                                    .contextMenu {
-                                        Button("Open file tab") { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
-                                    }
+                                    HStack(spacing: 8) {
+                                        Button { _ = s.openFileTab(path: item.path, projectSlug: projectSlug, baseDir: localBaseDir) } label: {
+                                            FileTypeIcon(path: item.path)
+                                        }.buttonStyle(HandPlain()).handCursor().help("Open \(item.name)")
+                                        Button {
+                                            if item.isGit { loadDiff(for: item) }
+                                            else { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                VStack(alignment: .leading, spacing: 1) {
+                                                    Text(item.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                                                    if item.path != item.name { Text(item.path).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
+                                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                                if item.isGit {
+                                                    HStack(spacing: 4) {
+                                                        if item.added > 0 { Text("+\(item.added)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good) }
+                                                        if item.removed > 0 { Text("-\(item.removed)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.alert) }
+                                                        if item.added == 0 && item.removed == 0 { Text(item.status.capitalized).font(Ink.metaFont).foregroundStyle(Ink.faint) }
+                                                    }.fixedSize()
+                                                } else if item.modifiedMs > 0 { Text(IdeStore.ago(s.now, item.modifiedMs)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                            }.contentShape(Rectangle())
+                                        }.buttonStyle(HandPlain()).handCursor().help(item.path)
+                                    }.padding(.horizontal, 6).padding(.vertical, 8)
+                                    .contextMenu { Button("Open file tab") { _ = s.openFileInRightPanel(target: item.path, projectSlug: projectSlug, baseDir: localBaseDir) } }
                                 }
                             }
                         }
@@ -580,8 +650,8 @@ struct CalmRailRightPanel: View {
     @State private var fileFilter = ""
     @State private var expandedFolders: Set<String> = []
     @State private var initializedTreeSlug = ""
-    @State private var showAddTabMenu = false
     @State private var hoveredTabId: String? = nil
+    @FocusState private var terminalFocused: Bool
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
@@ -594,20 +664,27 @@ struct CalmRailRightPanel: View {
         return "Subagents"
     }
 
+    private var scopedServerArtifacts: [ProjectFileEntry] {
+        guard !projectSlug.isEmpty, s.rightPanelFilesSlug.caseInsensitiveCompare(projectSlug) == .orderedSame else { return [] }
+        return s.rightPanelProjectArtifacts
+    }
+
     private var mentionedFiles: [ProjectFileEntry] {
-        ProjectFileTreeBuilder.collectMentionedFiles(
+        let localMentioned = ProjectFileTreeBuilder.collectMentionedFiles(
             sessionTasks: sessionTasks, allTasks: s.allTasks, subagents: sortedSubs,
             taskOutcomes: s.taskOutcomes, projectSlug: projectSlug, projects: s.projects
         )
+        return ProjectFileTreeBuilder.mergeArtifactsAndMentioned(serverArtifacts: scopedServerArtifacts, mentionedFiles: localMentioned)
     }
 
     private var filteredMentionedFiles: [ProjectFileEntry] {
         let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return mentionedFiles }
-        return mentionedFiles.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) }
+        return mentionedFiles.filter { $0.name.lowercased().contains(q) || $0.path.lowercased().contains(q) || $0.taskTitle.lowercased().contains(q) }
     }
 
     private var filteredTreeFiles: [ProjectFileEntry] {
+        guard !projectSlug.isEmpty, s.rightPanelFilesSlug.caseInsensitiveCompare(projectSlug) == .orderedSame else { return [] }
         var seen: Set<String> = []
         var out: [ProjectFileEntry] = []
         for f in s.rightPanelProjectFiles where !ProjectFileTreeBuilder.isNonRepoPath(f.path) {
@@ -624,41 +701,38 @@ struct CalmRailRightPanel: View {
             Hair()
             if let tab = activeTab {
                 switch tab.kind {
-                case .subagents:
-                    subagentsBody
-                case .subagent:
-                    subagentTabBody(tab)
-                case .files:
-                    filesBody
-                case .file:
-                    fileTabBody(tab)
+                case .empty: emptyTabBody(tab)
+                case .terminal: terminalTabBody
+                case .subagents: subagentsBody
+                case .subagent: subagentTabBody(tab)
+                case .files: filesBody
+                case .file: fileTabBody(tab)
                 case .changes:
-                    ProjectChangesPane(
-                        s: s, projectSlug: projectSlug, localBaseDir: localBaseDir,
-                        onQuote: { snippet in
-                            if let onQuote { onQuote(snippet) }
-                            else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied quote") }
-                        }
-                    )
+                    ProjectChangesPane(s: s, projectSlug: projectSlug, localBaseDir: localBaseDir, onQuote: { snippet in
+                        if let onQuote { onQuote(snippet) } else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied quote") }
+                    })
                 case .browser:
                     ProjectBrowserPanel(
                         s: s, tabId: tab.id, initialURL: tab.url, projectSlug: projectSlug, sessionTasks: sessionTasks,
-                        onPickElement: onPickElement,
-                        onURLChanged: { url, title in s.updateBrowserTabURL(tabId: tab.id, url: url, pageTitle: title) },
+                        onPickElement: onPickElement, onURLChanged: { url, title in s.updateBrowserTabURL(tabId: tab.id, url: url, pageTitle: title) },
                         onSendConsoleErrors: { snippet in
-                            if let onQuote { onQuote(snippet) }
-                            else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied console errors") }
+                            if let onQuote { onQuote(snippet) } else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); s.flash("Copied console errors") }
                         }
                     ).id(tab.id)
                 }
             } else {
                 VStack(spacing: 10) {
                     Text("No open panel tabs").font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                    Button("Open Files") { _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug) }.buttonStyle(Pill())
+                    Button("New Tab") { _ = s.openEmptyTab(projectSlug: projectSlug) }.buttonStyle(Pill())
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(Ink.bg)
+        .overlay {
+            if s.rightPanelQuickOpen {
+                RightPanelQuickOpenView(s: s, projectSlug: projectSlug, localBaseDir: localBaseDir, mentionedFiles: mentionedFiles, onDismiss: { s.rightPanelQuickOpen = false })
+            }
+        }
         .onAppear {
             if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
         }
@@ -666,7 +740,7 @@ struct CalmRailRightPanel: View {
             fileFilter = ""; expandedFolders = []; initializedTreeSlug = ""
             s.rightPanelFileModel.target = nil; s.rightPanelShowFilesList = true
             if !next.isEmpty { s.fetchProjectFiles(slug: next) }
-            else { s.rightPanelProjectFiles = []; s.rightPanelFilesSlug = "" }
+            else { s.rightPanelProjectFiles = []; s.rightPanelProjectArtifacts = []; s.rightPanelFilesSlug = "" }
         }
         .onChange(of: s.activeRightPanelTabId) { _, _ in
             if s.activeRightPanelTab?.kind == .files && !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
@@ -682,41 +756,10 @@ struct CalmRailRightPanel: View {
                     ForEach(tabs) { tab in
                         dynamicPanelTab(tab, on: tab.id == activeId)
                     }
-                    Button { showAddTabMenu.toggle() } label: {
+                    Button { _ = s.openEmptyTab(projectSlug: projectSlug) } label: {
                         Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted)
-                            .frame(width: 24, height: 24).background(showAddTabMenu ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 6)).contentShape(Rectangle())
-                    }
-                    .buttonStyle(HandPlain()).handCursor().help("New panel tab")
-                    .popover(isPresented: $showAddTabMenu, arrowEdge: .bottom) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            DarkPopoverRow(title: "Open File…", icon: "doc.text") {
-                                showAddTabMenu = false
-                                _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug)
-                                if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
-                            }
-                            DarkPopoverRow(title: "New Browser Tab", icon: "globe") {
-                                showAddTabMenu = false
-                                _ = s.openBrowserTab(url: "", projectSlug: projectSlug)
-                            }
-                            DarkPopoverRow(title: "Project Changes", icon: "arrow.left.arrow.right") {
-                                showAddTabMenu = false
-                                _ = s.openBuiltInTab(kind: .changes, projectSlug: projectSlug)
-                            }
-                            DarkPopoverRow(title: "Inspect Subagent", icon: "person.2") {
-                                showAddTabMenu = false
-                                _ = s.openBuiltInTab(kind: .subagents, projectSlug: projectSlug)
-                            }
-                            if !sortedSubs.isEmpty {
-                                Hair().padding(.vertical, 2)
-                                ForEach(sortedSubs.prefix(5)) { sub in
-                                    DarkPopoverRow(title: sub.name.isEmpty ? "Subagent" : sub.name, icon: sub.isWorking ? "bolt" : "person") {
-                                        showAddTabMenu = false
-                                        _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug)
-                                    }
-                                }
-                            }
-                        }.padding(6).frame(minWidth: 196).background(Ink.card).preferredColorScheme(.dark)
-                    }
+                            .frame(width: 24, height: 24).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).handCursor().help("New Tab")
                 }
             }
             Button { s.rightPanelFullscreen.toggle() } label: {
@@ -748,7 +791,13 @@ struct CalmRailRightPanel: View {
         let showClose = tab.closable && (on || hoveredTabId == tab.id)
         return HStack(spacing: 4) {
             Button { s.selectRightPanelTab(id: tab.id) } label: {
-                Text(label).font(Ink.metaFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1).frame(maxWidth: 132, alignment: .leading)
+                HStack(spacing: 5) {
+                    if tab.kind == .file {
+                        let iconPath = ((tab.target as NSString).pathExtension.isEmpty && !(tab.title as NSString).pathExtension.isEmpty) ? tab.title : (tab.target.isEmpty ? tab.title : tab.target)
+                        FileTypeIcon(path: iconPath, size: 11)
+                    }
+                    Text(label).font(Ink.metaFont(.medium)).foregroundStyle(on ? Ink.text : Ink.muted).lineLimit(1).frame(maxWidth: 132, alignment: .leading)
+                }
             }.buttonStyle(HandPlain()).handCursor()
             if showClose {
                 Button { s.closeRightPanelTab(id: tab.id) } label: {
@@ -760,6 +809,119 @@ struct CalmRailRightPanel: View {
         .background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6))
         .onHover { over in hoveredTabId = over ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId) }
         .fixedSize()
+    }
+
+    private func emptyLauncherRow(_ icon: String, _ title: String, _ subtitle: String, tap: @escaping () -> Void) -> some View {
+        Button(action: tap) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                    if !subtitle.isEmpty { Text(subtitle).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+            }.padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
+        }.buttonStyle(HandPlain()).handCursor()
+    }
+
+    @ViewBuilder private func emptyTabBody(_ tab: RightPanelTabItem) -> some View {
+        let cwdPath = (localBaseDir?.isEmpty == false ? localBaseDir! : s.activeCwd)
+        let cwdShort = (cwdPath as NSString).abbreviatingWithTildeInPath
+        let liveSubs: [SubagentItem] = { var seen: Set<String> = []; return (ownerWaitingSubs + activeSubs).filter { seen.insert($0.id).inserted } }()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("New Tab").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 2)
+                    FlatHairlineList {
+                        emptyLauncherRow("doc.text", "Open File", "Browse or fuzzy-jump project files (⌘P)") {
+                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:files", kind: .files, title: "Files", projectSlug: projectSlug))
+                            if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
+                        }
+                        Hair()
+                        emptyLauncherRow("terminal", "Terminal", cwdShort) {
+                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "terminal:\(UUID().uuidString.prefix(8))", kind: .terminal, title: "Terminal", projectSlug: projectSlug))
+                        }
+                        Hair()
+                        emptyLauncherRow("globe", "Browser", "Preview URL and pick page elements") {
+                            let url = s.rightPanelBrowserURL
+                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "browser:\(UUID().uuidString.prefix(8))", kind: .browser, title: IdeStore.browserTabLabel(url: url, pageTitle: ""), url: url, projectSlug: projectSlug))
+                        }
+                        Hair()
+                        emptyLauncherRow("arrow.left.arrow.right", "Review Changes", "Inspect diffs and modified files") {
+                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:changes", kind: .changes, title: "Changes", projectSlug: projectSlug))
+                        }
+                        Hair()
+                        emptyLauncherRow("person.2", "Subagents", sortedSubs.isEmpty ? "Inspect delegated workers" : "\(sortedSubs.count) in session") {
+                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug))
+                        }
+                    }
+                }
+                if !liveSubs.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Active Subagents").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                            Spacer(); Text("\(liveSubs.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                        }.padding(.horizontal, 2)
+                        FlatHairlineList {
+                            ForEach(Array(liveSubs.enumerated()), id: \.element.id) { idx, sub in
+                                if idx > 0 { Hair() }
+                                let snippet = sub.isOwnerWaiting ? (sub.needsSummary.isEmpty ? "Waiting for your reply" : sub.needsSummary) : (sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine)
+                                Button {
+                                    let title = sub.name.isEmpty ? "Subagent" : sub.name, pTid = sessionItem?.id ?? sub.taskId
+                                    _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "sub:\(sub.id)", kind: .subagent, title: title, subId: sub.id, taskId: pTid, projectSlug: projectSlug))
+                                    s.openSubagentHistory(sub, parentTaskId: pTid > 0 ? pTid : nil)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        TaskStatusIcon(sub.isOwnerWaiting ? .waiting : .running)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                            Text(snippet).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                        Text(sub.isOwnerWaiting ? "Waiting" : "Running").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).fixedSize()
+                                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                    }.padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
+                                }.buttonStyle(HandPlain()).handCursor()
+                            }
+                        }
+                    }
+                }
+            }.padding(16)
+        }.scrollIndicators(.never)
+    }
+
+    @ViewBuilder private var terminalTabBody: some View {
+        let cwdPath = (localBaseDir?.isEmpty == false ? localBaseDir! : s.activeCwd)
+        let cwdShort = (cwdPath as NSString).abbreviatingWithTildeInPath
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Terminal").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
+                Text(cwdShort).font(mono(11)).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 4)
+                if !s.termLog.isEmpty {
+                    Button("Clear") { s.termLog = "" }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                        .padding(.horizontal, 7).frame(height: 22).background(Ink.bg, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
+                }
+            }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
+            Hair()
+            ScrollView {
+                Group {
+                    if s.termLog.isEmpty { Text("Run shell commands in \(cwdShort)…").foregroundStyle(Ink.faint) }
+                    else {
+                        Text(TraceCraftHelpers.renderAnsiTerminalOutput(s.termLog, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir)).foregroundStyle(Ink.muted)
+                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir); return .handled })
+                    }
+                }.font(mono(12)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            }.defaultScrollAnchor(.bottom).scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Hair()
+            HStack(spacing: 8) {
+                Text("$").font(mono(12.5)).foregroundStyle(Ink.honey)
+                TextField("Enter command…", text: $s.termInput).textFieldStyle(.plain).font(mono(12.5)).foregroundStyle(Ink.text)
+                    .focused($terminalFocused).onSubmit { s.runTerminalCommand(cwd: cwdPath) }
+                Button("Run") { s.runTerminalCommand(cwd: cwdPath) }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium))
+                    .foregroundStyle(s.termInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Ink.faint : Ink.honey)
+                    .disabled(s.termInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }.padding(.horizontal, 12).padding(.vertical, 10).background(Ink.side)
+        }.onAppear { terminalFocused = true }
     }
 
     @ViewBuilder private func fileTabBody(_ tab: RightPanelTabItem) -> some View {
@@ -778,6 +940,10 @@ struct CalmRailRightPanel: View {
                 }
             },
             onShowFilesList: { _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug) },
+            onOpenBreadcrumbDir: { dir in
+                _ = s.openBuiltInTab(kind: .files, projectSlug: projectSlug)
+                if !dir.isEmpty { expandedFolders.insert(dir); initializedTreeSlug = projectSlug }
+            },
             onQuote: onQuote
         ).id(tab.id)
     }
@@ -797,7 +963,7 @@ struct CalmRailRightPanel: View {
                 }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
             }.padding(.horizontal, 12).frame(height: 38).background(Ink.bg)
             Hair()
-            SubagentHistoryBody(sub: matched, s: s, opened: $openedSubSteps)
+            SubagentHistoryBody(sub: matched, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
                 .onAppear { if s.inspectedSubagent?.id != matched.id { s.openSubagentHistory(matched, parentTaskId: tab.taskId > 0 ? tab.taskId : sessionItem?.id) } }
         }.id(tab.id)
     }
@@ -805,17 +971,11 @@ struct CalmRailRightPanel: View {
     @ViewBuilder private var subagentsBody: some View {
         if let rawSub = s.inspectedSubagent {
             let sub = sortedSubs.first(where: { $0.id == rawSub.id }) ?? rawSub
-            let isErr = sub.isError
-            let isOwnerWait = sub.isOwnerWaiting
-            let isParentWait = sub.isParentWaiting
-            let isHarnessPause = sub.isHarnessPaused
+            let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Button { s.inspectedSubagent = nil } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            Text("Subagents").font(Ink.metaFont(.medium))
-                        }.foregroundStyle(Ink.muted).contentShape(Rectangle())
+                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)); Text("Subagents").font(Ink.metaFont(.medium)) }.foregroundStyle(Ink.muted).contentShape(Rectangle())
                     }.buttonStyle(HandPlain()).handCursor()
                     Spacer(minLength: 4)
                     if sub.isWorking { Spinner(accent: true) }
@@ -824,79 +984,45 @@ struct CalmRailRightPanel: View {
                     else if isParentWait { Tag(text: "Waiting on lead", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     else if isHarnessPause { Tag(text: "Paused by check", color: Ink.muted, fill: Ink.hover).fixedSize() }
                     Button { s.refreshInspectedSubagent() } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Ink.muted)
-                            .frame(width: 24, height: 24)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                     }.buttonStyle(HandPlain()).handCursor().help("Refresh subagent transcript")
-                }
-                .padding(.horizontal, 12).frame(height: 40)
-                .background(Ink.card)
+                }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
                 Hair()
                 HStack(spacing: 6) {
-                    Text(sub.name.isEmpty ? "Subagent" : sub.name)
-                        .font(Ink.bodyFont(.medium))
-                        .foregroundStyle(Ink.text)
-                        .lineLimit(1)
+                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                     Spacer()
                     let modelMeta = [sub.model, sub.effort].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: ", ")
-                    if !modelMeta.isEmpty {
-                        Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(Ink.bg)
+                    if !modelMeta.isEmpty { Text(modelMeta).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1) }
+                }.padding(.horizontal, 14).padding(.vertical, 8).background(Ink.bg)
                 Hair()
-                SubagentHistoryBody(sub: sub, s: s, opened: $openedSubSteps)
+                SubagentHistoryBody(sub: sub, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, s: s, opened: $openedSubSteps)
             }
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("Subagents").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                        Spacer()
-                        Text(activeSubs.isEmpty ? "\(sortedSubs.count) total" : "\(activeSubs.count) running, \(sortedSubs.count) total")
-                            .font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                        Text("Subagents").font(Ink.subheadFont).foregroundStyle(Ink.text); Spacer()
+                        Text(activeSubs.isEmpty ? "\(sortedSubs.count) total" : "\(activeSubs.count) running, \(sortedSubs.count) total").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
                     }
                     if !pausedSubs.isEmpty {
                         let fallbackIds = pausedSubs.map(\.taskId)
                         HStack(spacing: 8) {
-                            Button {
-                                s.resumePausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds)
-                            } label: {
-                                Text("Resume paused (\(pausedSubs.count))")
-                                    .font(Ink.metaFont(.medium).monospacedDigit())
-                                    .foregroundStyle(Ink.text)
-                                    .padding(.horizontal, 10).frame(height: 26)
-                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                            Button { s.resumePausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds) } label: {
+                                Text("Resume paused (\(pausedSubs.count))").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 26)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
                             }.buttonStyle(HandPlain()).handCursor()
-                            Button {
-                                s.dismissPausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds)
-                            } label: {
-                                Text("Dismiss paused")
-                                    .font(Ink.metaFont(.medium))
-                                    .foregroundStyle(Ink.muted)
-                                    .padding(.horizontal, 10).frame(height: 26)
-                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                            Button { s.dismissPausedSubagents(parentTaskId: sessionItem?.id ?? 0, fallbackSubIds: fallbackIds) } label: {
+                                Text("Dismiss paused").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 10).frame(height: 26)
+                                    .background(Ink.card, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                             }.buttonStyle(HandPlain()).handCursor()
                             Spacer()
                         }
                     }
                     if sortedSubs.isEmpty {
-                        Text("No subagents in this session yet.")
-                            .font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                            .padding(.vertical, 8)
+                        Text("No subagents in this session yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 8)
                     } else {
-                        VStack(spacing: 0) {
-                            ForEach(Array(sortedSubs.enumerated()), id: \.element.id) { idx, sub in
-                                if idx > 0 { Hair() }
-                                rightPanelSubagentRow(sub)
-                            }
-                        }
+                        VStack(spacing: 0) { ForEach(Array(sortedSubs.enumerated()), id: \.element.id) { idx, sub in if idx > 0 { Hair() }; rightPanelSubagentRow(sub) } }
                     }
                 }.padding(14)
             }.scrollIndicators(.never)
@@ -904,147 +1030,76 @@ struct CalmRailRightPanel: View {
     }
 
     private func rightPanelSubagentRow(_ sub: SubagentItem) -> some View {
-        let isErr = sub.isError
-        let isOwnerWait = sub.isOwnerWaiting
-        let isParentWait = sub.isParentWaiting
-        let isHarnessPause = sub.isHarnessPaused
-        let canAct = sub.isPausedOrError && sub.taskId > 0
-        let rightText = isErr ? "Stopped with error"
-            : (isOwnerWait ? "Waiting for your input"
-               : (isParentWait ? "Waiting on lead"
-                  : (isHarnessPause ? "Paused by check"
-                     : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
+        let isErr = sub.isError, isOwnerWait = sub.isOwnerWaiting, isParentWait = sub.isParentWaiting, isHarnessPause = sub.isHarnessPaused, canAct = sub.isPausedOrError && sub.taskId > 0
+        let rightText = isErr ? "Stopped with error" : (isOwnerWait ? "Waiting for your input" : (isParentWait ? "Waiting on lead" : (isHarnessPause ? "Paused by check" : (sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done")))))
         let subGlyph: TaskStatusGlyph = isErr ? .error : (isOwnerWait ? .waiting : (sub.isWorking ? .running : ((isParentWait || isHarnessPause) ? .dependency : .readDone)))
         let textColor: Color = isErr ? Ink.alert : (isOwnerWait ? Ink.warn : (sub.isWorking ? Ink.honey : ((isParentWait || isHarnessPause) ? Ink.muted : Ink.faint)))
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug)
-            } label: {
+            Button { _ = s.openSubagentTab(subId: sub.id, title: sub.name.isEmpty ? "Subagent" : sub.name, taskId: sessionItem?.id ?? sub.taskId, projectSlug: projectSlug) } label: {
                 HStack(spacing: 8) {
                     TaskStatusIcon(subGlyph)
-                    Text(sub.name.isEmpty ? "Subagent" : sub.name)
-                        .font(Ink.bodyFont(.medium))
-                        .foregroundStyle(Ink.text)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(rightText)
-                        .font(Ink.metaFont(.medium).monospacedDigit())
-                        .foregroundStyle(textColor)
-                        .fixedSize()
+                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(rightText).font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(textColor).fixedSize()
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                }
-                .contentShape(Rectangle())
+                }.contentShape(Rectangle())
             }.buttonStyle(HandPlain()).handCursor()
             if canAct {
                 HStack(spacing: 6) {
-                    Button { s.retrySubagent(taskId: sub.taskId) } label: {
-                        Text("Resume")
-                            .font(Ink.metaFont(.medium))
-                            .foregroundStyle(Ink.text)
-                            .padding(.horizontal, 8).frame(height: 22)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.strong))
-                    }.buttonStyle(HandPlain()).handCursor()
-                    Button { s.dismissSubagent(taskId: sub.taskId) } label: {
-                        Text("Dismiss")
-                            .font(Ink.metaFont(.medium))
-                            .foregroundStyle(Ink.muted)
-                            .padding(.horizontal, 8).frame(height: 22)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
-                    }.buttonStyle(HandPlain()).handCursor()
+                    Button { s.retrySubagent(taskId: sub.taskId) } label: { Text("Resume").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).padding(.horizontal, 8).frame(height: 22).background(Ink.card, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.strong)) }.buttonStyle(HandPlain()).handCursor()
+                    Button { s.dismissSubagent(taskId: sub.taskId) } label: { Text("Dismiss").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 22).background(Ink.card, in: RoundedRectangle(cornerRadius: 5)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor()
                     Spacer()
-                }
-                .padding(.leading, 22)
+                }.padding(.leading, 22)
             }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
+        }.padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     @ViewBuilder private var filesBody: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text)
-                Spacer(minLength: 4)
+                Text("Project files").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text); Spacer(minLength: 4)
+                Button { s.rightPanelQuickOpen = true } label: {
+                    Text("⌘P").font(mono(10.5)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 24)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Quick open file (⌘P)")
                 if !projectSlug.isEmpty {
                     Button { s.fetchProjectFiles(slug: projectSlug, force: true) } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Ink.muted)
-                            .frame(width: 24, height: 24)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                        Image(systemName: "arrow.clockwise").font(.system(size: 11)).foregroundStyle(Ink.muted).frame(width: 24, height: 24)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                     }.buttonStyle(HandPlain()).handCursor().help("Refresh project files")
                 }
-            }
-            .padding(.horizontal, 12).frame(height: 40)
-            .background(Ink.card)
+            }.padding(.horizontal, 12).frame(height: 40).background(Ink.card)
             Hair()
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                TextField("Filter files…", text: $fileFilter)
-                    .textFieldStyle(.plain)
-                    .font(Ink.metaFont)
-                    .foregroundStyle(Ink.text)
-                if !fileFilter.isEmpty {
-                    Button { fileFilter = "" } label: {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                    }.buttonStyle(HandPlain()).handCursor()
-                }
-            }
-            .padding(.horizontal, 10).frame(height: 30)
-            .background(Ink.side)
+                TextField("Filter files…", text: $fileFilter).textFieldStyle(.plain).font(Ink.metaFont).foregroundStyle(Ink.text)
+                if !fileFilter.isEmpty { Button { fileFilter = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()).handCursor() }
+            }.padding(.horizontal, 10).frame(height: 30).background(Ink.side)
             Hair()
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    let mentioned = filteredMentionedFiles
-                    let treeFiles = filteredTreeFiles
-                    let q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let mentioned = filteredMentionedFiles, treeFiles = filteredTreeFiles, q = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines)
                     let treeNodes = ProjectFileTreeBuilder.buildTree(from: treeFiles, baseDir: localBaseDir)
                     let effectiveExpanded = initializedTreeSlug == projectSlug ? expandedFolders : ProjectFileTreeBuilder.defaultExpandedFolders(for: treeNodes)
                     let treeRows = ProjectFileTreeBuilder.flatten(nodes: treeNodes, expanded: effectiveExpanded, forceExpandAll: !q.isEmpty)
                     if s.rightPanelLoadingFiles && treeFiles.isEmpty && mentioned.isEmpty {
-                        HStack(spacing: 8) {
-                            Spinner()
-                            Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                        }.padding(16)
+                        HStack(spacing: 8) { Spinner(); Text("Loading project files…").font(Ink.metaFont).foregroundStyle(Ink.faint) }.padding(16)
                     } else if treeRows.isEmpty && mentioned.isEmpty {
-                        Text("No project or mentioned files found yet.")
-                            .font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                            .padding(14)
+                        Text("No project or mentioned files found yet.").font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
                     } else {
                         if !mentioned.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("Mentioned in session").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Spacer()
-                                    Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                }.padding(.horizontal, 2)
-                                FlatHairlineList {
-                                    ForEach(Array(mentioned.prefix(24).enumerated()), id: \.element.id) { idx, file in
-                                        if idx > 0 { Hair() }
-                                        fileRowButton(file, depth: 0, showSubtitle: file.path != file.name)
-                                    }
-                                }
+                                HStack { Text(scopedServerArtifacts.isEmpty ? "Mentioned in session" : "Artifacts & deliverables").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(mentioned.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2)
+                                FlatHairlineList { ForEach(Array(mentioned.prefix(32).enumerated()), id: \.element.id) { idx, file in if idx > 0 { Hair() }; fileRowButton(file, depth: 0, showSubtitle: !file.taskTitle.isEmpty || (file.path != file.name && !file.path.lowercased().hasPrefix("/api/files/"))) } }
                             }
                         }
                         if !treeRows.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                if !mentioned.isEmpty {
-                                    HStack {
-                                        Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                        Spacer()
-                                        Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                    }.padding(.horizontal, 2)
-                                }
+                                if !mentioned.isEmpty { HStack { Text("Project files").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer(); Text("\(treeFiles.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }.padding(.horizontal, 2) }
                                 LazyFlatHairlineList {
                                     ForEach(Array(treeRows.prefix(240).enumerated()), id: \.element.id) { idx, row in
                                         if idx > 0 { Hair() }
-                                        if row.node.isFolder {
-                                            folderRowButton(row, seedExpanded: effectiveExpanded)
-                                        } else if let file = row.node.file {
-                                            fileRowButton(file, depth: row.depth, showSubtitle: false)
-                                        }
+                                        if row.node.isFolder { folderRowButton(row, seedExpanded: effectiveExpanded) }
+                                        else if let file = row.node.file { fileRowButton(file, depth: row.depth, showSubtitle: false, inTree: true) }
                                     }
                                 }
                             }
@@ -1057,81 +1112,31 @@ struct CalmRailRightPanel: View {
 
     private func folderRowButton(_ row: ProjectFileTreeRow, seedExpanded: Set<String>) -> some View {
         Button {
-            if initializedTreeSlug != projectSlug {
-                expandedFolders = seedExpanded
-                initializedTreeSlug = projectSlug
-            }
-            if expandedFolders.contains(row.node.folderPath) {
-                expandedFolders.remove(row.node.folderPath)
-            } else {
-                expandedFolders.insert(row.node.folderPath)
-            }
+            if initializedTreeSlug != projectSlug { expandedFolders = seedExpanded; initializedTreeSlug = projectSlug }
+            if expandedFolders.contains(row.node.folderPath) { expandedFolders.remove(row.node.folderPath) } else { expandedFolders.insert(row.node.folderPath) }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Ink.faint)
-                    .rotationEffect(.degrees(row.isExpanded ? 90 : 0))
-                    .frame(width: 10)
-                Image(systemName: row.isExpanded ? "folder.fill" : "folder")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Ink.muted)
-                    .frame(width: 15)
-                Text(row.node.name)
-                    .font(Ink.bodyFont(.medium))
-                    .foregroundStyle(Ink.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("\(row.node.fileCount)")
-                    .font(Ink.metaFont.monospacedDigit())
-                    .foregroundStyle(Ink.faint)
-                    .fixedSize()
-            }
-            .padding(.leading, 10 + CGFloat(row.depth) * 14)
-            .padding(.trailing, 12)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
+                Image(systemName: "chevron.right").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.faint).rotationEffect(.degrees(row.isExpanded ? 90 : 0)).frame(width: 10)
+                Image(systemName: row.isExpanded ? "folder.fill" : "folder").font(.system(size: 12)).foregroundStyle(Ink.muted).frame(width: 15)
+                Text(row.node.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                Text("\(row.node.fileCount)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+            }.padding(.leading, 10 + CGFloat(row.depth) * 14).padding(.trailing, 12).padding(.vertical, 7).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).handCursor().help(row.node.folderPath)
     }
 
-    private func fileRowButton(_ file: ProjectFileEntry, depth: Int, showSubtitle: Bool) -> some View {
-        Button {
-            _ = s.openFileInRightPanel(
-                target: file.path,
-                projectSlug: projectSlug.isEmpty ? nil : projectSlug,
-                baseDir: localBaseDir
-            )
-        } label: {
+    private func fileRowButton(_ file: ProjectFileEntry, depth: Int, showSubtitle: Bool, inTree: Bool = false) -> some View {
+        let sub = !file.taskTitle.isEmpty ? CalmRailModel.cleanTitle(file.taskTitle) : file.path
+        return Button { _ = s.openFileInRightPanel(target: file.path, projectSlug: projectSlug.isEmpty ? nil : projectSlug, baseDir: localBaseDir, title: file.name) } label: {
             HStack(spacing: 7) {
-                Image(systemName: file.isMarkdown ? "doc.richtext" : "doc.text")
-                    .font(.system(size: 12))
-                    .foregroundStyle(file.isMarkdown ? Ink.honey : Ink.muted)
-                    .frame(width: 15)
+                FileTypeIcon(path: file.iconHint)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(file.name)
-                        .font(Ink.bodyFont(.medium))
-                        .foregroundStyle(Ink.text)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if showSubtitle {
-                        Text(file.path)
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.faint)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                    Text(file.name).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle)
+                    if showSubtitle && !sub.isEmpty { Text(sub).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                if file.isMentioned && !showSubtitle {
-                    Text("Session").font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize()
-                } else if file.size > 0 {
-                    Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
-                }
-            }
-            .padding(.leading, (showSubtitle ? 12 : 24) + CGFloat(depth) * 14)
-            .padding(.trailing, 12)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
+                if file.size > 0 { Text(FileViewerTarget.formatBytes(file.size)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                else if file.modified > 0 { Text(IdeStore.ago(s.now, file.modified)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize() }
+                else if file.isMentioned && !showSubtitle { Text("Session").font(Ink.metaFont).foregroundStyle(Ink.faint).fixedSize() }
+            }.padding(.leading, (inTree ? 24 : 12) + CGFloat(depth) * 14).padding(.trailing, 12).padding(.vertical, 7).contentShape(Rectangle())
         }.buttonStyle(HandPlain()).handCursor().help(file.path)
     }
 }

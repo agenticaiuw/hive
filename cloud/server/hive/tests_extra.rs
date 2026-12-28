@@ -1123,16 +1123,16 @@ fn orphaned_external_sibling_tasks_demote_to_open_while_active_subagents_stay_wo
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Did initial pass')", args!(ts - 10 * m, aid, t_worked));
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 11 * m, aid, t_worked, json!({"id":"call_w1","call_id":"call_w1","status":"working","name":"W1"}).to_string()));
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 8 * m, aid, t_worked, json!({"id":"sub-w1","call_id":"call_w1","status":"done","name":"W1"}).to_string()));
-    // t_sub_ok has a live working subagent within 30m (started 6m ago).
-    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 6 * m, aid, t_sub_ok, json!({"id":"sub-live","status":"working","name":"Live Worker"}).to_string()));
-    // t_sub_old had a working subagent 35m ago (>30m stale).
-    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 35 * m, aid, t_sub_old, json!({"id":"sub-dead","status":"working","name":"Dead Worker"}).to_string()));
+    // t_sub_ok has a live working subagent within 2m (started 45s ago).
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 45_000, aid, t_sub_ok, json!({"id":"sub-live","status":"working","name":"Live Worker"}).to_string()));
+    // t_sub_old had a working subagent 3m ago (>2m stale).
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 3 * m, aid, t_sub_old, json!({"id":"sub-dead","status":"working","name":"Dead Worker"}).to_string()));
     hive.tick();
     let row = |id: i64| hive.db.get("select status, started_at, active_ms, phase_changed_at, updated from tasks where id=?", args!(id)).unwrap();
     assert_eq!(s(&row(t_head)["status"]), "working", "agent current task_id stays working");
     assert_eq!(s(&row(t_sub_ok)["status"]), "working", "sibling with active working subagent stays working");
     assert_eq!((s(&row(t_fresh)["status"]).as_str(), row(t_fresh)["started_at"].as_i64(), row(t_fresh)["active_ms"].as_i64()), ("open", Some(0), Some(0)));
-    assert_eq!(s(&row(t_sub_old)["status"]), "open", "sibling with >30m stale subagent demotes to open");
+    assert_eq!(s(&row(t_sub_old)["status"]), "open", "sibling with >2m stale subagent demotes to open");
     let wr = row(t_worked);
     assert_eq!(s(&wr["status"]), "open");
     assert!(wr["active_ms"].as_i64().unwrap() >= 5 * m && wr["active_ms"].as_i64().unwrap() <= 7 * m, "should freeze active_ms at last activity (~6m), got {:?}", wr);
@@ -1417,7 +1417,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(old));
     assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified latency benchmark under 120ms with ![chart](/api/files/bench.png)."})));
     assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(0));
-    // 2. #4025: Direct-worker stale/over-capacity working checklists demote to open; start_tasks caps at 1 + active_subagents.
+    // 2. #4025/#4581: Direct-worker stale/over-capacity working checklists demote to open; start_tasks enforces strict 1:1 subagent parity.
     let aid2 = mk_a("working", ts);
     let root2 = mk_t(aid2, "Root2", "working", "direct", ts);
     hive.db.run("update agents set task_id=? where id=?", args!(root2, aid2));
@@ -1435,9 +1435,11 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s2})).unwrap()["demoted_to_open"].clone(), st_of(s1).as_str(), st_of(s2).as_str()), (json!([s1]), "open", "working"));
     let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": root2}).to_string(), ts));
     hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req, ts, ts));
-    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
-    hive.db.run("update tasks set started_at=? where id=?", args!(ts - 5_000, s2));
-    assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].clone(), st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), (json!([s2]), "open", "working", "working"));
+    assert_eq!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].clone(), json!([s2]));
+    let sub_req2 = hive.db.run("insert into requests(text,node,context,status,at) values('Sub2','vm',?,'direct',?)", args!(json!({"parent_task_id": root2}).to_string(), ts));
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub2','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req2, ts, ts));
+    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
+    assert_eq!((st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), ("open", "working", "working"));
     // 3. #4191 & #4196: New owner prompt NEVER demotes active working checklists while still injecting the session task reminder; ALL dropped prereqs auto-clear to open with zero owner needs escalation.
     let aid3 = mk_a("idle", ts);
     let root3 = mk_t(aid3, "Root3", "done", "direct", ts);

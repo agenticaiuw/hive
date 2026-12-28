@@ -353,6 +353,19 @@ input[type=range]:is(:hover,:active)::-webkit-slider-thumb { transform:scale(1.2
     },
     viz,
   };
+  const primeMedia = el => {
+    if (!el || el.nodeType !== 1) return;
+    if (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO') { el.querySelectorAll?.('video,audio').forEach(primeMedia); return; }
+    const p = (el.getAttribute('preload') || '').toLowerCase();
+    if (!p || p === 'metadata' || p === 'none') {
+      el.setAttribute('preload', 'auto'); el.preload = 'auto';
+      if (el.readyState === 0 && el.networkState === 0 && (el.currentSrc || el.getAttribute('src') || el.querySelector('source'))) { try { el.load(); } catch {} }
+    }
+    if (el.tagName === 'VIDEO' && !el.hasAttribute('playsinline')) { el.setAttribute('playsinline', ''); el.playsInline = true; }
+  };
+  const scanMedia = () => document.querySelectorAll('video,audio').forEach(primeMedia);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scanMedia, { once: true }); else scanMedia();
+  new MutationObserver(ms => { for (const m of ms) for (const n of m.addedNodes) primeMedia(n); }).observe(document.documentElement || document, { childList: true, subtree: true });
   addEventListener('pagehide', () => { save(); flushDrafts(); });
   addEventListener('blur', flushDrafts);
 })();

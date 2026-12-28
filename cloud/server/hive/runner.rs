@@ -135,7 +135,7 @@ pub fn base_cmd(cmd: &str, env: &[(String, String)], cwd: &Path) -> Command {
 
 fn worker_cmd(cmd: &str, env: &[(String, String)], src_env: &[(String, String)], cwd: &Path, state: &Path) -> Command {
     let mut c = base_cmd(cmd, env, cwd);
-    c.envs(build_env_for_host(state, src_env));
+    c.envs(super::warm_pool::shared_for_state(state).cached_build_env(src_env));
     c
 }
 
@@ -209,41 +209,7 @@ pub fn agy_env(
     token: &str,
     mcp_url: Option<&str>,
 ) -> AgyEnvResult {
-    let Some(url) = mcp_url else { return Ok((None, env.to_vec())) };
-    let real = env
-        .iter()
-        .find(|(k, _)| k == "HOME")
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| state.to_path_buf());
-    let tmp = state.join(format!("agy-home-{token}"));
-    let link_except = |src: &Path, dst: &Path, skip: &[&str]| {
-        std::fs::create_dir_all(dst).ok();
-        #[cfg(unix)]
-        if let Ok(rd) = std::fs::read_dir(src) {
-            for ent in rd.flatten() {
-                let name = ent.file_name();
-                if !skip.iter().any(|s| name.to_string_lossy() == *s) {
-                    std::os::unix::fs::symlink(ent.path(), dst.join(&name)).ok();
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = (src, skip);
-    };
-    link_except(&real, &tmp, &[".gemini"]);
-    link_except(&real.join(".gemini"), &tmp.join(".gemini"), &["antigravity", "config"]);
-    let mcp_cfg = json!({"mcpServers":{"hive":{"disabled":false,"url":url,"serverUrl":url}}}).to_string();
-    for sub in ["config", "antigravity"] {
-        let dir = tmp.join(".gemini").join(sub);
-        link_except(&real.join(".gemini").join(sub), &dir, &["mcp_config.json"]);
-        std::fs::write(dir.join("mcp_config.json"), &mcp_cfg)
-            .map_err(|e| format!("couldn't write agy {sub}/mcp_config.json: {e}"))?;
-    }
-    let mut next: Vec<(String, String)> = env.iter().filter(|(k, _)| k != "HOME" && k != "BROWSER").cloned().collect();
-    next.push(("HOME".into(), tmp.to_string_lossy().into()));
-    next.push(("BROWSER".into(), "/usr/bin/false".into()));
-    Ok((Some(tmp), next))
+    super::warm_pool::prepare_ephemeral_agy_home(state, env, token, mcp_url)
 }
 
 fn usage_obj(u: &Value) -> Option<Value> {
@@ -690,7 +656,6 @@ pub(super) fn agy_model_args(cmd: &mut Command, model: &str, effort: &str) {
 pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(Value, Option<Value>), String> {
     let (prompt, schema, input, mcp_url, selection, timeout_secs, read_only) =
         (o.prompt, o.schema, o.input, o.mcp_url, o.selection, o.timeout_secs, o.read_only);
-    let sf = state.join(format!("plan-schema-{}.json", unique_tag()));
     let (att_dirs, att_imgs) = extract_attachment_paths(prompt, input);
     match eng {
         Engine::Claude { cmd, env } => {
@@ -728,7 +693,8 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             parse_claude_plan(&out).map_err(|e| plan_err("Claude Code", &out, &err, e))
         }
         Engine::Codex { cmd, env } => {
-            std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
+            let pool = super::warm_pool::shared_for_state(state);
+            let sf = pool.cached_schema("plan", &schema.to_string())?;
             let mut c = worker_cmd(cmd, env, env, cwd, state);
             c.args([
                 "exec",
@@ -765,9 +731,7 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
                 ]);
             }
             c.arg("-");
-            let res = run_timed(c, &format!("{prompt}\n\n{input}"), timeout_secs);
-            std::fs::remove_file(&sf).ok();
-            let (out, err) = res?;
+            let (out, err) = run_timed(c, &format!("{prompt}\n\n{input}"), timeout_secs)?;
             let (mut p, mut last, mut usage, mut fail) = (StreamParser::default(), String::new(), None, None);
             for ev in out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).flat_map(|v| p.parse(&v)) {
                 match ev {
@@ -783,8 +747,9 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             parse_json_text(&last).map(|v| (v, usage)).map_err(|e| plan_err("Codex", &last, &err, e))
         }
         Engine::Antigravity { cmd, env } => {
-            std::fs::write(&sf, schema.to_string()).map_err(|e| e.to_string())?;
-            let (agy_home, e) = agy_env(state, env, &crate::api::random(12), mcp_url)?;
+            let pool = super::warm_pool::shared_for_state(state);
+            let sf = pool.cached_schema("plan", &schema.to_string())?;
+            let (_agy_lease, e) = pool.acquire_agy_home(env, &crate::api::random(12), mcp_url)?;
             let mut c = worker_cmd(cmd, &e, env, cwd, state);
             c.args(["--output-format", "json", "--json-schema", &sf.to_string_lossy(), "--disable-slash-commands"]);
             agy_model_args(&mut c, selection.0, selection.1);
@@ -795,12 +760,7 @@ pub fn plan(eng: &Engine, cwd: &Path, state: &Path, o: PlanOpts<'_>) -> Result<(
             if !read_only {
                 c.arg("--dangerously-skip-permissions");
             }
-            let res = run_timed(c, "", timeout_secs);
-            std::fs::remove_file(&sf).ok();
-            if let Some(h) = agy_home {
-                std::fs::remove_dir_all(h).ok();
-            }
-            let (out, err) = res?;
+            let (out, err) = run_timed(c, "", timeout_secs)?;
             parse_agy_plan(&out).map_err(|e| plan_err("Antigravity", &out, &err, e))
         }
     }
@@ -1146,11 +1106,11 @@ impl Hive {
             mcp.insert(token.clone(), (agent, epoch));
         }
         let mcp_url = format!("{}/mcp/{token}", self.local);
-        let schema_file = self.state.join(format!("end-schema-{agent}-{}.json", unique_tag()));
-        let mut agy_home: Option<PathBuf> = None;
+        let mut agy_lease: Option<super::warm_pool::AgyHomeLease> = None;
         let (mut cmd, prompt) = match &eng {
             Engine::Claude { cmd, env } => {
-                let mut c = worker_cmd(cmd, env, env, &cwd, &self.state);
+                let mut c = base_cmd(cmd, env, &cwd);
+                c.envs(self.warm_pool.cached_build_env(env));
                 let worker_settings = worker_hook_settings();
                 c.env("HIVE_AGENT_ID", agent.to_string());
                 c.args([
@@ -1179,8 +1139,9 @@ impl Hive {
                 (c, turn_text)
             }
             Engine::Codex { cmd, env } => {
-                std::fs::write(&schema_file, end_schema().to_string()).ok();
-                let mut c = worker_cmd(cmd, env, env, &cwd, &self.state);
+                let schema_file = self.warm_pool.cached_schema("end", &end_schema().to_string())?;
+                let mut c = base_cmd(cmd, env, &cwd);
+                c.envs(self.warm_pool.cached_build_env(env));
                 c.arg("exec");
                 if !fresh {
                     c.arg("resume");
@@ -1210,10 +1171,11 @@ impl Hive {
                 }
             }
             Engine::Antigravity { cmd, env } => {
-                std::fs::write(&schema_file, end_schema().to_string()).ok();
-                let (h, e) = agy_env(&self.state, env, &token, Some(&mcp_url))?;
-                agy_home = h;
-                let mut c = worker_cmd(cmd, &e, env, &cwd, &self.state);
+                let schema_file = self.warm_pool.cached_schema("end", &end_schema().to_string())?;
+                let (lease, e) = self.warm_pool.acquire_agy_home(env, &token, Some(&mcp_url))?;
+                agy_lease = lease;
+                let mut c = base_cmd(cmd, &e, &cwd);
+                c.envs(self.warm_pool.cached_build_env(env));
                 c.args(["--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands", "--json-schema", &schema_file.to_string_lossy()]);
                 agy_model_args(&mut c, &model, &effort);
                 if !fresh {
@@ -1239,20 +1201,17 @@ impl Hive {
                 (c, String::new())
             }
         };
-        let cleanup = |tok: &str, sf: &PathBuf, ah: &Option<PathBuf>| {
+        let cleanup = |tok: &str, al: &mut Option<super::warm_pool::AgyHomeLease>| {
             self.mcp.lock().unwrap().remove(tok);
-            std::fs::remove_file(sf).ok();
-            if let Some(h) = ah {
-                std::fs::remove_dir_all(h).ok();
-            }
+            let _ = al.take();
         };
         if !still_active() || self.runner_epoch(agent) != epoch {
-            cleanup(&token, &schema_file, &agy_home);
+            cleanup(&token, &mut agy_lease);
             return Ok(());
         }
         hive_protocol::process::configure_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
-            cleanup(&token, &schema_file, &agy_home);
+            cleanup(&token, &mut agy_lease);
             format!("couldn't start {}: {e}", Self::engine_id(&eng))
         })?;
         let stdin_opt = child.stdin.take();
@@ -1269,7 +1228,7 @@ impl Hive {
         };
         if let Some(mut orphan) = orphan {
             hive_protocol::process::kill_process_tree(&mut orphan, Duration::from_millis(300));
-            cleanup(&token, &schema_file, &agy_home);
+            cleanup(&token, &mut agy_lease);
             return Ok(());
         }
         if let Some(mut stdin) = stdin_opt {
@@ -1356,10 +1315,7 @@ impl Hive {
         let exit_ok = slot.lock().unwrap().take().and_then(|mut c| c.wait().ok()).is_none_or(|st| st.success());
         let stderr_tail = stderr_join.and_then(|h| h.join().ok()).unwrap_or_default();
         self.mcp.lock().unwrap().remove(&token);
-        std::fs::remove_file(&schema_file).ok();
-        if let Some(h) = &agy_home {
-            std::fs::remove_dir_all(h).ok();
-        }
+        let _ = agy_lease.take();
         let superseded = interrupted || self.runner_epoch(agent) != epoch;
         if !superseded {
             self.release_all(agent);

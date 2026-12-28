@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Zero-dependency portable rules.json verifier for Hive and non-Hive contributors.
 // Usage:
-//   node .hive/verify-rules.mjs [--staged | --diff [base] | --ci [--base ref] | --ui | --install-hooks | --hook pre-tool | --hook stop]
+//   node .hive/verify-rules.mjs [--staged | --diff [base] | --ci [--base ref] | --ui | --check-subagent-parity | --install-hooks | --hook pre-tool | --hook stop]
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
@@ -248,8 +248,63 @@ function handlePreToolHook(doc) {
   process.exit(0);
 }
 
+function checkSubagentParityInvariants() {
+  const errs = [];
+  const serverDir = path.join(ROOT, 'cloud', 'server');
+  const walkRs = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(d => {
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) return walkRs(p);
+    return d.name.endsWith('.rs') ? [p] : [];
+  });
+  for (const abs of walkRs(serverDir)) {
+    const rel = path.relative(ROOT, abs);
+    const src = fs.readFileSync(abs, 'utf8');
+    if (/\blead_agent_is_live\b/.test(src)) {
+      errs.push(`[hive.subagent-parity] ${rel}: forbidden \`lead_agent_is_live\` checklist slot inflation`);
+    }
+    if (/\b1\s*\+\s*(?:hive\.|self\.)?active_subagents|\b(?:hive\.|self\.)?active_subagents\w*\([^)]*\)\s*\+\s*1\b/.test(src)) {
+      errs.push(`[hive.subagent-parity] ${rel}: forbidden \`1 + active_subagents\` capacity inflation`);
+    }
+  }
+  const readRel = rel => { const p = path.join(ROOT, rel); return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''; };
+  const schedSrc = readRel('cloud/server/hive/scheduler.rs');
+  const stateSrc = readRel('cloud/server/api/state.rs');
+  for (const [rel, src] of [['cloud/server/hive/scheduler.rs', schedSrc], ['cloud/server/api/state.rs', stateSrc]]) {
+    const staleRe = /(?:has_active_task_subagent|STALE_MS|task_subagents|codex_subagents_in)[\s\S]{0,420}?\b(1_800_000|1800000|180_000|180000)\b/g;
+    for (const m of src.matchAll(staleRe)) {
+      errs.push(`[hive.subagent-parity] ${rel}: subagent staleness window ${m[1]}ms exceeds 120_000ms`);
+    }
+  }
+  const toolsSrc = readRel('cloud/server/hive/tools.rs');
+  if (!/target_tasks\.len\(\)\s*>\s*1/.test(toolsSrc) || !/live_subagent_for_target_task/.test(toolsSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/hive/tools.rs: missing 1:1 spawn_subagent target_tasks/duplicate guard');
+  }
+  const lifeSrc = readRel('cloud/server/hive/scheduler_lifecycle.rs');
+  if (!/demote_assigned_target_tasks/.test(lifeSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/hive/scheduler_lifecycle.rs: missing demote_assigned_target_tasks cleanup');
+  }
+  const vitalsSrc = readRel('cloud/server/vitals.rs');
+  if (!/subagent_parity_drift/.test(vitalsSrc) || !/reconcile_statuses/.test(vitalsSrc)) {
+    errs.push('[hive.subagent-parity] cloud/server/vitals.rs: missing live subagent_parity_drift probe/auto-repair');
+  }
+  const invSrc = readRel('cloud/server/tests/invariants.rs');
+  if (!/fn\s+\w*subagent_parity/.test(invSrc) || !fs.existsSync(path.join(ROOT, 'cloud/server/tests/subagent_parity.rs'))) {
+    errs.push('[hive.subagent-parity] missing subagent_parity invariant/regression tests');
+  }
+  return errs;
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--check-subagent-parity')) {
+    const errs = checkSubagentParityInvariants();
+    if (errs.length) {
+      console.error(`FAIL (${errs.length} subagent parity violation(s)):\n  - ${errs.join('\n  - ')}`);
+      process.exit(1);
+    }
+    console.log('PASS: 1:1 subagent parity invariants verified.');
+    return;
+  }
   if (args.includes('--install-hooks')) {
     execSync('git config core.hooksPath .githooks', { cwd: ROOT, stdio: 'inherit' });
     for (const h of ['.githooks/pre-commit', '.githooks/pre-push', 'scripts/verify-ci.sh']) {

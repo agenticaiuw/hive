@@ -6,7 +6,8 @@ extension CalmRailV5RootView {
     var homeCanvas: some View {
         let live = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && !$0.isOwnerTask }
         let waiting = live.filter { $0.countsAsWaiting }.sorted { $0.updated > $1.updated }
-        let working = live.filter { $0.status == "working" }.sorted { $0.updated > $1.updated }
+        let visibleLive = CalmRailModel.filterVisibleSessionTasks(live, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
+        let working = visibleLive.filter { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects) }.sorted { $0.updated > $1.updated }
         let readyToReview = CalmRailModel.homeReadyToReviewTasks(from: s.allTasks, projects: s.projects)
         let dateFmt: String = { let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f.string(from: Date()) }()
         return centeredCanvas {
@@ -371,6 +372,8 @@ struct EmptyProjectComposer: View {
     @State private var editorRef = EditorRef()
     @State private var sentPulse = false
     @State private var imeMarked = false
+    @State private var dismissedMention = ""
+    @StateObject private var mentionController = ComposerMentionController()
 
     private var files: [URL] { s.files(for: draftKey) }
     private var currentText: String { s.draft(for: draftKey) }
@@ -407,17 +410,17 @@ struct EmptyProjectComposer: View {
         let sendSig = "ui:project:\(slug)|\(composed)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let maxIdBefore = s.tasks.map(\.id).max() ?? 0
+        let sendId = s.beginOptimisticSend(draftKey: draftKey, raw: raw, draftFiles: batch, text: composed, uploadFiles: uploadFiles, taskId: nil, projectSlug: slug, folder: effectiveFolder, forceNewSession: true)
         editorRef.view?.clearLiveText()
-        s.clearDraftNow(draftKey); s.setDraftFiles([], forKey: draftKey); pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil; imeMarked = false; s.objectWillChange.send(); sentPulse = true
+        pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil; imeMarked = false; s.objectWillChange.send(); sentPulse = true
         let tempId = HomeComposer.beginOptimisticSession(in: s, text: composed, files: uploadFiles, folder: effectiveFolder, project: slug)
         Task {
             let ok = await s.send(composed, files: uploadFiles, draftKeyOverride: draftKey, projectOverride: slug, folderOverride: effectiveFolder, forceNewSession: true)
             RecentSendDedup.finish(sendSig, ok: ok)
             HomeComposer.finishOptimisticSession(in: s, tempId: tempId, ok: ok, maxIdBefore: maxIdBefore)
+            s.finishOptimisticSend(clientMsgId: sendId, draftKey: draftKey, raw: raw, draftFiles: batch, ok: ok)
             if !ok {
                 sentPulse = false
-                s.restoreFailedDraft(raw, forKey: draftKey)
-                s.restoreFailedFiles(batch, forKey: draftKey)
                 s.objectWillChange.send()
             } else {
                 try? await Task.sleep(for: .seconds(2.2))
@@ -428,38 +431,41 @@ struct EmptyProjectComposer: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            if !files.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(files, id: \.self) { url in
-                            ComposerAttachmentTile(url: url) { s.removeDraftFile(url, forKey: draftKey) }
+        VStack(spacing: 6) {
+            ComposerMentionPopover(s: s, text: currentText, editor: editorRef.view, projectSlugOverride: slug, folderOverride: folder, controller: mentionController, dismissed: $dismissedMention)
+            VStack(spacing: 4) {
+                if !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(files, id: \.self) { url in
+                                ComposerAttachmentTile(url: url) { s.removeDraftFile(url, forKey: draftKey) }
+                            }
                         }
                     }
                 }
-            }
-            ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
-                .frame(height: 74)
-                .overlay(alignment: .topLeading) {
-                    if currentText.isEmpty && !imeMarked {
-                        Text("Message \(label) lead agent…").font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false)
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention, overrideSlug: slug, overrideFolder: folder) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
+                    .frame(height: 74)
+                    .overlay(alignment: .topLeading) {
+                        if currentText.isEmpty && !imeMarked {
+                            Text("Message \(label) lead agent…").font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false)
+                        }
                     }
+                HStack(spacing: 10) {
+                    Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
+                    Spacer()
+                    if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
+                    else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }
+                    Button { _ = send() } label: {
+                        Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
+                    }.buttonStyle(HandPlain()).disabled(blank).help("Start lead session in \(label)")
                 }
-            HStack(spacing: 10) {
-                Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
-                Spacer()
-                if sentPulse { Text("Sent ✓").font(inter(12, .semibold)).foregroundStyle(Ink.good).transition(.opacity) }
-                else if !blank { HStack(spacing: 4) { Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .semibold)); Text("Draft saved").font(inter(11.5, .medium)) }.foregroundStyle(Ink.faint).help("Saved locally — safe across app restarts and updates") }
-                Button { _ = send() } label: {
-                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(blank ? Ink.honey : Ink.onHoney).frame(width: 30, height: 30).background(blank ? Ink.honey.opacity(0.28) : Ink.honey, in: Circle())
-                }.buttonStyle(HandPlain()).disabled(blank).help("Start lead session in \(label)")
             }
+            .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
+            .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         }
-        .padding(.leading, 16).padding(.trailing, 9).padding(.top, 13).padding(.bottom, 9)
-        .background(Ink.card, in: RoundedRectangle(cornerRadius: 22)).overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Ink.strong))
-        .onDrop(of: [.fileURL, .image, .png, .jpeg, .heic, .tiff, .item], isTargeted: nil) { ChatAttachments.attachFromItemProviders($0, attach: { queueInlineURL($0) }, failed: { s.statusNote = "Couldn't read dropped file" }) }
         .frame(maxWidth: 760).padding(.horizontal, 28).padding(.top, 8).padding(.bottom, 16).frame(maxWidth: .infinity)
-        .onChange(of: draftKey) { _, _ in imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
-        .onDisappear { if let live = editorRef.view?.encodedText { s.saveDraft(draftKey, live) } }
+        .onChange(of: draftKey) { _, _ in dismissedMention = ""; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
+        .onDisappear { if let live = editorRef.view?.encodedText, (!live.isEmpty || !DurableOutboxStore.shared.hasInFlightDraft(forKey: draftKey)) { s.saveDraft(draftKey, live) } }
     }
 }

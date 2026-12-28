@@ -219,3 +219,64 @@ fn leaves_sccache_unset_when_absent_and_caps_cargo_build_jobs_on_low_core_linux(
     assert!(!host_env.contains_key("RUSTC_WRAPPER"));
     assert!(!host_env.contains_key("SCCACHE_DIR"));
 }
+
+#[test]
+fn warm_worker_pool_reuses_agy_homes_scrubs_tokens_refreshes_on_home_change_and_caches_schemas() {
+    use hive_server::hive::warm_pool::WarmWorkerPool;
+    let tmp = TempDir::new("warm-pool");
+    let state = tmp.path().join("state");
+    let home = tmp.path().join("fake-home");
+    std::fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    std::fs::write(home.join(".bashrc"), "export X=1\n").unwrap();
+    std::fs::write(home.join(".gemini/antigravity/auth.json"), "{\"ok\":true}").unwrap();
+    let env = vec![("HOME".into(), home.to_string_lossy().into_owned()), ("RUSTC_WRAPPER".into(), String::new())];
+
+    let pool = WarmWorkerPool::with_max_slots(state.clone(), 1);
+    assert_eq!(pool.prewarm_agy_homes(&env, 2), 1);
+    assert_eq!(pool.stats()["prewarmed"].as_u64(), Some(1));
+
+    // First acquire hits prewarmed slot-0 without re-seeding; token is written to both mcp_config.json files.
+    let (lease1, env1) = pool.acquire_agy_home(&env, "tok1", Some("http://127.0.0.1:8790/mcp/tok1")).unwrap();
+    let l1 = lease1.expect("lease1");
+    let p1 = l1.path().to_path_buf();
+    assert_eq!(env_map(env1).get("HOME").map(String::as_str), Some(p1.to_string_lossy().as_ref()));
+    assert!(std::fs::read_to_string(p1.join(".gemini/antigravity/mcp_config.json")).unwrap().contains("tok1"));
+    assert!(std::fs::read_to_string(p1.join(".gemini/config/mcp_config.json")).unwrap().contains("tok1"));
+    assert_eq!(pool.stats()["warm_hits"].as_u64(), Some(1));
+
+    // Concurrent second acquire overflows to an ephemeral directory that is removed on Drop.
+    let (lease_ov, _) = pool.acquire_agy_home(&env, "tok2", Some("http://127.0.0.1:8790/mcp/tok2")).unwrap();
+    let ov_path = lease_ov.as_ref().unwrap().path().to_path_buf();
+    assert_ne!(ov_path, p1);
+    assert_eq!(pool.stats()["overflows"].as_u64(), Some(1));
+    drop(lease_ov);
+    assert!(!ov_path.exists(), "overflow ephemeral home must be deleted on drop");
+
+    // Dropping pooled lease scrubs auth token from mcp_config.json and returns slot to pool.
+    drop(l1);
+    assert!(!std::fs::read_to_string(p1.join(".gemini/antigravity/mcp_config.json")).unwrap().contains("tok1"));
+    assert_eq!(pool.stats()["in_use_slots"].as_u64(), Some(0));
+
+    // Mutating real $HOME triggers fingerprint refresh on next acquire so new dotfiles appear.
+    std::fs::write(home.join(".new-dotfile"), "fresh").unwrap();
+    let (lease3, _) = pool.acquire_agy_home(&env, "tok3", Some("http://127.0.0.1:8790/mcp/tok3")).unwrap();
+    let l3 = lease3.unwrap();
+    assert_eq!(l3.path(), p1.as_path());
+    #[cfg(unix)]
+    assert!(l3.path().join(".new-dotfile").symlink_metadata().is_ok());
+    drop(l3);
+
+    // Content-addressed schema cache & build env cache hit on second call, and orphan slots are cleaned.
+    let s1 = pool.cached_schema("end", r#"{"type":"object"}"#).unwrap();
+    let s2 = pool.cached_schema("end", r#"{"type":"object"}"#).unwrap();
+    assert_eq!(s1, s2);
+    let _ = pool.cached_build_env(&env);
+    let _ = pool.cached_build_env(&env);
+    let orphan = state.join("agy-home-pool/slot-99");
+    std::fs::create_dir_all(&orphan).unwrap();
+    assert_eq!(pool.cleanup_orphaned_slots(), 1);
+    assert!(!orphan.exists());
+    let st = pool.stats();
+    assert_eq!((st["schema_hits"].as_u64(), st["build_env_hits"].as_u64()), (Some(1), Some(1)));
+}

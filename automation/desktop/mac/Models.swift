@@ -677,19 +677,27 @@ struct SubagentItem: Identifiable, Equatable {
     let id, kind, name, status, prompt, summary, activity, device, model, effort: String
     let taskId: Int; let updated: Int64; let hasHistory: Bool
     let needsKind: String; let needsIsError: Bool; let why: String; let need: String; let humanRequired: Bool; let hasPendingApproval: Bool
-    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false, hasPendingApproval: Bool = false) {
+    let targetTaskIds: [Int]
+    init(id: String, kind: String, name: String, status: String, prompt: String, summary: String, activity: String, device: String, model: String, effort: String, taskId: Int, updated: Int64, hasHistory: Bool, needsKind: String = "", needsIsError: Bool = false, why: String = "", need: String = "", humanRequired: Bool = false, hasPendingApproval: Bool = false, targetTaskIds: [Int] = []) {
         self.id = id; self.kind = kind; self.name = name; self.status = status; self.prompt = prompt
         self.summary = summary; self.activity = activity; self.device = device; self.model = model
         self.effort = effort; self.taskId = taskId; self.updated = updated; self.hasHistory = hasHistory
         self.needsKind = needsKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.needsIsError = needsIsError; self.why = why; self.need = need; self.humanRequired = humanRequired; self.hasPendingApproval = hasPendingApproval
+        self.targetTaskIds = targetTaskIds
     }
     init(_ r: [String: Any]) {
         let s = { (k: String) in r[k] as? String ?? "" }
-        id = s("id"); kind = s("kind"); name = s("name"); status = s("status")
-        prompt = s("prompt"); summary = s("summary"); activity = s("activity"); device = s("device")
-        model = s("model"); effort = s("effort")
         taskId = (r["task_id"] as? NSNumber)?.intValue ?? 0
+        let rawId = s("id").trimmingCharacters(in: .whitespacesAndNewlines)
+        id = !rawId.isEmpty ? rawId : (taskId > 0 ? "task:\(taskId)" : "")
+        kind = s("kind"); name = s("name"); status = s("status")
+        prompt = s("prompt"); summary = s("summary")
+        let act = s("activity").trimmingCharacters(in: .whitespacesAndNewlines)
+        let prog = s("progress").trimmingCharacters(in: .whitespacesAndNewlines)
+        activity = !act.isEmpty ? act : (!prog.isEmpty ? prog : s("live_line"))
+        device = s("device")
+        model = s("model"); effort = s("effort")
         updated = (r["updated"] as? NSNumber)?.int64Value ?? (r["updated_at"] as? NSNumber)?.int64Value ?? 0
         hasHistory = (r["has_history"] as? Bool) ?? (kind == "child_task")
         needsKind = s("needs_kind").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -697,6 +705,12 @@ struct SubagentItem: Identifiable, Equatable {
         why = s("why"); need = s("need")
         humanRequired = (r["human_required"] as? Bool) ?? ((r["human_required"] as? NSNumber)?.intValue == 1)
         hasPendingApproval = (r["has_pending_approval"] as? Bool) ?? ((r["has_pending_approval"] as? NSNumber)?.intValue == 1)
+        var tIds: [Int] = []
+        for el in (r["target_task_ids"] as? [Any]) ?? [] {
+            let parsed = (el as? Int) ?? (el as? NSNumber)?.intValue ?? (el as? String).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if let n = parsed, n > 0, !tIds.contains(n) { tIds.append(n) }
+        }
+        targetTaskIds = tIds
     }
     private var normalizedStatus: String { status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     var isOwnerWaiting: Bool {
@@ -1350,6 +1364,7 @@ struct TaskOutcomeDetail: Equatable {
     var recalled: [TaskRecalledItem] = []
     var steps: [TaskLogStep] = []
     var outcomeHistory: [TaskOutcomeRevision] = []
+    var activeSubagent: SubagentItem? = nil
 }
 
 enum SettingsOverlay: String, Identifiable, Equatable {

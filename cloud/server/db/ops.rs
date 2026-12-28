@@ -116,21 +116,16 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
         }
     }
     let mut out = Vec::with_capacity(rows.len());
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     for mut row in rows {
         let slug = s(&row["slug"]).trim().to_string();
-        if !crate::hive::project_lead::is_named_project(&slug) || hive_protocol::is_ephemeral_workspace_dir(&slug) {
+        let slug_low = slug.to_ascii_lowercase();
+        if !crate::hive::project_lead::is_named_project(&slug) || hive_protocol::is_ephemeral_workspace_dir(&slug) || !seen_slugs.insert(slug_low.clone()) {
             continue;
-        }
-        if slug.contains('/') || slug.contains('\\') {
-            let np = norm_p(&slug);
-            let base = crate::db::infer_project_from_folder(&slug).to_ascii_lowercase();
-            if path_to_slug.contains_key(&np) || (!base.is_empty() && named_slugs.contains(&base)) || archived.contains(&np) {
-                continue;
-            }
         }
         let mut path = crate::db::canonical_folder(&s(&row["path"]));
         if path.is_empty() {
-            let slug_low = slug.to_ascii_lowercase();
             if let Some(tf) = task_folders.get(&slug_low) {
                 let tf_norm = norm_p(tf);
                 let tf_base = folder_basename(tf).to_ascii_lowercase();
@@ -140,11 +135,10 @@ pub fn list_projects(hive: &Hive) -> Vec<Value> {
                     path = tf.clone();
                     row["path"] = json!(path);
                 }
-            } else if (slug.contains('/') || slug.contains('\\')) && !hive_protocol::is_ephemeral_workspace_dir(&slug) {
-                path = crate::db::canonical_folder(&slug);
-                row["path"] = json!(path);
             }
         }
+        let np = norm_p(&path);
+        if !np.is_empty() && !seen_paths.insert(np) { continue; }
         let vm_path = hive.project_dir(&slug).ok().filter(|p| p.is_dir())
             .or_else(|| slug.eq_ignore_ascii_case("hive").then(|| hive.repo.clone()).flatten().filter(|p| p.is_dir()))
             .or_else(|| (!path.is_empty() && std::path::Path::new(&path).is_dir()).then(|| std::path::PathBuf::from(&path)))
@@ -224,9 +218,10 @@ pub fn upsert_project_full(
 ) -> Result<Value, String> {
     let (path, node) = loc;
     if !actor.is_control_plane() { return Err("Only the owner or orchestrator can manage projects.".into()); }
-    let slug = slug.trim();
-    if slug.is_empty() { return Err("Give a project slug.".into()); }
-    let ex = hive.db.get("select * from projects where slug=?", args!(slug));
+    let raw_slug = slug.trim();
+    if raw_slug.is_empty() { return Err("Give a project slug.".into()); }
+    let ex = hive.db.get("select * from projects where lower(slug)=lower(?) order by case when slug=? then 0 else 1 end, updated desc limit 1", args!(raw_slug, raw_slug));
+    let slug = ex.as_ref().map(|r| s(&r["slug"])).filter(|x| !x.is_empty()).unwrap_or_else(|| raw_slug.to_string());
     let get = |k: &str| ex.as_ref().map(|r| s(&r[k])).unwrap_or_default();
     let (path, node) = (
         path.map(|p| p.trim().to_string()).unwrap_or_else(|| get("path")),
@@ -239,15 +234,15 @@ pub fn upsert_project_full(
         title.trim().to_string()
     } else {
         let t = get("title");
-        if t.is_empty() { slug.into() } else { t }
+        if t.is_empty() { slug.clone() } else { t }
     };
     let summary = if !summary.trim().is_empty() { short(summary.trim(), 500) } else { get("summary") };
     let nodes = default_nodes.filter(|v| v.is_array()).cloned()
         .unwrap_or_else(|| serde_json::from_str(&get("default_nodes")).unwrap_or(json!([])));
     hive.db.run("insert into projects(slug,title,summary,default_nodes,path,node,status,updated) values(?,?,?,?,?,?,'active',?) on conflict(slug) do update set title=excluded.title,summary=excluded.summary,default_nodes=excluded.default_nodes,path=excluded.path,node=excluded.node,status='active',updated=excluded.updated",
-        args!(slug, title, summary, nodes.to_string(), path, node, now()));
+        args!(slug.clone(), title, summary, nodes.to_string(), path, node, now()));
     hive.bump();
-    Ok(hive.db.get("select * from projects where slug=?", args!(slug)).unwrap_or(json!({"slug":slug})))
+    Ok(hive.db.get("select * from projects where slug=?", args!(slug.clone())).unwrap_or(json!({"slug":slug})))
 }
 
 pub fn is_named_project(p: &str) -> bool {
@@ -256,21 +251,24 @@ pub fn is_named_project(p: &str) -> bool {
 }
 
 pub fn touch_project(hive: &Hive, slug: &str, nodes: &Value) {
-    let slug = slug.trim();
-    if !is_named_project(slug) || hive_protocol::is_ephemeral_workspace_dir(slug) { return; }
+    let raw = slug.trim();
+    if !is_named_project(raw) || hive_protocol::is_ephemeral_workspace_dir(raw) { return; }
+    let slug = hive.db.get("select slug from projects where lower(slug)=lower(?) limit 1", args!(raw)).map(|r| s(&r["slug"])).filter(|x| !x.is_empty()).unwrap_or_else(|| raw.to_string());
     let ns = if nodes.is_array() { nodes.to_string() } else { "[]".into() };
-    hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,'',?,'active',?) on conflict(slug) do update set updated=excluded.updated", args!(slug, slug, ns, now()));
+    hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,'',?,'active',?) on conflict(slug) do update set updated=excluded.updated", args!(slug.clone(), slug, ns, now()));
 }
 
 pub fn record_project_outcome(hive: &Hive, project: &str, task_id: i64, title: &str, outcome: &str) {
-    let slug = project.trim();
-    if slug.is_empty() { return; }
-    let existing = hive.db.get("select summary from projects where slug=?", args!(slug)).map(|r| s(&r["summary"])).unwrap_or_default();
+    let canon = crate::hive::project_lead::canonical_project_slug(hive, project);
+    let slug = canon.trim();
+    if !is_named_project(slug) || hive_protocol::is_ephemeral_workspace_dir(slug) { return; }
+    let slug = hive.db.get("select slug from projects where lower(slug)=lower(?) limit 1", args!(slug)).map(|r| s(&r["slug"])).filter(|x| !x.is_empty()).unwrap_or_else(|| slug.to_string());
+    let existing = hive.db.get("select summary from projects where slug=?", args!(slug.clone())).map(|r| s(&r["summary"])).unwrap_or_default();
     let mut parts: Vec<String> = existing.split(" | ").map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
     parts.push(format!("#{task_id} {}: {}", short(title.trim(), 60), short(outcome.trim(), 160)));
     if parts.len() > 3 { parts = parts.split_off(parts.len() - 3); }
     hive.db.run("insert into projects(slug,title,summary,default_nodes,status,updated) values(?,?,?,'[]','active',?) on conflict(slug) do update set summary=excluded.summary,updated=excluded.updated",
-        args!(slug, slug, short(&parts.join(" | "), 480), now()));
+        args!(slug.clone(), slug, short(&parts.join(" | "), 480), now()));
 }
 
 pub fn resolve_project(hive: &Hive, folder: &str, project: &str) -> String {

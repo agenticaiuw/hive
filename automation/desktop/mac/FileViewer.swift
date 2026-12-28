@@ -15,17 +15,17 @@ enum FileMentionLinker {
         "rs", "swift", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "svelte",
         "json", "toml", "yaml", "yml", "css", "scss", "sql", "lean", "c", "h",
         "cpp", "go", "java", "kt", "csv", "tsv", "xml", "png", "jpg", "jpeg",
-        "webp", "svg", "tex", "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a",
+        "webp", "gif", "heic", "svg", "tex", "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a",
         "wav", "ogg", "flac", "aac",
     ]
     private static let blockedDomains: Set<String> = [
         "com", "org", "net", "io", "ai", "dev", "app", "edu", "gov", "co", "uk", "me", "gg", "xyz",
     ]
     private static let proseRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9_@:/])((?:\./|\.\./|~/|/)?(?:(?:[A-Za-z0-9_.\-]+(?: \d+[A-Za-z0-9_\-]*)?)/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?)?(?![A-Za-z0-9_/]|\.[A-Za-z0-9])"#
+        pattern: #"(?<![A-Za-z0-9_@:/])((?:\./|\.\./|~/|/)?(?:(?:[A-Za-z0-9_.\-]+(?: \d+[A-Za-z0-9_\-]*)?)/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?|#(L\d+(?:-L?\d+)?))?(?![A-Za-z0-9_/]|\.[A-Za-z0-9])"#
     )
     private static let codeRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^((?:\./|\.\./|~/|/)?(?:[A-Za-z0-9_.\- ]+/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?)?(?:#L\d+(?:-L?\d+)?)?$"#
+        pattern: #"^((?:\./|\.\./|~/|/)?(?:[A-Za-z0-9_.\- ]+/)*[A-Za-z0-9_][A-Za-z0-9_.\-]*\.([A-Za-z]{1,10}))(?::(\d+)(?::\d+)?)?(?:#(L\d+(?:-L?\d+)?))?$"#
     )
     static let dismissOverlayNotification = Notification.Name("HiveDismissTaskOverlay")
     private static let hiveRouteCodeRegex: NSRegularExpression? = try? NSRegularExpression(
@@ -91,14 +91,15 @@ enum FileMentionLinker {
         guard isValidExtension(ext) else { return nil }
         // Reject version-like tokens such as v1.2.3
         if path.range(of: #"^v?\d+(?:\.\d+)+$"#, options: [.regularExpression, .caseInsensitive]) != nil { return nil }
-        let line = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : nil
+        let line: String? = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3))
+            : (m.range(at: 4).location != NSNotFound ? ns.substring(with: m.range(at: 4)) : nil)
         return (path, line)
     }
 
     static func fileURL(for rawPath: String, line: String? = nil, projectSlug: String? = nil, baseDir: String? = nil) -> URL? {
         var clean = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
-        var anchor = line.map { "L\($0)" } ?? ""
+        var anchor = line.map { ($0.hasPrefix("L") || $0.hasPrefix("l")) ? $0 : "L\($0)" } ?? ""
         if let hashIdx = clean.firstIndex(of: "#") {
             if anchor.isEmpty { anchor = String(clean[clean.index(after: hashIdx)...]) }
             clean = String(clean[..<hashIdx])
@@ -163,7 +164,8 @@ enum FileMentionLinker {
                 continue
             }
             if path.range(of: #"^v?\d+(?:\.\d+)+$"#, options: [.regularExpression, .caseInsensitive]) != nil { continue }
-            let line = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : nil
+            let line: String? = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3))
+                : (m.range(at: 4).location != NSNotFound ? ns.substring(with: m.range(at: 4)) : nil)
             guard let url = fileURL(for: path, line: line, projectSlug: projectSlug, baseDir: baseDir) else { continue }
             if m.range.location > cursor {
                 out.append(NSAttributedString(string: ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor)), attributes: baseAttrs))
@@ -340,12 +342,16 @@ struct FileViewerTarget: Equatable {
             return nil
         }
 
-        // Split fragment anchor (#L10-L20, #section)
-        var body = t
-        var anchor = ""
+        // Split fragment anchor (#L10-L20, #section) or trailing :line(:col)
+        var body = t, anchor = ""
         if let hashIdx = t.firstIndex(of: "#") {
-            body = String(t[..<hashIdx])
-            anchor = String(t[t.index(after: hashIdx)...])
+            body = String(t[..<hashIdx]); anchor = String(t[t.index(after: hashIdx)...])
+        } else if !low.hasPrefix("hive://file?"), let m = body.range(of: #":(\d+)(?:-(\d+))?(?::\d+)?$"#, options: .regularExpression) {
+            let prefix = String(body[..<m.lowerBound])
+            if FileMentionLinker.isValidExtension(((prefix as NSString).lastPathComponent as NSString).pathExtension.lowercased()) {
+                let tail = String(body[m].dropFirst()).split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+                body = prefix; anchor = tail.contains("-") ? "L\(tail.replacingOccurrences(of: "-", with: "-L"))" : "L\(tail)"
+            }
         }
 
         var isApiFile = false
@@ -429,6 +435,7 @@ struct FileViewerTarget: Equatable {
     @Published var showRawMarkdown = false
     @Published var copied = false
     @Published var openingExternal = false
+    @Published var jumpSeq = 0
 
     private var loadSeq = 0
     private var loadTask: Task<Void, Never>?
@@ -491,29 +498,45 @@ struct FileViewerTarget: Equatable {
         }
     }
 
-    func openInExternalApp() {
-        if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
-            NSWorkspace.shared.open(localURL)
+    private static func preferredEditorURL() -> URL? {
+        for (bid, path) in [("com.todesktop.230313mzl4w4u92", "/Applications/Cursor.app"), ("com.microsoft.VSCode", "/Applications/Visual Studio Code.app"), ("com.apple.dt.Xcode", "/Applications/Xcode.app")] {
+            if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) { return u }
+            if FileManager.default.fileExists(atPath: path) { return URL(fileURLWithPath: path) }
+        }
+        return nil
+    }
+    private func launchLocal(_ url: URL, preferEditor: Bool) {
+        if preferEditor, let ed = Self.preferredEditorURL() {
+            NSWorkspace.shared.open([url], withApplicationAt: ed, configuration: NSWorkspace.OpenConfiguration()) { _, err in if err != nil { NSWorkspace.shared.open(url) } }
             return
         }
+        NSWorkspace.shared.open(url)
+    }
+    func openInEditor() { openFile(preferEditor: true) }
+    func openInExternalApp() { openFile(preferEditor: false) }
+    private func openFile(preferEditor: Bool) {
+        if let localURL, FileManager.default.fileExists(atPath: localURL.path) { launchLocal(localURL, preferEditor: preferEditor); return }
         guard let rawURL = remoteRawURL, !openingExternal else { return }
         openingExternal = true
         let safeName = displayName.isEmpty ? "hive-file" : displayName.replacingOccurrences(of: "/", with: "_")
         Task {
             defer { Task { @MainActor in self.openingExternal = false } }
             do {
-                let (data, resp) = try await URLSession.shared.data(from: rawURL)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+                let (data, resp) = try await URLSession.shared.data(from: rawURL); guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
                 let dir = FileManager.default.temporaryDirectory.appendingPathComponent("hive-preview", isDirectory: true)
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dest = dir.appendingPathComponent(safeName)
-                try data.write(to: dest, options: .atomic)
-                _ = await MainActor.run { NSWorkspace.shared.open(dest) }
+                let dest = dir.appendingPathComponent(safeName); try data.write(to: dest, options: .atomic)
+                await MainActor.run { self.launchLocal(dest, preferEditor: preferEditor) }
             } catch {}
         }
     }
 
     func load(target next: FileViewerTarget, pushHistory: Bool = true, projectSlug: String? = nil, baseDir: String? = nil) {
+        if !loading && error == nil && !content.isEmpty, let cur = target, cur.path == next.path, cur.isServerApiFile == next.isServerApiFile {
+            target = next
+            jumpSeq &+= 1
+            return
+        }
         if pushHistory, let cur = target, cur != next {
             history.append(cur)
             if history.count > 24 { history.removeFirst() }
@@ -719,6 +742,9 @@ private struct FileViewerWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = TaskDashboard.sharedMediaDataStore
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        if #available(macOS 12.3, *) { cfg.preferences.isElementFullscreenEnabled = true }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.setValue(false, forKey: "drawsBackground")
         wv.navigationDelegate = context.coordinator
@@ -791,12 +817,21 @@ private struct FileViewerMediaView: NSViewRepresentable {
         } else if let remoteURL {
             let token = IdeStore.shared.node?.token ?? ""
             if !token.isEmpty {
-                let asset = AVURLAsset(url: remoteURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
+                let authURL = Self.urlWithoutKeyQuery(remoteURL)
+                let asset = AVURLAsset(url: authURL, options: ["AVURLAssetHTTPHeaderFieldsKey": ["Authorization": "Bearer \(token)"]])
                 pv.player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
             } else {
                 pv.player = AVPlayer(url: remoteURL)
             }
         }
+    }
+
+    private static func urlWithoutKeyQuery(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems, items.contains(where: { $0.name == "key" }) else { return url }
+        let filtered = items.filter { $0.name != "key" }
+        comps.queryItems = filtered.isEmpty ? nil : filtered
+        return comps.url ?? url
     }
 
     final class Coordinator {
@@ -861,210 +896,169 @@ private struct FileViewerImageView: View {
 }
 
 private struct FileViewerLinesView: View {
-    let text: String
-    let path: String
-    let query: String
+    let text: String, path: String, query: String
+    var highlightRange: ClosedRange<Int>? = nil, jumpTrigger = 0
     let onQuote: (String) -> Void
     @State private var hoveredLine: Int? = nil
 
+    private func scrollToHighlighted(_ proxy: ScrollViewProxy, lineCount: Int) {
+        guard let range = highlightRange, lineCount > 0 else { return }
+        let target = min(max(1, range.lowerBound), lineCount)
+        DispatchQueue.main.async { withAnimation(.easeOut(duration: 0.16)) { proxy.scrollTo(target, anchor: .center) } }
+    }
+
     var body: some View {
-        let lines = text.components(separatedBy: "\n")
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                    let lineNum = idx + 1
-                    let matched = !q.isEmpty && line.lowercased().contains(q)
-                    let isHover = hoveredLine == lineNum
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("\(lineNum)")
-                            .font(mono(11).monospacedDigit())
-                            .foregroundStyle(matched ? Ink.honey : Ink.faint)
-                            .frame(width: 40, alignment: .trailing)
-                        Text(line.isEmpty ? " " : line)
-                            .font(mono(12))
-                            .foregroundStyle(Ink.text)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if isHover {
-                            Button("Quote") {
-                                let snip = line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140)
-                                onQuote("> `\(path):\(lineNum)` \(snip)")
+        let lines = text.components(separatedBy: "\n"), q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                        let lineNum = idx + 1, anchored = highlightRange?.contains(lineNum) == true, matched = !q.isEmpty && line.lowercased().contains(q), isHover = hoveredLine == lineNum
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("\(lineNum)").font(mono(11).monospacedDigit()).foregroundStyle((anchored || matched) ? Ink.honey : Ink.faint).frame(width: 40, alignment: .trailing)
+                            Text(line.isEmpty ? " " : line).font(mono(12)).foregroundStyle(Ink.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            if isHover {
+                                Button("Quote") { onQuote("> `\(path):\(lineNum)` \(line.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))") }
+                                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                    .padding(.horizontal, 6).frame(height: 18).background(Ink.card, in: RoundedRectangle(cornerRadius: 4)).overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Ink.line))
                             }
-                            .buttonStyle(HandPlain()).handCursor()
-                            .font(Ink.metaFont(.medium))
-                            .foregroundStyle(Ink.honey)
-                            .padding(.horizontal, 6).frame(height: 18)
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 4))
-                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Ink.line))
                         }
+                        .padding(.horizontal, 12).padding(.vertical, 2)
+                        .background(anchored ? Ink.honeyBg : (matched ? Ink.honeyBg.opacity(0.6) : (isHover ? Ink.hover : Color.clear)))
+                        .id(lineNum).onHover { on in hoveredLine = on ? lineNum : (hoveredLine == lineNum ? nil : hoveredLine) }
                     }
-                    .padding(.horizontal, 12).padding(.vertical, 2)
-                    .background(matched ? Ink.honeyBg.opacity(0.6) : (isHover ? Ink.hover : Color.clear))
-                    .onHover { on in hoveredLine = on ? lineNum : (hoveredLine == lineNum ? nil : hoveredLine) }
-                }
-            }.padding(.vertical, 10)
+                }.padding(.vertical, 10)
+            }
+            .onAppear { scrollToHighlighted(proxy, lineCount: lines.count) }
+            .onChange(of: highlightRange) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
+            .onChange(of: jumpTrigger) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
+            .onChange(of: text.count) { _, _ in scrollToHighlighted(proxy, lineCount: lines.count) }
         }
     }
 }
 
 struct FileViewerContentView: View {
     @ObservedObject var model: FileViewerModel
-    var embedded: Bool = false
-    var projectSlug: String? = nil
-    let onClose: () -> Void
-    let onOpenLink: (String) -> Void
-    var onShowFilesList: (() -> Void)? = nil
-    var onQuote: ((String) -> Void)? = nil
+    var embedded = false, projectSlug: String? = nil
+    let onClose: () -> Void, onOpenLink: (String) -> Void
+    var onShowFilesList: (() -> Void)? = nil, onOpenBreadcrumbDir: ((String) -> Void)? = nil, onQuote: ((String) -> Void)? = nil
+    @State private var showFind = false; @State private var findQuery = ""; @State private var jumpTrigger = 0
 
-    @State private var showFind = false
-    @State private var findQuery = ""
-
-    private var canSearch: Bool {
-        !model.loading && model.error == nil && [.markdown, .code, .text].contains(model.kind) && !model.content.isEmpty
-    }
-
+    private var canSearch: Bool { !model.loading && model.error == nil && [.markdown, .code, .text].contains(model.kind) && !model.content.isEmpty }
+    private var findLineRange: ClosedRange<Int>? { let t = findQuery.trimmingCharacters(in: .whitespacesAndNewlines); return t.hasPrefix(":") ? TraceCraftHelpers.parseLineAnchor(t) : nil }
+    private var activeLineRange: ClosedRange<Int>? { findLineRange ?? TraceCraftHelpers.parseLineAnchor(model.target?.anchor) }
     private var findMatchCount: Int {
-        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return 0 }
+        guard findLineRange == nil else { return 0 }
+        let q = findQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !q.isEmpty else { return 0 }
         return model.content.components(separatedBy: "\n").reduce(0) { $0 + ($1.lowercased().contains(q) ? 1 : 0) }
+    }
+    private var breadcrumbSegments: [String] {
+        var raw = model.resolvedPath.isEmpty ? (model.target?.path ?? model.displayName) : model.resolvedPath
+        if let bd = model.target?.baseDir, !bd.isEmpty { let norm = bd.hasSuffix("/") ? bd : "\(bd)/"; if raw.hasPrefix(norm) { raw = String(raw.dropFirst(norm.count)) } }
+        if raw.hasPrefix("/") { raw = (raw as NSString).abbreviatingWithTildeInPath }
+        let segs = raw.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        return segs.count > 4 ? (["…"] + Array(segs.suffix(3))) : segs
     }
 
     private func sendQuote(_ snippet: String) {
-        if let onQuote { onQuote(snippet) }
-        else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(snippet, forType: .string)
-            IdeStore.shared.flash("Copied quote")
-        }
+        if let onQuote { onQuote(snippet) } else { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(snippet, forType: .string); IdeStore.shared.flash("Copied quote") }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
-            Hair()
-            if showFind && canSearch {
-                findBar
-                Hair()
-            }
+            headerBar; Hair()
+            if showFind && canSearch { findBar; Hair() }
             bodyArea
-        }
-        .background(Ink.bg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }.background(Ink.bg).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var findBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Ink.faint)
-            TextField("Search in file…", text: $findQuery)
-                .textFieldStyle(.plain)
-                .font(Ink.metaFont)
-                .foregroundStyle(Ink.text)
-            if !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            TextField("Search or :line…", text: $findQuery).textFieldStyle(.plain).font(Ink.metaFont).foregroundStyle(Ink.text)
+                .onSubmit { if findLineRange != nil { jumpTrigger += 1 } }.onChange(of: findLineRange) { _, next in if next != nil { jumpTrigger += 1 } }
+            if let lr = findLineRange {
+                Text(lr.lowerBound == lr.upperBound ? "Line \(lr.lowerBound)" : "Lines \(lr.lowerBound)–\(lr.upperBound)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.honey)
+                Button { findQuery = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()).handCursor().help("Clear")
+            } else if !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cnt = findMatchCount
-                Text("\(cnt) \(cnt == 1 ? "line" : "lines")")
-                    .font(Ink.metaFont.monospacedDigit())
-                    .foregroundStyle(cnt > 0 ? Ink.honey : Ink.faint)
-                Button { findQuery = "" } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint)
-                }.buttonStyle(HandPlain()).handCursor().help("Clear search")
+                Text("\(cnt) \(cnt == 1 ? "line" : "lines")").font(Ink.metaFont.monospacedDigit()).foregroundStyle(cnt > 0 ? Ink.honey : Ink.faint)
+                Button { findQuery = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Ink.faint) }.buttonStyle(HandPlain()).handCursor().help("Clear search")
             }
-        }
-        .padding(.horizontal, 12).frame(height: 30)
-        .background(Ink.side)
+        }.padding(.horizontal, 12).frame(height: 30).background(Ink.side)
     }
 
     private var headerBar: some View {
         HStack(spacing: embedded ? 6 : 10) {
-            if !embedded {
-                // Space for macOS traffic lights when fullSizeContentView is active
-                Spacer().frame(width: 58)
-            }
+            if !embedded { Spacer().frame(width: 58) }
             if let onShowFilesList, embedded {
                 Button(action: onShowFilesList) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder").font(.system(size: 11))
-                        Text("Files").font(Ink.metaFont(.medium))
-                    }
-                    .foregroundStyle(Ink.muted)
-                    .padding(.horizontal, 7).frame(height: 24)
-                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    HStack(spacing: 4) { Image(systemName: "folder").font(.system(size: 11)); Text("Files").font(Ink.metaFont(.medium)) }
+                        .foregroundStyle(Ink.muted).padding(.horizontal, 7).frame(height: 24).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Browse project files")
             }
             if !model.history.isEmpty {
                 Button { model.goBack() } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Ink.muted)
-                        .frame(width: 24, height: 24)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                    Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 24, height: 24).background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
                 }.buttonStyle(HandPlain()).handCursor().help("Back")
             }
-            Image(systemName: iconName)
-                .font(.system(size: 12))
-                .foregroundStyle(Ink.honey)
+            FileTypeIcon(path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, size: 14)
             VStack(alignment: .leading, spacing: 1) {
-                Text(model.displayName.isEmpty ? "File" : model.displayName)
-                    .font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont)
-                    .foregroundStyle(Ink.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                let metaParts = [
-                    model.fileSize > 0 ? FileViewerTarget.formatBytes(model.fileSize) : "",
-                    model.sourceLabel,
-                    embedded ? "" : model.resolvedPath,
-                ].filter { !$0.isEmpty }
-                if !metaParts.isEmpty {
-                    Text(metaParts.joined(separator: ", "))
-                        .font(Ink.metaFont)
-                        .foregroundStyle(Ink.faint)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(model.resolvedPath)
+                let crumbs = breadcrumbSegments
+                if crumbs.count > 1 {
+                    HStack(spacing: 3) {
+                        ForEach(Array(crumbs.enumerated()), id: \.offset) { idx, seg in
+                            if idx > 0 { Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint.opacity(0.6)) }
+                            if idx == crumbs.count - 1 { Text(seg).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }
+                            else if let onDir = onOpenBreadcrumbDir ?? onShowFilesList.map({ cb in { _ in cb() } }) {
+                                let dirPrefix = crumbs.prefix(idx + 1).filter { $0 != "…" }.joined(separator: "/")
+                                Button(seg) { onDir(dirPrefix) }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle)
+                            }
+                            else { Text(seg).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle) }
+                        }
+                    }.help(model.resolvedPath)
+                } else {
+                    Text(model.displayName.isEmpty ? "File" : model.displayName).font(embedded ? Ink.bodyFont(.medium) : Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle).help(model.resolvedPath)
                 }
+                let metaParts = [model.fileSize > 0 ? FileViewerTarget.formatBytes(model.fileSize) : "", model.sourceLabel, crumbs.count <= 1 ? model.resolvedPath : ""].filter { !$0.isEmpty }
+                if !metaParts.isEmpty { Text(metaParts.joined(separator: ", ")).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.middle).help(model.resolvedPath) }
             }
             Spacer(minLength: 4)
             if model.kind == .markdown && !model.loading && model.error == nil {
-                HStack(spacing: 2) {
-                    segBtn("Rendered", on: !model.showRawMarkdown) { model.showRawMarkdown = false }
-                    segBtn("Raw", on: model.showRawMarkdown) { model.showRawMarkdown = true }
-                }.padding(2).background(Ink.bg, in: Capsule())
+                HStack(spacing: 2) { segBtn("Rendered", on: !model.showRawMarkdown) { model.showRawMarkdown = false }; segBtn("Raw", on: model.showRawMarkdown) { model.showRawMarkdown = true } }.padding(2).background(Ink.bg, in: Capsule())
             }
             if canSearch {
                 Button { showFind.toggle(); if !showFind { findQuery = "" } } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(showFind ? Ink.honey : Ink.muted)
-                        .frame(width: 26, height: 26)
-                        .background(showFind ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(showFind ? Ink.honey.opacity(0.45) : Ink.line))
-                }.buttonStyle(HandPlain()).handCursor().help("Find in file")
+                    Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .medium)).foregroundStyle(showFind ? Ink.honey : Ink.muted).frame(width: 26, height: 26)
+                        .background(showFind ? Ink.honeyBg : Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(showFind ? Ink.honey.opacity(0.45) : Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Find in file or :line")
             }
-            if !model.content.isEmpty {
-                headerBtn(model.copied ? "Copied" : "Copy") { model.copyContent() }
-            }
-            if !embedded && model.localURL != nil {
-                headerBtn("Reveal") { model.revealInFinder() }
+            if model.localURL != nil {
+                Button { model.revealInFinder() } label: {
+                    Image(systemName: "folder").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 26, height: 26)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help("Reveal in Finder")
             }
             if model.localURL != nil || model.remoteRawURL != nil {
-                headerBtn(model.openingExternal ? "Opening…" : "Open") { model.openInExternalApp() }
-                    .disabled(model.openingExternal)
+                Button { model.openInEditor() } label: {
+                    Image(systemName: "arrow.up.forward.app").font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted).frame(width: 26, height: 26)
+                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().disabled(model.openingExternal).help("Open in Editor")
+            }
+            if !model.content.isEmpty { headerBtn(model.copied ? "Copied" : "Copy") { model.copyContent() } }
+            OverflowMenuButton(help: "File actions") { close in
+                if !model.resolvedPath.isEmpty { DarkPopoverRow(title: "Copy path", icon: "doc.on.doc") { model.copyPath(); close() } }
+                if model.localURL != nil { DarkPopoverRow(title: "Reveal in Finder", icon: "folder") { model.revealInFinder(); close() } }
+                if model.localURL != nil || model.remoteRawURL != nil {
+                    DarkPopoverRow(title: model.openingExternal ? "Opening…" : "Open in Editor", icon: "arrow.up.forward.app", disabled: model.openingExternal) { model.openInEditor(); close() }
+                    DarkPopoverRow(title: "Open in Default App", icon: "arrow.up.right.square", disabled: model.openingExternal) { model.openInExternalApp(); close() }
+                }
             }
             if !embedded {
-                Button("Esc", action: onClose)
-                    .buttonStyle(HandPlain()).handCursor()
-                    .font(mono(12)).foregroundStyle(Ink.muted)
-                    .padding(.horizontal, 8).frame(height: 26)
-                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                    .help("Close file viewer (Esc)")
+                Button("Esc", action: onClose).buttonStyle(HandPlain()).handCursor().font(mono(12)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 26)
+                    .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line)).help("Close file viewer (Esc)")
             }
-        }
-        .padding(.horizontal, embedded ? 12 : 16)
-        .padding(.vertical, embedded ? 8 : 10)
-        .background(Ink.card)
+        }.padding(.horizontal, embedded ? 12 : 16).padding(.vertical, embedded ? 8 : 10).background(Ink.card)
     }
 
     @ViewBuilder private var bodyArea: some View {
@@ -1120,35 +1114,18 @@ struct FileViewerContentView: View {
                     Hair()
                 }
                 switch model.kind {
-                case .markdown where !model.showRawMarkdown && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                case .markdown where !model.showRawMarkdown && findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeLineRange == nil:
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
-                            RichOutcomeView(
-                                markdown: model.content,
-                                baseDir: model.parentDir,
-                                projectSlug: projectSlug ?? model.target?.projectSlug,
-                                onQuote: { snippet in sendQuote(snippet) },
-                                onOpenLink: onOpenLink
-                            )
-                        }
-                        .padding(.horizontal, embedded ? 16 : 32)
-                        .padding(.vertical, embedded ? 14 : 24)
-                        .frame(maxWidth: embedded ? .infinity : 780, alignment: .leading)
-                        .frame(maxWidth: .infinity, alignment: embedded ? .leading : .center)
-                    }
-                    .scrollIndicators(.never)
+                            RichOutcomeView(markdown: model.content, baseDir: model.parentDir, projectSlug: projectSlug ?? model.target?.projectSlug, onQuote: { sendQuote($0) }, onOpenLink: onOpenLink)
+                        }.padding(.horizontal, embedded ? 16 : 32).padding(.vertical, embedded ? 14 : 24)
+                        .frame(maxWidth: embedded ? .infinity : 780, alignment: .leading).frame(maxWidth: .infinity, alignment: embedded ? .leading : .center)
+                    }.scrollIndicators(.never)
                 case .markdown, .code, .text:
                     let qActive = !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if qActive || model.content.count <= 120_000 {
-                        FileViewerLinesView(
-                            text: model.content,
-                            path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath,
-                            query: findQuery,
-                            onQuote: { sendQuote($0) }
-                        )
-                    } else {
-                        FileViewerCodeView(text: model.content)
-                    }
+                    if qActive || activeLineRange != nil || model.content.count <= 120_000 {
+                        FileViewerLinesView(text: model.content, path: model.resolvedPath.isEmpty ? model.displayName : model.resolvedPath, query: findLineRange == nil ? findQuery : "", highlightRange: activeLineRange, jumpTrigger: jumpTrigger + model.jumpSeq, onQuote: { sendQuote($0) })
+                    } else { FileViewerCodeView(text: model.content) }
                 case .pdf, .html:
                     FileViewerWebView(localURL: model.localURL, remoteURL: model.remoteRawURL)
                 case .image:
@@ -1189,19 +1166,6 @@ struct FileViewerContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-        }
-    }
-
-    private var iconName: String {
-        switch model.kind {
-        case .markdown: "doc.richtext"
-        case .code: "chevron.left.forwardslash.chevron.right"
-        case .pdf: "doc.text.fill"
-        case .html: "globe"
-        case .image: "photo"
-        case .video: "film"
-        case .audio: "waveform"
-        case .text, .binary: "doc.text"
         }
     }
 

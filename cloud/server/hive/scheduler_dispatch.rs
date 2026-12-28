@@ -80,6 +80,7 @@ impl Hive {
                     args!(e.clone(), now(), task_id),
                 );
                 self.log(0, task_id, 0, "hive", &e);
+                self.demote_assigned_target_tasks(task_id, now());
                 self.bump();
                 return;
             }
@@ -116,6 +117,7 @@ impl Hive {
         let ts = now();
         let upd = if owner.is_some() { "update tasks set agent_id=?, status='working', started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=?" } else { "update tasks set agent_id=?, status='working', started_at=case when coalesce(started_at,0)=0 then ? else started_at end, updated=? where id=? and agent_id is null" };
         self.db.run(upd, args!(agent, ts, ts, task_id));
+        self.activate_assigned_target_tasks(task_id, ts);
         self.spawn_turn(agent, "Start on your task now.".into());
         self.bump();
     }
@@ -712,7 +714,7 @@ impl Hive {
                 self.log(0, task_id, request, from, text);
             }
             let ts = now();
-            if (dep_dropped && from == "owner") || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued" | "waiting_on") {
+            if (from == "owner" && (dep_dropped || s(&task["status"]) == "done")) || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "queued" | "waiting_on") {
                 self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" }, args!(ts, task_id));
             } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
             if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
@@ -797,8 +799,9 @@ impl Hive {
         let has_other_task = a["task_id"].as_i64().filter(|&n| n > 0).is_some_and(|n| n != task_id)
             || self.db.get("select 1 from tasks where agent_id=? and id!=? and status!='dropped' and coalesce(assignee,'agent')!='owner' and (status in ('working','open','needs','waiting_on') or id>?) limit 1", args!(agent, task_id, task_id)).is_some();
         let explicit_target_reopen = (follows_up_task_id > 0 && follows_up_task_id == task_id) || text.starts_with("Clarification selected:");
+        let is_repeat_trigger = from == "hive" && text.starts_with("Time for this task's next run");
         let is_done_item = has_completed_deliverable
-            && (mode == "checklist" || (has_other_task && !explicit_target_reopen));
+            && (mode == "checklist" || (!is_repeat_trigger && from != "owner") || (has_other_task && !explicit_target_reopen));
         if is_ext_agent {
             let was_idle = matches!(s(&a["status"]).as_str(), "idle" | "done");
             let has_unmet = s(&task["status"]) == "waiting_on" || !self.unresolved_deps(&self.task_deps(&task)).is_empty();
@@ -835,24 +838,15 @@ impl Hive {
             self.bump();
             return Ok(DispatchOutcome::Delivered);
         }
-        if !is_done_item && matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") {
-            let sql = if was_needs { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
-            self.db.run(sql, args!(ts, task_id));
-        }
-        if from == "owner" {
-            if !is_done_item {
-                self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
-            }
-            ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
-        }
         let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
+        if from == "owner" { ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
         if is_ck && root_tid > 0 && root_tid != task_id {
             // Never hijack an unrelated or stale session root task back to 'working';
             // only wake the agent row below while keeping the target checklist item active.
         } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy && !is_done_item {
-                self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id));
+                if !is_ck { self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id)); }
                 if opts.existing_msg_ids.is_empty() {
                     let (kind, fu, body) = if from == "owner" { ("owner_steer", follows_up_task_id, text.trim().to_string()) } else { ("queued_event", 0, format!("[{from}] {}", text.trim())) };
                     self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,?,1,?,0)", args!(ts, fu, agent, task_id, kind, body));
@@ -868,6 +862,9 @@ impl Hive {
         if !matches!(from, "orchestrator" | "hive") && self.is_agent_running(agent) {
             // Closed TOCTOU window: agent started running before we spawned a new turn.
             if from == "owner" {
+                if was_needs && is_ck && !is_done_item {
+                    self.db.run("update tasks set status='open', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
+                }
                 let sid = if opts.existing_msg_ids.len() == 1 && opts.existing_msg_ids[0] > 0 {
                     let mid = opts.existing_msg_ids[0];
                     self.db.run("update messages set kind='owner_steer', seen=0, at=? where id=?", args!(ts, mid));
@@ -893,6 +890,14 @@ impl Hive {
             }
             self.bump();
             return Ok(DispatchOutcome::Deferred);
+        }
+        if !is_done_item && (matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") || (is_ck && from == "hive-dependency" && s(&task["status"]) == "open" && !self.is_pure_lead_agent(agent))) {
+            let next_st = if is_ck && self.is_pure_lead_agent(agent) && !self.has_active_checklist_subagent(task_id, ts) { "open" } else { "working" };
+            let sql = if was_needs { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
+            self.db.run(sql, args!(next_st, ts, task_id));
+        }
+        if from == "owner" && !is_done_item {
+            self.db.run("update tasks set reviewed_at=case when id=?1 then 0 else reviewed_at end, progress=case when status='working' then '' else progress end, updated=?2 where id=?1 or (agent_id=?3 and coalesce(mode,'worker') not in ('checklist','external') and status='working')", args!(task_id, ts, agent));
         }
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         self.bump();

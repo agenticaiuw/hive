@@ -65,8 +65,8 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     rightPanel: { open: true, tab: 'subagents' },
     esc,
   });
-  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('<span>Not started</span><span class="v5-fbtn-cnt">0</span>') && sessWaitHtml.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && sessWaitHtml.includes('<span>Done</span><span class="v5-fbtn-cnt">0</span>') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 3 tabs with plain counts without parens or Unread');
-  assert.ok(sessWaitHtml.includes('Not started (⌘1 or Alt+1)') && sessWaitHtml.includes('Done (⌘3 or Alt+3)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
+  assert.ok(sessWaitHtml.includes('data-v5-atfilt="prompts"') && sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('<span>Not started</span><span class="v5-fbtn-cnt">0</span>') && sessWaitHtml.includes('<span>In progress</span><span class="v5-fbtn-cnt">1</span>') && sessWaitHtml.includes('<span>Done</span><span class="v5-fbtn-cnt">0</span>') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 4 tabs (Prompts, Not started, In progress, Done) without parens or Unread');
+  assert.ok(sessWaitHtml.includes('Prompts (⌘1 or Alt+1)') && sessWaitHtml.includes('Not started (⌘2 or Alt+2)') && sessWaitHtml.includes('Done (⌘4 or Alt+4)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
   assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
   assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks list must show quiet nested row with Open subagent');
   assert.ok(sessWaitHtml.includes('data-v5-rp-toggle="1"') && sessWaitHtml.includes('v5-rp-alert-dot') && !sessWaitHtml.includes('Panel (1 waiting)'), 'v2 icon-only right-sidebar toggle shows tiny dot only when subagent waits (no Panel (N) pill)');
@@ -96,7 +96,7 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     esc,
   });
   assert.ok(!sessPausedHtml.includes('subagent waiting for your reply') && !sessPausedHtml.includes('Waiting (1)'), 'parent/harness pauses must not show owner-waiting row or Waiting (1)');
-  assert.ok(sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on lead') && sessPausedHtml.includes('Paused by check'), 'right panel must label parent/harness pauses accurately');
+  assert.ok(sessPausedHtml.includes('>Subagents</span>') && !sessPausedHtml.includes('Subagents (4)') && sessPausedHtml.includes('Waiting on lead') && sessPausedHtml.includes('Paused by check'), 'right panel must reflect 0 running subagents in tab label and label parent/harness pauses accurately');
   assert.ok(sessPausedHtml.includes('Resume paused (4)') && sessPausedHtml.includes('Dismiss paused'), 'right panel must offer bulk wake/dismiss for 4 paused subagents');
   assert.ok(!sessPausedHtml.includes('Panel (4 waiting)') && sessPausedHtml.includes('data-v5-rp-toggle="1"') && !sessPausedHtml.includes('v5-rp-alert-dot'), 'icon-only rpToggleBtn must omit alert dot when only parent/harness pauses exist');
 

@@ -66,7 +66,6 @@ extension IdeStore {
                 let tid = r["id"] as? Int ?? 0, aid = (r["agent_id"] as? NSNumber)?.intValue ?? 0
                 let rawTok = (r["tokens"] as? NSNumber)?.intValue
                     ?? (r["total_tokens"] as? NSNumber)?.intValue
-                    ?? ((r["usage"] as? [String: Any])?["total"] as? NSNumber)?.intValue
                     ?? usageMap[aid] ?? 0
                 let tok = rawTok > 0 ? rawTok : (prevTok[tid] ?? 0)
                 var depIds: [Int] = []

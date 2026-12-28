@@ -387,7 +387,6 @@ struct ChatTests {
         precondition(!first.isDoneReviewed(doneTask), "Newly completed session must surface in Ready to Review before explicit archive")
         first.open(task: doneTask.id)
         precondition(!first.isDoneReviewed(doneTask), "Simply opening a finished session to read it must NEVER silently bury it in Finished")
-        precondition(first.catchupQueue.contains { $0.id == doneTask.id })
         first.show(.agents)
         let syncedDone = TaskItem(id: 903, title: "Reviewed on web", status: "done", project: "", need: "", updated: 5000, reviewedAt: 5000)
         precondition(first.isDoneReviewed(syncedDone), "Server-synced reviewedAt >= updated must mark done task reviewed across devices")
@@ -663,10 +662,6 @@ struct ChatTests {
         precondition(extracted.text.contains("> [Workspace element: `#save-btn` (button)] \"Save Draft\"") && extracted.text.contains("make it wider"), "Inline element chip must format cleanly into message")
         precondition(extracted.files.contains(tmpImg) && extracted.files.contains(tmpImg2) && extracted.files.contains(tmpDoc), "Inline image/file/element chips must extract local URLs for upload")
         precondition(extracted.folder == tmpDir.path, "Inline folder chip must extract folder path")
-        // Collapsed Workspace reply preview must flatten & cap long multi-paragraph replies so 'Hide reply' shrinks cleanly instead of expanding upward.
-        let longReply = "### How an email newsletter should be formatted\n\n1. Lead with a clear Subject + 1-sentence TL;DR: Discord messages live in a chat stream, while emails compete in an inbox. Give readers the takeaway in the first 2 lines.\n\n2. Group into 3 short section headers instead of two long Discord blocks."
-        let collapsedPreview = ObjectiveDashboardView.collapsedPreview(longReply)
-        precondition(!collapsedPreview.contains("\n") && collapsedPreview.count <= 160 && collapsedPreview.hasSuffix("…"), "Collapsed reply preview must be compact single-paragraph <=160 chars")
         // Inline chips persist across Home <-> Session switches inside s.input / uiDrafts.
         ds.open(task: 1325)
         ds.input = elEncoded
@@ -681,9 +676,6 @@ struct ChatTests {
         precondition(realFnDown.nextFnHeld && !realFnDown.chordActive, "Physical fn down must track fnKeyHeld")
         let realFnShift = QuickBar.shouldTriggerFnShift(keyCode: 56, flags: [.function, .shift], fnKeyHeld: realFnDown.nextFnHeld)
         precondition(realFnShift.chordActive && realFnShift.nextFnHeld, "Physical fn + Shift must trigger QuickBar chord")
-        // Redundant truncated live status line suppression.
-        precondition(ObjectiveDashboardView.isRedundantLiveLine("Detected your iPhone plugged into Mac! Checking USB…", latest: "Detected your iPhone plugged into Mac! Checking USB pairing right now."), "Truncated duplicate of latest reply must not render twice")
-        precondition(!ObjectiveDashboardView.isRedundantLiveLine("Running final tests…", latest: "Detected your iPhone plugged into Mac!"), "Distinct live progress must still display")
         // Offline Workspace state queue: deep-merges nested patches and persists in UserDefaults across restarts.
         ds.queuePendingViewState(taskId: 1326, patch: ["answers": ["3982": "Draft A"]])
         ds.queuePendingViewState(taskId: 1326, patch: ["answers": ["3997": "Draft B"], "tab": "all"])
@@ -1101,11 +1093,11 @@ struct ChatTests {
         precondition(TaskStatusIcon(task: tDoneUnread).kind == .unreadDone, "Unread done task must show emerald checkmark badge glyph")
         precondition(TaskStatusIcon(task: tDoneRead).kind == .readDone, "Read done task must show dim checkmark glyph")
         precondition(TaskStatusIcon(task: tStruct).kind == .waiting && TaskStatusIcon(task: tNeedsErr).kind == .error, "Waiting/error tasks must use distinct waiting/error glyphs")
-        // #4187 Exact 3 filter tabs (Not started, In progress, Done), default Done, scoped persistence, legacy unread migration
+        // #4187/#4564 Prompts-first 4-tab filter (Prompts, Not started, In progress, Done), General 3-tab fallback, legacy migration
         let fTabs1 = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3)
-        precondition(fTabs1.map(\.id) == ["not_started", "in_progress", "done"] && fTabs1.map(\.label) == ["Not started 1", "In progress 2", "Done 3"], "Filter tabs must use exact 3 plain-count labels in order")
-        precondition(CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0).isEmpty, "Filter bar must hide when total is 0")
-        precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "done" && CalmRailModel.effectiveTaskFilter(current: "waiting", tabs: fTabs1) == "done" && CalmRailModel.effectiveTaskFilter(current: "unread", tabs: fTabs1) == "done", "Invalid or legacy filter must default to done")
+        let fTabsGen = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3, includePrompts: false)
+        precondition(fTabs1.map(\.id) == ["prompts", "not_started", "in_progress", "done"] && fTabsGen.map(\.label) == ["Not started 1", "In progress 2", "Done 3"] && CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0, includePrompts: false).isEmpty)
+        precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "prompts" && CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabsGen) == "done" && CalmRailModel.effectiveTaskFilter(current: "unread", tabs: fTabsGen) == "done")
         let depTask = TaskItem(id: 39001, title: "Dep open", status: "open", project: "demo-app", need: "", updated: 1, dependsOn: [39000])
         let waitOnTask = TaskItem(id: 39002, title: "Waiting on", status: "waiting_on", project: "demo-app", need: "", updated: 1)
         let activeOpen = TaskItem(id: 39003, title: "Plain open", status: "open", project: "demo-app", need: "", updated: 1)
@@ -1171,12 +1163,10 @@ struct ChatTests {
         let disBuilt = CalmRailModel.buildProjectAgents([crossProjA, crossProjB, genericA, genericB], projects: [])
         precondition(disBuilt.agents.first { $0.representative.id == 39701 }?.title == "Shared Name" && disBuilt.agents.first { $0.representative.id == 39702 }?.title == "Shared Name", "Same title in different projects must not disambiguate")
         precondition(disBuilt.agents.first { $0.representative.id == 39703 }?.title == "Agent session" && disBuilt.agents.first { $0.representative.id == 39704 }?.title == "Agent session", "Generic Agent session fallback must not disambiguate")
-        let tfSuite = "hive-task-filter-\(UUID().uuidString)"
-        let tfDefaults = UserDefaults(suiteName: tfSuite)!
-        defer { tfDefaults.removePersistentDomain(forName: tfSuite) }
-        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "done", "Default saved filter must be done")
+        let tfSuite = "hive-task-filter-\(UUID().uuidString)", tfDefaults = UserDefaults(suiteName: tfSuite)!; defer { tfDefaults.removePersistentDomain(forName: tfSuite) }
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "prompts" && CalmRailModel.savedTaskFilter(for: "proj:gen", defaultFilter: "done", defaults: tfDefaults) == "done")
         CalmRailModel.saveTaskFilter("in_progress", for: "proj:demo-app", defaults: tfDefaults)
-        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "done", "Saved task filter must persist per scope key")
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "prompts")
         // #3006 Zoomable lightbox math + HTML <img> outcome parsing
         let lbFit = ImageLightboxMath.fitMetrics(nativeSize: CGSize(width: 700, height: 1400), viewport: CGSize(width: 1440, height: 900))
         precondition(lbFit.fitSize.height <= 900 * 0.88 + 1 && lbFit.nativeZoom > 1.7 && lbFit.maxZoom >= 6.0, "Tall multi-panel screenshot must compute readable 1:1 nativeZoom")
@@ -1369,98 +1359,24 @@ struct ChatTests {
         let cleanChecklistRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: false, isWaiting: false), rawEnabledRows = ChatView.visibleRows(from: noisyLog, hasChecklist: true, showRawReplies: true, isWaiting: false)
         precondition(cleanChecklistRows.count == 4 && rawEnabledRows.count == 5, "Logs view must drop raw JSON, dedup banners, and hide checklist raw agent prose walls unless toggled: \(cleanChecklistRows.count) / \(rawEnabledRows.count)")
         if case .message(let lastDone) = cleanChecklistRows.last { precondition(lastDone.text == "Build green", "Trailing end_turn JSON must be stripped from done messages: \(lastDone.text)") } else { preconditionFailure("Expected cleaned done message at end of logs") }
-        // #3795/#3796 Mac Sidebar Context Menu: archived project filtering, path propagation, path-like slug encoding, and 1-click/confirmed archiveProject
-        let archJSON = Data(#"{"projects":[{"slug":"active-mac","title":"Active Mac","path":"/Users/you/active-mac","status":"active"},{"slug":"active-vm","title":"Active VM","path":"","vm_path":"/opt/active-vm","status":"active"},{"slug":"old-zombie","title":"Old Zombie","path":"/Users/you/old-zombie","status":"archived"}],"tasks":[{"id":7951,"title":"Stale archived task","status":"done","project":"old-zombie","updated":1000}],"now":2000}"#.utf8)
-        let archParsed = IdeStore.parseDashboardState(data: archJSON, prevTok: [:]), archBuilt = CalmRailModel.buildProjects(tasks: archParsed?.tasks ?? [], projects: archParsed?.projects ?? [])
-        precondition(archBuilt.map(\.slug).sorted() == ["active-mac", "active-vm"] && archBuilt.first { $0.slug == "active-mac" }?.path == "/Users/you/active-mac" && archBuilt.first { $0.slug == "active-vm" }?.path == "/opt/active-vm", "buildProjects must exclude archived projects and resolve path else vmPath")
-        precondition(CalmRailModel.projectLabel(for: "/Users/you/my-weird_Repo", projects: []) == "my-weird_Repo" && IdeStore.encodedProjectSlugPathSegment("/Users/you/my app") == "%2FUsers%2Fyou%2Fmy%20app" && IdeStore.encodedProjectSlugPathSegment("hive") == "hive")
-        let archStore = IdeStore(defaults: defaults, startPolling: false)
-        archStore.projects = [ProjectItem(slug: "busy-proj", title: "Busy Proj", path: "/Users/you/busy-proj"), ProjectItem(slug: "empty-zombie", title: "Empty Zombie", path: "/Users/you/empty-zombie")]
-        archStore.tasks = [TaskItem(id: 7952, title: "Active work", status: "working", project: "busy-proj", need: "", updated: 2000)]
-        archStore.selectedProject = "empty-zombie"
-        archStore.archiveProject(slug: "empty-zombie", title: "empty-zombie", hasTasks: false)
-        precondition(archStore.pendingArchiveProject == nil && !archStore.projects.contains { $0.slug == "empty-zombie" } && archStore.selectedProject.isEmpty && archStore.lastArchivedProjectSlug == "empty-zombie" && archStore.archivedProjectSeq == 1 && archStore.statusNote == "Archived empty-zombie.", "Empty project archive must execute immediately in 1 click")
-        archStore.archiveProject(slug: "busy-proj", title: "busy-proj", hasTasks: true)
-        precondition(archStore.pendingArchiveProject?.slug == "busy-proj" && archStore.projects.contains { $0.slug == "busy-proj" }, "Archiving a project with tasks must prompt for confirmation first")
-        archStore.archiveProject(slug: "busy-proj", title: "busy-proj", hasTasks: true, confirm: false)
-        precondition(archStore.pendingArchiveProject == nil && !archStore.projects.contains { $0.slug == "busy-proj" } && archStore.tasks.isEmpty && archStore.lastArchivedProjectSlug == "busy-proj" && archStore.archivedProjectSeq == 2 && archStore.statusNote == "Archived busy-proj.", "Confirmed archiveProject must optimistically remove project and tasks")
-        // #3815/#3819/#3820 Subagent waiting-for-input UI, needs_kind classification, counts, dock badge & notification dedup
-        let subOwner = SubagentItem(["id": "task:3789", "kind": "child_task", "task_id": 3789, "name": "Needs owner", "status": "needs", "needs_kind": "owner", "needs_is_error": false, "why": "Need API key", "need": "Paste token", "human_required": true, "updated": 100])
-        let subWork = SubagentItem(["id": "task:3790", "kind": "child_task", "task_id": 3790, "name": "Working", "status": "working", "updated": 200])
-        let subErr = SubagentItem(["id": "task:3791", "kind": "child_task", "task_id": 3791, "name": "Errored", "status": "needs", "needs_kind": "error", "needs_is_error": true, "why": "Timeout", "updated": 300])
-        let subParent = SubagentItem(["id": "task:3792", "kind": "child_task", "task_id": 3792, "name": "Parent wait", "status": "needs", "needs_kind": "parent", "why": "Waiting on lead", "updated": 400])
-        let subHarness = SubagentItem(["id": "task:3793", "kind": "child_task", "task_id": 3793, "name": "Harness pause", "status": "needs", "needs_kind": "harness", "why": "Check failed", "updated": 500])
-        let subDone = SubagentItem(["id": "task:3794", "kind": "child_task", "task_id": 3794, "name": "Done", "status": "done", "updated": 600])
-        let subNoKind = SubagentItem(["id": "task:3795", "kind": "child_task", "task_id": 3795, "name": "Unlabeled pause", "status": "needs", "needs_kind": "", "human_required": false, "updated": 450])
-        precondition(subOwner.isOwnerWaiting && !subOwner.isWorking && subOwner.humanRequired && subOwner.needsStatusLabel == "Waiting for your input", "Owner-waiting subagent classification")
-        precondition(subParent.isParentWaiting && !subParent.isOwnerWaiting && subParent.needsStatusLabel == "Waiting on lead", "Parent-waiting subagent must not count as owner-waiting")
-        precondition(!subNoKind.isOwnerWaiting, "Unlabeled non-human subagent pause must not count as owner-waiting")
-        precondition(subHarness.isHarnessPaused && !subHarness.isOwnerWaiting && subHarness.needsStatusLabel == "Paused by check", "Harness-paused subagent must not count as owner-waiting")
-        precondition(subErr.isError && !subErr.isOwnerWaiting && subErr.needsStatusLabel == "Stopped with error", "Error subagent classification")
-        precondition(subWork.isWorking && subWork.statusSortRank == 1 && subOwner.statusSortRank == 0 && subErr.statusSortRank == 2 && subParent.statusSortRank == 3 && subHarness.statusSortRank == 3 && subDone.statusSortRank == 4, "Subagent statusSortRank contract")
-        precondition(SubagentItem.sorted([subDone, subHarness, subParent, subErr, subWork, subOwner]).map(\.id) == ["task:3789", "task:3790", "task:3791", "task:3793", "task:3792", "task:3794"], "Subagent sorted order must prioritize owner-waiting then working then error then parent/harness then done")
-        precondition(SubagentItem.resolveWaiting(id: "3789", in: [subWork, subOwner])?.id == "task:3789", "resolveWaiting must match numeric child task ID strings")
-        let waitJSON = Data(#"{"projects":[{"slug":"alpha","title":"Alpha","path":"/Users/you/alpha","lead_agent_id":10,"subagent_owner_waiting_count":1}],"tasks":[{"id":100,"title":"Lead working","status":"working","project":"alpha","agent_id":10,"updated":5000,"needs_kind":"","subagent_owner_waiting_count":1,"subagent_waiting_count":2,"subagent_error_count":0,"waiting_subagent_ids":["3789"]},{"id":101,"title":"Lead owner wait","status":"needs","project":"alpha","agent_id":10,"updated":4000,"needs_kind":"owner","subagent_owner_waiting_count":1,"waiting_subagent_ids":["3789"]},{"id":102,"title":"Parent paused","status":"needs","project":"alpha","agent_id":10,"updated":3000,"needs_kind":"parent"},{"id":103,"title":"Harness paused","status":"needs","project":"alpha","agent_id":10,"updated":2000,"needs_kind":"harness"},{"id":104,"title":"Sec subagent","status":"needs","project":"alpha","agent_id":20,"updated":6000,"needs_kind":"parent","why":"Awaiting lead","need":"Merge first"}],"now":7000}"#.utf8)
-        let waitParsed = IdeStore.parseDashboardState(data: waitJSON, prevTok: [:])!, waitProj = waitParsed.projects![0], wt100 = waitParsed.tasks!.first { $0.id == 100 }!, wt102 = waitParsed.tasks!.first { $0.id == 102 }!, wt103 = waitParsed.tasks!.first { $0.id == 103 }!
-        precondition(waitProj.subagentOwnerWaitingCount == 1 && wt100.subagentOwnerWaitingCount == 1 && wt100.subagentWaitingCount == 2 && wt100.waitingSubagentIds == ["3789"] && wt100.countsAsWaiting && !wt102.countsAsWaiting && !wt103.countsAsWaiting)
-        precondition(CalmRailModel.rowMeta(for: wt100, now: 7000).rightText == "1 subagent waiting" && CalmRailModel.rowMeta(for: wt102, now: 7000).rightText == "Waiting on lead" && CalmRailModel.rowMeta(for: wt103, now: 7000).rightText == "Paused by check")
-        let builtWaitProj = CalmRailModel.buildProjects(tasks: waitParsed.tasks!, projects: waitParsed.projects!), builtLead = CalmRailModel.buildProjectLead(slug: "alpha", allTasks: waitParsed.tasks!, projects: waitParsed.projects!)
-        precondition(builtWaitProj.first { $0.slug == "alpha" }?.waitingCount == 2 && builtLead.secondarySubagents.first { $0.taskId == 104 }?.needsKind == "parent" && builtLead.secondarySubagents.first { $0.taskId == 104 }?.why == "Awaiting lead" && IdeStore.totalOwnerWaitingBadgeCount(tasks: waitParsed.tasks!, approvalsCount: 1) == 4)
-        var seenNotif = Set<String>(), seededNotif = false
-        let seedBatch = IdeStore.ownerWaitingNotificationCandidates(tasks: waitParsed.tasks!, approvals: [], seen: &seenNotif, seeded: &seededNotif)
-        precondition(seedBatch.isEmpty && seededNotif && seenNotif.contains("100:5000") && seenNotif.contains("101:4000"), "First notification sync must seed seen keys silently without spamming")
-        var updatedWaitTasks = waitParsed.tasks!; updatedWaitTasks[0].updated = 9999
-        let freshBatch = IdeStore.ownerWaitingNotificationCandidates(tasks: updatedWaitTasks, approvals: [], seen: &seenNotif, seeded: &seededNotif)
-        precondition(freshBatch.count == 1 && freshBatch[0].key == "100:9999" && freshBatch[0].subagentId == "3789", "Newly updated owner-waiting subagent must emit one notification keyed by taskId:updated")
-        // #3878 Empty named project always resolves a composer target with isolated project:<slug> draft + project/folder payload
-        let emptyProjs = [ProjectItem(slug: "empty-local", title: "Empty Local", path: "/Users/you/empty-local"), ProjectItem(slug: "empty-cloud", title: "Empty Cloud", path: "", vmPath: "/opt/empty-cloud")]
-        let onlyOwner = [TaskItem(id: 8781, title: "Human todo", status: "open", project: "empty-local", need: "", updated: 5000, assignee: "owner")], emptyTarget = CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: onlyOwner, projects: emptyProjs)
-        precondition(emptyTarget?.slug == "empty-local" && emptyTarget?.label == "empty-local" && emptyTarget?.folder == "/Users/you/empty-local" && emptyTarget?.draftKey == "project:empty-local")
-        precondition(CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: 8781, allTasks: onlyOwner, projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project("empty-local"), overlayTaskId: nil, allTasks: [TaskItem(id: 8782, title: "Live lead", status: "working", project: "empty-local", need: "", updated: 6000)], projects: emptyProjs) == nil && CalmRailModel.emptyProjectComposerTarget(route: .project(""), overlayTaskId: nil, allTasks: [], projects: emptyProjs) == nil)
-        let emptyCloudBody = IdeStore.newSessionRequestBody(prompt: "Start cloud work", project: "empty-cloud", folder: "", provider: "claude", model: "", effort: "", mode: "build", onMac: false, workspaceTransferred: false, clientMsgId: "cid-878"), emptyLocalBody = IdeStore.newSessionRequestBody(prompt: "Start local work", project: "empty-local", folder: "/Users/you/empty-local", provider: "claude", model: "", effort: "", mode: "build", onMac: true, workspaceTransferred: false, clientMsgId: "cid-879")
-        precondition((emptyCloudBody["project"] as? String) == "empty-cloud" && (emptyCloudBody["folder"] as? String) == "" && (emptyCloudBody["edit_on_device"] as? Bool) == false && (emptyLocalBody["project"] as? String) == "empty-local" && (emptyLocalBody["folder"] as? String) == "/Users/you/empty-local" && (emptyLocalBody["edit_on_device"] as? Bool) == true)
-        // #3874 Home Ready to review selection, formatting, cap, and global 1-click Mark all read
-        let rNow: Int64 = 1_000_000, rTasks: [TaskItem] = [TaskItem(id: 8741, title: "[done] Ship auth fix", status: "done", project: "empty-local", need: "", updated: rNow - 120_000, reviewedAt: 0), TaskItem(id: 8742, title: "Already reviewed", status: "done", project: "empty-local", need: "", updated: rNow - 60_000, reviewedAt: rNow - 30_000), TaskItem(id: 8743, title: "Owner completed", status: "done", project: "empty-local", need: "", updated: rNow - 60_000, reviewedAt: 0, assignee: "owner"), TaskItem(id: 8744, title: "Index My Life (Incremental Sync)", status: "done", project: "", need: "", updated: rNow - 30_000, reviewedAt: 0), TaskItem(id: 8745, title: "Child subagent done", status: "done", project: "empty-local", need: "", updated: rNow - 10_000, parentTaskId: 8741, reviewedAt: 0), TaskItem(id: 8746, title: "Newest unread report", status: "done", project: "", need: "", updated: rNow - 60_000, reviewedAt: 0)]
-        let rList = CalmRailModel.homeReadyToReviewTasks(from: rTasks, projects: emptyProjs), rRight = CalmRailModel.homeReadyToReviewRightText(for: rTasks[0], now: rNow, projects: emptyProjs)
-        precondition(CalmRailModel.homeReadyToReviewCap == 6 && rList.map(\.id) == [8746, 8741] && rRight == "empty-local, 2m" && !rRight.contains("·"))
-        let globalMarStore = IdeStore(defaults: defaults, startPolling: false); globalMarStore.now = rNow; globalMarStore.projects = [ProjectItem(slug: "empty-local", title: "Empty Local", path: "/Users/you/empty-local", doneCount: 1, unreadDoneCount: 1)]; globalMarStore.tasks = [rTasks[0], rTasks[5]]; globalMarStore.markAllDoneTasksRead(nowMs: rNow + 1000)
-        precondition(CalmRailModel.homeReadyToReviewTasks(from: globalMarStore.tasks, projects: globalMarStore.projects).isEmpty && globalMarStore.projects[0].unreadDoneCount == 0)
-        // #3898 Stable sidebar ordering: shift ONLY on new task outcomes (then createdAt, then title/label)
-        let orderJSON = Data(#"{"projects":[{"slug":"proj-a","title":"Proj A","path":"/tmp/proj-a","last_outcome_at":1000,"created_at":500},{"slug":"proj-b","title":"Proj B","path":"/tmp/proj-b","last_outcome_at":5000,"created_at":100}],"tasks":[{"id":9101,"title":"Wait no outcome","status":"needs","project":"proj-a","agent_id":1,"updated":99999,"at":500},{"id":9102,"title":"Done old outcome","status":"done","project":"proj-b","agent_id":2,"updated":2000,"at":100,"outcome_at":5000}],"now":100000}"#.utf8)
-        let orderParsed = IdeStore.parseDashboardState(data: orderJSON, prevTok: [:])!
-        precondition(orderParsed.projects![0].lastOutcomeAt == 1000 && orderParsed.projects![0].createdAt == 500 && orderParsed.tasks![1].outcomeAt == 5000 && orderParsed.tasks![1].at == 100)
-        precondition(CalmRailModel.buildProjects(tasks: orderParsed.tasks!, projects: orderParsed.projects!).map(\.slug) == ["proj-b", "proj-a"] && CalmRailModel.buildProjectAgents(orderParsed.tasks!, projects: orderParsed.projects!).agents.map(\.representative.id) == [9102, 9101] && TaskItem(id: 9103, title: "Done fallback", status: "done", project: "proj-a", need: "", updated: 4000, completedAt: 3200).effectiveOutcomeAt == 3200)
-        // #3906 Transfer to Hive must NOT appear on Hive-managed sessions
-        let hiveWorker = TaskItem(id: 9201, title: "Worker", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 50, agentRole: "worker", sessionIsExternal: true), hiveSub = TaskItem(id: 9202, title: "Sub", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 51, agentRole: "subagent", sessionIsExternal: true), hiveOrch = TaskItem(id: 9203, title: "Orch", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 52, agentRole: "orchestrator", sessionIsExternal: true), hiveBound = TaskItem(id: 9204, title: "Bound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 53, agentRole: "external", sessionIsExternal: false), trueExt = TaskItem(id: 9205, title: "Ext", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 54, agentRole: "external", sessionIsExternal: true), unboundExt = TaskItem(id: 9206, title: "Unbound", status: "working", project: "proj-a", need: "", updated: 1, mode: "external", agentId: 0, agentRole: "external")
-        precondition(!hiveWorker.isExternalSession && !hiveSub.isExternalSession && !hiveOrch.isExternalSession && !hiveBound.isExternalSession && CalmRailModel.transferButtonLabel(for: hiveWorker) == nil && CalmRailModel.transferButtonLabel(for: hiveBound) == nil && trueExt.isExternalSession && unboundExt.isExternalSession && CalmRailModel.transferButtonLabel(for: trueExt) == "Transfer to Hive")
-        // #3931 Optimistic read guard must reconcile BOTH tasks and projects[i].unreadDoneCount across stale polls
-        let readSyncStore = IdeStore(defaults: defaults, startPolling: false); readSyncStore.now = 10_000; readSyncStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]; readSyncStore.tasks = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)]
-        readSyncStore.markPanelTaskReadImmediately(9301, persist: false, nowMs: 10_000)
-        var staleTasks1 = [TaskItem(id: 9301, title: "Done task", status: "done", project: "/Users/you/hive", need: "", updated: 5_000, reviewedAt: 0)], staleProjs1 = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 1, unreadDoneCount: 1)]
-        readSyncStore.applyOptimisticReadState(to: &staleTasks1, projects: &staleProjs1, nowMs: 13_000)
-        precondition(readSyncStore.projects[0].unreadDoneCount == 0 && !IdeStore.isPanelTaskUnread(readSyncStore.tasks[0]) && !IdeStore.isPanelTaskUnread(staleTasks1[0]) && staleProjs1[0].unreadDoneCount == 0)
-        let marSyncStore = IdeStore(defaults: defaults, startPolling: false); marSyncStore.now = 20_000; marSyncStore.projects = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 2)]; marSyncStore.tasks = [TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 0), TaskItem(id: 9303, title: "Done B", status: "done", project: "hive", need: "", updated: 16_000, reviewedAt: 0)]
-        marSyncStore.markAllDoneTasksRead(projectSlug: "hive", nowMs: 20_000)
-        var staleTasks2 = [TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 0), TaskItem(id: 9303, title: "Done B", status: "done", project: "hive", need: "", updated: 16_000, reviewedAt: 0)], staleProjs2 = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 2)]
-        marSyncStore.applyOptimisticReadState(to: &staleTasks2, projects: &staleProjs2, nowMs: 23_000)
-        precondition(staleTasks2.allSatisfy { !IdeStore.isPanelTaskUnread($0) } && staleProjs2[0].unreadDoneCount == 0)
-        marSyncStore.recordOptimisticUnread(9302, nowMs: 24_000)
-        var staleReadTasks = [TaskItem(id: 9302, title: "Done A", status: "done", project: "hive", need: "", updated: 15_000, reviewedAt: 15_000)], staleReadProjs = [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive", doneCount: 2, unreadDoneCount: 0)]
-        marSyncStore.applyOptimisticReadState(to: &staleReadTasks, projects: &staleReadProjs, nowMs: 25_000)
-        precondition(IdeStore.isPanelTaskUnread(staleReadTasks[0]) && staleReadProjs[0].unreadDoneCount == 1)
-        // Hive v2: dynamic + right-panel tabs with per-scope isolation + persistence, Files non-repo filtering/compaction/newest-first subagent deliverables, #4321 Node online
-        let v2Store = IdeStore(defaults: defaults, startPolling: false)
-        v2Store.setRightPanelScope("proj:bopomo")
-        let bopTab = v2Store.openFileTab(path: "/api/files/zhuyinwen-demo-v3.4.mp4", projectSlug: "bopomo")
-        let brTab = v2Store.openBrowserTab(url: "https://example.com/a", projectSlug: "bopomo")
-        let subTab = v2Store.openSubagentTab(subId: "task:4401", title: "Render worker", taskId: 4401, projectSlug: "bopomo")
-        precondition(bopTab != nil && v2Store.rightPanelTabs.contains { $0.kind == .file && $0.title == "zhuyinwen-demo-v3.4.mp4" } && v2Store.rightPanelTabs.contains { $0.id == brTab.id && $0.url == "https://example.com/a" } && v2Store.rightPanelTabs.contains { $0.id == subTab.id && $0.subId == "task:4401" }, "Dynamic + right-panel tabs must open dedicated file, browser, and subagent tabs")
-        v2Store.setRightPanelScope("proj:hive")
-        precondition(v2Store.rightPanelFileModel.target == nil && !v2Store.rightPanelTabs.contains { $0.title == "zhuyinwen-demo-v3.4.mp4" }, "Switching projects must never leak previous project's open file tab or preview breadcrumb")
-        v2Store.setRightPanelScope("proj:bopomo")
-        precondition(v2Store.rightPanelTabs.contains { $0.title == "zhuyinwen-demo-v3.4.mp4" }, "Returning to prior project must restore persisted per-scope dynamic tabs")
-        v2Store.closeRightPanelTab(id: bopTab!.id)
-        precondition(!v2Store.rightPanelTabs.contains { $0.id == bopTab!.id }, "Closing a dynamic tab must remove it cleanly")
+        // Hive v2 Wave-2: Antigravity single empty New Tab + in-place replace, PromptTimeline/Trace parsing, FileTypeIcon, 1:1 subagent target_task_ids parity, & honest Task Detail status
+        let v2Store = IdeStore(defaults: defaults, startPolling: false); v2Store.setRightPanelScope("proj:bopomo")
+        precondition(v2Store.rightPanelTabs.count == 1 && v2Store.rightPanelTabs[0].kind == .empty && v2Store.rightPanelTabs[0].title == "New Tab", "Default right panel must open with one empty New Tab")
+        let extraEmpty = v2Store.openEmptyTab(projectSlug: "bopomo"); let termRep = v2Store.replaceRightPanelTab(id: extraEmpty.id, with: RightPanelTabItem(id: "terminal:1", kind: .terminal, title: "Terminal", projectSlug: "bopomo"))
+        precondition(termRep.kind == .terminal && v2Store.rightPanelTabs.contains { $0.id == "terminal:1" } && !v2Store.rightPanelTabs.contains { $0.id == extraEmpty.id }, "replaceRightPanelTab must convert empty tab in-place")
+        let bopTab = v2Store.openFileTab(path: "/api/files/zhuyinwen-demo-v3.4.mp4", projectSlug: "bopomo"), brTab = v2Store.openBrowserTab(url: "https://example.com/a", projectSlug: "bopomo"), subTab = v2Store.openSubagentTab(subId: "task:4401", title: "Render worker", taskId: 4401, projectSlug: "bopomo")
+        precondition(bopTab != nil && v2Store.rightPanelTabs.contains { $0.kind == .file && $0.title == "zhuyinwen-demo-v3.4.mp4" } && v2Store.rightPanelTabs.contains { $0.id == brTab.id && $0.url == "https://example.com/a" } && v2Store.rightPanelTabs.contains { $0.id == subTab.id && $0.subId == "task:4401" })
+        v2Store.setRightPanelScope("proj:hive"); precondition(v2Store.rightPanelFileModel.target == nil && !v2Store.rightPanelTabs.contains { $0.title == "zhuyinwen-demo-v3.4.mp4" })
+        v2Store.setRightPanelScope("proj:bopomo"); precondition(v2Store.rightPanelTabs.contains { $0.title == "zhuyinwen-demo-v3.4.mp4" }); v2Store.closeRightPanelTab(id: bopTab!.id); precondition(!v2Store.rightPanelTabs.contains { $0.id == bopTab!.id })
+        let tlParsed = PromptTimelineData.parse(["project": "hive", "has_more": true, "next_before_at": 1000, "prompts": [["id": 1, "at": 2000, "text": "Fix UI", "who": "owner", "tasks": [["id": 42, "title": "Ship timeline", "status": "working", "unread": false, "active_subagent_id": "task:99"]], "trace_summary": ["steps": 3, "subagents": 1, "thinking": 1, "has_trace": true]], ["id": 2, "at": 3000, "text": "Ready", "who": "handoff", "sender_name": "sinosphere-sans", "sender_project": "sinosphere-sans", "sender_task_id": 77]]])
+        let trParsed = PromptTraceData.parse(["thinking": ["Inspecting SwiftUI files"], "steps": [["id": "s1", "tool": "edit_file", "path": "automation/desktop/mac/Models.swift", "status": "done", "duration_ms": 18]], "subagents": [["id": "task:99", "name": "UI Worker", "status": "working", "target_task_ids": [42]]]])
+        precondition(tlParsed.hasMore && tlParsed.prompts.count == 2 && tlParsed.prompts[1].isHandoff && tlParsed.prompts[1].senderProject == "sinosphere-sans" && tlParsed.prompts[0].traceSummary.label(isLive: true) == "Live trace (3 steps, 1 subagent)" && trParsed.thinking == ["Inspecting SwiftUI files"] && trParsed.steps.first?.filePath == "automation/desktop/mac/Models.swift" && trParsed.subagents.first?.targetTaskIds == [42])
+        precondition(FileTypeIcon.spec(for: "a.rs").label == "RS" && FileTypeIcon.spec(for: "a.swift").symbol == "swift" && FileTypeIcon.spec(for: "a.svelte").label == "SV" && FileTypeIcon.spec(for: "a.ts").label == "TS" && FileTypeIcon.spec(for: "a.png").symbol == "photo")
+        let sub4581 = SubagentItem(["id": "task:4589", "name": "Parity Worker", "status": "working", "task_id": 4589, "activity": "Running tests", "target_task_ids": [4581]])
+        let ck4581 = TaskItem(id: 4581, title: "Target checklist", status: "waiting_on", project: "hive", need: "", updated: 500, mode: "checklist"), root4581 = TaskItem(id: 4580, title: "Root lead", status: "working", project: "hive", need: "", updated: 600, mode: "worker"), blocked4582 = TaskItem(id: 4582, title: "Blocked task", status: "waiting_on", project: "hive", need: "", updated: 400, mode: "checklist", dependsOn: [9999])
+        precondition(CalmRailModel.isSubagentBackedWorking(ck4581, allTasks: [root4581, ck4581], subagents: [sub4581]) && CalmRailModel.filterVisibleSessionTasks([root4581, ck4581], allTasks: [root4581, ck4581], subagents: [sub4581]).map(\.id) == [4581] && CalmRailModel.buildProjects(tasks: [root4581, ck4581], projects: [ProjectItem(slug: "hive", title: "Hive", path: "/Users/you/hive")], subagents: [sub4581]).first?.activeCount == 1)
+        let detWithSub = TaskOutcomeDetail(id: 4582, title: "Blocked task", status: "waiting_on", quote: "", outcome: "", outcomeHtml: "", outcomeDiff: "", why: "", need: "", updated: 500, reviewedAt: 0, activeSubagent: sub4581)
+        precondition(TaskOutcomeWorkspaceView.resolvedStatusLabel(for: ck4581, detail: nil, allTasks: [ck4581], subagents: [sub4581]) == "In progress" && TaskOutcomeWorkspaceView.resolvedStatusLabel(for: blocked4582, detail: detWithSub) == "In progress" && TaskOutcomeWorkspaceView.resolvedStatusLabel(for: blocked4582, detail: nil) == "Up next")
         // Owner screenshot Files fixes: exclude non-repo /api/files + /var/lib/hive + /tmp from tree, compact single-child folder chains, harvest newest-first subagent deliverables
         let dirtyTree = ProjectFileTreeBuilder.buildTree(from: [ProjectFileEntry(path: "/api/files/zhuyinwen-demo-v3.4.mp4"), ProjectFileEntry(path: "/var/lib/hive/work/4407/v34/vocals/take1.wav"), ProjectFileEntry(path: "/tmp/scratch.txt"), ProjectFileEntry(path: "a/b/c/leaf.swift")])
         precondition(dirtyTree.count == 1 && dirtyTree[0].isFolder && dirtyTree[0].name == "a/b/c" && dirtyTree[0].children.map(\.name) == ["leaf.swift"], "Project files tree must exclude /api/files, /var/lib/hive, /tmp and compact single-child folder chains: \(dirtyTree)")
@@ -1485,3 +1401,5 @@ if [ "$(uname -s)" = "Darwin" ]; then
 else
     echo "PASS: static Mac HiveIDE guards (skipped Darwin-only swiftc harness on $(uname -s))"
 fi
+bash automation/desktop/sidebar_state.test.sh
+bash automation/desktop/media_audio.test.sh

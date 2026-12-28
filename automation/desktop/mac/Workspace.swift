@@ -217,8 +217,40 @@ struct TaskDashboard: NSViewRepresentable {
     static let base = URL(string: "hive-view://task/")!
     static let lock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
     static let appLock = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' http://127.0.0.1:* http://localhost:*; script-src 'unsafe-inline' blob:; worker-src blob:; frame-src hive-view: http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; media-src data: blob: https: hive-view: http://127.0.0.1:* http://localhost:*; font-src data: hive-view: http://127.0.0.1:* http://localhost:*; connect-src hive-view: https: wss: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* blob: data:; form-action 'none'\">"
+    static let sharedMediaDataStore: WKWebsiteDataStore = .nonPersistent()
     private static let keyedFileRegex = try? NSRegularExpression(pattern: #"^/api/files/[0-9a-fA-F]{64}/.+?"#)
     private static let mediaAttrRegex = try? NSRegularExpression(pattern: #"(?i)\b(src|poster|href)\s*=\s*(["'])(/api/files/[^"']*)\2"#)
+    nonisolated private static let mediaTagRegex = try? NSRegularExpression(pattern: #"(?is)<(video|audio)(?=[\s>/])([^>]*)>"#)
+    nonisolated private static let preloadAttrRegex = try? NSRegularExpression(pattern: #"(?is)(?:^|\s)\bpreload(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?(?=$|\s)"#)
+    /// Upgrade `<video>`/`<audio>` tags to `preload="auto"` (+ `playsinline` on `<video>`) so WebKit builds the
+    /// AudioRenderPipeline/AudioQueue before the user clicks Play instead of racing cold session arbitration inside play().
+    nonisolated static func normalizeMediaHTML(_ html: String) -> String {
+        guard let re = mediaTagRegex else { return html }
+        let out = NSMutableString(string: html)
+        for m in re.matches(in: html, range: NSRange(location: 0, length: out.length)).reversed() {
+            let tag = out.substring(with: m.range(at: 1))
+            var attrs = out.substring(with: m.range(at: 2))
+            let selfClosed = attrs.hasSuffix("/")
+            if selfClosed { attrs.removeLast() }
+            if let pm = preloadAttrRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)) {
+                var val = ""
+                for gi in 1...3 {
+                    if let r = Range(pm.range(at: gi), in: attrs) { val = String(attrs[r]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); break }
+                }
+                if val.isEmpty || val == "metadata" || val == "none", let fullR = Range(pm.range, in: attrs) {
+                    let lead = attrs[fullR].first?.isWhitespace == true ? " " : ""
+                    attrs.replaceSubrange(fullR, with: "\(lead)preload=\"auto\"")
+                }
+            } else {
+                attrs += " preload=\"auto\""
+            }
+            if tag.lowercased() == "video" && attrs.range(of: #"(?is)\bplaysinline\b"#, options: .regularExpression) == nil {
+                attrs += " playsinline"
+            }
+            out.replaceCharacters(in: m.range, with: "<\(tag)\(attrs)\(selfClosed ? "/" : "")>")
+        }
+        return out as String
+    }
     /// Extract exact `scheme://host[:port]` origin from `serverBase` (never wildcards or arbitrary hosts).
     private static func exactOrigin(from serverBase: String) -> String {
         guard let comps = URLComponents(string: serverBase.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -242,26 +274,33 @@ struct TaskDashboard: NSViewRepresentable {
                 }
             }
         }
-        guard !cleanBase.isEmpty, let attrRe = mediaAttrRegex, var html = String(data: raw, encoding: .utf8) else {
+        guard var html = String(data: raw, encoding: .utf8) else {
             return Data(csp.utf8) + raw
         }
-        let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
-        for m in matches.reversed() {
-            guard let pathR = Range(m.range(at: 3), in: html) else { continue }
-            let rawPath = String(html[pathR])
-            let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
-            let replacement: String?
-            if hasFileKey {
-                replacement = "\(cleanBase)\(rawPath)"
-            } else {
-                replacement = IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
-            }
-            if let replacement {
-                html.replaceSubrange(pathR, with: replacement)
+        html = normalizeMediaHTML(html)
+        if !cleanBase.isEmpty, let attrRe = mediaAttrRegex {
+            let matches = attrRe.matches(in: html, range: NSRange(html.startIndex..., in: html))
+            for m in matches.reversed() {
+                guard let pathR = Range(m.range(at: 3), in: html) else { continue }
+                let rawPath = String(html[pathR])
+                let hasFileKey = keyedFileRegex?.firstMatch(in: rawPath, range: NSRange(rawPath.startIndex..., in: rawPath)) != nil
+                let replacement: String?
+                if hasFileKey {
+                    replacement = "\(cleanBase)\(rawPath)"
+                } else {
+                    replacement = IdeStore.serverFileURL(for: rawPath, base: cleanBase, token: token)?.absoluteString
+                }
+                if let replacement {
+                    html.replaceSubrange(pathR, with: replacement)
+                }
             }
         }
         return Data((csp + html).utf8)
     }
+    // .page world (.atDocumentEnd, all frames): ensure dynamic/unrewritten <video>/<audio> elements initialize their audio pipeline upfront.
+    static let mediaScript = #"""
+    (()=>{if(window.__hiveMediaReady)return;window.__hiveMediaReady=1;const prime=el=>{if(!el||el.nodeType!==1)return;const t=el.tagName;if(t!=='VIDEO'&&t!=='AUDIO'){el.querySelectorAll?.('video,audio').forEach(prime);return;}const p=(el.getAttribute('preload')||'').toLowerCase();if(!p||p==='metadata'||p==='none'){el.setAttribute('preload','auto');el.preload='auto';if(el.readyState===0&&el.networkState===0&&(el.currentSrc||el.getAttribute('src')||el.querySelector('source')))try{el.load();}catch{}}if(t==='VIDEO'&&!el.hasAttribute('playsinline')){el.setAttribute('playsinline','');el.playsInline=true;}};const run=()=>document.querySelectorAll('video,audio').forEach(prime);if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run,{once:true});else run();new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)prime(n);}).observe(document.documentElement||document,{childList:true,subtree:true});document.addEventListener('play',e=>{const el=e.target;if(!el||(el.tagName!=='VIDEO'&&el.tagName!=='AUDIO'))return;if((el.getAttribute('preload')||'').toLowerCase()!=='auto'){el.setAttribute('preload','auto');el.preload='auto';}},true);})();
+    """#
     // .page world (.atDocumentStart, all frames): 50-event ring buffer capturing console.error, window.onerror, unhandledrejection, failed fetch (>=400/throw), and WebSocket errors on local/hive-view origins.
     static let diagScript = #"""
     (()=>{const h=location.hostname,ok=location.protocol==='hive-view:'||h==='127.0.0.1'||h==='localhost'||h==='[::1]';if(!ok||window.__hiveDiagOn)return;window.__hiveDiagOn=1;const buf=window.__hiveDiag=[];const fmt=a=>{if(a instanceof Error)return a.stack||a.message;if(a&&typeof a==='object'){try{return JSON.stringify(a);}catch{}}return String(a);};const push=(kind,msg)=>{const m=String(msg||'').replace(/\s+/g,' ').trim().slice(0,280);if(!m)return;const ev={kind,msg:m,href:location.href,at:Date.now()};buf.push(ev);if(buf.length>50)buf.shift();try{window.webkit?.messageHandlers?.hiveDiag?.postMessage({count:buf.length,event:ev});}catch{}};const ce=console.error;if(typeof ce==='function')console.error=function(...a){try{push('console.error',a.map(fmt).join(' '));}catch{}return ce.apply(this,a);};addEventListener('error',e=>{const m=e.message||(e.target&&(e.target.src||e.target.href)?'Failed to load '+(e.target.src||e.target.href):'');if(m)push('error',m+(e.filename?' ('+e.filename.split('/').pop()+':'+e.lineno+')':''));},true);addEventListener('unhandledrejection',e=>push('unhandledrejection',fmt(e.reason)));const of=window.fetch;if(typeof of==='function')window.fetch=function(inp,init){const u=typeof inp==='string'?inp:(inp&&inp.url)||'',m=(init&&init.method)||(inp&&inp.method)||'GET';return of.apply(this,arguments).then(r=>{if(r&&r.status>=400)push('fetch',m+' '+u+' -> '+r.status);return r;},err=>{push('fetch',m+' '+u+' -> '+fmt(err));throw err;});};const OW=window.WebSocket;if(typeof OW==='function'){class HWS extends OW{constructor(u,p){super(...arguments);this.addEventListener('error',()=>push('websocket','WebSocket error: '+u));}}window.WebSocket=HWS;}})();
@@ -291,11 +330,12 @@ struct TaskDashboard: NSViewRepresentable {
     }
     func makeCoordinator() -> Coordinator { Coordinator(loading: $loading, bridge: bridge) }
     func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration(); config.websiteDataStore = .nonPersistent()
+        let config = WKWebViewConfiguration(); config.websiteDataStore = Self.sharedMediaDataStore
         config.mediaTypesRequiringUserActionForPlayback = []
         if #available(macOS 12.3, *) { config.preferences.isElementFullscreenEnabled = true }
         config.setURLSchemeHandler(context.coordinator, forURLScheme: "hive-view")
         config.userContentController.add(context.coordinator, name: "hive")
+        config.userContentController.addUserScript(WKUserScript(source: Self.mediaScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: .page))
         if bridge != nil {
             config.userContentController.add(context.coordinator, contentWorld: .page, name: "hiveDiag")
             config.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "hivePoint")
@@ -406,7 +446,7 @@ struct TaskDashboard: NSViewRepresentable {
             }
         }
         func show(_ id: Int, _ version: Int64, customPath: String? = nil, in view: WKWebView, inViewUpdate: Bool = false) {
-            let path = customPath ?? (id == -2 ? "/api/tasks/\(IdeStore.shared.selectedChat ?? 0)/catchup/view?embed=1" : (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : "/api/tasks/\(id)/view?composer=1"))
+            let path = customPath ?? (id == -1 ? "/api/knowledge/view?tab=\(IdeStore.shared.kbViewTab)" : "/api/tasks/\(id)/view?composer=1")
             let serverBase = IdeStore.shared.node?.base ?? ""
             let key = "\(id).\(version).\(path)"; guard key != shown else { return }; shown = key; task = id
             let isFirst = html.isEmpty || id != loadedTask
@@ -553,398 +593,41 @@ struct TaskDashboard: NSViewRepresentable {
         }
     }
 }
-struct SubagentsBar: View {
-    @ObservedObject var s: IdeStore
-    var body: some View {
-        if !s.subagents.isEmpty {
-            let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
-            VStack(alignment: .leading, spacing: 6) {
-                SectionLabel(text: "Subagents", count: s.subagents.count).padding(.leading, -6)
-                Card {
-                    ForEach(Array(s.subagents.enumerated()), id: \.element.id) { i, sub in
-                        if i > 0 { Hair() }
-                        let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ") : ""
-                        let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
-                        HStack(spacing: 10) {
-                            HStack(spacing: 6) {
-                                Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
-                                if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
-                                if !diffSpec.isEmpty { Tag(text: diffSpec) }
-                                if !diffDev.isEmpty { Tag(text: diffDev) }
-                            }
-                            Spacer(minLength: 6)
-                            Button("History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
-                        }.padding(.horizontal, 14).padding(.vertical, 10)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct WorkingRing: View {
-    var size: CGFloat = 11
-    @State private var spinning = false
-    var body: some View {
-        ZStack {
-            Circle().stroke(Ink.strong, lineWidth: 1.6)
-            Circle().trim(from: 0, to: 0.30)
-                .stroke(Ink.honey, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                .rotationEffect(.degrees(spinning ? 360 : 0))
-                .animation(spinning ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: spinning)
-        }
-        .frame(width: size, height: size)
-        .onAppear { spinning = false; DispatchQueue.main.async { spinning = true } }
-        .onDisappear { spinning = false }
-        .accessibilityLabel("Working")
-    }
-}
-
-struct SubagentsRail: View {
-    @ObservedObject var s: IdeStore
-    var tasks: [TaskItem] = []
-    @Binding var open: Bool
-    var selectedTaskId: Int? = nil
-    var onSelectTask: (Int?) -> Void = { _ in }
-    var onQuote: ((String) -> Void)? = nil
-    var onLeaveTasks: () -> Void = {}
-    @State private var openedSteps: Set<Int> = []
-    @State private var selectedTab = 0 // 0 = Tasks, 1 = Subagents
-    @State private var unreadOnly = false
-    @State private var expandedThreads: Set<Int> = []
-
-    private var activeTab: Int {
-        if tasks.isEmpty { return 1 }
-        if s.subagents.isEmpty { return 0 }
-        return selectedTab
-    }
-
-    var body: some View {
-        let agentTasks = IdeStore.sortPanelTasks(tasks)
-        let unreadCount = agentTasks.filter(IdeStore.isPanelTaskUnread).count
-        let activeCount = agentTasks.filter { $0.status == "working" }.count
-        let both = !tasks.isEmpty && !s.subagents.isEmpty
-        VStack(spacing: 0) {
-            if let rawSub = s.inspectedSubagent {
-                let sub = s.subagents.first(where: { $0.id == rawSub.id }) ?? rawSub
-                let isErr = sub.status == "error" || sub.status == "failed"
-                HStack(spacing: 8) {
-                    Button { s.inspectedSubagent = nil } label: {
-                        HStack(spacing: 4) { Image(systemName: "chevron.left").font(.system(size: 10.5, weight: .semibold)); Text("Subagents").font(Ink.metaFont(.medium)) }
-                            .foregroundStyle(Ink.muted).contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor()
-                    Spacer(minLength: 4)
-                    Button { s.refreshInspectedSubagent() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundStyle(Ink.muted).frame(width: 24, height: 24).contentShape(Rectangle()) }
-                        .buttonStyle(HandPlain()).handCursor().help("Refresh subagent history")
-                    Button { open = false } label: { Image(systemName: "sidebar.left").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
-                        .buttonStyle(HandPlain()).handCursor().help("Collapse panel")
-                }.padding(.horizontal, 14).padding(.vertical, 10)
-                HStack(spacing: 6) {
-                    if sub.isWorking { WorkingRing(size: 11) }
-                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
-                    if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
-                    Spacer(minLength: 0)
-                }.padding(.horizontal, 14).padding(.bottom, 10)
-                Hair()
-                SubagentHistoryBody(sub: sub, s: s, opened: $openedSteps)
-            } else {
-                HStack(spacing: 8) {
-                    let taskBadge = (unreadCount + activeCount) > 0 ? (unreadCount + activeCount) : agentTasks.count
-                    if both {
-                        HStack(spacing: 2) {
-                            railTab("Tasks", count: taskBadge, highlight: unreadCount > 0, active: activeTab == 0) { selectedTab = 0 }
-                            railTab("Subagents", count: s.subagents.count, highlight: false, active: activeTab == 1) { selectedTab = 1; onLeaveTasks() }
-                        }
-                        .padding(2)
-                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 9))
-                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.line))
-                    } else {
-                        HStack(spacing: 6) {
-                            Text(activeTab == 0 ? "Tasks" : "Subagents").font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.muted)
-                            Badge(count: activeTab == 0 ? taskBadge : s.subagents.count)
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    Button { open = false } label: { Image(systemName: "sidebar.left").font(.system(size: 12.5)).foregroundStyle(Ink.muted).frame(width: 26, height: 26).contentShape(Rectangle()) }
-                        .buttonStyle(HandPlain()).handCursor().help("Collapse panel")
-                }.padding(.horizontal, 12).padding(.vertical, 9)
-                Hair()
-                if activeTab == 0 {
-                    HStack(spacing: 6) {
-                        Button { unreadOnly = false } label: {
-                            Text("All").font(Ink.metaFont(.medium))
-                                .foregroundStyle(unreadOnly ? Ink.muted : Ink.text)
-                                .padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(unreadOnly ? Color.clear : Ink.hover, in: Capsule())
-                        }.buttonStyle(HandPlain()).handCursor()
-                        Button { unreadOnly = true } label: {
-                            HStack(spacing: 4) {
-                                Text("Unread").font(Ink.metaFont(.medium))
-                                if unreadCount > 0 {
-                                    Text("\(unreadCount)").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.honey)
-                                }
-                            }
-                            .foregroundStyle(unreadOnly ? Ink.text : Ink.muted)
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(unreadOnly ? Ink.hover : Color.clear, in: Capsule())
-                        }.buttonStyle(HandPlain()).handCursor()
-                        Spacer()
-                        if activeCount > 0 {
-                            Text("\(activeCount) active").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint)
-                        }
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    Hair()
-                }
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        if activeTab == 0 {
-                            let shownTasks = unreadOnly ? agentTasks.filter(IdeStore.isPanelTaskUnread) : agentTasks
-                            if shownTasks.isEmpty {
-                                Text(unreadOnly ? "All caught up — no unread tasks." : "No tasks yet.")
-                                    .font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.vertical, 16).padding(.horizontal, 6)
-                            }
-                            let grouped = unreadOnly ? shownTasks.map { TaskThreadGroup(rootId: $0.id, head: $0, older: []) } : Self.groupThreads(shownTasks)
-                            ForEach(grouped, id: \.head.id) { thread in
-                                let item = thread.head
-                                let kids = thread.older
-                                let isOpen = expandedThreads.contains(thread.rootId) || kids.contains { IdeStore.isPanelTaskUnread($0) || $0.id == selectedTaskId }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    taskSidebarRow(item, threadCount: kids.isEmpty ? 0 : kids.count + 1, threadOpen: isOpen, onToggleThread: {
-                                        if isOpen { expandedThreads.remove(thread.rootId) } else { expandedThreads.insert(thread.rootId) }
-                                    })
-                                    if isOpen && !kids.isEmpty {
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            ForEach(kids) { child in
-                                                taskSidebarRow(child, threadCount: 0, threadOpen: false, indented: true, onToggleThread: nil)
-                                            }
-                                        }.padding(.leading, 14)
-                                    }
-                                }
-                            }
-                        } else {
-                            ForEach(s.subagents) { sub in
-                                let isErr = sub.status == "error" || sub.status == "failed"
-                                HStack(spacing: 6) {
-                                    if sub.isWorking { WorkingRing(size: 10) }
-                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
-                                    if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
-                                    Spacer(minLength: 0)
-                                    Text(sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done"))
-                                        .font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
-                                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(sub.isWorking ? Ink.honey.opacity(0.35) : Ink.line))
-                                    .contentShape(RoundedRectangle(cornerRadius: 12))
-                                    .onTapGesture { selectedTab = 1; onLeaveTasks(); s.openSubagentHistory(sub) }.handCursor()
-                            }
-                        }
-                    }.padding(12)
-                }.scrollIndicators(.never)
-            }
-        }
-        .frame(maxHeight: .infinity).background(Ink.bg)
-        .onChange(of: s.selectedChat) { _, _ in selectedTab = tasks.isEmpty ? 1 : 0 }
-    }
-
-    private struct TaskThreadGroup {
-        let rootId: Int
-        let head: TaskItem
-        let older: [TaskItem]
-    }
-    private static func groupThreads(_ items: [TaskItem]) -> [TaskThreadGroup] {
-        var order: [Int] = []
-        var buckets: [Int: [TaskItem]] = [:]
-        for it in items {
-            let root = it.threadRootId > 0 ? it.threadRootId : it.id
-            if buckets[root] == nil { order.append(root) }
-            buckets[root, default: []].append(it)
-        }
-        return order.compactMap { root in
-            guard let list = buckets[root], !list.isEmpty else { return nil }
-            let sorted = list.sorted { $0.updated > $1.updated || ($0.updated == $1.updated && $0.id > $1.id) }
-            return TaskThreadGroup(rootId: root, head: sorted[0], older: Array(sorted.dropFirst()))
-        }
-    }
-    static func workingHint(for item: TaskItem, nowMs: Int64) -> String? {
-        guard item.status == "working" else { return nil }
-        let clean = item.progress
-            .replacingOccurrences(of: #"^\s*\[(?:working|running|in[\s_-]*progress)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
-            .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
-        let isGeneric = clean.range(of: #"^(?:working|running|in[\s_-]*progress|started|starting|active|processing|busy|open|pending|queued)(?:\.{1,3}|…)?$"#, options: [.regularExpression, .caseInsensitive]) != nil
-        if !clean.isEmpty && !isGeneric && clean.caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) != .orderedSame {
-            return clean
-        }
-        let fmtMins: (Int) -> String = { m in
-            if m < 60 { return "\(m)m" }
-            let h = m / 60, rm = m % 60
-            return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
-        }
-        let refNow = nowMs > 0 ? nowMs : Int64(Date().timeIntervalSince1970 * 1000)
-        let activeFromServer = item.activeMins > 0 ? Int(item.activeMins.rounded()) : 0
-        let elapsedMins = activeFromServer > 0 ? activeFromServer : (item.startedAt > 0 ? Int(max(0, refNow - item.startedAt) / 60_000) : 0)
-        let estMins = max(0, item.estimatedMins)
-        if elapsedMins > 0 && estMins > 0 { return "Running (\(fmtMins(elapsedMins)) / ~\(fmtMins(estMins)))" }
-        if elapsedMins > 0 { return "Running (\(fmtMins(elapsedMins)))" }
-        if estMins > 0 { return "Working (~\(fmtMins(estMins)))" }
-        return "Working…"
-    }
-
-    static func needsHint(for item: TaskItem) -> String? {
-        guard item.status == "needs" else { return nil }
-        let raw = [item.question, item.need, item.why]
-            .map { $0.replacingOccurrences(of: #"^\s*\[blocked\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty } ?? ""
-        guard item.hasPendingApproval || !raw.isEmpty else { return nil }
-        let label = item.effectiveNeedsIsError ? "Needs attention" : (item.hasPendingApproval ? "Approval needed" : "Waiting for you")
-        let lowTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lowTitle.contains(label.lowercased()) || lowTitle.hasPrefix("waiting for ") { return nil }
-        return label
-    }
-
-    @ViewBuilder
-    private func taskSidebarRow(_ item: TaskItem, threadCount: Int, threadOpen: Bool, indented: Bool = false, onToggleThread: (() -> Void)?) -> some View {
-        let isDone = item.status == "done", isNeeds = item.status == "needs", isWorking = item.status == "working", isWaitingOn = item.status == "waiting_on"
-        let isNeedsErr = isNeeds && item.effectiveNeedsIsError
-        let isUnread = IdeStore.isPanelTaskUnread(item)
-        let isSelected = selectedTaskId == item.id
-        let unmetDeps = item.dependsOn.compactMap { did in tasks.first(where: { $0.id == did && $0.status != "done" }) }
-        HStack(alignment: .top, spacing: 8) {
-            if isWorking {
-                WorkingRing(size: 11).frame(width: 13, height: 13).padding(.top, 2)
-            } else if isNeeds {
-                Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(isNeedsErr ? Ink.alert : Ink.honey).padding(.top, 2)
-            } else if isUnread {
-                Circle().fill(Ink.honey).frame(width: 7, height: 7).padding(.top, 5)
-            } else if isWaitingOn || (!unmetDeps.isEmpty && !isDone) {
-                Image(systemName: "clock").font(.system(size: 13)).foregroundStyle(Ink.muted).padding(.top, 2)
-            } else {
-                Image(systemName: isDone ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 13))
-                    .foregroundStyle(isDone ? Ink.good : Ink.faint)
-                    .padding(.top, 2)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title).font(Ink.metaFont(.medium))
-                        .foregroundStyle(isDone && !isUnread && !isSelected ? Ink.muted : Ink.text).lineLimit(2)
-                    Spacer(minLength: 4)
-                    if threadCount > 1, let onToggleThread {
-                        Button(action: onToggleThread) {
-                            HStack(spacing: 2) {
-                                Text("\(threadCount)").font(Ink.metaFont(.semibold))
-                                Image(systemName: threadOpen ? "chevron.down" : "chevron.right").font(.system(size: 8.5, weight: .semibold))
-                            }
-                            .foregroundStyle(Ink.muted)
-                            .padding(.horizontal, 5).padding(.vertical, 1.5)
-                            .background(Ink.hover, in: Capsule())
-                        }.buttonStyle(HandPlain()).handCursor()
-                    }
-                    if item.updated > 0 {
-                        Text(IdeStore.ago(s.now, item.updated))
-                            .font(Ink.metaFont)
-                            .foregroundStyle(isSelected ? Ink.honey : Ink.faint)
-                            .fixedSize()
-                    }
-                }
-                if let hint = Self.workingHint(for: item, nowMs: s.now) {
-                    Text(hint)
-                        .font(Ink.metaFont(.medium).monospacedDigit())
-                        .foregroundStyle(Ink.honey.opacity(0.85))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else if !isDone, let firstDep = unmetDeps.first {
-                    let depLabel = unmetDeps.count > 1 ? "After \(firstDep.title) +\(unmetDeps.count - 1)" : "After \(firstDep.title)"
-                    HStack(spacing: 4) {
-                        Image(systemName: "link").font(.system(size: 9.5))
-                        Text(depLabel)
-                            .font(Ink.metaFont).lineLimit(1)
-                    }.foregroundStyle(Ink.honey.opacity(0.9))
-                } else if let hint = Self.needsHint(for: item) {
-                    Text(hint)
-                        .font(Ink.metaFont(.medium))
-                        .foregroundStyle(isNeedsErr ? Ink.alert.opacity(0.9) : Ink.honey.opacity(0.85))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, 10).padding(.vertical, indented ? 7 : 9)
-        .background(isSelected ? Ink.hover : Ink.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(isSelected ? Ink.honey : (isUnread ? Ink.honey.opacity(0.45) : (isWorking ? Ink.honey.opacity(0.35) : Ink.line))))
-        .contentShape(RoundedRectangle(cornerRadius: 10))
-        .onTapGesture { onSelectTask(item.id) }.handCursor()
-        .contextMenu {
-            Button("Listen") { s.speakTaskOutcome(item) }
-            Button("Copy title") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(item.title, forType: .string)
-            }
-        }
-    }
-
-    private func railTab(_ title: String, count: Int, highlight: Bool = false, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title).font(Ink.metaFont(.medium))
-                Text("\(count)").font(Ink.metaFont(.semibold))
-                    .foregroundStyle(highlight ? Ink.onHoney : (active ? Ink.text : Ink.faint))
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(highlight ? Ink.honey : (active ? Ink.bg : Ink.hover), in: Capsule())
-            }
-            .foregroundStyle(active ? Ink.text : Ink.muted)
-            .padding(.horizontal, 9).padding(.vertical, 5)
-            .background(active ? Ink.hover : Color.clear, in: RoundedRectangle(cornerRadius: 7))
-            .contentShape(RoundedRectangle(cornerRadius: 7))
-        }.buttonStyle(HandPlain()).handCursor()
-    }
-}
 
 struct SubagentHistoryBody: View {
-    let sub: SubagentItem
+    let sub: SubagentItem; var projectSlug: String? = nil; var baseDir: String? = nil
     @ObservedObject var s: IdeStore
     @Binding var opened: Set<Int>
-    private enum Row: Identifiable { case msg(ChatEntry), steps(Int, [ChatEntry]); var id: Int { switch self { case .msg(let e): e.id; case .steps(let i, _): i } } }
+    private enum Row: Identifiable {
+        case msg(ChatEntry), steps(Int, [ChatEntry]), thinking(Int, [ChatEntry], Int64)
+        var id: Int { switch self { case .msg(let e): e.id; case .steps(let i, _): i; case .thinking(let i, _, _): i } }
+        var firstAt: Int64 { switch self { case .msg(let e): e.at; case .steps(_, let l): l.first?.at ?? 0; case .thinking(_, let l, _): l.first?.at ?? 0 } }
+    }
     private var rows: [Row] {
         var out: [Row] = []
         for e in s.subagentLog {
-            if e.who != "tool" { out.append(.msg(e)) }
-            else if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) }
-            else { out.append(.steps(e.id, [e])) }
+            if e.who == "tool" {
+                if case .steps(let id, let list)? = out.last { out[out.count - 1] = .steps(id, list + [e]) } else { out.append(.steps(e.id, [e])) }
+            } else if e.who == "thinking" {
+                let c = IdeStore.stripTrailingEndTurn(e.text).trimmingCharacters(in: .whitespacesAndNewlines); guard !c.isEmpty else { continue }
+                var t = e; t.text = c
+                if case .thinking(let id, let list, _)? = out.last { out[out.count - 1] = .thinking(id, list + [t], 0) } else { out.append(.thinking(t.id, [t], 0)) }
+            } else { out.append(.msg(e)) }
         }
+        for i in out.indices { if case .thinking(let id, let l, _) = out[i] { out[i] = .thinking(id, l, TraceCraftHelpers.thoughtDurationMs(for: l, nextAt: i + 1 < out.count ? out[i + 1].firstAt : nil)) } }
         return out
     }
-    @State private var visibleCount = 60
-    @State private var replyDraft = ""
-    @State private var actionBusy = false
+    @State private var visibleCount = 60; @State private var replyDraft = ""; @State private var actionBusy = false
     var body: some View {
         VStack(spacing: 0) {
             if sub.isPausedOrError && !sub.needsSummary.isEmpty {
                 let statusColor: Color = sub.isError ? Ink.alert : (sub.isOwnerWaiting ? Ink.honey : Ink.muted)
-                let whyTrim = sub.why.trimmingCharacters(in: .whitespacesAndNewlines)
-                let needTrim = sub.need.trimmingCharacters(in: .whitespacesAndNewlines)
+                let whyTrim = sub.why.trimmingCharacters(in: .whitespacesAndNewlines), needTrim = sub.need.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(sub.needsStatusLabel)
-                        .font(Ink.metaFont(.medium))
-                        .foregroundStyle(statusColor)
-                    if !whyTrim.isEmpty {
-                        Text(whyTrim)
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.text)
-                            .textSelection(.enabled)
-                    }
-                    if !needTrim.isEmpty && needTrim != whyTrim {
-                        Text(needTrim)
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.muted)
-                            .textSelection(.enabled)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Ink.card)
-                Hair()
+                    Text(sub.needsStatusLabel).font(Ink.metaFont(.medium)).foregroundStyle(statusColor)
+                    if !whyTrim.isEmpty { Text(whyTrim).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
+                    if !needTrim.isEmpty && needTrim != whyTrim { Text(needTrim).font(Ink.metaFont).foregroundStyle(Ink.muted).textSelection(.enabled) }
+                }.padding(.horizontal, 14).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).background(Ink.card); Hair()
             }
             if s.loadingSubagent {
                 VStack(spacing: 8) { Spinner(); Text("Loading subagent history…").font(Ink.bodyFont).foregroundStyle(Ink.faint) }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -953,7 +636,7 @@ struct SubagentHistoryBody: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(sub.prompt.isEmpty ? "No recorded messages for this subagent yet." : sub.prompt).font(Ink.bodyFont).foregroundStyle(Ink.muted).textSelection(.enabled)
                         if !sub.summary.isEmpty { Text(sub.summary).font(Ink.metaFont).foregroundStyle(Ink.text).textSelection(.enabled) }
-                        if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
+                        if sub.isWorking { HStack(spacing: 6) { Spinner(accent: true); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -962,23 +645,17 @@ struct SubagentHistoryBody: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            if shown.count < list.count {
-                                Button("Show earlier steps (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill())
-                            }
+                            if shown.count < list.count { Button("Show earlier steps (\(list.count - shown.count) more)") { visibleCount += 60 }.buttonStyle(Pill()) }
                             ForEach(shown) { row in
                                 switch row {
                                 case .msg(let rawEntry):
-                                    let e: ChatEntry = {
-                                        if rawEntry.who == "needs you", rawEntry.needsKind.isEmpty, !sub.needsKind.isEmpty {
-                                            var copy = rawEntry; copy.needsKind = sub.needsKind; return copy
-                                        }
-                                        return rawEntry
-                                    }()
-                                    MessageView(e: e, source: sub.name, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
-                                case .steps(let id, let list): StepsView(steps: list, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                                    let e: ChatEntry = { if rawEntry.who == "needs you", rawEntry.needsKind.isEmpty, !sub.needsKind.isEmpty { var copy = rawEntry; copy.needsKind = sub.needsKind; return copy }; return rawEntry }()
+                                    MessageView(e: e, source: sub.name, projectSlug: projectSlug, baseDir: baseDir, openTask: { s.inspectedSubagent = nil; s.open(task: $0) }, quoteText: { _ in }).equatable()
+                                case .steps(let id, let list): StepsView(steps: list, projectSlug: projectSlug, baseDir: baseDir, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
+                                case .thinking(let id, let list, let dur): ThinkingGroupView(entries: list, durationMs: dur, live: sub.isWorking && row.id == shown.last?.id, open: Binding(get: { opened.contains(id) }, set: { if $0 { opened.insert(id) } else { opened.remove(id) } }))
                                 }
                             }
-                            if sub.isWorking { HStack(spacing: 6) { WorkingRing(size: 11); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
+                            if sub.isWorking { HStack(spacing: 6) { Spinner(accent: true); Text("Working…").font(Ink.metaFont).foregroundStyle(Ink.faint) } }
                             Color.clear.frame(height: 1).id("sub-bottom")
                         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                     }.scrollIndicators(.never).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -991,310 +668,18 @@ struct SubagentHistoryBody: View {
             if sub.taskId > 0 {
                 Hair()
                 VStack(alignment: .leading, spacing: 8) {
+                    let submitReply = { let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines); guard !clean.isEmpty, !actionBusy else { return }; actionBusy = true; s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in actionBusy = false; if ok { replyDraft = "" } } }
                     HStack(spacing: 8) {
-                        TextField("Reply to subagent…", text: $replyDraft)
-                            .textFieldStyle(.plain)
-                            .font(Ink.bodyFont)
-                            .foregroundStyle(Ink.text)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line))
-                            .onSubmit {
-                                let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !clean.isEmpty, !actionBusy else { return }
-                                actionBusy = true
-                                s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in
-                                    actionBusy = false
-                                    if ok { replyDraft = "" }
-                                }
-                            }
-                        Button("Send reply") {
-                            let clean = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty, !actionBusy else { return }
-                            actionBusy = true
-                            s.replyToSubagent(taskId: sub.taskId, text: clean) { ok in
-                                actionBusy = false
-                                if ok { replyDraft = "" }
-                            }
-                        }
-                        .buttonStyle(Pill(primary: true))
-                        .disabled(actionBusy || replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        TextField("Reply to subagent…", text: $replyDraft).textFieldStyle(.plain).font(Ink.bodyFont).foregroundStyle(Ink.text).padding(.horizontal, 10).frame(height: 30)
+                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Ink.line)).onSubmit(submitReply)
+                        Button("Send reply", action: submitReply).buttonStyle(Pill(primary: true)).disabled(actionBusy || replyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     HStack(spacing: 8) {
-                        Button("Retry subagent") {
-                            guard !actionBusy else { return }
-                            actionBusy = true
-                            s.retrySubagent(taskId: sub.taskId) { _ in actionBusy = false }
-                        }
-                        .buttonStyle(Pill())
-                        .disabled(actionBusy)
-                        Button("Dismiss") {
-                            guard !actionBusy else { return }
-                            actionBusy = true
-                            s.dismissSubagent(taskId: sub.taskId) { _ in actionBusy = false }
-                        }
-                        .buttonStyle(Pill())
-                        .disabled(actionBusy)
+                        Button("Retry subagent") { guard !actionBusy else { return }; actionBusy = true; s.retrySubagent(taskId: sub.taskId) { _ in actionBusy = false } }.buttonStyle(Pill()).disabled(actionBusy)
+                        Button("Dismiss") { guard !actionBusy else { return }; actionBusy = true; s.dismissSubagent(taskId: sub.taskId) { _ in actionBusy = false } }.buttonStyle(Pill()).disabled(actionBusy)
                         Spacer()
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Ink.card)
-            }
-        }
-    }
-}
-
-struct SubagentHistorySheet: View {
-    let sub: SubagentItem
-    @ObservedObject var s: IdeStore
-    @State private var opened: Set<Int> = []
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(15, .semibold)).lineLimit(1)
-                if sub.isPausedOrError {
-                    Tag(text: sub.needsStatusLabel, color: sub.isError ? Ink.alert : (sub.isOwnerWaiting ? Ink.honey : Ink.muted), fill: sub.isError ? Ink.alertBg : (sub.isOwnerWaiting ? Ink.honeyBg : Ink.hover))
-                } else if !sub.status.isEmpty {
-                    Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg)
-                }
-                let spec = [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ")
-                if !spec.isEmpty { Tag(text: spec) }
-                Spacer()
-                Button("Close") { s.inspectedSubagent = nil }.buttonStyle(Pill())
-            }.padding(.horizontal, 18).padding(.vertical, 12)
-            Hair()
-            SubagentHistoryBody(sub: sub, s: s, opened: $opened)
-        }.frame(minWidth: 640, minHeight: 500).background(Ink.bg)
-    }
-}
-
-/// Keep unread replies and whatever you're currently reading visible in order so new turns never hide text mid-read.
-struct WorkspaceReplies: View {
-    let replies: [ChatEntry]
-    var inlineDecision: TaskItem? = nil
-    @ObservedObject var s: IdeStore
-    let onQuote: (String) -> Void
-    @State private var showEarlier = false
-    @State private var pinnedIds: Set<Int> = []
-
-    var body: some View {
-        let checkedId = s.task?.checkedLogId ?? 0
-        let split = IdeStore.splitWorkspaceReplies(log: s.log, replies: replies, checkedLogId: checkedId, pinnedIds: pinnedIds)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                ForEach(Array(split.visible.enumerated()), id: \.element.id) { idx, entry in
-                    if idx > 0 { Hair() }
-                    reply(entry)
-                }
-                if let dec = inlineDecision {
-                    if !split.visible.isEmpty { Hair() }
-                    ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true).id("inline-decision")
-                }
-                if !split.earlier.isEmpty || s.hasOlder {
-                    Hair()
-                    Button {
-                        showEarlier.toggle()
-                        if showEarlier && split.earlier.isEmpty && s.hasOlder && !s.loadingOlder { s.loadOlder() }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Ink.muted)
-                                .rotationEffect(.degrees(showEarlier ? 90 : 0))
-                            Text("Earlier replies").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.muted)
-                            if !split.earlier.isEmpty { Badge(count: split.earlier.count) }
-                            Spacer()
-                            Text(showEarlier ? "Hide" : "Show").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                        }
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HandPlain()).handCursor()
-                    if showEarlier {
-                        ForEach(split.earlier) { entry in
-                            reply(entry)
-                            Hair()
-                        }
-                        if s.hasOlder {
-                            Button(s.loadingOlder ? "Loading…" : "Load earlier replies") { s.loadOlder() }
-                                .buttonStyle(Pill()).disabled(s.loadingOlder)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: 760, alignment: .leading)
-            .padding(.horizontal, 28).padding(.vertical, 24)
-            .frame(maxWidth: .infinity)
-        }
-        .scrollIndicators(.never)
-        .background(Ink.bg)
-        .onAppear {
-            for e in split.visible where e.id > 0 { pinnedIds.insert(e.id) }
-        }
-        .onChange(of: replies.map(\.id)) { _, _ in
-            let next = IdeStore.splitWorkspaceReplies(log: s.log, replies: replies, checkedLogId: s.task?.checkedLogId ?? 0, pinnedIds: pinnedIds)
-            for e in next.visible where e.id > 0 { pinnedIds.insert(e.id) }
-        }
-        .onChange(of: s.selectedChat) { _, _ in showEarlier = false; pinnedIds = [] }
-        .onChange(of: s.task?.checkedLogId ?? 0) { oldVal, newVal in
-            if newVal > oldVal { pinnedIds = pinnedIds.filter { $0 > newVal } }
-        }
-    }
-
-    private func reply(_ entry: ChatEntry) -> some View {
-        MessageView(e: entry, openTask: { s.open(task: $0) }, quoteText: onQuote).equatable()
-    }
-}
-
-struct ObjectiveDashboardView: View {
-    let t: TaskItem
-    @State private var loading = true
-    @State private var showSpinner = false
-    @State private var showReplies = false
-    @State private var liveExpanded = false
-    @State private var viewFailed = ""
-    @State private var viewAttempt = 0
-    let onQuote: (String) -> Void
-    var onPickElement: ((WorkspaceElementRef) -> Void)? = nil
-    var onDropFile: ((URL) -> Void)? = nil
-    @StateObject private var bridge = WorkspaceBridge()
-    @ObservedObject var s: IdeStore
-
-    static func isRedundantLiveLine(_ live: String, latest: String) -> Bool {
-        let l = live.trimmingCharacters(in: .whitespacesAndNewlines)
-        let r = latest.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !l.isEmpty, !r.isEmpty else { return false }
-        if l == r { return true }
-        let stem: String
-        if l.hasSuffix("…") { stem = String(l.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines) }
-        else if l.hasSuffix("...") { stem = String(l.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines) }
-        else { stem = l }
-        return stem.count >= 20 && r.hasPrefix(stem)
-    }
-
-    static func collapsedPreview(_ raw: String, limit: Int = 155) -> String {
-        let flat = raw
-            .components(separatedBy: .newlines)
-            .map { line -> String in
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("#") {
-                    return trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
-                }
-                return trimmed
-            }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        guard flat.count > limit else { return flat }
-        let prefix = String(flat.prefix(limit))
-        if let sp = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: sp) >= limit / 2 {
-            return String(prefix[..<sp]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-        }
-        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
-    }
-
-    private var liveLine: String {
-        if t.status == "working", t.lastLogWho == "progress" { return s.activeChatStatus }
-        return ""
-    }
-    var body: some View {
-        let replies = s.workspaceReplies
-        let fullOwnerPrompt = s.log.first(where: { $0.who.hasPrefix("owner") && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?.text ?? ""
-        let ownerPrompt = fullOwnerPrompt.count >= t.quote.count ? fullOwnerPrompt : t.quote
-        let fallback = [t.status == "done" ? t.outcome : "", t.progress, t.outcome, ownerPrompt]
-            .first { !$0.isEmpty && $0 != t.decisionPrompt && $0 != t.why } ?? ""
-        let entries = replies.isEmpty && !fallback.isEmpty
-            ? [ChatEntry(id: -1, who: fallback == ownerPrompt ? "owner" : "agent", text: fallback)] : replies
-        let latest = entries.first?.text ?? ""
-        VStack(spacing: 0) {
-            if t.hasView {
-                // Keep the HTML Workspace and Full Reply full-height inside a ZStack so neither ever crushes or clips the other.
-                ZStack {
-                    TaskDashboard(id: t.id, version: max(t.viewRev, 1), loading: $loading, bridge: bridge, onDropFile: onDropFile, onFailed: { viewFailed = $0 }).id(viewAttempt)
-                        .background(Ink.bg).overlay { if showSpinner && viewFailed.isEmpty { Spinner() } }
-                        .task(id: loading) { showSpinner = false; if loading { try? await Task.sleep(for: .milliseconds(150)); if !Task.isCancelled { showSpinner = true } } }
-                        .opacity(showReplies || !viewFailed.isEmpty ? 0 : 1)
-                        .allowsHitTesting(!showReplies && viewFailed.isEmpty)
-                        .onAppear { bridge.onPickElement = onPickElement }
-                        .onChange(of: t.id) { _, _ in bridge.onPickElement = onPickElement; showReplies = false; viewFailed = "" }
-                    if !viewFailed.isEmpty && !showReplies {
-                        VStack(spacing: 10) {
-                            Text("Couldn’t load Workspace").font(inter(14.5, .semibold)).foregroundStyle(Ink.text)
-                            Text(viewFailed).font(inter(12.5)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
-                            Button("Retry") { viewFailed = ""; loading = true; viewAttempt += 1 }.buttonStyle(Pill(primary: true))
-                        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Ink.bg)
-                    }
-                    if showReplies {
-                        WorkspaceReplies(replies: entries, s: s, onQuote: onQuote)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Ink.bg)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                Hair()
-                let barLine = !liveLine.isEmpty && (!showReplies || !Self.isRedundantLiveLine(liveLine, latest: latest)) ? liveLine : (!showReplies ? latest : "")
-                HStack(spacing: 10) {
-                    if !latest.isEmpty {
-                        Button { showReplies.toggle() } label: {
-                            Label(showReplies ? "Back to Workspace" : "Full reply", systemImage: showReplies ? "chevron.left" : "text.bubble")
-                        }.buttonStyle(Pill()).fixedSize()
-                    }
-                    if !showReplies && !barLine.isEmpty {
-                        Button { showReplies = true } label: {
-                            HStack(spacing: 6) {
-                                Circle().fill(t.status == "done" ? Ink.good : Ink.honey).frame(width: 6.5, height: 6.5)
-                                Text(Self.collapsedPreview(barLine, limit: 120))
-                                    .font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.tail)
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(HandPlain()).handCursor().help("Open full reply")
-                    } else {
-                        Spacer(minLength: 0)
-                    }
-                    if !bridge.diagErrors.isEmpty {
-                        Button("Send \(bridge.diagErrors.count) errors to agent") { bridge.sendDiagToAgent(taskId: t.id) }
-                            .buttonStyle(Pill()).fixedSize().help(bridge.latestErrorSummary)
-                    }
-                    if !showReplies {
-                        Button { bridge.togglePoint() } label: {
-                            Label(bridge.pointMode ? "Stop selecting" : "Select element", systemImage: "scope")
-                        }.buttonStyle(Pill(primary: bridge.pointMode)).fixedSize().help("Select any element in the Workspace to embed it in the composer (or ⌥Click)")
-                        Button { bridge.saveAsAddon(taskId: t.id, title: t.hiveTitle) } label: {
-                            Label(bridge.publishingAddon ? "Saving…" : "Save as Add-on", systemImage: "square.and.arrow.down")
-                        }.buttonStyle(Pill()).fixedSize().disabled(bridge.publishingAddon).help("Strip personal data and save this Workspace as a reusable Add-on")
-                    }
-                }.frame(maxWidth: 760).padding(.horizontal, 28).padding(.vertical, 7)
-            } else {
-                let inlineDec = TaskOutcomeWorkspaceView.inlineDecision(for: t, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
-                if !latest.isEmpty || s.hasOlder || inlineDec != nil {
-                    WorkspaceReplies(replies: entries, inlineDecision: inlineDec, s: s, onQuote: onQuote)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 10) {
-                        if s.loadingChat || t.status == "working" { Spinner() }
-                        if !s.chatError.isEmpty {
-                            Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted)
-                            Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
-                        } else if !s.loadingChat && !t.workspaceDecision {
-                            Text(t.status == "working" ? "Waiting for a reply…" : t.displayTitle).font(inter(15, .medium)).foregroundStyle(Ink.muted).textSelection(.enabled)
-                            Button("Open Logs") { s.sessionTab = .activity; s.refreshChat() }.buttonStyle(Pill())
-                        }
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            if !t.hasView && !liveLine.isEmpty && !Self.isRedundantLiveLine(liveLine, latest: latest) {
-                HStack(alignment: .top, spacing: 9) {
-                    Circle().fill(t.status == "done" ? Ink.good : Ink.honey).frame(width: 7, height: 7).padding(.top, 7)
-                    SelectableText(text: liveExpanded ? liveLine : Self.collapsedPreview(liveLine, limit: 140), onQuote: onQuote)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if liveLine.count > 140 {
-                        Button(liveExpanded ? "Less" : "Full") { liveExpanded.toggle() }
-                            .buttonStyle(HandPlain()).handCursor()
-                            .font(inter(11.5, .medium)).foregroundStyle(Ink.link)
-                    }
-                }.frame(maxWidth: 760, maxHeight: liveExpanded ? 240 : 48, alignment: .topLeading).clipped().padding(.horizontal, 28).padding(.vertical, 7)
+                }.padding(.horizontal, 14).padding(.vertical, 10).background(Ink.card)
             }
         }
     }

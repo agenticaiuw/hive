@@ -154,11 +154,26 @@ export function deriveProjects(state) {
   const nodesOf = p => Array.isArray(p?.default_nodes) ? p.default_nodes : (Array.isArray(p?.defaultNodes) ? p.defaultNodes : (typeof p?.default_nodes === 'string' && p.default_nodes.trim() ? p.default_nodes : []));
   const ensure = (sl, p) => { const k = String(sl || '').toLowerCase(); return map.get(k) || (map.set(k, { slug: p?.slug || sl, label: projectDisplayLabel(sl, p), path: p?.path || '', vmPath: p?.vm_path || p?.vmPath || '', hasFolder: hasFolderOf(p), defaultNodes: nodesOf(p), leadAgentId: Number(p?.lead_agent_id || 0), leadTaskId: Number(p?.lead_task_id || 0), tasks: [], agentTaskCount: 0, waiting: 0, ownWaiting: 0, subWaitFromTasks: 0, subOwnerWaiting: 0, working: 0, active: 0, done: 0, unreadDone: 0, latest: 0, lastOutcomeAt: Number(p?.last_outcome_at || 0), createdAt: Number(p?.created_at || 0) }), map.get(k)); };
   const namedReg = reg.filter(p => { const s = String(p?.slug || '').trim(); return s && !isPathLike(normFsPath(s)); });
+  const pathToCanon = new Map(), aliasToCanon = new Map();
+  const sortedReg = [...reg].filter(p => !isArchived(p) && String(p?.slug || '').trim()).sort((a, b) => (Number(b?.lead_agent_id > 0) - Number(a?.lead_agent_id > 0)) || (String(a.slug).length - String(b.slug).length));
+  for (const p of sortedReg) {
+    const rawSlug = String(p.slug).trim(), sl = canonicalProjectSlug(rawSlug, namedReg) || rawSlug;
+    const pKeys = [p?.path, p?.vm_path, p?.vmPath].map(x => normFsPath(x).toLowerCase()).filter(Boolean);
+    const existing = pKeys.map(k => pathToCanon.get(k)).find(Boolean);
+    const canon = existing || sl;
+    aliasToCanon.set(rawSlug.toLowerCase(), canon);
+    aliasToCanon.set(sl.toLowerCase(), canon);
+    for (const k of pKeys) if (!pathToCanon.has(k)) pathToCanon.set(k, canon);
+  }
+  const resolveProjectKey = raw => {
+    const sl = canonicalProjectSlug(raw, reg);
+    return aliasToCanon.get(String(sl || '').toLowerCase()) || sl;
+  };
   for (const p of reg) {
     if (isArchived(p)) continue;
     const rawSlug = String(p?.slug || '').trim();
     if (!rawSlug) continue;
-    const sl = canonicalProjectSlug(rawSlug, namedReg);
+    const sl = resolveProjectKey(rawSlug);
     if (!sl) continue;
     const g = ensure(sl, meta.get(sl.toLowerCase()) || p);
     if (!g.path && p?.path) g.path = p.path;
@@ -171,7 +186,7 @@ export function deriveProjects(state) {
   }
   for (const t of state?.tasks || []) {
     if (!t || t.status === 'dropped' || isSub(t, reg) || (isBg(t) && t.status !== 'needs')) continue;
-    const sl = canonicalProjectSlug(t.project, reg), g = ensure(sl, meta.get(sl.toLowerCase()));
+    const sl = resolveProjectKey(t.project), g = ensure(sl, meta.get(sl.toLowerCase()));
     g.tasks.push(t);
     if (t.assignee !== 'owner') {
       g.agentTaskCount++;
@@ -196,7 +211,11 @@ export function deriveProjects(state) {
     g.subOwnerWaiting = Math.max(g.subWaitFromTasks, Math.max(0, Number(p?.subagent_owner_waiting_count || 0) || 0));
     g.waiting = g.ownWaiting + g.subOwnerWaiting;
     g.tasks = sortSessionTasks(g.tasks);
-    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || x.status === 'working')) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
+    const ctx = { allTasks: state?.tasks || [], projects: reg };
+    const visAgentTasks = filterVisibleSessionTasks(g.tasks.filter(x => x.assignee !== 'owner'), ctx);
+    g.working = visAgentTasks.filter(x => isTaskInProgress(x, ctx)).length;
+    g.active = g.working;
+    g.rep = g.tasks.find(x => x.assignee !== 'owner' && (isTaskOwnerWaiting(x) || isTaskInProgress(x, ctx))) || g.tasks.find(x => x.assignee !== 'owner') || g.tasks[0] || null;
     return g;
   }).sort((a, b) => (b.lastOutcomeAt - a.lastOutcomeAt) || (b.createdAt - a.createdAt) || a.label.localeCompare(b.label));
 }
@@ -219,11 +238,11 @@ export function deriveStandaloneSessions(state) {
     const sl = canonicalProjectSlug(t.project, reg);
     return !isNamedProject(sl) || !folderSlugs.has(sl.toLowerCase());
   });
-  return deriveProjectAgents(standaloneTasks, reg);
+  return deriveProjectAgents(standaloneTasks, reg, state?.tasks || []);
 }
 
-export function deriveProjectAgents(tasks = [], projects = []) {
-  const buckets = new Map();
+export function deriveProjectAgents(tasks = [], projects = [], allTasks = null) {
+  const buckets = new Map(), ctx = { allTasks: Array.isArray(allTasks) ? allTasks : (tasks || []), projects: projects || [] };
   for (const t of tasks || []) {
     if (!t || t.status === 'dropped' || isSub(t, projects) || t.assignee === 'owner' || (isBg(t) && t.status !== 'needs')) continue;
     const k = sessionGroupKey(t);
@@ -253,8 +272,9 @@ export function deriveProjectAgents(tasks = [], projects = []) {
       }
     }
     const hasError = raw.some(t => isTaskOwnerWaiting(t) && isNeedsError(t));
-    const working = raw.filter(t => t.status === 'working').length;
-    const active = raw.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)).length;
+    const visRaw = filterVisibleSessionTasks(raw, ctx);
+    const working = visRaw.filter(t => isTaskInProgress(t, ctx)).length;
+    const active = working;
     const done = raw.filter(t => t.status === 'done').length;
     const unreadDone = raw.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length;
     const latest = Math.max(0, ...raw.map(t => +(t.updated || t.at || 0)));
@@ -369,9 +389,13 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
       why: t.why || '',
       need: t.need || '',
       human_required: Boolean(t.human_required),
+      ...(Array.isArray(t.target_task_ids) ? { target_task_ids: t.target_task_ids } : {}),
+      ...(Number(t.target_task_id) > 0 ? { target_task_id: Number(t.target_task_id) } : {}),
     });
   }
   const mergedSubs = mergeProjectSubagents(liveSubagents, secondary);
+  const leadCtx = { allTasks: state?.tasks || [], subagents: mergedSubs, projects: reg };
+  const visLead = filterVisibleSessionTasks(sortedLead, leadCtx);
   const leadOwnWaiting = sortedLead.filter(isTaskOwnerWaiting).length;
   const leadSubWaitFromTasks = sortedLead.reduce((n, t) => n + taskSubOwnerWaitingCount(t), 0);
   const liveSubOwnerWaiting = mergedSubs.filter(isSubOwnerWaiting).length;
@@ -388,14 +412,15 @@ export function deriveProjectLead(slug, state, liveSubagents = []) {
   for (const s of mergedSubs) {
     if (isSubOwnerWaiting(s) && s?.id && !leadWaitSubIds.includes(String(s.id))) leadWaitSubIds.push(String(s.id));
   }
+  const leadWorking = visLead.filter(t => isTaskInProgress(t, leadCtx)).length;
   const leadAgent = {
     ...chosen, projectSlug: canon, tasks: sortedLead, total: sortedLead.length,
     waiting: leadOwnWaiting + leadSubOwnerWaiting,
     ownWaiting: leadOwnWaiting,
     subOwnerWaiting: leadSubOwnerWaiting,
     waitingSubagentIds: leadWaitSubIds,
-    working: sortedLead.filter(t => t.status === 'working').length,
-    active: sortedLead.filter(t => ACTIVE_AGENT_STATUSES.has(t.status)).length,
+    working: leadWorking,
+    active: leadWorking,
     done: sortedLead.filter(t => t.status === 'done').length,
     unreadDone: sortedLead.filter(t => t.status === 'done' && isPanelTaskUnread(t)).length,
     hasError: sortedLead.some(t => isTaskOwnerWaiting(t) && isNeedsError(t)),
@@ -542,35 +567,46 @@ const normalizeTaskCtx = ctx => {
   if (Array.isArray(ctx)) return { allTasks: ctx, subagents: [], projects: [] };
   return { allTasks: ctx.allTasks || ctx.tasks || [], subagents: ctx.subagents || [], projects: ctx.projects || [] };
 };
+export function parseSubagentTargetTaskIds(s) {
+  if (!s) return [];
+  const out = [], push = v => { const n = Number(v); if (n > 0 && !out.includes(n)) out.push(n); };
+  if (Array.isArray(s.target_task_ids)) s.target_task_ids.forEach(push);
+  else if (typeof s.target_task_ids === 'string' && s.target_task_ids.trim()) { try { const p = JSON.parse(s.target_task_ids); if (Array.isArray(p)) p.forEach(push); } catch { s.target_task_ids.split(/[\s,]+/).forEach(push); } }
+  push(s.target_task_id);
+  return out;
+}
+const toBacking = (x, isTask) => isTask
+  ? { id: Number(x?.id || 0), subId: Number(x?.agent_id) > 0 ? `agent-${x.agent_id}` : `task-${x.id}`, name: cleanLabel(x?.session_title || x?.title || ''), status: String(x?.status || 'working'), activity: String(x?.progress || x?.outcome || '').trim(), model: String(x?.agent_model || '').trim(), effort: String(x?.agent_effort || '').trim(), updated: Number(x?.updated || x?.at || 0) }
+  : { id: Number(x?.task_id || 0), subId: String(x?.id || (Number(x?.task_id) > 0 ? `task-${x.task_id}` : '')), name: cleanLabel(x?.name || x?.prompt || ''), status: String(x?.status || 'working'), activity: String(x?.activity || x?.summary || '').trim(), model: String(x?.model || '').trim(), effort: String(x?.effort || '').trim(), updated: Number(x?.updated || 0) };
 export function activeBackingSubagent(t, ctx = null) {
-  if (!t || t.status !== 'waiting_on') return null;
+  if (!t || isTaskDone(t) || t.status === 'dropped' || t.status === 'needs') return null;
+  const tid = Number(t.id || 0), { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
+  const isSubTask = x => Boolean(x && (isSub(x, projects) || Number(x.parent_task_id || 0) > 0 || x.agent_role === 'subagent' || x.mode === 'subagent'));
+  if (tid > 0) {
+    const liveHit = (subagents || []).find(s => isSubWorking(s) && parseSubagentTargetTaskIds(s).includes(tid));
+    if (liveHit) return toBacking(liveHit, false);
+    const taskHit = allTasks.find(d => d && Number(d.id) !== tid && d.status === 'working' && isSubTask(d) && parseSubagentTargetTaskIds(d).includes(tid));
+    if (taskHit) return toBacking(taskHit, true);
+  }
+  if (t.status !== 'waiting_on') return null;
   const depIds = parseTaskDependsOnIds(t);
   if (!depIds.length) return null;
-  const { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
-  for (const did of depIds) {
-    const liveSub = (subagents || []).find(s => Number(s?.task_id) === did && isSubWorking(s));
-    if (liveSub) return { id: did, name: cleanLabel(liveSub.name || liveSub.prompt || ''), status: liveSub.status || 'working' };
-  }
+  for (const did of depIds) { const lv = (subagents || []).find(s => Number(s?.task_id) === did && isSubWorking(s)); if (lv) return toBacking(lv, false); }
   if (allTasks.length) {
-    const byId = new Map();
-    for (const x of allTasks) if (x && Number(x.id) > 0) byId.set(Number(x.id), x);
-    for (const did of depIds) {
-      const dep = byId.get(did);
-      if (dep && dep.status === 'working' && (isSub(dep, projects) || Number(dep.parent_task_id || 0) > 0 || dep.agent_role === 'subagent' || dep.mode === 'subagent')) {
-        return { id: did, name: cleanLabel(dep.session_title || dep.title || ''), status: dep.status };
-      }
-    }
+    const byId = new Map(allTasks.filter(x => Number(x?.id) > 0).map(x => [Number(x.id), x]));
+    for (const did of depIds) { const d = byId.get(did); if (d && d.status === 'working' && isSubTask(d)) return toBacking(d, true); }
   }
   return null;
 }
 export const isSubagentBackedWorking = (t, ctx = null) => Boolean(activeBackingSubagent(t, ctx));
 export function waitingBlockerLabel(t, ctx = null) {
-  if (!t || t.status !== 'waiting_on') return '';
+  if (!t) return '';
   const sub = activeBackingSubagent(t, ctx);
   if (sub) {
     const nm = sub.name.length > 26 ? `${sub.name.slice(0, 25)}…` : sub.name;
     return nm ? `Running: ${nm}` : 'Subagent working';
   }
+  if (t.status !== 'waiting_on') return '';
   const { allTasks } = normalizeTaskCtx(ctx);
   const depIds = parseTaskDependsOnIds(t);
   const depTitles = Array.isArray(t.depends_on_titles) ? t.depends_on_titles : [];
@@ -621,15 +657,15 @@ export function formatTaskDurationCompact(t, now = Date.now(), ctx = null) {
   return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
 }
 export const agentStatusIconHtml = a => statusIconHtml(a?.hasError ? 'error' : (a?.waiting || 0) > 0 ? 'waiting' : (a?.working || 0) > 0 ? 'running' : (a?.unreadDone || 0) > 0 ? 'unreadDone' : (a?.done || 0) > 0 ? 'readDone' : 'idle');
-export const TASK_FILTER_IDS = ['not_started', 'in_progress', 'done'];
+export const TASK_FILTER_IDS = ['prompts', 'not_started', 'in_progress', 'done'];
 export const TASK_FILTER_SCOPE_KEY = 'hive.v5.taskFilterByScope';
 const isSessionRootAnchor = t => Boolean(t && t.mode !== 'checklist' && (t.is_session_root === true || t.mode === 'direct' || t.mode === 'worker'));
-const isActiveSessionTask = t => Boolean(t && (t.status === 'working' || t.status === 'needs'));
-export function filterVisibleSessionTasks(tasks = []) {
+const isActiveSessionTask = (t, ctx = null) => Boolean(t && (t.status === 'working' || t.status === 'needs' || isSubagentBackedWorking(t, ctx)));
+export function filterVisibleSessionTasks(tasks = [], ctx = null) {
   const list = (tasks || []).filter(Boolean);
   if (!list.some(t => t.mode === 'checklist')) return list;
-  const hasActiveChecklist = list.some(t => t.mode === 'checklist' && isActiveSessionTask(t));
-  return list.filter(t => !isSessionRootAnchor(t) || (!hasActiveChecklist && isActiveSessionTask(t)));
+  const hasActiveChecklist = list.some(t => t.mode === 'checklist' && isActiveSessionTask(t, ctx));
+  return list.filter(t => !isSessionRootAnchor(t) || (!hasActiveChecklist && isActiveSessionTask(t, ctx)));
 }
 const hasCompletedDeliverable = t => Number(t?.completed_at || 0) > 0 && Boolean(String(t?.outcome || '').trim());
 export const isTaskDone = t => Boolean(t && (t.status === 'done' || (t.status === 'idle' && hasCompletedDeliverable(t))));
@@ -637,8 +673,9 @@ export const isTaskUnreadDone = t => isTaskDone(t) && (t.status === 'done' ? isP
 export const isTaskInProgress = (t, ctx = null) => Boolean(t && (t.status === 'working' || isSubagentBackedWorking(t, ctx)));
 export const isTaskNotStarted = (t, ctx = null) => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && !isTaskInProgress(t, ctx));
 export function matchesTaskFilter(t, filter, ctx = null) {
-  if (!t) return false;
+  if (!t || t.status === 'dropped') return false;
   const f = effectiveTaskFilter(filter);
+  if (f === 'prompts') return true;
   if (f === 'not_started') return isTaskNotStarted(t, ctx);
   if (f === 'in_progress') return isTaskInProgress(t, ctx);
   return isTaskDone(t);
@@ -719,34 +756,37 @@ export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = []
     return { rootKey, parent, children, rolledStatusKind: threadStatusKind(rolledTask, ctx), rolledTask, defaultExpanded, expanded };
   });
 }
-const agentVisibleTasks = a => filterVisibleSessionTasks(a?.tasks || []);
+const agentVisibleTasks = (a, ctx = null) => filterVisibleSessionTasks(a?.tasks || [], ctx);
 export const countAgentFilterBuckets = (agents = [], ctx = null) => ({
-  notStarted: agents.filter(a => agentVisibleTasks(a).some(t => isTaskNotStarted(t, ctx))).length,
-  inProgress: agents.filter(a => agentVisibleTasks(a).some(t => isTaskInProgress(t, ctx))).length,
-  unread: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a).some(isTaskUnreadDone) : a.unreadDone > 0)).length,
-  done: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a).some(isTaskDone) : a.done > 0)).length,
+  notStarted: agents.filter(a => agentVisibleTasks(a, ctx).some(t => isTaskNotStarted(t, ctx))).length,
+  inProgress: agents.filter(a => agentVisibleTasks(a, ctx).some(t => isTaskInProgress(t, ctx))).length,
+  unread: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a, ctx).some(isTaskUnreadDone) : a.unreadDone > 0)).length,
+  done: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a, ctx).some(isTaskDone) : a.done > 0)).length,
 });
 export const matchesAgentFilter = (a, filter, ctx = null) => {
   if (!a) return false;
-  const f = effectiveTaskFilter(filter), vt = agentVisibleTasks(a);
+  const f = effectiveTaskFilter(filter), vt = agentVisibleTasks(a, ctx);
+  if (f === 'prompts') return true;
   if (f === 'not_started') return vt.some(t => isTaskNotStarted(t, ctx));
   if (f === 'in_progress') return vt.some(t => isTaskInProgress(t, ctx));
   return a.tasks?.length ? vt.some(isTaskDone) : a.done > 0;
 };
-export function buildTaskFilterTabs({ notStarted = 0, inProgress = 0, unread = 0, done = 0 } = {}) {
-  if (!(notStarted + inProgress + unread + done > 0)) return [];
+export function buildTaskFilterTabs({ notStarted = 0, inProgress = 0, unread = 0, done = 0, prompts = 0 } = {}) {
+  if (!(prompts + notStarted + inProgress + unread + done > 0)) return [];
   return [
+    ['prompts', 'Prompts'],
     ['not_started', `Not started ${notStarted}`],
     ['in_progress', `In progress ${inProgress}`],
     ['done', `Done ${done}`],
   ];
 }
-export const effectiveTaskFilter = (current, _tabs = []) => TASK_FILTER_IDS.includes(current) ? current : 'done';
+export const effectiveTaskFilter = (current, _tabs = []) => current === 'unread' ? 'done' : (TASK_FILTER_IDS.includes(current) ? current : 'prompts');
 export const taskFilterEmptyText = filter => ({
+  prompts: 'No prompts in this session yet.',
   not_started: 'No dependent tasks waiting to start.',
   in_progress: 'No tasks in progress.',
   done: 'No completed tasks yet.',
-}[effectiveTaskFilter(filter)] || 'No completed tasks yet.');
+}[effectiveTaskFilter(filter)] || 'No prompts in this session yet.');
 export function loadSavedTaskFilter(scopeKey, fallbackMap = null) {
   try {
     const ls = globalThis.localStorage;
@@ -757,12 +797,12 @@ export function loadSavedTaskFilter(scopeKey, fallbackMap = null) {
         if (val === 'unread') return 'done';
         if (TASK_FILTER_IDS.includes(val)) return val;
       }
-      return 'done';
+      return 'prompts';
     }
   } catch {}
   const mem = scopeKey && fallbackMap ? fallbackMap.get(scopeKey) : '';
   if (mem === 'unread') return 'done';
-  return TASK_FILTER_IDS.includes(mem) ? mem : 'done';
+  return TASK_FILTER_IDS.includes(mem) ? mem : 'prompts';
 }
 export function saveTaskFilter(scopeKey, filter, fallbackMap = null) {
   const norm = effectiveTaskFilter(filter);
@@ -903,9 +943,36 @@ export const filterShortcutIndex = e => {
   if (!e || e.isComposing || e.shiftKey || isEditableKeyTarget(e.target)) return -1;
   const mod = Boolean((e.metaKey || e.ctrlKey) && !e.altKey) || Boolean(e.altKey && !e.metaKey && !e.ctrlKey);
   if (!mod) return -1;
-  const n = ['1', '2', '3'].indexOf(String(e.key || ''));
+  const n = ['1', '2', '3', '4'].indexOf(String(e.key || ''));
   return n >= 0 ? n : -1;
 };
+
+const FT_SVG = (color, body) => `<svg class="v5-ft-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="${color}" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+const FT_MAP = {
+  rs: ['#e07a5f', '<circle cx="8" cy="8" r="3.4"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1"/>'],
+  swift: ['#f06a4d', '<path d="M13 3.2C11.4 6.6 8.8 8.3 5 7.4c2.4 1.6 4.7 1.8 6.4 1.2-2.2 2.4-6 3.5-8.9 1.6 3 3.4 8.2 3.2 10.9.3.8.5 1.1 1.1 1.1 1.7.8-1.4.4-3.1-.5-4.1.7-1.7.5-3.6-1-4.9z"/>'],
+  ts: ['#5b9bf8', '<rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2.2"/><path d="M4.2 6.2h3.4M5.9 6.2v4.6M11.8 6.6c-.4-.4-1-.5-1.5-.4-.7.1-1 .6-.9 1.2.1.5.6.7 1.2.9.8.2 1.3.5 1.3 1.2 0 .8-.7 1.3-1.6 1.3-.7 0-1.2-.2-1.6-.6"/>'],
+  js: ['#68b5a0', '<rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2.2"/><path d="M6.8 6.2v3.3c0 .9-.5 1.3-1.2 1.3-.5 0-.9-.2-1.1-.6M11.8 6.6c-.4-.4-1-.5-1.5-.4-.7.1-1 .6-.9 1.2.1.5.6.7 1.2.9.8.2 1.3.5 1.3 1.2 0 .8-.7 1.3-1.6 1.3-.7 0-1.2-.2-1.6-.6"/>'],
+  svelte: ['#f06449', '<path d="M10.7 3.1a2.8 2.8 0 0 0-3.8-.8L4.7 3.8a2.6 2.6 0 0 0-.7 3.5c.3.5.7.8 1.2 1-.6.6-.7 1.6-.2 2.4a2.8 2.8 0 0 0 3.8.8l2.2-1.5a2.6 2.6 0 0 0 .7-3.5c-.3-.5-.7-.8-1.2-1 .6-.6.7-1.6.2-2.4z"/>'],
+  py: ['#6aa6f8', '<path d="M5.2 6.5V4.3c0-1.1.9-1.9 2.2-1.9h1.3c1.2 0 2.1.8 2.1 1.9v2.2c0 1-.8 1.8-1.9 1.8H6.5c-1.2 0-2.1.9-2.1 2v1.4c0 1.1.9 1.9 2.1 1.9h2.2c1.2 0 2.1-.8 2.1-1.9V9.5"/><circle cx="6.8" cy="4.4" r=".6" fill="#6aa6f8" stroke="none"/><circle cx="9.2" cy="11.6" r=".6" fill="#6aa6f8" stroke="none"/>'],
+  md: ['#9ca3af', '<rect x="1.8" y="3" width="12.4" height="10" rx="2"/><path d="M4.2 10.4V5.8l1.9 2.4L8 5.8v4.6M11.1 5.8v4.4M9.7 8.8l1.4 1.5 1.4-1.5"/>'],
+  json: ['#8fc79a', '<path d="M5.6 3.2c-1 0-1.4.6-1.4 1.5v1.8c0 .8-.4 1.3-1.2 1.5.8.2 1.2.7 1.2 1.5v1.8c0 .9.4 1.5 1.4 1.5M10.4 3.2c1 0 1.4.6 1.4 1.5v1.8c0 .8.4 1.3 1.2 1.5-.8.2-1.2.7-1.2 1.5v1.8c0 .9-.4 1.5-1.4 1.5"/>'],
+  css: ['#7aa2f7', '<path d="M6.2 3.2 4.8 12.8M11.2 3.2 9.8 12.8M3 6.2h10.4M2.4 9.8h10.4"/>'],
+  html: ['#e87a5d', '<polyline points="5.2 4.5 2 8 5.2 11.5"/><polyline points="10.8 4.5 14 8 10.8 11.5"/><line x1="9" y1="3.6" x2="7" y2="12.4"/>'],
+  sh: ['#8fc79a', '<rect x="1.8" y="2.6" width="12.4" height="10.8" rx="2.2"/><polyline points="4.6 6 6.8 8 4.6 10"/><line x1="8.4" y1="10" x2="11.4" y2="10"/>'],
+  sql: ['#a78bfa', '<ellipse cx="8" cy="4.4" rx="4.8" ry="1.8"/><path d="M3.2 4.4v7.2c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8V4.4"/><path d="M3.2 8c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8"/>'],
+  cfg: ['#94a3b8', '<line x1="3" y1="4.8" x2="13" y2="4.8"/><line x1="3" y1="8" x2="13" y2="8"/><line x1="3" y1="11.2" x2="13" y2="11.2"/><circle cx="5.5" cy="4.8" r="1.1" fill="#0e0f12"/><circle cx="10.5" cy="8" r="1.1" fill="#0e0f12"/><circle cx="6.8" cy="11.2" r="1.1" fill="#0e0f12"/>'],
+  img: ['#c084fc', '<rect x="2" y="2.8" width="12" height="10.4" rx="2"/><circle cx="5.6" cy="6.2" r="1"/><path d="m2.6 11.4 3.4-3.3 2.5 2.4 1.9-1.8 3 2.7"/>'],
+  media: ['#60a5fa', '<rect x="2" y="2.8" width="12" height="10.4" rx="2"/><polygon points="6.6 5.6 11 8 6.6 10.4" fill="#60a5fa" stroke="none"/>'],
+  pdf: ['#f08a6c', '<path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/><line x1="5.4" y1="9.4" x2="10.6" y2="9.4"/><line x1="5.4" y1="11.5" x2="8.8" y2="11.5"/>'],
+  def: ['currentColor', '<path d="M9.5 2H4.2a1.4 1.4 0 0 0-1.4 1.4v9.2A1.4 1.4 0 0 0 4.2 14h7.6a1.4 1.4 0 0 0 1.4-1.4V5.7L9.5 2z"/><polyline points="9.2 2 9.2 5.8 13.2 5.8"/>'],
+};
+const FT_EXT = { rs: 'rs', swift: 'swift', ts: 'ts', tsx: 'ts', js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', svelte: 'svelte', py: 'py', md: 'md', markdown: 'md', mdx: 'md', json: 'json', css: 'css', scss: 'css', html: 'html', htm: 'html', sh: 'sh', bash: 'sh', zsh: 'sh', sql: 'sql', yaml: 'cfg', yml: 'cfg', toml: 'cfg', png: 'img', jpg: 'img', jpeg: 'img', webp: 'img', svg: 'img', gif: 'img', heic: 'img', mp4: 'media', mov: 'media', webm: 'media', m4v: 'media', mp3: 'media', wav: 'media', m4a: 'media', ogg: 'media', flac: 'media', pdf: 'pdf' };
+export function fileTypeIconSvg(rawPath) {
+  const base = (String(rawPath || '').split('#')[0].split('?')[0].trim().toLowerCase().split(/[\\/]/).pop() || ''), ext = base.includes('.') ? base.split('.').pop() : '';
+  const [c, b] = FT_MAP[FT_EXT[ext] || 'def'] || FT_MAP.def;
+  return FT_SVG(c, b);
+}
 export const isReviewUnreadShortcut = e => {
   if (!e || e.isComposing || !e.shiftKey || String(e.key || '').toLowerCase() !== 'u') return false;
   if ((e.metaKey || e.ctrlKey) && !e.altKey) return true;

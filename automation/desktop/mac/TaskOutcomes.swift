@@ -614,7 +614,7 @@ enum DiffParser {
 }
 
 struct DiffOutcomeView: View {
-    let diff: String
+    let diff: String; var onOpenFile: ((String) -> Void)? = nil
     @State private var collapsed: Set<Int> = []
     var body: some View {
         let sections = DiffParser.split(diff)
@@ -622,21 +622,21 @@ struct DiffOutcomeView: View {
             ForEach(sections) { sec in
                 let isClosed = collapsed.contains(sec.id)
                 VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: isClosed ? "chevron.right" : "chevron.down")
-                                .font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                            Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
-                            Spacer()
-                            if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
-                            if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
+                    HStack(spacing: 8) {
+                        Button { if isClosed { collapsed.remove(sec.id) } else { collapsed.insert(sec.id) } } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: isClosed ? "chevron.right" : "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                FileTypeIcon(path: sec.path, size: 13)
+                                Text(sec.path).font(mono(12)).foregroundStyle(Ink.text).lineLimit(1)
+                                Spacer()
+                                if sec.added > 0 { Text("+\(sec.added)").font(mono(12)).foregroundStyle(Ink.good) }
+                                if sec.removed > 0 { Text("-\(sec.removed)").font(mono(12)).foregroundStyle(Ink.alert) }
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(HandPlain()).handCursor()
+                        if let onOpenFile, sec.path != "Changes" {
+                            Button { onOpenFile(sec.path) } label: { Image(systemName: "arrow.up.right.square").font(.system(size: 11)).foregroundStyle(Ink.muted) }.buttonStyle(HandPlain()).handCursor().help("Open \(sec.path)")
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(Ink.hover)
-                        .contentShape(Rectangle())
-                    }.buttonStyle(HandPlain()).handCursor()
+                    }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.hover)
                     if !isClosed {
                         Hair()
                         ScrollView(.horizontal) {
@@ -918,7 +918,7 @@ struct TaskOutcomeWorkspaceView: View {
     }
     @ViewBuilder private func outcomeDiffBlock(_ diff: String) -> some View {
         if !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            VStack(alignment: .leading, spacing: 6) { Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted); DiffOutcomeView(diff: diff) }.padding(.top, 4)
+            VStack(alignment: .leading, spacing: 6) { Text("Code Diff").font(Ink.metaFont(.semibold)).foregroundStyle(Ink.muted); DiffOutcomeView(diff: diff, onOpenFile: { _ = s.openFileTab(path: $0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }.padding(.top, 4)
         }
     }
 
@@ -985,9 +985,24 @@ struct TaskOutcomeWorkspaceView: View {
         return answeredKey == Composer.clarifyKey(for: item) ? nil : item
     }
 
+    static func resolvedBackingSubagent(for item: TaskItem, detail: TaskOutcomeDetail?, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> SubagentItem? {
+        guard item.status != "done", item.status != "dropped" else { return nil }
+        if let det = detail?.activeSubagent, det.isWorking || det.status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return det }
+        return CalmRailModel.activeBackingSubagentItem(for: item, allTasks: allTasks, subagents: subagents, projects: projects)
+    }
+    static func resolvedStatusLabel(for item: TaskItem, detail: TaskOutcomeDetail?, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> String {
+        if item.status == "done" { return "Done" }
+        if resolvedBackingSubagent(for: item, detail: detail, allTasks: allTasks, subagents: subagents, projects: projects) != nil || item.status == "working" { return "In progress" }
+        if item.status == "waiting_on" { return "Up next" }
+        if item.status == "needs" && item.effectiveNeedsIsError { return "Needs attention" }
+        if item.status == "needs" { return item.needsKind == "parent" || item.needsKind == "harness" ? item.needsStatusLabel : "Waiting on you" }
+        return item.status == "idle" ? "Paused" : "Queued"
+    }
+
     var body: some View {
         let detail = s.taskOutcomes[item.id], isDone = item.status == "done", isNeeds = item.status == "needs", isWaitingOn = item.status == "waiting_on", isWorking = item.status == "working", isUnread = IdeStore.isPanelTaskUnread(item)
         let isErr = isNeeds && item.effectiveNeedsIsError
+        let backingSub = Self.resolvedBackingSubagent(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects), isSubBackedWorking = backingSub != nil
         let revState = Self.resolveDisplayedRevision(history: detail?.outcomeHistory ?? [], pinnedRev: pinnedRev, showAll: false)
         let archivedRev: TaskOutcomeRevision? = (!revState.showAll && revState.displayed?.isCurrent == false) ? revState.displayed : nil
         let fullHtml = archivedRev?.outcomeHtml ?? (detail?.outcomeHtml ?? ""), fullDiff = archivedRev?.outcomeDiff ?? (detail?.outcomeDiff ?? ""), fullQuote = (detail?.quote.isEmpty == false) ? detail!.quote : item.quote
@@ -1000,18 +1015,11 @@ struct TaskOutcomeWorkspaceView: View {
         let showWhy = archivedRev != nil ? ((!archWhy.isEmpty && !Self.isDuplicateWaitingCopy(archWhy, of: [archivedRev!.outcome])) ? archWhy : "") : w.showWhy
         let showNeed = archivedRev != nil ? ((!archNeed.isEmpty && !Self.isDuplicateWaitingCopy(archNeed, of: [archWhy, archivedRev!.outcome])) ? archNeed : "") : w.showNeed
         let bodyText = archivedRev?.outcome ?? w.bodyText, hasClarifyCard = archivedRev == nil && w.hasClarifyCard
-        let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), activeSubs = folded.activeSubs, stepRows = folded.rows
+        let folded = Self.foldSteps(for: item, detail: detail, sessionSubagents: s.subagents), stepRows = folded.rows
+        let activeSubs: [SubagentItem] = (backingSub.map { [$0] } ?? []) + folded.activeSubs.filter { sub in backingSub.map { $0.id != sub.id && (sub.taskId <= 0 || $0.taskId != sub.taskId) } ?? true }
         let inlineDecision = Self.inlineDecision(for: item, dashboard: s.dashboard, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals)
-        let statusLabel: String = {
-            if isDone { return "Done" }
-            if isWaitingOn { return "Up next" }
-            if isErr { return "Needs attention" }
-            if isNeeds { return item.needsKind == "parent" || item.needsKind == "harness" ? item.needsStatusLabel : "Waiting on you" }
-            if isWorking { return "In progress" }
-            if item.status == "idle" { return "Paused" }
-            return "Queued"
-        }()
-        let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : (isNeeds || isWorking ? Ink.honey : Ink.muted))
+        let statusLabel = Self.resolvedStatusLabel(for: item, detail: detail, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
+        let statusColor: Color = isDone ? Ink.good : (isErr ? Ink.alert : ((isNeeds || isWorking || isSubBackedWorking) ? Ink.honey : Ink.muted))
         let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, subagents: s.subagents, projects: s.projects)
         let agoRaw = item.updated > 0 ? IdeStore.ago(s.now, item.updated) : ""
         let agoText = agoRaw.isEmpty ? "" : ((agoRaw == "now" || agoRaw.hasSuffix("ago") || agoRaw.contains(" ")) ? agoRaw : "\(agoRaw) ago")
@@ -1019,11 +1027,10 @@ struct TaskOutcomeWorkspaceView: View {
         let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
         let lookupDep: (Int) -> TaskItem? = { did in sessionTasks.first(where: { $0.id == did }) ?? s.allTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }
         let blockingDeps: [(id: Int, label: String)] = depIds.enumerated().compactMap { idx, did in
-            let depTask = lookupDep(did)
-            if depTask?.status == "done" { return nil }
+            if let bTid = backingSub?.taskId, bTid > 0, did == bTid { return nil }
+            let depTask = lookupDep(did); if depTask?.status == "done" { return nil }
             let fallbackTitle = idx < depTitles.count ? depTitles[idx].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            let lbl = (depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task"))
-            return (did, CalmRailModel.cleanTitle(lbl))
+            return (did, CalmRailModel.cleanTitle(depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task")))
         }
         ScrollViewReader { scrollProxy in
         VStack(spacing: 0) {
@@ -1144,13 +1151,22 @@ struct TaskOutcomeWorkspaceView: View {
                             }
                         }
                         ForEach(activeSubs) { sub in
-                            Button { s.openSubagentHistory(sub) } label: {
-                                HStack(spacing: 8) {
-                                    Spinner()
-                                    VStack(alignment: .leading, spacing: 2) { HStack(spacing: 6) { Text(sub.name).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text).lineLimit(1); Tag(text: "Working", color: Ink.honey, fill: Ink.honeyBg).fixedSize(); if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(Ink.metaFont).foregroundStyle(Ink.faint) } }; Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2) }.frame(maxWidth: .infinity, alignment: .leading)
-                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                }.padding(.horizontal, 12).padding(.vertical, 8).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.honey.opacity(0.35))).contentShape(RoundedRectangle(cornerRadius: 10))
-                            }.buttonStyle(HandPlain()).handCursor()
+                            let subId = sub.id.isEmpty ? "task:\(sub.taskId)" : sub.id, subTitle = sub.name.isEmpty ? "Delegated subagent" : sub.name
+                            HStack(spacing: 10) {
+                                Spinner(accent: true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(subTitle).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                        Text("Running").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).fixedSize()
+                                        if sub.updated > 0 { Text(IdeStore.ago(s.now, sub.updated)).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                                    }
+                                    Text(sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                Button { _ = s.openSubagentTab(subId: subId, title: subTitle, taskId: item.id, projectSlug: taskProjectSlug ?? "") } label: {
+                                    Text("Inspect").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey).padding(.horizontal, 10).frame(height: 26)
+                                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.honey.opacity(0.4)))
+                                }.buttonStyle(HandPlain()).handCursor().help("Open live subagent transcript in right panel")
+                            }.padding(.horizontal, 12).padding(.vertical, 9).background(Ink.card, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
                         }
                         if !bodyText.isEmpty { RichOutcomeView(markdown: bodyText, baseDir: taskBaseDir, projectSlug: taskProjectSlug, onQuote: onQuote, onOpenLink: { s.openHiveTarget($0, projectSlug: taskProjectSlug, baseDir: taskBaseDir) }) }
                         if isFetching && stale && !timedOut {
@@ -1161,7 +1177,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 Button("Retry") { loadTimedOut = false; s.fetchTaskOutcome(item.id, force: true) }.buttonStyle(Pill()).fixedSize()
                             }
                         } else if bodyText.isEmpty && w.liveProgress.isEmpty && activeSubs.isEmpty && fullHtml.isEmpty && fullDiff.isEmpty && inlineDecision == nil && (archivedRev != nil ? (showWhy.isEmpty && showNeed.isEmpty) : (!isNeeds || (showWhy.isEmpty && showNeed.isEmpty))) {
-                            Text(archivedRev != nil ? "No details recorded for this update." : (isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : (isWaitingOn ? "Waiting — starts automatically once its prerequisite finishes." : (item.status == "working" ? "In progress — updates will appear here." : (item.status == "idle" ? "Paused — resume to continue." : "Queued — updates will appear once work starts."))))))
+                            Text(archivedRev != nil ? "No details recorded for this update." : (isNeeds ? (item.hasPendingApproval ? "Waiting for your response in the floating approval window." : (hasClarifyCard && !item.clarifyOptions.isEmpty ? "Choose an option below to continue." : "Waiting for your reply below.")) : (isDone ? "Completed with no extra details recorded." : ((isWaitingOn && !isSubBackedWorking) ? "Waiting — starts automatically once its prerequisite finishes." : ((item.status == "working" || isSubBackedWorking) ? "In progress — updates will appear here." : (item.status == "idle" ? "Paused — resume to continue." : "Queued — updates will appear once work starts."))))))
                                 .font(Ink.bodyFont).foregroundStyle(Ink.faint)
                         }
                         outcomeDiffBlock(fullDiff)
@@ -1275,7 +1291,7 @@ struct TaskOutcomeWorkspaceView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.muted).rotationEffect(.degrees(showSteps ? 90 : 0))
                                     Text("Activity & logs").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                                    Tag(text: "\(stepRows.count)", color: Ink.muted, fill: Ink.hover).fixedSize()
+                                    Text("\(stepRows.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
                                     Spacer()
                                 }.contentShape(Rectangle())
                             }.buttonStyle(HandPlain()).handCursor()
@@ -1284,16 +1300,24 @@ struct TaskOutcomeWorkspaceView: View {
                                     ForEach(Array(stepRows.enumerated()), id: \.element.step.id) { idx, row in
                                         let st = row.step, sub = row.sub, parsed = ChatEntry.fromStepRow(id: st.id, who: st.who, text: st.text)?.entry
                                         let label = sub.map { "Subagent: \($0.name)\($0.liveLine.isEmpty ? "" : " — \($0.liveLine)")" } ?? ((parsed?.text.isEmpty == false) ? parsed!.text : st.text)
+                                        let stepFile: String = {
+                                            guard sub == nil, let p = parsed, (p.stepKind == "edit" || p.stepKind == "read") else { return "" }
+                                            let f = p.stepInput.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                            return (!f.isEmpty && FileViewerTarget.parse(f, baseDir: taskBaseDir, projectSlug: taskProjectSlug) != nil) ? f : ""
+                                        }()
                                         let hasDetail = sub != nil || (parsed?.stepInput.isEmpty == false) || (parsed?.stepOutput.isEmpty == false), isExp = expandedStepIds.contains(st.id)
                                         VStack(alignment: .leading, spacing: 5) {
                                             Button {
-                                                if let sub { s.openSubagentHistory(sub); return }
+                                                if let sub { _ = s.openSubagentTab(subId: sub.id, title: sub.name, taskId: item.id, projectSlug: taskProjectSlug ?? ""); return }
+                                                if !stepFile.isEmpty { _ = s.openFileTab(path: stepFile, projectSlug: taskProjectSlug, baseDir: taskBaseDir); return }
                                                 guard hasDetail else { return }
                                                 if isExp { expandedStepIds.remove(st.id) } else { expandedStepIds.insert(st.id) }
                                             } label: {
                                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                                    if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) } else if sub?.isWorking == true { Spinner() }
-                                                    Text(label).font(mono(12)).foregroundStyle(Ink.muted).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                                                    if !stepFile.isEmpty { FileTypeIcon(path: stepFile, size: 13) }
+                                                    else if sub == nil && hasDetail { Image(systemName: isExp ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.faint) }
+                                                    else if sub?.isWorking == true { Spinner() }
+                                                    Text(label).font(mono(12)).foregroundStyle(stepFile.isEmpty ? Ink.muted : Ink.text).lineLimit(isExp ? nil : 2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
                                                     if let sub, sub.isWorking || sub.status == "error" { Tag(text: sub.isWorking ? "Working" : "Error", color: sub.isWorking ? Ink.honey : Ink.alert, fill: sub.isWorking ? Ink.honeyBg : Ink.alertBg).fixedSize() }
                                                     if let p = parsed, p.stepAdded > 0 { Text("+\(p.stepAdded)").font(mono(12)).foregroundStyle(Ink.good).fixedSize() }
                                                     if let p = parsed, p.stepRemoved > 0 { Text("-\(p.stepRemoved)").font(mono(12)).foregroundStyle(Ink.alert).fixedSize() }
@@ -1303,7 +1327,10 @@ struct TaskOutcomeWorkspaceView: View {
                                             if isExp, let p = parsed {
                                                 VStack(alignment: .leading, spacing: 6) {
                                                     if !p.stepInput.isEmpty { Text(p.stepInput).font(mono(12)).foregroundStyle(Ink.muted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                                                    if !p.stepOutput.isEmpty { Text(p.stepOutput).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                                    if !p.stepOutput.isEmpty {
+                                                        Text(TraceCraftHelpers.renderAnsiTerminalOutput(p.stepOutput, projectSlug: taskProjectSlug, baseDir: taskBaseDir)).font(mono(12)).foregroundStyle(Ink.faint).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                                            .environment(\.openURL, OpenURLAction { url in s.openHiveTarget(url.absoluteString, projectSlug: taskProjectSlug, baseDir: taskBaseDir); return .handled })
+                                                    }
                                                 }.padding(.leading, 12).overlay(alignment: .leading) { Rectangle().fill(Ink.line).frame(width: 2) }
                                             }
                                         }.padding(.vertical, 6)

@@ -1,15 +1,17 @@
 // Shared HTML builders for Hive Web Settings/Devices, Add-ons/Marketplace, Approvals, and message timestamps.
 import { parseOutboundPreview, approvalPrimaryAction, isPanelTaskUnread, isNeedsError, renderRichOutcomeHtml, renderDiffOutcomeHtml, inlineDecisionCardHtml } from './chat.js';
-import { hasStructuredReviewFields, structuredReviewHtml } from './calm-rail-v5.js';
+import { hasStructuredReviewFields, structuredReviewHtml, activeBackingSubagent, isSubWorking, fileTypeIconSvg } from './calm-rail-v5.js';
+import { parseTaskDependsOnIds } from './calm-rail-v5-model.js';
+import { renderAnsiAndFileLinksHtml } from './trace-craft.js';
 
 const fmtMins = m => { const n = Math.max(0, Number(m) || 0); if (n > 0 && n < 1) return `${Math.max(1, Math.round(n * 60))}s`; const r = Math.round(n); return r < 60 ? `${r}m` : (r % 60 ? `${Math.floor(r / 60)}h ${r % 60}m` : `${Math.floor(r / 60)}h`); };
 const fmtDurMs = ms => { const s = Math.max(0, Math.round(ms / 1000)), m = Math.floor(s / 60), r = s % 60; return m < 1 ? `${s}s` : m < 60 ? (r ? `${m}m ${r}s` : `${m}m`) : (m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${Math.floor(m / 60)}h`); };
-export function formatHonestTiming(task, det, now = Date.now()) {
+export function formatHonestTiming(task, det, now = Date.now(), { delegatedWorking = false } = {}) {
   const src = (det && (det.active_mins != null || det.active_ms != null)) ? det : (task || {});
-  const est = Number(det?.estimated_mins || task?.estimated_mins || 0), st = String(task?.status || src.status || '');
+  const est = Number(det?.estimated_mins || task?.estimated_mins || 0), st = delegatedWorking ? 'working' : String(task?.status || src.status || '');
   const rawActMs = src.active_ms > 0 ? Number(src.active_ms) : (src.active_mins != null ? Number(src.active_mins) * 60000 : null);
   const wait = src.human_wait_mins != null ? Number(src.human_wait_mins) : (src.human_wait_ms > 0 ? src.human_wait_ms / 60000 : 0);
-  const paused = Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
+  const paused = !delegatedWorking && Boolean(src.timing_paused || st === 'needs' || st === 'waiting_on');
   const sAt = Number(det?.started_at || task?.started_at || 0), cAt = Number(det?.completed_at || task?.completed_at || 0);
   const actMs = rawActMs != null && rawActMs > 0 ? rawActMs : (st === 'done' && sAt > 0 && cAt >= sAt ? cAt - sAt : (st === 'working' && sAt > 0 && !paused ? Math.max(0, now - sAt) : 0));
   let activeText = '';
@@ -26,13 +28,8 @@ export function formatHonestTiming(task, det, now = Date.now()) {
     : (st === 'working' ? 'running now' : (wait >= 1 && st === 'done' ? `${fmtMins(wait)} wait excluded` : ''));
   return { activeText, waitText, paused };
 }
-export function formatTimingPillHtml(task, det, now, esc) {
-  const { activeText, waitText, paused } = formatHonestTiming(task, det, now);
-  if (!activeText && !waitText) return '';
-  return `<span class="fx-timing">${activeText ? `<b>${esc(activeText)}</b>` : ''}${activeText && waitText ? '<span style="color:var(--faint)" aria-hidden="true">—</span>' : ''}${waitText ? `<span class="${paused ? 'fx-twait' : ''}">${esc(waitText)}</span>` : ''}</span>`;
-}
 
-export function stepRowHtml(s, single, esc) {
+export function stepRowHtml(s, single, esc, mdOpts = {}) {
   const ico = { edit: '✎', read: '▤', cmd: '›_', agent: '↪', subagent: '◎', task: '✓', browser: '◈', tool: '⚙' }[s.kind || 'tool'] || '⚙';
   const stat = (s.added > 0 ? `<span class="step-add">+${s.added}</span>` : '') + (s.removed > 0 ? `<span class="step-del">-${s.removed}</span>` : '');
   const bdg = s.badge ? `<span class="step-badge${s.badge === 'failed' || s.badge === 'error' ? ' err' : ''}">${esc(s.badge)}</span>` : '';
@@ -41,8 +38,8 @@ export function stepRowHtml(s, single, esc) {
   const inLbl = s.kind === 'agent' ? 'Sent input' : (s.kind === 'subagent' ? 'Brief' : (s.kind === 'task' ? 'Tasks' : 'Input'));
   const prose = ['agent', 'subagent', 'task'].includes(s.kind);
   const body = hasRich
-    ? `<div class="step-box">${s.input ? `<div><div class="step-sec-lbl">${inLbl}</div>${prose ? `<div class="step-prose">${esc(s.input)}</div>` : `<pre>${esc(s.input)}</pre>`}</div>` : ''}${s.output ? `<div><div class="step-sec-lbl">Output</div><pre>${esc(s.output)}</pre></div>` : ''}</div>`
-    : (s.detail ? `<pre class="step-detail">${esc(s.detail)}</pre>` : '');
+    ? `<div class="step-box">${s.input ? `<div><div class="step-sec-lbl">${inLbl}</div>${prose ? `<div class="step-prose">${esc(s.input)}</div>` : `<pre>${esc(s.input)}</pre>`}</div>` : ''}${s.output ? `<div><div class="step-sec-lbl">Output</div><pre>${renderAnsiAndFileLinksHtml(s.output, esc, mdOpts)}</pre></div>` : ''}</div>`
+    : (s.detail ? `<pre class="step-detail">${renderAnsiAndFileLinksHtml(s.detail, esc, mdOpts)}</pre>` : '');
   return `<div class="step-row">${head}${body}</div>`;
 }
 
@@ -281,15 +278,7 @@ export function appsPageHtml({ state, appsTab, market, marketQuery, ruleTab, sco
   return bar + body;
 }
 
-export function parseDependsOn(t) {
-  const out = [];
-  for (const list of [t?.depends_on_ids, t?.blocked_by]) {
-    if (Array.isArray(list)) for (const x of list) { const n = Number(x); if (n > 0 && !out.includes(n)) out.push(n); }
-  }
-  const d0 = Number(t?.depends_on || 0);
-  if (d0 > 0 && !out.includes(d0)) out.unshift(d0);
-  return out;
-}
+export const parseDependsOn = parseTaskDependsOnIds;
 
 export function resolveOutcomeRevisionView(detail, viewState = null) {
   const history = (Array.isArray(detail?.outcome_history) ? detail.outcome_history : []).map((r, i) => {
@@ -319,7 +308,22 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
 export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null, baseDir = '', project = '' }) {
   const mdOpts = { baseDir: baseDir || '', project: project || String(inspected?.project || '') };
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
-  const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued'))));
+  const detSub = (!isDone && det?.active_subagent && (!det.active_subagent.status || isSubWorking(det.active_subagent))) ? det.active_subagent : null;
+  const modelSub = !isDone ? activeBackingSubagent(inspected, { allTasks: pTasks, subagents }) : null;
+  const backingSub = detSub
+    ? {
+        id: Number(detSub.task_id || detSub.id || modelSub?.id || 0),
+        subId: String(detSub.id || (Number(detSub.task_id) > 0 ? `task-${detSub.task_id}` : '') || modelSub?.subId || ''),
+        name: String(detSub.name || modelSub?.name || 'Subagent').trim() || 'Subagent',
+        status: String(detSub.status || 'working'),
+        activity: String(detSub.activity || detSub.progress || detSub.summary || modelSub?.activity || '').trim(),
+        model: String(detSub.model || modelSub?.model || '').trim(),
+        effort: String(detSub.effort || modelSub?.effort || '').trim(),
+        updated: Number(detSub.updated || modelSub?.updated || 0),
+      }
+    : modelSub;
+  const isDelegatedWorking = Boolean(backingSub && !isDone);
+  const stLbl = isDelegatedWorking ? 'In progress' : (isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Up next' : (inspected.status === 'idle' ? 'Paused' : 'Queued')))));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
   const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L';
   const revState = resolveOutcomeRevisionView(det, revView), archivedRev = (!revState.showAll && revState.displayed && !revState.displayed.is_current) ? revState.displayed : null;
@@ -343,6 +347,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome));
   const depIds = parseDependsOn(det || inspected), depTitles = Array.isArray(det?.depends_on_titles) && det.depends_on_titles.length ? det.depends_on_titles : (Array.isArray(inspected?.depends_on_titles) ? inspected.depends_on_titles : []);
   const blockingDeps = !isDone ? depIds.map((did, idx) => {
+    if (isDelegatedWorking && backingSub.id > 0 && did === backingSub.id) return null;
     const dt = pTasks.find(x => Number(x.id) === did);
     if (dt && dt.status === 'done') return null;
     const dTitle = String(dt?.title || depTitles[idx] || '').trim() || `Task #${did}`;
@@ -382,25 +387,61 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   }
   for (const e of foldedSubs) { const lv = (subagents || []).find(x => x.id === e.id || (e.cid && x.id === e.cid) || (e.np.length >= 16 && normSP(x.prompt) === e.np)); if (lv) { if (lv.status && (lv.status !== 'working' || !/^(done|error)$/i.test(e.status) || Number(lv.updated || 0) >= e.at)) e.status = lv.status; if (!isGenSub(lv.activity || lv.summary)) e.summary = String(lv.activity || lv.summary).trim(); if (lv.name && lv.name !== 'Subagent') e.name = lv.name; e.at = Math.max(e.at, Number(lv.updated || 0)); } }
   const activeSubs = !isDone ? foldedSubs.filter(e => isSubWork(e.status)) : [];
-  const liveProgHtml = (liveProgress && !(activeSubs.length && liveProgress.startsWith('Subagent')))
-    ? (inspected.status === 'working'
+  if (isDelegatedWorking) {
+    const bSubId = backingSub.subId || (backingSub.id > 0 ? `task-${backingSub.id}` : '');
+    const hit = activeSubs.find(e => (bSubId && e.id === bSubId) || (backingSub.id > 0 && e.id === `task-${backingSub.id}`) || (backingSub.name && e.name.toLowerCase() === backingSub.name.toLowerCase()));
+    if (hit) {
+      if (bSubId) hit.subId = bSubId;
+      if (backingSub.activity && !hit.summary) hit.summary = backingSub.activity;
+      if (backingSub.model) hit.model = backingSub.model;
+      if (backingSub.effort) hit.effort = backingSub.effort;
+      hit.at = Math.max(hit.at, backingSub.updated || 0);
+    } else {
+      activeSubs.unshift({ id: bSubId || 'sub-backing', subId: bSubId, name: backingSub.name || 'Subagent', status: backingSub.status || 'working', summary: backingSub.activity || '', model: backingSub.model || '', effort: backingSub.effort || '', at: backingSub.updated || 0 });
+    }
+  }
+  const liveProgHtml = (liveProgress && !(activeSubs.length && (isDelegatedWorking || liveProgress.startsWith('Subagent'))))
+    ? ((inspected.status === 'working' || isDelegatedWorking)
       ? `<div class="live-prog" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:var(--t-meta);color:var(--muted)"><i class="spin"></i><span>${esc(liveProgress)}</span></div>`
       : `<div class="task-ws-note">${esc(liveProgress)}</div>`)
     : '';
-  const activeSubsHtml = activeSubs.map(e => `<div class="sub-live-card" style="display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:6px"><strong style="font-size:var(--t-meta)">${esc(e.name)}</strong><i class="pill working">Working</i>${e.at ? `<small style="color:var(--faint)">${esc(ago(now, e.at))}</small>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div></div>`).join('');
+  const activeSubsHtml = activeSubs.map(e => {
+    const subRef = e.subId || e.id || e.name;
+    const subMeta = [e.model, e.effort].filter(Boolean).join(', ');
+    const whenTxt = e.at ? String(ago(now, e.at) || '').trim() : '';
+    return `<div class="sub-live-card" data-v5-sub-card="${esc(subRef)}" style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid color-mix(in srgb,var(--honey) 40%,var(--line));border-radius:10px;background:var(--surface)"><i class="spin" aria-hidden="true"></i><div style="flex:1;min-width:0"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:var(--t-body);font-weight:500">${esc(e.name)}</strong><span class="v5-meta" style="color:var(--honey)">In progress</span>${subMeta ? `<span class="v5-meta">${esc(subMeta)}</span>` : ''}${whenTxt ? `<span class="v5-meta">${esc(whenTxt)}</span>` : ''}</div><small style="display:block;color:var(--muted);margin-top:2px">${esc(e.summary || 'Working in background…')}</small></div>${subRef ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-sub="${esc(subRef)}" style="flex:none">Inspect</button>` : ''}</div>`;
+  }).join('');
+  const stepFilePath = (st, info) => {
+    if (!st) return '';
+    if (st.who === 'files' || st.who === 'tool-item') {
+      try {
+        const o = JSON.parse(st.text || '{}'), a = o.arguments || o.args || o;
+        for (const k of ['path', 'Path', 'file', 'file_path', 'TargetFile', 'AbsolutePath']) {
+          const v = String(a?.[k] || o?.[k] || '').trim();
+          if (v && !/\s/.test(v) && (/\.[a-z0-9]{1,8}$/i.test(v) || v.startsWith('/api/files/'))) return v;
+        }
+      } catch {}
+    }
+    const m = String(info?.label || '').trim().match(/^(?:read|edit|write|patch|create|update|open|view|modified|edited|wrote)\s+([^\s'"]+)/i);
+    return m && /\.[a-z0-9]{1,8}$/i.test(m[1]) ? m[1].replace(/[.,;:)]+$/, '') : '';
+  };
   const stepsHtml = steps.length
     ? `<details class="task-drawer"><summary><span>Activity &amp; logs</span><i class="badge">${steps.length}</i></summary><div class="task-drawer-body">${steps.map(({ st, sub }) => {
         const info = sub ? { kind: 'subagent', label: `Subagent: ${sub.name}${sub.summary ? ` — ${sub.summary}` : ''}`, badge: isSubWork(sub.status) ? 'working' : (sub.status === 'error' ? 'error' : ''), added: 0, removed: 0, input: sub.prompt, output: sub.summary, detail: '' } : (stepInfo ? stepInfo(st) : { kind: 'tool', label: st.text || st.who || '', added: 0, removed: 0, input: '', output: '', detail: '' });
         const hasBody = Boolean(info.input || info.output || info.detail), bdg = sub && (isSubWork(sub.status) || sub.status === 'error') ? `<i class="pill ${isSubWork(sub.status) ? 'working' : 'needs'}" style="margin-left:6px">${esc(isSubWork(sub.status) ? 'Working' : 'Error')}</i>` : '';
         const stat = (info.added > 0 ? `<span class="step-add">+${info.added}</span>` : '') + (info.removed > 0 ? `<span class="step-del">-${info.removed}</span>` : '');
         const when = (sub?.at || st.at) ? `<small style="color:var(--faint);margin-left:auto;flex:none">${esc(ago(now, sub?.at || st.at))}</small>` : '';
-        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}"><span>${esc(info.label)}</span>${bdg}${stat}${when}</div></div>`;
-        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none"><span>${esc(info.label)}</span>${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
+        const fp = sub ? '' : stepFilePath(st, info);
+        const lblHtml = fp
+          ? `<button type="button" class="v5-step-file-btn" data-v5-open-file="${esc(fp)}" data-v5-keep-overlay="1" title="${esc(`Open ${fp}`)}">${fileTypeIconSvg(fp)}<span>${esc(info.label)}</span></button>`
+          : `<span>${esc(info.label)}</span>`;
+        if (!hasBody) return `<div class="step-row"><div class="step-head${info.kind === 'cmd' ? ' cmd' : ''}">${lblHtml}${bdg}${stat}${when}</div></div>`;
+        return `<details class="step-row"><summary class="step-head${info.kind === 'cmd' ? ' cmd' : ''}" style="cursor:pointer;list-style:none">${lblHtml}${bdg}${stat}${when}</summary>${stepRowHtml(info, true, esc)}</details>`;
       }).join('')}</div></details>`
     : '';
   const revViewSrc = r => `/api/tasks/${inspected.id}/outcome/view${r && Number(r.id) > 0 ? `?rev=${Number(r.id)}` : ''}`;
   const lblSec = (t, md) => md ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--honey);margin-bottom:4px">${t}</div>${renderRichOutcomeHtml(md, esc, mdOpts)}</div>` : '';
-  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
+  const frameSec = (h, r, ttl) => h ? `<iframe class="outcome-frame" sandbox="allow-scripts allow-forms allow-downloads allow-modals allow-popups" allow="autoplay; fullscreen" allowfullscreen src="${revViewSrc(r)}" title="${esc(ttl)}"></iframe>` : '';
   const diffSec = d => d ? `<div><div style="font-size:var(--t-meta);font-weight:600;color:var(--muted);margin-bottom:6px">Code Diff</div>${renderDiffOutcomeHtml(d, esc)}</div>` : '';
   const revHdr = (r, isL) => { const tag = (isL || r.is_current) ? 'Latest' : `v${r.rev}`, rel = r.at > 0 && ago ? String(ago(now, r.at) || '').trim() : ''; return rel ? `${tag} — ${(rel === 'now' || /ago$/i.test(rel) || rel.includes(' ')) ? rel : `${rel} ago`}` : tag; };
   const earlierRevs = revState.history.filter(r => r.rev < (revState.displayed?.rev || 0));
@@ -415,11 +456,11 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
       : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : (inspected.status === 'waiting_on' && blockingDeps.length ? '' : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Up next — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`))) : '');
-  const timing = formatHonestTiming(inspected, det, now || Date.now());
-  const timingTxt = [timing.activeText, (!isNeeds && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
+  const timing = formatHonestTiming(inspected, det, now || Date.now(), { delegatedWorking: isDelegatedWorking });
+  const timingTxt = [timing.activeText, (!isNeeds && !isDelegatedWorking && inspected.status !== 'waiting_on' && inspected.status !== 'working') ? timing.waitText : ''].filter(Boolean).join(' — ');
   const agoTxt = inspected.updated ? String(ago(now, inspected.updated) || '').trim() : '';
   const metaLeft = [
-    `<span class="task-ws-st${isDone ? ' is-done' : (isNeeds ? ' is-wait' : (inspected.status === 'working' ? ' is-work' : ''))}">${esc(stLbl)}</span>`,
+    `<span class="task-ws-st${isDone ? ' is-done' : (isDelegatedWorking || inspected.status === 'working' ? ' is-work' : (isNeeds ? ' is-wait' : ''))}">${esc(stLbl)}</span>`,
     timingTxt ? `<span>${esc(timingTxt)}</span>` : '',
     agoTxt ? `<span>${esc(agoTxt)}</span>` : '',
   ].filter(Boolean).join('');
@@ -927,7 +968,6 @@ function parseFileTargetMeta(raw) {
   if (/^\/(?:var|Users|opt|home|tmp)\//.test(t) || /^\/api\/files\/[^\s]+$/i.test(t)) return { path: t, project: '' };
   return { path: '', project: '' };
 }
-function normalizeFileTargetPath(raw) { return parseFileTargetMeta(raw).path; }
 
 export function resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, openSingleKbDialog, setSettingsTab, setVaultExpanded, setKbTab, openFileViewer, openBrowserUrl } = {}) {
   const t = String(target || '').trim(); if (!t) return;
@@ -965,12 +1005,7 @@ export function resolveHiveTarget(target, { go, openOrchestrator, toggleLearn, o
   if (/^https?:\/\//i.test(t)) open(t, '_blank', 'noopener');
 }
 
-function fmtFileBytes(n) {
-  const b = Number(n) || 0;
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
-  return `${(b / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
-}
+const fmtFileBytes = n => { const b = Number(n) || 0; return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1).replace(/\.0$/, '')} KB` : `${(b / 1048576).toFixed(1).replace(/\.0$/, '')} MB`; };
 
 export function createFileViewerController({ dlg, titleEl, metaEl, bodyEl, modeEl, copyBtn, dlLink, closeBtn, api, renderMd, openLightbox, esc } = {}) {
   let reqSeq = 0, currentPath = '', currentProject = '', currentData = null, viewMode = 'rendered', copyTimer = 0;

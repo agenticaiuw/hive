@@ -47,7 +47,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
   assert.deepEqual(sidebarRowMeta(pCapped), { text: '', dotCls: '', metaCls: '' });
   const railHtml = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'projects' }, projects: allProjs, views: [], market: [], esc });
   const railSlice = railHtml.slice(railHtml.indexOf('id="v5-rail"'), railHtml.indexOf('</aside>'));
-  assert.ok(railSlice.includes('v5-meta v5-good">7</span>') && railSlice.includes('hive (7 unread, 5 running)') && !railSlice.includes('7 done'));
+  assert.ok(railSlice.includes('v5-meta v5-good">7</span>') && railSlice.includes('hive (7 unread, 4 running)') && !railSlice.includes('7 done'));
   assert.ok(!railSlice.includes('>383<') && !railSlice.includes('383 done'));
 
   // 2. Task list windowing (60 rows + Show N more), filter/route reset, and no-op DOM skip on identical 4s polls
@@ -80,9 +80,10 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
 
     ctl.openProject('hive');
     await new Promise(r => setTimeout(r, 0));
-    assert.equal(countRows(), 60, 'Unified Done tab must cap rendered task rows at 60');
-    assert.ok(htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"') && !htmlNow.includes('data-v5-atfilt="unread"'));
+    assert.ok(htmlNow.includes('data-v5-atfilt="prompts"') && htmlNow.includes('data-v5-atfilt="not_started"') && htmlNow.includes('data-v5-atfilt="in_progress"') && htmlNow.includes('data-v5-atfilt="done"') && !htmlNow.includes('data-v5-atfilt="unread"'));
     assert.ok(!htmlNow.includes('data-v5-atfilt="all"') && !htmlNow.includes('data-v5-atfilt="waiting"'));
+    await clickAttr({ v5Atfilt: 'done' });
+    assert.equal(countRows(), 60, 'Unified Done tab must cap rendered task rows at 60');
     assert.ok(htmlNow.includes('data-v5-more-tasks="1"') && htmlNow.includes('Show 80 more'), 'must show Show 80 more button for 140 done tasks');
 
     // 4s state poll with no visual delta must skip root.innerHTML write completely (both sync() and async session poll)
@@ -113,7 +114,7 @@ test('#3597 Exact server done_count/unread_done_count in sidebar, 60-row task pa
     // Navigating to another project and back resets limit to 60 while keeping saved filter per project
     ctl.openProject('capped-read');
     await new Promise(r => setTimeout(r, 0));
-    assert.equal(countRows(), 1, 'capped-read defaults to unified Done tab showing its 1 read done row');
+    assert.equal(countRows(), 1, 'capped-read defaults to Prompts timeline showing its 1 task row');
     ctl.openProject('hive');
     await new Promise(r => setTimeout(r, 0));
     assert.equal(countRows(), 60, 'returning to hive restores its remembered Done tab');
@@ -188,9 +189,9 @@ test('#3978/#3976/#3989 Right panel fullscreen, drag-resize, video/audio playbac
 
   // 3. Video & Audio playback in Files pane
   const vidHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/demo.mp4', data: { path: '/tmp/demo.mp4', name: 'demo.mp4', kind: 'video', raw_url: '/api/file-preview?path=%2Ftmp%2Fdemo.mp4&raw=1' } }, esc });
-  assert.ok(vidHtml.includes('<video class="v5-rp-video"') && vidHtml.includes('playsinline') && vidHtml.includes('preload="metadata"'));
+  assert.ok(vidHtml.includes('<video class="v5-rp-video"') && vidHtml.includes('playsinline') && vidHtml.includes('preload="auto"'));
   const audHtml = renderRightPanelHtml({ open: true, tab: 'files', fileState: { path: '/tmp/clip.mp3', data: { path: '/tmp/clip.mp3', name: 'clip.mp3', kind: 'audio', raw_url: '/api/file-preview?path=%2Ftmp%2Fclip.mp3&raw=1' } }, esc });
-  assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="metadata"'));
+  assert.ok(audHtml.includes('<audio class="v5-rp-audio"') && audHtml.includes('preload="auto"'));
 
   // 4. In-file find & line quote + Mentioned in session
   assert.deepEqual(extractSessionMentionedFiles([{ outcome: 'Check README.md and src/app.js' }]).map(f => f.name), ['README.md', 'app.js']);
@@ -319,7 +320,8 @@ test('#3710/#3672 One-click Mark all read + Transfer to Cloud live progress indi
     }
     await clickAttr({ v5CloseTaskOverlay: 'btn' });
     assert.ok(htmlNow.includes('>Main project draft</div>'), 'sending from task detail must NOT clear the main project page draft');
-    assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'default Done filter must show completed tasks');
+    await clickAttr({ v5Atfilt: 'done' });
+    assert.ok(htmlNow.includes('data-v5-task="502"') && htmlNow.includes('data-v5-task="503"') && !htmlNow.includes('data-v5-task="501"'), 'Done filter must show completed tasks');
     await clickAttr({ v5MarkAllRead: '1', v5MarProj: 'hive', v5MarAgent: '50' });
     const marCall = apiCalls.find(c => c.url === '/api/tasks/mark-all-read');
     assert.ok(marCall && marCall.body.project === 'hive' && marCall.body.agent_id === 50);
@@ -659,7 +661,7 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     { id: 4, agent_id: 10, project: 'hive', assignee: 'owner', title: 'Legacy owner todo', status: 'open', updated: now - 100 },
   ];
   const st = { now, projects, tasks, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
-  // Pure helpers: zero bare single-letter shortcuts, editable-input guards respected (strictly 3 tabs: ⌘1-3)
+  // Pure helpers: zero bare single-letter shortcuts, editable-input guards respected (4 tabs: ⌘1-4)
   assert.deepEqual([
     filterShortcutIndex({ key: '1', metaKey: true, target: { tagName: 'DIV' } }),
     filterShortcutIndex({ key: '2', ctrlKey: true, target: { tagName: 'DIV' } }),
@@ -668,7 +670,7 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     filterShortcutIndex({ key: '1', metaKey: true, target: { tagName: 'INPUT' } }),
     filterShortcutIndex({ key: '1', target: { tagName: 'DIV' } }),
     filterShortcutIndex({ key: '1', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
-  ], [0, 1, 2, -1, -1, -1, -1]);
+  ], [0, 1, 2, 3, -1, -1, -1]);
   assert.deepEqual([
     isReviewUnreadShortcut({ key: 'u', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } }),
     isReviewUnreadShortcut({ key: 'U', altKey: true, shiftKey: true, target: { tagName: 'BODY' } }),
@@ -712,16 +714,16 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     const press = ev => { let stopped = false, prevented = false; for (const f of dl.get('keydown') || []) f({ ...ev, preventDefault: () => { prevented = true; }, stopPropagation: () => { stopped = true; } }); return { stopped, prevented }; };
 
     ctl.openProject('hive');
-    assert.ok(html.includes('Not started (⌘1 or Alt+1)') && html.includes('In progress (⌘2 or Alt+2)') && html.includes('Done (⌘3 or Alt+3)') && !html.includes('Unread (⌘'));
+    assert.ok(html.includes('Prompts (⌘1 or Alt+1)') && html.includes('Not started (⌘2 or Alt+2)') && html.includes('In progress (⌘3 or Alt+3)') && html.includes('Done (⌘4 or Alt+4)') && !html.includes('Unread (⌘'));
     assert.ok(!html.includes('data-v5-review-unread="1"') && !html.includes('Review unread'));
-    // Editable input ignores ⌘2
-    press({ key: '2', metaKey: true, target: { tagName: 'INPUT' } });
+    // Editable input ignores ⌘3
+    press({ key: '3', metaKey: true, target: { tagName: 'INPUT' } });
     assert.ok(!html.includes('data-v5-atfilt="in_progress" class') && !store.has('hive.v5.taskFilterByScope'));
-    // ⌘2 switches to In progress and stops propagation so index.html window listener won't hijack it
-    const p2 = press({ key: '2', metaKey: true, target: { tagName: 'DIV' } });
-    assert.ok(p2.prevented && p2.stopped && JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'] === 'in_progress' && html.includes('Working item'));
-    // Alt+1 switches to Not started
-    press({ key: '1', altKey: true, target: { tagName: 'BODY' } });
+    // ⌘3 switches to In progress and stops propagation so index.html window listener won't hijack it
+    const p3 = press({ key: '3', metaKey: true, target: { tagName: 'DIV' } });
+    assert.ok(p3.prevented && p3.stopped && JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'] === 'in_progress' && html.includes('Working item'));
+    // Alt+2 switches to Not started
+    press({ key: '2', altKey: true, target: { tagName: 'BODY' } });
     assert.ok(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'] === 'not_started' && html.includes('Blocked task'));
     // ⌘⇧R focuses session composer when task detail is closed
     press({ key: 'r', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } });
@@ -732,8 +734,8 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     // ⌘⇧R inside task detail focuses task detail composer
     press({ key: 'r', metaKey: true, shiftKey: true, target: { tagName: 'DIV' } });
     assert.equal(focused.at(-1), 'task-canvas');
-    // ⌘3 while task detail is open must NOT switch background filter
-    press({ key: '3', metaKey: true, target: { tagName: 'DIV' } });
+    // ⌘4 while task detail is open must NOT switch background filter
+    press({ key: '4', metaKey: true, target: { tagName: 'DIV' } });
     assert.equal(JSON.parse(store.get('hive.v5.taskFilterByScope'))['project:hive'], 'not_started');
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });
@@ -790,9 +792,9 @@ test('#4080/#4081 Right panel project toggle, localStorage persistence, ⌘\\ sh
   globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
   globalThis.localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   try {
-    // Fresh controller defaults to closed when localStorage is empty
+    // Fresh controller defaults to closed with empty New Tab launcher when localStorage is empty
     const rp1 = createRightPanelController({ api: async () => ({ files: [] }), getProjectSlug: () => 'hive', onRender: () => {} });
-    assert.deepEqual([rp1.isOpen(), rp1.getTab()], [false, 'subagents']);
+    assert.deepEqual([rp1.isOpen(), rp1.getTab()], [false, 'empty']);
     rp1.setOpen(true, 'files');
     assert.deepEqual([store.get('hive.v5.rightPanelOpen'), store.get('hive.v5.rightPanelTab')], ['1', 'files']);
     // Second controller restores persisted open + tab across reload
@@ -945,7 +947,7 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   });
   assert.ok(hChoice.includes('id="v5-task-canvas"') && !hChoice.includes('v5-task-backdrop') && !hChoice.includes('v5-task-modal'), 'Option A full-canvas Task Detail must have zero modal backdrop');
   assert.ok(hChoice.includes('✓ 1 choice selected') && hChoice.includes('data-v5-choices-rm="1"') && !hChoice.includes('Submit choices') && !hChoice.includes('id="v5-decision-reply"'), 'Task Detail must have ONE unified Send composer with removable choices chip and zero duplicate submit buttons');
-  assert.ok(hChoice.includes('class="v5-rp-tabs"') && hChoice.includes('data-v5-rptab="files"') && hChoice.includes('data-v5-rptab="changes"') && hChoice.includes('data-v5-rptab="subagents"') && hChoice.includes('data-v5-rptab="browser"'), 'Right sidebar must render flat multi-tab inspector');
+  assert.ok(hChoice.includes('class="v5-rp-tabs"') && hChoice.includes('data-v5-rptab="browser"') && hChoice.includes('data-v5-rp-add="1"'), 'Right sidebar must render active tab and + launcher');
 
   // 5. DOM patcher guard: navigating directly to #task=N before state arrives must mount .v5-composer-dock once state loads
   const srcV5 = fs.readFileSync(new URL('./calm-rail-v5.js', import.meta.url), 'utf8');

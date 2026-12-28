@@ -95,6 +95,51 @@ pub fn merge_duplicate_session_agents(hive: &Hive) -> usize {
     merged
 }
 
+/// Consolidates duplicate `projects` rows differing only by case (e.g. `Hive` vs `hive`)
+/// or aliasing the same workspace folder/basename (e.g. `/Users/you/hive`, `/opt/hive`, `hive`).
+pub fn dedupe_projects(hive: &Hive) -> usize {
+    let rows = hive.db.all("select slug, coalesce(title,'') as title, coalesce(summary,'') as summary, coalesce(default_nodes,'[]') as default_nodes, coalesce(path,'') as path, coalesce(node,'') as node, coalesce(status,'active') as status, coalesce(lead_agent_id,0) as lead_agent_id, coalesce(lead_task_id,0) as lead_task_id, coalesce(updated,0) as updated from projects order by updated desc, slug asc", &[]);
+    if rows.len() < 2 { return 0; }
+    let mut groups: HashMap<String, Vec<Value>> = HashMap::new();
+    for r in rows {
+        let slug = s(&r["slug"]).trim().to_string();
+        if slug.is_empty() { continue; }
+        let base = if slug.contains('/') || slug.contains('\\') { crate::db::infer_project_from_folder(&slug) } else { slug.clone() };
+        let key = base.trim().to_ascii_lowercase();
+        if !key.is_empty() { groups.entry(key).or_default().push(r); }
+    }
+    let mut merged = 0usize;
+    for (_, mut list) in groups {
+        if list.len() < 2 { continue; }
+        list.sort_by(|a, b| {
+            let score = |x: &Value| {
+                let sl = s(&x["slug"]);
+                (i32::from(is_named_project(&sl)), i32::from(sl == sl.to_ascii_lowercase()), i32::from(s(&x["status"]) != "archived"), i32::from(!s(&x["path"]).trim().is_empty()), i32::from(x["lead_agent_id"].as_i64().unwrap_or(0) > 0), x["updated"].as_i64().unwrap_or(0))
+            };
+            score(b).cmp(&score(a))
+        });
+        let canon = s(&list[0]["slug"]);
+        let (mut path, mut node, mut summary, mut laid, mut ltid, mut upd) = (s(&list[0]["path"]), s(&list[0]["node"]), s(&list[0]["summary"]), list[0]["lead_agent_id"].as_i64().unwrap_or(0), list[0]["lead_task_id"].as_i64().unwrap_or(0), list[0]["updated"].as_i64().unwrap_or(0));
+        for dup in &list[1..] {
+            let dslug = s(&dup["slug"]);
+            if dslug.is_empty() || dslug == canon { continue; }
+            if path.trim().is_empty() { path = s(&dup["path"]); }
+            if node.trim().is_empty() { node = s(&dup["node"]); }
+            if summary.trim().is_empty() { summary = s(&dup["summary"]); }
+            if laid <= 0 { laid = dup["lead_agent_id"].as_i64().unwrap_or(0); }
+            if ltid <= 0 { ltid = dup["lead_task_id"].as_i64().unwrap_or(0); }
+            upd = upd.max(dup["updated"].as_i64().unwrap_or(0));
+            hive.db.run("update tasks set project=?1 where lower(trim(project))=lower(?2) and project!=?1", args!(canon.clone(), dslug.clone()));
+            hive.db.run("update or ignore project_links set project_slug=?1 where lower(project_slug)=lower(?2) and project_slug!=?1", args!(canon.to_ascii_lowercase(), dslug.clone()));
+            hive.db.run("delete from project_links where lower(project_slug)=lower(?1) and project_slug!=?2", args!(dslug.clone(), canon.to_ascii_lowercase()));
+            hive.db.run("delete from projects where slug=?", args!(dslug));
+            merged += 1;
+        }
+        hive.db.run("update projects set path=?, node=?, summary=?, lead_agent_id=?, lead_task_id=?, updated=? where slug=?", args!(path, node, summary, laid, ltid, upd, canon));
+    }
+    merged
+}
+
 pub fn is_named_project(slug: &str) -> bool {
     let trimmed = slug.trim();
     !trimmed.is_empty()
@@ -1057,6 +1102,32 @@ mod tests {
         assert_eq!(sub_named_row["is_subagent"].as_bool(), Some(true), "named-project subagent checklist task must have is_subagent=true");
         assert_eq!(sub_gen_row["is_subagent"].as_bool(), Some(true), "general-project subagent checklist task must have is_subagent=true");
 
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn dedupe_projects_and_case_insensitive_writes_prevent_duplicate_hive_rows() {
+        let (hive, state) = mk_hive("dedupe-hive");
+        let ts = now();
+        hive.db.run("insert into projects(slug,title,path,node,status,updated) values('hive','hive','/Users/you/hive','mac','active',?)", args!(ts - 5_000));
+        hive.db.run("insert into projects(slug,title,path,node,status,updated) values('Hive','Hive','','vm','active',?)", args!(ts - 1_000));
+        hive.db.run("insert into projects(slug,title,path,node,status,updated) values('/opt/hive','hive','/opt/hive','vm','active',?)", args!(ts));
+        let t_cap = hive.db.run("insert into tasks(request_id,project,title,quote,status,at,updated) values(0,'Hive','Cap task','q','done',?,?)", args!(ts, ts));
+        let t_path = hive.db.run("insert into tasks(request_id,project,title,quote,status,at,updated) values(0,'/opt/hive','Path task','q','done',?,?)", args!(ts, ts));
+
+        assert_eq!(dedupe_projects(&hive), 2);
+        assert_eq!(hive.db.all("select slug from projects where lower(slug)='hive' or slug like '%hive%'", &[]).len(), 1);
+        assert_eq!(s(&hive.db.get("select project from tasks where id=?", args!(t_cap)).unwrap()["project"]), "hive");
+        assert_eq!(s(&hive.db.get("select project from tasks where id=?", args!(t_path)).unwrap()["project"]), "hive");
+
+        // Case-variant writes & outcomes never re-introduce a second `Hive` row.
+        crate::ops::touch_project(&hive, "Hive", &json!(["vm"]));
+        crate::ops::upsert_project_full(&hive, crate::ops::Actor::owner(), "HIVE", "Hive", "Summary", None, (None, None)).unwrap();
+        crate::ops::record_project_outcome(&hive, "/opt/hive", t_path, "Path task", "Done cleanly");
+        let listed = crate::ops::list_projects(&hive);
+        let hive_rows: Vec<&Value> = listed.iter().filter(|p| s(&p["slug"]).eq_ignore_ascii_case("hive")).collect();
+        assert_eq!(hive_rows.len(), 1, "must never emit duplicate hive project rows: {listed:?}");
+        assert_eq!(s(&hive_rows[0]["slug"]), "hive");
         std::fs::remove_dir_all(state).ok();
     }
 }

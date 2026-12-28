@@ -56,65 +56,112 @@ pub(super) fn handle_assign_folder(hive: &Hive, tid: i64, b: &Value) -> Res {
     Res::json(&json!({ "ok": true, "slug": slug, "title": title, "path": folder }))
 }
 
-fn resolve_project_root(hive: &Hive, slug: &str) -> (Option<PathBuf>, String) {
-    if let Ok(d) = hive.project_dir(slug) {
-        if d.is_dir() { let s_dir = d.to_string_lossy().into_owned(); return (Some(d), s_dir); }
-    }
-    if slug.eq_ignore_ascii_case("hive") {
-        if let Some(repo) = hive.repo.as_deref().filter(|r| r.is_dir()) {
-            return (Some(repo.to_path_buf()), repo.to_string_lossy().into_owned());
-        }
-    }
-    let stored = hive.db.get("select path from projects where lower(slug)=lower(?)", args!(slug))
-        .map(|r| s(&r["path"]).trim().to_string()).unwrap_or_default();
-    if !stored.is_empty() {
-        let p = PathBuf::from(&stored);
-        if p.is_dir() { return (Some(p), stored); }
-    }
-    (None, stored)
-}
-
-/// `GET /api/projects/:slug/files`
-pub(super) fn handle_project_files(hive: &Hive, slug: &str) -> Res {
-    let (root_opt, base_dir) = resolve_project_root(hive, slug);
-    let Some(root) = root_opt else {
-        return Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": [] }));
-    };
-    let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let mut queue = VecDeque::from([(root.clone(), 0usize)]);
-    let mut entries: Vec<(u8, usize, i64, String, Value)> = Vec::new();
-    let mut dirs_visited = 0usize;
-
+fn is_non_repo_pyramid_path(rel: &str) -> bool { let low = rel.trim().replace('\\', "/").trim_start_matches('/').to_ascii_lowercase(); ["api/files/", "var/lib/hive/", "private/var/lib/hive/", "private/var/", "tmp/", "var/folders/"].iter().any(|p| low.starts_with(p)) }
+fn file_ext(name: &str) -> String { match name.rsplit_once('.') { Some((st, e)) if !st.is_empty() && !e.is_empty() => e.to_ascii_lowercase(), _ => String::new() } }
+fn fold_slug(raw: &str) -> String { raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect() }
+fn artifact_kind(ext: &str) -> &'static str { match ext { "mp4" | "mov" | "webm" | "m4v" => "video", "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "heic" => "image", "mp3" | "wav" | "m4a" | "ogg" | "aac" => "audio", "md" | "markdown" | "mdx" | "pdf" | "html" | "htm" | "txt" | "csv" | "json" => "doc", _ => "file" } }
+fn walk_project_files(canon_root: &Path, max_depth: usize, max_dirs: usize, max_entries: usize) -> Vec<(String, String, String, u64, i64)> {
+    let (mut queue, mut out, mut visited) = (VecDeque::from([(canon_root.to_path_buf(), 0usize)]), Vec::new(), 0usize);
     while let Some((dir, depth)) = queue.pop_front() {
-        if dirs_visited >= 600 || entries.len() >= 1000 { break; }
-        dirs_visited += 1;
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        if visited >= max_dirs || out.len() >= max_entries { break; }
+        visited += 1;
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (name, path) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
             let Ok(ft) = entry.file_type() else { continue; };
-            let path = entry.path();
-            if ft.is_dir() {
-                if depth < 3 && !SKIP_DIRS.contains(&name.as_str()) { queue.push_back((path, depth + 1)); }
-                continue;
-            }
+            if ft.is_dir() { if depth < max_depth && !SKIP_DIRS.contains(&name.as_str()) { queue.push_back((path, depth + 1)); } continue; }
             if !ft.is_file() { continue; }
             let Ok(canon) = std::fs::canonicalize(&path) else { continue; };
-            if !canon.starts_with(&canon_root) { continue; }
-            let abs = canon.to_string_lossy().into_owned();
-            if super::file_preview::is_blocked_fs_path(&abs) { continue; }
-            let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-            let ext = match name.rsplit_once('.') { Some((st, e)) if !st.is_empty() && !e.is_empty() => e.to_ascii_lowercase(), _ => String::new() };
+            let Ok(rel_p) = canon.strip_prefix(canon_root) else { continue; };
+            let (abs, rel) = (canon.to_string_lossy().into_owned(), rel_p.to_string_lossy().replace('\\', "/"));
+            if rel.is_empty() || rel.starts_with('/') || is_non_repo_pyramid_path(&rel) || super::file_preview::is_blocked_fs_path(&abs) { continue; }
             let meta = std::fs::metadata(&canon).ok();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let modified = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-            let is_md = if matches!(ext.as_str(), "md" | "markdown" | "mdx") { 0u8 } else { 1u8 };
-            entries.push((is_md, rel.matches('/').count(), modified, rel.clone(), json!({ "path": rel, "abs_path": abs, "name": name, "ext": ext, "size": size, "modified": modified })));
+            let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            out.push((rel, abs, name, meta.map(|m| m.len()).unwrap_or(0), modified));
         }
     }
+    out
+}
+fn extract_hive_file_refs(text: &str, state_pfx: &str, out: &mut Vec<String>) {
+    for pfx in ["/api/files/", "/var/lib/hive/files/", state_pfx].into_iter().filter(|p| !p.is_empty()) {
+        let mut rest = text;
+        while let Some(pos) = rest.find(pfx) {
+            let after = &rest[pos + pfx.len()..];
+            let seg: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+            let clean = seg.trim_end_matches('.');
+            if !clean.is_empty() && !clean.starts_with('.') { out.push(clean.into()); }
+            rest = &after[seg.len().max(1).min(after.len())..];
+        }
+    }
+}
+fn collect_project_artifact_refs(hive: &Hive, slug: &str) -> (HashSet<String>, HashMap<String, (i64, String)>) {
+    let (canon, title, path) = crate::hive::project_lead::project_aliases(hive, slug);
+    let mut keys: HashSet<String> = [slug, canon.as_str(), title.as_str()].into_iter().filter(|x| !x.trim().is_empty()).map(|x| x.trim().to_ascii_lowercase()).collect();
+    if let Some(b) = path.trim_end_matches('/').rsplit('/').next().filter(|x| !x.is_empty()) { keys.insert(b.to_ascii_lowercase()); }
+    let folded: HashSet<String> = keys.iter().map(|k| fold_slug(k)).filter(|k| k.len() >= 3).collect();
+    let tasks = hive.db.all("select id, coalesce(project,'') as project, coalesce(title,'') as title, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(progress,'') as progress, coalesce(follows_up_id,0) as follows_up_id, coalesce(thread_root_id,0) as thread_root_id, coalesce((select cast(json_extract(r.context,'$.parent_task_id') as integer) from requests r where r.id=tasks.request_id),0) as parent_task_id from tasks where status!='dropped' order by updated desc, id desc limit 1500", &[]);
+    let mut tids: HashSet<i64> = tasks.iter().filter_map(|t| { let p = s(&t["project"]).trim().to_ascii_lowercase(); let (pf, base) = (fold_slug(&p), p.trim_end_matches('/').rsplit('/').next().unwrap_or("")); (keys.contains(&p) || keys.contains(base) || (pf.len() >= 3 && folded.contains(&pf))).then(|| t["id"].as_i64().filter(|&n| n > 0)).flatten() }).collect();
+    for _ in 0..2 { let snap = tids.clone(); for t in &tasks { let (id, pid, fid, trid) = (t["id"].as_i64().unwrap_or(0), t["parent_task_id"].as_i64().unwrap_or(0), t["follows_up_id"].as_i64().unwrap_or(0), t["thread_root_id"].as_i64().unwrap_or(0)); if id > 0 && ((pid > 0 && snap.contains(&pid)) || (fid > 0 && snap.contains(&fid)) || (trid > 0 && snap.contains(&trid))) { tids.insert(id); } } }
+    let (state_pfx, mut refs, mut ref_meta) = (format!("{}/", hive.state.join("files").to_string_lossy().trim_end_matches('/')), HashSet::new(), HashMap::new());
+    let mut scan = |txt: &str, tid: i64, ttl: &str| { let mut f = Vec::new(); extract_hive_file_refs(txt, &state_pfx, &mut f); for x in f { let lk = x.to_ascii_lowercase(); refs.insert(lk.clone()); ref_meta.entry(lk).or_insert_with(|| (tid, ttl.to_string())); } };
+    for t in &tasks { let tid = t["id"].as_i64().unwrap_or(0); if tids.contains(&tid) { let ttl = s(&t["title"]); for k in ["outcome", "outcome_html", "progress", "title"] { scan(&s(&t[k]), tid, &ttl); } } }
+    if !tids.is_empty() { let ids = tids.iter().map(i64::to_string).collect::<Vec<_>>().join(","); for l in hive.db.all(&format!("select task_id, text from log where task_id in ({ids}) and who in ('agent','done','progress','files','tool-item','command') order by id desc limit 600"), &[]) { scan(&s(&l["text"]), l["task_id"].as_i64().unwrap_or(0), ""); } }
+    (refs, ref_meta)
+}
+pub(super) fn list_files_with_disk(hive: &Hive, project_filter: &str) -> Vec<Value> {
+    let (fdir, proj) = (hive.state.join("files"), project_filter.trim());
+    let (proj_refs, ref_meta) = if !proj.is_empty() { collect_project_artifact_refs(hive, proj) } else { (HashSet::new(), HashMap::new()) };
+    let (canon, title, _) = if !proj.is_empty() { crate::hive::project_lead::project_aliases(hive, proj) } else { (String::new(), String::new(), String::new()) };
+    let slug_stems: Vec<String> = [proj, canon.as_str(), title.as_str()].into_iter().map(fold_slug).filter(|k| k.len() >= 3).collect();
+    let match_file = |id: i64, name: &str, disk: &str| -> Option<(i64, String)> {
+        if proj.is_empty() { return Some((0, String::new())); }
+        for cand in [id.to_string(), name.to_string(), disk.to_string()] { let lk = cand.to_ascii_lowercase(); if !lk.is_empty() && lk != "0" && proj_refs.contains(&lk) { return Some(ref_meta.get(&lk).cloned().unwrap_or((0, String::new()))); } }
+        let nf = fold_slug(name); slug_stems.iter().any(|st| nf.starts_with(st) || nf.contains(st)).then(|| (0, String::new()))
+    };
+    let (mut tracked, mut rows) = (HashSet::new(), Vec::<(i64, i64, Value)>::new());
+    for r in hive.db.all("select id, name, node, at from files order by id desc limit 500", &[]) {
+        let (id, name, node, at) = (r["id"].as_i64().unwrap_or(0), s(&r["name"]), s(&r["node"]), r["at"].as_i64().unwrap_or(0));
+        if id <= 0 || name.is_empty() { continue; }
+        let disk = format!("{id}-{name}"); tracked.insert(disk.clone());
+        let Some((tid, ttl)) = match_file(id, &name, &disk) else { continue; };
+        let meta = std::fs::metadata(fdir.join(&disk)).ok();
+        let (size, modified, ext, url) = (meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).filter(|&m| m > 0).unwrap_or(at), file_ext(&name), format!("/api/files/{id}"));
+        rows.push((modified, id, json!({ "id": id, "name": name, "node": node, "at": at, "path": url, "url": url, "ext": ext, "kind": artifact_kind(&ext), "size": size, "modified": modified, "task_id": tid, "task_title": ttl, "source": "db" })));
+    }
+    for ent in std::fs::read_dir(&fdir).into_iter().flatten().flatten() {
+        if !ent.file_type().is_ok_and(|ft| ft.is_file()) { continue; }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.starts_with('.') || tracked.contains(&name) || super::file_preview::is_blocked_fs_path(&name) { continue; }
+        let Some((tid, ttl)) = match_file(0, &name, &name) else { continue; };
+        let meta = ent.metadata().ok();
+        let (size, modified, ext, url) = (meta.as_ref().map(|m| m.len()).unwrap_or(0), meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0), file_ext(&name), format!("/api/files/{name}"));
+        rows.push((modified, 0, json!({ "id": 0, "name": name, "node": "vm", "at": modified, "path": url, "url": url, "ext": ext, "kind": artifact_kind(&ext), "size": size, "modified": modified, "task_id": tid, "task_title": ttl, "source": "disk" })));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))); rows.truncate(500);
+    rows.into_iter().map(|(_, _, v)| v).collect()
+}
+fn resolve_project_root(hive: &Hive, slug: &str) -> (Option<PathBuf>, String) {
+    let (canon, title, stored) = crate::hive::project_lead::project_aliases(hive, slug);
+    for cand in [canon.as_str(), slug] { if let Ok(d) = hive.project_dir(cand) { if d.is_dir() { return (Some(d.clone()), d.to_string_lossy().into_owned()); } } }
+    if canon.eq_ignore_ascii_case("hive") || slug.eq_ignore_ascii_case("hive") { if let Some(r) = hive.repo.as_deref().filter(|r| r.is_dir()) { return (Some(r.to_path_buf()), r.to_string_lossy().into_owned()); } }
+    if !stored.is_empty() && Path::new(&stored).is_dir() { return (Some(PathBuf::from(&stored)), stored); }
+    for b in [canon.as_str(), title.as_str(), slug].into_iter().map(str::trim).filter(|b| !b.is_empty() && !b.contains('/')) { for d in [PathBuf::from(format!("/opt/{b}")), PathBuf::from(format!("/home/ubuntu/{b}"))] { if d.is_dir() { return (Some(d.clone()), d.to_string_lossy().into_owned()); } } }
+    (None, stored)
+}
+pub(super) fn handle_project_files(hive: &Hive, slug: &str) -> Res {
+    let artifacts = list_files_with_disk(hive, slug);
+    let (root_opt, base_dir) = resolve_project_root(hive, slug);
+    let Some(root) = root_opt else { return Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": [], "artifacts": artifacts })); };
+    let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let mut entries: Vec<(u8, usize, i64, String, Value)> = walk_project_files(&canon_root, 5, 900, 1500).into_iter().map(|(rel, abs, name, size, modified)| { let ext = file_ext(&name); (u8::from(!matches!(ext.as_str(), "md" | "markdown" | "mdx")), rel.matches('/').count(), modified, rel.clone(), json!({ "path": rel, "abs_path": abs, "name": name, "ext": ext, "size": size, "modified": modified })) }).collect();
+    let mut newest_idx: Vec<usize> = (0..entries.len()).collect(); newest_idx.sort_by(|&a, &b| entries[b].2.cmp(&entries[a].2));
+    let newest_keep: HashSet<String> = newest_idx.into_iter().take(60).map(|i| entries[i].3.clone()).collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
-    entries.truncate(MAX_PROJECT_FILES);
-    let files: Vec<Value> = entries.into_iter().map(|e| e.4).collect();
-    Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": files }))
+    let (mut files, mut seen) = (Vec::with_capacity(MAX_PROJECT_FILES), HashSet::new());
+    for e in entries.iter().take(MAX_PROJECT_FILES.saturating_sub(60)).chain(entries.iter().filter(|e| newest_keep.contains(&e.3))).chain(entries.iter()) {
+        if files.len() >= MAX_PROJECT_FILES { break; }
+        if seen.insert(e.3.clone()) { files.push(e.4.clone()); }
+    }
+    Res::json(&json!({ "ok": true, "slug": slug, "base_dir": base_dir, "files": files, "artifacts": artifacts }))
 }
 
 fn extract_urls(text: &str, out: &mut Vec<String>) {
@@ -338,34 +385,18 @@ pub(super) fn handle_browser_proxy(hive: &Hive, req: &Req) -> Res {
 }
 
 fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .current_dir(root)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("git spawn failed: {e}"))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = stdout_pipe { let _ = p.read_to_end(&mut v); } v });
-    let err_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = stderr_pipe { let _ = p.read_to_end(&mut v); } v });
-    let deadline = Instant::now() + timeout;
+    let mut child = Command::new("git").current_dir(root).args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("git spawn failed: {e}"))?;
+    let (so, se, dl) = (child.stdout.take(), child.stderr.take(), Instant::now() + timeout);
+    let out_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = so { let _ = p.read_to_end(&mut v); } v });
+    let err_t = std::thread::spawn(move || { let mut v = Vec::new(); if let Some(mut p) = se { let _ = p.read_to_end(&mut v); } v });
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                let stdout = out_t.join().unwrap_or_default();
-                let stderr = err_t.join().unwrap_or_default();
-                if !st.success() { return Err(String::from_utf8_lossy(&stderr).trim().to_string()); }
-                return Ok(String::from_utf8_lossy(&stdout).into_owned());
+                let (stdout, stderr) = (out_t.join().unwrap_or_default(), err_t.join().unwrap_or_default());
+                return if st.success() { Ok(String::from_utf8_lossy(&stdout).into_owned()) } else { Err(String::from_utf8_lossy(&stderr).trim().to_string()) };
             }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("git command timed out.".into());
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
+            Ok(None) if Instant::now() >= dl => { let _ = child.kill(); let _ = child.wait(); return Err("git command timed out.".into()); }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(e) => return Err(format!("git wait failed: {e}")),
         }
     }
@@ -373,118 +404,61 @@ fn run_git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result
 
 fn validate_safe_rel_path(raw: &str) -> Result<String, (u16, &'static str)> {
     let rel = raw.trim().replace('\\', "/");
-    if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') {
-        return Err((400, "Invalid relative file path."));
-    }
     let b = rel.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+    if rel.is_empty() || rel.contains('\0') || rel.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
         return Err((400, "Invalid relative file path."));
     }
     let mut parts = Vec::new();
     for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => return Err((403, "Path traversal outside project root is blocked.")),
-            other => parts.push(other),
-        }
+        match seg { "" | "." => {} ".." => return Err((403, "Path traversal outside project root is blocked.")), other => parts.push(other) }
     }
-    if parts.is_empty() {
-        return Err((400, "Invalid relative file path."));
-    }
+    if parts.is_empty() { return Err((400, "Invalid relative file path.")); }
     let norm = parts.join("/");
-    if super::file_preview::is_blocked_fs_path(&norm) {
-        return Err((403, "Access to this sensitive or restricted path is blocked."));
-    }
+    if super::file_preview::is_blocked_fs_path(&norm) { return Err((403, "Access to this sensitive or restricted path is blocked.")); }
     Ok(norm)
 }
 
 fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = Vec::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 1;
-                match bytes[i] {
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b'0'..=b'7' if i + 2 < bytes.len() => {
-                        if let Ok(oct) = std::str::from_utf8(&bytes[i..i + 3]) {
-                            if let Ok(val) = u8::from_str_radix(oct, 8) {
-                                out.push(val);
-                                i += 2;
-                            } else {
-                                out.push(bytes[i]);
-                            }
-                        } else {
-                            out.push(bytes[i]);
-                        }
-                    }
-                    other => out.push(other),
-                }
-            } else {
-                out.push(bytes[i]);
-            }
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return trimmed.to_string(); };
+    let (bytes, mut out, mut i) = (inner.as_bytes(), Vec::with_capacity(inner.len()), 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    } else {
-        trimmed.to_string()
+            match bytes[i] {
+                b'n' => out.push(b'\n'), b'r' => out.push(b'\r'), b't' => out.push(b'\t'), b'\\' => out.push(b'\\'), b'"' => out.push(b'"'),
+                b'0'..=b'7' if i + 2 < bytes.len() => if let Some(val) = std::str::from_utf8(&bytes[i..i + 3]).ok().and_then(|o| u8::from_str_radix(o, 8).ok()) { out.push(val); i += 2; } else { out.push(bytes[i]); },
+                other => out.push(other),
+            }
+        } else { out.push(bytes[i]); }
+        i += 1;
     }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_numstat(output: &str, out: &mut HashMap<String, (u64, u64)>) {
     for line in output.lines() {
         let mut cols = line.splitn(3, '\t');
         let (Some(a), Some(r), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
-        let added = a.parse::<u64>().unwrap_or(0);
-        let removed = r.parse::<u64>().unwrap_or(0);
-        let key = unquote_git_path(path);
-        let entry = out.entry(key).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(added);
-        entry.1 = entry.1.saturating_add(removed);
+        let e = out.entry(unquote_git_path(path)).or_insert((0, 0));
+        e.0 = e.0.saturating_add(a.parse().unwrap_or(0)); e.1 = e.1.saturating_add(r.parse().unwrap_or(0));
     }
 }
-
 fn truncate_diff_utf8(mut diff: String) -> String {
-    if diff.len() <= MAX_DIFF_BYTES {
-        return diff;
-    }
-    let mut end = MAX_DIFF_BYTES;
-    while end > 0 && !diff.is_char_boundary(end) {
-        end -= 1;
-    }
-    diff.truncate(end);
-    diff.push_str("\n... (diff truncated at 120 KB)");
-    diff
+    if diff.len() <= MAX_DIFF_BYTES { return diff; }
+    let mut end = MAX_DIFF_BYTES; while end > 0 && !diff.is_char_boundary(end) { end -= 1; }
+    diff.truncate(end); diff.push_str("\n... (diff truncated at 120 KB)"); diff
 }
-
 fn synthesize_untracked_diff(root: &Path, canon_root: &Path, rel: &str) -> Result<String, (u16, &'static str)> {
-    let full = root.join(rel);
-    let canon = std::fs::canonicalize(&full).map_err(|_| (404, "File not found."))?;
-    if !canon.starts_with(canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) {
-        return Err((403, "Access to this sensitive or restricted path is blocked."));
-    }
+    let canon = std::fs::canonicalize(root.join(rel)).map_err(|_| (404, "File not found."))?;
+    if !canon.starts_with(canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { return Err((403, "Access to this sensitive or restricted path is blocked.")); }
     let mut f = std::fs::File::open(&canon).map_err(|_| (404, "File not found."))?;
     let mut buf = vec![0u8; MAX_DIFF_BYTES.min(64 * 1024)];
-    let n = f.read(&mut buf).map_err(|_| (404, "Could not read file."))?;
-    buf.truncate(n);
-    if buf.contains(&0) {
-        return Ok(format!("Binary file {rel} (new untracked file)\n"));
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().collect();
+    let n = f.read(&mut buf).map_err(|_| (404, "Could not read file."))?; buf.truncate(n);
+    if buf.contains(&0) { return Ok(format!("Binary file {rel} (new untracked file)\n")); }
+    let text = String::from_utf8_lossy(&buf); let lines: Vec<&str> = text.lines().collect();
     let mut out = format!("--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n", lines.len());
-    for line in lines {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
+    for line in lines { out.push('+'); out.push_str(line); out.push('\n'); }
     Ok(truncate_diff_utf8(out))
 }
 
@@ -496,114 +470,44 @@ pub(super) fn handle_project_changes(hive: &Hive, slug: &str, req: &Req) -> Res 
     };
     let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     if !root.join(".git").exists() {
-        let mut queue = VecDeque::from([(root.clone(), 0usize)]);
-        let mut recent: Vec<(i64, String, u64)> = Vec::new();
-        let mut dirs_visited = 0usize;
-        while let Some((dir, depth)) = queue.pop_front() {
-            if dirs_visited >= 600 || recent.len() >= 1000 { break; }
-            dirs_visited += 1;
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue; };
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(ft) = entry.file_type() else { continue; };
-                let path = entry.path();
-                if ft.is_dir() {
-                    if depth < 3 && !SKIP_DIRS.contains(&name.as_str()) { queue.push_back((path, depth + 1)); }
-                    continue;
-                }
-                if !ft.is_file() { continue; }
-                let Ok(canon) = std::fs::canonicalize(&path) else { continue; };
-                if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { continue; }
-                let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                let meta = std::fs::metadata(&canon).ok();
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let modified_ms = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-                recent.push((modified_ms, rel, size));
-            }
-        }
+        let mut recent: Vec<(i64, String, u64)> = walk_project_files(&canon_root, 3, 600, 1000).into_iter().map(|(rel, _, _, size, modified)| (modified, rel, size)).collect();
         recent.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         recent.truncate(MAX_RECENT_FILES);
-        let files: Vec<Value> = recent.into_iter().map(|(modified_ms, path, size)| {
-            json!({ "path": path, "modified_ms": modified_ms, "size": size })
-        }).collect();
+        let files: Vec<Value> = recent.into_iter().map(|(modified_ms, path, size)| json!({ "path": path, "modified_ms": modified_ms, "size": size })).collect();
         return Res::json(&json!({ "ok": true, "slug": slug, "is_git": false, "branch": "", "files": files }));
     }
 
     let timeout = Duration::from_secs(5);
-    let branch = run_git_with_timeout(&root, &["rev-parse", "--abbrev-ref", "HEAD"], timeout)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    let branch = run_git_with_timeout(&root, &["rev-parse", "--abbrev-ref", "HEAD"], timeout).map(|s| s.trim().to_string()).unwrap_or_default();
     let status_out = run_git_with_timeout(&root, &["status", "--porcelain=v1", "-uall"], timeout).unwrap_or_default();
     let mut numstat: HashMap<String, (u64, u64)> = HashMap::new();
     let has_head = match run_git_with_timeout(&root, &["diff", "--numstat", "HEAD"], timeout) {
         Ok(out) => { parse_numstat(&out, &mut numstat); true }
-        Err(_) => {
-            if let Ok(staged) = run_git_with_timeout(&root, &["diff", "--cached", "--numstat"], timeout) {
-                parse_numstat(&staged, &mut numstat);
-            }
-            if let Ok(unstaged) = run_git_with_timeout(&root, &["diff", "--numstat"], timeout) {
-                parse_numstat(&unstaged, &mut numstat);
-            }
-            false
-        }
+        Err(_) => { for a in [&["diff", "--cached", "--numstat"][..], &["diff", "--numstat"][..]] { if let Ok(o) = run_git_with_timeout(&root, a, timeout) { parse_numstat(&o, &mut numstat); } } false }
     };
-
-    let mut files = Vec::new();
-    let mut untracked_set = HashSet::new();
-    for line in status_out.lines() {
-        if line.len() < 4 { continue; }
-        let xy = &line[..2];
-        let raw_path = &line[3..];
-        let rel = if let Some((_, new_p)) = raw_path.split_once(" -> ") {
-            unquote_git_path(new_p)
-        } else {
-            unquote_git_path(raw_path)
-        };
+    let (mut files, mut untracked_set) = (Vec::new(), HashSet::new());
+    for line in status_out.lines().filter(|l| l.len() >= 4) {
+        let (xy, raw_path) = (&line[..2], &line[3..]);
+        let rel = unquote_git_path(raw_path.split_once(" -> ").map_or(raw_path, |(_, n)| n));
         if super::file_preview::is_blocked_fs_path(&rel) { continue; }
         let untracked = xy == "??";
         if untracked { untracked_set.insert(rel.clone()); }
-        let status = match xy {
-            "??" => "untracked",
-            s if s.contains('U') || s == "AA" || s == "DD" => "conflicted",
-            s if s.contains('D') => "deleted",
-            s if s.contains('R') => "renamed",
-            s if s.contains('A') => "added",
-            _ => "modified",
-        };
+        let status = match xy { "??" => "untracked", s if s.contains('U') || s == "AA" || s == "DD" => "conflicted", s if s.contains('D') => "deleted", s if s.contains('R') => "renamed", s if s.contains('A') => "added", _ => "modified" };
         let (added, removed) = numstat.get(&rel).copied().unwrap_or((0, 0));
         files.push(json!({ "path": rel, "status": status, "added": added, "removed": removed, "untracked": untracked }));
     }
-
     let req_file = req.q("file").trim();
-    if req_file.is_empty() {
-        return Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files }));
-    }
-    let rel = match validate_safe_rel_path(req_file) {
-        Ok(r) => r,
-        Err((code, msg)) => return Res::err(code, msg),
-    };
-    let full_cand = root.join(&rel);
-    if full_cand.exists() {
-        if let Ok(canon) = std::fs::canonicalize(&full_cand) {
-            if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) {
-                return Res::err(403, "Access to this sensitive or restricted path is blocked.");
-            }
-        }
-    }
+    if req_file.is_empty() { return Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files })); }
+    let rel = match validate_safe_rel_path(req_file) { Ok(r) => r, Err((code, msg)) => return Res::err(code, msg) };
+    if let Ok(canon) = std::fs::canonicalize(root.join(&rel)) { if !canon.starts_with(&canon_root) || super::file_preview::is_blocked_fs_path(&canon.to_string_lossy()) { return Res::err(403, "Access to this sensitive or restricted path is blocked."); } }
     let diff = if untracked_set.contains(&rel) {
-        match synthesize_untracked_diff(&root, &canon_root, &rel) {
-            Ok(d) => d,
-            Err((code, msg)) => return Res::err(code, msg),
-        }
+        match synthesize_untracked_diff(&root, &canon_root, &rel) { Ok(d) => d, Err((code, msg)) => return Res::err(code, msg) }
     } else if has_head {
         truncate_diff_utf8(run_git_with_timeout(&root, &["diff", "HEAD", "--", &rel], timeout).unwrap_or_default())
     } else {
         let mut combined = run_git_with_timeout(&root, &["diff", "--cached", "--", &rel], timeout).unwrap_or_default();
         let unstaged = run_git_with_timeout(&root, &["diff", "--", &rel], timeout).unwrap_or_default();
-        if !unstaged.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') { combined.push('\n'); }
-            combined.push_str(&unstaged);
-        }
+        if !unstaged.is_empty() { if !combined.is_empty() && !combined.ends_with('\n') { combined.push('\n'); } combined.push_str(&unstaged); }
         truncate_diff_utf8(combined)
     };
     Res::json(&json!({ "ok": true, "slug": slug, "is_git": true, "branch": branch, "files": files, "diff": diff }))
@@ -748,6 +652,51 @@ mod tests {
         // `machine_browser_available` is removed from project links JSON
         let links: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/repo/links", &[], &auth, Value::Null)).body).unwrap();
         assert!(links.get("machine_browser_available").is_none());
+
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn project_files_and_api_files_reconcile_direct_disk_artifacts_and_block_pyramid_paths() {
+        let (hive, state) = mk_hive("disk-artifacts");
+        let auth = format!("Bearer {}", new_token(&hive, "test"));
+        let pdir = state.join("work").join("sample-proj");
+        std::fs::create_dir_all(pdir.join("var/lib/hive/files")).unwrap();
+        std::fs::create_dir_all(pdir.join("src/nested/deep")).unwrap();
+        std::fs::write(pdir.join("README.md"), "# SampleProj").unwrap();
+        std::fs::write(pdir.join("src/nested/deep/app.ts"), "export const x = 1;").unwrap();
+        std::fs::write(pdir.join("var/lib/hive/files/fake-pyramid.mp4"), "nope").unwrap();
+
+        let fdir = state.join("files");
+        std::fs::create_dir_all(&fdir).unwrap();
+        let old_fid = hive.db.run("insert into files(at,name,node) values(1000,'sample-proj-demo.mp4','vm')", &[]);
+        std::fs::write(fdir.join(format!("{old_fid}-sample-proj-demo.mp4")), b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(fdir.join("sample-proj-demo-v3.7.mp4"), b"new-direct-video").unwrap();
+        std::fs::write(fdir.join("sub-render.png"), b"png-data").unwrap();
+        std::fs::write(fdir.join("other-project.mp4"), b"other").unwrap();
+
+        let root_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,at,updated) values(0,'sample-proj','Demo video','q','done','Old /api/files/1',1000,1000)", &[]);
+        let _fu_t = hive.db.run("insert into tasks(request_id,project,title,quote,status,follows_up_id,outcome,at,updated) values(0,'','Subagent render','q','done',?,'Saved /var/lib/hive/files/sub-render.png',2000,2000)", args!(root_t));
+
+        let pf: Value = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/projects/sample-proj/files", &[], &auth, Value::Null)).body).unwrap();
+        let repo_paths: Vec<String> = pf["files"].as_array().unwrap().iter().map(|f| s(&f["path"])).collect();
+        assert!(repo_paths.contains(&"README.md".to_string()) && repo_paths.contains(&"src/nested/deep/app.ts".to_string()));
+        assert!(!repo_paths.iter().any(|p| p.contains("var/lib/hive") || p.starts_with('/')), "pyramid leaked: {repo_paths:?}");
+
+        let arts = pf["artifacts"].as_array().unwrap();
+        assert!(arts.iter().any(|a| s(&a["name"]) == "sample-proj-demo-v3.7.mp4" && s(&a["url"]) == "/api/files/sample-proj-demo-v3.7.mp4" && s(&a["source"]) == "disk"));
+        assert!(arts.iter().any(|a| s(&a["name"]) == "sub-render.png" && s(&a["url"]) == "/api/files/sub-render.png"));
+        assert!(!arts.iter().any(|a| s(&a["name"]) == "other-project.mp4"));
+        assert!(arts.iter().all(|a| !s(&a["path"]).contains("/var/lib/hive/")));
+        let v37_pos = arts.iter().position(|a| s(&a["name"]) == "sample-proj-demo-v3.7.mp4").unwrap();
+        let old_pos = arts.iter().position(|a| s(&a["name"]) == "sample-proj-demo.mp4").unwrap();
+        assert!(v37_pos < old_pos, "newest direct disk video must sort ahead of older DB video: {arts:?}");
+
+        let all_files: Vec<Value> = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/files", &[], &auth, Value::Null)).body).unwrap();
+        assert!(all_files.iter().any(|f| s(&f["name"]) == "sample-proj-demo-v3.7.mp4" && s(&f["url"]) == "/api/files/sample-proj-demo-v3.7.mp4"));
+        let proj_files: Vec<Value> = serde_json::from_slice(&api_handle(&hive, req("GET", "/api/files", &[("project", "sample-proj")], &auth, Value::Null)).body).unwrap();
+        assert!(!proj_files.iter().any(|f| s(&f["name"]) == "other-project.mp4"));
 
         std::fs::remove_dir_all(state).ok();
     }

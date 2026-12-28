@@ -137,7 +137,8 @@ extension IdeStore {
                 threadChain: parseThread(r["thread_chain"] as? [[String: Any]] ?? []),
                 followUps: parseThread(r["follow_ups"] as? [[String: Any]] ?? []),
                 controls: controlRows, recalled: recalledRows,
-                steps: stepRows, outcomeHistory: TaskOutcomeRevision.parseList(r["outcome_history"])
+                steps: stepRows, outcomeHistory: TaskOutcomeRevision.parseList(r["outcome_history"]),
+                activeSubagent: (r["active_subagent"] as? [String: Any]).map(SubagentItem.init)
             )
         }
     }
@@ -192,7 +193,6 @@ extension IdeStore {
         }
     }
     func openHiveTarget(_ target: String, projectSlug: String? = nil, baseDir: String? = nil) {
-        if target == "hive://catchup-close" { refreshState(); return }
         if target == "hive://orchestrator" { openOrchestrator(); return }
         if target == "hive://apps" { show(.apps); return }
         if target == "hive://devices" || target == "hive://settings" || target.hasPrefix("hive://settings?") {
@@ -322,22 +322,6 @@ extension IdeStore {
         self.focusLogId = focusLogId
         openSession(id, preferActivity: focusLogId > 0)
     }
-    var catchupQueue: [TaskItem] {
-        let user = sessions.filter { !$0.focus.isBackgroundService && !$0.focus.isSubagentTask }
-        return user.compactMap { sess -> TaskItem? in
-            let t = sess.focus
-            let maxChecked = sess.tasks.map(\.checkedAt).max() ?? t.checkedAt
-            let unread = sess.tasks.map(\.unreadUpdates).reduce(0, +)
-            if t.status == "done" { return isDoneReviewed(t) ? nil : t }
-            if t.status == "needs" { return (maxChecked == 0 || unread > 0 || t.updated > maxChecked) ? t : nil }
-            if IdeStore.active.contains(t.status) { return (maxChecked == 0 || unread > 0) ? t : nil }
-            return nil
-        }.sorted { a, b in
-            let pa = a.status == "needs" ? 0 : (a.status == "done" ? 2 : 1)
-            let pb = b.status == "needs" ? 0 : (b.status == "done" ? 2 : 1)
-            return pa != pb ? pa < pb : a.updated > b.updated
-        }
-    }
     private func openSession(_ id: Int?, project: String = "", path: String = "", direct fresh: Bool = false, preferActivity: Bool = false) {
         let prevDraftKey = sessionDraftKey
         page = .chat; selectedChat = id; viewingOrchestrator = false
@@ -398,11 +382,11 @@ extension IdeStore {
         openSession(nil, project: slug, path: url.path)
     }
 
-    func runTerminalCommand() {
+    func runTerminalCommand(cwd cwdOverride: String? = nil) {
         let cmd = termInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !cmd.isEmpty else { return }
         termInput = ""; if cmd == "clear" { termLog = ""; return }
         termLog += "$ \(cmd)\n"
-        let cwd = activeCwd, pe = loginPath, me = self
+        let cwd = (cwdOverride?.isEmpty == false ? cwdOverride! : activeCwd), pe = loginPath, me = self
         Task.detached {
             let (_, out) = Self.runSync("/bin/sh", ["-c", cmd], cwd: cwd, pathEnv: pe)
             await MainActor.run { me.termLog += out + (out.hasSuffix("\n") ? "" : "\n") }
@@ -563,9 +547,10 @@ extension IdeStore {
         return sb
     }
     func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false, deduplicatedByUI: Bool = false) async -> Bool {
+        lastApiFailureWasTransient = false
         let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, cwd = activeCwd, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || (tid == nil && (direct || !folder.isEmpty))
         let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
-        let clientMsgId = UUID().uuidString
+        let clientMsgId = DurableOutboxStore.shared.activeClientMsgId(forDraftKey: draftKey) ?? UUID().uuidString
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         var previewParts = trimmed.isEmpty ? [] : [trimmed]
         if let option { previewParts.insert(option.label, at: 0) }
@@ -593,9 +578,7 @@ extension IdeStore {
                 applyLog(target: uiChat ?? tid, folder: folder)
             }
         }
-        let previous = sendQueue
-        let task = Task<Bool, Never> {
-            await previous?.value
+        return await DurableOutboxStore.shared.queues.enqueue(scope: draftKey) { [self] in
             var parts = [trimmed]
             for url in files {
                 guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
@@ -605,7 +588,7 @@ extension IdeStore {
                     return data.base64EncodedString()
                 }).value,
                       let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 120) as? [String: Any],
+                      let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 60, idempotent: true) as? [String: Any],
                       let path = result["path"] as? String else {
                     pendingMessages.removeAll { $0.id == pid }
                     if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
@@ -665,9 +648,9 @@ extension IdeStore {
                 if waitGuardGen != 0 { rollbackOptimisticWaiting(gen: waitGuardGen) }
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
-                if statusNote.isEmpty { flash("Can’t reach Hive; your draft is saved") }
+                if statusNote.isEmpty && !lastApiFailureWasTransient { flash("Can’t reach Hive; your draft is saved") }
             } else if fresh {
-                clearDraftNow(draftKey)
+                if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
                 pendingMessages.removeAll { $0.id == pid }
                 let createdId = (ok as? [String: Any])?["id"] as? Int ?? ((ok as? [String: Any])?["id"] as? NSNumber)?.intValue
                 if let id = createdId, id > 0, (forceNewSession || (selectedChat == nil && chatFolder == folder)) {
@@ -675,20 +658,18 @@ extension IdeStore {
                     if forceNewSession { activeOutcomeTaskId = nil; sessionTab = .tasks }
                 }
             } else if wasQueued {
-                clearDraftNow(draftKey)
+                if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
             } else {
-                clearDraftNow(draftKey)
+                if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
                     pendingMessages[idx].sent = true; pendingMessages[idx].sentAt = Date()
                 }
             }
             RecentSendDedup.finish(sendFingerprint, ok: ok != nil)
             refreshState(); refreshChat(forceFollowUp: true); return ok != nil
-        }
-        sendQueue = Task { _ = await task.value }
-        return await task.value
+        }.value
     }
 
     nonisolated static func localCliArgs(prov: String, text: String, cwd: String, mode: String, effort: String, sid: String?, model: String = "") -> [String] {
@@ -1124,18 +1105,6 @@ extension IdeStore {
                 return ""
             }()
             applyTaskSetting(key: key, value: val, extraJson: extraStr, taskId: task)
-            return
-        }
-        if task == -2 {
-            let tid = (body["task_id"] as? NSNumber)?.intValue ?? selectedChat ?? 0
-            guard tid > 0, type == "action" else { return }
-            Task {
-                if let r = await api("POST", "/api/tasks/\(tid)/catchup/action", body: body, timeout: 30) as? [String: Any] {
-                    if r["close"] as? Bool == true { show(.agents) }
-                    else if let nid = (r["next_task_id"] as? NSNumber)?.intValue, nid > 0, nid != tid { open(task: nid) }
-                }
-                refreshState()
-            }
             return
         }
         if task == -1 {

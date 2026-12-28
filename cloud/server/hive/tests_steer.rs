@@ -399,10 +399,10 @@ fn end_turn_anchor_protection_and_reopen_to_waiting_on_survives_reconcile() {
     let (hive, ts) = (make_test_hive(), now());
     let mk_a = |k: &str, r: &str, nm: &str, st: &str| hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,?,?,?,?,?,?)", args!(k, r, nm, st, ts, ts));
     let mk_t = |rid: i64, p: &str, ti: &str, q: &str, st: &str, a: i64, m: &str, tr: i64, out: &str, comp: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,completed_at,at,updated) values(?,?,?,?,'[\"vm\"]','normal',?,?,?,?,?,?,?,?)", args!(rid, p, ti, q, st, a, m, tr, out, comp, ts - 10_000, ts - 10_000));
-    let (aid, interim) = (mk_a("antigravity", "worker", "Bopomo Lead", "working"), "Track A Studio TTS 714-utterance corpus verified; background timer waiting for Colab GPU.");
-    let train_tid = mk_t(0, "bopomo", "Build & train Track A studio TTS", "Train Track A", "working", aid, "checklist", 1, interim, 0);
+    let (aid, interim) = (mk_a("antigravity", "worker", "Studio Lead", "working"), "Track A Studio TTS 714-utterance corpus verified; background timer waiting for GPU.");
+    let train_tid = mk_t(0, "tts-lab", "Build & train Track A studio TTS", "Train Track A", "working", aid, "checklist", 1, interim, 0);
     hive.db.run("update agents set task_id=? where id=?", args!(train_tid, aid)); hive.with_evidence_mut(aid, |ev| ev.turn_started_at = ts - 1_000);
-    let q_tid = mk_t(0, "bopomo", "Explain how to type phrase", "how do i say it?", "done", aid, "checklist", 1, "Full phonetic answer.", ts);
+    let q_tid = mk_t(0, "tts-lab", "Explain how to type phrase", "how do i say it?", "done", aid, "checklist", 1, "Full phonetic answer.", ts);
     hive.db.run("update tasks set updated=? where id=?", args!(ts, q_tid));
     hive.last.lock().unwrap().insert(aid, json!({"done": true, "reply": "", "outcome": "Answered question; Track A training still running.", "_from_mcp_end_turn": true}).to_string());
     hive.after_turn(aid, train_tid, "completed", None);
@@ -483,4 +483,27 @@ fn backlog_prevention_unmet_deps_same_project_auth_lead_priority_and_thread_safe
     assert!(s(&ag["status"]) == "working" && s(&ag["thread"]) == "thr-keep-99" && hive.db.get("select 1 from log where agent_id=? and task_id=? and who='hive-dependency'", args!(lead_a, open_ck)).is_some());
     hive.db.run("update agents set status='idle' where id=?", args!(lead_a)); hive.start_agent(open_ck);
     assert_eq!(s(&hive.db.get("select thread from agents where id=?", args!(lead_a)).unwrap()["thread"]), "thr-keep-99");
+}
+
+#[test]
+fn completed_tasks_are_never_resurrected_by_handoffs_or_implicit_anchor_pause() {
+    let (hive, ts) = (make_test_hive(), now());
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Lead','idle',?,?)", args!(ts, ts));
+    let done_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Shipped feature','q','[\"vm\"]','normal','done',?,'direct','Feature verified and merged',?,?,?)", args!(aid, ts - 10_000, ts - 20_000, ts - 10_000));
+    hive.db.run("update agents set task_id=? where id=?", args!(done_tid, aid));
+
+    // 1. Subagent handoff / hive-dependency on a completed task wakes lead without resurrecting the done task.
+    hive.message_task(done_tid, 0, "Subagent #99 finished its cleanup", "handoff").unwrap();
+    let after_hf = hive.db.get("select status, completed_at from tasks where id=?", args!(done_tid)).unwrap();
+    assert_eq!((s(&after_hf["status"]).as_str(), after_hf["completed_at"].as_i64()), ("done", Some(ts - 10_000)));
+
+    // 2. Agentless completed task ignores non-owner status flip.
+    let agentless_done = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(0,'hive','Done standalone','q','[]','normal','done',NULL,'direct','Completed',?,?,?)", args!(ts - 5_000, ts - 6_000, ts - 5_000));
+    hive.message_task(agentless_done, 0, "Background note", "hive").unwrap();
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(agentless_done)).unwrap()["status"]), "done");
+
+    // 3. Implicit session-anchor end_turn(done=false) never flips an already-done anchor task to needs/waiting_on or wipes completed_at.
+    assert!(hive.finish(aid, done_tid, &json!({"done": false, "why": "Waiting on next owner prompt", "need": "Tell me what to work on next", "reply": "All set."})));
+    let after_fin = hive.db.get("select status, completed_at, outcome from tasks where id=?", args!(done_tid)).unwrap();
+    assert_eq!((s(&after_fin["status"]).as_str(), after_fin["completed_at"].as_i64(), s(&after_fin["outcome"]).as_str()), ("done", Some(ts - 10_000), "Feature verified and merged"));
 }

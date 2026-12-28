@@ -235,7 +235,7 @@ impl Hive {
             Err(e) => { rec("failed", &e); (false, e, vec![]) }
         }
     }
-    pub(crate) fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
+    pub fn run_tool(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64) -> (bool, String, Vec<String>) {
         self.run_tool_opts(name, a, agent, task, true)
     }
     fn run_tool_opts(self: &Arc<Self>, name: &str, a: &Value, agent: i64, task: i64, check_node: bool) -> (bool, String, Vec<String>) {
@@ -700,20 +700,14 @@ impl Hive {
                         super::scheduler::MAX_SESSION_SUBAGENTS
                     ));
                 }
-                let target_tasks = Self::parse_depends_on(&a["target_tasks"]);
-                if !target_tasks.is_empty() {
+                let target_tasks = { let t = Self::parse_depends_on(&a["target_tasks"]); if !t.is_empty() { t } else { Self::parse_depends_on(&a["target_task_id"]) } };
+                if target_tasks.len() > 1 { return Err(format!("Each subagent binds 1:1 to a single target task (got {} IDs: {:?}). Spawn parallel subagents (one per task) with a single `target_tasks: [task_id]` each.", target_tasks.len(), target_tasks)); }
+                if let Some(&ttid) = target_tasks.first() {
                     let caller_req = self.db.get("select coalesce(request_id,0) as rid from tasks where id=?", args!(task)).and_then(|r| r["rid"].as_i64()).unwrap_or(0);
-                    for &ttid in &target_tasks {
-                        let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else {
-                            return Err(format!("target_tasks contains unknown task #{ttid}."));
-                        };
-                        let same_session = (agent > 0 && tr["aid"].as_i64().unwrap_or(0) == agent)
-                            || (caller_req > 0 && tr["rid"].as_i64().unwrap_or(0) == caller_req);
-                        let valid_mode = matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker");
-                        if !same_session || !valid_mode || s(&tr["status"]) == "dropped" {
-                            return Err(format!("target_tasks #{ttid} must be an active checklist task belonging to this session."));
-                        }
-                    }
+                    let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else { return Err(format!("target_tasks contains unknown task #{ttid}.")); };
+                    let same_session = (agent > 0 && tr["aid"].as_i64().unwrap_or(0) == agent) || (caller_req > 0 && tr["rid"].as_i64().unwrap_or(0) == caller_req);
+                    if !same_session || !matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker") || s(&tr["status"]) == "dropped" { return Err(format!("target_tasks #{ttid} must be an active checklist task belonging to this session.")); }
+                    if let Some(live) = self.live_subagent_for_target_task(ttid, 0, false) { return Err(format!("Target task #{ttid} already has a live running subagent (#{} \"{}\"). Wait for it, steer it via `handoff`, or drop it before spawning another.", live["id"], short(&s(&live["title"]), 60))); }
                 }
                 let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
                 let queue_for_balance = (active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS || bp_defer) && a["depends_on"].is_null();
@@ -724,9 +718,13 @@ impl Hive {
                 if a["auto_failover"].is_boolean() { req["auto_failover"] = a["auto_failover"].clone(); }
                 if !a["edit_on_device"].is_null() { req["edit_on_device"] = a["edit_on_device"].clone(); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
-                if !target_tasks.is_empty() { req["target_tasks"] = json!(target_tasks); }
+                if let Some(&ttid) = target_tasks.first() { req["target_tasks"] = json!(target_tasks); req["backing_task_id"] = json!(ttid); }
                 let started = self.start_direct_session(&req)?;
                 let st_str = s(&started["status"]);
+                if !target_tasks.is_empty() && !matches!(st_str.as_str(), "queued" | "waiting_on") {
+                    let sub_id = started["id"].as_i64().unwrap_or(0);
+                    if self.db.get("select status from tasks where id=?", args!(sub_id)).is_some_and(|r| matches!(s(&r["status"]).as_str(), "open" | "working")) { self.activate_assigned_target_tasks(sub_id, now()); self.bump(); }
+                }
                 let (new_active, new_queued) = if st_str == "queued" || st_str == "waiting_on" {
                     (active_kids, queued_kids + 1)
                 } else {
@@ -737,7 +735,7 @@ impl Hive {
                 } else {
                     format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
                 };
-                let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note});
+                let mut resp = json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "backing_task_id": target_tasks.first().copied().unwrap_or(0), "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note});
                 if !s(&started["execution_target"]).is_empty() { resp["execution_target"] = started["execution_target"].clone(); }
                 if started["auto_failover"].is_boolean() { resp["auto_failover"] = started["auto_failover"].clone(); }
                 if let Some(w) = dep_warning { resp["warning"] = json!(w); }
@@ -1085,7 +1083,10 @@ impl Hive {
             "end_tasks" => {
                 if agent <= 0 { return Err("end_tasks requires an active session.".into()); }
                 let mut items: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
-                if items.is_empty() { items.push(a.clone()); } else if a["bug_class"].is_object() && !items.iter().any(|it| it["bug_class"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["bug_class"] = a["bug_class"].clone(); } }
+                if items.is_empty() { items.push(a.clone()); } else {
+                    if a["bug_class"].is_object() && !items.iter().any(|it| it["bug_class"].is_object()) { if let Some(it) = items.iter_mut().find(|it| it["done"] == true) { it["bug_class"] = a["bug_class"].clone(); } }
+                    if !a["depends_on"].is_null() { for it in &mut items { if it["done"] != true && it["depends_on"].is_null() { it["depends_on"] = a["depends_on"].clone(); } } }
+                }
                 let ts = now();
                 let mut closed = Vec::new();
                 for item in items {

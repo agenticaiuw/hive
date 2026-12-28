@@ -30,7 +30,9 @@ pub(super) fn serve(req: &Req, method: &str, parts: &[&str]) -> Option<Res> {
         ["calm-rail-v5-model.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-model.js")),
         ["calm-rail-v5-right-panel.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-right-panel.js")),
         ["calm-rail-v5-tabs.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-tabs.js")),
+        ["calm-rail-v5-timeline.js"] => js(include_str!("../../../product-design/web/calm-rail-v5-timeline.js")),
         ["composer-inline.js"] => js(include_str!("../../../product-design/web/composer-inline.js")),
+        ["trace-craft.js"] => js(include_str!("../../../product-design/web/trace-craft.js")),
         ["calm-rail-v5.css"] => css(include_str!("../../../product-design/web/calm-rail-v5.css")),
         ["icon.png"] | ["favicon.ico"] => cached("image/png", ICON, "public, max-age=86400"),
         ["manifest.json"] => cached("application/manifest+json", MANIFEST.as_bytes(), "public, max-age=3600"),
@@ -47,7 +49,7 @@ mod tests {
         let web_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../product-design/web");
         let dummy = Req { method: "GET".into(), path: "/".into(), query: Default::default(), headers: Default::default(), body: vec![], peer: "127.0.0.1".into() };
         let mut required = std::collections::BTreeSet::new();
-        for name in ["index.html", "chat.js", "panels.js", "calm-rail-v5.js", "calm-rail-v5-model.js", "calm-rail-v5-right-panel.js", "calm-rail-v5-tabs.js", "composer-inline.js"] {
+        for name in ["index.html", "chat.js", "panels.js", "calm-rail-v5.js", "calm-rail-v5-model.js", "calm-rail-v5-right-panel.js", "calm-rail-v5-tabs.js", "calm-rail-v5-timeline.js", "composer-inline.js", "trace-craft.js"] {
             let src = std::fs::read_to_string(web_dir.join(name)).expect(name);
             for pat in ["'./", "\"./", "href=\""] {
                 let mut rest = src.as_str();

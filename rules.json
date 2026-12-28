@@ -219,6 +219,55 @@
       }
     },
     {
+      "id": "hive.subagent-in-progress-parity-no-inflation",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Never inflate In-progress checklist capacity with `1 + active_subagents` or `lead_agent_is_live`; working checklist count must strictly match active subagents 1:1.",
+      "when": {
+        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/server/**/*.rs"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_literals": ["lead_agent_is_live"],
+        "added_regexes": [
+          "1\\s*\\+\\s*(?:hive\\.|self\\.)?active_subagents",
+          "(?:hive\\.|self\\.)?active_subagents\\w*\\([^)]*\\)\\s*\\+\\s*1",
+          "lead_slots\\s*\\+\\s*(?:self|hive)\\.active_subagents"
+        ]
+      }
+    },
+    {
+      "id": "hive.subagent-stale-window-max-120s",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Subagent liveness/staleness windows in scheduler and state API must never exceed 120_000 ms (120s).",
+      "when": {
+        "events": ["pre_tool", "stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/server/hive/scheduler*.rs|cloud/server/api/state.rs"
+      },
+      "check": {
+        "kind": "diff_ban",
+        "added_regexes": [
+          "(?:has_active_task_subagent|subagent|STALE_MS)[\\s\\S]{0,120}(?:1_800_000|1800000|600_000|600000|300_000|300000|180_000|180000)"
+        ]
+      }
+    },
+    {
+      "id": "hive.subagent-parity-ci-guard",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Enforce strict 1:1 active subagents == In-progress tasks across core server code, vitals auto-repair, and invariant tests.",
+      "when": {
+        "events": ["pre_commit", "ci"],
+        "diff_glob": "cloud/server/**/*.rs|rules.json|.hive/verify-rules.mjs"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node .hive/verify-rules.mjs --check-subagent-parity"
+      }
+    },
+    {
       "id": "hive.bitter-lesson-general-mechanisms",
       "severity": "guide",
       "exempt_tag": false,

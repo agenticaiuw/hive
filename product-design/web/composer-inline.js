@@ -1,4 +1,5 @@
 // Reusable inline rich composer (contenteditable pill editor) shared across all v5 composers.
+import { matchMentionQuery } from './trace-craft.js';
 const CHIP_SEL = '[data-v5-chip-kind], .v5-inline-chip, .v5-comp-chips';
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE']);
 const ZW_RE = /\u200B/g;
@@ -79,7 +80,7 @@ function chipPill({ kind, key, cls, body, rmAttr, rmVal, rmExtra = '', rmLabel, 
   return `<span class="${cls} v5-inline-chip" contenteditable="false" data-v5-chip-kind="${kind}" data-v5-chip-key="${key}" ${idAttr}${titleAttr}>${body}<button type="button" class="att-x" ${rmAttr}="${rmVal}"${rmExtra} aria-label="${rmLabel}">×</button></span>`;
 }
 
-export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], target = 'session', cleanLabel = s => String(s || ''), esc }) {
+export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], mentions = [], target = 'session', cleanLabel = s => String(s || ''), esc }) {
   const tAttr = target !== 'session' ? ` data-v5-att-target="${esc(target)}"` : '';
   const out = [];
   for (const fu of fus || []) {
@@ -116,19 +117,24 @@ export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], tar
       rmAttr: 'data-v5-att-rm', rmVal: i, rmExtra: tAttr, rmLabel: isImg ? 'Remove image' : 'Remove file', esc,
     }) });
   });
+  for (const m of mentions || []) {
+    const html = buildMentionFileChipHtml(m, esc);
+    const p = typeof m === 'string' ? m.trim() : String(m?.path || m?.relPath || '').trim();
+    if (html && p) out.push({ kind: 'file', key: `file:${p}`, html });
+  }
   return out;
 }
 
 export function renderInlineComposerHtml({
   formId = '', formDataAttr = '', formClass = 'v5-sess-comp', formExtraAttrs = '',
   inputId = '', target = 'session', scopeKey = '', placeholder = '', sendLabel = 'Send message',
-  sendPrimary = true, sendIconHtml = '', showVoiceHint = false, draft = '', atts = [], fus = [], qs = [], els = [],
+  sendPrimary = true, sendIconHtml = '', showVoiceHint = false, draft = '', atts = [], fus = [], qs = [], els = [], mentions = [],
   choicesChip = null, cleanLabel, esc,
 }) {
-  const chipsHtml = buildComposerChips({ atts, fus, qs, els, target, cleanLabel, esc }).map(c => c.html).join(' ');
+  const chipsHtml = buildComposerChips({ atts, fus, qs, els, mentions, target, cleanLabel, esc }).map(c => c.html).join(' ');
   const draftHtml = draft ? esc(draft).replace(/\r\n|\r|\n/g, '<br>') : '';
   const inner = chipsHtml && draftHtml ? `${chipsHtml} ${draftHtml}` : (chipsHtml || draftHtml);
-  const empty = !String(draft || '').length && !atts.length && !fus.length && !qs.length && !els.length;
+  const empty = !String(draft || '').length && !atts.length && !fus.length && !qs.length && !els.length && !mentions.length;
   const fAttr = formId ? `id="${esc(formId)}"` : formDataAttr;
   const iAttr = inputId ? `id="${esc(inputId)}"` : '';
   const scAttr = scopeKey ? ` data-v5-scope="${esc(scopeKey)}"` : '';
@@ -245,7 +251,7 @@ function syncInlineEditorChips(curEd, nxtEd) {
   for (const ch of getInlineChipNodes(curEd)) {
     const key = chipKey(ch), match = key ? nxtByKey.get(key) : null;
     if (!match) {
-      if (key && restoredKeys?.has(key)) { kept.add(key); continue; }
+      if (key && (restoredKeys?.has(key) || getAttr(ch, 'v5ChipKind', 'data-v5-chip-kind') === 'file')) { kept.add(key); continue; }
       const nxt = ch.nextSibling; ch.remove?.(); if (nxt?.nodeType === 3 && nxt.nodeValue === ' ' && !nxt.nextSibling) nxt.remove?.(); continue;
     }
     restoredKeys?.delete(key);
@@ -288,6 +294,7 @@ function chipRemovalInfo(el) {
   const kind = getAttr(el, 'v5ChipKind', 'data-v5-chip-kind');
   if (kind === 'fu') return { kind, id: +getAttr(el, 'v5ChipId', 'data-v5-chip-id') || 0 };
   if (kind === 'att') return { kind, idx: +getAttr(el, 'v5ChipIdx', 'data-v5-chip-idx'), target: el.querySelector?.('[data-v5-att-rm]')?.dataset?.v5AttTarget || 'session' };
+  if (kind === 'file') return { kind, path: getAttr(el, 'v5FilePath', 'data-v5-file-path') || chipKey(el).slice(5) };
   if (kind === 'q' || kind === 'el') return { kind, idx: +getAttr(el, 'v5ChipIdx', 'data-v5-chip-idx') };
   return null;
 }
@@ -528,4 +535,62 @@ export function createWebDraftStore({ api, getById, getChat, onClearActive, onRe
     onRestoreActive?.(loadDraft(draftKey()));
   }).catch(() => {});
   return { draftKeyFor, draftKey, pruneStaleDraftAliases, loadDraft, clearDraftNow, saveDraft, syncRemote };
+}
+
+const mentionEsc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+export function buildMentionFileChipHtml(file, esc = mentionEsc) {
+  const f = typeof file === 'string' ? { path: file, relPath: file } : (file || {}), p = String(f.path || f.relPath || '').trim(); if (!p) return '';
+  const rel = String(f.relPath || p), lbl = String(f.label || f.name || rel.split(/[\\/]/).pop() || rel);
+  return chipPill({ kind: 'file', key: `file:${p}`, cls: 'v5-fu-chip v5-file-chip', idAttr: `data-v5-file-path="${esc(p)}"`, tip: rel, body: `<span class="v5-chip-lbl">@${esc(lbl)}</span>`, rmAttr: 'data-v5-file-rm', rmVal: esc(p), rmLabel: `Remove ${esc(lbl)}`, esc });
+}
+export const readInlineFileMentions = ed => getInlineChipNodes(ed).filter(ch => getAttr(ch, 'v5ChipKind', 'data-v5-chip-kind') === 'file').map(ch => getAttr(ch, 'v5FilePath', 'data-v5-file-path') || chipKey(ch).slice(5)).filter(Boolean);
+export function createMentionMenuController({ getFiles = () => [], allowFiles = false, commands, limit = 8, esc = mentionEsc, menuClass = 'v5-mention-menu', renderItemIcon = null, onPickFile, onPickCommand, onChange, bindDocument = true } = {}) {
+  let open = false, activeIndex = 0, match = null, editor = null, slice = null, menuEl = null;
+  const getState = () => ({ open, activeIndex, match, items: match?.items || [], editor }), detach = () => { menuEl?.remove?.(); menuEl = null; };
+  const renderMenuHtml = () => (!open || !match?.items?.length) ? '' : `<div class="${esc(menuClass)}" role="listbox" aria-label="${match.kind === 'file' ? 'Mention file' : 'Commands'}">${match.items.map((it, i) => `<button type="button" class="v5-mention-item${i === activeIndex ? ' on' : ''}" role="option" aria-selected="${i === activeIndex}" data-v5-mention-idx="${i}">${typeof renderItemIcon === 'function' && it.kind === 'file' ? renderItemIcon(it.relPath || it.path || it.label) : ''}<span class="v5-mention-lbl">${esc(it.label)}</span>${it.detail && it.detail !== it.label ? `<span class="v5-mention-sub">${esc(it.detail)}</span>` : ''}</button>`).join('')}</div>`;
+  const renderDom = () => {
+    const doc = editor?.ownerDocument || globalThis.document; if (!open || !match?.items?.length || !doc?.createElement) return detach();
+    if (!menuEl) { menuEl = doc.createElement('div'); menuEl.className = `${menuClass}-host`; menuEl.addEventListener?.('mousedown', e => { const b = e.target?.closest?.('[data-v5-mention-idx]'); if (b) { e.preventDefault?.(); pick(Number(b.dataset?.v5MentionIdx ?? b.getAttribute?.('data-v5-mention-idx') ?? 0)); } }); (editor?.closest?.('form') || doc.body)?.appendChild?.(menuEl); }
+    menuEl.innerHTML = renderMenuHtml();
+  };
+  const close = () => { const was = open; open = false; activeIndex = 0; match = null; slice = null; detach(); if (was) onChange?.(getState()); };
+  const readSlice = ed => {
+    if (!ed.isContentEditable && ed.getAttribute?.('contenteditable') !== 'true' && typeof ed.value === 'string') return { text: ed.value, cursorPos: Number.isInteger(ed.selectionStart) ? ed.selectionStart : ed.value.length, textNode: null };
+    const r = getCaretIn(ed);
+    if (r?.startContainer?.nodeType === 3) { const raw = String(r.startContainer.nodeValue || '').replace(ZW_RE, ''); return { text: raw, cursorPos: Math.min(r.startOffset, raw.length), textNode: r.startContainer }; }
+    const text = readInlineComposerText(ed); return { text, cursorPos: text.length, textNode: null };
+  };
+  const update = (ed, override = null) => {
+    editor = ed || editor; if (!editor) { close(); return null; }
+    slice = override && typeof override.text === 'string' ? { text: override.text, cursorPos: override.cursorPos ?? override.text.length, textNode: null } : readSlice(editor);
+    const next = matchMentionQuery(slice.text, slice.cursorPos, { files: typeof getFiles === 'function' ? getFiles(editor) : getFiles, allowFiles: typeof allowFiles === 'function' ? Boolean(allowFiles(editor)) : Boolean(allowFiles), commands, limit });
+    if (!next || !next.items.length) { close(); return null; }
+    open = true; match = next; activeIndex = Math.max(0, Math.min(activeIndex, next.items.length - 1)); renderDom(); onChange?.(getState()); return next;
+  };
+  const pick = (idx = activeIndex) => {
+    if (!open || !match?.items?.length || !editor) return null;
+    const item = match.items[Math.max(0, Math.min(Number(idx) || 0, match.items.length - 1))], ed = editor, doc = ed?.ownerDocument || globalThis.document; if (!item) return null;
+    if (!ed.isContentEditable && ed.getAttribute?.('contenteditable') !== 'true' && typeof ed.value === 'string') {
+      const rep = item.kind === 'file' ? `${item.insertText} ` : item.insertText; ed.value = ed.value.slice(0, match.start) + rep + ed.value.slice(match.end); ed.setSelectionRange?.(match.start + rep.length, match.start + rep.length);
+    } else {
+      let range = null; const tok = `${match.trigger}${match.query}`, node = slice?.textNode || (ed.childNodes?.length ? [...ed.childNodes].reverse().find(n => n.nodeType === 3 && String(n.nodeValue || '').slice(match.start, match.end) === tok) : null);
+      if (node && doc?.createRange) try { range = doc.createRange(); range.setStart(node, match.start); range.setEnd(node, match.end); } catch { range = null; }
+      if (!range && node) node.nodeValue = String(node.nodeValue || '').slice(0, match.start) + String(node.nodeValue || '').slice(match.end);
+      if (item.kind === 'file') { range?.deleteContents?.(); range?.collapse?.(true); insertChipIntoEditor(ed, buildMentionFileChipHtml(item, esc), range); }
+      else if (range?.deleteContents && doc?.createTextNode) { pushUndoSnapshot(ed, { force: true, op: 'mention' }); range.deleteContents(); const tn = doc.createTextNode(item.insertText); range.insertNode(tn); setRangeCollapsed(tn, tn.nodeValue.length); syncInlineEditorEmpty(ed); }
+      else insertPlainTextIntoEditor(ed, item.insertText);
+    }
+    if (typeof ed.dispatchEvent === 'function' && typeof Event === 'function') ed.dispatchEvent(new Event('input', { bubbles: true }));
+    close(); (item.kind === 'file' ? onPickFile : onPickCommand)?.(item, ed); return item;
+  };
+  const handleKeydown = e => {
+    if (!open || !match?.items?.length || e.isComposing || e.keyCode === 229) return false;
+    if (e.key === 'Escape') { e.preventDefault?.(); e.stopPropagation?.(); close(); return true; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault?.(); activeIndex = (activeIndex + (e.key === 'ArrowDown' ? 1 : -1) + match.items.length) % match.items.length; renderDom(); onChange?.(getState()); return true; }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault?.(); pick(activeIndex); return true; }
+    return false;
+  };
+  const handleOutsideClick = e => { if (!open) return false; const t = e?.target; if (t && (menuEl?.contains?.(t) || editor?.contains?.(t) || t === editor || t === menuEl)) return false; close(); return true; };
+  const doc = bindDocument ? globalThis.document : null; doc?.addEventListener?.('pointerdown', handleOutsideClick, true);
+  return { update, pick, close, handleKeydown, handleOutsideClick, isOpen: () => open, getState, renderMenuHtml, destroy: () => { close(); doc?.removeEventListener?.('pointerdown', handleOutsideClick, true); } };
 }

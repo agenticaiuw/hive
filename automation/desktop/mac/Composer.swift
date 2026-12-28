@@ -134,7 +134,7 @@ final class ChatTextView: NSTextView {
         return (id, ttl.isEmpty ? "Task" : ttl)
     }
     var submit: (String) -> Bool = { _ in false }, queueSubmit: ((String) -> Bool)? = nil, attach: (URL) -> Void = { _ in }, attachmentError: () -> Void = {}
-    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
+    var onEscape: (() -> Void)? = nil; var onKeyDown: ((NSEvent) -> Bool)? = nil; var onUserEdit: (() -> Void)? = nil; var onMarkedChange: ((Bool) -> Void)? = nil
     var onOpenTask: ((Int) -> Void)? = nil; var onBeforeSubmit: (() -> Void)? = nil; var onDidClearLiveText: (() -> Void)? = nil
     private var lastReportedVisualContent = false
     private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
@@ -441,7 +441,7 @@ final class ChatTextView: NSTextView {
         return chipAttributed(ElementAttachment(ref: ref), tip: tip.isEmpty ? ref.displayLabel : tip, base: base)
     }
     private static func imageAttributed(_ path: String, index: Int = 1, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineImageAttachment(path: path, index: index), tip: "Image \(index) — \((path as NSString).lastPathComponent) (Click to view)", base: base) }
-    private static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineFileAttachment(path: path, isFolder: isFolder), tip: path, base: base) }
+    static func fileAttributed(_ path: String, isFolder: Bool, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(InlineFileAttachment(path: path, isFolder: isFolder), tip: path, base: base) }
     private static func followUpAttributed(id: Int, title: String, base: [NSAttributedString.Key: Any]) -> NSAttributedString { chipAttributed(FollowUpAttachment(taskId: id, title: title), tip: "Follow up on “\(title)”", base: base) }
     private func attachmentAt(_ windowPoint: NSPoint) -> NSTextAttachment? {
         guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return nil }
@@ -623,6 +623,7 @@ final class ChatTextView: NSTextView {
     }
     override func keyDown(with event: NSEvent) {
         if handleUndoRedoKey(event) { return }
+        if !hasMarkedText(), onKeyDown?(event) == true { return }
         if event.keyCode == 53 && !hasMarkedText() {
             if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: event.timestamp) { return }
             if let onEscape { onEscape(); return }
@@ -643,7 +644,7 @@ struct ChatEditor: NSViewRepresentable {
     @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @Binding var pendingAttachments: [PendingAttachmentItem]
     var focusToken = 0, fontSize: CGFloat = 15, contextKey = ""
-    var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onBind: ((ChatTextView) -> Void)? = nil
+    var onEscape: (() -> Void)? = nil; var onKeyDown: ((NSEvent) -> Bool)? = nil; var onUserEdit: (() -> Void)? = nil; var onBind: ((ChatTextView) -> Void)? = nil
     var onMarkedChange: ((Bool) -> Void)? = nil; var queueSubmit: ((String) -> Bool)? = nil
     let submit: (String) -> Bool, attach: (URL) -> Void, attachmentError: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -659,7 +660,7 @@ struct ChatEditor: NSViewRepresentable {
         view.layoutManager?.allowsNonContiguousLayout = true
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         view.setAccessibilityLabel("Message"); view.delegate = context.coordinator; view.submit = submit; view.queueSubmit = queueSubmit; view.attach = attach; view.attachmentError = attachmentError
-        view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange
+        view.onEscape = onEscape; view.onKeyDown = onKeyDown; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange
         view.onBeforeSubmit = { [weak coord = context.coordinator] in coord?.flushPendingSync() }
         view.onDidClearLiveText = { [weak coord = context.coordinator] in coord?.markCleared() }
         context.coordinator.bind(view)
@@ -675,7 +676,7 @@ struct ChatEditor: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self; guard let view = scroll.documentView as? ChatTextView else { return }
-        view.baseFontSize = fontSize; view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
+        view.baseFontSize = fontSize; view.onEscape = onEscape; view.onKeyDown = onKeyDown; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
         if !contextKey.isEmpty, contextKey != context.coordinator.lastContextKey {
             context.coordinator.lastContextKey = contextKey; view.resetUndoHistory()
             context.coordinator.reconcileExternalText(text, into: view, contextSwitch: true)
@@ -903,7 +904,8 @@ struct Composer: View {
     @State private var localAttachSeq = 0
     @State private var editorRef = EditorRef()
     @State private var showModelPopover = false; @State private var showEffortPopover = false
-    @State private var sentPulse = false; @State private var imeMarked = false
+    @State private var sentPulse = false; @State private var imeMarked = false; @State private var dismissedMention = ""
+    @StateObject private var mentionController = ComposerMentionController()
     @FocusState private var focus: Bool
 
     private var home: Bool { s.selectedChat == nil && s.runTarget == "all" && !s.direct }
@@ -1055,15 +1057,12 @@ struct Composer: View {
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil || attachedClarifyChip != nil else { return false }
         if !queue, let cTask = clarifyTargetTask, attachedClarifyChip != nil {
             let noteText = composed.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !isTaskDraft {
-                s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
-            }
-            editorRef.view?.clearLiveText()
-            s.clearDraftNow(dk); imeMarked = false
-            sentPulse = true
+            let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: [], text: noteText, uploadFiles: [], taskId: cTask.id, projectSlug: cTask.project, persistOutbox: false)
+            editorRef.view?.clearLiveText(); imeMarked = false; sentPulse = true
             Task {
                 let ok = await s.submitAttachedClarify(for: cTask, note: noteText)
-                if !ok { sentPulse = false; s.restoreFailedDraft(raw, forKey: dk) }
+                s.finishOptimisticSend(clientMsgId: sendId, draftKey: dk, raw: raw, draftFiles: [], ok: ok)
+                if !ok { sentPulse = false }
                 else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
             }
             return true
@@ -1074,19 +1073,19 @@ struct Composer: View {
         guard RecentSendDedup.begin(sendSig, window: 2.0) else { return false }
         let prevAnswered = s.answeredClarifyKey, submittedKey = activeDec.map { Self.clarifyKey(for: $0) }
         if let submittedKey { s.answeredClarifyKey = submittedKey }
-        if !isTaskDraft {
-            s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
-        }
+        let outboxText = option.map { opt in sendText.isEmpty ? opt.label : "\(opt.label)\n\n\(sendText)" } ?? sendText
+        let outboxTaskId = targetTaskId ?? s.selectedChat
+        let sendId = s.beginOptimisticSend(draftKey: dk, raw: raw, draftFiles: batch, text: outboxText, uploadFiles: uploadFiles, taskId: outboxTaskId, projectSlug: s.task?.project ?? s.selectedProject, folder: s.chatFolder, forceNewSession: outboxTaskId == nil && (s.direct || !s.chatFolder.isEmpty), queue: queue)
         editorRef.view?.clearLiveText()
-        s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
+        s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
         sentPulse = !queue
         Task {
             let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk, deduplicatedByUI: true)
             RecentSendDedup.finish(sendSig, ok: ok)
+            s.finishOptimisticSend(clientMsgId: sendId, draftKey: dk, raw: raw, draftFiles: batch, ok: ok)
             if !ok {
                 sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }
-                s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk)
-                if target == s.selectedChat && s.selectedClarifyOption == nil { s.selectedClarifyOption = option }
+                if !s.lastApiFailureWasTransient && target == s.selectedChat && s.selectedClarifyOption == nil { s.selectedClarifyOption = option }
             } else if !queue { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
         }
         return true
@@ -1256,6 +1255,7 @@ struct Composer: View {
                     .padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0)
             }
             if !s.queuedMessages.isEmpty { queuedBanner.padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0) }
+            ComposerMentionPopover(s: s, text: currentText, editor: editorRef.view, docked: docked, controller: mentionController, dismissed: $dismissedMention)
             VStack(spacing: 4) {
                 if let chip = attachedClarifyChip, let cTask = clarifyTargetTask {
                     HStack(spacing: 8) {
@@ -1284,7 +1284,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onEscape: { ComposerMentionResolver.dismissIfActive(s: s, text: currentText, editor: editorRef.view, dismissed: &dismissedMention) }, onKeyDown: { mentionController.handleKeyDown($0) }, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)
@@ -1311,9 +1311,9 @@ struct Composer: View {
         }
         .frame(maxWidth: (fullWidth || docked) ? .infinity : 760).padding(.horizontal, docked ? 0 : (fullWidth ? 24 : 28)).padding(.top, docked ? 0 : 8).padding(.bottom, docked ? 0 : 16).frame(maxWidth: .infinity)
         .background(docked ? Ink.card : Color.clear)
-        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
-        .onChange(of: draftKey) { _, _ in imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
-        .onDisappear { if isTaskDraft, let live = editorRef.view?.encodedText { s.saveDraft(draftKey, live) } }
+        .onAppear { focus = true }.onChange(of: s.selectedChat) { _, _ in focus = true; s.selectedClarifyOption = nil; s.answeredClarifyKey = nil; expandDecisionOverCanvas = false; dismissedMention = ""; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
+        .onChange(of: draftKey) { _, _ in dismissedMention = ""; imeMarked = editorRef.view?.hasVisualText ?? !currentText.isEmpty }
+        .onDisappear { if isTaskDraft, let live = editorRef.view?.encodedText, (!live.isEmpty || !DurableOutboxStore.shared.hasInFlightDraft(forKey: draftKey)) { s.saveDraft(draftKey, live) } }
         .onChange(of: focusedTask?.id) { _, _ in s.selectedClarifyOption = nil; expandDecisionOverCanvas = false }
         .onChange(of: focusedTask?.status) { _, st in if st != "needs" { s.answeredClarifyKey = nil } }
         .onChange(of: focusedTask?.decisionPrompt) { _, _ in s.selectedClarifyOption = nil }

@@ -201,8 +201,7 @@ fn native_ask_owner_and_end_tasks_support_structured_fields_and_backwards_compat
     assert!(s(&ask_res).contains("Paused and presented options"));
     let root_cl = ops::open_clarify_for(&hive, root_tid);
     let root_out = crate::db::catchup_view::task_outcome_payload(&hive, root_tid).unwrap();
-    let root_snap = crate::db::catchup_view::catchup_snapshot(&hive, root_tid).unwrap();
-    assert_eq!((root_cl["fields"].as_array().map(Vec::len), s(&root_cl["fields"][1]["default"]), root_cl["options"].as_array().map(Vec::len), root_out["clarify"]["fields"].as_array().map(Vec::len), root_snap["waiting"]["fields"].as_array().map(Vec::len)), (Some(4), "12 months".into(), Some(1), Some(4), Some(4)));
+    assert_eq!((root_cl["fields"].as_array().map(Vec::len), s(&root_cl["fields"][1]["default"]), root_cl["options"].as_array().map(Vec::len), root_out["clarify"]["fields"].as_array().map(Vec::len)), (Some(4), "12 months".into(), Some(1), Some(4)));
 
     // 2. Native end_tasks(done=false, fields=...) on a checklist sibling isolates per-task clarify payloads
     let sub_tid = serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Confirm WASM scope", "quote": "confirm WASM scope", "estimated_mins": 5}), aid, root_tid).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap();
@@ -911,7 +910,7 @@ fn demote_stale_working_keeps_only_live_logging_and_subagent_backed_tasks_in_pro
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Running check right now')", args!(ts - 5_000, aid, t_live));
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old step 2m ago')", args!(ts - 2 * m, aid, t_stale2m));
     hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old step 3m ago')", args!(ts - 3 * m, aid, t_stale3m));
-    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 2 * m, aid, t_sub, json!({"id":"sub-1","status":"working","name":"Worker"}).to_string()));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 45_000, aid, t_sub, json!({"id":"sub-1","status":"working","name":"Worker"}).to_string()));
 
     hive.tick();
     assert_eq!(
@@ -1039,7 +1038,10 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     };
     assert_eq!(count_vis_working(), 1, "/api/state must cap working tasks to 1 when 0 subagents are working");
     hive.db.run("update tasks set status='working' where id=?", args!(sub_t));
-    assert_eq!(count_vis_working(), 2, "/api/state must allow 2 working tasks when lead + 1 subagent are working");
+    assert_eq!(count_vis_working(), 1, "/api/state must enforce strict 1:1 parity (1 working task for 1 active subagent, no +1 lead slot)");
+    let sub_req2 = hive.db.run("insert into requests(text,node,context,status,at) values('Sub2','vm',?,'direct',?)", args!(json!({"parent_task_id": cap_root}).to_string(), ts));
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub2','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req2, ts, ts));
+    assert_eq!(count_vis_working(), 2, "/api/state must allow 2 working tasks when 2 subagents are working");
 
     // 3. #4133, #4137, #4138 wired into end_tasks: straightforward Done passes; hollow diagnosis & hidden root cause in <details> fail; concrete root cause passes.
     let ck_simple = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Rename sidebar tab to Sessions','Rename sidebar tab to Sessions','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(cap_aid, ts, ts));

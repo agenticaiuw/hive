@@ -105,6 +105,8 @@ pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel)
     if snap["ci"]["status"].as_str() == Some("failure") { push_a(&mut a, &mut p, "ci_failure", "warn", "ci", "Latest CI run failed", "Inspect failing CI workflow."); }
     if snap["colab"]["low_cu"] == true { push_a(&mut a, &mut p, "colab_cu", "warn", "colab", "Colab compute units low", "Conserve GPU runtime and disconnect idle sessions."); }
     if snap["sleep_window"]["in_sleep_window"] == true { push_a(&mut a, &mut p, "sleep_window", "warn", "sleep_window", format!("Sleep window active ({})", snap["sleep_window"]["window"].as_str().unwrap_or("active")), "Defer non-urgent owner pings until sleep window ends."); }
+    let drift = snap["subagent_parity"]["drift_agents"].as_i64().unwrap_or(0);
+    if drift > 0 { push_a(&mut a, &mut p, "subagent_parity_drift", "warn", "parity", format!("Subagent parity drift: {drift} session(s) have {} excess In-progress checklist task(s)", snap["subagent_parity"]["excess_working"].as_i64().unwrap_or(drift)), "Reconcile statuses and demote unbacked working checklists."); }
     a.sort_by_key(|x| if x["severity"] == "crit" { 0u8 } else { 1u8 }); (a, p)
 }
 pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
@@ -200,8 +202,8 @@ fn probe_vm(hive: &Hive) -> Value {
     let l1 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok()).or_else(|| cmd_out("/usr/sbin/sysctl", &["-n", "vm.loadavg"], None, 2).and_then(|o| o.trim().trim_matches(|c| matches!(c, '{' | '}' | ' ')).split_whitespace().next()?.parse::<f64>().ok()));
     let mut jobs: Vec<(f64, Value)> = cmd_out("ps", &["-eo", "pid,pcpu,pmem,comm"], None, 2).unwrap_or_default().lines().skip(1).filter_map(|l| { let mut it = l.split_whitespace(); let (pid, pc, pm, cmd) = (it.next()?.parse::<u32>().ok()?, it.next()?.parse::<f64>().ok()?, it.next()?.parse::<f64>().ok()?, it.next()?.rsplit('/').next()?); (pc >= 5.0 || pm >= 3.0).then(|| (pc + pm, json!({"pid": pid, "cpu_pct": r1(pc), "mem_pct": r1(pm), "cmd": short(cmd, 48)}))) }).collect();
     jobs.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let agy = std::fs::read_dir(&hive.state).into_iter().flatten().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-"))).count();
-    json!({"disk": disk, "ram": ram, "cpu": match l1 { Some(v) => json!({"cores": cores, "load1": r2(v), "load_per_cpu": r2(v / cores as f64)}), None => json!({"cores": cores}) }, "heavy_jobs": jobs.into_iter().take(5).map(|(_, v)| v).collect::<Vec<_>>(), "agy_home_count": agy, "active_workers": aw})
+    let agy = std::fs::read_dir(&hive.state).into_iter().flatten().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-") && n != "agy-home-pool")).count();
+    json!({"disk": disk, "ram": ram, "cpu": match l1 { Some(v) => json!({"cores": cores, "load1": r2(v), "load_per_cpu": r2(v / cores as f64)}), None => json!({"cores": cores}) }, "heavy_jobs": jobs.into_iter().take(5).map(|(_, v)| v).collect::<Vec<_>>(), "agy_home_count": agy, "active_workers": aw, "warm_pool": hive.warm_pool.stats()})
 }
 fn node_vitals_entry(r: &Value, ts: i64) -> Option<Value> {
     let meta = serde_json::from_str::<Value>(&s(&r["meta"])).ok()?;
@@ -251,7 +253,13 @@ impl Hive {
         let crows = self.db.all("select id, title, status, data_json from objects where status not in ('deleted','archived') and (lower(kind) like '%colab%' or lower(scope) like '%colab%' or lower(title) like '%colab%') order by updated desc limit 4", &[]);
         let colab = if crows.is_empty() { json!({}) } else { let (mut low, mut items) = (false, Vec::new()); for r in crows { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); let rem = d["remaining_cu"].as_f64().or_else(|| d["compute_units"].as_f64()).or_else(|| d["cu"].as_f64()); if d["low_cu"] == true || rem.is_some_and(|c| c < 15.0) { low = true; } items.push(json!({"id": r["id"], "title": r["title"], "status": r["status"], "remaining_cu": rem, "gpu": d["gpu"]})); } json!({"low_cu": low, "items": items}) };
         let ((egress, sleep_window), (repo, ci)) = (read_egress_and_sleep(&self.db, self.is_stub(), ts / 1000), collect_repo_and_ci(self, ts));
-        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "colab": colab, "repo": repo, "ci": ci});
+        let (mut drift_agents, mut excess_working) = (0i64, 0i64);
+        for r in self.db.all("select agent_id, count(*) as n from tasks where status='working' and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and agent_id>0 and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') group by agent_id", &[]) {
+            let (aid, w) = (r["agent_id"].as_i64().unwrap_or(0), r["n"].as_i64().unwrap_or(0));
+            let cap = self.checklist_working_cap(aid) as i64;
+            if w > self.active_subagents_for_agent(aid).max(0) && w > cap { drift_agents += 1; excess_working += w - cap; }
+        }
+        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "colab": colab, "repo": repo, "ci": ci, "subagent_parity": {"drift_agents": drift_agents, "excess_working": excess_working}});
         let (alerts, pressure) = evaluate_alerts_and_pressure(&snap);
         snap["brief"] = json!(format_vitals_brief(&snap, pressure, &alerts)); snap["pressure"] = json!(pressure.as_str()); snap["alerts"] = json!(alerts); snap
     }
@@ -297,8 +305,13 @@ impl Hive {
         self.log(agent, task_id, 0, "hive", &format!("Spin breaker tripped: {why}")); self.bump();
     }
     pub fn maybe_run_closed_loop_remediation(self: &Arc<Self>) {
-        if self.is_stub() { return; }
         let (snap, ts) = (self.vitals_snapshot(false), now());
+        if snap["subagent_parity"]["drift_agents"].as_i64().unwrap_or(0) > 0 {
+            self.reconcile_statuses();
+            self.demote_stale_working_tasks();
+            self.log(0, 0, 0, "hive", "Vitals auto-remediation reconciled subagent parity drift.");
+        }
+        if self.is_stub() { return; }
         let (wal, fl, fg, ah) = (snap["db"]["wal_mb"].as_f64().unwrap_or(0.0), snap["db"]["freelist_mb"].as_f64().unwrap_or(0.0), snap["vm"]["disk"]["free_gb"].as_f64(), snap["vm"]["agy_home_count"].as_u64().unwrap_or(0));
         let (dp, dc, dh) = { let mut g = self.vitals.lock().unwrap(); let p = (wal >= 40.0 || fl >= 80.0) && ts - g.last_db_prune_at >= 300_000; if p { g.last_db_prune_at = ts; } let c = (fg.is_some_and(|v| v < 20.0) || ah >= 10) && ts - g.last_state_clean_at >= 300_000; if c { g.last_state_clean_at = ts; } let h = fg.is_some_and(|v| v < 18.0) && Path::new("/usr/local/sbin/hive-disk-hygiene.sh").exists() && ts - g.last_disk_hygiene_at >= 600_000; if h { g.last_disk_hygiene_at = ts; } (p, c, h) };
         if dp { let (c, l) = self.db.prune_ephemeral(); self.log(0, 0, 0, "hive", &format!("Vitals auto-remediation pruned DB (calls={c}, logs={l}).")); }

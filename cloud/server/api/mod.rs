@@ -17,6 +17,7 @@ mod file_preview;
 mod project_browser;
 pub(crate) mod session_sync;
 mod state;
+mod timeline;
 pub(crate) use devices::task_device_label;
 pub(crate) use state::provider_quotas;
 #[cfg(test)] use state::subagent_tail_activity;
@@ -393,7 +394,14 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
     let file_pass = matches!((m, parts.as_slice()), ("GET" | "HEAD", ["api", "files", key, _]) if with_token_cache(hive, |c| c.file_keys.contains(*key)));
     // A link that carries the key (the desktop apps open views and apps this way) trades it for the HttpOnly cookie at
     // once, so the page's own scripts never see Hive's token while its SDK can still reach this view's endpoints.
-    if m == "GET" && valid(hive, req.q("key")) && matches!(parts.as_slice(), ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "files", ..] | ["api", "file-preview"] | ["api", "browser", "proxy"]) {
+    // Never 302-redirect media/Range/Authorization requests on /api/files/*: WebKit/AVURLAsset byte-range probes expect
+    // direct 200/206 responses and AVURLAsset strips Authorization headers across HTTP redirects.
+    let should_trade_key = match parts.as_slice() {
+        ["app", _] | ["api", "tasks" | "objects", _, "view"] | ["api", "tasks", _, "outcome", "view"] | ["api", "file-preview"] | ["api", "browser", "proxy"] => true,
+        ["api", "files", ..] => !req.headers.contains_key("range") && !req.headers.contains_key("authorization") && parts.last().is_some_and(|n| n.ends_with(".html") || n.ends_with(".htm")),
+        _ => false,
+    };
+    if m == "GET" && valid(hive, req.q("key")) && should_trade_key {
         let loc = file_preview::location_without_key(&req);
         return Res::new(302, "text/plain", "").header("Location", &loc).header("Set-Cookie", &session_cookie(req.q("key")));
     }
@@ -469,6 +477,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let target = { let bs = s(&b["slug"]); if !bs.trim().is_empty() { bs } else { crate::http::decode(slug) } };
             ok_or(ops::archive_project(hive, &target), 400)
         }
+        ("GET", ["api", "projects", slug, "timeline"]) => timeline::handle_project_timeline(hive, &crate::http::decode(slug), &req),
+        ("POST", ["api", "projects", slug, "terminal"]) => timeline::handle_project_terminal(hive, &crate::http::decode(slug), &b),
         ("GET", ["api", "projects", slug, "files"]) => project_browser::handle_project_files(hive, slug),
         ("GET", ["api", "projects", slug, "changes"]) => project_browser::handle_project_changes(hive, slug, &req),
         ("GET", ["api", "projects", slug, "links"]) => project_browser::handle_get_project_links(hive, slug),
@@ -637,6 +647,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             }
             Res::json(&json!({"task":task,"usage":usage,"receipt":ops::task_receipt(hive, tid),"subagents":subagents,"queued_messages":hive.list_queued_messages(tid),"delivery_state":{"queued_from_at":queued_from_at,"delivered_through_id":delivered_through_id,"settled_delivery":settled_delivery},"log":log,"has_older":has_older}))
         }
+        ("GET", ["api", "tasks", _, "timeline"]) => timeline::handle_task_timeline(hive, id(2), &req),
+        ("GET", ["api", "prompts", pid, "trace"]) => timeline::handle_prompt_trace(hive, &crate::http::decode(pid), &req),
         ("GET", ["api", "tasks", _, "outcome"]) => match crate::db::catchup_view::task_outcome_payload(hive, id(2)) {
             Some(row) => Res::json(&row).header("Cache-Control", "no-store"),
             None => Res::err(404, "Task not found."),
@@ -832,16 +844,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             Res::json(&json!({"ok":true,"reviewed_at":v}))
         }
         ("POST", ["api", "external", "retry-wakes"]) => Res::json(&hive.retry_pending_external_wakes()),
-        ("GET", ["api", "tasks", _, "catchup", "view"]) => match crate::db::catchup_view::catchup_snapshot(hive, id(2)) {
-            Ok(mut snap) => {
-                let tid = id(2);
-                if req.q("embed") == "1" { snap["embed"] = json!(true); }
-                Res::new(200, "text/html; charset=utf-8", with_kit(hive, &crate::db::catchup_view::render_catchup_html(&snap), json!({"home": format!("/api/tasks/{tid}/catchup")})))
-                    .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src 'self' http://127.0.0.1:* http://localhost:* blob:; img-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; media-src data: blob: 'self' http://127.0.0.1:* http://localhost:*; font-src data: 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; form-action 'none'")
-            }
-            Err(e) => Res::err(404, &e),
-        },
-        ("POST", ["api", "tasks", _, "catchup", "action"]) => ok_or(crate::db::catchup_view::handle_catchup_action(hive, id(2), &b), 400),
         ("POST", ["api", "tasks", _, "start"]) => handle_start_task(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "complete"]) => handle_complete_task(hive, id(2), &b),
         ("POST", ["api", "tasks", _, "action"]) => ok_or(hive.view_action(id(2), &b), 409),
@@ -985,7 +987,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let changes = hive.repo.as_deref().map(|r| crate::vm::recent_changes(r, "", 10)).unwrap_or_default();
             Res::json(&json!({"commit": hive.version, "changes": changes}))
         }
-        ("GET", ["api", "log"]) => Res::json(&json!(hive.db.all("select * from log where id > ? and (?=0 or request_id=?) order by id desc limit ?", args!(id_q(&req, "after"), id_q(&req, "request"), id_q(&req, "request"), req.q("limit").parse::<i64>().unwrap_or(300))))),
         ("GET", ["api", "rules"]) => {
             let base = if [req.q("site"), req.q("folder"), req.q("app"), req.q("node"), req.q("project")].iter().all(|x| x.is_empty()) {
                 all_active_rules(hive)
@@ -1055,7 +1056,6 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             .header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: 'self'; font-src data: 'self'; connect-src 'self'; form-action 'none'"),
         ("GET", ["api", "knowledge", "slice"]) => Res::json(&crate::db::kb_view::slice(hive, req.q("tab"), req.q("item").parse::<i64>().unwrap_or(0))),
         ("POST", ["api", "knowledge", "action"]) => ok_or(crate::db::kb_view::handle_action(hive, &b), 400),
-        ("POST", ["api", "knowledge", "state"]) => Res::json(&json!({"ok": true})),
         ("POST", ["api", "knowledge", "consolidate"]) => Res::json(&if s(&b["mode"]) == "hygiene" { crate::db::manager::run_hygiene(hive) } else { crate::db::manager::run_manager_cycle(hive) }),
         ("POST", ["api", "knowledge", "resolve"]) => ok_or(crate::db::manager::resolve_decision(hive, b["id"].as_i64().unwrap_or(0), &s(&b["choice"])), 400),
         ("POST", ["api", "knowledge", "restore"]) => ok_or(crate::db::manager::restore_item(hive, &s(&b["kind"]), b["id"].as_i64().unwrap_or(0)), 400),
@@ -1152,7 +1152,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let user = if !req.q("username").is_empty() { req.q("username").to_string() } else { s(&b["username"]) };
             ok_or(crate::cred::remove_login(&site, &user).map(|removed| json!({"ok": true, "removed": removed})), 400)
         }
-        ("GET", ["api", "files"]) => Res::json(&json!(hive.db.all("select * from files order by id desc limit 500", &[]))),
+        ("GET", ["api", "files"]) => Res::json(&json!(project_browser::list_files_with_disk(hive, req.q("project")))),
         ("POST", ["api", "files"]) => {
             // JSON/base64 also works for extension uploads without multipart encoding.
             let data = if req.headers.get("content-type").is_some_and(|v| v.starts_with("application/json")) {

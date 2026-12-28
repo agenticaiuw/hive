@@ -132,8 +132,27 @@ const server = http.createServer((req, res) => {
         { id: 2, who: 'agent', text: 'Contrast verified across all surfaces.' },
       ],
     },
+    '/api/projects/demo-app/timeline': {
+      project: 'demo-app', has_more: false, next_before_at: 0,
+      prompts: [{
+        id: 'p-106', at: now - 9000, text: 'Check the release preview and verify dark contrast across viewports.', who: 'owner',
+        sender_name: '', sender_project: '', sender_task_id: 0, attachments: [],
+        tasks: [
+          { id: 106, title: 'Ship release notes', status: 'needs', updated: now - 2000, unread: false, active_subagent_id: '', active_subagent_name: '' },
+          { id: 107, title: 'Verify mobile navigation drawer', status: 'working', updated: now - 1500, unread: false, active_subagent_id: 'sub-run-1', active_subagent_name: 'UI Auditor' },
+        ],
+        trace_summary: { steps: 2, subagents: 1, thinking: 1, has_trace: true },
+      }],
+    },
+    '/api/prompts/p-106/trace': {
+      thinking: [{ id: 'th-1', text: 'Checking dark obsidian contrast across desktop, tablet, and mobile.' }],
+      steps: [{ id: 'st-1', tool: 'edit', path: 'product-design/web/calm-rail-v5.css', added: 8, removed: 2, duration_ms: 12, status: 'done' }],
+      subagents: [{ id: 'sub-run-1', name: 'UI Auditor', status: 'working', model: 'Gemini', effort: 'high' }],
+    },
   };
   if (p in API) return j(API[p]);
+  if (p.endsWith('/timeline')) return j({ prompts: [], has_more: false, next_before_at: 0 });
+  if (p.endsWith('/terminal')) return j({ ok: true, stdout: 'ok\n', stderr: '', exit_code: 0, cwd: '/tmp/demo-app' });
   if (p.startsWith('/api/tasks/100/log') || p === '/api/tasks/100' || /^\/api\/tasks\/\d+$/.test(p)) return j({ log: [], subagents: [] });
   const revMatch = p.match(/^\/api\/tasks\/(\d+)\/review$/);
   if (revMatch) {
@@ -436,15 +455,20 @@ try {
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const noLegacyTopSub = !document.querySelector('[data-v5-atab-sess="subagents"]') && !document.querySelector('[data-v5-atab-sess="live"]');
     const noStandaloneLogs = !document.querySelector('[data-v5-atab-sess="logs"]');
+    const hasPromptsDefault = Boolean(document.querySelector('[data-v5-atfilt="prompts"].on'));
+    document.querySelector('[data-v5-trace-toggle="p-106"]')?.click();
+    await new Promise(r => setTimeout(r, 200));
+    const traceExpanded = Boolean(document.querySelector('.v5-tl-think-body') && document.querySelector('.v5-tl-step-file .v5-ft-ico'));
     document.querySelector('[data-v5-rpanel-toggle]')?.click();
     await new Promise(r => setTimeout(r, 200));
-    const hasSubTab = Boolean(document.querySelector('#v5-rpanel [data-v5-rptab="subagents"]'));
-    document.querySelector('#v5-rpanel [data-v5-sub-id="sub-run-1"]')?.click();
+    const tabCount = document.querySelectorAll('#v5-rpanel [data-v5-rp-tab-id]').length;
+    const hasEmptyLauncher = Boolean(document.querySelector('#v5-rpanel [data-v5-rptab="empty"]') && document.querySelector('#v5-rpanel [data-v5-launcher-act="terminal"]') && document.querySelector('#v5-rpanel [data-v5-launcher-sub="sub-run-1"]'));
+    document.querySelector('#v5-rpanel [data-v5-launcher-sub="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 250));
     const subText = document.querySelector('#v5-rpanel')?.innerText || '';
-    return { noLegacyTopSub, noStandaloneLogs, hasSubTab, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
+    return { noLegacyTopSub, noStandaloneLogs, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.hasSubTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent right-panel subagent transcript failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

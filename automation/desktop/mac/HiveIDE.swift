@@ -260,22 +260,6 @@ struct WorkspaceSearch: View {
         .onAppear { focused = true; s.refreshState() }.onExitCommand { s.searching = false }
     }
 }
-struct OriginBadge: View {
-    let task: TaskItem
-    var body: some View {
-        let lbl = task.originLabel
-        if !lbl.isEmpty {
-            HStack(spacing: 4) {
-                if !task.originIcon.isEmpty { Image(systemName: task.originIcon).font(.system(size: 10.5)).accessibilityHidden(true) }
-                Text(lbl).font(Ink.metaFont(.medium)).lineLimit(1)
-            }
-            .foregroundStyle(Ink.muted).padding(.horizontal, 8).padding(.vertical, 3)
-            .background(Ink.hover, in: Capsule())
-            .help(task.sourceNode.isEmpty ? lbl : "\(lbl) (\(task.sourceNode))")
-        }
-    }
-}
-
 // Connection/permission banners above the workspace.
 struct ConnectionBanner: View {
     @ObservedObject var s: IdeStore

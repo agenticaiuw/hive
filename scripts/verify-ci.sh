@@ -34,6 +34,7 @@ node --test \
 
 echo "==> [3/8] rules.json verifier (base=$BASE)"
 node .hive/verify-rules.mjs --ci --base "$BASE"
+node .hive/verify-rules.mjs --check-subagent-parity
 
 echo "==> [4/8] Mac static guards, workflow/CI tests & package.sh syntax check"
 bash automation/desktop/chat_static.test.sh
