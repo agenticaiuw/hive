@@ -626,6 +626,7 @@ extension IdeStore {
             statusNote = ""
             let reqEff = eff == "default" ? "" : eff
             let ok: Any?
+            var wasQueued = false
             var waitGuardGen = 0
             if let cid = (clarifyTaskId ?? tid), cid > 0, let option {
                 waitGuardGen = markWaitingClearedOptimistically(taskIds: [cid])
@@ -648,10 +649,15 @@ extension IdeStore {
                 let deliverText = m == "plan" ? "[PLAN MODE: outline a plan and wait before editing]\n\(msgText)" : msgText
                 if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText, files: files) { mb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30, idempotent: true)
-                if let resp = ok as? [String: Any], let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid {
-                    queuedMessages = qarr.map(QueuedMessageItem.init)
+                if let resp = ok as? [String: Any] {
+                    if let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid {
+                        queuedMessages = qarr.map(QueuedMessageItem.init)
+                    }
+                    if resp["queued"] as? Bool == true {
+                        wasQueued = true
+                        flash("Queued for next turn")
+                    }
                 }
-                if (ok as? [String: Any])?["queued"] as? Bool == true { flash("Queued for next turn") }
             } else if fresh {
                 let reqProj = projectOverride != nil ? proj : (folder.isEmpty ? "" : proj)
                 let sb = Self.newSessionRequestBody(prompt: text, project: reqProj, folder: sessionFolder, provider: prov, model: mod, effort: reqEff, mode: m, onMac: onMac, workspaceTransferred: transferredPath != nil, clientMsgId: clientMsgId, auditPlan: auditPlan)
@@ -670,6 +676,10 @@ extension IdeStore {
                     open(task: id)
                     if forceNewSession { activeOutcomeTaskId = nil; sessionTab = .tasks }
                 }
+            } else if wasQueued {
+                clearDraftNow(draftKey)
+                pendingMessages.removeAll { $0.id == pid }
+                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
             } else {
                 clearDraftNow(draftKey)
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {

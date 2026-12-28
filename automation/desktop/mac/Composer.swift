@@ -933,20 +933,24 @@ struct Composer: View {
     private var focusedTask: TaskItem? { sessionLevel ? nil : (s.sessionTab == .tasks ? selectedOutcomeTask : (selectedOutcomeTask ?? s.task)) }
     private var decision: TaskItem? { sessionLevel ? nil : Self.activeDecision(dashboard: s.dashboard, sessionTask: s.sessionTab == .tasks ? nil : s.task, selectedOutcomeTask: selectedOutcomeTask, allTasks: s.tasks, answeredKey: s.answeredClarifyKey, pendingApprovals: s.approvals) }
     private var choice: ClarifyOption? {
-        guard let opt = s.selectedClarifyOption, decision?.clarifyOptions.contains(opt) == true else { return nil }
+        let holder = associatedTask ?? decision
+        guard let opt = s.selectedClarifyOption, holder?.clarifyOptions.contains(opt) == true else { return nil }
         return opt
     }
+    private var clarifyTargetTask: TaskItem? { associatedTask ?? focusedTask }
+    private var attachedClarifyChip: (label: String, hint: String, isStructured: Bool)? { s.activeClarifyChip(for: clarifyTargetTask) }
     private var isTaskDraft: Bool { associatedTask.map { $0.id > 0 && !$0.isOwnerTask } ?? false }
     private var draftKey: String { isTaskDraft ? IdeStore.taskDetailDraftKey(for: associatedTask!.id) : s.sessionDraftKey }
     private var currentText: String { isTaskDraft ? s.draft(for: draftKey) : s.input }
     private var textBinding: Binding<String> { isTaskDraft ? s.draftBinding(for: draftKey) : $s.input }
-    private var blank: Bool { currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil }
+    private var blank: Bool { currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty && choice == nil && attachedClarifyChip == nil }
     private var prompt: String {
+        if attachedClarifyChip != nil { return "Add an optional note or question…" }
         if let decision {
             if choice != nil { return "Add optional details or send your choice…" }
             return decision.clarifyOptions.isEmpty ? "Type your reply…" : "Choose above or type your own answer…"
         }
-        if associatedTask != nil { return "Reply about this task…" }
+        if associatedTask != nil { return "Follow up on this task…" }
         if sessionLevel { return "Message this agent…" }
         return s.selectedChat != nil ? "Steer or reply…" : (s.inFolder ? "Ask or delegate in \(s.folderTitle)…" : "Ask or delegate anything…") }
     private var choices: [ProviderInfo] { if s.inFolder { return s.providers }; let ready = s.providers.filter(\.signedIn); return ready.isEmpty ? s.providers : ready }
@@ -1048,7 +1052,22 @@ struct Composer: View {
                 s.selectedProject = slug; s.attachedPath = dir; s.runTarget = "local"
             } else { composed = composed.isEmpty ? "Folder: \(dir)" : "\(composed)\n\nFolder: \(dir)" }
         }
-        guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil else { return false }
+        guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !uploadFiles.isEmpty || option != nil || attachedClarifyChip != nil else { return false }
+        if !queue, let cTask = clarifyTargetTask, attachedClarifyChip != nil {
+            let noteText = composed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !isTaskDraft {
+                s.suppressingDraftSave = true; s.input = ""; s.suppressingDraftSave = false
+            }
+            editorRef.view?.clearLiveText()
+            s.clearDraftNow(dk); imeMarked = false
+            sentPulse = true
+            Task {
+                let ok = await s.submitAttachedClarify(for: cTask, note: noteText)
+                if !ok { sentPulse = false; s.restoreFailedDraft(raw, forKey: dk) }
+                else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
+            }
+            return true
+        }
         let assoc = Self.composeTaskAssociatedSend(composed: composed, followUpIds: parsedFuIds, associatedTask: option == nil ? associatedTask : nil)
         let sendText = assoc.text, fuIds = assoc.followUpIds, targetTaskId = assoc.targetTaskId
         let sendSig = "ui:\(target ?? -999)|\(queue)|\(option?.label ?? "")|\(sendText)|\(uploadFiles.map(\.path).joined(separator: "\u{1F}"))"
@@ -1238,6 +1257,24 @@ struct Composer: View {
             }
             if !s.queuedMessages.isEmpty { queuedBanner.padding(.horizontal, docked ? 18 : 0).padding(.top, docked ? 8 : 0) }
             VStack(spacing: 4) {
+                if let chip = attachedClarifyChip, let cTask = clarifyTargetTask {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(chip.label).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                            Button { s.detachClarifyChoices(for: cTask.id) } label: {
+                                Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.muted).frame(width: 16, height: 16).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().help("Clear choices to ask a plain follow-up")
+                        }
+                        .padding(.horizontal, 9).frame(height: 24)
+                        .background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.honey.opacity(0.45)))
+                        if !chip.hint.isEmpty {
+                            Text(chip.hint).font(Ink.metaFont).foregroundStyle(Ink.faint).lineLimit(1).truncationMode(.tail)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.bottom, 4)
+                }
                 if !files.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {

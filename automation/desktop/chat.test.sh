@@ -884,11 +884,11 @@ struct ChatTests {
         let parsedClarify = ClarifyPrompt.parse(rawClarify)
         precondition(parsedClarify != nil && parsedClarify!.id == 91 && parsedClarify!.taskId == 28741 && parsedClarify!.fields.count == 5 && parsedClarify!.fields[0].options == ["Staging", "Production"] && parsedClarify!.fields[2].defaultValue == "true" && parsedClarify!.fields[3].defaultValue == "Mac")
         var revState = StructuredReviewState(fields: parsedClarify!.fields)
-        precondition(!revState.isModified && revState.primaryButtonLabel == "Approve defaults" && !revState.canSubmit && revState.missingRequiredFields.map(\.id) == ["org", "ack"])
+        precondition(!revState.isModified && !revState.canSubmit && revState.missingRequiredFields.map(\.id) == ["org", "ack"])
         revState.setValue("org-hive", for: "org"); revState.setBool(true, for: "ack"); revState.setValue("Production", for: "env"); revState.toggleMultiOption("iOS", for: "channels")
         let revSummary = revState.formattedSummary(note: "Ship after QA"), revAnswers = revState.answersPayload()
-        precondition(revState.isModified && revState.editedCount == 4 && revState.canSubmit && revState.primaryButtonLabel == "Submit choices" && revAnswers["env"] == "Production" && revAnswers["channels"] == "Mac, iOS" && revSummary.contains("- Target environment: Production") && revSummary.contains("- Notify Slack: Yes") && revSummary.contains("- Checked diff: Confirmed") && revSummary.contains("Note: Ship after QA"))
-        revState.resetToDefaults(); precondition(!revState.isModified && revState.primaryButtonLabel == "Approve defaults")
+        precondition(revState.isModified && revState.editedCount == 4 && revState.canSubmit && revState.filledCount == 5 && revAnswers["env"] == "Production" && revAnswers["channels"] == "Mac, iOS" && revSummary.contains("- Target environment: Production") && revSummary.contains("- Notify Slack: Yes") && revSummary.contains("- Checked diff: Confirmed") && revSummary.contains("Note: Ship after QA"))
+        revState.resetToDefaults(); precondition(!revState.isModified)
         let tStruct = TaskItem(id: 28741, title: "[blocked] Ship release", status: "needs", project: "hive-app", need: "Review params", updated: 7000, mode: "checklist", workspaceDecision: false, question: "Confirm release parameters", clarifyTaskId: 28741, clarifyId: 91, clarifyFields: parsedClarify!.fields)
         let tExt = TaskItem(id: 28781, title: "External Codex run", status: "working", project: "hive-app", need: "", updated: 7100, mode: "external", agentRole: "external", agentName: "codex:abc")
         precondition(TaskOutcomeWorkspaceView.inlineDecision(for: tStruct, dashboard: true, allTasks: [tStruct], answeredKey: nil)?.id == 28741 && TaskOutcomeWorkspaceView.waitingDisplay(item: tStruct, detail: nil).hasClarifyCard)
@@ -973,17 +973,48 @@ struct ChatTests {
         precondition(TaskStatusIcon(task: tDoneUnread).kind == .unreadDone, "Unread done task must show emerald checkmark badge glyph")
         precondition(TaskStatusIcon(task: tDoneRead).kind == .readDone, "Read done task must show dim checkmark glyph")
         precondition(TaskStatusIcon(task: tStruct).kind == .waiting && TaskStatusIcon(task: tNeedsErr).kind == .error, "Waiting/error tasks must use distinct waiting/error glyphs")
-        // #3900 Exact 4 filter tabs (Not started, In progress, Unread, Done), default Unread, scoped persistence
+        // #4187 Exact 3 filter tabs (Not started, In progress, Done), default Done, scoped persistence, legacy unread migration
         let fTabs1 = CalmRailModel.taskFilterTabs(notStarted: 1, inProgress: 2, unread: 1, done: 3)
-        precondition(fTabs1.map(\.id) == ["not_started", "in_progress", "unread", "done"] && fTabs1.map(\.label) == ["Not started (1)", "In progress (2)", "Unread (1)", "Done (3)"], "Filter tabs must use exact 4 labels in order")
+        precondition(fTabs1.map(\.id) == ["not_started", "in_progress", "done"] && fTabs1.map(\.label) == ["Not started (1)", "In progress (2)", "Done (3)"], "Filter tabs must use exact 3 labels in order")
         precondition(CalmRailModel.taskFilterTabs(notStarted: 0, inProgress: 0, unread: 0, done: 0).isEmpty, "Filter bar must hide when total is 0")
-        precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "unread" && CalmRailModel.effectiveTaskFilter(current: "waiting", tabs: fTabs1) == "unread", "Invalid or legacy filter must default to unread")
+        precondition(CalmRailModel.effectiveTaskFilter(current: "all", tabs: fTabs1) == "done" && CalmRailModel.effectiveTaskFilter(current: "waiting", tabs: fTabs1) == "done" && CalmRailModel.effectiveTaskFilter(current: "unread", tabs: fTabs1) == "done", "Invalid or legacy filter must default to done")
         let depTask = TaskItem(id: 39001, title: "Dep open", status: "open", project: "demo-app", need: "", updated: 1, dependsOn: [39000])
         let waitOnTask = TaskItem(id: 39002, title: "Waiting on", status: "waiting_on", project: "demo-app", need: "", updated: 1)
         let activeOpen = TaskItem(id: 39003, title: "Plain open", status: "open", project: "demo-app", need: "", updated: 1)
         precondition(CalmRailModel.isTaskNotStarted(depTask) && CalmRailModel.isTaskNotStarted(waitOnTask) && CalmRailModel.isTaskNotStarted(activeOpen), "Not started must include non-working open/queued/waiting_on/paused tasks (#4190)")
         precondition(!CalmRailModel.isTaskInProgress(depTask) && !CalmRailModel.isTaskInProgress(activeOpen) && CalmRailModel.isTaskInProgress(tExt) && !CalmRailModel.isTaskInProgress(tDoneUnread), "In progress must strictly include working tasks only (#4190)")
-        precondition(CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "unread") && !CalmRailModel.matchesTaskFilter(tDoneRead, filter: "unread") && CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "done") && CalmRailModel.matchesTaskFilter(tDoneRead, filter: "done"), "Unread and Done filters must match accurately")
+        precondition(CalmRailModel.matchesTaskFilter(tDoneUnread, filter: "done") && CalmRailModel.matchesTaskFilter(tDoneRead, filter: "done"), "Unified Done filter must include both unread and read completed tasks")
+        precondition(CalmRailModel.sortDoneTasks([tDoneRead, tDoneUnread]).map(\.id) == [tDoneUnread.id, tDoneRead.id], "Unified Done must float unread completed tasks to top")
+        // #4318 Subagent-backed waiting_on -> In progress + clear blocker labels
+        let subWork4318 = TaskItem(id: 4327, title: "Fix cards", status: "working", project: "buckymatch", need: "", updated: 500, sessionTitle: "BuckyMatch Worker", mode: "subagent", parentTaskId: 4300, agentRole: "subagent")
+        let ckBacked4318 = TaskItem(id: 4314, title: "Fix ranking card", status: "waiting_on", project: "buckymatch", need: "", updated: 400, mode: "checklist", dependsOn: [4327], dependsOnTitles: ["BuckyMatch Worker"])
+        let ckBlocked4318 = TaskItem(id: 4320, title: "Deploy TestFlight", status: "waiting_on", project: "buckymatch", need: "", updated: 300, mode: "checklist", dependsOn: [4321], dependsOnTitles: ["iPhone fix"])
+        let all4318 = [subWork4318, ckBacked4318, ckBlocked4318]
+        precondition(CalmRailModel.isSubagentBackedWorking(ckBacked4318, allTasks: all4318) && CalmRailModel.isTaskInProgress(ckBacked4318, allTasks: all4318) && !CalmRailModel.isTaskNotStarted(ckBacked4318, allTasks: all4318), "#4318 subagent-backed waiting_on must classify as In progress")
+        precondition(!CalmRailModel.isTaskInProgress(ckBlocked4318, allTasks: all4318) && CalmRailModel.isTaskNotStarted(ckBlocked4318, allTasks: all4318), "#4318 genuinely blocked waiting_on stays in Not started")
+        precondition(CalmRailModel.waitingBlockerLabel(for: ckBacked4318, allTasks: all4318) == "Running: BuckyMatch Worker" && CalmRailModel.waitingBlockerLabel(for: ckBlocked4318, allTasks: all4318) == "Waiting on iPhone fix", "#4318 blocker labels must be explicit")
+        // #4371 (R437) Restore task duration / ETA metadata on Calm Rail rows & Task Detail header
+        let nowDur: Int64 = 1_700_000_000_000
+        let durOpen = TaskItem(id: 43711, title: "Queued", status: "open", project: "hive", need: "", updated: nowDur, estimatedMins: 22)
+        let durWork = TaskItem(id: 43712, title: "Working", status: "working", project: "hive", need: "", updated: nowDur, estimatedMins: 22, startedAt: nowDur - 4 * 60_000)
+        let durDone = TaskItem(id: 43713, title: "Done", status: "done", project: "hive", need: "", updated: nowDur - 4 * 60_000, estimatedMins: 15, startedAt: nowDur - 10 * 60_000, completedAt: nowDur - 4 * 60_000)
+        precondition(CalmRailModel.compactDurationSummary(for: durOpen, now: nowDur) == "~22m" && CalmRailModel.rowMeta(for: durOpen, now: nowDur).durationText == "~22m", "#4371 open task must show ~22m")
+        precondition(CalmRailModel.compactDurationSummary(for: durWork, now: nowDur) == "4m / ~22m" && CalmRailModel.rowMeta(for: durWork, now: nowDur).durationText == "4m / ~22m", "#4371 working task must show elapsed / ~est")
+        precondition(CalmRailModel.compactDurationSummary(for: durDone, now: nowDur) == "Took 6m" && CalmRailModel.rowMeta(for: durDone, now: nowDur).durationText == "Took 6m", "#4371 done task must show actual duration")
+        // #4273 & #4274 Follow-up Task Threads grouping, status roll-up, auto-expand vs collapse
+        let thRoot = TaskItem(id: 7000, title: "Ship v3", status: "done", project: "hive", need: "", updated: 100, mode: "checklist", reviewedAt: 200, threadRootId: 7000)
+        let thC1 = TaskItem(id: 7001, title: "Ship v3.1", status: "done", project: "hive", need: "", updated: 200, mode: "checklist", reviewedAt: 300, followsUpId: 7000, threadRootId: 7000)
+        var thC2 = TaskItem(id: 7002, title: "Ship v3.2", status: "done", project: "hive", need: "", updated: 300, mode: "checklist", reviewedAt: 0, followsUpId: 7001, threadRootId: 7000)
+        let thActive = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2])
+        precondition(thActive.count == 1 && thActive[0].parent.id == 7000 && thActive[0].children.map(\.id) == [7001, 7002] && thActive[0].rolledGlyph == .unreadDone && thActive[0].expanded, "#4274 unread follow-up child must roll up unreadDone and auto-expand")
+        thC2.reviewedAt = 400
+        let thCollapsed = CalmRailModel.groupFollowUpThreads([thRoot, thC1, thC2])
+        precondition(thCollapsed[0].rolledGlyph == .readDone && !thCollapsed[0].expanded, "#4274 all read-done thread must collapse by default")
+        // #4185 Unified single Send composer chip for structured review & detach
+        let chipStore = IdeStore(defaults: defaults, startPolling: false)
+        precondition(chipStore.activeClarifyChip(for: tStruct)?.label == "✓ 5 choices selected", "#4185 structured review must attach removable choices chip to unified Send composer")
+        chipStore.detachClarifyChoices(for: tStruct.id)
+        precondition(chipStore.activeClarifyChip(for: tStruct) == nil, "#4185 clicking x must detach choices chip for plain follow-up")
         // #3969 Hidden session-root anchor, completed idle vs paused idle, and Paused status label
         let rootIdleAnchor = TaskItem(id: 39691, title: "Sinosphere Font ML", status: "idle", project: "font-ml", need: "", updated: 1000, mode: "direct")
         let ckLive = TaskItem(id: 39692, title: "Train glyph CNN", status: "working", project: "font-ml", need: "", updated: 2000, mode: "checklist")
@@ -1015,9 +1046,9 @@ struct ChatTests {
         let tfSuite = "hive-task-filter-\(UUID().uuidString)"
         let tfDefaults = UserDefaults(suiteName: tfSuite)!
         defer { tfDefaults.removePersistentDomain(forName: tfSuite) }
-        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "unread", "Default saved filter must be unread")
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "done", "Default saved filter must be done")
         CalmRailModel.saveTaskFilter("in_progress", for: "proj:demo-app", defaults: tfDefaults)
-        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "unread", "Saved task filter must persist per scope key")
+        precondition(CalmRailModel.savedTaskFilter(for: "proj:demo-app", defaults: tfDefaults) == "in_progress" && CalmRailModel.savedTaskFilter(for: "sess:a1", defaults: tfDefaults) == "done", "Saved task filter must persist per scope key")
         // #3006 Zoomable lightbox math + HTML <img> outcome parsing
         let lbFit = ImageLightboxMath.fitMetrics(nativeSize: CGSize(width: 700, height: 1400), viewport: CGSize(width: 1440, height: 900))
         precondition(lbFit.fitSize.height <= 900 * 0.88 + 1 && lbFit.nativeZoom > 1.7 && lbFit.maxZoom >= 6.0, "Tall multi-panel screenshot must compute readable 1:1 nativeZoom")

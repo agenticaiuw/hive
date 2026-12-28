@@ -644,11 +644,8 @@ struct CalmRailRightPanel: View {
     }
 
     private var panelHeader: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             HStack(spacing: 2) {
-                panelTab(subagentsTabLabel, on: s.rightPanelTab == .subagents) {
-                    s.rightPanelTab = .subagents
-                }
                 panelTab("Files", on: s.rightPanelTab == .files) {
                     s.rightPanelTab = .files
                     if !projectSlug.isEmpty { s.fetchProjectFiles(slug: projectSlug) }
@@ -656,10 +653,13 @@ struct CalmRailRightPanel: View {
                 panelTab("Changes", on: s.rightPanelTab == .changes) {
                     s.rightPanelTab = .changes
                 }
+                panelTab(subagentsTabLabel, on: s.rightPanelTab == .subagents) {
+                    s.rightPanelTab = .subagents
+                }
                 panelTab("Browser", on: s.rightPanelTab == .browser) {
                     s.rightPanelTab = .browser
                 }
-            }.padding(3).background(Ink.card, in: Capsule())
+            }
             Spacer(minLength: 4)
             Button { s.rightPanelFullscreen.toggle() } label: {
                 Image(systemName: s.rightPanelFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -691,10 +691,10 @@ struct CalmRailRightPanel: View {
                 .font(Ink.metaFont(.medium))
                 .foregroundStyle(on ? Ink.text : Ink.muted)
                 .lineLimit(1)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(on ? Ink.on : Color.clear, in: Capsule())
-                .contentShape(Capsule())
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(on ? Ink.on : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(RoundedRectangle(cornerRadius: 6))
         }.buttonStyle(HandPlain()).handCursor().fixedSize()
     }
 
@@ -783,13 +783,11 @@ struct CalmRailRightPanel: View {
                         }
                     }
                     if sortedSubs.isEmpty {
-                        Card {
-                            Text("No subagents in this session yet.")
-                                .font(Ink.bodyFont).foregroundStyle(Ink.faint)
-                                .padding(14)
-                        }
+                        Text("No subagents in this session yet.")
+                            .font(Ink.bodyFont).foregroundStyle(Ink.faint)
+                            .padding(.vertical, 8)
                     } else {
-                        Card {
+                        VStack(spacing: 0) {
                             ForEach(Array(sortedSubs.enumerated()), id: \.element.id) { idx, sub in
                                 if idx > 0 { Hair() }
                                 rightPanelSubagentRow(sub)

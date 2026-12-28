@@ -187,11 +187,13 @@ struct CalmRailV5RootView: View {
     @ObservedObject var s: IdeStore
     @State var route: CalmRailRoute = .home
     @State var agentTab: CalmRailAgentTab = .tasks
-    @State var agentTaskFilter = "unread"
+    @State var agentTaskFilter = "done"
     @State var taskVisibleLimit = 60
     @State var sidebarSection = 0
     @State var activeViewId = "goals"
-    @State var projFilter = "unread"
+    @State var projFilter = "done"
+    @State var expandedThreads: Set<Int> = []
+    @State var collapsedThreads: Set<Int> = []
     @State var projQuery = ""
     @State var viewQuery = ""
     @State var showFullKB = false
@@ -460,7 +462,7 @@ struct CalmRailV5RootView: View {
         else if route == .home { NotificationCenter.default.post(name: .init("hive.focusComposer"), object: nil) }
     }
     func switchFilterTab(index: Int) {
-        let ids = ["not_started", "in_progress", "unread", "done"]
+        let ids = ["not_started", "in_progress", "done"]
         guard overlayTaskId == nil, !showSettingsModal, ids.indices.contains(index) else { return }
         let target = ids[index]
         switch route {
@@ -564,25 +566,6 @@ struct CalmRailV5RootView: View {
                         DevicesPage(s: s)
                     }.frame(width: 940, height: 640).background(Ink.bg)
                 }
-            } else if let tid = overlayTaskId {
-                TaskDetailOverlayCard(
-                    tid: tid,
-                    s: s,
-                    pendingQuote: $overlayPendingQuote,
-                    pendingElement: $overlayPendingElement,
-                    pendingAttachments: $overlayPendingAttachments,
-                    focusToken: focusToken,
-                    keptUnread: keepUnreadIds.contains(tid),
-                    unreadNav: unreadNav.snapshot(tid: tid, tasks: s.allTasks, projects: s.projects),
-                    onStepUnread: { stepUnread($0) },
-                    onClose: { closeTaskOverlay() },
-                    onQuote: addQuote,
-                    onSelectTask: { openTask($0) },
-                    onToggleKeepUnread: { item in
-                        if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
-                        else { keepUnreadIds.insert(item.id); s.setTaskReviewed(item, reviewed: false) }
-                    }
-                )
             }
         }
         .onAppear {
@@ -1052,17 +1035,44 @@ struct CalmRailV5RootView: View {
     }
 
     @ViewBuilder var mainCanvas: some View {
-        switch route {
-        case .home: homeCanvas
-        case .project(let sl): projectCanvas(slug: sl)
-        case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
-        case .task(let tid): taskCanvas(tid: tid)
-        case .view(let vid): viewCanvas(vid: vid)
-        case .addons: addonsCanvas
-        case .alwaysOn: alwaysOnCanvas
-        case .alwaysOnAgent(let aid): alwaysOnAgentCanvas(id: aid)
-        case .orchestrator:
-            alwaysOnAgentCanvas(id: "orchestrator")
+        if let tid = overlayTaskId {
+            let backLbl: String = {
+                if route == .home { return "Home" }
+                if let sl = activeProjectSlug, CalmRailModel.isNamedProject(sl) { return CalmRailModel.projectLabel(for: sl, projects: s.projects) }
+                return activeSessionContext.item.map { CalmRailModel.cleanTitle($0.sessionTitle.isEmpty ? $0.displayTitle : $0.sessionTitle) } ?? "Back"
+            }()
+            TaskDetailOverlayCard(
+                tid: tid,
+                backLabel: backLbl,
+                s: s,
+                pendingQuote: $overlayPendingQuote,
+                pendingElement: $overlayPendingElement,
+                pendingAttachments: $overlayPendingAttachments,
+                focusToken: focusToken,
+                keptUnread: keepUnreadIds.contains(tid),
+                unreadNav: unreadNav.snapshot(tid: tid, tasks: s.allTasks, projects: s.projects),
+                onStepUnread: { stepUnread($0) },
+                onClose: { closeTaskOverlay() },
+                onQuote: addQuote,
+                onSelectTask: { openTask($0) },
+                onToggleKeepUnread: { item in
+                    if keepUnreadIds.contains(item.id) { keepUnreadIds.remove(item.id) }
+                    else { keepUnreadIds.insert(item.id); s.setTaskReviewed(item, reviewed: false) }
+                }
+            )
+        } else {
+            switch route {
+            case .home: homeCanvas
+            case .project(let sl): projectCanvas(slug: sl)
+            case .agent(let key, let fid): agentCanvas(sessionKey: key, focusTaskId: fid)
+            case .task(let tid): taskCanvas(tid: tid)
+            case .view(let vid): viewCanvas(vid: vid)
+            case .addons: addonsCanvas
+            case .alwaysOn: alwaysOnCanvas
+            case .alwaysOnAgent(let aid): alwaysOnAgentCanvas(id: aid)
+            case .orchestrator:
+                alwaysOnAgentCanvas(id: "orchestrator")
+            }
         }
     }
 
@@ -1098,13 +1108,13 @@ struct CalmRailV5RootView: View {
         }.sorted { ($0.updated, $0.id) > ($1.updated, $1.id) }
         let builtAll = CalmRailModel.buildProjectAgents(all, projects: s.projects)
         let scopeKey = "proj:\(canon.lowercased())"
-        let notStartedAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskNotStarted) }
-        let inProgressAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskInProgress) }
+        let notStartedAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: { CalmRailModel.isTaskNotStarted($0, allTasks: s.allTasks, projects: s.projects) }) }
+        let inProgressAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, projects: s.projects) }) }
         let unreadAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskUnreadDone) }
         let doneAgents = builtAll.agents.filter { CalmRailModel.filterVisibleSessionTasks($0.tasks).contains(where: CalmRailModel.isTaskDone) }
         let projTabs = CalmRailModel.taskFilterTabs(notStarted: notStartedAgents.count, inProgress: inProgressAgents.count, unread: unreadAgents.count, done: doneAgents.count)
         let effProjFilter = CalmRailModel.effectiveTaskFilter(current: projFilter, tabs: projTabs)
-        let baseAgents = effProjFilter == "not_started" ? notStartedAgents : (effProjFilter == "in_progress" ? inProgressAgents : (effProjFilter == "done" ? doneAgents : unreadAgents))
+        let baseAgents = effProjFilter == "not_started" ? notStartedAgents : (effProjFilter == "in_progress" ? inProgressAgents : doneAgents)
         let q = projQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let shownAgents = q.isEmpty ? baseAgents : baseAgents.filter { ag in
             ag.title.lowercased().contains(q) || ag.harness.lowercased().contains(q)
@@ -1219,15 +1229,17 @@ struct CalmRailV5RootView: View {
         let visibleSessionTasks = CalmRailModel.filterVisibleSessionTasks(sessTasks)
         let waitingTasks = visibleSessionTasks.filter { $0.countsAsWaiting }
         let scopeKey = isNamedProjectLead ? "proj:\(slug.lowercased())" : "sess:\(item?.groupKey ?? "")"
-        let notStartedTasks = visibleSessionTasks.filter { CalmRailModel.isTaskNotStarted($0) }
-        let inProgressTasks = visibleSessionTasks.filter { CalmRailModel.isTaskInProgress($0) }
+        let notStartedTasks = visibleSessionTasks.filter { CalmRailModel.isTaskNotStarted($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let inProgressTasks = visibleSessionTasks.filter { CalmRailModel.isTaskInProgress($0, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
         let doneTasks = visibleSessionTasks.filter { CalmRailModel.isTaskDone($0) }
         let unreadDoneTasks = visibleSessionTasks.filter { CalmRailModel.isTaskUnreadDone($0) }
         let unreadDoneCount = max(unreadDoneTasks.count, isNamedProjectLead ? (projItem?.unreadDoneCount ?? 0) : 0)
         let isTransferringThis = item != nil && transferringId == item?.id
         let filterTabs = CalmRailModel.taskFilterTabs(notStarted: notStartedTasks.count, inProgress: inProgressTasks.count, unread: unreadDoneTasks.count, done: doneTasks.count)
         let effTaskFilter = CalmRailModel.effectiveTaskFilter(current: agentTaskFilter, tabs: filterTabs)
-        let visibleTasks = visibleSessionTasks.filter { CalmRailModel.matchesTaskFilter($0, filter: effTaskFilter) }
+        let filteredTasks = visibleSessionTasks.filter { CalmRailModel.matchesTaskFilter($0, filter: effTaskFilter, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects) }
+        let orderedTasks = effTaskFilter == "done" ? CalmRailModel.sortDoneTasks(filteredTasks) : filteredTasks
+        let threadGroups = CalmRailModel.groupFollowUpThreads(orderedTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, expandedSet: expandedThreads, collapsedSet: collapsedThreads)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button("Home", action: openHome).buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
@@ -1282,8 +1294,28 @@ struct CalmRailV5RootView: View {
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
-                                if unreadDoneCount > 0 {
+                                if !filterTabs.isEmpty {
+                                    HStack(spacing: 2) {
+                                        ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
+                                            let baseLbl = tab.label.components(separatedBy: " (").first ?? tab.label
+                                            HStack(spacing: 4) {
+                                                quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
+                                                    .help("\(baseLbl) (⌘\(idx + 1))")
+                                                if tab.id == "done" && unreadDoneCount > 0 {
+                                                    HStack(spacing: 3) {
+                                                        Circle().fill(Ink.good).frame(width: 5.5, height: 5.5)
+                                                        Text("\(unreadDoneCount)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.good)
+                                                    }.padding(.trailing, 4)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
+                                    Text("\(visibleSessionTasks.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
+                                }
+                                Spacer()
+                                if unreadDoneCount >= 2 {
                                     Button {
                                         let ids = unreadDoneTasks.map(\.id)
                                         if isNamedProjectLead && !slug.isEmpty {
@@ -1294,31 +1326,14 @@ struct CalmRailV5RootView: View {
                                             s.markAllDoneTasksRead(taskIds: ids)
                                         }
                                     } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .medium))
-                                            Text("Mark all read").font(Ink.metaFont(.medium))
-                                        }
-                                        .foregroundStyle(Ink.muted)
-                                        .padding(.horizontal, 8).frame(height: 22)
-                                        .background(Ink.card, in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Ink.line))
-                                        .contentShape(Capsule())
+                                        Text("Mark all read").font(Ink.metaFont(.medium))
+                                            .foregroundStyle(Ink.muted)
+                                            .padding(.horizontal, 6).frame(height: 22)
+                                            .contentShape(Rectangle())
                                     }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
                                 }
-                                Spacer()
-                                if !filterTabs.isEmpty {
-                                    HStack(spacing: 2) {
-                                        ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
-                                            let baseLbl = tab.label.components(separatedBy: " (").first ?? tab.label
-                                            quietFilterTab(tab.label, active: effTaskFilter == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }
-                                                .help("\(baseLbl) (⌘\(idx + 1))")
-                                        }
-                                    }
-                                } else {
-                                    Text("\(visibleSessionTasks.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                                }
                             }
-                            let shownTasks = Array(visibleTasks.prefix(taskVisibleLimit))
+                            let shownGroups = Array(threadGroups.prefix(taskVisibleLimit))
                             LazyCard {
                                 if !ownerWaitingSubs.isEmpty {
                                     let n = ownerWaitingSubs.count
@@ -1342,29 +1357,27 @@ struct CalmRailV5RootView: View {
                                     }
                                     .padding(.horizontal, 16)
                                     .frame(minHeight: 42)
-                                    if !shownTasks.isEmpty { Hair() }
+                                    if !shownGroups.isEmpty { Hair() }
                                 }
-                                if visibleTasks.isEmpty && ownerWaitingSubs.isEmpty {
+                                if threadGroups.isEmpty && ownerWaitingSubs.isEmpty {
                                     Text(CalmRailModel.taskFilterEmptyMessage(for: effTaskFilter)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(14)
                                 }
-                                ForEach(Array(shownTasks.enumerated()), id: \.element.id) { idx, st in
+                                ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
                                     if idx > 0 { Hair() }
-                                    let m = CalmRailModel.rowMeta(for: st, now: s.now)
-                                    zeroSubtitleRow(
-                                        statusIcon: CalmRailModel.taskGlyph(for: st),
-                                        title: m.title,
-                                        right: m.rightText,
-                                        exception: m.isException,
-                                        alert: m.isAlert,
-                                        dimmed: CalmRailModel.taskRowIsReadDone(st)
-                                    ) { openTask(st.id) }
+                                    CalmRailThreadGroupView(
+                                        group: grp, s: s, sortedSubs: sortedSubs,
+                                        keepUnreadIds: $keepUnreadIds,
+                                        expandedThreads: $expandedThreads,
+                                        collapsedThreads: $collapsedThreads,
+                                        onOpenTask: { openTask($0) }
+                                    )
                                 }
-                                if visibleTasks.count > taskVisibleLimit {
+                                if threadGroups.count > taskVisibleLimit {
                                     Hair()
                                     Button { taskVisibleLimit += 60 } label: {
                                         HStack {
                                             Spacer()
-                                            Text("Show more (\(visibleTasks.count - taskVisibleLimit) remaining)")
+                                            Text("Show more (\(threadGroups.count - taskVisibleLimit) remaining)")
                                                 .font(Ink.metaFont(.medium))
                                                 .foregroundStyle(Ink.muted)
                                             Spacer()
@@ -1460,7 +1473,7 @@ private struct CalmRailShortcutsModifier: ViewModifier {
                 let m = ev.modifierFlags.intersection([.command, .option, .control, .shift]), ch = ev.charactersIgnoringModifiers?.lowercased() ?? ""
                 return MainActor.assumeIsolated {
                     guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
-                    if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2, "4": 3][ch] {
+                    if m == .command, b.canFilt, let idx = ["1": 0, "2": 1, "3": 2][ch] {
                         if let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
                         b.onFilt(idx); return true
                     }

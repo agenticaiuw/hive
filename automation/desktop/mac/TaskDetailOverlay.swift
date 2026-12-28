@@ -89,20 +89,28 @@ private struct UnreadNavStepper: View {
     }
 }
 
-@MainActor private final class UnreadKeyBox { var canPrev = false, canNext = false; var onStep: (Int) -> Void = { _ in } }
+@MainActor private final class UnreadKeyBox { var canPrev = false, canNext = false; var onStep: (Int) -> Void = { _ in }, onEscape: () -> Void = {} }
 private struct TaskOverlayUnreadKeyModifier: ViewModifier {
-    let canPrev, canNext: Bool; let onStep: (Int) -> Void
+    let canPrev, canNext: Bool; let onStep: (Int) -> Void; var onEscape: (() -> Void)? = nil
     @State private var monitor: Any? = nil; @State private var box = UnreadKeyBox()
     func body(content: Content) -> some View {
-        let _ = { box.canPrev = canPrev; box.canNext = canNext; box.onStep = onStep }()
+        let _ = { box.canPrev = canPrev; box.canNext = canNext; box.onStep = onStep; box.onEscape = onEscape ?? {} }()
         content.onAppear {
             guard monitor == nil else { return }; let b = box
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+                if ev.keyCode == 53 && ev.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                    return MainActor.assumeIsolated {
+                        guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
+                        if ImageLightboxPanel.shared.isVisible { return false }
+                        b.onEscape(); return true
+                    } ? nil : ev
+                }
                 let m = ev.modifierFlags.intersection([.command, .option, .control, .shift])
                 let d = m == .command ? (ev.keyCode == 33 ? -1 : ev.keyCode == 30 ? 1 : 0) : ((m.isEmpty || m == .option) ? (ev.keyCode == 123 ? -1 : ev.keyCode == 124 ? 1 : 0) : 0)
                 guard d != 0 else { return ev }
                 return MainActor.assumeIsolated {
                     guard NSApp.keyWindow == NSApp.mainWindow || NSApp.mainWindow == nil else { return false }
+                    if ImageLightboxPanel.shared.isVisible { return false }
                     if m != .command, let r = NSApp.keyWindow?.firstResponder, (r as? NSTextView)?.isEditable == true || (r as? NSTextField)?.isEditable == true { return false }
                     guard (d < 0 && b.canPrev) || (d > 0 && b.canNext) else { return false }
                     b.onStep(d); return true
@@ -114,6 +122,7 @@ private struct TaskOverlayUnreadKeyModifier: ViewModifier {
 
 struct TaskDetailOverlayCard: View {
     let tid: Int
+    var backLabel: String = "Back"
     @ObservedObject var s: IdeStore
     @Binding var pendingQuote: (id: Int, text: String)?
     @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
@@ -135,71 +144,243 @@ struct TaskDetailOverlayCard: View {
         } ?? []
         let sessTasks = IdeStore.sortPanelTasks(rawSessTasks)
 
-        ModalBackdrop(onDismiss: onClose) {
-            VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    if let item {
-                        TaskStatusIcon(task: item)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: onClose) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.left").font(.system(size: 11, weight: .semibold))
+                        Text(backLabel).font(Ink.metaFont(.medium)).lineLimit(1).truncationMode(.tail)
                     }
-                    Text(title)
-                        .font(Ink.subheadFont)
-                        .foregroundStyle(Ink.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(title)
-                    Spacer(minLength: 8)
-                    UnreadNavStepper(nav: unreadNav, onStep: onStepUnread)
-                    Button("Esc", action: onClose)
-                        .buttonStyle(HandPlain()).handCursor()
-                        .font(mono(12)).foregroundStyle(Ink.muted)
-                        .padding(.horizontal, 8).frame(height: 24)
-                        .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                        .help("Close task overlay (Esc), Focus reply (⌘⇧R)")
+                    .foregroundStyle(Ink.muted)
+                    .frame(maxWidth: 180, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 18).padding(.vertical, 12)
-                .background(Ink.card)
-                Hair()
+                .buttonStyle(HandPlain()).handCursor()
+                .help("Back to \(backLabel) (Esc)")
+                Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                 if let item {
-                    TaskOutcomeWorkspaceView(
-                        item: item,
-                        sessionTasks: sessTasks,
-                        keptUnread: keptUnread,
-                        centeredMaxWidth: CalmRailModel.readableColumnMaxWidth,
-                        showInlineDecisionSubmit: true,
-                        s: s,
-                        onQuote: onQuote,
-                        onSelectTask: onSelectTask,
-                        onToggleKeepUnread: { onToggleKeepUnread(item) }
-                    ).id(item.id)
-                    if !item.isOwnerTask {
-                        Hair()
-                        Composer(
-                            s: s,
-                            files: s.filesBinding(for: IdeStore.taskDetailDraftKey(for: item.id)),
-                            pendingQuote: $pendingQuote,
-                            pendingElement: $pendingElement,
-                            pendingAttachments: $pendingAttachments,
-                            focusToken: focusToken,
-                            fullWidth: false,
-                            sessionLevel: true,
-                            associatedTask: item,
-                            docked: true
-                        )
-                        .id("task-overlay-composer-\(item.id)")
-                        .background(Ink.card)
+                    TaskStatusIcon(task: item)
+                }
+                Text(title)
+                    .font(Ink.bodyFont(.medium))
+                    .foregroundStyle(Ink.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(title)
+                Spacer(minLength: 8)
+                if let item {
+                    let durText = CalmRailModel.compactDurationSummary(for: item, now: s.now, allTasks: s.allTasks, projects: s.projects)
+                    if !durText.isEmpty {
+                        Text(durText).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
                     }
+                }
+                UnreadNavStepper(nav: unreadNav, onStep: onStepUnread)
+                Button { s.rightPanelOpen.toggle() } label: {
+                    Image(systemName: "sidebar.right").font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(s.rightPanelOpen ? Ink.honey : Ink.muted)
+                        .padding(.horizontal, 8).frame(height: 28)
+                        .background(s.rightPanelOpen ? Ink.honeyBg : Ink.card, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(s.rightPanelOpen ? Ink.honey.opacity(0.45) : Ink.line))
+                }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
+            }
+            .padding(.horizontal, 24).frame(height: 48)
+            .background(Ink.bg)
+            Hair()
+            if let item {
+                TaskOutcomeWorkspaceView(
+                    item: item,
+                    sessionTasks: sessTasks,
+                    keptUnread: keptUnread,
+                    centeredMaxWidth: CalmRailModel.readableColumnMaxWidth,
+                    showInlineDecisionSubmit: true,
+                    s: s,
+                    onQuote: onQuote,
+                    onSelectTask: onSelectTask,
+                    onToggleKeepUnread: { onToggleKeepUnread(item) }
+                ).id(item.id)
+                if !item.isOwnerTask {
+                    Hair()
+                    Composer(
+                        s: s,
+                        files: s.filesBinding(for: IdeStore.taskDetailDraftKey(for: item.id)),
+                        pendingQuote: $pendingQuote,
+                        pendingElement: $pendingElement,
+                        pendingAttachments: $pendingAttachments,
+                        focusToken: focusToken,
+                        fullWidth: false,
+                        sessionLevel: true,
+                        associatedTask: item,
+                        docked: true
+                    )
+                    .id("task-overlay-composer-\(item.id)")
+                    .frame(maxWidth: CalmRailModel.readableColumnMaxWidth + 56)
+                    .frame(maxWidth: .infinity)
+                    .background(Ink.card)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Spinner()
+                    Text("Loading task…").font(Ink.metaFont).foregroundStyle(Ink.faint)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Ink.bg)
+        .modifier(TaskOverlayUnreadKeyModifier(canPrev: unreadNav.prevId != nil, canNext: unreadNav.nextId != nil, onStep: onStepUnread, onEscape: onClose))
+        .onReceive(NotificationCenter.default.publisher(for: FileMentionLinker.dismissOverlayNotification)) { _ in onClose() }
+    }
+}
+
+struct CalmRailTaskRowView: View {
+    let glyph: TaskStatusGlyph
+    let title: String
+    let right: String
+    var duration: String = ""
+    let exception: Bool
+    let alert: Bool
+    let dimmed: Bool
+    let isDone: Bool
+    let isUnread: Bool
+    var followUpCount: Int = 0
+    var threadExpanded: Bool = false
+    var isChild: Bool = false
+    var onToggleThread: (() -> Void)? = nil
+    var onToggleRead: (() -> Void)? = nil
+    let onOpen: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onOpen) {
+                HStack(spacing: 10) {
+                    TaskStatusIcon(glyph)
+                    Text(title)
+                        .font(Ink.bodyFont(.medium))
+                        .foregroundStyle(dimmed ? Ink.muted : Ink.text)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.contentShape(Rectangle())
+            }.buttonStyle(HandPlain()).handCursor()
+            if followUpCount > 0, let onToggleThread {
+                Button(action: onToggleThread) {
+                    HStack(spacing: 4) {
+                        Text("\(followUpCount) \(followUpCount == 1 ? "follow-up" : "follow-ups")")
+                            .font(Ink.metaFont(.medium).monospacedDigit())
+                        Image(systemName: threadExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Ink.faint)
+                    .padding(.horizontal, 6).frame(height: 22)
+                    .contentShape(Rectangle())
+                }.buttonStyle(HandPlain()).handCursor().help(threadExpanded ? "Collapse follow-ups" : "Expand follow-ups")
+            }
+            if isDone, let onToggleRead, hovering {
+                Button(action: onToggleRead) {
+                    Image(systemName: isUnread ? "checkmark" : "circle.fill")
+                        .font(.system(size: isUnread ? 10.5 : 6, weight: .semibold))
+                        .foregroundStyle(Ink.muted)
+                        .frame(width: 22, height: 22)
+                        .background(Ink.card, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
+                        .contentShape(RoundedRectangle(cornerRadius: 5))
+                }.buttonStyle(HandPlain()).handCursor().help(isUnread ? "Mark read" : "Mark unread")
+            }
+            if !duration.isEmpty {
+                Text(duration).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
+            }
+            if !right.isEmpty {
+                if exception {
+                    Text(right).font(Ink.metaFont(.medium)).foregroundStyle(alert ? Ink.alert : Ink.honey)
+                        .padding(.horizontal, 8).frame(height: 22)
+                        .background(alert ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 6)).fixedSize()
                 } else {
-                    VStack(spacing: 10) {
-                        Spinner()
-                        Text("Loading task…").font(Ink.metaFont).foregroundStyle(Ink.faint)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Text(right).font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1).fixedSize()
                 }
             }
-            .frame(minWidth: 560, idealWidth: 820, maxWidth: 860, minHeight: 460, idealHeight: 680, maxHeight: 760)
-            .background(Ink.bg)
-            .modifier(TaskOverlayUnreadKeyModifier(canPrev: unreadNav.prevId != nil, canNext: unreadNav.nextId != nil, onStep: onStepUnread))
-            .onReceive(NotificationCenter.default.publisher(for: FileMentionLinker.dismissOverlayNotification)) { _ in onClose() }
+            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+        }
+        .padding(.horizontal, isChild ? 10 : 14)
+        .frame(minHeight: isChild ? 36 : 42)
+        .background(hovering ? Ink.hover.opacity(0.45) : Color.clear, in: RoundedRectangle(cornerRadius: isChild ? 6 : 0))
+        .onHover { hovering = $0 }
+        .help(title)
+        .contextMenu {
+            if isDone, let onToggleRead {
+                Button { onToggleRead() } label: {
+                    Label(isUnread ? "Mark read" : "Mark unread", systemImage: isUnread ? "checkmark.circle" : "circle.fill")
+                }
+            }
+        }
+    }
+}
+
+struct CalmRailThreadGroupView: View {
+    let group: FollowUpThreadGroup
+    @ObservedObject var s: IdeStore
+    let sortedSubs: [SubagentItem]
+    @Binding var keepUnreadIds: Set<Int>
+    @Binding var expandedThreads: Set<Int>
+    @Binding var collapsedThreads: Set<Int>
+    let onOpenTask: (Int) -> Void
+
+    private func toggleRead(_ task: TaskItem) {
+        if CalmRailModel.isTaskUnreadDone(task) {
+            keepUnreadIds.remove(task.id)
+            s.markPanelTaskReadImmediately(task.id)
+        } else {
+            keepUnreadIds.insert(task.id)
+            s.recordOptimisticUnread(task.id)
+            s.setTaskReviewed(task, reviewed: false)
+        }
+    }
+
+    var body: some View {
+        let st = group.parent
+        let m = CalmRailModel.rowMeta(for: st, now: s.now, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+        let isDoneSt = CalmRailModel.isTaskDone(st), isUnrdSt = CalmRailModel.isTaskUnreadDone(st)
+        CalmRailTaskRowView(
+            glyph: group.rolledGlyph,
+            title: m.title,
+            right: m.rightText,
+            duration: m.durationText,
+            exception: m.isException,
+            alert: m.isAlert,
+            dimmed: CalmRailModel.taskRowIsReadDone(st),
+            isDone: isDoneSt,
+            isUnread: isUnrdSt,
+            followUpCount: group.children.count,
+            threadExpanded: group.expanded,
+            onToggleThread: group.children.isEmpty ? nil : {
+                if group.expanded { expandedThreads.remove(group.rootKey); collapsedThreads.insert(group.rootKey) }
+                else { collapsedThreads.remove(group.rootKey); expandedThreads.insert(group.rootKey) }
+            },
+            onToggleRead: isDoneSt ? { toggleRead(st) } : nil,
+            onOpen: { onOpenTask(st.id) }
+        )
+        if group.expanded && !group.children.isEmpty {
+            HStack(alignment: .top, spacing: 0) {
+                Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1).padding(.leading, 23).padding(.trailing, 10)
+                VStack(spacing: 0) {
+                    ForEach(group.children) { child in
+                        let cm = CalmRailModel.rowMeta(for: child, now: s.now, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects)
+                        let cDone = CalmRailModel.isTaskDone(child), cUnrd = CalmRailModel.isTaskUnreadDone(child)
+                        CalmRailTaskRowView(
+                            glyph: CalmRailModel.taskGlyph(for: child, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects),
+                            title: cm.title,
+                            right: cm.rightText,
+                            duration: cm.durationText,
+                            exception: cm.isException,
+                            alert: cm.isAlert,
+                            dimmed: CalmRailModel.taskRowIsReadDone(child),
+                            isDone: cDone,
+                            isUnread: cUnrd,
+                            isChild: true,
+                            onToggleRead: cDone ? { toggleRead(child) } : nil,
+                            onOpen: { onOpenTask(child.id) }
+                        )
+                    }
+                }.frame(maxWidth: .infinity)
+            }.padding(.bottom, 6)
         }
     }
 }

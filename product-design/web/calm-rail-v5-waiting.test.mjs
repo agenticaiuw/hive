@@ -65,8 +65,8 @@ test('#3815/#3819/#3820 Load earlier logs pagination, Transfer visibility & cont
     rightPanel: { open: true, tab: 'subagents' },
     esc,
   });
-  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('Not started (0)') && sessWaitHtml.includes('In progress (1)') && sessWaitHtml.includes('Unread (0)') && sessWaitHtml.includes('Done (0)'), 'Session filter bar must render exact 4 tabs');
-  assert.ok(sessWaitHtml.includes('Not started (⌘1 or Alt+1)') && sessWaitHtml.includes('Done (⌘4 or Alt+4)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
+  assert.ok(sessWaitHtml.includes('data-v5-atfilt="not_started"') && sessWaitHtml.includes('Not started (0)') && sessWaitHtml.includes('In progress (1)') && sessWaitHtml.includes('Done (0)') && !sessWaitHtml.includes('data-v5-atfilt="unread"'), 'Session filter bar must render exact 3 tabs without Unread');
+  assert.ok(sessWaitHtml.includes('Not started (⌘1 or Alt+1)') && sessWaitHtml.includes('Done (⌘3 or Alt+3)') && !sessWaitHtml.includes('Your tasks') && !sessWaitHtml.includes('Owner tasks'), 'Filter tabs must include shortcut hints and omit Your/Owner tasks');
   assert.ok(!sessWaitHtml.includes('data-v5-atfilt="waiting"') && !sessWaitHtml.includes('data-v5-atfilt="all"') && !sessWaitHtml.includes('Waiting (1)'), 'Session filter bar must omit All and Waiting toggles');
   assert.ok(sessWaitHtml.includes('1 subagent waiting for your reply') && sessWaitHtml.includes('data-v5-open-sub="task-3789"') && sessWaitHtml.includes('Open subagent'), 'Session Tasks card must show quiet nested row with Open subagent');
   assert.ok(sessWaitHtml.includes('Panel (1 waiting)'), 'rpToggleBtn must show owner-waiting count ahead of running');
@@ -431,7 +431,7 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
   assert.equal(staleAps.length, 0, 'decided approval must not flicker back on stale poll');
   assert.ok(aprGen > replyGen);
 
-  // #3959: Task overlay composer must NEVER inherit main project sessDraft when overlayDraft is empty/null
+  // #3959/#4186: Full-canvas Task Detail composer must NEVER inherit main project sessDraft when overlayDraft is empty/null
   const projSt = {
     now,
     projects: [{ slug: 'bopomo', name: 'bopomo', has_folder: true, lead_agent_id: 42, lead_task_id: 801 }],
@@ -448,11 +448,10 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
     overlayDraft: null,
     esc,
   });
-  const ovHtml = html.slice(html.indexOf('id="v5-task-overlay"'));
-  assert.ok(!ovHtml.includes('main project demo video prompt'), 'task overlay composer must NEVER copy main project draft');
-  assert.ok(html.slice(0, html.indexOf('id="v5-task-overlay"')).includes('main project demo video prompt'), 'main project composer must retain its own draft');
+  const ovHtml = html.slice(html.indexOf('id="v5-task-canvas"'));
+  assert.ok(!ovHtml.includes('main project demo video prompt'), 'task detail composer must NEVER copy main project draft');
 
-  // #3855: Reverse direction — typing/pasting plain text in task overlay composer must NEVER leak into main project composer
+  // #3855: Reverse direction — typing/pasting plain text in task detail composer must NEVER leak into main project composer
   const listeners = new Map();
   let curHtml = '';
   const fakeOvEditor = {
@@ -472,7 +471,7 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
     get innerHTML() { return curHtml; },
     set innerHTML(v) { curHtml = v; },
     contains: () => false,
-    querySelector: sel => (sel === '.v5-task-modal #v5-session-inp' ? fakeOvEditor : null),
+    querySelector: sel => (sel.includes('#v5-session-inp') ? fakeOvEditor : null),
     querySelectorAll: () => [],
     addEventListener: (ev, fn) => (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn),
   };
@@ -490,7 +489,7 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
     ctl.openProject('bopomo');
     ctl.openTaskOverlay(801);
     for (const fn of listeners.get('input') || []) fn({ target: fakeOvEditor });
-    // Also simulate paste targeting an editor inside the overlay form
+    // Also simulate paste targeting an editor inside the task detail form
     for (const fn of listeners.get('paste') || []) {
       fn({
         target: fakeOvEditor,
@@ -499,11 +498,11 @@ test('#3958 Optimistic waiting guard blocks stale poll flicker & #3959 task over
       });
     }
     ctl.closeTaskOverlay();
-    assert.ok(!curHtml.includes('task 801 private reply'), 'closing task overlay must never leak task draft into main project composer');
-    assert.ok(!curHtml.includes('id="v5-task-overlay"'), 'task overlay must be closed');
+    assert.ok(!curHtml.includes('task 801 private reply'), 'closing task detail must never leak task draft into main project composer');
+    assert.ok(!curHtml.includes('id="v5-task-canvas"'), 'task detail must be closed');
     ctl.openTaskOverlay(801);
-    const reopenedOv = curHtml.slice(curHtml.indexOf('id="v5-task-overlay"'));
-    assert.ok(reopenedOv.includes('task 801 private reply'), 'reopening task overlay must preserve its isolated task draft');
+    const reopenedOv = curHtml.slice(curHtml.indexOf('id="v5-task-canvas"'));
+    assert.ok(reopenedOv.includes('task 801 private reply'), 'reopening task detail must preserve its isolated task draft');
   } finally {
     globalThis.document = oDoc; globalThis.history = oHist; globalThis.location = oLoc;
   }
@@ -548,7 +547,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'not_started' },
     projects: deriveProjects(st3969), views: [], market: [], esc,
   });
-  assert.ok(html3969.includes('Not started (1)') && html3969.includes('In progress (1)') && html3969.includes('Unread (1)') && html3969.includes('Done (2)'), '4 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done/Unread');
+  assert.ok(html3969.includes('Not started (1)') && html3969.includes('In progress (1)') && html3969.includes('Done (2)') && !html3969.includes('Unread ('), '3 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done with unread indicator');
   assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
   assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
 
@@ -578,7 +577,7 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
     state: st3970, ui: { route: 'task', taskId: 901 },
     projects: deriveProjects(st3970), views: [], market: [], esc,
   });
-  assert.ok(htmlTask.includes('>General</button>') && !htmlTask.includes('>scratch<') && !htmlTask.includes('>Scratch<'), 'task route breadcrumb must show General, never scratch');
+  assert.ok((htmlTask.includes('>General</span></button>') || htmlTask.includes('>General</button>')) && !htmlTask.includes('>scratch<') && !htmlTask.includes('>Scratch<'), 'task route breadcrumb must show General, never scratch');
   const disAgents = deriveProjectAgents(st3970.tasks, st3970.projects);
   assert.equal(disAgents.find(a => a.rep.id === 902).title, 'Shared Name', 'same title across different projects must not collide');
   assert.equal(disAgents.find(a => a.rep.id === 903).title, 'Shared Name', 'same title across different projects must not collide');

@@ -75,6 +75,7 @@ struct LightboxItem: Equatable {
 
 @MainActor final class ImageLightboxPanel {
     static let shared = ImageLightboxPanel()
+    var isVisible: Bool { panel?.isVisible == true }
     private var panel: LightboxWindow?
     private var activeCanvas: ZoomCanvasView?
     private var activePillHost: FirstClickHostingView<ZoomPillView>?

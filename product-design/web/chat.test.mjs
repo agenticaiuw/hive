@@ -168,14 +168,15 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   assert.ok(aExt.includes('data-v5-atab-sess="tasks"') && aExt.includes('data-v5-atab-sess="logs"') && !aExt.includes('data-v5-atab-sess="subagents"') && !aExt.includes('Live App') && !aExt.includes('class="ov-menu"') && !aExt.includes('Running subagents') && aExt.includes('id="v5-rpanel"') && aExt.includes('Subagents (2)') && aExt.includes('Live helper') && aExt.includes('Transfer to Hive') && aExt.includes('id="v5-session-composer"') && aExt.includes('Image 1') && aExt.includes('Follow up: Review external PR') && !aExt.includes('·'));
   assert.ok(aSub.includes('← Subagents') && aSub.includes('Running checks') && !aNat.includes('Resume in External') && !aExt.includes('Resume in External') && aNat.includes('Running in Cloud') && aNat.includes('data-v5-runtime="Cloud"') && !aNat.includes('·') && aExt.includes('Running locally'));
   assert.ok(taskStatusIconHtml({ status: 'working' }).includes('v5-st-spin') && taskStatusIconHtml(state.tasks[4]).includes('v5-st-unread') && taskStatusIconHtml(state.tasks[5]).includes('v5-st-read') && taskStatusIconHtml(state.tasks[0]).includes('v5-st-wait') && taskStatusIconHtml({ status: 'needs', needs_is_error: true }).includes('v5-st-err') && taskStatusIconHtml({ status: 'waiting_on' }).includes('v5-st-dep'));
-  assert.ok(aNat.includes('class="v5-srow" data-v5-task="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['not_started', 'Not started (2)'], ['in_progress', 'In progress (3)'], ['unread', 'Unread (1)'], ['done', 'Done (5)']]);
-  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['not_started', 'Not started (0)'], ['in_progress', 'In progress (0)'], ['unread', 'Unread (0)'], ['done', 'Done (4)']]);
+  assert.ok(aNat.includes('data-v5-task-row="405"') && aNat.includes('data-v5-task="405" title="Completed report"><span class="v5-st v5-st-unread"') && aNat.includes('class="v5-srow is-read" data-v5-task-row="406"') && aNat.includes('data-v5-task="406" title="Reviewed report"><span class="v5-st v5-st-read"'));
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 2, inProgress: 3, unread: 1, done: 5 }), [['not_started', 'Not started (2)'], ['in_progress', 'In progress (3)'], ['done', 'Done (5)']]);
+  assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 4 }), [['not_started', 'Not started (0)'], ['in_progress', 'In progress (0)'], ['done', 'Done (4)']]);
   assert.deepEqual(buildTaskFilterTabs({ notStarted: 0, inProgress: 0, unread: 0, done: 0 }), []);
-  assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'unread');
-  assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'unread');
+  assert.equal(effectiveTaskFilter('all', buildTaskFilterTabs({ done: 4 })), 'done');
+  assert.equal(effectiveTaskFilter('waiting', buildTaskFilterTabs({ done: 4 })), 'done');
+  assert.equal(effectiveTaskFilter('unread', buildTaskFilterTabs({ done: 4 })), 'done');
   assert.equal(effectiveTaskFilter('in_progress', buildTaskFilterTabs({ done: 4 })), 'in_progress');
-  assert.ok(taskNeedsHtml.includes('data-v5-agent="x:codex:a1"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
+  assert.ok(taskNeedsHtml.includes('id="v5-task-canvas"') && !taskNeedsHtml.includes('data-v5-sesstasks') && !taskNeedsHtml.includes('Tasks (2)') && !taskNeedsHtml.includes('id="v5-task-reply"') && !taskNeedsHtml.includes('id="v5-decision-reply"') && taskNeedsHtml.includes('id="v5-session-composer"') && taskNeedsHtml.includes('Draft kept in task') && taskNeedsHtml.includes('Cited snippet from outcome'));
   assert.ok(taskDoneHtml.includes('id="v5-session-composer"') && !taskDoneHtml.includes('id="v5-task-reply"') && !taskDoneHtml.includes('id="v5-decision-reply"') && !taskDoneHtml.includes('data-v5-sesstasks'));
   assert.ok(!taskOwnerHtml.includes('id="v5-session-composer"'));
   assert.ok(addonsMain.includes('Code Atlas') && !addonsMain.includes('Alpha Project'));
@@ -185,12 +186,12 @@ test('Unified shell Project -> Agent Session -> Task hierarchy, stable session n
   const fields = [{ id: 'ring', label: 'Rollout ring', kind: 'choice', default: 'canary', options: [{ value: 'canary', label: 'Canary', recommended: true }, { value: 'prod', label: 'Production' }] }, { id: 'note', label: 'Release note', kind: 'text', default: 'Ready to ship', required: true }, { id: 'notify', label: 'Notify team', kind: 'toggle', default: 'false' }, { id: 'ack', label: 'Checks verified', kind: 'confirm', default: 'true', required: true }], defs = defaultStructuredAnswers(fields), clarify = { id: 'c-2874', task_id: 2874, question: 'Confirm release details', fields }, task = { id: 2874, title: 'Ship v5', status: 'needs', outcome: 'Prepared release candidate.', clarify, updated: 9000 };
   assert.deepEqual([defs, isStructuredReviewModified(fields, defs), isStructuredReviewModified(fields, { ...defs, ring: 'prod' }), validateStructuredReview(fields, defs).valid, validateStructuredReview(fields, { ...defs, note: ' ', ack: false }).missing.map(m => m.id)], [{ ring: 'canary', note: 'Ready to ship', notify: false, ack: true }, false, true, true, ['note', 'ack']]);
   const wsHtml = taskOutcomeWorkspaceHtml({ inspected: task, det: { id: 2874, outcome: 'Prepared release candidate.', updated: 9000 }, now: 9000, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc });
-  assert.ok(wsHtml.includes('id="structured-review"') && wsHtml.includes('Approve defaults') && !wsHtml.includes('id="inline-decision"') && wsHtml.indexOf('Prepared release candidate.') < wsHtml.indexOf('id="structured-review"'));
-  assert.ok(structuredReviewHtml({ task, clarify, values: { ...defs, ring: 'prod', notify: true }, esc }).includes('Confirm &amp; send') && !taskOutcomeWorkspaceHtml({ inspected: { id: 2875, title: 'Other', status: 'needs', outcome: 'Other.', clarify, updated: 9000 }, det: { id: 2875, outcome: 'Other.', updated: 9000 }, now: 9000, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc }).includes('id="structured-review"'));
+  assert.ok(wsHtml.includes('id="structured-review"') && !wsHtml.includes('Approve defaults') && !wsHtml.includes('data-sr-submit') && !wsHtml.includes('id="inline-decision"') && wsHtml.indexOf('Prepared release candidate.') < wsHtml.indexOf('id="structured-review"'));
+  assert.ok(structuredReviewHtml({ task, clarify, values: { ...defs, ring: 'prod', notify: true }, esc }).includes('Reset defaults') && !taskOutcomeWorkspaceHtml({ inspected: { id: 2875, title: 'Other', status: 'needs', outcome: 'Other.', clarify, updated: 9000 }, det: { id: 2875, outcome: 'Other.', updated: 9000 }, now: 9000, ago: () => 'now', stepInfo: s => ({ label: s.text }), esc }).includes('id="structured-review"'));
   const calls = []; let sent = null;
   bindStructuredReviewHandlers({ api: async (url, body, method) => { calls.push({ url, body, method }); return { ok: true }; }, getClarify: tid => +tid === 2874 ? clarify : null, onSubmitted: (_t, p) => { sent = p; }, note: () => {}, rerender: () => {} });
   globalThis.__hiveSrSet(2874, 'c-2874', 'ring', 'prod'); globalThis.__hiveSrSet(2874, 'c-2874', 'notify', true); await globalThis.__hiveSrSubmit(2874, 'c-2874');
-  assert.deepEqual([calls.length, calls[0].url, calls[0].method, calls[0].body.answers, sent], [1, '/api/tasks/2874/clarify', 'POST', { ring: 'prod', note: 'Ready to ship', notify: true, ack: true }, buildStructuredReviewPayload(fields, { ring: 'prod', note: 'Ready to ship', notify: true, ack: true })]);
+  assert.deepEqual([calls.length, calls[0].url, calls[0].method, calls[0].body.answers, sent.answers], [1, '/api/tasks/2874/clarify', 'POST', { ring: 'prod', note: 'Ready to ship', notify: true, ack: true }, { ring: 'prod', note: 'Ready to ship', notify: true, ack: true }]);
   assert.ok(calls[0].body.answer.includes('- Rollout ring: Production') && calls[0].body.answer.includes('- Notify team: Yes'));
 });
 
@@ -391,11 +392,10 @@ test('Web single Project Lead, zero subagents on Agents lists, owner/agent task 
     overlayOutcomeHtml: '<div class="md-body">Verified outcome</div>',
     esc,
   });
-  // Renders directly into single Lead Agent tabs (Tasks | Logs only, NO Live App, NO top Subagents), keeps owner tasks separated, and renders floating modal overlay on top of the Tasks list.
-  assert.ok(html.includes('data-v5-atab-sess="tasks"') && html.includes('data-v5-atab-sess="logs"') && !html.includes('data-v5-atab-sess="subagents"') && !html.includes('Live App'));
-  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="browser"'));
+  // Option A (#4186): Full-canvas Task Detail renders directly inside #v5-main without dimmed modal backdrop.
+  assert.ok(html.includes('id="v5-task-canvas"') && html.includes('Verified outcome') && !html.includes('v5-task-backdrop') && !html.includes('data-v5-ov-pane'));
+  assert.ok(html.includes('id="v5-rpanel"') && html.includes('data-v5-rptab="subagents"') && html.includes('data-v5-rptab="files"') && html.includes('data-v5-rptab="changes"') && html.includes('data-v5-rptab="browser"'));
   assert.ok(!html.includes('Your tasks') && !html.includes('Owner tasks') && !html.includes('Approve App Store metadata'));
-  assert.ok(html.includes('v5-task-modal') && html.includes('Verified outcome') && !html.includes('data-v5-ov-pane'));
   assert.ok(html.includes('Ship core API'));
 
   // #3288 Inspecting child_task subagent renders transcript inside right-side Subagents inspector
@@ -638,7 +638,7 @@ test('#3361 Task composer auto-associates sent messages with active task, render
     });
     ctl.openAgent('a:50', 3220, 'tasks');
     ctl.openTaskOverlay(3220);
-    assert.ok(htmlNow.includes('Reply about this task…') && htmlNow.includes('data-v5-assoc-task="3220"'), 'Task overlay composer must show task-scoped placeholder');
+    assert.ok(htmlNow.includes('Follow up on this task…') && htmlNow.includes('data-v5-assoc-task="3220"'), 'Task Detail composer must show task-scoped placeholder');
     const inp = { value: 'Can we clean up the top bar?' };
     for (const fn of listeners.get('submit') || []) {
       await fn({ preventDefault() {}, target: { id: 'v5-session-composer', querySelector: () => inp } });

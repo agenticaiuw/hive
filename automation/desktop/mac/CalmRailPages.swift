@@ -39,17 +39,14 @@ extension CalmRailV5RootView {
                     HStack(spacing: 8) {
                         Text("Ready to review").font(Ink.subheadFont).foregroundStyle(Ink.text)
                         Spacer()
-                        Button { s.markAllDoneTasksRead() } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.circle").font(.system(size: 11, weight: .medium))
+                        if readyToReview.count >= 2 {
+                            Button { s.markAllDoneTasksRead() } label: {
                                 Text("Mark all read").font(Ink.metaFont(.medium))
-                            }
-                            .foregroundStyle(Ink.muted)
-                            .padding(.horizontal, 8).frame(height: 22)
-                            .background(Ink.card, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Ink.line))
-                            .contentShape(Capsule())
-                        }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
+                                    .foregroundStyle(Ink.muted)
+                                    .padding(.horizontal, 6).frame(height: 22)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
+                        }
                         Text("\(readyToReview.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.good)
                     }
                     Card {

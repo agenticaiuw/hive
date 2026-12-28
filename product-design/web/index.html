@@ -726,7 +726,7 @@ async function cancelQueuedMsg(mid) {
 }
 async function sendQueuedMsgNow(mid) {
   if (!chat) return;
-  try { const r = await api(`/api/tasks/${chat}/queue/${mid}/send`, {}); queuedMessages = r.queued_messages || []; renderQueuedBanner(); await tick(); }
+  try { const r = await api(`/api/tasks/${chat}/queue/${mid}/send`, {}); queuedMessages = r.queued_messages || []; renderQueuedBanner(); await tick(); if (v5?.isActive()) v5.render(true); }
   catch (e) { note(e.message); }
 }
 window.__hiveOpenThreads = new Set();

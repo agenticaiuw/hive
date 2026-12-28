@@ -528,9 +528,103 @@ const ST_ICONS = {
   idle: '<span class="v5-st" aria-hidden="true"><span class="v5-st-idle"></span></span>',
 };
 export const statusIconHtml = kind => ST_ICONS[kind] || ST_ICONS.idle;
-export const taskStatusIconHtml = t => statusIconHtml(t?.status === 'working' ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : isTaskDone(t) ? (isTaskUnreadDone(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
+export function parseTaskDependsOnIds(t) {
+  if (!t) return [];
+  const out = [];
+  const push = v => { const n = Number(v); if (n > 0 && !out.includes(n)) out.push(n); };
+  if (Array.isArray(t.depends_on_ids)) for (const x of t.depends_on_ids) push(x);
+  if (Array.isArray(t.blocked_by)) for (const x of t.blocked_by) push(x);
+  if (typeof t.depends_on_json === 'string' && t.depends_on_json.trim()) {
+    try { const arr = JSON.parse(t.depends_on_json); if (Array.isArray(arr)) for (const x of arr) push(x); } catch {}
+  }
+  push(t.depends_on);
+  return out;
+}
+const normalizeTaskCtx = ctx => {
+  if (!ctx) return { allTasks: [], subagents: [], projects: [] };
+  if (Array.isArray(ctx)) return { allTasks: ctx, subagents: [], projects: [] };
+  return { allTasks: ctx.allTasks || ctx.tasks || [], subagents: ctx.subagents || [], projects: ctx.projects || [] };
+};
+export function activeBackingSubagent(t, ctx = null) {
+  if (!t || t.status !== 'waiting_on') return null;
+  const depIds = parseTaskDependsOnIds(t);
+  if (!depIds.length) return null;
+  const { allTasks, subagents, projects } = normalizeTaskCtx(ctx);
+  for (const did of depIds) {
+    const liveSub = (subagents || []).find(s => Number(s?.task_id) === did && isSubWorking(s));
+    if (liveSub) return { id: did, name: cleanLabel(liveSub.name || liveSub.prompt || ''), status: liveSub.status || 'working' };
+  }
+  if (allTasks.length) {
+    const byId = new Map();
+    for (const x of allTasks) if (x && Number(x.id) > 0) byId.set(Number(x.id), x);
+    for (const did of depIds) {
+      const dep = byId.get(did);
+      if (dep && dep.status === 'working' && (isSub(dep, projects) || Number(dep.parent_task_id || 0) > 0 || dep.agent_role === 'subagent' || dep.mode === 'subagent')) {
+        return { id: did, name: cleanLabel(dep.session_title || dep.title || ''), status: dep.status };
+      }
+    }
+  }
+  return null;
+}
+export const isSubagentBackedWorking = (t, ctx = null) => Boolean(activeBackingSubagent(t, ctx));
+export function waitingBlockerLabel(t, ctx = null) {
+  if (!t || t.status !== 'waiting_on') return '';
+  const sub = activeBackingSubagent(t, ctx);
+  if (sub) {
+    const nm = sub.name.length > 26 ? `${sub.name.slice(0, 25)}…` : sub.name;
+    return nm ? `Running: ${nm}` : 'Subagent working';
+  }
+  const { allTasks } = normalizeTaskCtx(ctx);
+  const depIds = parseTaskDependsOnIds(t);
+  const depTitles = Array.isArray(t.depends_on_titles) ? t.depends_on_titles : [];
+  const byId = new Map();
+  for (const x of allTasks) if (x && Number(x.id) > 0) byId.set(Number(x.id), x);
+  for (let i = 0; i < depIds.length; i++) {
+    const did = depIds[i], dep = byId.get(did);
+    if (dep && dep.status === 'done') continue;
+    const rawTitle = cleanLabel(dep?.title || depTitles[i] || '');
+    if (rawTitle) {
+      const shortT = rawTitle.length > 28 ? `${rawTitle.slice(0, 27)}…` : rawTitle;
+      return `Waiting on ${shortT}`;
+    }
+    return `Waiting on #${did}`;
+  }
+  const prog = String(t.progress || '').replace(/^\[(?:blocked|queued|waiting)\]\s*/i, '').trim();
+  if (/^waiting on\s+/i.test(prog)) {
+    const cleaned = cleanLabel(prog.replace(/\s*\(overlapping[^)]*\)\s*$/i, '').replace(/\s*\(shared resource:[^)]*\)\s*$/i, ''));
+    if (cleaned) return cleaned.length > 36 ? `${cleaned.slice(0, 35)}…` : cleaned;
+  }
+  return 'Waiting';
+}
+export const taskStatusIconHtml = (t, ctx = null) => statusIconHtml(t?.status === 'working' || isSubagentBackedWorking(t, ctx) ? 'running' : t?.status === 'needs' ? (isNeedsError(t) ? 'error' : 'waiting') : isTaskDone(t) ? (isTaskUnreadDone(t) ? 'unreadDone' : 'readDone') : t?.status === 'waiting_on' ? 'dependency' : 'idle');
+const fmtCompactMins = m => { const n = Math.max(0, Math.round(Number(m) || 0)); if (n < 60) return `${n}m`; const h = Math.floor(n / 60), rm = n % 60; return rm > 0 ? `${h}h ${rm}m` : `${h}h`; };
+const fmtCompactSecs = s => { const n = Math.max(0, Math.round(Number(s) || 0)); if (n < 60) return `${n}s`; return fmtCompactMins(Math.floor(n / 60)); };
+export function formatTaskDurationCompact(t, now = Date.now(), ctx = null) {
+  if (!t) return '';
+  const estMins = Math.max(0, Math.round(Number(t.estimated_mins || 0)));
+  const isWork = t.status === 'working' || isSubagentBackedWorking(t, ctx);
+  const done = isTaskDone(t);
+  const sAt = Number(t.started_at || 0), cAt = Number(t.completed_at || 0), uAt = Number(t.updated || 0);
+  const actSecs = Number(t.active_mins) > 0
+    ? Math.round(Number(t.active_mins) * 60)
+    : (Number(t.active_ms) > 0
+      ? Math.round(Number(t.active_ms) / 1000)
+      : (done && sAt > 0 && Math.max(cAt, uAt) >= sAt
+        ? Math.round((Math.max(cAt, uAt) - sAt) / 1000)
+        : (isWork && sAt > 0 ? Math.max(0, Math.round((now - sAt) / 1000)) : 0)));
+  if (isWork) {
+    if (actSecs > 0 && estMins > 0) return `${fmtCompactSecs(actSecs)} / ~${fmtCompactMins(estMins)}`;
+    if (actSecs > 0) return fmtCompactSecs(actSecs);
+    return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
+  }
+  if (done) {
+    if (actSecs > 0) return `Took ${fmtCompactSecs(actSecs)}`;
+    return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
+  }
+  return estMins > 0 ? `~${fmtCompactMins(estMins)}` : '';
+}
 export const agentStatusIconHtml = a => statusIconHtml(a?.hasError ? 'error' : (a?.waiting || 0) > 0 ? 'waiting' : (a?.working || 0) > 0 ? 'running' : (a?.unreadDone || 0) > 0 ? 'unreadDone' : (a?.done || 0) > 0 ? 'readDone' : 'idle');
-export const TASK_FILTER_IDS = ['not_started', 'in_progress', 'unread', 'done'];
+export const TASK_FILTER_IDS = ['not_started', 'in_progress', 'done'];
 export const TASK_FILTER_SCOPE_KEY = 'hive.v5.taskFilterByScope';
 const isSessionRootAnchor = t => Boolean(t && t.mode !== 'checklist' && (t.is_session_root === true || t.mode === 'direct' || t.mode === 'worker'));
 const isActiveSessionTask = t => Boolean(t && (t.status === 'working' || t.status === 'needs'));
@@ -543,56 +637,119 @@ export function filterVisibleSessionTasks(tasks = []) {
 const hasCompletedDeliverable = t => Number(t?.completed_at || 0) > 0 && Boolean(String(t?.outcome || '').trim());
 export const isTaskDone = t => Boolean(t && (t.status === 'done' || (t.status === 'idle' && hasCompletedDeliverable(t))));
 export const isTaskUnreadDone = t => isTaskDone(t) && (t.status === 'done' ? isPanelTaskUnread(t) : !(Number(t?.reviewed_at) > 0 && Number(t?.reviewed_at) >= Number(t?.updated)));
-export const isTaskNotStarted = t => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && t.status !== 'working');
-export const isTaskInProgress = t => Boolean(t && t.status === 'working');
-export function matchesTaskFilter(t, filter) {
+export const isTaskInProgress = (t, ctx = null) => Boolean(t && (t.status === 'working' || isSubagentBackedWorking(t, ctx)));
+export const isTaskNotStarted = (t, ctx = null) => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && !isTaskInProgress(t, ctx));
+export function matchesTaskFilter(t, filter, ctx = null) {
   if (!t) return false;
-  if (filter === 'not_started') return isTaskNotStarted(t);
-  if (filter === 'in_progress') return isTaskInProgress(t);
-  if (filter === 'done') return isTaskDone(t);
-  return isTaskUnreadDone(t);
+  const f = effectiveTaskFilter(filter);
+  if (f === 'not_started') return isTaskNotStarted(t, ctx);
+  if (f === 'in_progress') return isTaskInProgress(t, ctx);
+  return isTaskDone(t);
 }
-export function countTaskFilterBuckets(tasks = []) {
+export function countTaskFilterBuckets(tasks = [], ctx = null) {
   let notStarted = 0, inProgress = 0, unread = 0, done = 0;
   for (const t of tasks || []) {
     if (!t || t.status === 'dropped') continue;
     if (isTaskDone(t)) { done++; if (isTaskUnreadDone(t)) unread++; }
-    else if (isTaskNotStarted(t)) notStarted++;
-    else inProgress++;
+    else if (isTaskInProgress(t, ctx)) inProgress++;
+    else notStarted++;
   }
   return { notStarted, inProgress, unread, done };
 }
+export function sortDoneTasks(tasks = []) {
+  return [...(tasks || [])].sort((a, b) => {
+    const au = isTaskUnreadDone(a) ? 0 : 1, bu = isTaskUnreadDone(b) ? 0 : 1;
+    if (au !== bu) return au - bu;
+    return (+(b?.updated || b?.at || 0) - +(a?.updated || a?.at || 0)) || ((Number(b?.id) || 0) - (Number(a?.id) || 0));
+  });
+}
+const threadStatusRank = (t, ctx) => {
+  if (!t) return 5;
+  if (t.status === 'needs') return isNeedsError(t) ? 0 : 1;
+  if (isTaskInProgress(t, ctx)) return 2;
+  if (isTaskUnreadDone(t)) return 3;
+  if (!isTaskDone(t)) return 4;
+  return 5;
+};
+const threadStatusKind = (t, ctx) => {
+  if (!t) return 'idle';
+  if (t.status === 'needs') return isNeedsError(t) ? 'error' : 'waiting';
+  if (isTaskInProgress(t, ctx)) return 'running';
+  if (isTaskUnreadDone(t)) return 'unreadDone';
+  if (!isTaskDone(t)) return t.status === 'waiting_on' ? 'dependency' : 'idle';
+  return 'readDone';
+};
+export function groupFollowUpThreads(tasks = [], { allTasks = [], subagents = [], projects = [], expandedSet = null, collapsedSet = null } = {}) {
+  const list = (tasks || []).filter(Boolean);
+  if (!list.length) return [];
+  const ctx = { allTasks: allTasks.length ? allTasks : list, subagents, projects };
+  const byId = new Map(list.map(t => [Number(t.id), t]));
+  const resolveRootKey = t => {
+    const tr = Number(t?.thread_root_id || 0);
+    if (tr > 0) return tr;
+    let cur = t, guard = 0;
+    while (cur && Number(cur.follows_up_id || 0) > 0 && guard++ < 16) {
+      const parentId = Number(cur.follows_up_id);
+      const p = byId.get(parentId);
+      if (!p) return parentId;
+      if (Number(p.thread_root_id || 0) > 0) return Number(p.thread_root_id);
+      cur = p;
+    }
+    return Number(cur?.id || t?.id || 0);
+  };
+  const groups = new Map(), order = [];
+  for (const t of list) {
+    const rk = resolveRootKey(t);
+    if (!groups.has(rk)) { groups.set(rk, []); order.push(rk); }
+    groups.get(rk).push(t);
+  }
+  return order.map(rootKey => {
+    const raw = groups.get(rootKey);
+    if (raw.length === 1) {
+      const only = raw[0];
+      return { rootKey, parent: only, children: [], rolledStatusKind: threadStatusKind(only, ctx), rolledTask: only, defaultExpanded: false, expanded: false };
+    }
+    const byIdAsc = [...raw].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+    const parent = byIdAsc.find(x => Number(x.id) === rootKey) || byIdAsc[0];
+    const children = byIdAsc.filter(x => Number(x.id) !== Number(parent.id));
+    let rolledTask = parent, bestRank = threadStatusRank(parent, ctx);
+    for (const c of children) {
+      const r = threadStatusRank(c, ctx);
+      if (r < bestRank) { bestRank = r; rolledTask = c; }
+    }
+    const defaultExpanded = children.some(c => c.status === 'needs' || isTaskInProgress(c, ctx) || isTaskUnreadDone(c));
+    const expanded = expandedSet?.has?.(rootKey) ? true : (collapsedSet?.has?.(rootKey) ? false : defaultExpanded);
+    return { rootKey, parent, children, rolledStatusKind: threadStatusKind(rolledTask, ctx), rolledTask, defaultExpanded, expanded };
+  });
+}
 const agentVisibleTasks = a => filterVisibleSessionTasks(a?.tasks || []);
-export const countAgentFilterBuckets = (agents = []) => ({
-  notStarted: agents.filter(a => agentVisibleTasks(a).some(isTaskNotStarted)).length,
-  inProgress: agents.filter(a => agentVisibleTasks(a).some(isTaskInProgress)).length,
+export const countAgentFilterBuckets = (agents = [], ctx = null) => ({
+  notStarted: agents.filter(a => agentVisibleTasks(a).some(t => isTaskNotStarted(t, ctx))).length,
+  inProgress: agents.filter(a => agentVisibleTasks(a).some(t => isTaskInProgress(t, ctx))).length,
   unread: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a).some(isTaskUnreadDone) : a.unreadDone > 0)).length,
   done: agents.filter(a => (a?.tasks?.length ? agentVisibleTasks(a).some(isTaskDone) : a.done > 0)).length,
 });
-export const matchesAgentFilter = (a, filter) => {
+export const matchesAgentFilter = (a, filter, ctx = null) => {
   if (!a) return false;
-  const vt = agentVisibleTasks(a);
-  if (filter === 'not_started') return vt.some(isTaskNotStarted);
-  if (filter === 'in_progress') return vt.some(isTaskInProgress);
-  if (filter === 'done') return a.tasks?.length ? vt.some(isTaskDone) : a.done > 0;
-  return a.tasks?.length ? vt.some(isTaskUnreadDone) : a.unreadDone > 0;
+  const f = effectiveTaskFilter(filter), vt = agentVisibleTasks(a);
+  if (f === 'not_started') return vt.some(t => isTaskNotStarted(t, ctx));
+  if (f === 'in_progress') return vt.some(t => isTaskInProgress(t, ctx));
+  return a.tasks?.length ? vt.some(isTaskDone) : a.done > 0;
 };
 export function buildTaskFilterTabs({ notStarted = 0, inProgress = 0, unread = 0, done = 0 } = {}) {
   if (!(notStarted + inProgress + unread + done > 0)) return [];
   return [
     ['not_started', `Not started (${notStarted})`],
     ['in_progress', `In progress (${inProgress})`],
-    ['unread', `Unread (${unread})`],
     ['done', `Done (${done})`],
   ];
 }
-export const effectiveTaskFilter = (current, _tabs = []) => TASK_FILTER_IDS.includes(current) ? current : 'unread';
+export const effectiveTaskFilter = (current, _tabs = []) => TASK_FILTER_IDS.includes(current) ? current : 'done';
 export const taskFilterEmptyText = filter => ({
   not_started: 'No dependent tasks waiting to start.',
   in_progress: 'No tasks in progress.',
-  unread: 'No unread tasks.',
   done: 'No completed tasks yet.',
-}[filter] || 'No unread tasks.');
+}[effectiveTaskFilter(filter)] || 'No completed tasks yet.');
 export function loadSavedTaskFilter(scopeKey, fallbackMap = null) {
   try {
     const ls = globalThis.localStorage;
@@ -600,23 +757,26 @@ export function loadSavedTaskFilter(scopeKey, fallbackMap = null) {
       const raw = ls.getItem(TASK_FILTER_SCOPE_KEY);
       if (raw) {
         const map = JSON.parse(raw), val = map && scopeKey ? map[scopeKey] : '';
+        if (val === 'unread') return 'done';
         if (TASK_FILTER_IDS.includes(val)) return val;
       }
-      return 'unread';
+      return 'done';
     }
   } catch {}
   const mem = scopeKey && fallbackMap ? fallbackMap.get(scopeKey) : '';
-  return TASK_FILTER_IDS.includes(mem) ? mem : 'unread';
+  if (mem === 'unread') return 'done';
+  return TASK_FILTER_IDS.includes(mem) ? mem : 'done';
 }
 export function saveTaskFilter(scopeKey, filter, fallbackMap = null) {
-  if (!scopeKey || !TASK_FILTER_IDS.includes(filter)) return;
-  if (fallbackMap) fallbackMap.set(scopeKey, filter);
+  const norm = effectiveTaskFilter(filter);
+  if (!scopeKey || !TASK_FILTER_IDS.includes(norm)) return;
+  if (fallbackMap) fallbackMap.set(scopeKey, norm);
   try {
     const ls = globalThis.localStorage;
     if (!ls?.setItem) return;
     const raw = ls.getItem?.(TASK_FILTER_SCOPE_KEY);
     const map = raw ? (JSON.parse(raw) || {}) : {};
-    map[scopeKey] = filter;
+    map[scopeKey] = norm;
     ls.setItem(TASK_FILTER_SCOPE_KEY, JSON.stringify(map));
   } catch {}
 }
@@ -746,7 +906,7 @@ export const filterShortcutIndex = e => {
   if (!e || e.isComposing || e.shiftKey || isEditableKeyTarget(e.target)) return -1;
   const mod = Boolean((e.metaKey || e.ctrlKey) && !e.altKey) || Boolean(e.altKey && !e.metaKey && !e.ctrlKey);
   if (!mod) return -1;
-  const n = ['1', '2', '3', '4'].indexOf(String(e.key || ''));
+  const n = ['1', '2', '3'].indexOf(String(e.key || ''));
   return n >= 0 ? n : -1;
 };
 export const isReviewUnreadShortcut = e => {

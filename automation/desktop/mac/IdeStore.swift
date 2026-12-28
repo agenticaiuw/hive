@@ -82,6 +82,9 @@ final class IdeStore: ObservableObject {
     @Published var taskOutcomes: [Int: TaskOutcomeDetail] = [:]
     @Published var lastOpenedTaskBySession: [String: Int] = [:]; @Published var activeOutcomeTaskId: Int? = nil
     @Published var selectedClarifyOption: ClarifyOption? = nil; @Published var answeredClarifyKey: String? = nil
+    @Published var structuredReviewValues: [Int: [String: String]] = [:]
+    @Published var detachedClarifyTaskIds: Set<Int> = []
+    @Published var structuredReviewAttemptedIds: Set<Int> = []
     var optimisticReadAt: [Int: (ts: Int64, at: Int64)] = [:], optimisticUnreadAt: [Int: Int64] = [:], optimisticProjectReadAllAt: [String: (ts: Int64, at: Int64)] = [:]
     var optimisticClearedWaiting: [Int: (baseUpdated: Int64, at: Int64, gen: Int)] = [:]
     var optimisticDecidedApprovals: [String: (at: Int64, gen: Int)] = [:]

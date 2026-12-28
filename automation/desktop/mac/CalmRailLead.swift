@@ -63,6 +63,7 @@ struct CalmRailViewCollection: Identifiable, Equatable {
 struct CalmRailRowMeta: Equatable {
     let title, rightText: String
     let isException, isAlert: Bool
+    var durationText: String = ""
 }
 
 struct CalmRailProjectLead: Equatable {
@@ -448,34 +449,133 @@ extension CalmRailModel {
     }
 }
 
+struct FollowUpThreadGroup: Identifiable, Equatable {
+    var id: Int { rootKey }
+    let rootKey: Int
+    let parent: TaskItem
+    let children: [TaskItem]
+    let rolledGlyph: TaskStatusGlyph
+    let defaultExpanded: Bool
+    let expanded: Bool
+}
+
 extension CalmRailModel {
-    static func rowMeta(for t: TaskItem, now: Int64, projectLabel: String = "") -> CalmRailRowMeta {
+    static func activeBackingSubagent(for task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> (id: Int, name: String)? {
+        guard task.status == "waiting_on", !task.dependsOn.isEmpty else { return nil }
+        for did in task.dependsOn {
+            if let live = subagents.first(where: { $0.taskId == did && $0.isWorking }) {
+                return (did, cleanTitle(live.name.isEmpty ? live.prompt : live.name))
+            }
+        }
+        if !allTasks.isEmpty {
+            let byId = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
+            for did in task.dependsOn {
+                if let dep = byId[did], dep.status == "working",
+                   (dep.isSubagentTask || isSecondaryProjectSubagent(dep, projects: projects)) {
+                    let nm = cleanTitle(dep.sessionTitle.isEmpty ? dep.title : dep.sessionTitle)
+                    return (did, nm)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isSubagentBackedWorking(_ task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
+        activeBackingSubagent(for: task, allTasks: allTasks, subagents: subagents, projects: projects) != nil
+    }
+
+    static func waitingBlockerLabel(for task: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> String {
+        guard task.status == "waiting_on" else { return "" }
+        if let sub = activeBackingSubagent(for: task, allTasks: allTasks, subagents: subagents, projects: projects) {
+            let nm = sub.name.count > 26 ? "\(sub.name.prefix(25))…" : sub.name
+            return nm.isEmpty ? "Subagent working" : "Running: \(nm)"
+        }
+        let byId = Dictionary(uniqueKeysWithValues: allTasks.map { ($0.id, $0) })
+        for (idx, did) in task.dependsOn.enumerated() {
+            let dep = byId[did]
+            if dep?.status == "done" { continue }
+            let fallback = idx < task.dependsOnTitles.count ? task.dependsOnTitles[idx] : ""
+            let raw = cleanTitle((dep?.title.isEmpty == false ? dep!.title : fallback))
+            if !raw.isEmpty {
+                let shortT = raw.count > 28 ? "\(raw.prefix(27))…" : raw
+                return "Waiting on \(shortT)"
+            }
+            return "Waiting on #\(did)"
+        }
+        let prog = task.progress.replacingOccurrences(of: #"^\s*\[(?:blocked|queued|waiting)\]\s*"#, with: "", options: [.regularExpression, .caseInsensitive]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if prog.lowercased().hasPrefix("waiting on ") {
+            let cleaned = cleanTitle(prog.replacingOccurrences(of: #"\s*\((?:overlapping|shared resource:)[^)]*\)\s*$"#, with: "", options: [.regularExpression, .caseInsensitive]))
+            if !cleaned.isEmpty { return cleaned.count > 36 ? "\(cleaned.prefix(35))…" : cleaned }
+        }
+        return "Waiting"
+    }
+
+    private static func compactMins(_ mins: Int) -> String {
+        let m = max(0, mins)
+        if m < 60 { return "\(m)m" }
+        let h = m / 60, rm = m % 60
+        return rm > 0 ? "\(h)h \(rm)m" : "\(h)h"
+    }
+
+    private static func compactSecs(_ secs: Int64) -> String {
+        let s = max(0, secs)
+        if s < 60 { return "\(s)s" }
+        return compactMins(Int(s / 60))
+    }
+
+    static func compactDurationSummary(for t: TaskItem, now: Int64, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> String {
+        let est = max(0, t.estimatedMins)
+        let isWork = t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects)
+        let done = isTaskDone(t)
+        let activeSecs: Int64 = {
+            if t.activeMins > 0 { return Int64((t.activeMins * 60.0).rounded()) }
+            if done, t.startedAt > 0 {
+                let end = max(t.completedAt, t.updated)
+                if end >= t.startedAt { return (end - t.startedAt) / 1000 }
+            }
+            if isWork, t.startedAt > 0 { return max(0, (now - t.startedAt) / 1000) }
+            return 0
+        }()
+        if isWork {
+            if activeSecs > 0 && est > 0 { return "\(compactSecs(activeSecs)) / ~\(compactMins(est))" }
+            if activeSecs > 0 { return compactSecs(activeSecs) }
+            return est > 0 ? "~\(compactMins(est))" : ""
+        }
+        if done {
+            if activeSecs > 0 { return "Took \(compactSecs(activeSecs))" }
+            return est > 0 ? "~\(compactMins(est))" : ""
+        }
+        return est > 0 ? "~\(compactMins(est))" : ""
+    }
+
+    static func rowMeta(for t: TaskItem, now: Int64, projectLabel: String = "", allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> CalmRailRowMeta {
         let raw = t.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? t.displayTitle : t.title
         let title = cleanTitle(raw)
+        let dur = compactDurationSummary(for: t, now: now, allTasks: allTasks, subagents: subagents, projects: projects)
         if t.status == "needs" {
             if t.needsKind == "parent" || t.needsKind == "harness" {
-                return .init(title: title, rightText: t.needsStatusLabel, isException: false, isAlert: false)
+                return .init(title: title, rightText: t.needsStatusLabel, isException: false, isAlert: false, durationText: dur)
             }
-            return .init(title: title, rightText: t.effectiveNeedsIsError ? "Needs attention" : "Waiting", isException: true, isAlert: t.effectiveNeedsIsError)
+            return .init(title: title, rightText: t.effectiveNeedsIsError ? "Needs attention" : "Waiting", isException: true, isAlert: t.effectiveNeedsIsError, durationText: dur)
         }
         if t.subagentOwnerWaitingCount > 0 {
             let n = t.subagentOwnerWaitingCount
-            return .init(title: title, rightText: n == 1 ? "1 subagent waiting" : "\(n) subagents waiting", isException: true, isAlert: false)
+            return .init(title: title, rightText: n == 1 ? "1 subagent waiting" : "\(n) subagents waiting", isException: true, isAlert: false, durationText: dur)
         }
         if t.status == "working" {
-            return .init(title: title, rightText: projectLabel, isException: false, isAlert: false)
+            return .init(title: title, rightText: projectLabel, isException: false, isAlert: false, durationText: dur)
         }
         if t.status == "waiting_on" {
-            return .init(title: title, rightText: "Waiting", isException: false, isAlert: false)
+            return .init(title: title, rightText: waitingBlockerLabel(for: t, allTasks: allTasks, subagents: subagents, projects: projects), isException: false, isAlert: false, durationText: dur)
         }
         if t.status == "open" || t.status == "queued" {
-            return .init(title: title, rightText: "Queued", isException: false, isAlert: false)
+            return .init(title: title, rightText: "Queued", isException: false, isAlert: false, durationText: dur)
         }
         if t.status == "idle" && !isTaskDone(t) {
-            return .init(title: title, rightText: "Paused", isException: false, isAlert: false)
+            return .init(title: title, rightText: "Paused", isException: false, isAlert: false, durationText: dur)
         }
         let ago = t.updated > 0 ? IdeStore.ago(now, t.updated) : ""
-        return .init(title: title, rightText: ago.isEmpty ? t.statusLabel : ago, isException: false, isAlert: false)
+        return .init(title: title, rightText: ago.isEmpty ? t.statusLabel : ago, isException: false, isAlert: false, durationText: dur)
     }
 
     static func projectDisplayLabel(slug: String, project: ProjectItem?) -> String {
@@ -666,7 +766,7 @@ extension CalmRailModel {
     }
 
     static let taskFilterStorageKey = "hive.taskFilterByScope"
-    static let validTaskFilterIds: Set<String> = ["not_started", "in_progress", "unread", "done"]
+    static let validTaskFilterIds: Set<String> = ["not_started", "in_progress", "done"]
 
     static func isSessionRootAnchor(_ t: TaskItem) -> Bool {
         t.mode != "checklist" && (t.isSessionRoot || t.mode == "direct" || t.mode == "worker")
@@ -688,66 +788,138 @@ extension CalmRailModel {
         isTaskDone(t) && (t.status == "done" ? IdeStore.isPanelTaskUnread(t) : !(t.reviewedAt > 0 && t.reviewedAt >= t.updated))
     }
 
-    static func taskGlyph(for t: TaskItem) -> TaskStatusGlyph {
-        if t.status == "working" { return .running }
+    static func taskGlyph(for t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> TaskStatusGlyph {
+        if t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects) { return .running }
         if t.status == "needs" { return t.effectiveNeedsIsError ? .error : .waiting }
         if isTaskDone(t) { return isTaskUnreadDone(t) ? .unreadDone : .readDone }
         return t.status == "waiting_on" ? .dependency : .idle
     }
 
-    static func isTaskNotStarted(_ t: TaskItem) -> Bool {
-        t.status != "dropped" && !isTaskDone(t) && t.status != "working"
+    static func isTaskInProgress(_ t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
+        t.status == "working" || isSubagentBackedWorking(t, allTasks: allTasks, subagents: subagents, projects: projects)
     }
 
-    static func isTaskInProgress(_ t: TaskItem) -> Bool {
-        t.status == "working"
+    static func isTaskNotStarted(_ t: TaskItem, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
+        t.status != "dropped" && !isTaskDone(t) && !isTaskInProgress(t, allTasks: allTasks, subagents: subagents, projects: projects)
     }
 
-    static func matchesTaskFilter(_ t: TaskItem, filter: String) -> Bool {
-        switch filter {
-        case "not_started": return isTaskNotStarted(t)
-        case "in_progress": return isTaskInProgress(t)
-        case "unread": return isTaskUnreadDone(t)
-        case "done": return isTaskDone(t)
-        default: return isTaskUnreadDone(t)
+    static func matchesTaskFilter(_ t: TaskItem, filter: String, allTasks: [TaskItem] = [], subagents: [SubagentItem] = [], projects: [ProjectItem] = []) -> Bool {
+        switch effectiveTaskFilter(current: filter, tabs: []) {
+        case "not_started": return isTaskNotStarted(t, allTasks: allTasks, subagents: subagents, projects: projects)
+        case "in_progress": return isTaskInProgress(t, allTasks: allTasks, subagents: subagents, projects: projects)
+        default: return isTaskDone(t)
         }
     }
 
-    static func taskFilterTabs(notStarted: Int, inProgress: Int, unread: Int, done: Int) -> [(id: String, label: String)] {
+    static func sortDoneTasks(_ tasks: [TaskItem]) -> [TaskItem] {
+        tasks.sorted { a, b in
+            let au = isTaskUnreadDone(a) ? 0 : 1, bu = isTaskUnreadDone(b) ? 0 : 1
+            if au != bu { return au < bu }
+            if a.updated != b.updated { return a.updated > b.updated }
+            return a.id > b.id
+        }
+    }
+
+    private static func threadStatusRank(_ t: TaskItem, allTasks: [TaskItem], subagents: [SubagentItem], projects: [ProjectItem]) -> Int {
+        if t.status == "needs" { return t.effectiveNeedsIsError ? 0 : 1 }
+        if isTaskInProgress(t, allTasks: allTasks, subagents: subagents, projects: projects) { return 2 }
+        if isTaskUnreadDone(t) { return 3 }
+        if !isTaskDone(t) { return 4 }
+        return 5
+    }
+
+    static func groupFollowUpThreads(
+        _ tasks: [TaskItem],
+        allTasks: [TaskItem] = [],
+        subagents: [SubagentItem] = [],
+        projects: [ProjectItem] = [],
+        expandedSet: Set<Int> = [],
+        collapsedSet: Set<Int> = []
+    ) -> [FollowUpThreadGroup] {
+        guard !tasks.isEmpty else { return [] }
+        let ctxAll = allTasks.isEmpty ? tasks : allTasks
+        let byId = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
+        func resolveRoot(_ t: TaskItem) -> Int {
+            if t.threadRootId > 0 { return t.threadRootId }
+            var cur = t; var guardN = 0
+            while cur.followsUpId > 0 && guardN < 16 {
+                guardN += 1
+                let pid = cur.followsUpId
+                guard let p = byId[pid] else { return pid }
+                if p.threadRootId > 0 { return p.threadRootId }
+                cur = p
+            }
+            return cur.id
+        }
+        var order: [Int] = []
+        var groups: [Int: [TaskItem]] = [:]
+        for t in tasks {
+            let rk = resolveRoot(t)
+            if groups[rk] == nil { order.append(rk) }
+            groups[rk, default: []].append(t)
+        }
+        return order.compactMap { rk in
+            guard let raw = groups[rk], !raw.isEmpty else { return nil }
+            if raw.count == 1 {
+                let only = raw[0]
+                return FollowUpThreadGroup(rootKey: rk, parent: only, children: [], rolledGlyph: taskGlyph(for: only, allTasks: ctxAll, subagents: subagents, projects: projects), defaultExpanded: false, expanded: false)
+            }
+            let asc = raw.sorted { $0.id < $1.id }
+            let parent = asc.first(where: { $0.id == rk }) ?? asc[0]
+            let children = asc.filter { $0.id != parent.id }
+            var bestTask = parent
+            var bestRank = threadStatusRank(parent, allTasks: ctxAll, subagents: subagents, projects: projects)
+            for c in children {
+                let r = threadStatusRank(c, allTasks: ctxAll, subagents: subagents, projects: projects)
+                if r < bestRank { bestRank = r; bestTask = c }
+            }
+            let defExp = children.contains { $0.status == "needs" || isTaskInProgress($0, allTasks: ctxAll, subagents: subagents, projects: projects) || isTaskUnreadDone($0) }
+            let isExp = expandedSet.contains(rk) ? true : (collapsedSet.contains(rk) ? false : defExp)
+            return FollowUpThreadGroup(
+                rootKey: rk,
+                parent: parent,
+                children: children,
+                rolledGlyph: taskGlyph(for: bestTask, allTasks: ctxAll, subagents: subagents, projects: projects),
+                defaultExpanded: defExp,
+                expanded: isExp
+            )
+        }
+    }
+
+    static func taskFilterTabs(notStarted: Int, inProgress: Int, unread: Int = 0, done: Int) -> [(id: String, label: String)] {
         guard notStarted + inProgress + done > 0 else { return [] }
         return [
             ("not_started", "Not started (\(notStarted))"),
             ("in_progress", "In progress (\(inProgress))"),
-            ("unread", "Unread (\(unread))"),
             ("done", "Done (\(done))"),
         ]
     }
 
     static func effectiveTaskFilter(current: String, tabs: [(id: String, label: String)]) -> String {
-        validTaskFilterIds.contains(current) ? current : "unread"
+        validTaskFilterIds.contains(current) ? current : "done"
     }
 
     static func taskFilterEmptyMessage(for filter: String) -> String {
-        switch filter {
+        switch effectiveTaskFilter(current: filter, tabs: []) {
         case "not_started": return "No dependent tasks waiting to start."
         case "in_progress": return "No tasks in progress."
-        case "done": return "No completed tasks yet."
-        default: return "No unread tasks."
+        default: return "No completed tasks yet."
         }
     }
 
     static func savedTaskFilter(for scopeKey: String, defaults: UserDefaults = .standard) -> String {
         guard !scopeKey.isEmpty,
               let dict = defaults.dictionary(forKey: taskFilterStorageKey) as? [String: String],
-              let saved = dict[scopeKey],
-              validTaskFilterIds.contains(saved) else { return "unread" }
-        return saved
+              let saved = dict[scopeKey] else { return "done" }
+        if saved == "unread" { return "done" }
+        return validTaskFilterIds.contains(saved) ? saved : "done"
     }
 
     static func saveTaskFilter(_ filter: String, for scopeKey: String, defaults: UserDefaults = .standard) {
-        guard !scopeKey.isEmpty, validTaskFilterIds.contains(filter) else { return }
+        let norm = effectiveTaskFilter(current: filter, tabs: [])
+        guard !scopeKey.isEmpty, validTaskFilterIds.contains(norm) else { return }
         var dict = (defaults.dictionary(forKey: taskFilterStorageKey) as? [String: String]) ?? [:]
-        dict[scopeKey] = filter
+        dict[scopeKey] = norm
         defaults.set(dict, forKey: taskFilterStorageKey)
     }
 

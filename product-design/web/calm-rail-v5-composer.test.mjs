@@ -73,13 +73,14 @@ test('#3936 All v5 composers render inline contenteditable pills inside the text
     assert.ok(edBlock.includes(needle), `Session inline editor must contain ${needle}`);
   }
 
-  // Task detail overlay composer (active) while background stays non-ID
+  // Full-canvas Task Detail composer (Option A, #4186) renders inline pills inside textbox
   const ovHtml = renderCalmRailShellHtml({
     state: st, ui: { route: 'agent', projectSlug: 'hive', agentKey: 'a:10', agentTab: 'tasks', overlayTaskId: 101 }, projects, views: [], market: [],
     overlayAttachments: atts.slice(0, 1), overlayFollowUps: fus, overlayQuotes: qs, overlayElements: els, overlayDraft: 'reply text', esc,
   });
-  const ovSlice = ovHtml.slice(ovHtml.indexOf('id="v5-task-overlay"'));
-  assert.ok(!ovSlice.includes('class="v5-comp-chips"'), 'Overlay composer must NOT render a separate .v5-comp-chips strip');
+  const ovSlice = ovHtml.slice(ovHtml.indexOf('id="v5-task-canvas"'));
+  assert.ok(!ovHtml.includes('id="v5-task-overlay"') && !ovHtml.includes('v5-task-backdrop'), 'Option A Task Detail must render full-canvas without dimmed modal backdrop');
+  assert.ok(!ovSlice.includes('class="v5-comp-chips"'), 'Task Detail composer must NOT render a separate .v5-comp-chips strip');
   assert.match(ovSlice, /id="v5-session-inp"[^>]*contenteditable="true"/);
   assert.ok(ovSlice.includes('Image 1') && ovSlice.includes('reply text'));
 

@@ -123,7 +123,7 @@ export function renderInlineComposerHtml({
   formId = '', formDataAttr = '', formClass = 'v5-sess-comp', formExtraAttrs = '',
   inputId = '', target = 'session', scopeKey = '', placeholder = '', sendLabel = 'Send message',
   sendPrimary = true, sendIconHtml = '', draft = '', atts = [], fus = [], qs = [], els = [],
-  cleanLabel, esc,
+  choicesChip = null, cleanLabel, esc,
 }) {
   const chipsHtml = buildComposerChips({ atts, fus, qs, els, target, cleanLabel, esc }).map(c => c.html).join(' ');
   const draftHtml = draft ? esc(draft).replace(/\r\n|\r|\n/g, '<br>') : '';
@@ -132,10 +132,13 @@ export function renderInlineComposerHtml({
   const fAttr = formId ? `id="${esc(formId)}"` : formDataAttr;
   const iAttr = inputId ? `id="${esc(inputId)}"` : '';
   const scAttr = scopeKey ? ` data-v5-scope="${esc(scopeKey)}"` : '';
+  const choiceBar = choicesChip?.label
+    ? `<div class="v5-choices-bar"><span class="v5-fu-chip v5-choices-chip" data-v5-choices-chip="1"><span class="v5-chip-lbl">${esc(choicesChip.label)}</span><button type="button" class="att-x" data-v5-choices-rm="1" aria-label="Clear selected choices" title="Clear choices to ask a plain follow-up">×</button></span>${choicesChip.hint ? `<span class="v5-meta">${esc(choicesChip.hint)}</span>` : ''}</div>`
+    : '';
   const attachBtn = `<label class="v5-att-btn" for="v5-file-picker" data-v5-attach="${esc(target)}" role="button" tabindex="0" aria-label="Attach pictures or files" title="Attach pictures or files">＋</label>`;
   const editor = `<div ${iAttr} class="v5-comp-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${esc(placeholder)}" data-placeholder="${esc(placeholder)}" data-target="${esc(target)}"${scAttr} data-empty="${empty ? '1' : '0'}" enterkeyhint="send" spellcheck="true">${inner}</div>`;
   const sendBtn = `<button type="submit" class="v5-send"${sendPrimary ? ' data-primary="1"' : ''} aria-label="${esc(sendLabel)}">${sendIconHtml}</button>`;
-  return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}><div class="v5-comp-row">${attachBtn}${editor}${sendBtn}</div></form>`;
+  return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}>${choiceBar}<div class="v5-comp-row">${attachBtn}${editor}${sendBtn}</div></form>`;
 }
 
 export function readInlineComposerText(el) {

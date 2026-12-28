@@ -817,38 +817,6 @@ struct TaskSettingControl: Identifiable, Equatable {
     var id: String { "\(key):\(targetValue)" }
 }
 
-private struct InlineDecisionSubmitBar: View {
-    let task: TaskItem; @Binding var selection: ClarifyOption?; @ObservedObject var s: IdeStore
-    @State private var draft = ""; @State private var sending = false; @State private var errMsg = ""
-    private var canSend: Bool { !sending && (selection != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
-    private func submit() {
-        guard canSend else { return }
-        sending = true; errMsg = ""; let picked = selection, note = draft
-        Task {
-            let ok = await s.submitClarifyReply(task: task, option: picked, note: note)
-            sending = false; if ok { draft = "" } else { errMsg = s.lastFailure.isEmpty ? "Couldn’t send reply. Try again." : s.lastFailure }
-        }
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Field(prompt: selection != nil ? "Add an optional note…" : (task.clarifyOptions.isEmpty ? "Type your reply…" : "Or type your own reply…"), text: $draft, submit: submit)
-                Button(action: submit) {
-                    HStack(spacing: 6) {
-                        if sending { Spinner() }
-                        Text(sending ? "Sending…" : (selection != nil ? "Send choice" : "Send reply")).font(Ink.bodyFont(.medium))
-                    }
-                    .foregroundStyle(canSend ? Ink.onHoney : Ink.faint).padding(.horizontal, 14).frame(height: 34)
-                    .background(canSend ? Ink.honey : Ink.card, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(canSend ? Color.clear : Ink.line)).contentShape(RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(HandPlain()).handCursor().disabled(!canSend).fixedSize()
-            }
-            if !errMsg.isEmpty { Text(errMsg).font(Ink.metaFont).foregroundStyle(Ink.alert) }
-        }
-        .onChange(of: task.id) { _, _ in draft = ""; errMsg = ""; sending = false }
-    }
-}
-
 private struct InlineNeedsErrorCard: View {
     let task: TaskItem
     @ObservedObject var s: IdeStore
@@ -1232,12 +1200,8 @@ struct TaskOutcomeWorkspaceView: View {
                     if let dec = inlineDecision {
                         if !dec.clarifyFields.isEmpty { StructuredReviewCard(task: dec, s: s).id("inline-decision").padding(.top, 4) }
                         else {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
-                                if showInlineDecisionSubmit {
-                                    InlineDecisionSubmitBar(task: dec, selection: $s.selectedClarifyOption, s: s)
-                                }
-                            }.id("inline-decision").padding(.top, 4)
+                            ComposerDecisionCard(task: dec, selection: $s.selectedClarifyOption, inline: true)
+                                .id("inline-decision").padding(.top, 4)
                         }
                     } else if isErr && !item.hasPendingApproval && showInlineDecisionSubmit {
                         InlineNeedsErrorCard(task: item, s: s).id("inline-decision").padding(.top, 4)
