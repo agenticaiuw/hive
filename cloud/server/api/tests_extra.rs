@@ -66,7 +66,7 @@ fn unified_human_agent_task_graph_timing_and_marketplace_hints_e2e() {
     assert!(started_v["started"][0]["started_at"].as_i64().unwrap_or(0) > 0 && started_v["started"][0]["estimated_mins"] == 25);
     let _ = hive.tool_inner("end_tasks", &json!({"task":ck_o,"done":true,"outcome":"Verified by owner"}), aid, root).unwrap();
     let ck_done = hive.db.get("select started_at, completed_at from tasks where id=?", args!(ck_o)).unwrap();
-    assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "working");
+    assert!(ck_done["started_at"].as_i64().unwrap_or(0) > 0 && ck_done["completed_at"].as_i64().unwrap_or(0) > 0 && s(&hive.db.get("select status from tasks where id=?", args!(ck_a)).unwrap()["status"]) == "open");
     ops::save_app(&hive, &json!({"slug":"clip-editor","title":"Clip Editor","description":"Trim video and edit audio clips","tags":["video","audio","trim"],"html":"<main>Clip</main>"})).unwrap();
     let ((_, mkt_res), (_, rust_res)) = (call("POST", "/api/tasks", json!({"title":"Trim video clips in clip editor","quote":"trim video and edit audio clips"})), call("POST", "/api/tasks", json!({"title":"Fix Rust parser error","quote":"fix rust compiler error in parser"})));
     assert!(s(&mkt_res["marketplace_hint"]).contains("clip-editor") && rust_res.get("marketplace_hint").is_none()); std::fs::remove_dir_all(state).ok();

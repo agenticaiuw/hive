@@ -98,6 +98,7 @@ impl Hive {
                 let name = s(&t["name"]);
                 if HIDDEN.contains(&name.as_str()) { continue; }
                 if n["kind"] == "browser" { t["inputSchema"]["properties"]["browser"] = json!({"type":"string","description":"Browser device ID from browser_devices."}); }
+                tools::augment_takeover_schema(&mut t);
                 if seen.insert(name) { out.push(t); }
             }
         }
@@ -126,14 +127,16 @@ impl Hive {
         self.fence_external_agent(aid)?;
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
         let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
-        let hand_back = args["action"].as_str() == Some("hand_back") || name == "mac_hand_back";
-        if hand_back { ops::expire_takeover_approvals(self, aid); }
-        if hand_back || (!had_dev_lock && name != "mac_take_over") {
+        let hand_back = args["action"].as_str() == Some("hand_back") || matches!(name, "mac_hand_back" | "windows_hand_back");
+        if hand_back { ops::expire_takeover_approvals(self, aid); self.clear_takeover_fast_mode(aid); }
+        if hand_back || (!had_dev_lock && !matches!(name, "mac_take_over" | "windows_take_over")) {
             self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
             self.bump();
         }
-        if ok && name == "mac_take_over" {
-            self.notify_agent_event(aid, tid, "mac_take_over", "Owner approved native mouse & keyboard control — live now (auto-closes after 45s idle); act immediately and call mac_input(action=\"hand_back\") as soon as you finish.");
+        if ok && matches!(name, "mac_take_over" | "windows_take_over") && !text.contains("[Fast takeover subturn completed:") {
+            let lease_ms = args["minutes"].as_i64().unwrap_or(5).clamp(1, 15) * 60_000;
+            self.activate_takeover_fast_mode(aid, lease_ms);
+            self.notify_agent_event(aid, tid, name, "Owner approved native mouse & keyboard control — live now (auto-closes after 45s idle); act immediately and call mac_input(action=\"hand_back\") as soon as you finish.");
         }
         if ok { Ok((text, images)) } else { Err(text) }
     }
@@ -458,8 +461,11 @@ impl Hive {
 
     pub(super) fn active_footprints(&self, agent: i64, project: &str, folder_norm: &str) -> Vec<(i64, Vec<String>, Vec<String>)> {
         let stale_cutoff = now().saturating_sub(2 * 3_600_000);
+        let own_root = if agent > 0 {
+            self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent)).and_then(|r| r["tid"].as_i64()).unwrap_or(0)
+        } else { 0 };
         let rows = self.db.all(
-            "select t.id, t.agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
+            "select t.id, coalesce(t.agent_id,0) as agent_id, t.project, t.status, coalesce(t.updated, t.at, 0) as updated, coalesce(a.status,'') as agent_status, o.data_json from objects o join tasks t on t.id=cast(json_extract(o.data_json,'$.task_id') as integer) left join agents a on a.id=t.agent_id where o.kind='hive_config' and o.scope like 'task_footprint:%' and t.status in ('open','working','waiting_on','queued','needs') order by t.id asc",
             &[],
         );
         let mut out = Vec::new();
@@ -472,7 +478,8 @@ impl Hive {
                 r["updated"].as_i64().unwrap_or(0),
                 s(&r["agent_status"]),
             );
-            if tid <= 0 { continue; }
+            // Exclude same-session tasks (same agent_id or session's own root_tid) so a worker never self-deadlocks onto its own tasks; within one session, explicit depends_on/after links serialize work.
+            if tid <= 0 || (agent > 0 && row_aid == agent) || (own_root > 0 && tid == own_root) { continue; }
             let data: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null);
             let list_of = |k: &str| data[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.is_empty()).collect::<Vec<_>>();
             let (writes, reads) = (list_of("writes"), list_of("reads"));
@@ -480,11 +487,10 @@ impl Hive {
             // Never let stale abandoned waiting_on/needs tasks lock out fresh work forever.
             // Global compute/quota holders in waiting_on stay eligible within the 2h window so cross-project FIFO queues chain cleanly.
             if matches!(st.as_str(), "waiting_on" | "needs") && upd < stale_cutoff { continue; }
-            if st == "needs" && row_aid != agent && ag_st != "working" { continue; }
-            if st == "waiting_on" && !has_global && row_aid != agent && ag_st != "working" { continue; }
+            if st == "needs" && ag_st != "working" { continue; }
+            if st == "waiting_on" && !has_global && ag_st != "working" { continue; }
             let row_folder = s(&data["folder"]);
-            let same_scope = row_aid == agent
-                || (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
+            let same_scope = (!folder_norm.is_empty() && !row_folder.is_empty() && crate::db::folder_matches(folder_norm, &row_folder))
                 || (!project.is_empty() && !row_proj.is_empty() && row_proj.eq_ignore_ascii_case(project) && (folder_norm.is_empty() || row_folder.is_empty()));
             let (eff_writes, eff_reads) = if same_scope {
                 (writes, reads)
@@ -753,23 +759,14 @@ impl Hive {
             "add_tasks" => {
                 if task <= 0 || agent <= 0 { return Err("add_tasks requires an active session.".into()); }
                 let parent = self.db.get("select request_id, project, nodes, provider, model, effort, coalesce(mode,'worker') as mode, status, coalesce(title_refined,0) as title_refined, coalesce(quote,'') as quote, coalesce(outcome,'') as outcome, coalesce(started_at,0) as started_at from tasks where id=?", args!(task)).unwrap_or(json!({}));
-                let (folder, mut saved_rules) = (self.task_folder(task), Vec::new());
-                if let Some(rules) = a["rules"].as_array() {
-                    for r in rules {
-                        let (txt, sc, qt) = (s(&r["rule"]), s(&r["scope"]), s(&r["quote"]));
-                        if !txt.trim().is_empty() && !qt.trim().is_empty() {
-                            if let Ok((rid, _, note)) = ops::add_rule_in_folder(self, &txt, &qt, &sc, &folder, r["owner_confirmed_global"] == true, 0) {
-                                ops::set_rule_meta(self, rid, &s(&r["check_cmd"]), &r["when"]);
-                                saved_rules.push(match note { Some(n) => format!("R{rid} ({n})"), None => format!("R{rid}") });
-                            }
-                        }
-                    }
-                }
+                let folder = self.task_folder(task);
                 let mut specs: Vec<Value> = a["tasks"].as_array().cloned().unwrap_or_default();
                 if specs.is_empty() && !s(&a["title"]).trim().is_empty() {
                     specs.push(json!({"title": s(&a["title"]), "quote": s(&a["quote"]), "replaces": a["replaces"], "depends_on": a["depends_on"], "after": a["after"], "follows_up_id": a["follows_up_id"], "assignee": a["assignee"], "due_at": a["due_at"], "estimated_mins": a["estimated_mins"], "writes": a["writes"], "reads": a["reads"]}));
                 }
                 if specs.is_empty() { return Err("Give `title` or non-empty `tasks` array for add_tasks.".into()); }
+                let fallback_quote = specs.first().map(|sp| s(&sp["quote"])).filter(|q| !q.trim().is_empty()).unwrap_or_else(|| s(&parent["quote"]));
+                let (saved_rules, rule_errors) = self.save_add_tasks_rules(a, &folder, &fallback_quote);
                 let parent_req_id = parent["request_id"].as_i64().unwrap_or(0);
                 let (parent_mode, parent_status, parent_quote) = (s(&parent["mode"]), s(&parent["status"]), s(&parent["quote"]));
                 let (parent_refined, parent_started) = (parent["title_refined"].as_i64().unwrap_or(0), parent["started_at"].as_i64().unwrap_or(0));
@@ -858,13 +855,14 @@ impl Hive {
                 let (parent_proj, folder_norm) = (s(&parent["project"]), hive_protocol::normalize_rel_path(&folder).to_ascii_lowercase());
                 let mut active_fps = self.active_footprints(agent, &parent_proj, &folder_norm);
                 let ts = now();
-                let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let (mut created, mut batch_ids, mut discover_texts, mut auto_wired_notes, mut task_pairs): (Vec<Value>, Vec<i64>, Vec<String>, Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 for (spec_idx, spec) in specs.into_iter().enumerate() {
                     let title = short(s(&spec["title"]).trim(), 160);
                     if title.is_empty() { batch_ids.push(0); continue; }
                     let quote = s(&spec["quote"]).trim().to_string();
                     discover_texts.push(title.clone());
                     if !quote.trim().is_empty() { discover_texts.push(quote.clone()); }
+                    task_pairs.push((title.clone(), quote.clone()));
                     let mut dep_ids: Vec<i64> = Vec::new();
                     let push_dep = |list: &mut Vec<i64>, id: i64| { if id > 0 && !list.contains(&id) { list.push(id); } };
                     if let Some(n) = spec["depends_on"].as_i64() { push_dep(&mut dep_ids, n); }
@@ -875,7 +873,7 @@ impl Hive {
                     let (mut auto_deps, mut overlap_paths, replaces_id): (Vec<i64>, Vec<String>, i64) = (Vec::new(), Vec::new(), spec["replaces"].as_i64().unwrap_or(0));
                     if !writes.is_empty() || !reads.is_empty() {
                         for (other_tid, other_writes, other_reads) in &active_fps {
-                            if *other_tid <= 0 || *other_tid == replaces_id { continue; }
+                            if *other_tid <= 0 || *other_tid == replaces_id || *other_tid == task { continue; }
                             let hit = writes.iter().find(|w| other_writes.iter().chain(other_reads.iter()).any(|o| Self::footprints_overlap(w, o)))
                                 .or_else(|| reads.iter().find(|r| other_writes.iter().any(|ow| Self::footprints_overlap(r, ow))));
                             if let Some(hit) = hit {
@@ -922,9 +920,8 @@ impl Hive {
                     let due_at = Self::parse_schedule_ms(&spec["due_at"], ts);
                     let init_status = if assignee == "owner" { if unmet_dep { "waiting_on" } else { "open" } }
                         else if !auto_deps.is_empty() || (unmet_dep && (!spec["depends_on"].is_null() || !writes.is_empty() || !reads.is_empty())) { "waiting_on" }
-                        else if !writes.is_empty() || unmet_dep { "open" }
-                        else { "working" };
-                    let init_started = if init_status == "working" { ts } else { 0 };
+                        else { "open" };
+                    let init_started = 0;
                     let auto_dep_lbl = auto_deps.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
                     let global_tags: Vec<&str> = overlap_paths.iter().map(String::as_str).filter(|p| Self::is_global_resource_footprint(p)).collect();
                     let cross_proj_holder = if !auto_deps.is_empty() && !global_tags.is_empty() {
@@ -943,16 +940,19 @@ impl Hive {
                     } else if unmet_dep {
                         self.dep_wait_label(&self.unresolved_deps(&dep_ids), &parent_proj).unwrap_or_else(|| "Waiting on prerequisite task(s)".into())
                     } else { String::new() };
-                    let adopt_here = spec_idx == 0 && adopt_root_available && assignee == "agent" && replaces_id == 0;
+                    let has_other_working = adopt_root_available && self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='working' limit 1", args!(agent, task)).is_some();
+                    let adopt_here = spec_idx == 0 && adopt_root_available && !has_other_working && assignee == "agent" && replaces_id == 0;
                     let (tid, eff_status) = if adopt_here {
                         adopt_root_available = false;
-                        let adopted_started = if init_status == "working" { if parent_started > 0 { parent_started } else { ts } } else { parent_started };
+                        let adopt_working = init_status == "open" && !unmet_dep && writes.is_empty();
+                        let eff_adopt = if adopt_working { "working" } else { init_status };
+                        let adopted_started = if adopt_working { if parent_started > 0 { parent_started } else { ts } } else { parent_started };
                         self.db.run(
                             "update tasks set title=?, quote=case when ?!='' then ? else quote end, estimated_mins=?, due_at=?, depends_on=?, depends_on_json=?, status=?, started_at=?, progress=?, title_refined=1, updated=? where id=?",
-                            args!(title.clone(), quote.as_str(), quote.as_str(), est_mins, due_at, dep_primary, dep_json.clone(), init_status, adopted_started, init_prog, ts, task),
+                            args!(title.clone(), quote.as_str(), quote.as_str(), est_mins, due_at, dep_primary, dep_json.clone(), eff_adopt, adopted_started, init_prog, ts, task),
                         );
                         self.with_evidence_mut(agent, |ev| ev.root_adopted = true);
-                        (task, init_status)
+                        (task, eff_adopt)
                     } else {
                         let new_tid = self.db.run(
                             "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
@@ -964,7 +964,6 @@ impl Hive {
                         (new_tid, init_status)
                     };
                     self.save_task_footprint((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads));
-                    if !writes.is_empty() || !reads.is_empty() { active_fps.push((tid, writes.clone(), reads.clone())); }
                     batch_ids.push(tid);
                     if !adopt_here {
                         if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
@@ -1009,11 +1008,13 @@ impl Hive {
                 ).and_then(|r| r["n"].as_i64()).unwrap_or(0);
                 self.bump();
                 let mut resp = json!({"ok": true, "tasks": created, "rules": saved_rules});
+                if !rule_errors.is_empty() { resp["rule_errors"] = json!(rule_errors); }
                 if !auto_wired_notes.is_empty() { resp["auto_wired"] = json!(auto_wired_notes); }
                 let addon_hints = ops::suggest_matching_addons(self, &discover_texts);
                 if !addon_hints.is_empty() { resp["marketplace_hint"] = json!(addon_hints.join("\n")); }
                 let bc = self.matching_bug_classes_for_project(&parent_proj, &folder, &discover_texts, 5);
                 if !bc.is_empty() { resp["bug_classes"] = json!(bc); }
+                self.attach_generalization_context(&parent_proj, &folder, &task_pairs, &mut resp);
                 if let Some(h) = crate::db::timing_analytics::calibration_hint(self, &parent_proj) { resp["calibration_hint"] = json!(h); }
                 if open_indep >= 2 {
                     let (active_subs, queued_subs) = self.session_subagent_counts(task);
@@ -1039,7 +1040,7 @@ impl Hive {
                 for item in items {
                     let tid = item["task"].as_i64().unwrap_or(0);
                     if tid <= 0 { return Err("Give `task` id for end_tasks.".into()); }
-                    let Some(row) = self.db.get("select id, title, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at from tasks where id=?", args!(tid)) else {
+                    let Some(row) = self.db.get("select id, title, coalesce(quote,'') as quote, agent_id, mode, status, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at from tasks where id=?", args!(tid)) else {
                         return Err(format!("No such task #{tid}."));
                     };
                     let allow_root = tid == task && matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker");
@@ -1049,56 +1050,7 @@ impl Hive {
                     if item["done"] == true {
                         closed.push(self.close_checklist_task_done(agent, tid, &row, &item, ts)?);
                     } else {
-                        let mut deps = Self::parse_depends_on(&item["depends_on"]);
-                        for d in Self::parse_depends_on(&item["depends_on_json"]) { if d > 0 && !deps.contains(&d) { deps.push(d); } }
-                        let eff_deps = if !deps.is_empty() { self.update_task_depends_on(tid, &json!(deps))? } else {
-                            self.db.get("select depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(tid)).map(|r| self.task_deps(&r)).unwrap_or_default()
-                        };
-                        let unresolved = self.unresolved_deps(&eff_deps);
-                        if !unresolved.is_empty() {
-                            let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
-                            let w = s(&item["why"]);
-                            let prog = if !w.trim().is_empty() && !w.trim().to_ascii_lowercase().starts_with("[blocked]") { format!("Waiting on {wait_lbl} — {}", short(w.trim(), 180)) } else { format!("Waiting on {wait_lbl}") };
-                            self.db.run("update tasks set status='waiting_on', needs_kind='', why=null, need=null, progress=?, updated=? where id=?", args!(prog, ts, tid));
-                            ops::resolve_open_clarifications(self, tid, agent, "waiting_on");
-                            closed.push(json!({"id": tid, "status": "waiting_on"}));
-                            continue;
-                        }
-                        if let Some(apr) = self.turn_decided_approval(agent, tid) { return Err(Self::approval_decision_directive(&apr)); }
-                        if ops::has_pending_approval(self, agent, tid) {
-                            let out_folder = self.task_folder(tid);
-                            let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
-                            if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
-                            let out = self.prepare_pause_outcome(tid, &out, "", "", !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
-                            let changed = i64::from(s(&row["status"]) != "needs" || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
-                            self.db.run("update tasks set status='needs', needs_kind='owner', why='', need='', outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress='Waiting for approval in floating window', reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), changed, changed, ts, tid));
-                            ops::resolve_open_clarifications(self, tid, agent, "pending_approval");
-                            closed.push(json!({"id": tid, "status": "needs", "waiting_on_approval": true}));
-                            continue;
-                        }
-                        let (why, need) = (s(&item["why"]), s(&item["need"]));
-                        if why.trim().is_empty() || need.trim().is_empty() { return Err(format!("Give both `why` and `need` when pausing task #{tid}.")); }
-                        self.check_browser_autonomy_before_punt(agent, tid, &format!("{why} {need}"))?;
-                        let fields = ops::normalize_clarify_fields(&item["fields"])?;
-                        let opts = if !fields.is_empty() && item["options"].as_array().is_none_or(Vec::is_empty) {
-                            vec![json!({"label":"Approve & continue","detail":"","recommended":true,"preference_key":"","preference_value":""})]
-                        } else { Self::normalize_pause_options(&item["options"])? };
-                        let out_folder = self.task_folder(tid);
-                        let (out, out_html, out_diff) = (self.auto_upload_outcome_images(&s(&item["outcome"]), &out_folder), s(&item["outcome_html"]), s(&item["outcome_diff"]));
-                        if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
-                        let out = self.prepare_pause_outcome(tid, &out, &why, &need, !out_html.trim().is_empty() || !out_diff.trim().is_empty())?;
-                        let is_sub = self.is_subagent_task(agent, tid);
-                        let pause_kind = if is_sub { "parent" } else { "owner" };
-                        let prog = format!("[blocked] {}", short(need.trim(), 240));
-                        let changed = i64::from(s(&row["status"]) != "needs" || s(&row["why"]).trim() != why.trim() || s(&row["need"]).trim() != need.trim() || (!out.is_empty() && s(&row["outcome"]).trim() != out.as_str()) || (!out_html.trim().is_empty() && s(&row["outcome_html"]).trim() != out_html.trim()) || (!out_diff.trim().is_empty() && s(&row["outcome_diff"]).trim() != out_diff.trim()));
-                        self.db.run("update tasks set status='needs', needs_kind=?, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=?", args!(pause_kind, why.trim(), need.trim(), out.as_str(), out.as_str(), out_html.trim(), out_html.trim(), out_diff.trim(), out_diff.trim(), prog, changed, changed, ts, tid));
-                        if is_sub {
-                            ops::resolve_open_clarifications(self, tid, agent, "routed_to_parent");
-                            self.notify_parent_subagent_paused(tid, "parent", why.trim(), need.trim());
-                        } else {
-                            ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
-                        }
-                        closed.push(json!({"id": tid, "status": "needs", "needs_kind": pause_kind}));
+                        closed.push(self.pause_checklist_task(agent, tid, &row, &item, ts)?);
                     }
                 }
                 self.bump();
@@ -1193,7 +1145,8 @@ impl Hive {
         if nmeta["locks"].as_array().is_some_and(|a| a.iter().any(|x| x == "phone:touch")) || nmeta["platform"] == "ios" {
             self.take_lock(&format!("{PHONE_ID} touch"), agent)?;
         }
-        let is_hand_back = name == "mac_hand_back" || (name == "mac_input" && s(&a["action"]) == "hand_back");
+        let is_hand_back = matches!(name, "mac_hand_back" | "windows_hand_back")
+            || (matches!(name, "mac_input" | "windows_input") && s(&a["action"]) == "hand_back");
         let read_only_ui = is_hand_back || (matches!(name, "mac_input" | "windows_input") && matches!(s(&a["action"]).as_str(), "read" | "list_apps"));
         let mac_input = !read_only_ui && node["kind"] == "mac" && matches!(name, "mac_screenshot" | "mac_take_over" | "mac_input" | "mac_type_password");
         let input_lock = format!("{} input", s(&node["id"]));
@@ -1223,7 +1176,7 @@ impl Hive {
                 m.insert("notes".into(), json!(tagged_notes));
             }
         }
-        if name == "mac_take_over" && args.is_object() { args["_dispatched_at"] = json!(now()); }
+        if matches!(name, "mac_take_over" | "windows_take_over") && args.is_object() { args["_dispatched_at"] = json!(now()); }
         let eff_task = if name.starts_with("browser_") {
             self.db.get("select id from tasks where id=? and status in ('working','open','needs')", args!(task)).and_then(|r| r["id"].as_i64())
                 .or_else(|| (agent > 0).then(|| self.db.get("select id from tasks where agent_id=? and status in ('working','open','needs') order by case status when 'working' then 0 when 'needs' then 1 when 'open' then 2 else 3 end, id desc limit 1", args!(agent)).and_then(|r| r["id"].as_i64())).flatten())
@@ -1240,11 +1193,14 @@ impl Hive {
         }
         let secs = a["timeout"].as_u64().map(|t| t.clamp(1, 1800) + 15).or(decl["timeout"].as_u64()).unwrap_or(120);
         let res = self.call_node(&node, name, &args, agent, secs);
-        if mac_input && !had_input_lock && (name != "mac_take_over" || res.as_ref().is_err() || res.as_ref().is_ok_and(|v| !v["error"].is_null())) {
+        if mac_input && !had_input_lock && (!matches!(name, "mac_take_over" | "windows_take_over") || res.as_ref().is_err() || res.as_ref().is_ok_and(|v| !v["error"].is_null())) {
             self.locks.lock().unwrap().retain(|l, v| !(*l == input_lock && v.0 == agent));
             self.bump();
         }
         let mut r = res?;
+        if r["error"].is_null() && matches!(name, "mac_take_over" | "windows_take_over") {
+            self.handle_takeover_approved(agent, task, a, &mut r);
+        }
         if r["error"].is_null() && (name == "browser_read" || name == "browser_type" || (name == "mac_input" && s(&a["action"]).trim() == "read")) {
             let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
             self.cache_ui_elements(name, a, &raw_out);
@@ -1319,9 +1275,10 @@ impl Hive {
                 }
             }
         }
-        if name == "mac_hand_back" || (name == "mac_input" && a["action"] == "hand_back") {
+        if is_hand_back || r["handed_back"] == true {
             let lock = format!("{} input", s(&node["id"]));
             self.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent));
+            self.clear_takeover_fast_mode(agent);
             self.bump();
         }
         if let (Some(data), Some(fname)) = (r["data"].as_str(), r["name"].as_str()) {
@@ -1338,6 +1295,7 @@ impl Hive {
             return Err("Refused: Long-Term Goals (life_goal) are strictly human-authored and can only be created or edited directly by the owner.".into());
         }
         if matches!(act.as_str(), "put" | "update") && (s(&a["kind"]).trim().eq_ignore_ascii_case("bug_class") || (id > 0 && self.db.get("select 1 from objects where id=? and kind='bug_class'", args!(id)).is_some())) { return self.handle_bug_class_object_tool(a); }
+        if act == "put" && s(&a["kind"]).trim().eq_ignore_ascii_case("project_lineage") { return self.handle_project_lineage_object_tool(a); }
         match act.as_str() {
             "" | "list" | "search" => Ok(serde_json::to_string(&ops::list_objects(self, &s(&a["kind"]), &s(&a["scope"]), &s(&a["status"]), &s(&a["query"]), a["limit"].as_i64().unwrap_or(50))).unwrap_or_default()),
             "put" => ops::put_object(self, a).map(|v| v.to_string()),

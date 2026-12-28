@@ -3,7 +3,48 @@ use super::{list, Hive};
 use crate::{args, db::now, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
+
+fn has_new_refs(old: &str, new: &str) -> bool {
+    let refs = |text: &str| -> HashSet<String> {
+        text.split_whitespace().flat_map(|t| {
+            let c = t.trim_matches(|ch: char| "()[]<>\"'`,;:.!?".contains(ch));
+            ["https://", "http://", "hive://", "/api/files/"].into_iter().filter_map(move |p| {
+                let s = c[c.find(p)?..].trim_end_matches(|ch: char| ")]>\"'`,;:.!?".contains(ch));
+                (s.len() > p.len()).then(|| s.to_ascii_lowercase())
+            })
+        }).collect()
+    };
+    let nr = refs(new);
+    !nr.is_empty() && { let or = refs(old); nr.iter().any(|r| !or.contains(r)) }
+}
+
+fn token_overlap_pct(a: &str, b: &str) -> usize {
+    const STOP: &[&str] = &["the","and","for","with","that","this","from","your","you","are","was","were","has","have","had","not","but","can","will","still","please","need","needs","before","after","about","into","then","than","when","what","which","where","who","how","all","any","our","now","just","only","also","more","some","task","tasks"];
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let (na, nb) = (norm(a), norm(b));
+    if na.is_empty() || nb.is_empty() { return 0; }
+    if na == nb { return 100; }
+    let toks = |t: &str| -> HashSet<String> { t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3 && !STOP.contains(w)).map(String::from).collect() };
+    let (ta, tb) = (toks(&na), toks(&nb));
+    let u = ta.union(&tb).count();
+    if u == 0 { 0 } else { ta.intersection(&tb).count() * 100 / u }
+}
+
+fn is_same_substantive_needs(old: &Value, nw: &str, nn: &str, no: &str, nh: &str, nd: &str) -> bool {
+    let (ost, ow, on, oo, oh, od) = (s(&old["status"]), s(&old["why"]), s(&old["need"]), s(&old["outcome"]), s(&old["outcome_html"]), s(&old["outcome_diff"]));
+    if (!matches!(ost.as_str(), "needs" | "waiting_on") && old["reviewed_at"].as_i64().unwrap_or(0) <= 0) || (ow.trim().is_empty() && on.trim().is_empty() && oo.trim().is_empty()) { return false; }
+    if (!nh.trim().is_empty() && nh.trim() != oh.trim()) || (!nd.trim().is_empty() && nd.trim() != od.trim()) { return false; }
+    let (old_all, new_all, old_wn, new_wn) = (format!("{} {} {}", ow.trim(), on.trim(), oo.trim()), format!("{} {} {}", nw.trim(), nn.trim(), no.trim()), format!("{} {}", ow.trim(), on.trim()), format!("{} {}", nw.trim(), nn.trim()));
+    if has_new_refs(&old_all, &new_all) || token_overlap_pct(if !old_wn.trim().is_empty() && !new_wn.trim().is_empty() { &old_wn } else { &old_all }, if !old_wn.trim().is_empty() && !new_wn.trim().is_empty() { &new_wn } else { &new_all }) < 60 { return false; }
+    no.trim().is_empty() || if oo.trim().is_empty() { token_overlap_pct(&old_wn, no) >= 60 && no.trim().len() <= old_wn.trim().len() + 60 } else { token_overlap_pct(&oo, no) >= 60 && no.trim().len() <= oo.trim().len().saturating_mul(2) + 80 }
+}
+
+fn is_same_substantive_done(old: &Value, no: &str, nh: &str, nd: &str) -> bool {
+    let (upd, rev, oo) = (old["updated"].as_i64().unwrap_or(0), old["reviewed_at"].as_i64().unwrap_or(0), s(&old["outcome"]));
+    s(&old["status"]) == "done" && upd > 0 && rev >= upd && !oo.trim().is_empty() && (nh.trim().is_empty() || nh.trim() == s(&old["outcome_html"]).trim()) && (nd.trim().is_empty() || nd.trim() == s(&old["outcome_diff"]).trim()) && !has_new_refs(&oo, no) && token_overlap_pct(&oo, no) >= 65
+}
 
 impl Hive {
     /// Finds all non-done, non-dropped child subagent tasks belonging to `(tid, aid)` (including depth-2 children
@@ -323,22 +364,13 @@ impl Hive {
         let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title, mode) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]), s(&info["mode"]));
         let reply_txt = s(&e["reply"]);
+        let turn_start = self.current_evidence(agent).turn_started_at;
+        let is_root = e["manual"] != true && agent > 0 && !matches!(mode.as_str(), "checklist" | "external");
+        let closed_ck_this_turn = is_root && turn_start > 0 && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1", args!(agent, task, turn_start)).is_some();
+        let delivered_in_checklist = closed_ck_this_turn || (is_root && (!s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty()) && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (id>?2 or coalesce(at,0)>coalesce(?3,0)) limit 1", args!(agent, task, info["at"].as_i64().unwrap_or(0))).is_some());
         if e["done"] == true {
             let (out, out_html, out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
             let ts = now();
-            let turn_start = self.current_evidence(agent).turn_started_at;
-            let delivered_in_checklist = e["manual"] != true && agent > 0 && !matches!(mode.as_str(), "checklist" | "external") && {
-                let closed_this_turn = turn_start > 0 && self.db.get(
-                    "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1",
-                    args!(agent, task, turn_start),
-                ).is_some();
-                let has_newer_ck = self.db.get(
-                    "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (id>?2 or coalesce(at,0)>coalesce(?3,0)) limit 1",
-                    args!(agent, task, info["at"].as_i64().unwrap_or(0)),
-                ).is_some();
-                let has_existing_out = !s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty();
-                closed_this_turn || (has_existing_out && has_newer_ck)
-            };
             if !reply_txt.trim().is_empty() {
                 let dup_ck_reply = delivered_in_checklist && reply_txt.trim().chars().count() >= 80 && self.db.get(
                     "select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and status='done' and trim(coalesce(outcome,''))=?3 limit 1",
@@ -349,13 +381,17 @@ impl Hive {
                     if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
                 }
             }
-            let (preserve_existing, engaged_or_followup) = if delivered_in_checklist {
+            let (mut preserve_existing, mut engaged_or_followup) = if delivered_in_checklist {
                 (true, true)
             } else if e["manual"] != true {
                 self.should_preserve_existing_outcome(agent, task, &info, e, &out, &out_html, &out_diff, &out_ctrl)
             } else {
                 (false, false)
             };
+            if !preserve_existing && e["manual"] != true && is_same_substantive_done(&info, &out, &out_html, &out_diff) {
+                preserve_existing = true;
+                engaged_or_followup = true;
+            }
             let eff_out = if preserve_existing { s(&info["outcome"]) } else { out.clone() };
             if preserve_existing {
                 let (old_out, old_diff) = (s(&info["outcome"]), s(&info["outcome_diff"]));
@@ -417,15 +453,17 @@ impl Hive {
                     else { ops::infer_needs_kind(&s(&e["needs_kind"]), false, &why, &need, is_sub) };
                 let prog = if has_apr { "Waiting for approval in floating window".into() } else { format!("[blocked] {}", short(&need, 240)) };
                 let (nw, nn, no, nh, nd) = (if has_apr { "" } else { why.as_str() }, if has_apr { "" } else { need.as_str() }, s(&e["outcome"]).trim().to_string(), s(&e["outcome_html"]).trim().to_string(), s(&e["outcome_diff"]).trim().to_string());
-                let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
-                self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
-                if !has_apr && !is_sub {
-                    ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]);
-                } else if is_sub && !has_apr {
-                    ops::resolve_open_clarifications(self, task, agent, "routed_to_parent");
+                let no_new_rich = (nh.is_empty() || nh == s(&info["outcome_html"]).trim()) && (nd.is_empty() || nd == s(&info["outcome_diff"]).trim()) && !has_new_refs(&format!("{} {} {}", s(&info["why"]), s(&info["need"]), s(&info["outcome"])), &format!("{nw} {nn} {no}"));
+                if !has_apr && (is_same_substantive_needs(&info, nw, nn, &no, &nh, &nd) || (s(&info["status"]) == "needs" && closed_ck_this_turn && no_new_rich && e["is_error"] != true && e["options"].as_array().is_none_or(|a| a.is_empty()) && e["fields"].as_array().is_none_or(|a| a.is_empty()))) {
+                    self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0 where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, task));
+                } else {
+                    let chg = i64::from(s(&info["status"]) != "needs" || s(&info["why"]).trim() != nw.trim() || s(&info["need"]).trim() != nn.trim() || (!no.is_empty() && s(&info["outcome"]).trim() != no.as_str()) || (!nh.is_empty() && s(&info["outcome_html"]).trim() != nh.as_str()) || (!nd.is_empty() && s(&info["outcome_diff"]).trim() != nd.as_str()));
+                    self.db.run("update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, outcome=case when ?!='' then ? else outcome end, outcome_html=case when ?!='' then ? else outcome_html end, outcome_diff=case when ?!='' then ? else outcome_diff end, progress=?, reviewed_at=case when ?=1 then 0 else reviewed_at end, updated=case when ?=1 then ? else updated end where id=? and status!='dropped'", args!(i64::from(e["is_error"] == true), needs_kind, nw, nn, no.as_str(), no.as_str(), nh.as_str(), nh.as_str(), nd.as_str(), nd.as_str(), prog, chg, chg, now(), task));
+                    if !has_apr && !is_sub { ops::save_clarification_with_fields(self, task, &why, &need, &e["options"], &e["fields"]); }
+                    else if is_sub && !has_apr { ops::resolve_open_clarifications(self, task, agent, "routed_to_parent"); }
+                    self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
                 }
                 ops::expire_takeover_approvals(self, agent);
-                self.db.run("update tasks set view_rev=coalesce(view_rev,0)+1 where id=?", args!(task));
                 self.advance_or_set_agent_status(agent, "idle");
                 if is_sub {
                     self.notify_parent_subagent_paused(task, needs_kind, &why, &need);

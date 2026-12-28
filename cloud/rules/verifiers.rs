@@ -743,6 +743,213 @@ pub fn check_repo_rules_json_scoped(repo_dir: &Path, base_ref: &str, scoped: &[S
     violations
 }
 
+fn requests_visual_deliverable(spec_low: &str) -> bool {
+    const P: &[&str] = &[
+        "capture screenshot", "capture a screenshot", "capture screenshots", "capture the screenshot",
+        "take screenshot", "take a screenshot", "take screenshots", "take the screenshot",
+        "attach screenshot", "attach a screenshot", "attach screenshots", "show screenshot", "show a screenshot",
+        "show screenshots", "include screenshot", "include a screenshot", "include screenshots",
+        "with screenshot", "with screenshots", "send screenshot", "send a screenshot", "share screenshot",
+        "share screenshots", "ui screenshot", "ui screenshots", "mobile screenshot", "desktop screenshot",
+        "viewport screenshot", "live screenshot", "before/after screenshot", "before and after screenshot",
+        "record video", "record a video", "screen recording", "screen capture", "visual proof",
+        "render preview", "render a preview", "screenshot proof", "screenshots in the outcome",
+        "screenshots in outcome", "visual verification", "visually verify", "verify visually",
+        "visual qa", "visual inspection", "visual check", "screenshot verification",
+    ];
+    let toks: Vec<&str> = spec_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if P.iter().any(|p| spec_low.contains(p))
+        || toks.iter().enumerate().any(|(i, &w)| {
+            matches!(w, "capture" | "take" | "attach" | "include" | "grab" | "record" | "render" | "show" | "send" | "share" | "provide" | "embed")
+                && toks[i + 1..(i + 5).min(toks.len())].iter().any(|&n| matches!(n, "screenshot" | "screenshots" | "screencast" | "recording"))
+        })
+    {
+        return true;
+    }
+    const UI_CHANGE: &[&str] = &[
+        "redesign", "ui cleanup", "visual cleanup", "visual redesign", "visual change", "visual polish",
+        "layout redesign", "layout cleanup", "restyle", "styling", "stylesheet", "css", "sidebar",
+        "navbar", "modal", "dialog", "card", "dashboard", "header", "footer", "button", "spacing",
+        "alignment", "responsive", "theme", "typography", "component", "page layout", "ui layout",
+    ];
+    const UI_VERIFY: &[&str] = &[
+        "screenshot", "screenshots", "before/after", "before and after", "rendered ui", "rendered view",
+        "rendered page", "rendered layout", "live preview", "visual review", "visual audit",
+        "visual diff", "visually", "390px", "mobile and desktop", "desktop and mobile",
+    ];
+    const BACKEND_ONLY: &[&str] = &["endpoint", "rest api", "graphql", "migration", "database", "sql", "schema", "verifier", "unit test", "cli flag"];
+    let has_ui = UI_CHANGE.iter().any(|k| spec_low.contains(k));
+    let has_verify = UI_VERIFY.iter().any(|k| spec_low.contains(k));
+    has_ui && has_verify && !BACKEND_ONLY.iter().any(|k| spec_low.contains(k))
+}
+fn outcome_has_visual_deliverable(outcome: &str, outcome_html: &str) -> bool {
+    !outcome_html.trim().is_empty() || { let st = strip_markdown_code(outcome); contains_embedded_image(&st) || { let l = st.to_ascii_lowercase(); l.contains("<video") || l.contains("/api/files/") } }
+}
+fn distinctive_subject_tokens(text: &str) -> Vec<String> {
+    const GEN: &[&str] = &["about", "above", "actually", "after", "again", "already", "also", "always", "around", "asked", "away", "back", "because", "been", "before", "being", "below", "best", "better", "between", "both", "build", "change", "changes", "check", "checked", "clean", "cleanly", "come", "coming", "complete", "completed", "confirm", "could", "create", "current", "currently", "does", "doing", "done", "down", "during", "each", "edit", "edited", "else", "ensure", "even", "ever", "every", "everything", "feel", "feels", "file", "files", "find", "fine", "finish", "finished", "first", "fixed", "fixing", "fixes", "from", "gave", "give", "given", "going", "good", "great", "handle", "have", "help", "helped", "here", "hers", "implement", "implemented", "improve", "into", "issue", "issues", "item", "items", "just", "keep", "kept", "knew", "know", "large", "last", "like", "little", "look", "looks", "made", "make", "making", "many", "maybe", "might", "mine", "more", "most", "much", "must", "need", "needed", "needs", "never", "next", "nice", "note", "only", "onto", "open", "other", "ours", "over", "part", "pass", "patch", "please", "pretty", "probably", "problem", "properly", "quite", "really", "remove", "removed", "report", "review", "right", "said", "same", "save", "says", "seem", "seems", "send", "should", "show", "showing", "since", "small", "some", "start", "started", "still", "stop", "stopped", "such", "sure", "take", "task", "tasks", "tell", "test", "testing", "tests", "than", "that", "their", "them", "then", "there", "these", "they", "thing", "things", "think", "this", "those", "thought", "through", "time", "told", "took", "tried", "trying", "turn", "under", "until", "update", "updated", "updating", "used", "using", "verify", "verified", "very", "want", "wanted", "well", "went", "were", "what", "when", "where", "which", "while", "whom", "whose", "will", "with", "within", "without", "work", "working", "works", "worse", "would", "write", "your"];
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|t| t.chars().count() >= 4 && !GEN.contains(t)).fold(Vec::new(), |mut out, t| { if !out.iter().any(|x| x == t) { out.push(t.to_string()); } out })
+}
+fn token_stem_matches(a: &str, b: &str) -> bool {
+    if a == b { return true; }
+    let (la, lb) = (a.chars().count(), b.chars().count());
+    let min_l = la.min(lb);
+    min_l >= 4 && (a.starts_with(b) || b.starts_with(a) || (la >= 6 && a.contains(b)) || (lb >= 6 && b.contains(a)) || { let sh = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count(); sh >= 5 || (sh >= 4 && min_l <= 6) })
+}
+/// Enforces generalized task-to-outcome alignment: visual proof when requested, non-filler substance, and subject match.
+pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
+    let (spec, has_html, has_diff, has_visual) = (format!("{title} {quote}"), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
+    if requests_visual_deliverable(&spec.to_ascii_lowercase()) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
+    if has_html || has_diff || has_visual { return None; }
+    let out_trim = outcome.trim();
+    if out_trim.is_empty() { return Some("Task outcome is empty; provide a concrete verified deliverable addressing what was specified in this task.".into()); }
+    const FILLER: &[&str] = &["all", "applied", "addressed", "been", "bug", "changes", "checked", "clean", "cleanly", "complete", "completed", "done", "everything", "finished", "fixed", "go", "good", "handled", "has", "is", "issue", "it", "looks", "made", "now", "ready", "resolved", "set", "sorted", "successfully", "task", "the", "this", "to", "updated", "up", "was", "work", "working", "works", "wrapped"];
+    let (out_words, spec_toks): (Vec<String>, Vec<String>) = (out_trim.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect(), distinctive_subject_tokens(&spec));
+    let has_ref = out_trim.contains("```") || out_trim.contains("http://") || out_trim.contains("https://") || out_trim.contains("hive://");
+    if !has_ref && !spec_toks.is_empty() && out_words.len() < 4 && out_words.iter().all(|w| FILLER.contains(&w.as_str())) { return Some("Task outcome is generic filler without concrete details. State the verified result that addresses what was specified in this task.".into()); }
+    let short_qa = out_words.len() <= 10 && out_words.first().is_some_and(|w| matches!(w.as_str(), "yes" | "no" | "confirmed" | "correct" | "true" | "false"));
+    if spec_toks.len() >= 3 && out_words.len() >= 6 && !short_qa && !spec_toks.iter().any(|st| out_words.iter().any(|ow| token_stem_matches(st, ow))) { return Some("Task outcome does not appear to address what was specified in this task (missing expected deliverable or subject match). Verify you are closing the right task with the requested deliverable.".into()); }
+    None
+}
+/// Detects single-instance defects and classifies them into a generalization category (`upstream_generator`, `algorithmic_rule`, `data_or_model_eval`, `shared_ui_surface`).
+pub fn detect_single_instance_defect(title: &str, quote: &str) -> Option<&'static str> {
+    let low = format!(" {} {} ", title.to_ascii_lowercase(), quote.to_ascii_lowercase());
+    let words: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    const DW: &[&str] = &["fix", "fixing", "fixed", "bug", "defect", "wrong", "broken", "glitch", "incorrect", "misaligned", "mispronounced", "misparsed", "garbled", "corrupt", "corrupted", "clipped", "truncated", "overlapping", "overlap", "ugly", "blurry", "illegible", "unreadable", "missing", "stale", "outdated", "weird", "fails", "failing", "failed", "mismatch", "mismatched", "inconsistent", "hallucinated", "hallucinating", "nonsense", "awkward", "badly", "rejects", "falsely", "breaks", "drops", "dropped", "leaks", "leaking", "crash", "crashes", "flicker", "flickering", "desync", "race", "stuck"];
+    const DP: &[&str] = &["not working", "doesn't match", "doesnt match", "looks wrong", "sounds wrong", "renders wrong", "false positive", "false negative", "bad description", "bad audio", "bad pronunciation", "bad glyph", "bad layout", "bad output"];
+    if !words.iter().any(|w| DW.contains(w)) && !DP.iter().any(|p| low.contains(p)) { return None; }
+    let hit = |ts: &[&str], ps: &[&str]| words.iter().any(|w| ts.contains(w)) || ps.iter().any(|p| low.contains(p));
+    if hit(&["description", "descriptions", "summary", "summaries", "caption", "captions", "pronunciation", "phoneme", "phonemes", "tts", "audio", "voice", "speech", "translation", "translations", "generated", "generator", "pipeline", "synthesis", "synthesized", "etymology", "definition", "definitions", "glossary", "transcript", "metadata", "blurb", "template"], &["email template", "notification text", "markdown output", "pdf output", "generated description"]) { return Some("upstream_generator"); }
+    if hit(&["filter", "filtering", "validation", "validator", "validate", "parser", "parsing", "parse", "matcher", "matching", "ranking", "ranker", "sorting", "routing", "router", "scoring", "score", "tokenizer", "tokenization", "formatter", "formatting", "normalizer", "normalization", "regex", "heuristic", "classifier", "classification", "dedup", "deduplication", "rule", "rules", "algorithm", "scheduler", "scheduling", "backoff", "throttle", "throttling", "verifier", "threshold", "cutoff"], &["state machine", "rate limit", "validation rule", "filter rule"]) { return Some("algorithmic_rule"); }
+    if hit(&["record", "records", "entity", "entities", "entry", "entries", "dataset", "label", "labels", "annotation", "embedding", "embeddings", "prediction", "predictions", "inference", "eval", "evaluation", "benchmark", "corpus", "ingest", "ingestion", "backfill", "fixture"], &["model output", "seed data", "row #", "item #", "record #", "entry #"]) { return Some("data_or_model_eval"); }
+    if hit(&["page", "modal", "dialog", "card", "banner", "tooltip", "popover", "sidebar", "navbar", "header", "footer", "table", "grid", "button", "badge", "pill", "dropdown", "menu", "form", "input", "view", "screen", "panel", "layout", "css", "style", "styling", "font", "glyph", "character", "icon", "svg", "chart", "preview", "component", "rendering", "render", "renders", "overflow", "clipping", "clipped", "truncation", "truncated", "legibility", "illegible", "spacing", "padding", "alignment", "misaligned", "contrast", "ui"], &["dark mode", "list item", "z-index"]) { return Some("shared_ui_surface"); }
+    None
+}
+/// Flags blatant single-ID/single-item special-case conditionals added in non-test code files of a unified diff.
+pub fn check_single_item_hardcode_diff(diff: &str) -> Option<String> {
+    if diff.trim().is_empty() { return None; }
+    const EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "swift", "kt", "java", "svelte", "vue", "rb", "php", "c", "cpp", "cs"];
+    const SKIP: &[&str] = &["test", "tests", "spec", "__tests__", "fixture", "mock", "bench", "config"];
+    const KEYS: &[&str] = &["id", "item_id", "entity_id", "record_id", "entry_id", "user_id", "page_id", "slug", "glyph", "codepoint", "sku", "word", "entry", "record", "entity", "item"];
+    const SAFE: &[&str] = &["", "0", "1", "-1", "default", "none", "null", "open", "done", "working", "needs", "queued", "idle", "dropped", "admin", "owner", "agent", "global", "error", "ok", "true", "false", "unknown", "other", "all"];
+    let (mut cur_file, mut is_code) = (String::new(), false);
+    for line in diff.lines() {
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            cur_file = p.trim().into();
+            let lp = cur_file.to_ascii_lowercase();
+            is_code = cur_file.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e.to_ascii_lowercase().as_str())) && !lp.split(['/', '_', '.', '-']).any(|seg| SKIP.contains(&seg));
+            continue;
+        }
+        let Some(added) = (is_code && !line.starts_with("+++")).then(|| line.strip_prefix('+').map(str::trim)).flatten() else { continue };
+        if added.is_empty() || added.starts_with("//") || added.starts_with('#') || added.starts_with("/*") || added.starts_with('*') { continue; }
+        let low = added.to_ascii_lowercase();
+        let Some(ep) = ["if ", "if(", "elif ", "else if ", "case ", "when "].iter().any(|k| low.contains(k)).then(|| low.find("===").or_else(|| low.find("=="))).flatten() else { continue };
+        let lhs = low[..ep].trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+        if !(KEYS.contains(&lhs) || lhs.ends_with("_id") || lhs.ends_with("_slug")) { continue; }
+        let rhs = added[ep..].trim_start_matches('=').trim_start();
+        let val = if let Some(q) = rhs.chars().next().filter(|&c| c == '"' || c == '\'') { rhs[1..].find(q).map(|e| rhs[1..1 + e].to_string()) } else { let n: String = rhs.chars().take_while(|c| c.is_ascii_digit()).collect(); (n.len() >= 2).then_some(n) };
+        if val.is_some_and(|v| !SAFE.contains(&v.trim().to_ascii_lowercase().as_str())) {
+            let snip: String = added.chars().take(90).collect();
+            return Some(format!("Possible single-item special-case hardcode detected in `{cur_file}` (`{snip}`): verify whether this defect should be fixed upstream in the generator, template, or shared rule across the full population instead of patching one item."));
+        }
+    }
+    None
+}
+
+/// Counts uncommitted (modified, staged, untracked) files in a git repo via `git status --porcelain`.
+pub fn git_dirty_file_count(dir: &Path) -> usize {
+    if !dir.is_dir() { return 0; }
+    Command::new("git")
+        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+/// Formats an atomic local git commit reminder when `dirty >= threshold`.
+pub fn format_commit_reminder(dirty: usize, threshold: usize) -> Option<String> {
+    (dirty >= threshold).then(|| {
+        format!("{dirty} uncommitted files in workspace — run a focused atomic local git commit (no push needed) for this verified slice before starting unrelated work.")
+    })
+}
+
+fn contains_word_phrase(hay: &str, phrase: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(phrase) {
+        let (start, end) = (from + rel, from + rel + phrase.len());
+        let left_ok = start == 0 || !hay.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay.as_bytes()[end].is_ascii_alphanumeric();
+        if left_ok && right_ok { return true; }
+        from = start + 1;
+    }
+    false
+}
+
+/// Detects clear standing preference / durable rule directives in an owner prompt (returns matched cue phrase).
+pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
+    let raw = prompt.trim();
+    if raw.is_empty() { return None; }
+    let rlow = raw.to_ascii_lowercase();
+    const SYS_PFX: &[&str] = &[
+        "<task-notification>", "<side-sessions-event>", "<ci-monitor-event>", "<cross-session-message",
+        "<system_message", "<system-message", "<system-reminder", "<system_reminder", "<system-notice",
+        "<system_notice", "<background-task-notification", "<subagent-notification", "<context_summary>",
+        "[notice]", "[system notice]", "[system]", "[message] timestamp=", "message from orchestrator:",
+        "orchestrator follow-up:", "watchdog check-in", "approved & running ", "context rolled over cleanly",
+    ];
+    if SYS_PFX.iter().any(|p| rlow.starts_with(p)) { return None; }
+    let mut body = raw;
+    for pfx in ["Message from owner:", "From owner:", "Owner follow-up:"] {
+        if let Some(rest) = body.strip_prefix(pfx) { body = rest.trim_start(); break; }
+    }
+    if let Some(rest) = body.strip_prefix("Message from owner about task #").or_else(|| body.strip_prefix("From owner about task #")) {
+        let d = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if d > 0 { if let Some(after) = rest[d..].trim_start().strip_prefix(':') { body = after.trim_start(); } }
+    }
+    loop {
+        let t = body.trim_start();
+        if let Some(rest) = t.strip_prefix("> Follow up on ").or_else(|| t.strip_prefix(">Follow up on ")) {
+            if let Some(nl) = rest.find('\n') { body = rest[nl + 1..].trim_start(); continue; }
+        }
+        let tl = t.to_ascii_lowercase();
+        if (tl.starts_with("[image ") || tl.starts_with("[attachment:") || tl.starts_with("[file:")) && t.contains(']') {
+            body = t[t.find(']').unwrap() + 1..].trim_start();
+            continue;
+        }
+        body = t;
+        break;
+    }
+    let clean = strip_markdown_code(body).to_ascii_lowercase().replace('’', "'");
+    let t = clean.trim();
+    if t.is_empty() || t.contains("never mind") || t.contains("nevermind") { return None; }
+    let is_q = t.ends_with('?');
+    for ph in [
+        "from now on", "make it a rule", "project rule", "standing rule", "stop doing",
+        "don't ever", "dont ever", "do not ever", "should never", "should always", "never again",
+    ] {
+        if contains_word_phrase(t, ph) && !(is_q && matches!(ph, "should never" | "should always")) {
+            return Some(ph);
+        }
+    }
+    if is_q { return None; }
+    for ph in ["default behavior", "by default", "going forward"] {
+        if contains_word_phrase(t, ph) { return Some(ph); }
+    }
+    if t.find("make sure").is_some_and(|i| contains_word_phrase(t[i + 9..].split(['.', '\n']).next().unwrap_or(""), "always")) {
+        return Some("make sure ... always");
+    }
+    const DEBUG: &[&str] = &[
+        "it never ", "it always ", "this never ", "this always ", "why does", "why is", "why did",
+        "does it always", "is it always", "not always", "hardly ever", "never worked", "never fires",
+        "never triggers", "never returns", "never loads", "never saves", "never runs", "never finishes",
+        "never sends", "always crashes", "always fails", "always hangs", "always returns", "always throws",
+        "where it always", "where it never", "bug where", "issue where",
+    ];
+    if DEBUG.iter().any(|d| t.contains(d)) { return None; }
+    ["every time", "always", "never"].into_iter().find(|ph| contains_word_phrase(t, ph))
+}
+
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
 pub fn run_cli_verify(repo_dir: &Path, base_ref: &str) -> Result<String, String> {
     let dir_s = repo_dir.to_string_lossy();
@@ -931,5 +1138,44 @@ mod tests {
         assert_eq!(sib_only.len(), 1);
         assert_eq!(sib_only[0].rule_id, "demo.no-todo");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_outcome_alignment_and_single_instance_generalization_helpers() {
+        assert!(check_task_outcome_alignment("Capture screenshots of settings modal", "capture screenshots of settings", "Updated settings modal and verified layout.", "", "").unwrap().contains("visual proof"));
+        assert!(check_task_outcome_alignment("Capture screenshots of settings modal", "capture screenshots of settings", "Captured settings modal.\n\n![Settings](/api/files/42)", "", "").is_none());
+        assert!(check_task_outcome_alignment("Render preview for billing card", "render preview", "Rendered preview widget.", "<div>card</div>", "").is_none());
+        assert!(check_task_outcome_alignment("Capture screenshot", "take a screenshot", "Example: `![fake](/api/files/1)`", "", "").is_some());
+        for bad in ["", "Done.", "Completed.", "Fixed.", "All set.", "Bug fixed cleanly."] { assert!(check_task_outcome_alignment("Optimize query planner", "optimize query planner", bad, "", "").is_some(), "expected rejection for {bad:?}"); }
+        assert!(check_task_outcome_alignment("Edit db", "edit", "ok", "", "").is_none() && check_task_outcome_alignment("Fix sidebar width", "fix sidebar width", "Fixed sidebar width.", "", "").is_none() && check_task_outcome_alignment("Is latency regression fixed?", "check latency regression across runs", "Yes — 42ms p99 across 3 runs.", "", "").is_none());
+        assert!(check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Updated the footer color palette and deployed CSS changes to staging.", "", "").unwrap().contains("does not appear to address"));
+        assert!(check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Resolved token refreshing lock contention in the mobile worker queue.", "", "").is_none() && check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Applied unified diff patch across affected modules.", "", "--- a/auth.rs\n+++ b/auth.rs\n").is_none());
+        assert_eq!((detect_single_instance_defect("Fix wrong pronunciation audio for entry #42", "pronunciation sounds wrong"), detect_single_instance_defect("Generated description for product record is garbled", "bad generated description"), detect_single_instance_defect("Validation rule rejects valid phone number", "filter rule mismatch"), detect_single_instance_defect("Dataset record #19 has wrong entity label", "wrong entity label in eval"), detect_single_instance_defect("Glyph rendering clipped on card modal", "glyph clipped on modal"), detect_single_instance_defect("Summarize Q3 roadmap", "summarize milestones"), detect_single_instance_defect("Add dark mode toggle", "add toggle")), (Some("upstream_generator"), Some("upstream_generator"), Some("algorithmic_rule"), Some("data_or_model_eval"), Some("shared_ui_surface"), None, None));
+        assert!(check_single_item_hardcode_diff("diff --git a/src/render.ts b/src/render.ts\n+++ b/src/render.ts\n@@ -10,0 +11,3 @@\n+if (entry.slug === \"record-42\") {\n+  return \"custom override\";\n+}\n").unwrap().contains("single-item special-case hardcode"));
+        assert!(check_single_item_hardcode_diff("diff --git a/src/render.test.ts b/src/render.test.ts\n+++ b/src/render.test.ts\n@@ -1,0 +2,2 @@\n+if (entry.slug === \"record-42\") { assert(true); }\n").is_none() && check_single_item_hardcode_diff("diff --git a/src/render.ts b/src/render.ts\n+++ b/src/render.ts\n@@ -1,0 +2,2 @@\n+if (status === \"done\") { return true; }\n").is_none());
+        // #4035: UI redesign/cleanup tasks explicitly asking for visual verification or UI screenshots require visual proof, while backend/API tasks do not.
+        assert!(check_task_outcome_alignment("Redesign settings modal", "Redesign settings modal and visually verify on desktop and mobile", "Updated settings modal CSS and layout spacing.", "", "").unwrap().contains("visual proof"));
+        assert!(check_task_outcome_alignment("UI cleanup for Home cards", "Clean up Home card spacing and include UI screenshots", "Cleaned up Home card padding and borders.", "", "").unwrap().contains("visual proof"));
+        assert!(check_task_outcome_alignment("Visual cleanup of navbar", "Visual cleanup of navbar with before/after check", "Refined navbar spacing and divider styling.", "", "").unwrap().contains("visual proof"));
+        assert!(check_task_outcome_alignment("Redesign settings modal", "Redesign settings modal and visually verify", "Redesigned settings modal.\n\n![Modal](/api/files/9)", "", "").is_none());
+        assert!(check_task_outcome_alignment("Add /api/screenshots upload endpoint", "Build screenshot upload REST API endpoint and verify HTTP 200", "Added POST /api/screenshots handler and unit tests pass.", "", "").is_none());
+        assert!(check_task_outcome_alignment("Refactor SQL migration schema", "Clean up database schema migration layout", "Refactored schema migration cleanly.", "", "").is_none());
+    }
+
+    #[test]
+    fn durable_rule_cue_and_dirty_commit_reminder_helpers() {
+        assert_eq!(detect_durable_rule_cue("From now on always use bun instead of npm"), Some("from now on"));
+        assert_eq!(detect_durable_rule_cue("Message from owner: [Image 1: /tmp/a.png]\nMake it a rule: never ship unverified edits"), Some("make it a rule"));
+        assert_eq!(detect_durable_rule_cue("Never push directly to main without asking"), Some("never"));
+        assert_eq!(detect_durable_rule_cue("Make sure you always run clippy before closing"), Some("make sure ... always"));
+        assert_eq!(detect_durable_rule_cue("Use obsidian dark mode by default"), Some("by default"));
+        assert_eq!(detect_durable_rule_cue("Why does it always fail on cold start?"), None);
+        assert_eq!(detect_durable_rule_cue("Bug where the hook never fires on retry"), None);
+        assert_eq!(detect_durable_rule_cue("Never mind, keep the existing layout"), None);
+        assert_eq!(detect_durable_rule_cue("<system_message>always check</system_message>"), None);
+        assert_eq!(detect_durable_rule_cue("Check ```\nalways = true\n``` in config"), None);
+        assert!(format_commit_reminder(5, 6).is_none());
+        assert!(format_commit_reminder(6, 6).unwrap().contains("6 uncommitted files in workspace"));
+        assert_eq!(git_dirty_file_count(Path::new("/nonexistent-hive-dir-xyz")), 0);
     }
 }

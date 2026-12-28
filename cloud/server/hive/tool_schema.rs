@@ -3,7 +3,7 @@ use hive_protocol::{n, s, tool};
 use serde_json::{json, Value};
 
 fn memory_tool() -> Value { tool("memory", "Structured facts, contacts, and verified site playbooks with FTS5 search & active acks; never store secrets. Call `ack` with `ids` ONLY when a memory genuinely shaped your decision.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|archive|restore|delete"),"kind":s("profile|contact|playbook|''"),"category":s("free-form topic tag"),"query":s("query"),"key":s("key"),"value":s("value"),"id":n("id"),"ids":{"type":"array","items":{"type":"integer"}},"helpful":{"type":"boolean"},"superseded_by":n("id"),"reason":s("archive reason"),"name":s("name"),"relation":s("relation"),"email":s("email"),"phone":s("phone"),"org":s("org"),"notes":s("notes"),"host":s("host"),"title":s("title"),"steps":s("steps"),"selectors":s("CSS/ARIA"),"source":s("Where this info came from (e.g. file, URL, repo, calendar)"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"]) }
-fn objects_tool() -> Value { tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, provenance, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"]) }
+fn objects_tool() -> Value { tool("objects", "Generalized structured JSON object engine (FTS5 search, scoping, triggers, provenance, optional HTML views) for any built-in or agent-defined kind (e.g. fact, job_application, flight_watch, project_lineage:{surface,upstream_generator,sibling_surfaces?,audit_cmd?}) plus privacy-scrubbed core bug/gap feedback (action='feedback'). Never store secrets.", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("object id"),"kind":s("object kind slug (e.g. bug_class, project_lineage, fact)"),"scope":s("project:|folder:|site:|app:|''"),"status":s("open|done|archived"),"title":s("short title"),"query":s("FTS5 search query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object","description":"Structured JSON payload"},"when":{"type":"object","description":"Optional deterministic JSON condition"},"check_cmd":s("optional verification command"),"view_html":s("optional self-contained HTML view"),"category":s("bug|ux|gap|perf|harness (for feedback)"),"component":s("component name (for feedback)"),"detail":s("details (for feedback)")}), &["action"]) }
 fn ui_tool() -> Value {
     let list = |d: &str| json!({"type":"array","items":{"type":"string"},"description":d});
     tool("ui", "Manage standalone Hive Apps & Marketplace Add-ons (`list_apps`, `publish_app`, `update_app_meta`, `export_addon`, `search_addons`, `install_addon`, `publish_addon` [approval-gated]) or inspect live Hive settings (`action='settings_catalog'`).", json!({"action":s("publish_app|update_app_meta|publish_addon|list_apps|export_addon|search_addons|install_addon|settings_catalog"),"task":n("task id"),"html":s("Self-contained dark-mode HTML for publish_app (optional when updating an existing app)"),"slug":s("app/add-on slug or URL"),"query":s("search query"),"title":s("title"),"description":s("summary"),"kind":s("interface|addon"),"category":s("category"),"tags":list("tags"),"oss_engines":list("CLI/OSS engines"),"author":s("author"),"repo_url":s("repo URL"),"preview_url":s("preview URL"),"how_to_use":s("usage instructions"),"tweakable":{"type":"boolean","description":"whether owner agents may tweak this app"},"approval_id":s("optional approval ID when retrying a gated action")}), &["action"])
@@ -61,6 +61,18 @@ pub fn worker(nodes: &[String]) -> Vec<Value> {
         t.push(tool("reinstall", "Test workspace, build hive-server, and restart Hive server.", json!({"pull":{"type":"boolean","description":"Pull origin/main first when clean on main (default false)."}}), &[]));
     }
     t
+}
+
+pub fn augment_takeover_schema(t: &mut Value) {
+    if !matches!(t["name"].as_str(), Some("mac_take_over" | "windows_take_over")) { return; }
+    if let Some(props) = t["inputSchema"]["properties"].as_object_mut() {
+        props.entry("goal".to_string()).or_insert_with(|| s("Optional concise GUI goal to execute immediately in a fast low-latency subturn right after approval (recommended when running on a slow flagship/high-effort model)"));
+    }
+    if let Some(d) = t["description"].as_str().map(String::from) {
+        if !d.contains("`goal`") {
+            t["description"] = json!(format!("{d} Pass optional `goal` to run foreground GUI steps immediately on a fast low-latency model."));
+        }
+    }
 }
 
 pub fn for_mcp(t: &Value) -> Value {

@@ -846,7 +846,87 @@ pub fn parse_claude_plan(out: &str) -> Result<(Value, Option<Value>), String> {
 
 pub(crate) const WORKER_TASK_GROUNDING_NOTE: &str = "Task grounding rule: every `add_tasks` entry MUST map 1:1 to a discrete ask in the owner's prompt (including owner questions, status checks, and explanations) with a verbatim owner `quote` — NEVER invent subtasks for internal engineering phases, experiments, waves, or verification steps (use `spawn_subagent` for parallel execution workstreams instead). Subagent sessions are already tracked in the Subagents tab and should not call `add_tasks` for internal steps.";
 
+fn is_fast_takeover_model(eng: &Engine, base_low: &str) -> bool {
+    match eng {
+        Engine::Antigravity { .. } => base_low.contains("helium") || base_low.contains("flash") || base_low.contains("lite") || base_low.contains("haiku"),
+        Engine::Claude { .. } => base_low.contains("haiku") || base_low.contains("sonnet"),
+        Engine::Codex { .. } => base_low.contains("mini") || base_low.contains("nano") || base_low.contains("flash") || base_low.contains("5.6") || base_low.contains("fast"),
+    }
+}
+
+pub(super) fn fast_takeover_selection(eng: &Engine, cur_model: &str, cur_effort: &str) -> (String, String) {
+    let raw = { let t = cur_model.trim(); if t.is_empty() { Hive::default_for_engine(eng).0 } else { t } };
+    let eff_low = cur_effort.trim().to_ascii_lowercase();
+    let base = if matches!(eng, Engine::Antigravity { .. }) { super::strip_effort_suffix(raw) } else { raw };
+    let base_low = base.to_ascii_lowercase();
+    if is_fast_takeover_model(eng, &base_low) {
+        return if matches!(eff_low.as_str(), "low" | "minimal" | "none") { (raw.into(), eff_low) } else { (base.into(), "low".into()) };
+    }
+    let fast_model = match eng {
+        Engine::Antigravity { .. } => "gemini-helium",
+        Engine::Claude { .. } => if base_low.contains("opus") { super::CLAUDE_PLANNER.0 } else { raw },
+        Engine::Codex { .. } => if base_low == "gpt-6-luna" { "gpt-5.6-luna" } else { raw },
+    };
+    (fast_model.into(), "low".into())
+}
+
 impl Hive {
+    pub fn activate_takeover_fast_mode(&self, agent: i64, duration_ms: i64) {
+        if agent > 0 { self.takeover_fast_until.lock().unwrap().insert(agent, now().saturating_add(duration_ms.clamp(60_000, 900_000))); }
+    }
+    pub fn clear_takeover_fast_mode(&self, agent: i64) {
+        if agent > 0 { self.takeover_fast_until.lock().unwrap().remove(&agent); }
+    }
+    pub fn is_takeover_fast_active(&self, agent: i64) -> bool {
+        if agent <= 0 { return false; }
+        let (t, mut g) = (now(), self.takeover_fast_until.lock().unwrap());
+        g.retain(|_, &mut until| until > t);
+        g.get(&agent).is_some_and(|&until| until > t)
+    }
+
+    pub(super) fn resolve_takeover_fast_selection(&self, eng: &Engine, cur_model: &str, cur_effort: &str) -> (String, String) {
+        let ((want_m, want_e), prov) = (fast_takeover_selection(eng, cur_model, cur_effort), Self::engine_id(eng));
+        let catalog = self.raw_provider_models(prov);
+        let pick = if catalog.is_empty() { cur_model.trim().to_string() }
+            else if super::model_routing::match_catalog_model(prov, &catalog, &want_m, &want_e).is_some() { want_m.clone() }
+            else if let Some(alt) = catalog.iter().find(|m| is_fast_takeover_model(eng, &super::strip_effort_suffix(m).to_ascii_lowercase())) { super::model_family(eng, alt).to_string() }
+            else { cur_model.trim().to_string() };
+        self.resolve_worker_selection(eng, &pick, &want_e).unwrap_or((pick, want_e))
+    }
+
+    pub fn run_fast_takeover_subturn(self: &Arc<Self>, agent: i64, tid: i64, goal: &str) -> Result<String, String> {
+        let goal = goal.trim();
+        if goal.is_empty() { return Err("Foreground takeover subturn requires a non-empty goal.".into()); }
+        let task = self.db.get("select * from tasks where id=?", args!(tid)).ok_or("no such task")?;
+        let eng = self.resolve_engine(&s(&task["provider"]))?;
+        let (cur_m, cur_e) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))
+            .unwrap_or_else(|_| { let (dm, de) = Self::default_for_engine(&eng); (dm.into(), de.into()) });
+        let (fast_m, fast_e) = self.resolve_takeover_fast_selection(&eng, &cur_m, &cur_e);
+        let fam = super::model_family(&eng, &fast_m);
+        self.log(agent, tid, 0, "hive", &format!("Running foreground takeover subturn on fast low-latency model ({fam}, {fast_e} effort)."));
+        if self.is_stub() {
+            self.clear_takeover_fast_mode(agent);
+            return Ok(format!("Completed fast takeover subturn on {fam} ({fast_e}): {}", short(goal, 160)));
+        }
+        let (cwd, token, epoch) = (self.cwd(&task), crate::api::random(24), self.runner_epoch(agent));
+        self.mcp.lock().unwrap().insert(token.clone(), (agent, epoch));
+        let (mcp_url, schema) = (format!("{}/mcp/{token}", self.local), json!({"type":"object","additionalProperties":false,"required":["done","summary"],"properties":{"done":{"type":"boolean"},"summary":{"type":"string"}}}));
+        let sys = "Foreground mouse/keyboard takeover is LIVE right now (auto-closes after 45s idle). Execute ONLY the requested GUI steps via Hive MCP tools (`mac_screenshot`, `mac_input`, `mac_type_password`) — no shell commands while holding control. Call `mac_input(action=\"hand_back\")` immediately when finished, then return {\"done\":true,\"summary\":\"...\"}.";
+        let res = plan(&eng, &cwd, &self.state, PlanOpts { prompt: sys, schema: &schema, input: goal, mcp_url: Some(&mcp_url), selection: (&fast_m, &fast_e), timeout_secs: 180, read_only: false });
+        self.mcp.lock().unwrap().remove(&token);
+        let macs: Vec<(String, Value)> = self.locks.lock().unwrap().iter()
+            .filter(|(k, (h, _))| *h == agent && k.ends_with(" input"))
+            .filter_map(|(k, _)| k.strip_suffix(" input").and_then(|id| self.db.get("select * from nodes where id=? and kind='mac'", args!(id))).map(|n| (k.clone(), n))).collect();
+        for (lock, node) in macs {
+            let _ = self.call_node(&node, "mac_hand_back", &json!({}), agent, 20);
+            self.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent));
+        }
+        crate::ops::expire_takeover_approvals(self, agent);
+        let (val, _) = res?;
+        let summary = s(&val["summary"]);
+        Ok(if summary.trim().is_empty() { val.to_string() } else { summary })
+    }
+
     pub(crate) fn is_subagent_session(&self, agent: i64, task: &Value, ctx: &Value) -> bool {
         ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
             || ctx["monitor_task"].as_i64().unwrap_or(0) > 0
@@ -1004,7 +1084,14 @@ impl Hive {
                 }
             }
         }
-        let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))?;
+        let (mut model, mut effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))?;
+        if self.is_takeover_fast_active(agent) {
+            (model, effort) = self.resolve_takeover_fast_selection(&eng, &model, &effort);
+            self.log(agent, tid, 0, "hive", &format!(
+                "Foreground takeover active — running on fast low-latency model ({}, {effort} effort) until hand_back.",
+                super::model_family(&eng, &model)
+            ));
+        }
         let want_tools = names(&self.tools_for(&self.task_kinds(&task)));
         let thread = s(&a["thread"]);
         let thread_tok = (!thread.is_empty()).then(|| serde_json::from_str::<Value>(&s(&a["usage"])).ok().and_then(|u| u[&thread]["total"].as_i64()).unwrap_or(0)).unwrap_or(0);
@@ -1367,5 +1454,31 @@ mod plan_parse_tests {
         assert_eq!(dirs, vec![dir.clone()]);
         assert_eq!(imgs, vec![img]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fast_takeover_selection_and_lease_lifecycle() {
+        let (agy, claude, codex) = (Engine::Antigravity { cmd: String::new(), env: vec![] }, Engine::Claude { cmd: String::new(), env: vec![] }, Engine::Codex { cmd: String::new(), env: vec![] });
+        assert_eq!(fast_takeover_selection(&agy, "gemini-4-neon", "xhigh"), ("gemini-helium".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&agy, "gemini-helium", "low"), ("gemini-helium".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&agy, "gemini-helium", "high"), ("gemini-helium".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&claude, "claude-opus-5-5", "high"), ("claude-sonnet-5-5".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&claude, "claude-sonnet-5-5", "low"), ("claude-sonnet-5-5".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&codex, "gpt-6-luna", "xhigh"), ("gpt-5.6-luna".into(), "low".into()));
+        assert_eq!(fast_takeover_selection(&codex, "gpt-5.6-luna", "low"), ("gpt-5.6-luna".into(), "low".into()));
+        let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
+        hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-medium"]);
+        assert_eq!(hive.resolve_takeover_fast_selection(&agy, "gemini-4-neon-xhigh", "xhigh"), ("gemini-helium-low".into(), "low".into()));
+        assert!(!hive.is_takeover_fast_active(42));
+        hive.activate_takeover_fast_mode(42, 300_000);
+        assert!(hive.is_takeover_fast_active(42));
+        hive.clear_takeover_fast_mode(42);
+        assert!(!hive.is_takeover_fast_active(42));
+        hive.takeover_fast_until.lock().unwrap().insert(42, now() - 1);
+        assert!(!hive.is_takeover_fast_active(42) && !hive.takeover_fast_until.lock().unwrap().contains_key(&42));
+        let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,provider,model,effort,at,updated) values(0,'hive','T','Q','[]','normal','working','antigravity','gemini-4-neon','xhigh',?,?)", args!(now(), now()));
+        hive.activate_takeover_fast_mode(42, 120_000);
+        let sub = hive.run_fast_takeover_subturn(42, tid, "Click Allow button").unwrap();
+        assert!(sub.contains("gemini-helium") && sub.contains("low") && !hive.is_takeover_fast_active(42));
     }
 }

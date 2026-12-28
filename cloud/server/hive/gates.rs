@@ -42,15 +42,14 @@ pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'stati
 
 fn strip_owner_rule_header(text: &str) -> &str {
     let mut body = text.trim();
-    for header in [
-        "[Active owner rules you MUST obey on this turn:",
-        "[Relevant owner rules for this follow-up:",
-    ] {
-        if body.starts_with(header) {
-            if let Some((_, rest)) = body.split_once("\n]\n") {
-                body = rest.trim();
-            }
+    loop {
+        let prev = body;
+        for header in ["[Active owner rules you MUST obey on this turn:", "[Relevant owner rules for this follow-up:"] {
+            if body.starts_with(header) { if let Some((_, rest)) = body.split_once("\n]\n") { body = rest.trim(); } }
         }
+        if body.starts_with("[Durable rule cue detected ") { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
+        if body.starts_with("Context rolled over cleanly") { if let Some((_, rest)) = body.split_once("\n\n").or_else(|| body.split_once('\n')) { body = rest.trim(); } }
+        if body == prev { break; }
     }
     body
 }
@@ -76,19 +75,32 @@ fn unwrap_owner_body(raw: &str, require_prefix: bool) -> Option<&str> {
         (d > 0).then(|| d_rest[d..].trim_start().strip_prefix(':').map(str::trim)).flatten()
     }).or_else(|| body.strip_prefix("Owner follow-up:").map(str::trim));
     if let Some(rest) = prefixed { body = rest; } else if require_prefix { return None; }
+    if let Some((head, _)) = body.split_once("\n\n[Active/interrupted session tasks") { body = head.trim_end(); }
     loop {
         let t = body.trim_start();
-        let Some(rest) = t.strip_prefix("> Follow up on ").or_else(|| t.strip_prefix(">Follow up on ")) else { body = t; break; };
-        let end = rest.find('\n');
-        let first = end.map_or(rest, |i| &rest[..i]).trim_start();
-        if let Some(after) = first.strip_prefix('“').and_then(|s| s.split_once('”').map(|(_, r)| r)).or_else(|| first.strip_prefix('"').and_then(|s| s.split_once('"').map(|(_, r)| r))).map(str::trim).filter(|s| !s.is_empty()) {
-            body = rest[after.as_ptr() as usize - rest.as_ptr() as usize..].trim_start();
-            break;
+        if let Some(rest) = t.strip_prefix("> Follow up on ").or_else(|| t.strip_prefix(">Follow up on ")) {
+            let end = rest.find('\n');
+            let first = end.map_or(rest, |i| &rest[..i]).trim_start();
+            if let Some(after) = first.strip_prefix('“').and_then(|s| s.split_once('”').map(|(_, r)| r)).or_else(|| first.strip_prefix('"').and_then(|s| s.split_once('"').map(|(_, r)| r))).map(str::trim).filter(|s| !s.is_empty()) {
+                body = rest[after.as_ptr() as usize - rest.as_ptr() as usize..].trim_start();
+                continue;
+            }
+            body = end.map_or("", |i| &rest[i + 1..]);
+            continue;
         }
-        body = end.map_or("", |i| &rest[i + 1..]);
+        let tl = t.to_ascii_lowercase();
+        if (tl.starts_with("[image ") || tl.starts_with("[attachment:") || tl.starts_with("[file:")) && t.contains(']') {
+            body = t[t.find(']').unwrap() + 1..].trim_start();
+            continue;
+        }
+        body = t;
+        break;
     }
     if let Some(after) = body.strip_prefix("Clarification selected:").map(str::trim) {
         body = after.split_once("\nAdditional owner note:").map(|(_, r)| r).or_else(|| after.strip_prefix("Additional owner note:")).map(str::trim).filter(|s| !s.is_empty()).or_else(|| after.contains('?').then_some(after))?;
+        while ["[image ", "[attachment:", "[file:"].iter().any(|p| body.to_ascii_lowercase().starts_with(p)) && body.contains(']') {
+            body = body[body.find(']').unwrap() + 1..].trim_start();
+        }
     }
     (!body.is_empty()).then_some(body)
 }
@@ -305,6 +317,11 @@ impl Hive {
         if !rules.is_empty() {
             t += &format!("\nRules (cite `[R<id>]` in your verified outcome ONLY when a rule actually shaped your decision):\n{rules}\n");
         }
+        if !is_subagent {
+            if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
+                t += &format!("Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) before finishing.\n");
+            }
+        }
         let brief = crate::db::brief::compile_context_brief(self, &target_path, &proj, None);
         let mids: Vec<i64> = brief["memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         let brief_txt = s(&brief["brief_text"]);
@@ -389,23 +406,13 @@ impl Hive {
         let req = self.db.get("select * from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
         let (proj, site, raw_app, raw_folder) = (s(&task["project"]).trim().to_string(), s(&ctx["site"]), s(&ctx["app"]), s(&ctx["folder"]));
-        let folder = if !raw_folder.trim().is_empty() {
-            raw_folder
-        } else if nodes.iter().any(|n| n == "hive") {
-            self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let prompt_low = text.to_ascii_lowercase();
-        let app = raw_app;
-        let target_path = if !folder.trim().is_empty() {
-            folder.clone()
-        } else if !proj.is_empty() {
-            self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj.clone()))
-                .map(|r| s(&r["path"])).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let folder = if !raw_folder.trim().is_empty() { raw_folder }
+            else if nodes.iter().any(|n| n == "hive") { self.repo.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() }
+            else { String::new() };
+        let (prompt_low, app) = (text.to_ascii_lowercase(), raw_app);
+        let target_path = if !folder.trim().is_empty() { folder.clone() }
+            else if !proj.is_empty() { self.db.get("select path from projects where lower(slug)=lower(?)", args!(proj.clone())).map(|r| s(&r["path"])).unwrap_or_default() }
+            else { String::new() };
         let scoped_rules = ops::rules_for(self, &nodes, &site, &app, &folder, &proj);
         let (_, matched_ids) = hive_protocol::rules::select_context_rules(&scoped_rules, "on_prompt", &target_path, &prompt_low, false, 900);
         let edited_paths: Vec<String> = { let aid = task["agent_id"].as_i64().unwrap_or(0); if aid > 0 { self.current_evidence(aid).edited_files.into_iter().collect() } else { Vec::new() } };
@@ -417,20 +424,24 @@ impl Hive {
             if id <= 0 || add_ids.contains(&id) || (!matched_ids.contains(&id) && !jit_extra.iter().any(|j| j["id"].as_i64() == Some(id))) { continue; }
             if sys.contains(&format!("- R{id} ")) { continue; }
             let sc = s(&r["scope"]);
-            let line = if sc.trim().is_empty() {
-                format!("- R{id} {}", s(&r["text"]))
-            } else {
-                format!("- R{id} [{sc}] {}", s(&r["text"]))
-            };
-            add_ids.push(id);
-            add_lines.push(line);
+            let line = if sc.trim().is_empty() { format!("- R{id} {}", s(&r["text"])) } else { format!("- R{id} [{sc}] {}", s(&r["text"])) };
+            add_ids.push(id); add_lines.push(line);
             if add_lines.len() >= 4 { break; }
         }
-        if add_lines.is_empty() { return text.to_string(); }
-        ops::record_rule_exposures(self, &add_ids);
-        let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
-        ops::record_telemetry_event(self, tid, aid, "on_prompt", "shown", &add_ids, &[], &format!("followup_rules:{}", add_ids.len()));
-        format!("[Relevant owner rules for this follow-up:\n{}\n]\n\n{text}", add_lines.join("\n"))
+        let cue_note = is_owner_followup_turn(text)
+            .then(|| hive_protocol::rules::verifiers::detect_durable_rule_cue(unwrap_owner_body(text, false).unwrap_or(text)))
+            .flatten()
+            .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"));
+        if add_lines.is_empty() && cue_note.is_none() { return text.to_string(); }
+        let mut prefix = Vec::new();
+        if let Some(c) = cue_note { prefix.push(c); }
+        if !add_lines.is_empty() {
+            ops::record_rule_exposures(self, &add_ids);
+            let (tid, aid) = (task["id"].as_i64().unwrap_or(0), task["agent_id"].as_i64().unwrap_or(0));
+            ops::record_telemetry_event(self, tid, aid, "on_prompt", "shown", &add_ids, &[], &format!("followup_rules:{}", add_ids.len()));
+            prefix.push(format!("[Relevant owner rules for this follow-up:\n{}\n]", add_lines.join("\n")));
+        }
+        format!("{}\n\n{text}", prefix.join("\n\n"))
     }
 
     pub(crate) fn record_evidence(&self, agent: i64, edited: bool, cmd: &str, failed: Option<String>) {
@@ -775,6 +786,7 @@ impl Hive {
                     Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
                 }
             }
+            self.maybe_log_hardcode_hint(agent, task, &task_row, &cwd, base_ref);
         }
         let outcome_txt = s(&end["outcome"]);
         if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
@@ -789,6 +801,9 @@ impl Hive {
         }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
+        let is_ck_wrapup = agent > 0 && outcome_txt.split_whitespace().count() <= 12 && self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some();
+        if !is_ck_wrapup { if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) { return Err(("task outcome alignment", err)); } }
+        if !remote_external_folder && is_git { if let Some(hit) = self.check_dirty_commit_guard(agent, task, &cwd, ever_edited || edited, self.is_subagent_session(agent, &task_row, &ctx), is_external) { return Err(hit); } }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);
         let cited_mems = hive_protocol::rules::extract_memory_citations(&outcome_txt);
         if !cited_rules.is_empty() || !cited_mems.is_empty() {

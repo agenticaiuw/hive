@@ -23,13 +23,24 @@ fn completion_gates_and_end_tasks_enforce_outcome_hygiene_and_broad_deps() {
     assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).unwrap_err().contains("Unresolved owner"));
     let _own_tid = hive.db.run("insert into tasks(request_id,title,quote,status,agent_id,mode,assignee,at,updated) values(?,'Add STRIPE_SECRET_KEY to Worker','Add key','open',?,'checklist','owner',1,1)", args!(req, aid));
     assert!(hive.tool_inner("end_tasks", &json!({"task": sec_tid, "done": true, "outcome": unmet}), aid, tid).is_ok());
-    let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "quote": "update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Verify schema", "quote": "verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs A", "quote": "read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "quote": "read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "quote": "rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Deploy prod", "quote": "deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}, {"title": "Global deploy audit", "quote": "global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid, tid).unwrap())).unwrap();
+    let b1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Update schema", "quote": "update schema", "estimated_mins": 5, "writes": ["src/schema.ts"]}, {"title": "Read docs A", "quote": "read docs A", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Read docs B", "quote": "read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Deploy prod", "quote": "deploy prod", "estimated_mins": 5, "writes": ["deploy:prod"]}]}), aid, tid).unwrap())).unwrap();
     let ts = b1["tasks"].as_array().unwrap();
-    let (t_schema, t_r1, t_r2, t_dep, t_dep2) = (ts[0]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap(), ts[5]["id"].as_i64().unwrap(), ts[6]["id"].as_i64().unwrap());
-    assert_eq!((&ts[1]["status"], &ts[1]["depends_on"], &ts[2]["status"], ts[2].get("depends_on"), &ts[3]["status"], ts[3].get("depends_on"), &ts[4]["status"], &ts[4]["depends_on"], &ts[6]["status"], &ts[6]["depends_on"]), (&json!("waiting_on"), &json!([t_schema]), &json!("working"), None, &json!("working"), None, &json!("waiting_on"), &json!([t_r1, t_r2]), &json!("waiting_on"), &json!([t_dep])));
+    let (t_schema, t_r1, t_r2, t_dep) = (ts[0]["id"].as_i64().unwrap(), ts[1]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap());
     assert!(s(&b1["tip"]).contains("delegate a balanced batch"));
+    let req2 = hive.db.run("insert into requests(text, node, context, status, at) values('Verify schema, read docs B, rewrite docs, global deploy audit','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+    let tid2 = hive.add_task(req2, &json!({"title": "Peer worker", "quote": "Verify schema, read docs B, rewrite docs, global deploy audit", "nodes": ["vm"], "mode": "direct"}));
+    let aid2 = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Peer worker','working',?,?)", args!(tid2, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid2, tid2));
+    let b2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [{"title": "Verify schema", "quote": "verify schema", "estimated_mins": 4, "reads": ["src/schema.ts"], "writes": ["tests/schema.test.ts"]}, {"title": "Read docs peer", "quote": "read docs B", "estimated_mins": 3, "reads": ["docs/spec.md"]}, {"title": "Rewrite docs", "quote": "rewrite docs", "estimated_mins": 4, "writes": ["docs/spec.md"]}, {"title": "Global deploy audit", "quote": "global deploy audit", "estimated_mins": 4, "writes": ["deploy"]}]}), aid2, tid2).unwrap())).unwrap();
+    let ts2 = b2["tasks"].as_array().unwrap();
+    let t_dep2 = ts2[3]["id"].as_i64().unwrap();
+    assert_eq!((&ts2[0]["status"], &ts2[0]["depends_on"], &ts2[1]["status"], ts2[1].get("depends_on"), &ts2[2]["status"], &ts2[2]["depends_on"], &ts2[3]["status"], &ts2[3]["depends_on"]), (&json!("waiting_on"), &json!([t_schema]), &json!("open"), None, &json!("waiting_on"), &json!([t_r1, t_r2]), &json!("waiting_on"), &json!([t_dep])));
     hive.tool_inner("end_tasks", &json!({"task": t_dep, "done": false, "why": "Need deploy approval", "need": "Approve deploy?", "options": [{"label": "Approve", "recommended": true}]}), aid, tid).unwrap();
-    let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "quote": "second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid, tid).unwrap())).unwrap();
+    let req3 = hive.db.run("insert into requests(text, node, context, status, at) values('Second prod deploy','mac','{\"folder\":\"/Users/you/demo_app\"}','done',?)", args!(now()));
+    let tid3 = hive.add_task(req3, &json!({"title": "Peer deploy", "quote": "second prod deploy", "nodes": ["vm"], "mode": "direct"}));
+    let aid3 = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'antigravity','worker','Peer deploy','working',?,?)", args!(tid3, now(), now()));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(aid3, tid3));
+    let after_needs: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Second prod deploy", "quote": "second prod deploy", "estimated_mins": 3, "writes": ["deploy:prod"]}), aid3, tid3).unwrap())).unwrap();
     assert_eq!((&after_needs["tasks"][0]["status"], &after_needs["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t_dep, t_dep2])));
     // Online Hive Safari extension blocks punting Stripe Dashboard steps to the owner until browser_* is attempted or a human-only gate is hit.
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('browser-safari','browser','Safari','[]',?)", args!(now()));
@@ -643,4 +654,297 @@ fn bug_class_end_tasks_dedup_cross_project_sweep_surfacing_and_nudge() {
     let batch_res = call("end_tasks", json!({"tasks":[{"task":tid_b3,"done":true,"outcome":"Audited batch poller."}], "bug_class":{"title":"Stale background poll overwrites optimistic UI","invariant":"Background state polls must ignore responses older than the latest local mutation sequence.","applies_globally":true}}), aid_a, root_a);
     assert_eq!((batch_res["updated"][0]["bug_class"]["id"].as_i64(), batch_res["updated"][0]["bug_class"]["deduplicated"].as_bool(), batch_res["updated"][0].get("bug_class_hint").is_none()), (Some(bc_id), Some(true), true));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn task_outcome_alignment_generalization_protocol_open_add_tasks_and_repause_symmetry() {
+    let state = std::env::temp_dir().join(format!("hive-align-gen-test-{}", std::process::id()));
+    std::fs::remove_dir_all(&state).ok(); std::fs::create_dir_all(state.join("files")).unwrap(); std::fs::write(state.join("files").join("card.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let prompt = "Capture screenshots of billing modal, fix wrong pronunciation audio for entry #42, fix validation rule for phone filter, check latency regression across runs, and review deploy checklist.";
+    let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','',?,'{\"project\":\"demo-app\",\"folder\":\"/tmp/demo-app\"}','direct','')", args!(prompt));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Demo','working',1,1)", &[]);
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-app','Demo root',?,'[\"vm\"]','working',?,'direct',1,1)", args!(req, prompt, aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+    let call = |name: &str, a: Value| serde_json::from_str::<Value>(&s(&hive.tool_inner(name, &a, aid, root).unwrap())).unwrap();
+    let et_p = &hive.tools_for(&["vm".into()]).into_iter().find(|t| t["name"] == "end_tasks").unwrap()["inputSchema"]["properties"]["bug_class"]["properties"];
+    assert!(["category", "upstream_source", "population_audit_cmd", "affected_count"].iter().all(|k| et_p.get(*k).is_some()));
+    assert_eq!(s(&call("objects", json!({"action":"put","kind":"project_lineage","title":"Generated audio pipeline","data":{"surface":"entry_audio_player","upstream_generator":"scripts/synth_audio.py","sibling_surfaces":["review_card","mobile_sheet"],"audit_cmd":"python3 scripts/audit_audio.py --dry-run"}}))["scope"]), "project:demo-app");
+    let b = call("add_tasks", json!({"tasks":[{"title":"Capture screenshots of billing modal","quote":"Capture screenshots of billing modal","estimated_mins":5},{"title":"Fix wrong pronunciation audio for entry #42","quote":"fix wrong pronunciation audio for entry #42","estimated_mins":8},{"title":"Check latency regression across runs","quote":"check latency regression across runs","estimated_mins":4},{"title":"Review deploy checklist","quote":"review deploy checklist","estimated_mins":4}]}));
+    let ts = b["tasks"].as_array().unwrap();
+    let (t_shot, t_audio, t_lat, t_dep) = (ts[0]["id"].as_i64().unwrap(), ts[1]["id"].as_i64().unwrap(), ts[2]["id"].as_i64().unwrap(), ts[3]["id"].as_i64().unwrap());
+    let st = call("start_tasks", json!({"task": t_audio}));
+    assert_eq!((t_shot, s(&ts[0]["status"]).as_str(), s(&ts[1]["status"]).as_str(), s(&ts[2]["status"]).as_str(), s(&ts[3]["status"]).as_str(), hive.db.get("select started_at from tasks where id=?", args!(t_audio)).unwrap()["started_at"].as_i64().unwrap() > 0, s(&b["generalization_protocol"]["category"]).as_str(), b["generalization_protocol"]["scope_card_template"]["options"].as_array().unwrap().len(), s(&b["project_lineage"][0]["upstream_generator"]).as_str(), s(&st["generalization_protocol"]["category"]).as_str(), s(&st["project_lineage"][0]["surface"]).as_str()), (root, "working", "open", "open", "open", true, "upstream_generator", 3, "scripts/synth_audio.py", "upstream_generator", "entry_audio_player"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task":t_shot,"done":true,"outcome":"Updated billing modal layout cleanly."}), aid, root).unwrap_err().contains("visual proof") && hive.tool_inner("end_tasks", &json!({"task":t_lat,"done":true,"outcome":"Done."}), aid, root).unwrap_err().contains("generic filler") && hive.tool_inner("end_tasks", &json!({"task":t_lat,"done":true,"outcome":"Updated footer palette colors and pushed stylesheet adjustments to staging."}), aid, root).unwrap_err().contains("does not appear to address"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task":t_lat,"done":true,"outcome":"Yes — 42ms p99 across 3 runs."}), aid, root).is_ok() && hive.tool_inner("end_tasks", &json!({"task":t_shot,"done":true,"outcome":"Captured billing modal preview.\n\n![Billing](/api/files/card.png)"}), aid, root).is_ok());
+    assert!(s(&call("end_tasks", json!({"task":t_audio,"done":true,"outcome":"Patched pronunciation audio synthesis for entry #42.","outcome_diff":"diff --git a/src/audio.py b/src/audio.py\n+++ b/src/audio.py\n@@ -1,0 +2,2 @@\n+if entry_id == 42:\n+    return 'override.mp3'\n"}))["updated"][0]["generalization_hint"]).contains("single-item special-case hardcode"));
+    let t_val = call("add_tasks", json!({"title":"Fix validation rule for phone filter","quote":"fix validation rule for phone filter","estimated_mins":6}))["tasks"][0]["id"].as_i64().unwrap();
+    let end_bc = call("end_tasks", json!({"task":t_val,"done":true,"outcome":"Fixed phone validation rule across all international formats.","bug_class":{"title":"Phone filter rejects country code prefix","invariant":"Validation rules must normalize E.164 prefixes before length checks.","category":"algorithmic_rule","upstream_source":"src/validators/phone.rs","population_audit_cmd":"cargo test phone_validation","affected_count":17,"applies_globally":false}}));
+    let bcs = hive.matching_bug_classes_for_project("demo-app", "/tmp/demo-app", &["phone validation".into()], 5);
+    assert_eq!((end_bc["updated"][0]["bug_class"]["id"].as_i64().unwrap() > 0, s(&bcs[0]["category"]).as_str(), s(&bcs[0]["upstream_source"]).as_str(), s(&bcs[0]["population_audit_cmd"]).as_str(), bcs[0]["affected_count"].as_i64()), (true, "algorithmic_rule", "src/validators/phone.rs", "cargo test phone_validation", Some(17)));
+    let old_ts = 1_700_000_000_000i64;
+    call("end_tasks", json!({"task":t_dep,"done":false,"why":"Need owner confirmation for staging deploy checklist","need":"Approve staging deploy checklist","outcome":"Prepared staging deploy checklist summary.","options":[{"label":"Approve","recommended":true}]}));
+    hive.db.run("update tasks set reviewed_at=?, updated=? where id=?", args!(old_ts, old_ts, t_dep));
+    call("end_tasks", json!({"task":t_dep,"done":false,"why":"Need owner confirmation for staging deploy checklist.","need":"Please approve staging deploy checklist","outcome":"Prepared staging deploy checklist summary","options":[{"label":"Approve","recommended":true}]}));
+    let r_same = hive.db.get("select reviewed_at, updated from tasks where id=?", args!(t_dep)).unwrap();
+    call("end_tasks", json!({"task":t_dep,"done":false,"why":"Database migration rollback failed during preflight","need":"Confirm emergency rollback window","options":[{"label":"Confirm rollback","recommended":true}]}));
+    let r_diff = hive.db.get("select reviewed_at, updated from tasks where id=?", args!(t_dep)).unwrap();
+    let sreq = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Capture screenshot of dashboard','{}','direct','')", &[]);
+    let stid = hive.add_task(sreq, &json!({"title":"Capture screenshot of dashboard","quote":"Capture screenshot of dashboard","nodes":["vm"],"mode":"direct"}));
+    let said = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(?,'codex','worker','Shot','working',1,1)", args!(stid));
+    hive.db.run("update tasks set agent_id=? where id=?", args!(said, stid));
+    assert_eq!((r_same["reviewed_at"].as_i64(), r_same["updated"].as_i64(), r_diff["reviewed_at"].as_i64(), r_diff["updated"].as_i64().unwrap() > old_ts, hive.check_completion_gates(said, stid, &json!({"done":true,"outcome":"Checked dashboard layout and looks great."})).unwrap_err().0, hive.check_completion_gates(said, stid, &json!({"done":true,"outcome":"Captured dashboard.\n\n![Dashboard](/api/files/card.png)"})).is_ok()), (Some(old_ts), Some(old_ts), Some(0), true, "task outcome alignment", true));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn bug_4049_root_not_hijacked_no_self_deadlock_writes_and_waiting_on_pause_persists_outcome() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+
+    // 4049a: Messaging an unrelated checklist task MUST NOT flip a stale idle/needs/done/dropped/queued session root back to 'working'.
+    for root_st in ["idle", "needs", "done", "dropped", "queued"] {
+        let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Root prompt','{\"project\":\"demo\"}','direct','')", &[]);
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Session','idle',?,?)", args!(ts, ts));
+        let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo','Stale root','Root prompt','[\"vm\"]',?,?,'direct',?,?)", args!(req, root_st, aid, ts, ts));
+        hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+        let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo','Checklist follow-up','follow-up','[\"vm\"]','needs',?,'checklist',?,?)", args!(req, aid, ts, ts));
+        hive.message_task(ck, 0, "Continue this checklist item", "owner").unwrap();
+        assert_eq!(st_of(root), root_st, "root in status '{root_st}' must NOT be hijacked to working");
+        assert_eq!(st_of(ck), "working");
+        assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "working");
+    }
+    // Messaging root itself OR keeping an already-working root stays 'working'.
+    let aid_w = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Active','idle',?,?)", args!(ts, ts));
+    let root_w = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo','Active root','Active root','[\"vm\"]','idle',?,'direct',?,?)", args!(aid_w, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_w, aid_w));
+    hive.message_task(root_w, 0, "Resume root directly", "owner").unwrap();
+    assert_eq!(st_of(root_w), "working");
+    let ck_w = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo','Child ck','Child ck','[\"vm\"]','needs',?,'checklist',?,?)", args!(aid_w, ts, ts));
+    hive.message_task(ck_w, 0, "Continue child", "owner").unwrap();
+    assert_eq!((st_of(root_w).as_str(), st_of(ck_w).as_str()), ("working", "working"));
+
+    // 4049b: add_tasks with writes never self-deadlocks onto own root or same agent_id; prune_deadlocked_deps unblocks legacy root-deadlocked tasks (both direct and external roots).
+    let req_b = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Fix auth handler and fix login page','{\"project\":\"demo\",\"folder\":\"/tmp/demo-4049\"}','direct','')", &[]);
+    let aid_b = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Auth','working',?,?)", args!(ts, ts));
+    let root_b = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,title_refined,outcome,at,updated) values(?,'demo','Auth root','Fix auth handler and fix login page','[\"vm\"]','working',?,'direct',1,'Prior root work',?,?)", args!(req_b, aid_b, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root_b, aid_b));
+    hive.save_task_footprint((root_b, aid_b, ts), ("demo", "/tmp/demo-4049"), (&["src/auth.rs".into()], &[]));
+    let added_b: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks": [
+        {"title": "Fix auth handler", "quote": "Fix auth handler", "estimated_mins": 8, "writes": ["src/auth.rs"]},
+        {"title": "Fix login page", "quote": "fix login page", "estimated_mins": 6, "writes": ["src/auth.rs"]}
+    ]}), aid_b, root_b).unwrap())).unwrap();
+    let (tb1, tb2) = (added_b["tasks"][0]["id"].as_i64().unwrap(), added_b["tasks"][1]["id"].as_i64().unwrap());
+    assert_ne!(tb1, root_b);
+    assert_eq!((&added_b["tasks"][0]["status"], added_b["tasks"][0].get("auto_depends_on"), &added_b["tasks"][1]["status"], added_b["tasks"][1].get("auto_depends_on")), (&json!("open"), None, &json!("open"), None));
+    // Legacy self-deadlock onto external root (mode='external'), direct root (mode='direct'), and self-dep on direct task are pruned and unblocked by tick().
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:root-deadlock','working',?,?)", args!(ts, ts));
+    let ext_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo','Old external root','Old root','[\"vm\"]','needs',?,'external',?,?)", args!(ext_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(ext_root, ext_aid));
+    let stuck_ext = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(0,'demo','Stuck downstream','q','[\"vm\"]','waiting_on',?,'checklist',?,?,?,?)", args!(ext_aid, ext_root, json!([ext_root]).to_string(), ts, ts));
+    hive.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=? where id=?", args!(root_b, json!([root_b]).to_string(), tb1));
+    let self_direct = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo','Self direct','q','[\"vm\"]','waiting_on',?,'direct',?,?)", args!(aid_b, ts, ts));
+    hive.db.run("update tasks set depends_on=?, depends_on_json=? where id=?", args!(self_direct, json!([self_direct]).to_string(), self_direct));
+    hive.tick();
+    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(stuck_ext)).unwrap()["depends_on"].as_i64(), st_of(stuck_ext).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(tb1)).unwrap()["depends_on"].as_i64(), st_of(tb1).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(self_direct)).unwrap()["depends_on"].as_i64(), st_of(self_direct).as_str()), (Some(0), "open", Some(0), "working", Some(0), "open"));
+
+    // 4049c: end_tasks(done=false) on a waiting_on task clears deps (with depends_on:[] OR omitted + why/need/options/fields), transitions waiting_on -> needs, and persists outcome + options/fields.
+    let blocker = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,mode,at,updated) values(0,'demo','External blocker','q','[\"vm\"]','working','direct',?,?)", args!(ts, ts));
+    hive.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=? where id=?", args!(blocker, json!([blocker]).to_string(), tb1));
+    let p1: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({
+        "task": tb1, "done": false, "depends_on": [],
+        "outcome": "Auth migration proposal with concrete schema diff and rollback plan.",
+        "why": "Need owner sign-off on auth migration", "need": "Approve migration approach?",
+        "options": [{"label": "Approve migration", "recommended": true}, {"label": "Defer"}]
+    }), aid_b, root_b).unwrap())).unwrap();
+    let r_tb1 = hive.db.get("select status, depends_on, depends_on_json, outcome, why, need from tasks where id=?", args!(tb1)).unwrap();
+    let cl_tb1 = ops::open_clarify_for(&hive, tb1);
+    assert_eq!((&p1["updated"][0]["status"], s(&r_tb1["status"]).as_str(), r_tb1["depends_on"].as_i64(), s(&r_tb1["depends_on_json"]).as_str(), s(&r_tb1["outcome"]).as_str(), cl_tb1["options"].as_array().map(Vec::len)), (&json!("needs"), "needs", Some(0), "", "Auth migration proposal with concrete schema diff and rollback plan.", Some(2)));
+
+    // Same transition when depends_on is OMITTED while why/need/fields are supplied.
+    hive.db.run("update tasks set status='waiting_on', depends_on=?, depends_on_json=? where id=?", args!(blocker, json!([blocker]).to_string(), tb2));
+    let p2: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({
+        "task": tb2, "done": false,
+        "outcome": "Login layout variants A and B prepared for review.",
+        "why": "Two viable login layouts", "need": "Pick layout parameters",
+        "fields": [{"id": "variant", "label": "Layout variant", "kind": "choice", "options": [{"label": "Variant A", "recommended": true}, {"label": "Variant B"}]}]
+    }), aid_b, root_b).unwrap())).unwrap();
+    let r_tb2 = hive.db.get("select status, depends_on, outcome from tasks where id=?", args!(tb2)).unwrap();
+    let cl_tb2 = ops::open_clarify_for(&hive, tb2);
+    assert_eq!((&p2["updated"][0]["status"], s(&r_tb2["status"]).as_str(), r_tb2["depends_on"].as_i64(), s(&r_tb2["outcome"]).as_str(), cl_tb2["fields"].as_array().map(Vec::len)), (&json!("needs"), "needs", Some(0), "Login layout variants A and B prepared for review.", Some(1)));
+}
+
+#[test]
+fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fast_mode() {
+    let base = std::env::temp_dir().join(format!("hive-server-guards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (state, repo) = (base.join("state"), base.join("repo"));
+    std::fs::create_dir_all(state.join("files")).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| { assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success(), "git {args:?}"); };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "init\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let eng = Engine::Antigravity { cmd: String::new(), env: vec![] };
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), Some(repo.clone()), eng.clone(), String::new(), String::new());
+    hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-medium"]);
+    let ts = now();
+    let ctx_json = json!({"project": "demo-app", "folder": repo.to_string_lossy()}).to_string();
+    let req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'direct','','From now on always use atomic commits, check clean slice, check dirty slice, and check rule save',?,'direct','')", args!(ts, ctx_json));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Guards','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,provider,model,effort,at,updated) values(?,'demo-app','Guards root','check clean slice, check dirty slice, and check rule save','[\"vm\",\"mac\"]','working',?,'direct','antigravity','gemini-4-neon','xhigh',?,?)", args!(req, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+
+    // #4037: end_tasks(done=true) omits commit_reminder below 6 dirty files and attaches it at >=6 dirty files.
+    let add_clean: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check clean slice","quote":"check clean slice","estimated_mins":5}), aid, root).unwrap())).unwrap();
+    let t_clean = add_clean["tasks"][0]["id"].as_i64().unwrap();
+    let end_clean: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_clean,"done":true,"outcome":"Verified clean slice."}), aid, root).unwrap())).unwrap();
+    assert!(end_clean["updated"][0].get("commit_reminder").is_none());
+    for i in 0..7 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
+    let add_dirty: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Check dirty slice","quote":"check dirty slice","estimated_mins":5}), aid, root).unwrap())).unwrap();
+    let t_dirty = add_dirty["tasks"][0]["id"].as_i64().unwrap();
+    let end_dirty: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task":t_dirty,"done":true,"outcome":"Verified dirty slice."}), aid, root).unwrap())).unwrap();
+    assert!(s(&end_dirty["updated"][0]["commit_reminder"]).contains("7 uncommitted files in workspace"));
+
+    // #4037: check_completion_gates warns ONCE on edited+dirty>=6 for lead workers, passes 2nd time, warns ONCE on dirty>=15 even without edited flag, and NEVER blocks subagents.
+    hive.with_evidence_mut(aid, |ev| { ev.ever_edited = true; ev.edited = false; });
+    let g1 = hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."}));
+    assert_eq!(g1.unwrap_err().0, "dirty workspace commit");
+    assert!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."})).is_ok());
+    for i in 7..16 { std::fs::write(repo.join(format!("dirty_{i}.txt")), format!("v{i}\n")).unwrap(); }
+    hive.db.run("delete from log where who='hint' and text='dirty workspace commit'", &[]);
+    hive.with_evidence_mut(aid, |ev| { ev.ever_edited = false; ev.edited = false; });
+    assert_eq!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."})).unwrap_err().0, "dirty workspace commit");
+    assert!(hive.check_completion_gates(aid, root, &json!({"done":true,"outcome":"Verified all slices cleanly."})).is_ok());
+    let sub_req = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'vm','','Sub work',?,'direct','')", args!(ts, json!({"parent_task_id": root, "folder": repo.to_string_lossy()}).to_string()));
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Sub','working',?,?)", args!(ts, ts));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(?,'demo-app','Sub work','Sub work','[\"vm\"]','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+    hive.with_evidence_mut(sub_aid, |ev| { ev.ever_edited = true; ev.edited = false; });
+    assert!(hive.check_completion_gates(sub_aid, sub_tid, &json!({"done":true,"outcome":"Subagent slice verified cleanly."})).is_ok());
+
+    // #4044: rollover (fresh_initial=false) + image-prefixed owner prompts STILL arm resolve_needs_add_task_prompt; image-only returns None.
+    let task_row = hive.db.get("select * from tasks where id=?", args!(root)).unwrap();
+    let req_row = hive.db.get("select context, text from requests where id=?", args!(req)).unwrap();
+    let ctx_val: Value = serde_json::from_str(&s(&req_row["context"])).unwrap();
+    assert_eq!(
+        hive.resolve_needs_add_task_prompt(aid, &task_row, &req_row, &ctx_val, false, "Message from owner: [Image 1: /var/lib/hive/files/99-shot.png]\nWhy is this header clipped?"),
+        Some("Why is this header clipped?".into())
+    );
+    assert_eq!(
+        hive.resolve_needs_add_task_prompt(aid, &task_row, &req_row, &ctx_val, false, "Context rolled over cleanly to a fresh thread — continue.\n\nMessage from owner: [Image 1: /tmp/a.png]\n[Image 2: /tmp/b.png]\nFix sidebar spacing"),
+        Some("Fix sidebar spacing".into())
+    );
+    assert_eq!(
+        hive.resolve_needs_add_task_prompt(aid, &task_row, &req_row, &ctx_val, false, "Message from owner: [Image 1: /tmp/only-shot.png]"),
+        None
+    );
+
+    // #4045: durable rule cue injected in instructions & with_followup_rules without breaking owner prompt parsing; add_tasks.rules persists R<id>s.
+    assert!(hive.instructions(&task_row).contains("Durable rule cue detected (from now on)"));
+    let fup = hive.with_followup_rules(&task_row, "", "Message from owner: From now on always run clippy before finishing");
+    assert!(fup.contains("[Durable rule cue detected (from now on):") && is_owner_followup_turn(&fup));
+    assert_eq!(extract_substantive_owner_prompt(&fup, true), Some("From now on always run clippy before finishing".into()));
+    let add_r: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({
+        "title": "Check rule save", "quote": "check rule save", "estimated_mins": 4,
+        "rules": [{"scope": "", "rule": "Always run clippy before finishing", "quote": "From now on always run clippy before finishing"}]
+    }), aid, root).unwrap())).unwrap();
+    assert!(add_r["rules"].as_array().is_some_and(|a| !a.is_empty() && s(&a[0]).starts_with('R')), "expected saved R<id>: {add_r}");
+
+    // #4046: tools_for augments mac_take_over with optional `goal`; mac_take_over activates fast mode & hand_back clears it; goal on slow flagship runs fast takeover subturn.
+    let mac_tools = json!([
+        {"name": "mac_take_over", "description": "Ask for native mouse/keyboard.", "inputSchema": {"type": "object", "properties": {"why": {"type": "string"}, "minutes": {"type": "integer"}}, "required": ["why", "minutes"]}},
+        {"name": "mac_input", "description": "Drive mac UI.", "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}}
+    ]).to_string();
+    hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-1','mac','Mac',?,?)", args!(mac_tools, now()));
+    let tlist = hive.tools_for(&["vm".into(), "mac".into()]);
+    let tk_schema = tlist.iter().find(|t| t["name"] == "mac_take_over").expect("mac_take_over schema");
+    assert!(tk_schema["inputSchema"]["properties"].get("goal").is_some());
+    let answer_next_call = |h: Arc<Hive>, resp: Value| std::thread::spawn(move || {
+        for _ in 0..200 {
+            if let Some(c) = h.db.get("select id from calls where status='queued' order by id desc limit 1", &[]) {
+                h.db.run("update calls set status='done', result=? where id=?", args!(resp.to_string(), c["id"].as_i64().unwrap()));
+                h.bump();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    assert!(!hive.is_takeover_fast_active(aid));
+    let j1 = answer_next_call(hive.clone(), json!({"text": "Approved for 4m.", "lease_minutes": 4, "fast_mode_recommended": true}));
+    let r_tk = hive.tool_inner("mac_take_over", &json!({"why": "Click Allow", "minutes": 4}), aid, root).unwrap();
+    j1.join().unwrap();
+    assert!(s(&r_tk["text"]).contains("Approved") && hive.is_takeover_fast_active(aid));
+    let j2 = answer_next_call(hive.clone(), json!({"text": "Handed Mac back.", "handed_back": true}));
+    hive.tool_inner("mac_input", &json!({"action": "hand_back"}), aid, root).unwrap();
+    j2.join().unwrap();
+    assert!(!hive.is_takeover_fast_active(aid));
+    // Passing optional `goal` on slow flagship model (`gemini-4-neon`, `xhigh`) invokes run_fast_takeover_subturn right after approval.
+    let j3 = answer_next_call(hive.clone(), json!({"text": "Approved for 3m.", "lease_minutes": 3, "fast_mode_recommended": true}));
+    let r_goal = hive.tool_inner("mac_take_over", &json!({"why": "Approve dialog", "minutes": 3, "goal": "Click Allow button in dialog"}), aid, root).unwrap();
+    j3.join().unwrap();
+    assert!(s(&r_goal["text"]).contains("Fast takeover subturn completed") && s(&r_goal["fast_subturn_summary"]).contains("gemini-helium") && !hive.is_takeover_fast_active(aid));
+    // External harness call_device_tool path also activates fast mode on mac_take_over and clears on hand_back.
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:tk-ext','idle',?,?)", args!(ts, ts));
+    let j4 = answer_next_call(hive.clone(), json!({"text": "Approved for 5m.", "lease_minutes": 5}));
+    hive.call_device_tool("mac_take_over", &json!({"why": "Click prompt", "minutes": 5}), "tk-ext").unwrap();
+    j4.join().unwrap();
+    assert!(hive.is_takeover_fast_active(ext_aid));
+    let j5 = answer_next_call(hive.clone(), json!({"text": "Handed Mac back.", "handed_back": true}));
+    hive.call_device_tool("mac_input", &json!({"action": "hand_back"}), "tk-ext").unwrap();
+    j5.join().unwrap();
+    assert!(!hive.is_takeover_fast_active(ext_aid));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn demote_stale_working_keeps_only_live_logging_and_subagent_backed_tasks_in_progress() {
+    let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let (ts, m) = (now(), 60_000i64);
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+
+    // 1. Native session: 4 working checklist tasks (1 actively logging now, 1 with zero own work logs, 2 with stale logs 2m+ ago) + 1 backed by a live subagent.
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','LiveSession','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'demo','Root','q','[\"vm\"]','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+    let mk_ck = |title: &str, started_at: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,started_at,phase_changed_at,updated) values(0,'demo',?,'q','[\"vm\"]','working',?,'checklist',?,?,?,?)", args!(title, aid, started_at, started_at, started_at, ts));
+    let t_live = mk_ck("Actively logging task", ts - 2 * m);
+    let t_zero = mk_ck("Zero own logs task", ts); // started_at == now, ZERO work logs (la == 0)
+    let t_stale2m = mk_ck("Stale 2m ago task", ts - 4 * m);
+    let t_stale3m = mk_ck("Stale 3m ago task", ts - 5 * m);
+    let t_sub = mk_ck("Subagent-backed task", ts - 5 * m);
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Running check right now')", args!(ts - 5_000, aid, t_live));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old step 2m ago')", args!(ts - 2 * m, aid, t_stale2m));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old step 3m ago')", args!(ts - 3 * m, aid, t_stale3m));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'subagent',?)", args!(ts - 2 * m, aid, t_sub, json!({"id":"sub-1","status":"working","name":"Worker"}).to_string()));
+
+    hive.tick();
+    assert_eq!(
+        (st_of(t_live).as_str(), st_of(t_zero).as_str(), st_of(t_stale2m).as_str(), st_of(t_stale3m).as_str(), st_of(t_sub).as_str()),
+        ("working", "open", "open", "open", "working"),
+    );
+
+    // 2. External session with 4 working tasks (only 1 logging now, 1 with zero own logs, 2 stale 2m+ ago) -> only the 1 live task stays working.
+    let eaid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:live-4','working',?,?)", args!(ts, ts));
+    let mk_ext = |title: &str, mode: &str, started_at: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,started_at,phase_changed_at,updated) values(0,'demo',?,'q','[\"vm\"]','working',?,?,?, ?,?,?)", args!(title, eaid, mode, started_at, started_at, started_at, ts));
+    let e_head_zero = mk_ext("External head zero logs", "external", ts);
+    hive.db.run("update agents set task_id=? where id=?", args!(e_head_zero, eaid));
+    let e_live = mk_ext("External live task", "checklist", ts - m);
+    let e_stale1 = mk_ext("External stale 2m", "checklist", ts - 3 * m);
+    let e_stale2 = mk_ext("External stale 3m", "checklist", ts - 4 * m);
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Live edit now')", args!(ts - 3_000, eaid, e_live));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old 2m')", args!(ts - 2 * m, eaid, e_stale1));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Old 3m')", args!(ts - 3 * m, eaid, e_stale2));
+
+    hive.tick();
+    assert_eq!(
+        (st_of(e_live).as_str(), st_of(e_head_zero).as_str(), st_of(e_stale1).as_str(), st_of(e_stale2).as_str()),
+        ("working", "open", "open", "open"),
+    );
 }

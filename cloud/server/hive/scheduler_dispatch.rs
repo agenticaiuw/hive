@@ -233,20 +233,18 @@ impl Hive {
             }
         }
         let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
+        if dep_dropped && from == "owner" && text.starts_with("Clarification selected: Drop this task") { self.drop_task(task_id); return Ok(()); }
         let Some(agent) = agent_opt else {
             self.log(0, task_id, request, from, text);
             let ts = now();
-            if matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued" | "waiting_on") {
-                let sql = if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" };
-                self.db.run(sql, args!(ts, task_id));
+            if (dep_dropped && from == "owner") || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done" | "queued" | "waiting_on") {
+                self.db.run(if dep_dropped { "update tasks set status='open', depends_on=0, depends_on_json='', why=null, need=null, updated=? where id=?" } else { "update tasks set status='open', why=null, need=null, updated=? where id=?" }, args!(ts, task_id));
             } else { self.db.run("update tasks set updated=? where id=?", args!(ts, task_id)); }
             if from == "owner" { self.db.run("update tasks set reviewed_at=0 where id=?", args!(task_id)); ops::resolve_open_clarifications(self, task_id, 0, "owner_reply"); }
             self.bump();
             return Ok(());
         };
-        if dep_dropped && matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done") {
-            self.db.run("update tasks set depends_on=0, depends_on_json='' where id=?", args!(task_id));
-        }
+        if dep_dropped && (from == "owner" || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done")) { self.db.run("update tasks set depends_on=0, depends_on_json='' where id=?", args!(task_id)); }
         self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
         let (was_needs, ts) = (s(&task["status"]) == "needs", now());
@@ -273,7 +271,8 @@ impl Hive {
                 ops::resolve_open_clarifications(self, task_id, 0, "owner_reply");
             }
             if desktop_delivered { self.bump(); return Ok(()); }
-            let msg_text = format!("From {from} about task #{task_id}: {text}");
+            let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
+            let msg_text = format!("From {from} about task #{task_id}: {text}{reminder}");
             let msg_id = self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'inbox',1,?,0)", args!(ts, agent, task_id, &msg_text));
             self.bump();
             #[cfg(not(test))]
@@ -299,7 +298,8 @@ impl Hive {
         }
         let (root_tid, is_ck) = (a["task_id"].as_i64().unwrap_or(0), s(&task["mode"]) == "checklist");
         if is_ck && root_tid > 0 && root_tid != task_id {
-            self.db.run("update tasks set status='working', needs_kind='', progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=? and status in ('idle','done','dropped','queued') and not (status='done' or (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!=''))", args!(ts, root_tid));
+            // Never hijack an unrelated or stale session root task back to 'working';
+            // only wake the agent row below while keeping the target checklist item active.
         } else if a["task_id"] != task["id"] {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy && !is_done_item {
@@ -317,9 +317,25 @@ impl Hive {
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
         self.with_evidence_mut(agent, |ev| { ev.gate_rejections = 0; ev.last_gate_tag.clear(); });
-        let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("Message from {from} about task #{task_id}: {text}") } else { format!("Message from {from}: {text}") };
+        let reminder = if from == "owner" { self.prepare_owner_redirect_reminder(agent, task_id, ts) } else { String::new() };
+        let prompt = if is_ck && root_tid > 0 && root_tid != task_id { format!("Message from {from} about task #{task_id}: {text}{reminder}") } else { format!("Message from {from}: {text}{reminder}") };
         self.spawn_turn(agent, prompt);
         Ok(())
+    }
+
+    fn prepare_owner_redirect_reminder(&self, agent: i64, task_id: i64, ts: i64) -> String {
+        let rows = self.agent_checklist_rows(agent, task_id, true);
+        if rows.is_empty() { return String::new(); }
+        let (mut sub_budget, mut items) = (self.active_subagents_for_agent(agent).max(0), Vec::with_capacity(rows.len()));
+        for r in rows {
+            let (sid, mut sst) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]));
+            if sid <= 0 { continue; }
+            if sst == "working" && !self.has_active_task_subagent(sid, ts) {
+                if sub_budget > 0 { sub_budget -= 1; } else { self.demote_working_row_to_open(&r, ts); sst = "open".into(); }
+            }
+            items.push(format!("#{sid} \"{}\" ({sst})", short(s(&r["title"]).trim(), 60)));
+        }
+        if items.is_empty() { String::new() } else { format!("\n\n[Active/interrupted session tasks — do NOT silently abandon: {}; complete them, delegate via spawn_subagent, or explicitly pause them]", items.join(", ")) }
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {

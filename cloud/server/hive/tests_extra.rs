@@ -377,7 +377,7 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     let blocked = hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "Trying to finish early."}));
     assert!(blocked.is_err() && blocked.unwrap_err().0 == "unfinished session tasks");
     hive.tool_inner("end_tasks", &json!({"task":c1,"done":true,"outcome":"Tasks panel fixed"}), nt_aid, nt_tid).unwrap();
-    assert_eq!(hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"], "working");
+    assert_eq!(hive.db.get("select status from tasks where id=?", args!(c2)).unwrap()["status"], "open");
     hive.tool_inner("end_tasks", &json!({"task":c2,"done":true,"outcome":"Dropdowns fixed"}), nt_aid, nt_tid).unwrap();
     assert!(hive.check_completion_gates(nt_aid, nt_tid, &json!({"done": true, "outcome": "All tracked tasks verified."})).is_ok());
     let long_tail = "TAIL_SENTINEL_25000_CHARS";
@@ -557,40 +557,39 @@ fn broad_footprint_dependencies_and_overlapping_write_dag_wiring() {
         hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
         (aid, tid)
     };
-    let (aid1, root1) = mk_sess("/Users/you/demo_repo", "Edit API router, refactor API dir, update docs guide, edit rules parser, refactor rules module, follow-up rules tweak");
+    // 3. Same-session batch add_tasks never self-deadlocks onto own root/agent; explicit `after` serializes within session.
+    let (aid1, root1) = mk_sess("/Users/you/demo_repo", "Edit API router, refactor API dir, update docs guide, edit rules parser, follow-up rules tweak");
     let batch_raw = hive.tool_inner("add_tasks", &json!({"tasks": [
         {"title": "Edit API router", "quote": "Edit API router", "writes": ["./cloud/server/api/mod.rs"], "reads": ["cloud/server/db/mod.rs"]},
         {"title": "Refactor API dir", "quote": "refactor API dir", "writes": ["/Users/you/demo_repo/cloud/server/api/"]},
         {"title": "Update docs guide", "quote": "update docs guide", "writes": ["docs/guide.md"]}
     ]}), aid1, root1).unwrap();
     let batch: Value = serde_json::from_str(&s(&batch_raw)).unwrap();
-    let (t0, t1, t2) = (batch["tasks"][0]["id"].as_i64().unwrap(), batch["tasks"][1]["id"].as_i64().unwrap(), batch["tasks"][2]["id"].as_i64().unwrap());
+    let (t0, t1, _t2) = (batch["tasks"][0]["id"].as_i64().unwrap(), batch["tasks"][1]["id"].as_i64().unwrap(), batch["tasks"][2]["id"].as_i64().unwrap());
     assert_eq!((&batch["tasks"][0]["status"], &batch["tasks"][0]["writes"], &batch["tasks"][0]["reads"]), (&json!("open"), &json!(["cloud/server/api/mod.rs"]), &json!(["cloud/server/db/mod.rs"])));
-    assert_eq!((&batch["tasks"][1]["status"], &batch["tasks"][1]["depends_on"], &batch["tasks"][1]["auto_depends_on"]), (&json!("waiting_on"), &json!([t0]), &json!([t0])));
-    assert!(s(&batch["tasks"][1]["auto_wired_reason"]).contains(&format!("#{t0}")) && batch["auto_wired"].as_array().is_some_and(|a| !a.is_empty()));
-    assert_eq!((&batch["tasks"][2]["status"], batch["tasks"][2].get("depends_on"), s(&hive.db.get("select status from tasks where id=?", args!(t2)).unwrap()["status"])), (&json!("open"), None, "open".into()));
-    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t1)).unwrap()["status"]), "waiting_on");
+    assert_eq!((&batch["tasks"][1]["status"], batch["tasks"][1].get("auto_depends_on"), &batch["tasks"][2]["status"]), (&json!("open"), None, &json!("open")));
 
     // 4. Cross-session same-folder auto-wiring vs unrelated-folder isolation.
-    let (aid2, root2) = mk_sess("/Users/you/demo_repo", "Peer API edit");
+    let (aid2, root2) = mk_sess("/Users/you/demo_repo", "Peer API edit, refactor rules module");
     let peer: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Peer API edit", "quote": "Peer API edit", "writes": ["cloud/server/api/mod.rs"]}), aid2, root2).unwrap())).unwrap();
-    assert_eq!((&peer["tasks"][0]["status"], &peer["tasks"][0]["depends_on"]), (&json!("waiting_on"), &json!([t0, t1])));
+    assert_eq!((&peer["tasks"][0]["status"], &peer["tasks"][0]["depends_on"], &peer["tasks"][0]["auto_depends_on"]), (&json!("waiting_on"), &json!([t0, t1]), &json!([t0, t1])));
+    assert!(s(&peer["tasks"][0]["auto_wired_reason"]).contains(&format!("#{t0}")) && peer["auto_wired"].as_array().is_some_and(|a| !a.is_empty()));
     let (aid3, root3) = mk_sess("/Users/you/other_repo", "Other repo API edit");
     let other: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Other repo API edit", "quote": "Other repo API edit", "writes": ["cloud/server/api/mod.rs"]}), aid3, root3).unwrap())).unwrap();
     assert_eq!((&other["tasks"][0]["status"], other["tasks"][0].get("depends_on")), (&json!("open"), None));
 
-    // 5. Cross-call add_tasks against an already-open task auto-wires -> waiting_on, and end_tasks unblocks it.
+    // 5. Cross-session add_tasks against an already-open task auto-wires -> waiting_on, and end_tasks unblocks the peer session.
     let c1: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Edit rules parser", "quote": "edit rules parser", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
     let tid_a = c1["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!(&c1["tasks"][0]["status"], &json!("open"));
-    let c2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Refactor rules module", "quote": "refactor rules module", "writes": ["./cloud/rules"]}), aid1, root1).unwrap())).unwrap();
+    let c2: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Refactor rules module", "quote": "refactor rules module", "writes": ["./cloud/rules"]}), aid2, root2).unwrap())).unwrap();
     let tid_b = c2["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!((&c2["tasks"][0]["status"], &c2["tasks"][0]["depends_on"], &c2["tasks"][0]["auto_depends_on"]), (&json!("waiting_on"), &json!([tid_a]), &json!([tid_a])));
     assert!(c2["auto_wired"].as_array().is_some_and(|a| a.iter().any(|x| s(x).contains(&format!("#{tid_a}")))));
     let end_a: Value = serde_json::from_str(&s(&hive.tool_inner("end_tasks", &json!({"task": tid_a, "done": true, "outcome": "Updated rules parser cleanly.\n<details><summary>Details</summary>Verified edge cases.</details>"}), aid1, root1).unwrap())).unwrap();
     assert_eq!(&end_a["updated"][0]["unblocked"], &json!([tid_b]));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(tid_b)).unwrap()["status"]), "working");
-    hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Refactored rules module."}), aid1, root1).unwrap();
+    hive.tool_inner("end_tasks", &json!({"task": tid_b, "done": true, "outcome": "Refactored rules module."}), aid2, root2).unwrap();
     let c3: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title": "Follow-up rules tweak", "quote": "follow-up rules tweak", "writes": ["cloud/rules/mod.rs"]}), aid1, root1).unwrap())).unwrap();
     assert_eq!((&c3["tasks"][0]["status"], c3["tasks"][0].get("depends_on")), (&json!("open"), None));
 }
@@ -1388,5 +1387,73 @@ fn session_title_never_renames_task_and_checklist_end_turn_never_duplicates_root
     // 4. end_schema() no longer tells workers to put the full answer in Workspace/reply.
     let es = super::end_schema();
     assert!(!s(&es["properties"]["reply"]["description"]).contains("Full answer shown in Workspace"));
+}
+
+#[test]
+fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
+    let hive = make_test_hive();
+    let (ts, old, m) = (now(), now() - 600_000, 60_000i64);
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+    let mk_a = |st: &str, t: i64| hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','W',?,?,?)", args!(st, t, t));
+    let mk_t = |aid: i64, title: &str, st: &str, mode: &str, t: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo',?,'q','[\"vm\"]','normal',?,?,?,?,?)", args!(title, st, aid, mode, t, t));
+    // 1. #4017: Equivalent re-pause, turn-scoped checklist finish, and equivalent done re-close stay Read; new blockers/links mark Unread.
+    let aid = mk_a("working", old);
+    let root = { let id = mk_t(aid, "Push release", "needs", "direct", old); hive.db.run("update tasks set why='Need GitHub OAuth token to push release', need='Provide GitHub OAuth token', outcome='Release branch prepared and verified.', updated=?, reviewed_at=? where id=?", args!(old, old, id)); hive.db.run("update agents set task_id=? where id=?", args!(id, aid)); id };
+    let revs = || hive.db.get("select count(*) as c from task_outcome_revisions where task_id=?", args!(root)).unwrap()["c"].as_i64().unwrap();
+    assert!(hive.finish(aid, root, &json!({"done":false,"why":"Still waiting on GitHub OAuth token to push the release","need":"Please provide your GitHub OAuth token","outcome":"Release branch prepared and verified."})));
+    let r1 = hive.db.get("select status, why, updated, reviewed_at from tasks where id=?", args!(root)).unwrap();
+    assert_eq!((s(&r1["status"]).as_str(), s(&r1["why"]).as_str(), r1["updated"].as_i64(), r1["reviewed_at"].as_i64(), revs()), ("needs", "Need GitHub OAuth token to push release", Some(old), Some(old), 0));
+    hive.with_evidence_mut(aid, |ev| ev.turn_started_at = ts - 1_000);
+    let side = mk_t(aid, "Side check", "done", "checklist", ts);
+    hive.db.run("update tasks set outcome='Checked logs.', completed_at=? where id=?", args!(ts, side));
+    assert!(hive.finish(aid, root, &json!({"done":false,"why":"Root still paused","need":"Waiting on earlier question"})));
+    assert_eq!((hive.db.get("select reviewed_at from tasks where id=?", args!(root)).unwrap()["reviewed_at"].as_i64(), revs()), (Some(old), 0));
+    assert!(hive.finish(aid, root, &json!({"done":false,"why":"Blocked on Stripe billing webhook secret","need":"Paste Stripe webhook secret"})));
+    let r3 = hive.db.get("select why, updated, reviewed_at from tasks where id=?", args!(root)).unwrap();
+    assert!(s(&r3["why"]).contains("Stripe") && r3["reviewed_at"].as_i64() == Some(0) && r3["updated"].as_i64().unwrap_or(0) > old);
+    let done_t = mk_t(aid, "Audit metrics", "done", "checklist", old);
+    hive.db.run("update tasks set outcome='Verified latency benchmark under 120ms across all endpoints.', completed_at=?, updated=?, reviewed_at=? where id=?", args!(old, old, old, done_t));
+    assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified the latency benchmark is under 120ms across all endpoints."})));
+    assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(old));
+    assert!(hive.finish(aid, done_t, &json!({"done":true,"outcome":"Verified latency benchmark under 120ms with ![chart](/api/files/bench.png)."})));
+    assert_eq!(hive.db.get("select reviewed_at from tasks where id=?", args!(done_t)).unwrap()["reviewed_at"].as_i64(), Some(0));
+    // 2. #4025: Direct-worker stale/over-capacity working checklists demote to open; start_tasks caps at 1 + active_subagents.
+    let aid2 = mk_a("working", ts);
+    let root2 = mk_t(aid2, "Root2", "working", "direct", ts);
+    hive.db.run("update agents set task_id=? where id=?", args!(root2, aid2));
+    let mk_ck = |title: &str, st: &str, age_m: i64| { let t = mk_t(aid2, title, st, "checklist", ts - age_m * m); hive.db.run("update tasks set started_at=?, phase_changed_at=?, updated=? where id=?", args!(if st == "working" { ts - age_m * m } else { 0 }, ts - age_m * m, ts - age_m * m, t)); t };
+    let (c1, c2, c3) = (mk_ck("Old 1", "working", 6), mk_ck("Old 2", "working", 5), mk_ck("Old 3", "working", 4));
+    hive.tick();
+    assert_eq!((st_of(c1).as_str(), st_of(c2).as_str(), st_of(c3).as_str()), ("open", "open", "working"));
+    hive.db.run("update agents set status='idle' where id=?", args!(aid2));
+    hive.db.run("update tasks set updated=? where id=?", args!(ts, c3));
+    hive.tick();
+    assert_eq!(st_of(c3), "open");
+    hive.db.run("update agents set status='working' where id=?", args!(aid2));
+    let (s1, s2, s3) = (mk_ck("S1", "open", 1), mk_ck("S2", "open", 1), mk_ck("S3", "open", 1));
+    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
+    assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s2})).unwrap()["demoted_to_open"].clone(), st_of(s1).as_str(), st_of(s2).as_str()), (json!([s1]), "open", "working"));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','vm',?,'direct',?)", args!(json!({"parent_task_id": root2}).to_string(), ts));
+    hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Sub','q','[\"vm\"]','normal','working','direct',?,?)", args!(sub_req, ts, ts));
+    assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
+    hive.db.run("update tasks set started_at=? where id=?", args!(ts - 5_000, s2));
+    assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].clone(), st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), (json!([s2]), "open", "working", "working"));
+    // 3. #4026 & #3001: Owner redirect demotes prior working checklist + injects reminder; dropped prereq saves real title & 1-click Proceed/Drop.
+    let aid3 = mk_a("idle", ts);
+    let root3 = mk_t(aid3, "Root3", "done", "direct", ts);
+    hive.db.run("update tasks set outcome='Done', completed_at=? where id=?", args!(ts, root3));
+    hive.db.run("update agents set task_id=? where id=?", args!(root3, aid3));
+    let (ck_w, _) = (mk_t(aid3, "Build billing export", "working", "checklist", ts), mk_t(aid3, "Update docs", "open", "checklist", ts));
+    hive.message_task(root3, 0, "Now fix the login modal alignment", "owner").unwrap();
+    let mi = s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid3)).unwrap()["text"]);
+    assert!(st_of(ck_w) == "open" && mi.contains("Active/interrupted session tasks — do NOT silently abandon") && mi.contains("Build billing export") && mi.contains("Update docs"));
+    let dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,at,updated) values(0,'demo','Set up staging database','q','[\"vm\"]','normal','dropped',?,?)", args!(ts, ts));
+    let (w1, w2) = (hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Run migrations','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)), hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Seed fixtures','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)));
+    hive.tick();
+    let (row1, cl) = (hive.db.get("select status, needs_kind, why, need from tasks where id=?", args!(w1)).unwrap(), crate::ops::open_clarify_for(&hive, w1));
+    assert_eq!((s(&row1["status"]).as_str(), s(&row1["needs_kind"]).as_str(), s(&row1["why"]).as_str(), s(&row1["need"]).as_str(), s(&cl["options"][0]["label"]).as_str(), cl["options"][0]["recommended"].as_bool(), s(&cl["options"][1]["label"]).as_str(), cl["options"][1]["recommended"].as_bool()), ("needs", "owner", "Prerequisite “Set up staging database” was dropped.", "Proceed without it or drop this task.", "Proceed without prerequisite", Some(true), "Drop this task", Some(false)));
+    crate::ops::answer_clarification(&hive, w1, &json!({"option_index": 0})).unwrap();
+    crate::ops::answer_clarification(&hive, w2, &json!({"option_index": 1})).unwrap();
+    assert_eq!((st_of(w1).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), st_of(w2).as_str()), ("open", Some(0), "dropped"));
 }
 
