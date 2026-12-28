@@ -102,6 +102,32 @@ impl Hive {
         self.bump();
     }
 
+    pub(crate) fn resolve_thread_root_id(&self, follows_up_id: i64) -> i64 {
+        if follows_up_id <= 0 { return 0; }
+        let mut cur = follows_up_id;
+        let mut visited = std::collections::HashSet::with_capacity(8);
+        visited.insert(cur);
+        for _ in 0..32 {
+            let Some(row) = self.db.get(
+                "select id, coalesce(follows_up_id,0) as fu, coalesce(thread_root_id,0) as root from tasks where id=?",
+                args!(cur),
+            ) else { break; };
+            let root = row["root"].as_i64().unwrap_or(0);
+            let fu = row["fu"].as_i64().unwrap_or(0);
+            let next = if root > 0 && root != cur && !visited.contains(&root) {
+                root
+            } else if fu > 0 && fu != cur && !visited.contains(&fu) {
+                fu
+            } else {
+                0
+            };
+            if next <= 0 { break; }
+            visited.insert(next);
+            cur = next;
+        }
+        cur
+    }
+
     pub(crate) fn resolve_followup_task_id(&self, request_id: i64, agent_id: i64, text: &str) -> i64 {
         let rows = if agent_id > 0 {
             self.db.all(
@@ -153,6 +179,15 @@ impl Hive {
                     }) {
                         return r["id"].as_i64().unwrap_or(0);
                     }
+                }
+            }
+        }
+        // 3. Semantic sub-version title matching (e.g. `v3.1` / `v3.2` / `v3.3` -> `v3` in same session).
+        let parent_tags = extract_subversion_parent_tags(text);
+        if !parent_tags.is_empty() {
+            for tag in &parent_tags {
+                if let Some(hit) = rows.iter().rev().find(|r| title_has_version_tag(&s(&r["title"]), tag)) {
+                    return hit["id"].as_i64().unwrap_or(0);
                 }
             }
         }
@@ -899,5 +934,66 @@ impl Hive {
         }
         self.bump();
         Ok(json!({"ok":true,"provider":canon_prov,"model":stored_m,"effort":effort,"resumed":resume_mode > 0}))
+    }
+}
+
+fn is_version_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.'
+}
+
+fn version_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !is_version_token_char(c))
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+fn extract_subversion_parent_tags(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in version_tokens(text) {
+        let Some(rest) = tok.strip_prefix('v') else { continue; };
+        let parts: Vec<&str> = rest.split('.').collect();
+        if parts.len() < 2 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        for len in (1..parts.len()).rev() {
+            let tag = format!("v{}", parts[..len].join("."));
+            if !out.contains(&tag) { out.push(tag); }
+        }
+    }
+    out
+}
+
+fn title_has_version_tag(title: &str, tag: &str) -> bool {
+    let want = tag.to_ascii_lowercase();
+    version_tokens(title).into_iter().any(|tok| tok == want)
+}
+
+#[cfg(test)]
+mod followup_thread_tests {
+    use super::*;
+
+    #[test]
+    fn tasks_agent_thread_index_and_multihop_subversion_threads() {
+        let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        let idx = hive.db.get("select name from sqlite_master where type='index' and name='tasks_agent_thread'", &[]);
+        assert!(idx.is_some(), "tasks_agent_thread(agent_id, thread_root_id, id) index must exist");
+        assert_eq!(extract_subversion_parent_tags("v3.1 Float unread items"), vec!["v3"]);
+        assert_eq!(extract_subversion_parent_tags("Polish (V3.2.1): hover check"), vec!["v3.2", "v3"]);
+        assert!(title_has_version_tag("Unify Done tab (v3)", "v3"));
+        assert!(!title_has_version_tag("v3.1 Float unread items", "v3"));
+
+        let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','hive','idle',1,1)", &[]);
+        let other_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','other','idle',1,1)", &[]);
+        let root_id = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(1,'hive','Calm Rail mockup v3','q','done',?,'checklist',1,1)", args!(aid));
+        let other_root = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(2,'other','Other app v3','q','done',?,'checklist',1,1)", args!(other_aid));
+        assert_eq!(hive.resolve_followup_task_id(1, aid, "v3.1 Float unread items\nowner quote"), root_id);
+        assert_ne!(hive.resolve_followup_task_id(1, aid, "v3.1 Float unread items"), other_root);
+
+        let hop1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.1 step','q','done',?,'checklist',?,0,2,2)", args!(aid, root_id));
+        let hop2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,follows_up_id,thread_root_id,at,updated) values(1,'hive','v3.2 step','q','done',?,'checklist',?,?,3,3)", args!(aid, hop1, hop1));
+        assert_eq!(hive.resolve_thread_root_id(hop1), root_id, "direct child must resolve earliest root ancestor");
+        assert_eq!(hive.resolve_thread_root_id(hop2), root_id, "multi-hop chain must walk back to earliest root ancestor");
     }
 }

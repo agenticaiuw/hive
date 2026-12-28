@@ -41,6 +41,7 @@ create index if not exists tasks_request on tasks(request_id, id);
 create index if not exists tasks_status on tasks(status);
 create index if not exists tasks_status_upd on tasks(status, updated desc, id desc);
 create index if not exists tasks_agent_status on tasks(agent_id, status);
+create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id);
 create index if not exists tasks_every_status on tasks(every, status);
 create index if not exists tasks_project on tasks(project);
 create index if not exists task_outcome_rev_task on task_outcome_revisions(task_id, id);
@@ -168,6 +169,7 @@ impl Db {
             "alter table projects add column lead_agent_id integer default 0",
             "alter table projects add column lead_task_id integer default 0",
             "alter table tasks add column outcome_at integer default 0",
+            "create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id)",
         ] { c.execute_batch(sql).ok(); }
         // Idempotent backfill for stable outcome_at timestamps and stale mode='external' on native agents.
         c.execute_batch(

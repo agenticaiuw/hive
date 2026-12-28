@@ -937,12 +937,8 @@ impl Hive {
                     let mut follows_up_id = spec["follows_up_id"].as_i64().unwrap_or(0);
                     if follows_up_id <= 0 && pending_fu > 0 { follows_up_id = pending_fu; }
                     if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep { follows_up_id = dep_primary; }
-                    if follows_up_id <= 0 { follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &quote); }
-                    let thread_root_id = if follows_up_id > 0 {
-                        self.db.get("select id, coalesce(thread_root_id,0) as root from tasks where id=?", args!(follows_up_id))
-                            .map(|r| { let root = r["root"].as_i64().unwrap_or(0); if root > 0 { root } else { r["id"].as_i64().unwrap_or(follows_up_id) } })
-                            .unwrap_or(follows_up_id)
-                    } else { 0 };
+                    if follows_up_id <= 0 { follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &format!("{title}\n{quote}")); }
+                    let thread_root_id = self.resolve_thread_root_id(follows_up_id);
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
                     if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }
                     let mut exclude_ids = if adopt_root_available { vec![task] } else { vec![] };
@@ -1004,8 +1000,8 @@ impl Hive {
                             "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,progress,every,depends_on,depends_on_json,follows_up_id,thread_root_id,continue_agent,at,updated,provider,model,effort,mode,title_refined,assignee,due_at,estimated_mins,started_at) values(?,?,?,?,?,'normal',?,?,?,0,?,?,?,?,0,?,?,?,?,?,'checklist',1,?,?,?,?)",
                             args!(parent["request_id"].as_i64().unwrap_or(0), parent_proj.clone(), title.clone(), quote, s(&parent["nodes"]), init_status, agent, init_prog, dep_primary, dep_json.clone(), follows_up_id, thread_root_id, ts, ts, s(&parent["provider"]), s(&parent["model"]), s(&parent["effort"]), assignee, due_at, est_mins, init_started),
                         );
-                        if follows_up_id > 0 && thread_root_id == follows_up_id {
-                            self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, follows_up_id));
+                        if follows_up_id > 0 && thread_root_id > 0 {
+                            self.db.run("update tasks set thread_root_id=? where id=? and coalesce(thread_root_id,0)=0", args!(thread_root_id, thread_root_id));
                         }
                         (new_tid, init_status)
                     };
