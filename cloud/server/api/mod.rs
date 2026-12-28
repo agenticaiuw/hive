@@ -262,6 +262,7 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
     let ms = t0.elapsed().as_millis();
     if !is_long_poll && ms >= 3000 {
         eprintln!("slow http ({ms}ms): {log_req} -> {}", res.status);
+        hive.record_slow_http(ms as u64, &log_req);
     }
     match ext_origin {
         Some(o) if !res.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin")) => {
@@ -734,8 +735,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
                 if let Some(cached) = hive.dedup_sent_get(&format!("clarify:{tid}:{cmid}")) { return Res::json(&cached); }
             }
             let desktop_delivered = s(&b["delivery"]) == "desktop_ui";
-            ok_or(ops::answer_clarification(hive, tid, &b).inspect(|out| {
-                if desktop_delivered { hive.db.run("update messages set seen=1 where id=(select max(id) from messages where to_task=? and kind='inbox' and seen=0)", args!(tid)); }
+            ok_or(ops::answer_clarification_with_delivery(hive, tid, &b, desktop_delivered).inspect(|out| {
                 crate::db::catchup_view::clear_draft(hive, &format!("chat:{tid}"));
                 if !cmid.is_empty() { hive.dedup_sent_put(&format!("clarify:{tid}:{cmid}"), out.clone()); }
             }), 400)
@@ -1073,6 +1073,7 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         ("GET", ["api", "telemetry", "usage"]) => Res::json(&ops::telemetry_usage(hive, req.q("kind"), req.q("id").parse::<i64>().unwrap_or(0))),
         ("GET", ["api", "telemetry", "tools"]) => Res::json(&crate::db::kb_view::tool_telemetry(hive, req.q("tool"))),
         ("GET", ["api", "quota"]) => Res::json(&provider_quotas(hive, req.q("refresh") == "1")),
+        ("GET", ["api", "vitals"]) => Res::json(&if req.q("format") == "brief" { json!({"brief": hive.vitals_brief_line(), "alerts": hive.vitals_alerts()}) } else { hive.vitals_snapshot(req.q("refresh") == "1") }),
         ("GET", ["api", "phone", "bootstrap", dev]) => { hive_phone::seen(&hive.state, dev); match hive_phone::bootstrap::load(&hive.state, dev) { Ok(Some(bytes)) => Res::new(200, "application/x-plist", bytes).header("Cache-Control", "no-store"), Ok(None) => Res::err(404, "No saved pairing identity."), Err(e) => Res::err(400, e) } }
         ("POST", ["api", "phone", "bootstrap", dev]) => match hive_phone::bootstrap::save(&hive.state, dev, &req.body) { Ok(()) => phone_pairing(hive).map(|(u, t)| Res::json(&json!({"url":u,"token":t,"developerDevice":dev})).header("Cache-Control", "no-store")).unwrap_or_else(|e| e), Err(e) => Res::err(409, e) },
         ("GET", ["api", "phone"]) => Res::json(&hive_phone::status(&hive.state)),
@@ -1169,9 +1170,16 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
             let nid = s(&b["id"]);
             let mac_reconnected = s(&b["kind"]) == "mac" && !hive.db.all("select id,kind,name,seen,tools from nodes where kind='mac' order by seen desc limit 4", &[]).iter().any(crate::hive::node_online);
             hive.db.run("delete from nodes where kind=? and name=? and id!=? and display_name is null and seen < ?", args!(s(&b["kind"]), s(&b["name"]), nid.clone(), now() - 3_600_000));
-            let nmeta = json!({"engine": s(&b["engine"]), "platform": s(&b["platform"]), "locks": b["locks"]});
-            hive.db.run("insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=excluded.seen,version=excluded.version,meta=excluded.meta",
-                args!(nid, s(&b["kind"]), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), now(), s(&b["version"]), nmeta.to_string()));
+            let mut nmeta = serde_json::Map::new();
+            let (eng, plat) = (s(&b["engine"]), s(&b["platform"]));
+            if !eng.trim().is_empty() { nmeta.insert("engine".into(), json!(eng)); }
+            if !plat.trim().is_empty() { nmeta.insert("platform".into(), json!(plat)); }
+            if !b["locks"].is_null() { nmeta.insert("locks".into(), b["locks"].clone()); }
+            if b["vitals"].is_object() { nmeta.insert("vitals".into(), b["vitals"].clone()); }
+            hive.db.run(
+                "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values(?,?,?,?,?,?,?,?) on conflict(id) do update set kind=excluded.kind,name=excluded.name,notes=excluded.notes,tools=excluded.tools,seen=excluded.seen,version=excluded.version,meta=json_patch(case when json_valid(nodes.meta) and json_type(nodes.meta)='object' then nodes.meta else '{}' end, excluded.meta)",
+                args!(nid, s(&b["kind"]), s(&b["name"]), s(&b["notes"]), b["tools"].clone(), now(), s(&b["version"]), Value::Object(nmeta).to_string()),
+            );
             let (th, label) = (hash(&token(&req)), format!("{}:{}", s(&b["kind"]), s(&b["name"])));
             if hive.db.get("select 1 from tokens where hash=? and node=?", args!(th.clone(), label)).is_some() {
                 hive.db.run("update tokens set node_id='' where node_id=? and hash!=?", args!(nid.clone(), th.clone()));
@@ -1266,11 +1274,11 @@ fn task_context(hive: &Hive, tid: i64, q: &str, limit: i64) -> Res {
     Res::json(&json!({"task_id":tid,"query":q,"contacts":contacts,"memory":memory,"rules":rules}))
 }
 
-const HIDDEN_LOG_WHO_SQL: &str = "who not in ('orchestrator input','session configuration','tool result','monitor','context')";
-const CONV_LOG_WHO_SQL: &str = "(who in ('owner','agent','progress','done','needs you','handoff','hive','orchestrator') or who like 'owner%')";
+const HIDDEN_LOG_WHO_SQL: &str = "who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor','context')";
+const CONV_LOG_WHO_SQL: &str = "(who in ('owner','agent','progress','done','needs you','handoff','hive') or who like 'owner%')";
 
 fn is_conv_log_who(who: &str) -> bool {
-    matches!(who, "owner" | "agent" | "progress" | "done" | "needs you" | "handoff" | "hive" | "orchestrator") || who.starts_with("owner")
+    matches!(who, "owner" | "agent" | "progress" | "done" | "needs you" | "handoff" | "hive") || who.starts_with("owner")
 }
 
 fn merge_log_rows_asc(raw: Vec<Value>, conv: Vec<Value>) -> Vec<Value> {
@@ -1298,39 +1306,59 @@ fn trim_local_log_window(lr: Vec<Value>, lim: i64, after: i64, all: bool) -> (Ve
 }
 
 fn fetch_task_log_window(hive: &Hive, is_sess: bool, aid: i64, tid: i64, (after, before, around, all, lim): (i64, i64, i64, bool, i64)) -> (Vec<Value>, bool) {
-    let scope_sql = if is_sess && aid > 0 {
-        "(agent_id=?1 or task_id in (select id from tasks where agent_id=?1) or (task_id=0 and request_id in (select request_id from tasks where agent_id=?1 and request_id>0) and who like 'owner%'))"
-    } else {
-        "(task_id=?1 or (task_id=0 and request_id>0 and request_id=(select request_id from tasks where id=?1) and who like 'owner%'))"
+    let (mut task_ids, mut req_ids) = (Vec::<i64>::new(), Vec::<i64>::new());
+    if is_sess && aid > 0 {
+        for r in hive.db.all("select id, coalesce(request_id,0) as request_id from tasks where agent_id=?", args!(aid)) {
+            if let Some(t) = r["id"].as_i64().filter(|&n| n > 0) { task_ids.push(t); }
+            if let Some(rq) = r["request_id"].as_i64().filter(|&n| n > 0 && !req_ids.contains(&n)) { req_ids.push(rq); }
+        }
+    } else if tid > 0 {
+        task_ids.push(tid);
+        if let Some(rq) = hive.db.get("select coalesce(request_id,0) as request_id from tasks where id=?", args!(tid)).and_then(|r| r["request_id"].as_i64()).filter(|&n| n > 0) { req_ids.push(rq); }
+    }
+    let join = |ids: &[i64]| ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let (task_in, req_in, use_agent) = (join(&task_ids), join(&req_ids), is_sess && aid > 0);
+    let b2_extra = if use_agent { format!(" and coalesce(agent_id,0)!={aid}") } else { String::new() };
+    let fetch_branches = |id_op: &str, bound: Option<i64>, who_sql: &str, desc: bool, take: i64| -> Vec<Value> {
+        let (ord, id_c) = (if desc { "desc" } else { "asc" }, bound.map(|b| format!(" and id{id_op}{b}")).unwrap_or_default());
+        let (mut acc, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let mut push = |sql: String, a: &[Value]| for row in hive.db.all(&sql, a) {
+            let rid = row["id"].as_i64().unwrap_or(0);
+            if rid <= 0 || seen.insert(rid) { acc.push(row); }
+        };
+        if use_agent { push(format!("select * from log where agent_id=?1{id_c} and {who_sql} order by id {ord} limit ?2"), args!(aid, take)); }
+        if !task_in.is_empty() { push(format!("select * from log where task_id in ({task_in}){id_c}{b2_extra} and {who_sql} order by id {ord} limit ?1"), args!(take)); }
+        if !req_in.is_empty() { push(format!("select * from log where request_id in ({req_in}) and +task_id=0{id_c} and who like 'owner%' order by id {ord} limit ?1"), args!(take)); }
+        if desc { acc.sort_by_key(|r| std::cmp::Reverse(r["id"].as_i64().unwrap_or(0))); } else { acc.sort_by_key(|r| r["id"].as_i64().unwrap_or(0)); }
+        acc.truncate(take as usize);
+        acc
     };
-    let (scope_id, conv_lim) = (if is_sess && aid > 0 { aid } else { tid }, lim.min(60));
-    let older_exists = |min_id: i64| min_id > 0 && hive.db.get(&format!("select 1 from log where id<?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} limit 1"), args!(scope_id, min_id)).is_some();
+    let older_exists = |min_id: i64| min_id > 0 && (
+        (use_agent && hive.db.get(&format!("select 1 from log where agent_id=?1 and id<?2 and {HIDDEN_LOG_WHO_SQL} limit 1"), args!(aid, min_id)).is_some())
+        || (!task_in.is_empty() && hive.db.get(&format!("select 1 from log where task_id in ({task_in}) and id<?1{b2_extra} and {HIDDEN_LOG_WHO_SQL} limit 1"), args!(min_id)).is_some())
+        || (!req_in.is_empty() && hive.db.get(&format!("select 1 from log where request_id in ({req_in}) and +task_id=0 and id<?1 and who like 'owner%' limit 1"), args!(min_id)).is_some())
+    );
+    let conv_lim = lim.min(60);
     if around > 0 {
         let half = (lim / 2).max(30);
-        let mut pre = hive.db.all(&format!("select * from log where id<=?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id desc limit ?3"), args!(scope_id, around, half + 1));
+        let mut pre = fetch_branches("<=", Some(around), HIDDEN_LOG_WHO_SQL, true, half + 1);
         let has_older = pre.len() > half as usize;
         if has_older { pre.truncate(half as usize); }
         pre.reverse();
-        pre.extend(hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id asc limit ?3"), args!(scope_id, around, half)));
+        pre.extend(fetch_branches(">", Some(around), HIDDEN_LOG_WHO_SQL, false, half));
         (pre, has_older)
     } else if before > 0 {
-        let raw = hive.db.all(&format!("select * from log where id<?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id desc limit ?3"), args!(scope_id, before, lim));
-        let conv = hive.db.all(&format!("select * from log where id<?2 and {scope_sql} and {CONV_LOG_WHO_SQL} order by id desc limit ?3"), args!(scope_id, before, conv_lim));
-        let rows = merge_log_rows_asc(raw, conv);
+        let rows = merge_log_rows_asc(fetch_branches("<", Some(before), HIDDEN_LOG_WHO_SQL, true, lim), fetch_branches("<", Some(before), CONV_LOG_WHO_SQL, true, conv_lim));
         let has_older = rows.first().and_then(|r| r["id"].as_i64()).is_some_and(older_exists);
         (rows, has_older)
     } else if after == 0 && !all {
-        let raw = hive.db.all(&format!("select * from log where {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id desc limit ?2"), args!(scope_id, lim));
-        let conv = hive.db.all(&format!("select * from log where {scope_sql} and {CONV_LOG_WHO_SQL} order by id desc limit ?2"), args!(scope_id, conv_lim));
-        let rows = merge_log_rows_asc(raw, conv);
+        let rows = merge_log_rows_asc(fetch_branches("", None, HIDDEN_LOG_WHO_SQL, true, lim), fetch_branches("", None, CONV_LOG_WHO_SQL, true, conv_lim));
         let has_older = rows.first().and_then(|r| r["id"].as_i64()).is_some_and(older_exists);
         (rows, has_older)
     } else {
-        let rows = hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id asc limit ?3"), args!(scope_id, after, lim + 1));
+        let rows = fetch_branches(">", Some(after), HIDDEN_LOG_WHO_SQL, false, lim + 1);
         if !all && rows.len() > lim as usize {
-            let raw = hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and {HIDDEN_LOG_WHO_SQL} order by id desc limit ?3"), args!(scope_id, after, lim));
-            let conv = hive.db.all(&format!("select * from log where id>?2 and {scope_sql} and {CONV_LOG_WHO_SQL} order by id desc limit ?3"), args!(scope_id, after, conv_lim));
-            (merge_log_rows_asc(raw, conv), false)
+            (merge_log_rows_asc(fetch_branches(">", Some(after), HIDDEN_LOG_WHO_SQL, true, lim), fetch_branches(">", Some(after), CONV_LOG_WHO_SQL, true, conv_lim)), false)
         } else {
             (rows, false)
         }

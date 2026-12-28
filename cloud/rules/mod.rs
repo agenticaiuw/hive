@@ -265,7 +265,7 @@ pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low
     match cat {
         "ui" => (prompt_low.is_empty() && tool_name.is_empty() && !target_path.trim().is_empty() && !has_ext) || is_ui_file(target_path) || tl == "ui" || ["ui", "ux", "html", "css", "dashboard", "workspace", "layout", "page", "modal", "popover", "button", "sidebar", "design", "screen", "frontend", "view", "swift", "widget", "theme", "visual", "render", "website", ".org", ".com"].iter().any(|k| prompt_low.contains(k)),
         "mac_control" => tl.starts_with("mac_") || tl == "device" || ["mac", "computer control", "screen", "virtual display", "codex", "desktop", "window", "click", "keyboard"].iter().any(|k| prompt_low.contains(k)),
-        "video" => [".mp4", ".mov", ".wav", ".mp3"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "demo", "beat", "swoosh", "downbeat", "audio", "music", "ffmpeg", "timeline", "clip"].iter().any(|k| prompt_low.contains(k)),
+        "video" => [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".aac", ".flac"].iter().any(|e| target_path.to_ascii_lowercase().ends_with(e)) || ["video", "demo", "beat", "swoosh", "downbeat", "audio", "music", "ffmpeg", "ffprobe", "codec", "player", "framerate", "keyframe", "timeline", "clip"].iter().any(|k| prompt_low.contains(k)),
         "comms" => tl.contains("email") || tl == "mac_apple" || ["email", "mail", "message", "announcement", "newsletter", "calendar", "reminder", "discord", "send", "reply", "otp", "post", "threads", "tweet", "social", "publish", "draft", "copy", "write", "outreach", "share", "viral", "launch", "caption", "bio", "reddit", "linkedin", "instagram", "slack", "line", "wechat", "x.com", "ghostwrit"].iter().any(|k| prompt_low.contains(k)),
         _ => true,
     }
@@ -273,8 +273,12 @@ pub fn category_matches(cat: &str, explicit: bool, target_path: &str, prompt_low
 pub fn match_jit_rules<'a>(rows: &'a [Value], target_path: &str, tool_name: &str, cmd: &str, domain: &str) -> Vec<&'a Value> {
     let (cmd_low, dom_low) = (cmd.trim().to_ascii_lowercase(), domain.trim().trim_start_matches("www.").to_ascii_lowercase());
     let segs: Vec<&str> = cmd_low.split([';', '\n', '&', '|']).map(str::trim_start).filter(|s| !s.is_empty()).collect();
-    let (editing, tl) = (is_edit_tool(tool_name), tool_name.trim().to_ascii_lowercase());
+    let (editing, tl, path_low) = (is_edit_tool(tool_name), tool_name.trim().to_ascii_lowercase(), target_path.trim().to_ascii_lowercase());
     let ui_ctx = (editing && is_ui_file(target_path)) || tl == "ui";
+    let has_vid = |s: &str| ["video", "ffmpeg", "ffprobe", "mp4", "codec", "player", "framerate", "keyframe", "remotion"].iter().any(|k| s.contains(k))
+        || s.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "frame" | "frames" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "wav" | "mp3" | "aac" | "flac" | "fps"));
+    let video_ctx = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".wav", ".mp3", ".aac", ".flac"].iter().any(|e| path_low.ends_with(e))
+        || has_vid(&path_low) || has_vid(&tl) || has_vid(&cmd_low);
     let mut hits: Vec<(usize, i64, i64, &'a Value)> = rows.iter().filter_map(|r| {
         if r["noisy"].as_bool() == Some(true) || (!r["code"].is_null() && !crate::str_val(&r["code"]).trim().is_empty()) || !crate::str_val(&r["check_cmd"]).trim().is_empty() { return None; }
         let (txt_low, obj) = (crate::str_val(&r["text"]).to_ascii_lowercase(), rule_when_obj(r));
@@ -285,10 +289,10 @@ pub fn match_jit_rules<'a>(rows: &'a [Value], target_path: &str, tool_name: &str
         if has_ev && preds == 0 && !editing { return None; }
         if preds == 0 && !has_ev {
             let cat = rule_category(r, &txt_low);
-            return ((cat == "ui" && ui_ctx) || (cat == "mac_control" && (tl.starts_with("mac_") || tl == "device")) || (cat == "comms" && (tl.contains("email") || tl == "mac_apple"))).then(|| (1, (r["utility"].as_f64().unwrap_or(0.3) * 1000.0) as i64, r["id"].as_i64().unwrap_or(0), r));
+            return ((cat == "ui" && ui_ctx) || (cat == "mac_control" && (tl.starts_with("mac_") || tl == "device")) || (cat == "comms" && (tl.contains("email") || tl == "mac_apple")) || (cat == "video" && video_ctx)).then(|| (1, (r["utility"].as_f64().unwrap_or(0.3) * 1000.0) as i64, r["id"].as_i64().unwrap_or(0), r));
         }
         if let Some(g) = pg { if target_path.is_empty() || !glob_matches(g, target_path) { return None; } }
-        if let Some(g) = tg { if tool_name.is_empty() || !glob_matches(g, tool_name) || (g.eq_ignore_ascii_case("*browser*") && tool_name.starts_with("browser_")) { return None; } }
+        if let Some(g) = tg { if tool_name.is_empty() || !glob_matches(g, tool_name) { return None; } }
         if let Some(p) = cp { if segs.is_empty() || !p.split('|').any(|pre| { let pl = pre.trim().to_ascii_lowercase(); !pl.is_empty() && segs.iter().any(|s| s.starts_with(&pl)) }) { return None; } }
         if let Some(d) = dm { if dom_low.is_empty() || !d.split('|').any(|h| { let h = h.trim().trim_start_matches("www.").to_ascii_lowercase(); !h.is_empty() && (dom_low == h || dom_low.ends_with(&format!(".{h}"))) }) { return None; } }
         Some((preds, (r["utility"].as_f64().unwrap_or(0.2) * 1000.0) as i64, r["id"].as_i64().unwrap_or(0), r))
@@ -410,3 +414,22 @@ pub use personal_audit::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod jit_regression_tests {
+    use super::*;
+    #[test]
+    fn browser_tool_glob_and_video_category_fire_in_jit_matching() {
+        let rows = vec![
+            json!({"id": 310, "scope": "", "text": "Use real Safari/Chrome session first", "when_json": r#"{"tool_glob":"*browser*"}"#}),
+            json!({"id": 311, "scope": "", "text": "Keep beat-synced demo video cuts aligned to beat 1"}),
+            json!({"id": 312, "scope": "", "text": "Inspect rendered frames before shipping video exports", "when_json": r#"{"category":"video"}"#}),
+        ];
+        let ids = |p: &str, t: &str, c: &str| match_jit_rules(&rows, p, t, c, "").iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        for bt in ["browser_open", "browser_click", "browser_js", "browser_screenshot"] { assert_eq!(ids("", bt, ""), vec![310]); }
+        assert!(ids("src/app.rs", "edit_file", "").is_empty() && ids("CoreServices.framework/foo", "read_file", "").is_empty() && ids("src/iframe.html", "edit_file", "").is_empty());
+        for (p, t, c) in [("out/demo.mp4", "write_file", ""), ("", "run_command", "ffmpeg -i in.mov out.mp4"), ("src/video_player.rs", "edit_file", ""), ("scripts/codec.py", "edit_file", ""), ("tools/extract_frame.py", "edit_file", ""), ("", "video_render", "")] {
+            let got = ids(p, t, c); assert!(got.contains(&311) && got.contains(&312), "missed ({p},{t},{c}): {got:?}");
+        }
+    }
+}

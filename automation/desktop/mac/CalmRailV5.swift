@@ -851,15 +851,20 @@ struct CalmRailV5RootView: View {
                 }
                 if s.macUpdateAvailable || s.macUpdateNeedsRestart {
                     let installFirst = s.macUpdateAvailable || s.macUpdateInstalling
+                    let installFailed = installFirst && !s.macUpdateInstalling && IdeStore.isUpdateFailureDetail(s.macUpdateDetail)
+                    let fg = installFailed ? Ink.alert : Ink.honey
                     Button { installFirst ? s.installMacApp() : s.restartToApplyMacUpdate() } label: {
                         HStack(spacing: 8) {
-                            if s.macUpdateInstalling { Spinner() } else { Image(systemName: installFirst ? "arrow.down.circle" : "arrow.clockwise.circle").font(.system(size: 13)).foregroundStyle(Ink.honey) }
-                            Text(s.macUpdateInstalling ? "Installing…" : (installFirst ? "Install to Update" : "Restart to Update")).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.honey).lineLimit(1)
+                            if s.macUpdateInstalling { Spinner() } else { Image(systemName: installFailed ? "exclamationmark.triangle" : (installFirst ? "arrow.down.circle" : "arrow.clockwise.circle")).font(.system(size: 13)).foregroundStyle(fg) }
+                            Text(s.macUpdateInstalling ? "Installing…" : (installFirst ? "Install to Update" : "Restart to Update")).font(Ink.bodyFont(.medium)).foregroundStyle(fg).lineLimit(1)
                             Spacer(minLength: 4)
+                            if installFailed { Text("Failed").font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert.opacity(0.85)) }
                         }.padding(.horizontal, 9).frame(height: 31)
-                            .background(Ink.honeyBg, in: RoundedRectangle(cornerRadius: 8))
+                            .background(installFailed ? Ink.alertBg : Ink.honeyBg, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(installFailed ? Ink.alertLine : Color.clear))
                             .contentShape(RoundedRectangle(cornerRadius: 8))
                     }.buttonStyle(HandPlain()).handCursor().disabled(s.macUpdateInstalling)
+                        .help(s.macUpdateDetail.isEmpty ? (installFirst ? "Install Hive update" : "Restart Hive to apply update") : s.macUpdateDetail)
                 }
                 railNav("Knowledge", icon: "books.vertical", active: isViewRoute, meta: "") {
                     viewQuery = ""; expandedKey = nil; showFullKB = false; route = .view(activeViewId)

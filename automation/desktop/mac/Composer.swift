@@ -1079,15 +1079,15 @@ struct Composer: View {
         }
         editorRef.view?.clearLiveText()
         s.clearDraftNow(dk); s.selectedClarifyOption = nil; imeMarked = false; files.removeAll { batch.contains($0) }; pendingAttachments.removeAll(); pendingQuote = nil; pendingElement = nil
-        sentPulse = true
+        sentPulse = !queue
         Task {
-            let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk)
+            let ok = await s.send(sendText, files: uploadFiles, option: option, queue: queue, clarifyTaskId: activeDec?.id, followUpIds: fuIds, targetTaskId: targetTaskId, draftKeyOverride: dk, deduplicatedByUI: true)
             RecentSendDedup.finish(sendSig, ok: ok)
             if !ok {
                 sentPulse = false; if s.answeredClarifyKey == submittedKey { s.answeredClarifyKey = prevAnswered }
                 s.restoreFailedDraft(raw, forKey: dk); s.restoreFailedFiles(batch, forKey: dk)
                 if target == s.selectedChat && s.selectedClarifyOption == nil { s.selectedClarifyOption = option }
-            } else { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
+            } else if !queue { try? await Task.sleep(for: .seconds(2.2)); sentPulse = false }
         }
         return true
     }

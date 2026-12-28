@@ -2,6 +2,7 @@
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -37,7 +38,9 @@ create index if not exists log_who_id on log(who, id desc);
 create index if not exists log_at on log(at);
 create index if not exists log_who_at on log(who, at);
 create index if not exists log_owner on log(request_id, task_id, id) where who='owner';
+create index if not exists log_request_id on log(request_id, id);
 create index if not exists tasks_request on tasks(request_id, id);
+create index if not exists tasks_agent_id on tasks(agent_id, id);
 create index if not exists tasks_status on tasks(status);
 create index if not exists tasks_status_upd on tasks(status, updated desc, id desc);
 create index if not exists tasks_agent_status on tasks(agent_id, status);
@@ -109,6 +112,7 @@ pub struct Db {
     readers: Vec<Mutex<Connection>>,
     rr: AtomicU64,
     tokens_rev: AtomicU64,
+    slow_sql: Mutex<VecDeque<(i64, u64, String)>>,
 }
 
 fn to_sql(v: &Value) -> Sql {
@@ -170,6 +174,8 @@ impl Db {
             "alter table projects add column lead_task_id integer default 0",
             "alter table tasks add column outcome_at integer default 0",
             "create index if not exists tasks_agent_thread on tasks(agent_id, thread_root_id, id)",
+            "create index if not exists log_request_id on log(request_id, id)",
+            "create index if not exists tasks_agent_id on tasks(agent_id, id)",
         ] { c.execute_batch(sql).ok(); }
         // Idempotent backfill for stable outcome_at timestamps and stale mode='external' on native agents.
         c.execute_batch(
@@ -202,12 +208,11 @@ impl Db {
                 }
             }
         }
-        // Only planner-dispatched worker messages carried a request ID. Direct owner
-        // replies use request_id=0. Repair their historical attribution as well.
+        // Idempotent owner-attribution repair: restore owner prompts misattributed as `orchestrator`.
         c.execute_batch(
-            "update log set who='orchestrator' where who='owner' and agent_id>0 and task_id>0 and request_id>0",
+            "update log set who='owner' where who='orchestrator' and request_id>0 and id in (select l.id from log l left join requests r on r.id=l.request_id left join tasks t on t.id=l.task_id where l.who='orchestrator' and l.request_id>0 and coalesce(r.node,'') not like 'worker:%' and coalesce(r.node,'') not like 'monitor:%' and ((trim(coalesce(r.text,''))!='' and trim(l.text)=trim(r.text)) or (trim(coalesce(t.quote,''))!='' and trim(l.text)=trim(t.quote))))",
         )
-        .expect("repair message authors");
+        .expect("repair owner message authors");
         let needs_fts_mig = c.query_row("select sql from sqlite_master where type='table' and name='memory_fts'", [], |r| r.get::<_, String>(0)).ok().is_some_and(|s| !s.to_ascii_lowercase().contains("tier unindexed"));
         if needs_fts_mig {
             c.execute_batch("drop table if exists memory_fts; drop table if exists objects_fts; create virtual table memory_fts using fts5(tier unindexed, ref_id unindexed, key_or_host, body, tokenize='porter unicode61'); create virtual table objects_fts using fts5(kind unindexed, ref_id unindexed, scope, title, body, tokenize='porter unicode61');").ok();
@@ -222,7 +227,7 @@ impl Db {
                 }
             }
         }
-        let db = Db { write: Mutex::new(c), readers, rr: AtomicU64::new(0), tokens_rev: AtomicU64::new(0) };
+        let db = Db { write: Mutex::new(c), readers, rr: AtomicU64::new(0), tokens_rev: AtomicU64::new(0), slow_sql: Mutex::new(VecDeque::with_capacity(64)) };
         crate::memory::sync_fts(&db);
         if needs_fts_mig {
             for r in db.all("select id, kind, scope, title, data_json from objects where status not in ('deleted','archived')", &[]) {
@@ -290,6 +295,21 @@ impl Db {
         self.tokens_rev.load(Ordering::Acquire)
     }
 
+    fn record_slow_sql(&self, ms: u64, sql: String) {
+        if let Ok(mut q) = self.slow_sql.lock() { if q.len() >= 64 { q.pop_front(); } q.push_back((now(), ms, sql)); }
+    }
+
+    pub fn slow_sql_stats(&self) -> Value {
+        let (cutoff, mut count, mut max_ms, mut recent) = (now().saturating_sub(900_000), 0usize, 0u64, Vec::new());
+        if let Ok(q) = self.slow_sql.lock() {
+            for (at, ms, sql) in q.iter().rev().filter(|(at, _, _)| *at >= cutoff) {
+                count += 1; max_ms = max_ms.max(*ms);
+                if recent.len() < 12 { recent.push(json!({"at": at, "ms": ms, "sql": sql})); }
+            }
+        }
+        json!({"count_15m": count, "max_ms_15m": max_ms, "recent": recent})
+    }
+
     pub fn all(&self, sql: &str, args: &[Value]) -> Vec<Value> {
         let t0 = std::time::Instant::now();
         let is_read = sql.trim_start().len() >= 6 && sql.trim_start()[..6].eq_ignore_ascii_case("select");
@@ -323,9 +343,7 @@ impl Db {
             }
         };
         let ms = t0.elapsed().as_millis();
-        if ms >= 1500 {
-            eprintln!("slow sql ({ms}ms): {}", hive_protocol::short(sql.trim(), 160));
-        }
+        if ms >= 1500 { let s = hive_protocol::short(sql.trim(), 160); eprintln!("slow sql ({ms}ms): {s}"); self.record_slow_sql(ms as u64, s); }
         out
     }
 
@@ -350,9 +368,7 @@ impl Db {
             }
         };
         let ms = t0.elapsed().as_millis();
-        if ms >= 1500 {
-            eprintln!("slow write ({ms}ms): {}", hive_protocol::short(sql.trim(), 160));
-        }
+        if ms >= 1500 { let s = hive_protocol::short(sql.trim(), 160); eprintln!("slow write ({ms}ms): {s}"); self.record_slow_sql(ms as u64, format!("write: {s}")); }
         res
     }
 
@@ -370,12 +386,15 @@ impl Db {
         };
         let logs_del = {
             let c = self.write.lock().unwrap();
-            let _ = c.execute("update log set text=substr(text,1,4096)||'...[pruned]' where id in (select id from log where who='tool-item' and at<? and length(text)>16384 order by id asc limit 1000)", rusqlite::params![ts - 6 * 3_600_000]);
-            c.execute("delete from log where id in (select id from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input') and at<? order by id asc limit 5000)", rusqlite::params![ts - 14 * 86_400_000]).unwrap_or(0)
+            let _ = c.execute("update log set text=substr(text,1,4096)||'...[pruned]' where id in (select id from log where who in ('tool-item','command','session input','model input','orchestrator input','tool result','jit','context') and at<? and length(text)>16384 order by id asc limit 2000)", rusqlite::params![ts - 6 * 3_600_000]);
+            c.execute("delete from log where id in (select id from log where who in ('tool-item','orchestrator input','command','tool result','session input','model input','context','jit','influence') and at<? order by id asc limit 25000)", rusqlite::params![ts - 7 * 86_400_000]).unwrap_or(0)
         };
         {
             let c = self.write.lock().unwrap();
-            let _ = c.execute_batch("pragma wal_checkpoint(PASSIVE); pragma incremental_vacuum(200);");
+            if c.query_row("pragma wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).unwrap_or(1) != 0 { let _ = c.execute_batch("pragma wal_checkpoint(PASSIVE);"); }
+            let freelist: i64 = c.query_row("pragma freelist_count", [], |r| r.get(0)).unwrap_or(0);
+            let pages = if freelist > 10_000 { 8000 } else if freelist > 1_000 { 2000 } else { 200 };
+            let _ = c.execute_batch(&format!("pragma incremental_vacuum({pages});"));
         }
         (calls_del, logs_del)
     }

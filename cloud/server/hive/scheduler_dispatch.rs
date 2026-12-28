@@ -54,6 +54,20 @@ impl Hive {
         };
         if s(&task["assignee"]) == "owner" || !matches!(s(&task["status"]).as_str(), "open" | "working" | "queued" | "waiting_on")
             || (task["agent_id"].as_i64().is_some() && s(&task["status"]) == "working") { return; }
+        if !self.is_stub() {
+            let req_id = task["request_id"].as_i64().unwrap_or(0);
+            let is_vitals = req_id > 0 && self.db.get("select coalesce(node,'') as node from requests where id=?", args!(req_id)).is_some_and(|r| s(&r["node"]) == "vitals");
+            if !is_vitals {
+                if let crate::vitals::BackpressureDecision::Defer { reason, retry_ms } = self.backpressure_decision(false) {
+                    let (ts, prog) = (now(), format!("[backpressure] {}", short(&reason, 200)));
+                    let changed = s(&task["status"]) != "queued" || s(&task["progress"]) != prog;
+                    self.db.run("update tasks set status='queued', resume_at=?, progress=?, updated=? where id=?", args!(ts + retry_ms, prog.clone(), ts, task_id));
+                    if changed { self.log(task["agent_id"].as_i64().unwrap_or(0), task_id, 0, "hive", &prog); }
+                    self.bump();
+                    return;
+                }
+            }
+        }
         let selection = self.resolve_engine(&s(&task["provider"])).and_then(|eng| {
             let (model, effort) = self.resolve_worker_selection(&eng, &s(&task["model"]), &s(&task["effort"]))?;
             Ok((eng, model, effort))
@@ -204,11 +218,28 @@ impl Hive {
         else { self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and to_task=? order by id asc", args!(task_id)) }
     }
 
+    pub(crate) fn validate_follows_up_task_id(&self, agent: i64, req_id: i64, proj: &str, cand: i64) -> i64 {
+        if cand <= 0 { return 0; }
+        let Some(r) = self.db.get("select coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(project,'') as proj, status from tasks where id=?", args!(cand)) else { return 0; };
+        if s(&r["status"]) == "dropped" { return 0; }
+        let (raid, rrid, rproj) = (r["aid"].as_i64().unwrap_or(0), r["rid"].as_i64().unwrap_or(0), s(&r["proj"]));
+        let ok = (agent > 0 && raid == agent) || (req_id > 0 && rrid == req_id) || (!proj.trim().is_empty() && !rproj.trim().is_empty() && super::project_lead::canonical_project_slug(self, proj).eq_ignore_ascii_case(&super::project_lead::canonical_project_slug(self, &rproj)) && (agent == 0 || raid == 0 || raid == agent));
+        if ok { cand } else { 0 }
+    }
+
+    fn validate_fu_for_task(&self, agent: i64, task_id: i64, cand: i64) -> i64 {
+        if cand <= 0 { return 0; }
+        let eff = if task_id > 0 { task_id } else { self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(agent)).and_then(|r| r["tid"].as_i64()).unwrap_or(0) };
+        let (rid, proj) = if eff > 0 { self.db.get("select coalesce(request_id,0) as rid, coalesce(project,'') as proj from tasks where id=?", args!(eff)).map(|r| (r["rid"].as_i64().unwrap_or(0), s(&r["proj"]))).unwrap_or((0, String::new())) } else { (0, String::new()) };
+        self.validate_follows_up_task_id(agent, rid, &proj, cand)
+    }
+
     pub fn queue_owner_message(self: &Arc<Self>, task_id: i64, text: &str, follows_up_task_id: i64) -> Result<Value, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() { return Err("Give a message to queue.".into()); }
         let task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         let aid = task["agent_id"].as_i64().unwrap_or(0);
+        let follows_up_task_id = self.validate_follows_up_task_id(aid, task["request_id"].as_i64().unwrap_or(0), &s(&task["project"]), follows_up_task_id);
         let a = (aid > 0).then(|| self.db.get("select * from agents where id=?", args!(aid))).flatten();
         let active_worker = a.as_ref().is_some_and(|ag| {
             let role = s(&ag["role"]);
@@ -260,27 +291,14 @@ impl Hive {
         true
     }
 
-    pub(crate) fn has_unseen_owner_steer(&self, agent: i64, task_id: i64) -> bool {
-        if agent <= 0 && task_id <= 0 {
-            return false;
-        }
-        if agent > 0 && task_id > 0 {
-            self.db.get(
-                "select 1 from messages where kind='owner_steer' and seen=0 and (to_agent=? or to_task=?) limit 1",
-                args!(agent, task_id),
-            ).is_some()
-        } else if agent > 0 {
-            self.db.get(
-                "select 1 from messages where kind='owner_steer' and seen=0 and to_agent=? limit 1",
-                args!(agent),
-            ).is_some()
-        } else {
-            self.db.get(
-                "select 1 from messages where kind='owner_steer' and seen=0 and to_task=? limit 1",
-                args!(task_id),
-            ).is_some()
-        }
+    fn has_unseen_msg_kind(&self, kind: &str, agent: i64, task_id: i64) -> bool {
+        if agent > 0 && task_id > 0 { self.db.get("select 1 from messages where kind=? and seen=0 and (to_agent=? or to_task=?) limit 1", args!(kind, agent, task_id)).is_some() }
+        else if agent > 0 { self.db.get("select 1 from messages where kind=? and seen=0 and to_agent=? limit 1", args!(kind, agent)).is_some() }
+        else if task_id > 0 { self.db.get("select 1 from messages where kind=? and seen=0 and to_task=? limit 1", args!(kind, task_id)).is_some() }
+        else { false }
     }
+    pub(crate) fn has_unseen_owner_steer(&self, agent: i64, task_id: i64) -> bool { self.has_unseen_msg_kind("owner_steer", agent, task_id) }
+    pub(crate) fn has_unseen_queued_owner(&self, agent: i64, task_id: i64) -> bool { self.has_unseen_msg_kind("queued_owner", agent, task_id) }
 
     /// Collects all unseen `owner_steer` messages for `(agent, task_id)` and marks ONLY those exact
     /// delivered IDs `seen=1` atomically on injection into a live Hive MCP tool response.
@@ -326,7 +344,8 @@ impl Hive {
             return None;
         }
         if last_fu > 0 && agent > 0 {
-            self.with_evidence_mut(agent, |ev| ev.pending_follows_up = last_fu);
+            let valid_fu = self.validate_fu_for_task(agent, task_id, last_fu);
+            if valid_fu > 0 { self.with_evidence_mut(agent, |ev| ev.pending_follows_up = valid_fu); }
         }
         self.bump();
         Some(format!(
@@ -388,10 +407,11 @@ impl Hive {
         self.last.lock().unwrap().remove(&agent);
         self.nudges.lock().unwrap().remove(&agent);
         self.rechecked.lock().unwrap().remove(&agent);
+        let valid_fu = self.validate_fu_for_task(agent, if task_id > 0 { task_id } else { root_tid }, last_fu);
         self.with_evidence_mut(agent, |ev| {
             ev.gate_rejections = 0;
             ev.last_gate_tag.clear();
-            if last_fu > 0 { ev.pending_follows_up = last_fu; }
+            if valid_fu > 0 { ev.pending_follows_up = valid_fu; }
         });
         self.db.run("update agents set status='working', updated=? where id=?", args!(ts, agent));
         self.log(agent, task_id, 0, "hive", "Interrupted Lead turn to deliver urgent owner message immediately (child subagents untouched).");
@@ -651,15 +671,31 @@ impl Hive {
     fn message_task_internal(self: &Arc<Self>, mut task_id: i64, request: i64, text: &str, from: &str, follows_up_task_id: i64, opts: DispatchOpts<'_>) -> Result<DispatchOutcome, String> {
         let mut task = self.db.get("select * from tasks where id=?", args!(task_id)).ok_or(format!("there's no task #{task_id}"))?;
         if s(&task["status"]) == "dropped" && from != "owner" { return Ok(DispatchOutcome::Delivered); }
+        let (mut req_id, mut agent_opt, mut redirected_from) = (task["request_id"].as_i64().unwrap_or(request), task["agent_id"].as_i64(), None);
+        if from == "owner" && s(&task["status"]) == "dropped" && req_id > 0 {
+            let pid = self.db.get("select cast(coalesce(json_extract(context,'$.parent_task_id'),0) as integer) as pid from requests where id=?", args!(req_id)).and_then(|r| r["pid"].as_i64()).unwrap_or(0);
+            if pid > 0 && pid != task_id {
+                if let Some(pt) = self.db.get("select * from tasks where id=? and status!='dropped'", args!(pid)) {
+                    redirected_from = Some(task_id); task_id = pid; task = pt;
+                    req_id = task["request_id"].as_i64().unwrap_or(request); agent_opt = task["agent_id"].as_i64();
+                }
+            }
+        }
         // Deduplication applies ONLY to raw duplicate client HTTP posts — NEVER to `send_queued_message_now` or `drain_queued_messages`.
         if !opts.skip_dedup && from == "owner" && self.is_dup_owner_msg(task_id, text, "msg") { return Ok(DispatchOutcome::Deduped); }
-        let (req_id, mut agent_opt) = (task["request_id"].as_i64().unwrap_or(request), task["agent_id"].as_i64());
+        if let Some(old_tid) = redirected_from { self.log(agent_opt.unwrap_or(0), task_id, req_id, "hive", &format!("Routed owner message from dropped subagent #{old_tid} to parent Lead task #{task_id}.")); }
+        let proj = s(&task["project"]);
+        let follows_up_task_id = self.validate_follows_up_task_id(agent_opt.unwrap_or(0), req_id, &proj, follows_up_task_id);
         if from == "owner" {
-            let explicit = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text) };
+            self.reset_spin_breaker(task_id);
+            let explicit = if follows_up_task_id > 0 { follows_up_task_id } else if text.starts_with("Clarification selected:") { 0 } else { self.validate_follows_up_task_id(agent_opt.unwrap_or(0), req_id, &proj, self.resolve_followup_task_id(req_id, agent_opt.unwrap_or(0), text)) };
             if explicit > 0 {
                 if let Some(aid) = agent_opt { self.with_evidence_mut(aid, |ev| ev.pending_follows_up = explicit); }
-                if explicit != task_id { if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit; task = ft; if fa.is_some() { agent_opt = fa; } } } }
+                if explicit != task_id { if let Some(ft) = self.db.get("select * from tasks where id=?", args!(explicit)) { let fa = ft["agent_id"].as_i64(); if fa == agent_opt || fa.is_none() || (req_id > 0 && ft["request_id"].as_i64() == Some(req_id)) { task_id = explicit; task = ft; if fa.is_some() { agent_opt = fa; } self.reset_spin_breaker(task_id); } } }
             }
+        } else if let Err(reason) = self.check_spin_breaker(task_id) {
+            self.trip_spin_breaker(agent_opt.unwrap_or(0), task_id, &reason);
+            return Ok(DispatchOutcome::Deferred);
         }
         let dep_dropped = self.task_deps(&task).into_iter().any(|dep| self.db.get("select status from tasks where id=?", args!(dep)).is_some_and(|r| s(&r["status"]) == "dropped"));
         if dep_dropped && from == "owner" && text.starts_with("Clarification selected: Drop this task") {
@@ -813,6 +849,10 @@ impl Hive {
             let busy = self.running.lock().unwrap().contains_key(&agent) || s(&a["status"]) == "working";
             if busy && !is_done_item {
                 self.db.run("update tasks set status='queued', updated=? where id=?", args!(ts, task_id));
+                if opts.existing_msg_ids.is_empty() {
+                    let (kind, fu, body) = if from == "owner" { ("owner_steer", follows_up_task_id, text.trim().to_string()) } else { ("queued_event", 0, format!("[{from}] {}", text.trim())) };
+                    self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,?,1,?,0)", args!(ts, fu, agent, task_id, kind, body));
+                }
                 self.bump();
                 return Ok(DispatchOutcome::Deferred);
             }

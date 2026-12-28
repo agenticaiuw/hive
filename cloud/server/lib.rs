@@ -5,6 +5,7 @@ pub mod db;
 pub mod edge;
 pub mod hive;
 pub mod mdm;
+pub mod vitals;
 mod vm;
 pub use api::random;
 pub use hive::tools_schema as tools;

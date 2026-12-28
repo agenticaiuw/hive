@@ -9,8 +9,21 @@ export { createWebDraftStore } from './composer-inline.js';
 
 export function createCalmRailV5Controller(deps) {
   let market = null, root = null, filePicker = null, activeAttachTarget = 'session', markedVisitTaskId = 0, lastShellKey = '', lastOverlayKey = '', lastTaskLimitKey = '', pendingLogsBottomKey = '', logsPinnedBottom = true, lastRenderedShellHtml = '', patchCache = new Map(), unreadNav = createUnreadReviewSession();
-  const sessionLogs = new Map(), sessionHasOlder = new Map(), sessionLoadingOlder = new Set(), sessionSubs = new Map(), sessionLoading = new Set(), subTranscripts = new Map();
+  const sessionLogs = new Map(), sessionHasOlder = new Map(), sessionLoadingOlder = new Set(), sessionSubs = new Map(), sessionLoading = new Set(), sessionPendingRefresh = new Set(), sessionLogsHtmlCache = new Map(), subTranscripts = new Map();
   let orchestratorLogs = [], orchestratorLoading = false;
+  const makeClientMsgId = () => (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `w-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  const cachedLogsHtml = (cacheKey, rows, rep = null) => {
+    if (!deps.renderSessionLogs) return '';
+    const arr = Array.isArray(rows) ? rows : [], last = arr.at(-1);
+    let dlv = '';
+    for (const r of arr) if (r && String(r.who || '').startsWith('owner') && r.delivery) dlv += `${r.id}:${r.delivery},`;
+    const sig = `${rep?.id || 0}|${rep?.status || ''}|${rep?.project || ''}|${rep?.agent_role || ''}|${rep?.agent_name || ''}|${rep?.mode || ''}|${arr.length}|${arr[0]?.id || 0}|${last?.id || 0}|${String(last?.text || '').length}|${dlv}`;
+    const hit = sessionLogsHtmlCache.get(cacheKey);
+    if (hit && hit.sig === sig) return hit.html;
+    const html = rep ? deps.renderSessionLogs(arr, rep) : deps.renderSessionLogs(arr);
+    sessionLogsHtmlCache.set(cacheKey, { sig, html });
+    return html;
+  };
   const sessDrafts = new Map(), sessFiles = new Map(), sessFollowUps = new Map(), sessQuotes = new Map(), sessElements = new Map(), filterMem = new Map(), savedCaretByKey = new Map();
   const selectedClarifyOpt = new Map(), expandedThreads = new Set(), collapsedThreads = new Set();
   const invalidateComposerCache = () => { for (const k of ['ov-comp', 'ov-slot', 'bg-dock', 'bg-main-canvas', 'bg-main']) patchCache.delete(k); lastRenderedShellHtml = ''; };
@@ -131,26 +144,28 @@ export function createCalmRailV5Controller(deps) {
   const getMergedSubs = a => !a ? [] : (isNamedProject(a.projectSlug) ? deriveProjectLead(a.projectSlug, deps.getState?.() || {}, sessionSubs.get(a.key) || []).secondarySubagents : sortSessionSubagents(sessionSubs.get(a.key) || []));
   const matchSub = matchSubagentRef;
 
-  const loadSessionData = (key, repId, force = false) => {
+  const loadSessionData = (key, repId, force = false, queueIfBusy = force) => {
     const id = Number(repId) || Number(findAgent(key)?.rep?.id || 0);
-    if (!id || !key || sessionLoading.has(key)) return;
+    if (!id || !key) return;
+    if (sessionLoading.has(key)) { if (queueIfBusy) sessionPendingRefresh.add(key); return; }
     const prevRows = sessionLogs.get(key) || [];
     if (!force && prevRows.length > 0 && sessionSubs.has(key)) return;
     const after = prevRows.length ? (Number(prevRows.at(-1)?.id) || 0) : 0;
     sessionLoading.add(key);
     deps.api(`/api/tasks/${id}?session=1&after=${after}`).then(r => {
+      let changed = false;
       if (Array.isArray(r?.log)) {
-        const cur = sessionLogs.get(key) || [], seen = new Set(cur.map(x => x.id));
-        const merged = after > 0 ? [...cur, ...r.log.filter(x => !seen.has(x.id))] : r.log;
-        if (r?.delivery_state) reconcileLogDelivery(merged, r.delivery_state);
-        sessionLogs.set(key, merged);
-      } else if (!sessionLogs.has(key)) sessionLogs.set(key, []);
-      else if (r?.delivery_state) reconcileLogDelivery(sessionLogs.get(key), r.delivery_state);
-      if (after === 0) sessionHasOlder.set(key, Boolean(r?.has_older));
-      if (Array.isArray(r?.subagents)) sessionSubs.set(key, sortSessionSubagents(r.subagents));
-      else if (!sessionSubs.has(key)) sessionSubs.set(key, []);
-      render(false);
-    }).catch(() => {}).finally(() => { sessionLoading.delete(key); });
+        const cur = sessionLogs.get(key) || [], seen = after > 0 ? new Set(cur.map(x => x.id)) : null;
+        const fresh = seen ? r.log.filter(x => !seen.has(x.id)) : r.log;
+        if (!seen || fresh.length) { const merged = seen ? [...cur, ...fresh] : fresh; if (r?.delivery_state) reconcileLogDelivery(merged, r.delivery_state); sessionLogs.set(key, merged); changed = true; }
+        else if (r?.delivery_state && reconcileLogDelivery(cur, r.delivery_state)) changed = true;
+      } else if (!sessionLogs.has(key)) { sessionLogs.set(key, []); changed = true; }
+      else if (r?.delivery_state && reconcileLogDelivery(sessionLogs.get(key), r.delivery_state)) changed = true;
+      if (after === 0) { const nextOlder = Boolean(r?.has_older); if (sessionHasOlder.get(key) !== nextOlder) changed = true; sessionHasOlder.set(key, nextOlder); }
+      if (Array.isArray(r?.subagents)) { const nextSubs = sortSessionSubagents(r.subagents); if (JSON.stringify(sessionSubs.get(key) || null) !== JSON.stringify(nextSubs)) changed = true; sessionSubs.set(key, nextSubs); }
+      else if (!sessionSubs.has(key)) { sessionSubs.set(key, []); changed = true; }
+      if (changed) render(false);
+    }).catch(() => {}).finally(() => { sessionLoading.delete(key); if (sessionPendingRefresh.delete(key)) loadSessionData(key, id, true); });
   };
 
   const loadOlderSessionLogs = (key, repId) => {
@@ -251,8 +266,8 @@ export function createCalmRailV5Controller(deps) {
   const loadOrchestratorLogs = () => {
     if (orchestratorLoading) return;
     orchestratorLoading = true;
-    deps.api('/api/chat?id=0').then(r => {
-      orchestratorLogs = Array.isArray(r?.log) ? r.log : [];
+    deps.api('/api/orchestrator?page=recent&tail=80').then(r => {
+      orchestratorLogs = Array.isArray(r) ? r : (Array.isArray(r?.log) ? r.log : []);
       render(true);
     }).catch(() => {}).finally(() => { orchestratorLoading = false; });
   };
@@ -814,7 +829,7 @@ export function createCalmRailV5Controller(deps) {
           try {
             const attText = batch.length ? await uploadSessionFiles(batch, deps.api) : '';
             const body = [val, attText].filter(Boolean).join('\n\n');
-            const s = await deps.api('/api/sessions', { prompt: body, node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' });
+            const s = await deps.api('/api/sessions', { prompt: body, client_msg_id: makeClientMsgId(), node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' }, 'POST', { idempotent: true });
             revokeComposerPreviews(batch);
             await deps.tick?.();
             if (s?.id) {
@@ -833,7 +848,7 @@ export function createCalmRailV5Controller(deps) {
           try {
             const attText = batch.length ? await uploadSessionFiles(batch, deps.api) : '';
             const body = [val, attText].filter(Boolean).join('\n\n');
-            const s = await deps.api('/api/sessions', { prompt: body, ...(projSlug ? { project: projSlug } : {}), node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' });
+            const s = await deps.api('/api/sessions', { prompt: body, client_msg_id: makeClientMsgId(), ...(projSlug ? { project: projSlug } : {}), node: typeof navigator !== 'undefined' && /iPhone|iPad|Android/i.test(navigator.userAgent || '') ? 'mobile' : 'dashboard' }, 'POST', { idempotent: true });
             revokeComposerPreviews(batch);
             await deps.tick?.();
             if (isNamedProject(projSlug)) return openProject(projSlug);
@@ -873,7 +888,7 @@ export function createCalmRailV5Controller(deps) {
             const wg = deps.markWaitingCleared?.({ taskIds: [curTid] });
             render(true);
             try {
-              await deps.api(`/api/tasks/${curTid}/clarify`, { option_index: pickedOptIdx, choice: pickedOpt.label, detail: pickedOpt.detail || '', ...(val ? { note: val } : {}) }, 'POST', { idempotent: true });
+              await deps.api(`/api/tasks/${curTid}/clarify`, { option_index: pickedOptIdx, choice: pickedOpt.label, detail: pickedOpt.detail || '', client_msg_id: makeClientMsgId(), ...(val ? { note: val } : {}) }, 'POST', { idempotent: true });
               revokeComposerPreviews(batch);
               await deps.tick?.();
               loadSessionData(a.key, a.rep.id, true);
@@ -905,8 +920,8 @@ export function createCalmRailV5Controller(deps) {
             const clearIds = [targetId, ...effFus.map(x => Number(x.id)).filter(n => n > 0)];
             const wg = deps.markWaitingCleared?.({ taskIds: clearIds });
             if (wg) render(true);
-            const payload = { text: body, ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
-            try { await deps.api(`/api/tasks/${targetId}/message`, payload); } catch (sendErr) { deps.rollbackWaitingCleared?.(wg); throw sendErr; }
+            const payload = { text: body, client_msg_id: makeClientMsgId(), ...(effFus[0]?.id ? { follows_up_task_id: effFus[0].id } : {}) };
+            try { await deps.api(`/api/tasks/${targetId}/message`, payload, 'POST', { idempotent: true }); } catch (sendErr) { deps.rollbackWaitingCleared?.(wg); throw sendErr; }
             revokeComposerPreviews(batch);
             if (isLogsView()) { logsPinnedBottom = true; pendingLogsBottomKey = lastShellKey || `agent:${a.key}:${ui.projectSlug}:${ui.agentTab}`; }
             await deps.tick?.();
@@ -921,7 +936,7 @@ export function createCalmRailV5Controller(deps) {
           const subTid = Number(e.target.dataset.v5SubTaskId || 0);
           if (!subTid || !val) return;
           inp.value = '';
-          await deps.api(`/api/tasks/${subTid}/message`, { text: val });
+          await deps.api(`/api/tasks/${subTid}/message`, { text: val, client_msg_id: makeClientMsgId() }, 'POST', { idempotent: true });
           await deps.tick?.();
           const a = findAgent();
           if (a) {
@@ -935,7 +950,7 @@ export function createCalmRailV5Controller(deps) {
           inp.value = '';
           const wg = deps.markWaitingCleared?.({ taskIds: [tid] });
           render(true);
-          try { await deps.api(`/api/tasks/${tid}/clarify`, { choice: val, answer: val, note: val }); } catch (err) { deps.rollbackWaitingCleared?.(wg); throw err; }
+          try { await deps.api(`/api/tasks/${tid}/clarify`, { choice: val, answer: val, note: val, client_msg_id: makeClientMsgId() }, 'POST', { idempotent: true }); } catch (err) { deps.rollbackWaitingCleared?.(wg); throw err; }
           await deps.tick?.();
         }
         else if (fid === 'v5-add-obj-form') { if (!val) return; inp.value = ''; ui.addingObj = false; const v = deriveViews(deps.getState()).find(x => x.id === ui.viewId); await deps.api('/api/objects', { kind: v?.kinds?.[0] || 'note', title: val, data: { text: val } }); await deps.tick?.(); }
@@ -994,7 +1009,7 @@ export function createCalmRailV5Controller(deps) {
       const aps = (st.approvals || []).filter(ap => tIds.has(+ap.task_id) || aIds.has(+ap.agent_id));
       approvalBannerHtml = aps.length ? deps.renderApprovals(aps) : '';
       if (ui.agentTab === 'logs') {
-        agentLogsHtml = deps.renderSessionLogs ? deps.renderSessionLogs(sessionLogs.get(activeA.key) || [], activeA.rep) : '';
+        agentLogsHtml = cachedLogsHtml(activeA.key, sessionLogs.get(activeA.key) || [], activeA.rep);
         hasOlderLogs = Boolean(sessionHasOlder.get(activeA.key));
         loadingOlderLogs = sessionLoadingOlder.has(activeA.key);
       }
@@ -1029,7 +1044,7 @@ export function createCalmRailV5Controller(deps) {
         overlayOutcomeHtml = '';
       }
     }
-    const orchestratorLogsHtml = ui.route === 'alwayson_agent' && ui.alwaysOnId === 'orchestrator' ? (deps.renderSessionLogs?.(orchestratorLogs) || '') : '';
+    const orchestratorLogsHtml = ui.route === 'alwayson_agent' && ui.alwaysOnId === 'orchestrator' ? cachedLogsHtml('__orch__', orchestratorLogs) : '';
     const limitKey = `${ui.route}|${ui.projectSlug}|${ui.agentKey}|${ui.agentTaskFilter || 'done'}|${ui.projFilter || 'done'}`;
     if (limitKey !== lastTaskLimitKey) { lastTaskLimitKey = limitKey; ui.taskLimit = 60; }
     let taskChoicesChip = null;
@@ -1266,7 +1281,7 @@ export function createCalmRailV5Controller(deps) {
         const a = findAgent();
         if (a) {
           if (!ui.agentKey) { ui.agentKey = a.key; ui.agentRepId = a.rep.id; }
-          loadSessionData(a.key, a.rep.id, true);
+          loadSessionData(a.key, a.rep.id, true, false);
           if (rightPanel.isOpen() && rightPanel.getTab() === 'subagents' && ui.openSubId) {
             const curS = getMergedSubs(a).find(s => matchSub(s, ui.openSubId));
             if (curS && isSubWorking(curS)) loadSubTranscript(a.key, a.rep.id, ui.openSubId, curS);
@@ -1292,6 +1307,8 @@ export function createCalmRailV5Controller(deps) {
         const a = findAgent();
         if (a) { loadSessionData(a.key, a.rep.id, true); if (ui.openSubId) loadSubTranscript(a.key, a.rep.id, ui.openSubId, getMergedSubs(a).find(s => matchSub(s, ui.openSubId))); }
         else if (ui.agentRepId) loadSessionData(`t:${ui.agentRepId}`, ui.agentRepId, true);
+      } else if (ui.route === 'alwayson_agent' && ui.alwaysOnId === 'orchestrator') {
+        loadOrchestratorLogs();
       }
       render(true);
     },

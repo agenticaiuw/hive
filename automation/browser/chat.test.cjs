@@ -510,6 +510,23 @@ test('idle activity skips tool parsing while refreshing subagents, speaker label
   assert.equal(prompt.value, 'unsent draft');
 });
 
+test('R620: internal orchestrator rows stay hidden from user-facing Logs and hive notices are labeled Hive, never Orchestrator', async () => {
+  const { chat, stats, poll } = await activityView(42);
+  chat.byId.set(42, { id: 42, status: 'working', mode: 'worker', agent_role: 'worker' });
+  await poll({
+    log: [
+      { id: 1, task_id: 42, who: 'owner', text: 'Run checks' },
+      { id: 2, task_id: 42, who: 'orchestrator', text: 'Internal orchestrator routing memo' },
+      { id: 3, task_id: 42, who: 'hive', text: 'Transferred session to Cloud' },
+      { id: 4, task_id: 42, who: 'agent', text: 'Checks passed' },
+    ],
+  });
+  assert.ok(stats.html.includes('Run checks') && stats.html.includes('Transferred session to Cloud') && stats.html.includes('Checks passed'));
+  assert.ok(!stats.html.includes('Internal orchestrator routing memo'), 'who: orchestrator rows must be hidden from Logs');
+  assert.ok(stats.html.includes('<div class="who">Hive</div>'), 'who: hive rows must be labeled Hive');
+  assert.ok(!stats.html.includes('Orchestrator'), 'Logs must never stamp Orchestrator onto hive notices');
+});
+
 test('earlier activity preserves scroll position and updates history availability on empty pages', async () => {
   const { stats, scroll, poll, earlier } = await activityView();
   await poll({ log: [{ id: 2, who: 'owner', text: 'Second message' }], has_older: true });

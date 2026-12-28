@@ -404,6 +404,8 @@ test('#3670 Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, 
     { id: 8, who: 'agent', text: '<!doctype html><html><body>raw</body></html>' },
     { id: 9, who: 'agent', text: '<!-- hidden comment only -->' },
     { id: 10, who: 'agent', text: 'All tests passed!\n```json\n{"done":true}\n```' },
+    { id: 11, who: 'orchestrator', text: 'Internal orchestrator control message' },
+    { id: 12, who: 'hive', text: 'Hive runtime status notice' },
   ];
   const folded = foldLogBlocks(rows, { steps: STEPS, repTaskId: 77 });
   assert.deepEqual(folded.map(b => b.steps ? ['steps', b.steps.map(s => s.label)] : [b.who, b.text]), [
@@ -411,6 +413,7 @@ test('#3670 Logs view strips trailing/standalone end_turn JSON, raw JSON blobs, 
     ['agent', 'Running checks now.'],
     ['steps', ['$ npm test']],
     ['agent', 'All tests passed!'],
+    ['hive', 'Hive runtime status notice'],
   ]);
   const indexSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
   assert.ok(indexSrc.includes('message(b, null, Boolean(repTask?.id))'), 'V5 session Logs must pass inSession=true so legacy !chat task-tag buttons never render');
@@ -961,4 +964,64 @@ test('Wave-3A (#4187, #4185, #4186, #4273/#4274, #4162, #4318): Unified Done, si
   assert.ok(hDurWork.includes('4m / ~22m'), '#4371 In progress row must show elapsed / ~est');
   assert.ok(hDurDone.includes('Took 6m'), '#4371 Done row must show actual duration');
   assert.ok(hDurDetail.includes('id="v5-task-canvas"') && hDurDetail.includes('4m / ~22m'), '#4371 Task Detail header must show quiet duration summary');
+});
+
+test('R620/Logs/Composer: /api/orchestrator bare array, Logs cache, client_msg_id, and in-flight refresh queue', async () => {
+  const now = 1_767_200_000_000, urls = [], posts = [], listeners = new Map();
+  let htmlNow = '', logRenders = 0, deliveryState = { queued_from_at: now - 1000, delivered_through_id: 0 }, chatFetches = 0, releaseInFlight = null;
+  const st = {
+    now, approvals: [], apps: [], objects: [], nodes: [],
+    always_on_agents: [{ id: 'orchestrator', name: 'Orchestrator', status: 'watching' }],
+    projects: [{ slug: 'hive', name: 'Hive', has_folder: true, lead_agent_id: 10, lead_task_id: 701 }],
+    tasks: [{ id: 701, agent_id: 10, project: 'hive', title: 'Logs perf', status: 'working', mode: 'direct', updated: now - 100 }],
+  };
+  const fakeRoot = {
+    id: 'v5-root', hidden: false, get innerHTML() { return htmlNow; }, set innerHTML(v) { htmlNow = v; },
+    contains: () => false, querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(t, fn) { (listeners.get(t) || listeners.set(t, []).get(t)).push(fn); },
+  };
+  const origDoc = globalThis.document, origHist = globalThis.history, origLoc = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? fakeRoot : null), addEventListener() {}, querySelector: () => null };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '#alwayson/orchestrator' };
+  try {
+    const byId = new Map(st.tasks.map(t => [t.id, t]));
+    const ctl = createCalmRailV5Controller({
+      api: async (url, body, method) => {
+        urls.push(url);
+        if (method === 'POST') { posts.push({ url, body }); return { ok: true }; }
+        if (url === '/api/orchestrator?page=recent&tail=80') return [{ id: 1, who: 'hive', text: 'Watcher ready' }];
+        if (url.startsWith('/api/tasks/701?session=1&after=')) {
+          chatFetches += 1;
+          if (chatFetches === 4) await new Promise(r => { releaseInFlight = r; });
+          const after = Number(url.split('after=')[1] || 0);
+          const log = after === 0 ? [{ id: 10, who: 'owner', text: 'Hi', at: now, delivery: 'queued' }] : (chatFetches >= 5 ? [{ id: 11, who: 'owner', text: 'Follow-up', at: now + 1 }] : []);
+          return { log, delivery_state: deliveryState, subagents: [], has_older: false };
+        }
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => byId, getState: () => st,
+      renderSessionLogs: rows => { logRenders += 1; return rows.map(r => `<p>${r.text}:${r.delivery || ''}</p>`).join(''); },
+      renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.onHash(); await new Promise(r => setTimeout(r, 15));
+    assert.ok(urls.includes('/api/orchestrator?page=recent&tail=80') && !urls.some(u => u.includes('/api/chat?id=0')) && htmlNow.includes('Watcher ready'));
+    globalThis.location.hash = '#project/hive?tab=logs';
+    ctl.onHash(); await new Promise(r => setTimeout(r, 15));
+    const afterFirst = logRenders;
+    ctl.sync(); await new Promise(r => setTimeout(r, 15));
+    ctl.render(true);
+    assert.equal(logRenders, afterFirst, 'Unchanged Logs poll must skip renderSessionLogs');
+    deliveryState = { queued_from_at: 0, delivered_through_id: 10 };
+    ctl.sync(); await new Promise(r => setTimeout(r, 15));
+    assert.ok(logRenders > afterFirst, 'Delivery-state change must invalidate Logs HTML cache');
+    const mkForm = (id, txt) => { const ed = { isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null), setAttribute() {}, innerHTML: txt, childNodes: [{ nodeType: 3, nodeValue: txt }], querySelectorAll: () => [] }; return { id, querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) }; };
+    for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('v5-home-composer', 'New session') });
+    ctl.sync(); await new Promise(r => setTimeout(r, 10));
+    assert.equal(chatFetches, 4);
+    for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('v5-session-composer', 'Follow-up') });
+    assert.ok(posts[0]?.body?.client_msg_id && posts[1]?.body?.client_msg_id && posts[0].body.client_msg_id !== posts[1].body.client_msg_id);
+    releaseInFlight(); await new Promise(r => setTimeout(r, 20));
+    assert.equal(chatFetches, 5, 'Queued follow-up refresh must run in .finally after in-flight poll');
+    assert.ok(htmlNow.includes('Follow-up'));
+  } finally { globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc; }
 });

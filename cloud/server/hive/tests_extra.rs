@@ -797,7 +797,7 @@ fn approval_single_surface_clears_waiting_and_prevents_race_reprompt() {
     // Checklist subtask waiting on approval was cleared immediately AND queued_owner saved the wakeup.
     let ck_after = hive.db.get("select status, why, need from tasks where id=?", args!(ck_tid)).unwrap();
     assert_eq!((s(&ck_after["status"]).as_str(), ck_after["why"].is_null(), ck_after["need"].is_null()), ("working", true, true));
-    assert!(hive.db.get("select 1 from messages where kind='queued_owner' and seen=0 and to_agent=?", args!(aid)).is_some(), "mid-turn approval must queue wakeup instead of dropping");
+    assert!(hive.db.get("select 1 from messages where kind in ('owner_steer','queued_owner') and seen=0 and to_agent=?", args!(aid)).is_some(), "mid-turn approval must queue wakeup instead of dropping");
     // Late end_tasks(done=false) or ask_owner in the same turn is rejected with ALREADY APPROVED directive.
     let late_err = hive.tool_inner("end_tasks", &json!({"task":ck_tid,"done":false,"why":"Wait","need":"Approve","options":[{"label":"Delete"}]}), aid, root_tid).unwrap_err();
     assert!(late_err.contains("ALREADY APPROVED"), "expected ALREADY APPROVED directive, got: {late_err}");

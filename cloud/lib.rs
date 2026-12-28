@@ -332,10 +332,14 @@ pub fn stable_id(kind: &str) -> String {
 
 static UPDATING: AtomicBool = AtomicBool::new(false);
 
-pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> ! {
+fn build_hello_payload(c: &Conf, node: &Node, vitals: Option<fn() -> Value>) -> Value {
+    let mut hello = json!({"id":c.id,"kind":node.kind,"name":node.name,"version":DEVICES,"notes":node.notes,"tools":node.tools});
+    if let Some(v) = vitals.map(|f| f()).filter(|v| !v.is_null()) { hello["vitals"] = v; }
+    hello
+}
+pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> ! { run_with_vitals(c, node, None, handle) }
+pub fn run_with_vitals(c: Conf, node: Node, vitals: Option<fn() -> Value>, handle: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static) -> ! {
     let (c, handle) = (Arc::new(c), Arc::new(handle));
-    let hello =
-        json!({"id":c.id,"kind":node.kind,"name":node.name,"version":DEVICES,"notes":node.notes,"tools":node.tools});
     let (mut last_hello, mut tried, mut last_rel, mut err_streak) = (
         Instant::now() - Duration::from_secs(3600),
         (String::new(), Instant::now()),
@@ -344,6 +348,7 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
     );
     loop {
         if last_hello.elapsed() > Duration::from_secs(60) {
+            let hello = build_hello_payload(&c, &node, vitals);
             match call(&c, "POST", "/api/node/hello", Some(&hello), 20) {
                 Ok((200, v)) => {
                     last_hello = Instant::now();
@@ -776,6 +781,17 @@ mod update_tests {
         assert_eq!(staged, pending.join("Hive.app"));
         assert_eq!(std::fs::read_to_string(staged.join("marker")).unwrap(), "notarized-v2");
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn hello_payload_rebuilds_live_vitals_when_configured() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn probe() -> Value { json!({"seq": SEQ.fetch_add(1, SeqCst) + 1, "disk_free_gb": 42.5}) }
+        fn null_probe() -> Value { Value::Null }
+        let (c, n) = (Conf { server: "http://127.0.0.1:8790".into(), token: "tok".into(), id: "mac-1".into() }, Node { kind: "mac", name: "Mac".into(), notes: "notes".into(), tools: vec![], package: "hive" });
+        assert!(build_hello_payload(&c, &n, None).get("vitals").is_none() && build_hello_payload(&c, &n, Some(null_probe)).get("vitals").is_none());
+        let (h1, h2) = (build_hello_payload(&c, &n, Some(probe)), build_hello_payload(&c, &n, Some(probe)));
+        assert_eq!((h1["vitals"]["seq"].as_u64(), h2["vitals"]["seq"].as_u64(), h2["vitals"]["disk_free_gb"].as_f64()), (Some(1), Some(2), Some(42.5)));
     }
 }
 

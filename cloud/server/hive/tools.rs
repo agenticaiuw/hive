@@ -673,12 +673,13 @@ impl Hive {
                 return Ok(json!(format!("Paused and presented options to the owner on task #{target_tid}. Stop now and wait for their choice.")));
             }
             "inspect" => {
-                if !actor.is_control_plane() {
+                let kind = s(&a["kind"]);
+                if !actor.is_control_plane() && kind != "vitals" {
                     return Err(
-                        "Only the orchestrator agent can call inspect; workers use history or request_help.".into()
+                        "Only the orchestrator agent can call inspect (workers may call inspect(kind=\"vitals\"), history, or request_help).".into()
                     );
                 }
-                return ops::inspect(self, &s(&a["kind"]), a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
+                return ops::inspect(self, &kind, a["id"].as_i64().unwrap_or(0), &s(&a["name"]))
                     .map(|v| json!(self.annotate_inspect_coordinator(v).to_string()));
             }
             "browser_devices" => {
@@ -714,7 +715,8 @@ impl Hive {
                         }
                     }
                 }
-                let queue_for_balance = active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS && a["depends_on"].is_null();
+                let bp_defer = matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. });
+                let queue_for_balance = (active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS || bp_defer) && a["depends_on"].is_null();
                 let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
                 for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
@@ -934,10 +936,10 @@ impl Hive {
                     let dep_primary = dep_ids.first().copied().unwrap_or(0);
                     let dep_json = if dep_ids.is_empty() { String::new() } else { serde_json::to_string(&dep_ids).unwrap_or_default() };
                     let unmet_dep = dep_ids.iter().any(|&did| self.db.get("select status from tasks where id=?", args!(did)).is_none_or(|r| s(&r["status"]) != "done"));
-                    let mut follows_up_id = spec["follows_up_id"].as_i64().unwrap_or(0);
-                    if follows_up_id <= 0 && pending_fu > 0 { follows_up_id = pending_fu; }
-                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep { follows_up_id = dep_primary; }
-                    if follows_up_id <= 0 { follows_up_id = self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &format!("{title}\n{quote}")); }
+                    let mut follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, spec["follows_up_id"].as_i64().unwrap_or(0));
+                    if follows_up_id <= 0 && pending_fu > 0 { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, pending_fu); }
+                    if follows_up_id <= 0 && dep_primary > 0 && !unmet_dep { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, dep_primary); }
+                    if follows_up_id <= 0 { follows_up_id = self.validate_follows_up_task_id(agent, parent["request_id"].as_i64().unwrap_or(0), &parent_proj, self.resolve_followup_task_id(parent["request_id"].as_i64().unwrap_or(0), agent, &format!("{title}\n{quote}"))); }
                     let thread_root_id = self.resolve_thread_root_id(follows_up_id);
                     let assignee = Self::normalize_assignee(&spec["assignee"]);
                     if assignee == "owner" { self.check_browser_autonomy_before_punt(agent, task, &format!("{title} {quote}"))?; }

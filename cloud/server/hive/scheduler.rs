@@ -59,8 +59,21 @@ impl Hive {
         }
     }
 
+    pub(crate) fn backpressure_deferred(&self) -> bool {
+        !self.is_stub() && matches!(self.backpressure_decision(false), crate::vitals::BackpressureDecision::Defer { .. })
+    }
+
+    fn sweep_unseen_native_steers(self: &Arc<Self>) {
+        for m in self.db.all("select distinct m.to_agent, m.to_task from messages m join agents a on a.id=m.to_agent where m.seen=0 and m.kind in ('owner_steer','queued_owner') and a.kind!='claude' and coalesce(a.role,'')!='external'", &[]) {
+            let (aid, tid) = (m["to_agent"].as_i64().unwrap_or(0), m["to_task"].as_i64().unwrap_or(0));
+            if aid <= 0 || self.is_agent_running(aid) { continue; }
+            let eff = if tid > 0 { tid } else { self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(aid)).and_then(|r| r["tid"].as_i64()).unwrap_or(0) };
+            if eff > 0 { let _ = self.drain_queued_messages(aid, eff); }
+        }
+    }
+
     pub(crate) fn promote_queued_subagents(self: &Arc<Self>, parent_task_id: i64) -> usize {
-        if parent_task_id <= 0 { return 0; }
+        if parent_task_id <= 0 || self.backpressure_deferred() { return 0; }
         let parent_aid = self.db.get("select coalesce(agent_id,0) as aid from tasks where id=?", args!(parent_task_id))
             .and_then(|r| r["aid"].as_i64())
             .unwrap_or(0);
@@ -127,7 +140,7 @@ impl Hive {
         {
             let me = self.clone();
             std::thread::spawn(move || {
-                if !me.is_stub() { me.db.prune_ephemeral(); }
+                if !me.is_stub() { me.db.prune_ephemeral(); let _ = me.cleanup_ephemeral_state_dir(); }
                 let (mut last_prune, mut last_hyg, mut last_hyg_ev) = (std::time::Instant::now(), Option::<std::time::Instant>::None, 0i64);
                 loop {
                     let seen = *me.changed.0.lock().unwrap();
@@ -135,7 +148,7 @@ impl Hive {
                         .and_then(|r| r["m"].as_i64()).map(|ts| (ts - now()).clamp(1000, 300_000) as u64).unwrap_or(300_000);
                     me.wait_until(next_due_ms, || (*me.changed.0.lock().unwrap() != seen).then_some(()));
                     if me.is_stub() { continue; }
-                    if last_prune.elapsed() >= Duration::from_secs(6 * 3600) { me.db.prune_ephemeral(); last_prune = std::time::Instant::now(); }
+                    if last_prune.elapsed() >= Duration::from_secs(3600) { me.db.prune_ephemeral(); let _ = me.cleanup_ephemeral_state_dir(); last_prune = std::time::Instant::now(); }
                     let (pending, latest) = me.db.get("select count(*) as n, coalesce(max(updated),0) as latest from objects where kind='hive_event' and status='open' and coalesce(json_extract(data_json,'$.event_kind'),'')!='index_gap'", &[])
                         .map(|r| (r["n"].as_i64().unwrap_or(0), r["latest"].as_i64().unwrap_or(0))).unwrap_or((0, 0));
                     if pending > 0 && latest > last_hyg_ev && last_hyg.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
@@ -181,6 +194,13 @@ impl Hive {
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(8));
                 if !me.is_stub() { let _ = me.sweep_unseen_external_inboxes(); }
+            });
+        }
+        {
+            let me = self.clone();
+            std::thread::spawn(move || loop {
+                if !me.is_stub() { let _ = me.refresh_vitals(); me.maybe_run_closed_loop_remediation(); }
+                std::thread::sleep(Duration::from_secs(20));
             });
         }
         loop {
@@ -233,9 +253,13 @@ impl Hive {
         } else if task_id > 0 && !self.running.lock().unwrap().contains_key(&aid) {
             let _ = self.message_task(task_id, 0, text, "owner");
         } else {
-            if task_id > 0 { self.log(aid, task_id, 0, "owner", text); }
-            if event == "approval" && task_id > 0 && !self.is_dup_owner_msg(task_id, text, "queue") {
-                self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_owner',1,?,0)", args!(now(), aid, task_id, text));
+            if task_id > 0 && event == "approval" {
+                if !self.is_dup_owner_msg(task_id, text, "queue") && !self.is_dup_owner_msg(task_id, text, "msg") {
+                    self.log(aid, task_id, 0, "owner", text);
+                    self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'owner_steer',1,?,0)", args!(now(), aid, task_id, text.trim()));
+                }
+            } else if task_id > 0 {
+                self.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_event',1,?,0)", args!(now(), aid, task_id, format!("[{event}] {text}")));
             }
             self.bump();
         }
@@ -379,9 +403,9 @@ impl Hive {
             if row["completed_at"].as_i64().unwrap_or(0) > 0 && !s(&row["outcome"]).is_empty() { self.heal_task_done(&row, &mut healed_ids); }
             else { self.db.run("update tasks set status='idle' where id=?", args!(tid)); }
         }
-        for t in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at from tasks t left join requests r on r.id=t.request_id where ((t.status in ('idle','queued') and trim(coalesce(t.outcome,''))!='') or (t.status='waiting_on' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='')) and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=? and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?", args!(ts, ts)) {
+        for t in self.db.all("select t.id, coalesce(t.agent_id,0) as agent_id, coalesce(t.mode,'worker') as mode, coalesce(t.completed_at,0) as completed_at, coalesce(t.updated,0) as updated, coalesce(t.reviewed_at,0) as reviewed_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json from tasks t left join requests r on r.id=t.request_id where ((t.status in ('idle','queued') and trim(coalesce(t.outcome,''))!='' and coalesce(t.progress,'')!='Paused by owner.') or (t.status='waiting_on' and coalesce(t.completed_at,0)>0 and trim(coalesce(t.outcome,''))!='')) and coalesce(t.assignee,'agent')!='owner' and coalesce(t.resume_at,0)<=? and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer)<=?", args!(ts, ts)) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
-            if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) { self.heal_task_done(&t, &mut healed_ids); }
+            if tid > 0 && !self.has_unanswered_owner_messages(tid, aid) && (t["completed_at"].as_i64().unwrap_or(0) > 0 || self.unresolved_deps(&self.task_deps(&t)).is_empty()) && self.session_subagent_counts(tid).0 == 0 { self.heal_task_done(&t, &mut healed_ids); }
         }
         for t in self.db.all("select t.id, t.agent_id, coalesce(t.outcome,'') as outcome, coalesce(t.completed_at,0) as completed_at from tasks t join agents a on a.id=t.agent_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and a.status='done'", &[]) {
             let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
@@ -708,9 +732,11 @@ impl Hive {
                 self.planning.store(false, Ordering::SeqCst);
             }
         }
+        let bp_defer = self.backpressure_deferred();
         let mut woken_agents = std::collections::HashSet::<i64>::new();
-        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, coalesce(t.progress,'') as progress, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') or (t.status='needs' and (coalesce(t.depends_on,0)>0 or length(trim(coalesce(t.depends_on_json,'')))>2)) order by t.id", &[]) {
+        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, coalesce(t.progress,'') as progress, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') or (t.status='needs' and (coalesce(t.depends_on,0)>0 or length(trim(coalesce(t.depends_on_json,'')))>2)) order by t.id", &[]) {
             let id = t["id"].as_i64().unwrap_or(0);
+            let is_remediation = s(&t["req_node"]) == "vitals";
             let mut deps = self.task_deps(&t);
             let mut st_now = s(&t["status"]);
             let mut dropped_deps: Vec<(i64, String, i64)> = Vec::new();
@@ -743,6 +769,7 @@ impl Hive {
             let aid = t["agent_id"].as_i64().unwrap_or(0);
             let can_start_queued = st_now == "queued" && run_at <= now() && resume_at <= now() && (parent_tid > 0 || run_at > 0);
             if can_start_queued && parent_tid > 0 && aid > 0 {
+                if bp_defer && !is_remediation { continue; }
                 if self.session_subagent_counts(parent_tid).0 < MAX_CONCURRENT_SUBAGENTS {
                     let _ = self.resume_task(id);
                 }
@@ -776,6 +803,7 @@ impl Hive {
             }
             if (matches!(st_now.as_str(), "open" | "waiting_on") || can_start_queued) && t["agent_id"].is_null() {
                 if run_at > now() { self.db.run("update tasks set status='queued', updated=? where id=?", args!(now(), id)); continue; }
+                if bp_defer && !is_remediation { continue; }
                 if parent_tid > 0 && self.session_subagent_counts(parent_tid).0 >= MAX_CONCURRENT_SUBAGENTS {
                     if st_now != "queued" {
                         self.db.run("update tasks set status='queued', progress=?, updated=? where id=?", args!(format!("Queued for balanced concurrency ({MAX_CONCURRENT_SUBAGENTS}/{MAX_CONCURRENT_SUBAGENTS} active subagent slots in use) — starts automatically when a slot opens."), now(), id));
@@ -789,23 +817,26 @@ impl Hive {
             }
         }
         for a in self.db.all("select id from agents where kind!='claude' and coalesce(role,'')!='external' and status in ('idle','done') and exists (select 1 from tasks where id=agents.task_id and status='done') and exists (select 1 from tasks where agent_id=agents.id and status in ('queued','waiting_on') and coalesce(assignee,'agent')!='owner')", &[]) {
-            for t in self.db.all("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where agent_id=? and status in ('queued','waiting_on') and coalesce(assignee,'agent')!='owner' order by id", args!(a["id"].as_i64().unwrap_or(0))) {
+            for t in self.db.all("select t.id, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.agent_id=? and t.status in ('queued','waiting_on') and coalesce(t.assignee,'agent')!='owner' order by t.id", args!(a["id"].as_i64().unwrap_or(0))) {
+                if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
                 if self.unresolved_deps(&self.task_deps(&t)).is_empty() {
                     self.start_agent(t["id"].as_i64().unwrap_or(0));
                     break;
                 }
             }
         }
-        for t in self.db.all("select id from tasks where status='queued' and coalesce(resume_at,0)>0 and resume_at<=?", args!(now())) {
+        for t in self.db.all("select t.id, coalesce((select r.node from requests r where r.id=t.request_id),'') as req_node from tasks t where t.status='queued' and coalesce(t.resume_at,0)>0 and t.resume_at<=?", args!(now())) {
             let id = t["id"].as_i64().unwrap_or(0);
+            if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
             self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
             let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "orchestrator");
         }
         let rep_now = now();
         for t in self.db.all(
-            "select t.id, coalesce(t.agent_id,0) as agent_id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and coalesce(t.mode,'worker')!='checklist' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
+            "select t.id, coalesce(t.agent_id,0) as agent_id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins, coalesce(r.node,'') as req_node from tasks t left join requests r on r.id=t.request_id where t.status='done' and coalesce(t.mode,'worker')!='checklist' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
             args!(rep_now),
         ) {
+            if bp_defer && s(&t["req_node"]) != "vitals" { continue; }
             let (id, aid, every, rm) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0), t["every"].as_i64().unwrap_or(0), t["repeat_mins"].as_i64().unwrap_or(0));
             if aid > 0 && (self.is_agent_running(aid) || self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")) {
                 continue;
@@ -823,6 +854,18 @@ impl Hive {
                 "hive",
             ) {
                 eprintln!("couldn't repeat task {id}: {e}");
+            }
+        }
+        self.sweep_unseen_native_steers();
+        if !self.is_stub() && !bp_defer {
+            for t in self.db.all("select t.id, t.agent_id from tasks t join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.status='idle' and coalesce(t.mode,'worker') not in ('checklist','external') and coalesce(t.progress,'')!='Paused by owner.' and coalesce(t.completed_at,0)=0 and coalesce(t.assignee,'agent')!='owner' and coalesce(t.updated,t.at,0)<=? and a.kind!='claude' and coalesce(a.role,'')!='external' and (coalesce(a.role,'')='subagent' or cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer)>0)", args!(now() - 120_000)) {
+                let (tid, aid) = (t["id"].as_i64().unwrap_or(0), t["agent_id"].as_i64().unwrap_or(0));
+                if tid <= 0 || aid <= 0 || self.is_agent_running(aid) { continue; }
+                let next_n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(aid).or_insert(0); if *c < 2 { *c += 1; Some(*c) } else { None } };
+                if let Some(n) = next_n {
+                    let _ = self.message_task(tid, 0, "Resuming stranded idle subagent — finish your scoped work or end_task clearly.", "hive");
+                    self.nudges.lock().unwrap().entry(aid).and_modify(|c| *c = (*c).max(n)).or_insert(n);
+                }
             }
         }
         const ORPHAN_MS: i64 = 120_000;
@@ -895,18 +938,22 @@ impl Hive {
 
     pub(crate) fn resume_working(self: &Arc<Self>) {
         for a in self.db.all(
-            "select id, task_id from agents where kind!='claude' and coalesce(role,'')!='external' and status='working' and exists (select 1 from tasks t where t.id=agents.task_id and t.status='working' and coalesce(t.mode,'worker')!='external')",
+            "select a.id, coalesce((select t.id from tasks t where t.agent_id=a.id and t.status='working' and coalesce(t.mode,'worker')!='external' order by case when t.id=a.task_id then 0 else 1 end, t.id desc limit 1), a.task_id) as eff_tid, coalesce(a.task_id,0) as root_tid from agents a where a.kind!='claude' and coalesce(a.role,'')!='external' and a.status='working' and (exists (select 1 from tasks t where (t.id=a.task_id or t.agent_id=a.id) and t.status='working' and coalesce(t.mode,'worker')!='external') or exists (select 1 from tasks t where t.id=a.task_id and t.status='done' and coalesce(t.mode,'worker')!='external'))",
             &[],
         ) {
-            let (aid, tid) = (a["id"].as_i64().unwrap_or(0), a["task_id"].as_i64().unwrap_or(0));
+            let (aid, eff_tid, root_tid) = (a["id"].as_i64().unwrap_or(0), a["eff_tid"].as_i64().unwrap_or(0), a["root_tid"].as_i64().unwrap_or(0));
+            let tid = if eff_tid > 0 { eff_tid } else { root_tid };
             if aid <= 0 || self.running.lock().unwrap().contains_key(&aid) { continue; }
-            if tid > 0 { self.db.run("update tasks set updated=? where id=?", args!(now(), tid)); }
+            if tid > 0 { self.db.run("update tasks set updated=? where id=? and status='working'", args!(now(), tid)); }
             if self.drain_queued_messages(aid, tid) { continue; }
+            let has_working = self.db.get("select 1 from tasks where (id=?1 or agent_id=?2) and status='working' and coalesce(mode,'worker')!='external' limit 1", args!(tid, aid)).is_some();
             let pending = self.db.get("select text from log where agent_id=?1 and who='owner' and id>coalesce((select max(id) from log where agent_id=?1 and who in ('agent','done')),0) order by id desc limit 1", args!(aid)).map(|r| s(&r["text"])).unwrap_or_default();
+            if !has_working && pending.trim().is_empty() { continue; }
             let kids = ops::active_children_resume_note(self, tid, aid);
             let prompt = if pending.trim().is_empty() { format!("Hive restarted while you were working. Carry on with your task.{kids}") } else { format!("Hive restarted while you were working. Handle this unanswered owner message right away: {}{kids}", short(pending.trim(), 1200)) };
             self.spawn_turn(aid, prompt);
         }
+        self.sweep_unseen_native_steers();
         for q in self.db.all("select id, need from tasks where status='queued' and need like '%(at:%)'", &[]) {
             let tid = q["id"].as_i64().unwrap_or(0);
             if let Some(ts) = s(&q["need"]).split("(at:").nth(1).and_then(|r| r.split(')').next()).and_then(|n| n.parse::<i64>().ok()) {
@@ -1298,6 +1345,7 @@ impl Hive {
         0
     }
     pub fn dispatch_due_scheduled(self: &Arc<Self>) -> usize {
+        if self.backpressure_deferred() { return 0; }
         let ts = now();
         let due = self.db.all("select t.id from tasks t join requests r on r.id=t.request_id where t.status='queued' and coalesce(t.assignee,'agent')!='owner' and cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) between 1 and ? order by t.id limit 8", args!(ts));
         let mut fired = 0usize;

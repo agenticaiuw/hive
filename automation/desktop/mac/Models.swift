@@ -313,14 +313,14 @@ struct TaskItem: Identifiable, Equatable {
         if parts.count > 1 && !parts[1].localizedCaseInsensitiveContains(first.prefix(24)) { return "\(first) — \(parts[1])" }
         return first
     }
-    // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Orchestrator.
+    // Who started it: an outside coding harness (never "Orchestrator"), a Direct session, or Hive.
     var sourceLabel: String {
         let name = agentName.lowercased()
         let harness = [("antigravity", "Antigravity"), ("claude", "Claude Code"), ("codex", "Codex"), ("cursor", "Cursor"), ("gemini", "Gemini CLI")].first { name.hasPrefix($0.0) }?.1
         if agentRole == "external" || mode == "external" || (agentRole != "worker" && name.contains(":") && harness != nil) { return harness ?? "External" }
-        return mode == "direct" ? "Direct" : "Orchestrator"
+        return mode == "direct" ? "Direct" : "Hive"
     }
-    var harness: String { ["Orchestrator", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
+    var harness: String { ["Hive", "Direct"].contains(sourceLabel) ? "Hive" : sourceLabel }
     var showsRepliesInWorkspace: Bool { id > 0 && !isExternalSession && harness == "Hive" }
     // The conversation it belongs to: tasks sharing an agent (or an outside harness session) are one session.
     var sessionKey: String? {

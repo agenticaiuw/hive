@@ -93,6 +93,7 @@ fn requested_worker_inputs_remain_available_alongside_task_context() {
     hive.db.run("insert into tasks(id,request_id,title,status) values(1,1,'Inspect','open')", &[]);
     hive.log(0, 0, 1, "owner via mac", "Inspect attachment");
     hive.log(0, 1, 1, "orchestrator", "Inspect the supplied file");
+    let orch_id = hive.db.get("select id from log where who='orchestrator' order by id desc limit 1", &[]).unwrap()["id"].as_i64().unwrap();
     hive.log(1, 1, 1, "session input", "Original full instructions");
     hive.log(1, 1, 1, "model input", "Original turn input");
     hive.log(1, 1, 1, "tool result", "Internal result");
@@ -101,7 +102,8 @@ fn requested_worker_inputs_remain_available_alongside_task_context() {
     assert_eq!(r.status, 200);
     let body: Value = serde_json::from_slice(&r.body).unwrap();
     let rows = body["log"].as_array().unwrap();
-    assert_eq!((rows.len(), &rows[0]["text"], &rows[1]["who"], &rows[2]["text"], &rows[3]["text"]), (4, &json!("Inspect attachment"), &json!("orchestrator"), &json!("Original full instructions"), &json!("Original turn input")));
+    assert_eq!((rows.len(), &rows[0]["text"], &rows[1]["text"], &rows[2]["text"]), (3, &json!("Inspect attachment"), &json!("Original full instructions"), &json!("Original turn input")));
+    assert!(!rows.iter().any(|row| row["who"] == "orchestrator"));
     let input = format!("{}end of instructions", "長".repeat(2100));
     hive.log(1, 1, 1, "session input", &input);
     let get = |path: &str| handle(&hive, req("GET", path, &[], &[("authorization", &auth)], &[], "127.0.0.1"));
@@ -113,7 +115,8 @@ fn requested_worker_inputs_remain_available_alongside_task_context() {
     let full: Value = serde_json::from_slice(&get(&path).body).unwrap();
     assert_eq!(full["text"], input);
     assert_eq!(get(&format!("/api/tasks/2/inputs/{}", last["id"])).status, 404);
-    assert_eq!(get(&format!("/api/tasks/1/inputs/{}", rows[1]["id"])).status, 404);
+    assert_eq!(get(&format!("/api/tasks/1/inputs/{}", rows[0]["id"])).status, 404);
+    assert_eq!(get(&format!("/api/tasks/1/inputs/{orch_id}")).status, 404);
     assert_eq!(handle(&hive, req("GET", &path, &[], &[], &[], "127.0.0.1")).status, 401);
     std::fs::remove_dir_all(state).ok();
 }
@@ -171,13 +174,18 @@ fn attachments_roundtrip_binary_and_json_with_safe_names() {
 #[test]
 fn historical_planner_messages_are_not_owner_replies() {
     let (hive, state) = test_hive("authors", false);
-    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Pause worker')", &[]);
+    hive.db.run("insert into requests(id,node,text) values(123,'mac','Owner request')", &[]);
+    hive.db.run("insert into tasks(id,request_id,title,quote,status) values(515,123,'Task','Owner task quote','open')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'owner','Direct owner prompt')", &[]);
     hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,0,'owner','Owner reply')", &[]);
     hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(0,0,123,'owner via mac','Owner request')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'orchestrator','Owner request')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'orchestrator','Owner task quote')", &[]);
+    hive.db.run("insert into log(agent_id,task_id,request_id,who,text) values(1,515,123,'orchestrator','Internal planner steer')", &[]);
     drop(hive);
     let db = crate::db::Db::open(&state.join("hive.db").to_string_lossy());
-    let rows = db.all("select who from log order by id", &[]);
-    assert_eq!((&rows[0]["who"], &rows[1]["who"], &rows[2]["who"]), (&json!("orchestrator"), &json!("owner"), &json!("owner via mac")));
+    let whos: Vec<String> = db.all("select who from log order by id", &[]).into_iter().map(|r| s(&r["who"])).collect();
+    assert_eq!(whos, vec!["owner", "owner", "owner via mac", "owner", "owner", "orchestrator"]);
     drop(db);
     std::fs::remove_dir_all(state).ok();
 }
@@ -275,10 +283,11 @@ fn task_chats_keep_context_and_state_reports_planning_and_idle() {
     hive.log(0, 2, 0, "hive", "Other task stays private");
     let chat = get("/api/tasks/1", &[]);
     let log = chat["log"].as_array().unwrap();
-    assert_eq!(log.len(), 4);
+    assert_eq!(log.len(), 3);
     assert_eq!(log[0]["text"], "Fix chat");
+    assert_eq!(log[1]["who"], "hive");
     assert_eq!(log[2]["who"], "session input");
-    assert_eq!(log[3]["who"], "orchestrator");
+    assert!(!log.iter().any(|r| r["who"] == "orchestrator"));
     let st = get("/api/state", &[]);
     assert_eq!(st["planning"], true);
     assert_eq!(st["planning_folders"], json!([""]));

@@ -13,7 +13,7 @@ pub(super) fn handle_autonomy(hive: &Hive) -> Res { Res::json(&json!({"autonomy_
 
 fn norm_named_project(raw: &str) -> String {
     let p = raw.trim();
-    if crate::hive::project_lead::is_named_project(p) && !hive_protocol::is_ephemeral_workspace_dir(p) { p.to_string() } else { String::new() }
+    if ops::is_named_project(p) && !hive_protocol::is_ephemeral_workspace_dir(p) { p.to_string() } else { String::new() }
 }
 
 fn resolve_task_session_title(task: &Value, raw_st: &str, task_count: i64, agent_proj: &HashMap<i64, String>, proj_map: &HashMap<String, String>) -> String {
@@ -516,46 +516,71 @@ fn agy_transcript_file(root: &std::path::Path, cid: &str) -> std::path::PathBuf 
     let full = logs.join("transcript_full.jsonl");
     if full.is_file() { full } else { logs.join("transcript.jsonl") }
 }
-fn agy_subagents_in_dirs(dirs: &[std::path::PathBuf], conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
+fn canonical_unique_dirs(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for d in dirs { if let Ok(c) = std::fs::canonicalize(d) { if c.is_dir() && seen.insert(c.clone()) { out.push(c); } } }
+    out
+}
+type AgySubCacheEntry = (u128, u64, i64, Vec<(Value, PathBuf)>);
+static AGY_SUB_CACHE: OnceLock<Mutex<HashMap<PathBuf, AgySubCacheEntry>>> = OnceLock::new();
+pub(super) fn agy_subagents_in_dirs(dirs: &[std::path::PathBuf], conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
     use std::io::{BufRead, BufReader};
     if conv_id.is_empty() { return vec![]; }
-    let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
-    let mut push_sub = |root: &std::path::Path, cid: String, (role, prompt, model): (String, String, String)| {
-        if cid.is_empty() || cid == conv_id || !seen.insert(cid.clone()) { return; }
-        let (name, child_tx) = (if role.is_empty() { format!("Subagent {}", hive_protocol::short(&cid, 10)) } else { hive_protocol::short(&role, 72) }, agy_transcript_file(root, &cid));
-        let updated = child_tx.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let live = if child_tx.is_file() { subagent_tail_activity(&child_tx) } else { String::new() };
-        out.push((json!({"id":cid,"kind":"inner","task_id":0,"name":name,"status":if working && updated > 0 && now() - updated < 120_000 {"working"} else {"done"},"model":model,"effort":"","has_history":child_tx.is_file(),"prompt":hive_protocol::short(&prompt, 16_000),"summary":live,"activity":live,"device":device,"updated":updated}), child_tx));
-    };
-    for root in dirs {
-        let Ok(f) = std::fs::File::open(agy_transcript_file(root, conv_id)) else { continue };
+    let (unique_dirs, ts) = (canonical_unique_dirs(dirs), now());
+    for root in &unique_dirs {
+        let tx_path = agy_transcript_file(root, conv_id);
+        let Ok(meta) = std::fs::metadata(&tx_path) else { continue };
+        let (canon_tx, mtime_ns, file_len) = (std::fs::canonicalize(&tx_path).unwrap_or(tx_path), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0), meta.len());
+        let cache = AGY_SUB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((_, _, cached_at, mut entries)) = cache.lock().ok().and_then(|g| g.get(&canon_tx).filter(|(mt, fl, _, _)| *mt == mtime_ns && *fl == file_len).cloned()) {
+            let stale = ts.saturating_sub(cached_at) >= 3_000;
+            for (entry, child_tx) in &mut entries {
+                if stale {
+                    let upd = child_tx.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                    let live = if child_tx.is_file() { subagent_tail_activity(child_tx) } else { String::new() };
+                    entry["updated"] = json!(upd); entry["has_history"] = json!(child_tx.is_file()); entry["summary"] = json!(live.clone()); entry["activity"] = json!(live);
+                }
+                let upd = entry["updated"].as_i64().unwrap_or(0);
+                entry["status"] = json!(if working && upd > 0 && ts - upd < 120_000 { "working" } else { "done" });
+                entry["device"] = json!(device);
+            }
+            if stale { if let Ok(mut g) = cache.lock() { g.insert(canon_tx, (mtime_ns, file_len, ts, entries.clone())); } }
+            return entries;
+        }
+        let Ok(f) = std::fs::File::open(&canon_tx) else { continue };
+        let (mut out, mut seen) = (vec![], std::collections::HashSet::new());
+        let mut push_sub = |cid: String, (role, prompt, model): (String, String, String)| {
+            if cid.is_empty() || cid == conv_id || !seen.insert(cid.clone()) { return; }
+            let (name, child_tx) = (if role.is_empty() { format!("Subagent {}", hive_protocol::short(&cid, 10)) } else { hive_protocol::short(&role, 72) }, agy_transcript_file(root, &cid));
+            let updated = child_tx.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+            let live = if child_tx.is_file() { subagent_tail_activity(&child_tx) } else { String::new() };
+            out.push((json!({"id":cid,"kind":"inner","task_id":0,"name":name,"status":if working && updated > 0 && ts - updated < 120_000 {"working"} else {"done"},"model":model,"effort":"","has_history":child_tx.is_file(),"prompt":hive_protocol::short(&prompt, 16_000),"summary":live,"activity":live,"device":device,"updated":updated}), child_tx));
+        };
         let (mut r, mut line, mut pending) = (BufReader::new(f), String::new(), std::collections::VecDeque::<(String, String, String)>::new());
         while r.read_line(&mut line).unwrap_or(0) > 0 {
             if line.contains("invoke_subagent") {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if v["type"] == "PLANNER_RESPONSE" {
-                        pending.clear();
-                        for tc in v["tool_calls"].as_array().into_iter().flatten().filter(|tc| tc["name"] == "invoke_subagent") { pending.push_back(agy_arg_triple(&tc["args"])); }
-                    } else {
-                        let cid = ["conversation_id", "conversationId", "subagent_conversation_id"].iter().map(|k| s(&v[k])).chain(["conversation_id", "conversationId"].iter().map(|k| s(&v["result"][k]))).find(|x| !x.is_empty() && x != conv_id).unwrap_or_default();
-                        push_sub(root, cid, agy_arg_triple(if v["arguments"].is_object() { &v["arguments"] } else if v["args"].is_object() { &v["args"] } else { &v }));
-                    }
+                    if v["type"] == "PLANNER_RESPONSE" { pending.clear(); for tc in v["tool_calls"].as_array().into_iter().flatten().filter(|tc| tc["name"] == "invoke_subagent") { pending.push_back(agy_arg_triple(&tc["args"])); } }
+                    else { let cid = ["conversation_id", "conversationId", "subagent_conversation_id"].iter().map(|k| s(&v[k])).chain(["conversation_id", "conversationId"].iter().map(|k| s(&v["result"][k]))).find(|x| !x.is_empty() && x != conv_id).unwrap_or_default(); push_sub(cid, agy_arg_triple(if v["arguments"].is_object() { &v["arguments"] } else if v["args"].is_object() { &v["args"] } else { &v })); }
                 }
             } else if line.contains("Created the following subagent:") {
-                if let Some(cid) = serde_json::from_str::<Value>(&line).ok().and_then(|v| s(&v["content"]).split("Created the following subagent:").nth(1).and_then(|a| a.find('{').and_then(|si| a[si..].find('}').and_then(|ei| serde_json::from_str::<Value>(&a[si..=si + ei]).ok()))).and_then(|o| ["conversationId", "conversation_id"].iter().map(|k| s(&o[*k])).find(|x| !x.is_empty()))) { push_sub(root, cid, pending.pop_front().unwrap_or_default()); }
+                if let Some(cid) = serde_json::from_str::<Value>(&line).ok().and_then(|v| s(&v["content"]).split("Created the following subagent:").nth(1).and_then(|a| a.find('{').and_then(|si| a[si..].find('}').and_then(|ei| serde_json::from_str::<Value>(&a[si..=si + ei]).ok()))).and_then(|o| ["conversationId", "conversation_id"].iter().map(|k| s(&o[*k])).find(|x| !x.is_empty()))) { push_sub(cid, pending.pop_front().unwrap_or_default()); }
             }
             line.clear();
         }
+        if let Ok(mut g) = cache.lock() { if g.len() >= 64 { g.clear(); } g.insert(canon_tx, (mtime_ns, file_len, ts, out.clone())); }
+        return out;
     }
-    out
+    vec![]
 }
-fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> {
+fn agy_brain_dirs(hive: &Hive) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     let add = |dirs: &mut Vec<std::path::PathBuf>, base: &std::path::Path| for sub in [".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"] { dirs.push(base.join(sub)); };
     if let Ok(h) = std::env::var("HOME") { add(&mut dirs, std::path::Path::new(&h)); }
     for ent in std::fs::read_dir(&hive.state).into_iter().flatten().flatten() { if ent.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-")) { add(&mut dirs, &ent.path()); } }
-    agy_subagents_in_dirs(&dirs, conv_id, device, working)
+    canonical_unique_dirs(&dirs)
 }
+fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working: bool) -> Vec<(Value, std::path::PathBuf)> { agy_subagents_in_dirs(&agy_brain_dirs(hive), conv_id, device, working) }
 
 pub(crate) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
     use std::sync::{Mutex, OnceLock};
@@ -707,9 +732,9 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         let ct = hive.db.get("select t.id, t.agent_id, t.title, t.quote, t.at, t.updated, t.status, coalesce(t.needs_is_error,0) as needs_is_error, coalesce(t.needs_kind,'') as needs_kind, coalesce(t.why,'') as why, coalesce(t.need,'') as need, coalesce(t.outcome,'') as outcome, coalesce(a.status,'') as agent_status, coalesce(r.text,'') as req_text from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?", args!(cid));
         let caid = ct.as_ref().and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
         let mut rows = if caid > 0 && caid != parent_aid {
-            hive.db.all("select * from log where (task_id=?1 or agent_id=?2 or task_id in (select id from tasks where agent_id=?2 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid, caid))
+            hive.db.all("select * from log where (task_id=?1 or agent_id=?2 or task_id in (select id from tasks where agent_id=?2 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid, caid))
         } else {
-            hive.db.all("select * from log where task_id=? and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid))
+            hive.db.all("select * from log where task_id=? and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000", args!(cid))
         };
         for r in &mut rows { hive_protocol::compact_log_row(r); }
         let mut sub_meta = json!({"id":sub_id,"kind":"child_task","task_id":cid,"agent_id":caid});
@@ -771,11 +796,17 @@ pub(super) fn subagent_history(hive: &Hive, tid: i64, sub_id: &str) -> Res {
         if let Ok(h) = std::env::var("HOME") { if let Some(res) = parse_match("claude", claude_subagents_in(std::path::Path::new(&h), &thread, "", working)) { return res; } }
         if let Some(res) = parse_match("antigravity", agy_subagents_in(hive, &thread, "", working)) { return res; }
     }
+    let agy_dirs = agy_brain_dirs(hive);
     let mut homes: Vec<_> = std::env::var("HOME").ok().map(std::path::PathBuf::from).into_iter().collect();
     for ent in std::fs::read_dir(&hive.state).into_iter().flatten().flatten() { if ent.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-")) { homes.push(ent.path()); } }
+    let dedup_homes = |sub: &str| -> Vec<std::path::PathBuf> { let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new()); for h in &homes { if let Ok(c) = std::fs::canonicalize(h.join(sub)) { if c.is_dir() && seen.insert(c) { out.push(h.clone()); } } } out };
+    let (claude_homes, codex_homes_fb) = (dedup_homes(".claude/projects"), dedup_homes(".codex/sessions"));
     let pref = if kind == "claude" { ["claude", "antigravity", "codex"] } else if kind == "codex" { ["codex", "antigravity", "claude"] } else { ["antigravity", "claude", "codex"] };
     for cid in aliases.iter().filter(|id| !is_temp_sub_id(id) && !id.starts_with("s-")) {
-        for h in &homes { for k in pref { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":parse_rows(tk, &rp, &hint_prompt)})); } } }
+        for k in pref {
+            if k == "antigravity" { if let Some(rp) = agy_dirs.iter().map(|d| agy_transcript_file(d, cid)).find(|p| p.is_file()) { return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":parse_rows("antigravity", &rp, &hint_prompt)})); } }
+            else { for h in if k == "claude" { &claude_homes } else { &codex_homes_fb } { if let Some((tk, rp)) = hive_protocol::find_local_transcript(h, &format!("{k}:{cid}")) { return Res::json(&json!({"id":sub_id,"resolved_id":cid,"subagent":{"id":cid,"name":hint_name,"status":db_status,"prompt":hint_prompt},"log":parse_rows(tk, &rp, &hint_prompt)})); } } }
+        }
     }
     let mut rows = vec![];
     if !hint_prompt.trim().is_empty() { rows.push(json!({"id": 1, "who": "owner", "text": hint_prompt})); }

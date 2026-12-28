@@ -48,7 +48,7 @@ sealed record TaskItem(int Id, string Title, string Status, string Project, stri
     private static readonly string[][] Harnesses = [["antigravity", "Antigravity"], ["claude", "Claude Code"], ["codex", "Codex"], ["cursor", "Cursor"], ["gemini", "Gemini CLI"]];
     private string Harness => Harnesses.FirstOrDefault(h => AgentName.StartsWith(h[0], StringComparison.OrdinalIgnoreCase))?[1] ?? "";
     public bool External => AgentRole == "external" || Mode == "external" || (AgentRole != "worker" && AgentName.Contains(':') && Harness.Length > 0);
-    public string Source => External ? (Harness.Length > 0 ? Harness : "External") : Mode == "direct" ? "Direct" : "Orchestrator";
+    public string Source => External ? (Harness.Length > 0 ? Harness : "External") : Mode == "direct" ? "Direct" : "Hive";
     public string Badge => External ? Source : "Hive";
     private static string TriggerLabel(string raw) => raw.Trim().ToLowerInvariant() switch {
         "pre_tool" or "pretooluse" or "before_edit" => "before edit", "on_prompt" or "userpromptsubmit" or "prompt" => "on prompt",
@@ -119,7 +119,7 @@ public sealed partial class MainWindow : Window {
     private static readonly FontFamily Sans = LoadSans(), Mono = new("Cascadia Code, Consolas, Courier New");
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(660) };
     private static readonly HashSet<string> Pending = ["open", "queued", "idle"];
-    private static readonly HashSet<string> HiddenWho = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"];
+    private static readonly HashSet<string> HiddenWho = ["orchestrator", "orchestrator input", "session configuration", "model input", "tool result", "monitor", "context"];
     private static readonly Dictionary<double, ControlTemplate> Templates = [];
     private static readonly Regex Md = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>)\]]+)", RegexOptions.Compiled);
     private const string ExtensionUrl = "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Browser.zip";
@@ -1061,11 +1061,11 @@ public sealed partial class MainWindow : Window {
         popup.Opened += (_, _) => input.Focus(); search(); popup.IsOpen = true; return Task.CompletedTask;
     }
 
-    // Who a line speaks for: an outside tool's session is that tool, never Orchestrator; a Direct session's agent is its AI.
+    // Who a line speaks for: Hive notices say "Hive", outside tools say their tool name, and Direct sessions say their AI.
     private string Speaker(ChatEntry e) {
+        if (e.Who == "hive") return "Hive";
         var t = _tasks.FirstOrDefault(x => x.Id == (e.Task > 0 ? e.Task : _selectedChat ?? 0));
         if (t is { External: true }) return t.Source;
-        if (e.Who is "hive" or "orchestrator") return "Orchestrator";
         return t is { Mode: "direct", AgentKind: var kind } && _providers.FirstOrDefault(p => p.Id == kind) is { } ai ? ai.Label : "Worker";
     }
 
@@ -1091,7 +1091,7 @@ public sealed partial class MainWindow : Window {
         bool IsReply(ChatEntry e) => managed && e.Who == "agent" && (e.Origin == 0 || e.Origin == _selectedChat);
         var replies = _log.Where(IsReply).Reverse().ToList();
         var replyTexts = replies.Select(e => e.Text).ToHashSet();
-        bool InLogs(ChatEntry e) => !IsReply(e) && !(e.Who == "done" && replyTexts.Contains(e.Text));
+        bool InLogs(ChatEntry e) => e.Who != "orchestrator" && !IsReply(e) && !(e.Who == "done" && replyTexts.Contains(e.Text));
         if (_dashboard && _selectedChat is > 0 && _tasks.FirstOrDefault(x => x.Id == _selectedChat) == null) {
             _chatStack.Children.Add(Lbl("Starting agent…", Muted, 14, m: new(14, 24, 14, 14))); return;
         }

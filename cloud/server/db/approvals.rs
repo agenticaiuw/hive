@@ -657,10 +657,13 @@ pub fn consume_approval(hive: &Hive, id: &str, task: i64, payload_hash: &str) ->
 }
 
 pub fn is_needs_error_row(row: &Value) -> bool {
-    if s(&row["status"]) == "waiting_on" { return false; }
+    let st = s(&row["status"]);
+    if matches!(st.as_str(), "working" | "open" | "done" | "dropped" | "waiting_on") {
+        return false;
+    }
     row["needs_is_error"].as_i64().unwrap_or(0) != 0
         || row["needs_is_error"] == true
-        || (s(&row["status"]) == "queued" && !s(&row["why"]).trim().is_empty())
+        || (st == "queued" && !s(&row["why"]).trim().is_empty())
 }
 
 pub fn infer_needs_kind(raw_kind: &str, needs_is_error: bool, why: &str, need: &str, is_subagent: bool) -> &'static str {
@@ -817,6 +820,10 @@ pub fn save_clarification_with_fields(hive: &Hive, task_id: i64, why: &str, need
 }
 
 pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result<Value, String> {
+    answer_clarification_with_delivery(hive, task_id, b, false)
+}
+
+pub fn answer_clarification_with_delivery(hive: &Arc<Hive>, task_id: i64, b: &Value, desktop_delivered: bool) -> Result<Value, String> {
     if task_id <= 0 { return Err("Give a valid task id.".into()); }
     let task = hive.db.get("select id, agent_id, title, why, need, coalesce(view_html,'') as view_html from tasks where id=?", args!(task_id)).ok_or(format!("No task #{task_id}"))?;
     let (_, scope, prior_view) = (task["agent_id"].as_i64().unwrap_or(0), format!("task:{task_id}"), s(&task["view_html"]));
@@ -889,7 +896,7 @@ pub fn answer_clarification(hive: &Arc<Hive>, task_id: i64, b: &Value) -> Result
     } else {
         hive.db.run("update tasks set view_rev=coalesce(view_rev,0)+1, updated=? where id=?", args!(ts, task_id));
     }
-    hive.message_task(task_id, 0, &reply, "owner")?;
+    hive.message_task_with_delivery(task_id, 0, &reply, "owner", 0, desktop_delivered)?;
     hive.bump();
     let mut resp = json!({"ok": true, "task_id": task_id, "choice": choice.trim(), "answer": answer_text.trim(), "saved_preference": saved_pref});
     if let Some(ans_obj) = resolved_answers { resp["answers"] = Value::Object(ans_obj); }

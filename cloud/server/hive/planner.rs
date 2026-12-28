@@ -193,6 +193,10 @@ impl Hive {
         if !quota_summary.is_empty() {
             t += &format!("\n{quota_summary}\n");
         }
+        let vitals_line = self.vitals_brief_line();
+        if !vitals_line.is_empty() {
+            t += &format!("\n{vitals_line}\n");
+        }
         let recent = self.db.all("select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6", args!(req["id"].as_i64().unwrap_or(i64::MAX)));
         if !recent.is_empty() {
             t += "\nRecent conversation (oldest to newest; use inspect/history for older):\n";

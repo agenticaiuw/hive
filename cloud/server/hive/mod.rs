@@ -123,6 +123,7 @@ pub struct Hive {
     pub(crate) external_wake_inflight: Mutex<HashSet<i64>>,
     pub(crate) last_cli_wake_msgs: Mutex<HashMap<i64, (i64, Vec<i64>)>>,
     pub(super) tool_task_affinity: Mutex<HashMap<String, (i64, i64)>>,
+    pub(crate) vitals: Mutex<crate::vitals::VitalsCache>,
 }
 
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
@@ -238,10 +239,24 @@ impl Hive {
             external_wake_inflight: Mutex::new(HashSet::new()),
             last_cli_wake_msgs: Mutex::new(HashMap::new()),
             tool_task_affinity: Mutex::new(HashMap::new()),
+            vitals: Mutex::new(crate::vitals::VitalsCache::default()),
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
         hive
+    }
+
+    pub fn cleanup_ephemeral_state_dir(&self) -> usize {
+        let cutoff = Duration::from_secs(3600);
+        let active: HashSet<String> = self.mcp.lock().unwrap().keys().cloned().collect();
+        let mut n = 0usize;
+        for e in std::fs::read_dir(&self.state).into_iter().flatten().flatten() {
+            let nm = e.file_name().to_string_lossy().into_owned();
+            if !e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= cutoff) { continue; }
+            if nm.strip_prefix("agy-home-").is_some_and(|t| !active.contains(t)) { if std::fs::remove_dir_all(e.path()).is_ok() { n += 1; } }
+            else if (nm.starts_with("end-schema-") || nm.starts_with("plan-schema-")) && nm.ends_with(".json") && std::fs::remove_file(e.path()).is_ok() { n += 1; }
+        }
+        n
     }
 
     pub fn dedup_sent_get(&self, key: &str) -> Option<Value> {

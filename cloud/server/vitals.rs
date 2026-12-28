@@ -1,0 +1,241 @@
+//! System Vitals: cross-host telemetry, pressure/alerting, backpressure, spin breaker, and closed-loop remediation.
+use crate::{args, db::{now, Db}, hive::Hive};
+use hive_protocol::{short, str_val as s};
+use serde_json::{json, Value};
+use std::{collections::{HashMap, HashSet, VecDeque}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PressureLevel { Ok, Warn, Crit }
+impl PressureLevel { pub fn as_str(&self) -> &'static str { match self { Self::Ok => "ok", Self::Warn => "warn", Self::Crit => "crit" } } }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackpressureDecision { Allow, Defer { reason: String, retry_ms: i64 } }
+#[derive(Default)]
+pub struct VitalsCache {
+    snapshot: Value, refreshed_at: i64, slow_http: VecDeque<(i64, u64, String)>, spin_history: HashMap<i64, VecDeque<i64>>, tripped_spins: HashMap<i64, String>,
+    repo_cache: Value, repo_refreshed_at: i64, crit_since: HashMap<String, i64>, last_remediation_at: HashMap<String, i64>, last_db_prune_at: i64, last_state_clean_at: i64, last_disk_hygiene_at: i64,
+}
+const BP_SCOPES: &[&str] = &["vm_disk", "vm_ram", "vm_cpu", "db_wal", "db_latency"];
+fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
+fn r2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
+fn cmd_out(prog: &str, args: &[&str], dir: Option<&Path>, secs: u64) -> Option<String> {
+    let mut c = Command::new(prog); c.args(args).stdin(Stdio::null()); if let Some(d) = dir { c.current_dir(d); }
+    hive_protocol::run_timed_cmd(c, secs).ok().filter(|(ok, _, _)| *ok).map(|(_, out, _)| out)
+}
+pub fn parse_sleep_window_policy(raw: &str, now_epoch_secs: i64) -> Value {
+    let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let en = v["better_sleep_enabled"].as_bool().or_else(|| v["enabled"].as_bool()).unwrap_or(false);
+    let hr = |a: &str, b: &str, d: i64| v[a].as_i64().or_else(|| v[b].as_i64()).or_else(|| v[a].as_str().or_else(|| v[b].as_str()).and_then(|t| t.split(':').next()?.trim().parse().ok())).unwrap_or(d).rem_euclid(24);
+    let (st, end, tz) = (hr("sleep_start_hour", "start_hour", 23), hr("sleep_end_hour", "end_hour", 7), v["tz_offset_mins"].as_i64().unwrap_or(-360));
+    let lh = now_epoch_secs.saturating_add(tz.saturating_mul(60)).div_euclid(3600).rem_euclid(24);
+    let active = en && st != end && if st > end { lh >= st || lh < end } else { lh >= st && lh < end };
+    json!({"enabled": en, "in_sleep_window": active, "start_hour": st, "end_hour": end, "window": format!("{st:02}:00-{end:02}:00")})
+}
+pub fn record_spin_attempt(hist: &mut VecDeque<i64>, now_ms: i64, window_ms: i64, limit: usize) -> bool {
+    let cut = now_ms.saturating_sub(window_ms); hist.retain(|&t| t >= cut); hist.push_back(now_ms); hist.len() > limit
+}
+fn push_a(a: &mut Vec<Value>, p: &mut PressureLevel, id: impl Into<String>, sev: &'static str, sc: impl Into<String>, sum: impl Into<String>, act: impl Into<String>) {
+    if sev == "crit" { *p = PressureLevel::Crit; } else if sev == "warn" && *p == PressureLevel::Ok { *p = PressureLevel::Warn; }
+    a.push(json!({"id": id.into(), "severity": sev, "scope": sc.into(), "summary": sum.into(), "action": act.into()}));
+}
+fn chk_hi(a: &mut Vec<Value>, p: &mut PressureLevel, v: Option<f64>, w: f64, c: f64, meta: (&str, &str, &str, &str, &str)) {
+    let (id, sc, lbl, u, act) = meta;
+    if let Some(x) = v { if x >= c { push_a(a, p, id, "crit", sc, format!("{lbl} critical: {x:.1}{u}"), act); } else if x >= w { push_a(a, p, id, "warn", sc, format!("{lbl} high: {x:.1}{u}"), act); } }
+}
+fn eval_quota(a: &mut Vec<Value>, p: &mut PressureLevel, name: &str, e: &Value) {
+    if e["available"] == false || e["connected"] == false || e["usable"] == false { return; }
+    let mut chk = |bid: &str, lbl: &str, exp: bool, rem: Option<f64>| {
+        if exp { push_a(a, p, format!("quota_expired_{bid}"), "warn", "quotas", format!("Provider auth expired ({lbl})"), format!("Reconnect {name} or switch provider.")); }
+        if let Some(r) = rem {
+            if r <= 5.0 { push_a(a, p, format!("quota_{bid}"), "crit", "quotas", format!("Quota critical: {lbl} ({r:.0}% left)"), format!("Fail over off {name} until reset.")); }
+            else if r <= 15.0 { push_a(a, p, format!("quota_{bid}"), "warn", "quotas", format!("Quota low: {lbl} ({r:.0}% left)"), format!("Prefer alternate provider off {name}.")); }
+        }
+    };
+    if e["expired"] == true { chk(name, name, true, None); }
+    if let Some(bs) = e["buckets"].as_array() {
+        for b in bs.iter().filter(|b| b["disabled"] != true) {
+            let (bid, lbl) = (b["id"].as_str().or_else(|| b["label"].as_str()).unwrap_or(name), b["label"].as_str().or_else(|| b["id"].as_str()).unwrap_or(name));
+            chk(bid, lbl, b["expired"] == true, b["remaining_pct"].as_f64());
+        }
+    } else { chk(name, name, false, e["remaining_pct"].as_f64()); }
+}
+pub fn evaluate_alerts_and_pressure(snap: &Value) -> (Vec<Value>, PressureLevel) {
+    let (mut a, mut p) = (Vec::new(), PressureLevel::Ok);
+    let (disk, ram) = (&snap["vm"]["disk"], &snap["vm"]["ram"]);
+    let ((df, du), (ra, ru)) = ((disk["free_gb"].as_f64(), disk["used_pct"].as_f64()), (ram["avail_mb"].as_f64(), ram["used_pct"].as_f64()));
+    if df.is_some_and(|g| g < 12.0) || du.is_some_and(|u| u >= 88.0) { push_a(&mut a, &mut p, "vm_disk", "crit", "vm_disk", format!("VM disk critical: {:.1}GB free ({:.0}%)", df.unwrap_or(0.0), du.unwrap_or(0.0)), "Run disk hygiene and defer builds."); }
+    else if df.is_some_and(|g| g < 20.0) || du.is_some_and(|u| u >= 80.0) { push_a(&mut a, &mut p, "vm_disk", "warn", "vm_disk", format!("VM disk low: {:.1}GB free ({:.0}%)", df.unwrap_or(0.0), du.unwrap_or(0.0)), "Prune caches and stale agy-home dirs."); }
+    if ra.is_some_and(|m| m < 1024.0) || ru.is_some_and(|u| u >= 92.0) { push_a(&mut a, &mut p, "vm_ram", "crit", "vm_ram", format!("VM RAM critical: {:.0}MB avail ({:.0}%)", ra.unwrap_or(0.0), ru.unwrap_or(0.0)), "Defer background workers and check heavy jobs."); }
+    else if ra.is_some_and(|m| m < 2048.0) || ru.is_some_and(|u| u >= 85.0) { push_a(&mut a, &mut p, "vm_ram", "warn", "vm_ram", format!("VM RAM tight: {:.0}MB avail ({:.0}%)", ra.unwrap_or(0.0), ru.unwrap_or(0.0)), "Limit concurrent heavy jobs."); }
+    for (v, w, c, id, sc, lbl, u, act) in [
+        (disk["inode_used_pct"].as_f64(), 80.0, 90.0, "vm_inodes", "vm_disk", "VM inodes", "%", "Clean stale temp files."),
+        (snap["vm"]["cpu"]["load_per_cpu"].as_f64(), 1.5, 2.5, "vm_cpu", "vm_cpu", "VM CPU load/cpu", "", "Defer parallel builds."),
+        (snap["db"]["wal_mb"].as_f64(), 40.0, 100.0, "db_wal", "db_wal", "DB WAL", "MB", "Checkpoint WAL and prune ephemeral tables."),
+        (snap["db"]["freelist_mb"].as_f64(), 80.0, 200.0, "db_freelist", "db", "DB freelist", "MB", "Run prune_ephemeral to reclaim pages."),
+        (snap["db"]["slow_sql"]["max_ms_15m"].as_f64(), 1500.0, 5000.0, "db_slow_sql", "db_latency", "DB slow SQL 15m max", "ms", "Inspect slow queries and lock contention."),
+        (snap["http"]["slow_http"]["max_ms_15m"].as_f64(), 2500.0, 8000.0, "http_slow", "http_latency", "HTTP slow 15m max", "ms", "Inspect slow HTTP handler and load."),
+        (snap["egress"]["used_pct"].as_f64(), 80.0, 92.0, "oci_egress", "oci_egress", "OCI egress", "%", "Avoid large outbound transfers."),
+    ] { chk_hi(&mut a, &mut p, v, w, c, (id, sc, lbl, u, act)); }
+    for n in snap["nodes"].as_array().into_iter().flatten().filter(|n| n["seen_age_s"].as_i64().is_none_or(|x| x <= 600) && n["stale"] != true) {
+        let (kind, key) = (n["kind"].as_str().filter(|x| !x.is_empty()).unwrap_or("node"), n["id"].as_str().filter(|x| !x.is_empty()).or_else(|| n["kind"].as_str()).unwrap_or("node"));
+        let (name, tot) = (n["name"].as_str().filter(|x| !x.is_empty()).unwrap_or(kind), n["disk"]["total_gb"].as_f64().or_else(|| n["disk_total_gb"].as_f64()));
+        if let Some(g) = n["disk"]["free_gb"].as_f64().or_else(|| n["disk_free_gb"].as_f64()).filter(|&g| !(g == 0.0 && tot == Some(0.0))) {
+            if g < 15.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "crit", format!("node:{kind}"), format!("{name} disk critical: {g:.1}GB free"), format!("Free disk on {name}.")); }
+            else if g < 30.0 { push_a(&mut a, &mut p, format!("node_{key}_disk"), "warn", format!("node:{kind}"), format!("{name} disk low: {g:.1}GB free"), format!("Avoid large downloads on {name}.")); }
+        }
+        chk_hi(&mut a, &mut p, n["ram"]["used_pct"].as_f64().or_else(|| match (n["ram_avail_gb"].as_f64(), n["ram_total_gb"].as_f64()) { (Some(av), Some(t)) if t > 0.0 => Some(((t - av) / t * 100.0).clamp(0.0, 100.0)), _ => None }), 85.0, 92.0, (&format!("node_{key}_ram"), &format!("node:{kind}"), &format!("{name} RAM"), "%", "Offload heavy jobs to VM."));
+        if let Some(l) = n["cpu"]["load_per_cpu"].as_f64().or_else(|| match (n["load1"].as_f64(), n["cpu_cores"].as_u64()) { (Some(l), Some(c)) if c > 0 => Some(l / c as f64), _ => None }).filter(|&l| l >= 2.5) { push_a(&mut a, &mut p, format!("node_{key}_cpu"), "warn", format!("node:{kind}"), format!("{name} CPU high: {l:.2}/cpu"), format!("Shift background work off {name}.")); }
+    }
+    if let Some(pm) = snap["quotas"]["providers"].as_object() { for (k, v) in pm { eval_quota(&mut a, &mut p, k, v); } }
+    else if let Some(arr) = snap["quotas"].as_array() { for (i, v) in arr.iter().enumerate() { eval_quota(&mut a, &mut p, v["provider"].as_str().or_else(|| v["name"].as_str()).unwrap_or(&format!("p{i}")), v); } }
+    else if let Some(m) = snap["quotas"].as_object() { for (k, v) in m.iter().filter(|(k, v)| k.as_str() != "updated_at" && v.is_object()) { eval_quota(&mut a, &mut p, k, v); } }
+    if let Some(age) = snap["approvals"]["oldest_age_mins"].as_f64().filter(|&x| x >= 15.0) { push_a(&mut a, &mut p, "pending_approvals", "warn", "approvals", format!("{} pending approval(s), oldest {age:.0}m", snap["approvals"]["pending"].as_u64().unwrap_or(1)), "Surface pending approval to owner."); }
+    let behind = snap["repo"]["behind_main"].as_i64().unwrap_or(0);
+    if behind > 0 || snap["repo"]["bin_stale"] == true { push_a(&mut a, &mut p, "repo_skew", "warn", "repo", format!("Repo/deploy skew (behind_main={behind}, bin_stale={})", snap["repo"]["bin_stale"] == true), "Sync main and rebuild/restart when idle."); }
+    if snap["ci"]["status"].as_str() == Some("failure") { push_a(&mut a, &mut p, "ci_failure", "warn", "ci", "Latest CI run failed", "Inspect failing CI workflow."); }
+    if snap["colab"]["low_cu"] == true { push_a(&mut a, &mut p, "colab_cu", "warn", "colab", "Colab compute units low", "Conserve GPU runtime and disconnect idle sessions."); }
+    if snap["sleep_window"]["in_sleep_window"] == true { push_a(&mut a, &mut p, "sleep_window", "warn", "sleep_window", format!("Sleep window active ({})", snap["sleep_window"]["window"].as_str().unwrap_or("active")), "Defer non-urgent owner pings until sleep window ends."); }
+    a.sort_by_key(|x| if x["severity"] == "crit" { 0u8 } else { 1u8 }); (a, p)
+}
+pub fn backpressure_for_snapshot(snap: &Value, is_owner_interactive: bool) -> BackpressureDecision {
+    if is_owner_interactive { return BackpressureDecision::Allow; }
+    let owned;
+    let alerts = match snap["alerts"].as_array() { Some(a) => a.as_slice(), None => { owned = evaluate_alerts_and_pressure(snap).0; owned.as_slice() } };
+    let hits: Vec<String> = alerts.iter().filter(|a| a["severity"] == "crit" && a["scope"].as_str().is_some_and(|sc| BP_SCOPES.contains(&sc))).map(|a| a["summary"].as_str().filter(|x| !x.is_empty()).unwrap_or_else(|| a["id"].as_str().unwrap_or("vitals")).into()).collect();
+    if hits.is_empty() { BackpressureDecision::Allow } else { BackpressureDecision::Defer { reason: format!("System backpressure (crit): {}", short(&hits.join("; "), 200)), retry_ms: 60_000 } }
+}
+fn format_vitals_brief(snap: &Value, p: PressureLevel, alerts: &[Value]) -> String {
+    let mut parts = vec![format!("pressure={}", p.as_str())];
+    if let Some(g) = snap["vm"]["disk"]["free_gb"].as_f64() { parts.push(format!("VM disk {g:.1}GB free ({:.0}%)", snap["vm"]["disk"]["used_pct"].as_f64().unwrap_or(0.0))); }
+    if let Some(mb) = snap["vm"]["ram"]["avail_mb"].as_f64() { let u = snap["vm"]["ram"]["used_pct"].as_f64().unwrap_or(0.0); parts.push(if mb >= 1024.0 { format!("RAM {:.1}GB avail ({u:.0}%)", mb / 1024.0) } else { format!("RAM {mb:.0}MB avail ({u:.0}%)") }); }
+    if let Some(l1) = snap["vm"]["cpu"]["load1"].as_f64() { parts.push(format!("load {l1:.2}/{}c", snap["vm"]["cpu"]["cores"].as_u64().unwrap_or(1))); }
+    parts.push(format!("DB {:.1}MB (WAL {:.1}MB)", snap["db"]["db_mb"].as_f64().unwrap_or(0.0), snap["db"]["wal_mb"].as_f64().unwrap_or(0.0)));
+    if let Some(n) = snap["nodes"].as_array().and_then(|a| a.iter().find(|n| n["seen_age_s"].as_i64().is_none_or(|x| x <= 600))) { if let Some(g) = n["disk"]["free_gb"].as_f64() { parts.push(format!("{} {g:.0}GB free{}", n["kind"].as_str().unwrap_or("node"), n["ram"]["used_pct"].as_f64().map(|u| format!(", {u:.0}% RAM")).unwrap_or_default())); } }
+    if let Some(pm) = snap["quotas"]["providers"].as_object() { let qs: Vec<String> = pm.iter().filter(|(_, v)| v["available"] != false).filter_map(|(k, v)| v["buckets"].as_array().and_then(|b| b.iter().filter(|x| x["disabled"] != true).filter_map(|x| x["remaining_pct"].as_f64()).reduce(f64::min)).or_else(|| v["remaining_pct"].as_f64()).map(|r| format!("{}:{r:.0}%", if k == "antigravity" { "agy" } else { k.as_str() }))).collect(); if !qs.is_empty() { parts.push(format!("Quotas {}", qs.join(" "))); } }
+    if snap["sleep_window"]["in_sleep_window"] == true { parts.push(format!("Sleep {}", snap["sleep_window"]["window"].as_str().unwrap_or("active"))); }
+    if !alerts.is_empty() { parts.push(format!("Alerts: {}", alerts.iter().take(2).filter_map(|a| a["summary"].as_str()).collect::<Vec<_>>().join("; "))); }
+    let out = format!("[System Vitals | {}]", parts.join(" | ")); if out.chars().count() > 400 { format!("{}…]", out.chars().take(398).collect::<String>()) } else { out }
+}
+fn probe_vm(hive: &Hive) -> Value {
+    let aw = hive.running.lock().unwrap().len().max(hive.db.get("select count(*) as n from agents where status='working'", &[]).and_then(|r| r["n"].as_u64()).unwrap_or(0) as usize);
+    if hive.is_stub() { return json!({"disk": {}, "ram": {}, "cpu": {}, "heavy_jobs": [], "agy_home_count": 0, "active_workers": aw}); }
+    let tgt = if hive.state.exists() { hive.state.to_string_lossy().into_owned() } else { "/".into() };
+    let mut disk = cmd_out("df", &["-kP", &tgt], None, 2).and_then(|o| { let c: Vec<&str> = o.lines().rev().find(|l| !l.trim().is_empty())?.split_whitespace().collect(); let (tk, ak) = (c.get(1)?.parse::<f64>().ok()?, c.get(3)?.parse::<f64>().ok()?); let up = c.get(4)?.trim_end_matches('%').parse::<f64>().unwrap_or_else(|_| if tk > 0.0 { ((tk - ak) / tk * 100.0).clamp(0.0, 100.0) } else { 0.0 }); Some(json!({"free_gb": r1(ak / 1_048_576.0), "total_gb": r1(tk / 1_048_576.0), "used_pct": r1(up)})) }).unwrap_or_else(|| json!({}));
+    if let Some(pct) = cmd_out("df", &[if cfg!(target_os = "macos") { "-i" } else { "-iP" }, &tgt], None, 2).and_then(|o| o.lines().rev().find(|l| !l.trim().is_empty())?.split_whitespace().rev().find(|t| t.ends_with('%'))?.trim_end_matches('%').parse::<f64>().ok()) { disk["inode_used_pct"] = json!(r1(pct)); }
+    let ram = if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
+        let kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok());
+        let (t, av) = (kb("MemTotal:").unwrap_or(0.0), kb("MemAvailable:").unwrap_or_else(|| kb("MemFree:").unwrap_or(0.0) + kb("Buffers:").unwrap_or(0.0) + kb("Cached:").unwrap_or(0.0)));
+        if t > 0.0 { json!({"total_mb": (t / 1024.0).round() as u64, "avail_mb": (av / 1024.0).round() as u64, "used_pct": r1(((t - av) / t * 100.0).clamp(0.0, 100.0))}) } else { json!({}) }
+    } else if let Some(tb) = cmd_out("/usr/sbin/sysctl", &["-n", "hw.memsize"], None, 2).and_then(|o| o.trim().parse::<u64>().ok()).filter(|&b| b > 0) {
+        let (tmb, vm) = (tb as f64 / 1_048_576.0, cmd_out("/usr/bin/vm_stat", &[], None, 2).unwrap_or_default());
+        let pg = vm.lines().next().and_then(|l| l.split("page size of ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(16_384);
+        let pgs: u64 = vm.lines().map(str::trim).filter(|t| ["Pages free:", "Pages inactive:", "Pages speculative:"].iter().any(|p| t.starts_with(p))).filter_map(|t| t.split_once(':')?.1.trim().trim_end_matches('.').parse::<u64>().ok()).sum();
+        let amb = ((pgs as f64 * pg as f64) / 1_048_576.0).min(tmb);
+        json!({"total_mb": tmb.round() as u64, "avail_mb": amb.round() as u64, "used_pct": r1(((tmb - amb) / tmb * 100.0).clamp(0.0, 100.0))})
+    } else { json!({}) };
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1).max(1);
+    let l1 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok()).or_else(|| cmd_out("/usr/sbin/sysctl", &["-n", "vm.loadavg"], None, 2).and_then(|o| o.trim().trim_matches(|c| matches!(c, '{' | '}' | ' ')).split_whitespace().next()?.parse::<f64>().ok()));
+    let mut jobs: Vec<(f64, Value)> = cmd_out("ps", &["-eo", "pid,pcpu,pmem,comm"], None, 2).unwrap_or_default().lines().skip(1).filter_map(|l| { let mut it = l.split_whitespace(); let (pid, pc, pm, cmd) = (it.next()?.parse::<u32>().ok()?, it.next()?.parse::<f64>().ok()?, it.next()?.parse::<f64>().ok()?, it.next()?.rsplit('/').next()?); (pc >= 5.0 || pm >= 3.0).then(|| (pc + pm, json!({"pid": pid, "cpu_pct": r1(pc), "mem_pct": r1(pm), "cmd": short(cmd, 48)}))) }).collect();
+    jobs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let agy = std::fs::read_dir(&hive.state).into_iter().flatten().flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("agy-home-"))).count();
+    json!({"disk": disk, "ram": ram, "cpu": match l1 { Some(v) => json!({"cores": cores, "load1": r2(v), "load_per_cpu": r2(v / cores as f64)}), None => json!({"cores": cores}) }, "heavy_jobs": jobs.into_iter().take(5).map(|(_, v)| v).collect::<Vec<_>>(), "agy_home_count": agy, "active_workers": aw})
+}
+fn collect_nodes_vitals(db: &Db, ts: i64) -> Vec<Value> {
+    db.all("select id, kind, coalesce(display_name, name) as name, seen, meta from nodes order by seen desc limit 16", &[]).into_iter().filter_map(|r| {
+        let mv = Value::Object(serde_json::from_str::<Value>(&s(&r["meta"])).ok()?["vitals"].as_object()?.clone());
+        let (seen, (df, dt), (ra, rt)) = (r["seen"].as_i64().unwrap_or(0), (mv["disk"]["free_gb"].as_f64().or_else(|| mv["disk_free_gb"].as_f64()), mv["disk"]["total_gb"].as_f64().or_else(|| mv["disk_total_gb"].as_f64())), (mv["ram"]["avail_gb"].as_f64().or_else(|| mv["ram_avail_gb"].as_f64()), mv["ram"]["total_gb"].as_f64().or_else(|| mv["ram_total_gb"].as_f64())));
+        let rp = mv["ram"]["used_pct"].as_f64().or_else(|| match (ra, rt) { (Some(a), Some(t)) if t > 0.0 => Some(r1(((t - a) / t * 100.0).clamp(0.0, 100.0))), _ => None });
+        let (cores, l1) = (mv["cpu"]["cores"].as_u64().or_else(|| mv["cpu_cores"].as_u64()).unwrap_or(0), mv["cpu"]["load1"].as_f64().or_else(|| mv["load1"].as_f64()));
+        let lpc = mv["cpu"]["load_per_cpu"].as_f64().or_else(|| match (l1, cores) { (Some(l), c) if c > 0 => Some(r2(l / c as f64)), _ => None });
+        Some(json!({"id": r["id"], "kind": r["kind"], "name": r["name"], "seen": seen, "seen_age_s": (ts - seen).max(0) / 1000, "online": crate::hive::node_online(&r), "disk": {"free_gb": df.filter(|&g| !(g == 0.0 && dt == Some(0.0))), "total_gb": dt, "used_pct": mv["disk"]["used_pct"].as_f64().or_else(|| mv["disk_used_pct"].as_f64()), "inode_used_pct": mv["disk"]["inode_used_pct"].as_f64().or_else(|| mv["inode_pct"].as_f64())}, "ram": {"avail_gb": ra, "total_gb": rt, "used_pct": rp}, "cpu": {"cores": cores, "load1": l1, "load_per_cpu": lpc}, "battery_pct": mv["battery_pct"], "power_source": mv["power_source"], "clamshell_closed": mv["clamshell_closed"], "heavy_jobs": mv["heavy_jobs"], "heavy_jobs_total": mv["heavy_jobs_total"]}))
+    }).collect()
+}
+fn read_egress_and_sleep(db: &Db, is_stub: bool, now_sec: i64) -> (Value, Value) {
+    let mut egress = json!({});
+    if !is_stub {
+        let mut ep: Vec<PathBuf> = std::env::var("HIVE_EGRESS_STATE_PATH").ok().filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
+        ep.extend([PathBuf::from("/run/devbox-cost-guard/state.json"), PathBuf::from("/var/lib/devbox-cost-guard/state.json")]);
+        if let Some(mut v) = ep.into_iter().find_map(|p| std::fs::read_to_string(p).ok().and_then(|r| serde_json::from_str::<Value>(&r).ok()).filter(Value::is_object)) {
+            if v["used_pct"].as_f64().is_none() { if let (Some(u), Some(c)) = (v["used_gb"].as_f64().or_else(|| v["egress_gb"].as_f64()).or_else(|| v["egress_bytes"].as_f64().map(|b| b / 1_073_741_824.0)), v["cap_gb"].as_f64().or_else(|| v["limit_gb"].as_f64()).or_else(|| v["cap_bytes"].as_f64().map(|b| b / 1_073_741_824.0))) { if c > 0.0 { v["used_pct"] = json!(r1((u / c * 100.0).clamp(0.0, 100.0))); } } }
+            egress = v;
+        }
+        let mut sp: Vec<PathBuf> = std::env::var("HIVE_SLEEP_POLICY_PATH").ok().filter(|v| !v.is_empty()).map(PathBuf::from).into_iter().collect();
+        if let Ok(h) = std::env::var("HOME") { if !h.is_empty() { sp.push(PathBuf::from(h).join(".config/hive/sleep-policy.json")); } }
+        if let Some(raw) = sp.into_iter().find_map(|p| std::fs::read_to_string(p).ok()) { return (egress, parse_sleep_window_policy(&raw, now_sec)); }
+    }
+    let sleep = db.get("select data_json from objects where status not in ('deleted','archived') and (kind='sleep_policy' or scope='sleep_policy' or lower(scope) like '%sleep%') order by updated desc, id desc limit 1", &[]).map(|r| parse_sleep_window_policy(&s(&r["data_json"]), now_sec)).unwrap_or_else(|| json!({"enabled": false, "in_sleep_window": false}));
+    (egress, sleep)
+}
+fn collect_repo_and_ci(hive: &Hive, ts: i64) -> (Value, Value) {
+    let Some(repo) = hive.repo.as_deref().filter(|_| !hive.is_stub()) else { return (json!({}), json!({})); };
+    { let g = hive.vitals.lock().unwrap(); if g.repo_refreshed_at > 0 && ts - g.repo_refreshed_at < 300_000 && g.repo_cache.is_object() { return (g.repo_cache["repo"].clone(), g.repo_cache["ci"].clone()); } }
+    let (head, behind, dirty) = (crate::vm::head_sha(repo), cmd_out("git", &["rev-list", "--count", "HEAD..origin/main"], Some(repo), 3).and_then(|o| o.trim().parse::<i64>().ok()).unwrap_or(0), cmd_out("git", &["status", "--porcelain", "-uno"], Some(repo), 3).is_some_and(|o| !o.trim().is_empty()));
+    let (tmt, emt) = (std::fs::metadata(repo.join("target/release/hive-server")).and_then(|m| m.modified()).ok(), std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    let (hsec, bsec) = (cmd_out("git", &["log", "-1", "--format=%ct"], Some(repo), 3).and_then(|o| o.trim().parse::<u64>().ok()), tmt.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()));
+    let bin_stale = match (tmt, emt) { (Some(t), Some(e)) if t > e => true, _ => matches!((hsec, bsec), (Some(h), Some(b)) if h > b + 60) };
+    let ci = cmd_out("gh", &["run", "list", "--limit", "1", "--json", "conclusion,status,name,headSha"], Some(repo), 4).and_then(|o| serde_json::from_str::<Value>(&o).ok()).and_then(|v| v.as_array()?.first().cloned()).map(|r| { let c = s(&r["conclusion"]).to_ascii_lowercase(); json!({"status": if !c.is_empty() { c } else { s(&r["status"]).to_ascii_lowercase() }, "name": r["name"], "head_sha": r["headSha"]}) }).unwrap_or_else(|| json!({}));
+    let mut g = hive.vitals.lock().unwrap(); g.repo_cache = json!({"repo": {"head": head, "behind_main": behind, "dirty": dirty, "bin_stale": bin_stale}, "ci": ci}); g.repo_refreshed_at = ts;
+    (g.repo_cache["repo"].clone(), g.repo_cache["ci"].clone())
+}
+impl Hive {
+    pub fn record_slow_http(&self, ms: u64, label: &str) { if let Ok(mut g) = self.vitals.lock() { if g.slow_http.len() >= 64 { g.slow_http.pop_front(); } g.slow_http.push_back((now(), ms, short(label, 120))); } }
+    pub fn collect_vitals(&self) -> Value {
+        let ts = now(); let fmb = |f: &str| std::fs::metadata(self.state.join(f)).map(|m| r2(m.len() as f64 / 1_048_576.0)).unwrap_or(0.0);
+        let (pc, ps, fc) = self.db.get("select (select page_count from pragma_page_count) as pc, (select page_size from pragma_page_size) as ps, (select freelist_count from pragma_freelist_count) as fc", &[]).map(|r| (r["pc"].as_i64().unwrap_or(0), r["ps"].as_i64().unwrap_or(4096), r["fc"].as_i64().unwrap_or(0))).unwrap_or((0, 4096, 0));
+        let (cut, mut hc, mut hmax, mut hrec) = (ts.saturating_sub(900_000), 0usize, 0u64, Vec::new());
+        if let Ok(g) = self.vitals.lock() { for (at, ms, lbl) in g.slow_http.iter().rev().filter(|(at, _, _)| *at >= cut) { hc += 1; hmax = hmax.max(*ms); if hrec.len() < 12 { hrec.push(json!({"at": at, "ms": ms, "label": lbl})); } } }
+        let apr = self.db.get("select count(*) as n, min(at) as oldest from approvals where status='pending'", &[]).unwrap_or_else(|| json!({}));
+        let (pend, oldest_m) = (apr["n"].as_u64().unwrap_or(0), if apr["n"].as_u64().unwrap_or(0) > 0 { apr["oldest"].as_i64().filter(|&a| a > 0).map(|a| r1((ts - a).max(0) as f64 / 60_000.0)).unwrap_or(0.0) } else { 0.0 });
+        let crows = self.db.all("select id, title, status, data_json from objects where status not in ('deleted','archived') and (lower(kind) like '%colab%' or lower(scope) like '%colab%' or lower(title) like '%colab%') order by updated desc limit 4", &[]);
+        let colab = if crows.is_empty() { json!({}) } else { let (mut low, mut items) = (false, Vec::new()); for r in crows { let d: Value = serde_json::from_str(&s(&r["data_json"])).unwrap_or(Value::Null); let rem = d["remaining_cu"].as_f64().or_else(|| d["compute_units"].as_f64()).or_else(|| d["cu"].as_f64()); if d["low_cu"] == true || rem.is_some_and(|c| c < 15.0) { low = true; } items.push(json!({"id": r["id"], "title": r["title"], "status": r["status"], "remaining_cu": rem, "gpu": d["gpu"]})); } json!({"low_cu": low, "items": items}) };
+        let ((egress, sleep_window), (repo, ci)) = (read_egress_and_sleep(&self.db, self.is_stub(), ts / 1000), collect_repo_and_ci(self, ts));
+        let mut snap = json!({"collected_at": ts, "vm": probe_vm(self), "db": {"db_mb": fmb("hive.db"), "wal_mb": fmb("hive.db-wal"), "shm_mb": fmb("hive.db-shm"), "page_count": pc, "freelist_pages": fc, "freelist_mb": r2((fc.max(0) as f64 * ps.max(0) as f64) / 1_048_576.0), "slow_sql": self.db.slow_sql_stats()}, "http": {"slow_http": {"count_15m": hc, "max_ms_15m": hmax, "recent": hrec}}, "nodes": collect_nodes_vitals(&self.db, ts), "quotas": crate::api::provider_quotas(self, false), "approvals": {"pending": pend, "oldest_age_mins": oldest_m}, "egress": egress, "sleep_window": sleep_window, "colab": colab, "repo": repo, "ci": ci});
+        let (alerts, pressure) = evaluate_alerts_and_pressure(&snap);
+        snap["brief"] = json!(format_vitals_brief(&snap, pressure, &alerts)); snap["pressure"] = json!(pressure.as_str()); snap["alerts"] = json!(alerts); snap
+    }
+    pub fn refresh_vitals(&self) -> Value { let snap = self.collect_vitals(); let mut g = self.vitals.lock().unwrap(); g.snapshot = snap.clone(); g.refreshed_at = now(); snap }
+    pub fn vitals_snapshot(&self, refresh: bool) -> Value { if !refresh { let g = self.vitals.lock().unwrap(); if g.refreshed_at > 0 && now() - g.refreshed_at < 20_000 && g.snapshot.is_object() { return g.snapshot.clone(); } } self.refresh_vitals() }
+    pub fn vitals_brief_line(&self) -> String { let snap = self.vitals_snapshot(false); snap["brief"].as_str().filter(|b| !b.is_empty()).map(String::from).unwrap_or_else(|| { let (a, p) = evaluate_alerts_and_pressure(&snap); format_vitals_brief(&snap, p, &a) }) }
+    pub fn vitals_alerts(&self) -> Value { match self.vitals_snapshot(false)["alerts"].clone() { Value::Array(a) => Value::Array(a), _ => json!([]) } }
+    pub fn vitals_alerts_only_brief(&self) -> String {
+        let snap = self.vitals_snapshot(false); let alerts = snap["alerts"].as_array().cloned().unwrap_or_default(); if alerts.is_empty() { return String::new(); }
+        let items: Vec<String> = alerts.iter().take(6).map(|a| { let (sv, sm, ac) = (a["severity"].as_str().unwrap_or("warn").to_ascii_uppercase(), a["summary"].as_str().unwrap_or(""), a["action"].as_str().unwrap_or("")); if ac.is_empty() { format!("[{sv}] {sm}") } else { format!("[{sv}] {sm} -> {ac}") } }).collect();
+        format!("[SYSTEM VITALS ALERT (pressure={}): {}]", snap["pressure"].as_str().unwrap_or("warn"), short(&items.join(" | "), 600))
+    }
+    pub fn backpressure_decision(&self, is_owner_interactive: bool) -> BackpressureDecision {
+        if is_owner_interactive || self.is_stub() { BackpressureDecision::Allow } else { backpressure_for_snapshot(&self.vitals_snapshot(false), false) }
+    }
+    pub fn check_spin_breaker(&self, task_id: i64) -> Result<(), String> {
+        if task_id <= 0 { return Ok(()); }
+        let (mut g, ts) = (self.vitals.lock().unwrap(), now());
+        if let Some(r) = g.tripped_spins.get(&task_id) { return Err(r.clone()); }
+        if g.spin_history.len() > 256 { g.spin_history.retain(|_, q| q.back().is_some_and(|&t| ts - t <= 600_000)); }
+        if record_spin_attempt(g.spin_history.entry(task_id).or_default(), ts, 600_000, 12) { let r = format!("Spin circuit breaker tripped on task #{task_id}: >12 automated turns within 10 minutes."); g.tripped_spins.insert(task_id, r.clone()); return Err(r); }
+        Ok(())
+    }
+    pub fn reset_spin_breaker(&self, task_id: i64) { let mut g = self.vitals.lock().unwrap(); g.spin_history.remove(&task_id); g.tripped_spins.remove(&task_id); }
+    pub fn trip_spin_breaker(self: &Arc<Self>, agent: i64, task_id: i64, reason: &str) {
+        let (ts, why) = (now(), if reason.trim().is_empty() { "Spin circuit breaker tripped (>12 automated turns in 10m)." } else { reason.trim() });
+        if task_id > 0 { self.vitals.lock().unwrap().tripped_spins.insert(task_id, why.into()); self.db.run("update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need='Inspect spin loop or reply to reset circuit breaker.', progress=?, updated=? where id=? and status not in ('done','dropped')", args!(why, format!("Paused by spin breaker: {}", short(why, 120)), ts, task_id)); }
+        if agent > 0 { self.bump_runner_epoch(agent); self.kill_running(agent); self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent)); }
+        self.log(agent, task_id, 0, "hive", &format!("Spin breaker tripped: {why}")); self.bump();
+    }
+    pub fn maybe_run_closed_loop_remediation(self: &Arc<Self>) {
+        if self.is_stub() { return; }
+        let (snap, ts) = (self.vitals_snapshot(false), now());
+        let (wal, fl, fg, ah) = (snap["db"]["wal_mb"].as_f64().unwrap_or(0.0), snap["db"]["freelist_mb"].as_f64().unwrap_or(0.0), snap["vm"]["disk"]["free_gb"].as_f64(), snap["vm"]["agy_home_count"].as_u64().unwrap_or(0));
+        let (dp, dc, dh) = { let mut g = self.vitals.lock().unwrap(); let p = (wal >= 40.0 || fl >= 80.0) && ts - g.last_db_prune_at >= 300_000; if p { g.last_db_prune_at = ts; } let c = (fg.is_some_and(|v| v < 20.0) || ah >= 10) && ts - g.last_state_clean_at >= 300_000; if c { g.last_state_clean_at = ts; } let h = fg.is_some_and(|v| v < 18.0) && Path::new("/usr/local/sbin/hive-disk-hygiene.sh").exists() && ts - g.last_disk_hygiene_at >= 600_000; if h { g.last_disk_hygiene_at = ts; } (p, c, h) };
+        if dp { let (c, l) = self.db.prune_ephemeral(); self.log(0, 0, 0, "hive", &format!("Vitals auto-remediation pruned DB (calls={c}, logs={l}).")); }
+        if dc { let n = self.cleanup_ephemeral_state_dir(); if n > 0 { self.log(0, 0, 0, "hive", &format!("Vitals auto-remediation cleaned {n} stale state entries.")); } }
+        if dh { std::thread::spawn(|| { let _ = Command::new("/usr/local/sbin/hive-disk-hygiene.sh").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); }); }
+        let crits: Vec<(String, String, String, String)> = snap["alerts"].as_array().into_iter().flatten().filter(|a| a["severity"] == "crit").map(|a| (s(&a["id"]), s(&a["scope"]), s(&a["summary"]), s(&a["action"]))).filter(|(id, _, _, _)| !id.is_empty()).collect();
+        let active: HashSet<String> = crits.iter().map(|(id, _, _, _)| id.clone()).collect();
+        let ready: Vec<_> = { let mut g = self.vitals.lock().unwrap(); g.crit_since.retain(|k, _| active.contains(k)); crits.into_iter().filter(|(id, _, _, _)| { let since = *g.crit_since.entry(id.clone()).or_insert(ts); ts - since >= 120_000 && g.last_remediation_at.get(id).copied().unwrap_or(0) <= ts - 6 * 3_600_000 }).collect() };
+        for (id, scope, summary, action) in ready {
+            let (title, pfx) = (format!("Auto-remediate: {}", short(&summary, 64)), format!("Auto-remediate: {}%", summary.split([':', '(']).next().unwrap_or(&summary).trim()));
+            if self.db.get("select 1 from tasks where status not in ('done','dropped') and (title=? or title like ?) limit 1", args!(title.clone(), pfx)).is_some() || !self.bg_budget_ok("vitals-remediation", 3) { continue; }
+            self.vitals.lock().unwrap().last_remediation_at.insert(id.clone(), ts);
+            let prompt = format!("Autonomous System Vitals remediation [R623] for persistent critical alert `{id}` (scope `{scope}`).\nAlert: {summary}\nAction: {action}\nCall `inspect(kind=\"vitals\")`, diagnose root cause, apply safe reversible remediation, verify recovery, and report evidence.");
+            if let Ok(st) = self.start_direct_session(&json!({"title": title, "project": "hive", "node": "vitals", "prompt": prompt})) { self.log(0, st["id"].as_i64().unwrap_or(0), 0, "vitals-remediation", &format!("Dispatched remediation for {id}: {summary}")); break; }
+        }
+    }
+}

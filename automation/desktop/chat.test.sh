@@ -175,12 +175,30 @@ struct ChatTests {
         let rows: [[String: Any]] = [
             ["who": "owner", "text": "Owner reply"],
             ["who": "orchestrator", "text": "Orchestrator instruction"],
+            ["who": "hive", "text": "Hive status notice"],
             ["who": "session input", "text": "Original full instructions"],
             ["who": "model input", "text": "Worker turn input"],
         ]
         let entries = IdeStore.entries(rows, inTask: true)
-        precondition(entries.count == 3 && !entries.contains { $0.who == "model input" }, "Session instructions stay visible while repetitive model input turns are hidden")
-        precondition(entries[1].who == "orchestrator", "Orchestrator must retain attribution")
+        precondition(entries.count == 3 && !entries.contains { $0.who == "model input" || $0.who == "orchestrator" }, "Session instructions and hive notices stay visible while internal orchestrator and model input turns are hidden (R620)")
+        precondition(entries[1].who == "hive" && entries[1].text == "Hive status notice", "Hive notices must stay visible without internal orchestrator rows")
+        let defaultSourceTask = TaskItem(id: 991, title: "Default", status: "working", project: "", need: "", updated: 1)
+        precondition(defaultSourceTask.sourceLabel == "Hive" && defaultSourceTask.harness == "Hive", "Non-external non-direct tasks must report Hive sourceLabel, never Orchestrator (R620)")
+        precondition(display.sourceLabel(999999) == "Hive", "IdeStore.sourceLabel fallback must be Hive, never Orchestrator")
+        let orchFiltered = ChatView.visibleRows(from: [ChatEntry(id: 1, who: "owner", text: "Hi"), ChatEntry(id: 2, who: "orchestrator", text: "Internal routing"), ChatEntry(id: 3, who: "hive", text: "Ready")], hasChecklist: false, showRawReplies: true, isWaiting: false)
+        precondition(orchFiltered.count == 2 && !orchFiltered.contains { if case .message(let m) = $0 { return m.who == "orchestrator" }; return false }, "ChatView.visibleRows must never expose who == orchestrator")
+        // PendingMessage fixed createdAt timestamp & pollStartedAt race protection + RecentSendDedup 2.0s alignment
+        precondition(RecentSendDedup.defaultWindow == 2.0, "RecentSendDedup default window must match Composer 2.0s")
+        let tPoll0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let tSend1 = Date(timeIntervalSince1970: 1_700_000_001)
+        let tPoll2 = Date(timeIntervalSince1970: 1_700_000_002)
+        var pm = IdeStore.PendingMessage(id: -1, target: 42, folder: "", text: "Deploy now", createdAt: tSend1, sent: true, sentAt: tSend1)
+        precondition(pm.createdAtMs == Int64(tSend1.timeIntervalSince1970 * 1000), "PendingMessage timestamp must stay fixed to creation time")
+        precondition(!IdeStore.shouldClearPendingMessage(pm, target: 42, folder: "", pollStartedAt: tPoll0, after: 100, returnedRows: []), "In-flight pre-send poll returning empty delta must NOT wipe newly sent pending message")
+        precondition(IdeStore.shouldClearPendingMessage(pm, target: 42, folder: "", pollStartedAt: tPoll0, after: 100, returnedRows: [["id": 101, "who": "owner", "text": "Deploy now"]]), "Poll returning matching server owner row must clear pending message")
+        precondition(IdeStore.shouldClearPendingMessage(pm, target: 42, folder: "", pollStartedAt: tPoll2, after: 100, returnedRows: []), "Post-send poll started after sentAt may clear sent pending message")
+        pm.sent = false
+        precondition(!IdeStore.shouldClearPendingMessage(pm, target: 42, folder: "", pollStartedAt: tPoll2, after: 100, returnedRows: []), "Unsent pending message must stay visible until POST finishes or appears in server rows")
         let brief = String(repeating: "long worker instructions ", count: 100)
         let workerRows: [[String: Any]] = [
             ["who": "needs you", "text": "Approval needed. Needs: Please approve."],

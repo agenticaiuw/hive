@@ -223,7 +223,7 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
         if parts.is_empty() { String::new() } else { format!("Hive Knowledge Atlas ({}; raw ~{raw_tokens} tok): pull full records or receipts on demand via `memory(action=\"search\", query=...)` or `objects(action=\"list\", kind=...)`.", parts.join(", ")) }
     };
     if cfg["enabled"] != true {
-        return json!({"mode":mode,"source":"disabled","brief_text":"","memory_ids":[],"token_estimate":0,"raw_kb_tokens":raw_tokens,"compression_pct":100.0,"manifest":manifest,"rev":rev,"compiled_at":ts,"manual_override":false});
+        return json!({"mode":mode,"source":"disabled","brief_text":"","memory_ids":[],"token_estimate":0,"raw_kb_tokens":raw_tokens,"compression_pct":100.0,"manifest":manifest,"rev":rev,"compiled_at":ts,"manual_override":false,"vitals_brief":hive.vitals_brief_line(),"vitals_alerts":hive.vitals_alerts()});
     }
     let budget = max_tokens_override.unwrap_or_else(|| cfg[if in_ws { "workspace_tokens" } else { "personal_tokens" }].as_u64().unwrap_or(DEFAULT_PERSONAL_TOKENS as u64) as usize).clamp(200, 32000);
     let max_chars = budget * CPT;
@@ -234,7 +234,7 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
             let full = if atlas.is_empty() || txt.contains("Hive Knowledge Atlas") { txt } else { format!("{txt}\n\n{atlas}") };
             let tok = (full.chars().count() + CPT - 1) / CPT;
             let comp = if raw_tokens > 0 { ((1.0 - tok as f64 / raw_tokens as f64).clamp(0.0, 1.0) * 1000.0).round() / 10.0 } else { 0.0 };
-            return json!({"mode":mode,"source":if manual { "owner_edited" } else { "synthesized" },"brief_text":full,"memory_ids":saved["memory_ids"].as_array().cloned().unwrap_or_default(),"token_estimate":tok,"budget_tokens":budget,"raw_kb_tokens":raw_tokens,"compression_pct":comp,"manifest":manifest,"rev":rev,"compiled_at":saved["compiled_at"].as_i64().unwrap_or(ts),"manual_override":manual});
+            return json!({"mode":mode,"source":if manual { "owner_edited" } else { "synthesized" },"brief_text":full,"memory_ids":saved["memory_ids"].as_array().cloned().unwrap_or_default(),"token_estimate":tok,"budget_tokens":budget,"raw_kb_tokens":raw_tokens,"compression_pct":comp,"manifest":manifest,"rev":rev,"compiled_at":saved["compiled_at"].as_i64().unwrap_or(ts),"manual_override":manual,"vitals_brief":hive.vitals_brief_line(),"vitals_alerts":hive.vitals_alerts()});
         }
     }
 
@@ -276,7 +276,7 @@ pub fn compile_context_brief(hive: &Hive, folder: &str, project: &str, max_token
     };
     let tok = if brief_text.is_empty() { 0 } else { (brief_text.chars().count() + CPT - 1) / CPT };
     let comp = if raw_tokens > 0 && tok > 0 { ((1.0 - tok as f64 / raw_tokens as f64).clamp(0.0, 1.0) * 1000.0).round() / 10.0 } else { 0.0 };
-    json!({"mode":mode,"source":"compiled","brief_text":brief_text,"memory_ids":mem_ids,"token_estimate":tok,"budget_tokens":budget,"raw_kb_tokens":raw_tokens,"compression_pct":comp,"manifest":manifest,"rev":rev,"compiled_at":ts,"manual_override":false})
+    json!({"mode":mode,"source":"compiled","brief_text":brief_text,"memory_ids":mem_ids,"token_estimate":tok,"budget_tokens":budget,"raw_kb_tokens":raw_tokens,"compression_pct":comp,"manifest":manifest,"rev":rev,"compiled_at":ts,"manual_override":false,"vitals_brief":hive.vitals_brief_line(),"vitals_alerts":hive.vitals_alerts()})
 }
 
 #[cfg(test)]

@@ -111,6 +111,13 @@ grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSource
 grep -q 'newerSourceAvailable ? \.available : ((staleOnDisk || stagedPending) ? \.readyToRestart : \.upToDate)' "$SYNC" || fail "RuntimeSync.swift macUpdatePhase must prioritize newerSourceAvailable over staleOnDisk/stagedPending"
 grep -q 'func effectiveReadySha(runningSha: String?, diskSha: String?, pendingSha: String?, staleOnDisk: Bool, stagedPending: Bool)' "$SYNC" || fail "RuntimeSync.swift missing effectiveReadySha"
 grep -q 'func selectNewestInstallSource(' "$SYNC" || fail "RuntimeSync.swift missing selectNewestInstallSource"
+grep -q 'func fallbackRemoteReleaseSha(' "$SYNC" || fail "RuntimeSync.swift missing fallbackRemoteReleaseSha"
+grep -q 'func extractBuildErrorLine(' "$SYNC" || fail "RuntimeSync.swift missing extractBuildErrorLine"
+grep -q 'last-update-build\.log' "$SYNC" || fail "RuntimeSync.swift missing last-update-build.log capture"
+grep -q 'lastInstallError' "$SYNC" || fail "RuntimeSync.swift missing persistent lastInstallError state"
+grep -q 'FileManager.default.fileExists(atPath: repoDir) ? repoDir : home' "$SYNC" || fail "RuntimeSync.swift runLocalFastBuild must run from repoDir"
+grep -q 'isUpdateFailureDetail(s\.macUpdateDetail)' "$ROOT/automation/desktop/mac/CalmRailV5.swift" || fail "CalmRailV5.swift missing update failure visual cue"
+grep -q '\.help(s\.macUpdateDetail' "$ROOT/automation/desktop/mac/CalmRailV5.swift" || fail "CalmRailV5.swift missing .help(s.macUpdateDetail) on sidebar update button"
 grep -q 'fetchLatestRemoteReleaseSha' "$SYNC" || fail "RuntimeSync.swift missing uncached fetchLatestRemoteReleaseSha"
 ! (awk '/func isRemoteReleaseNewer\(/,/^    \}/' "$SYNC" | grep -qE 'guard !staleOnDisk|guard .*!stagedPending|!newerLocalSource') || fail "isRemoteReleaseNewer must not bail out when staleOnDisk, stagedPending, or newerLocalSource is true"
 ! (awk '/func refreshMacUpdateAvailability\(/,/^    \}/' "$SYNC" | grep -q 'if local\.stale || local\.stagedPending') || fail "refreshMacUpdateAvailability must still check remote releases when stale/staged"
@@ -165,6 +172,39 @@ if command -v swiftc >/dev/null 2>&1; then
         precondition(pick("aaaaaaa", rem: "ccccccc", head: "bbbbbbb", headAncRmt: true, app: "bbbbbbb", headAncA: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "bbbbbbb") == .buildLocal && pick("aaaaaaa", rem: "ccccccc", head: "ddddddd", remAncH: true, app: "ddddddd", remAncA: true, headAncA: true) == .stageLocalApp)
         precondition(pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 40, app: "ccccccc", appAt: 10, remAncA: true, headAncA: true) == .buildLocal && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true, dirtyAt: 20, app: "ccccccc", appAt: 30, remAncA: true, headAncA: true) == .stageLocalApp)
         precondition(pick("aaaaaaa", rem: "ccccccc", head: "eeeeeee") == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true) == .downloadRemote("ccccccc") && pick("aaaaaaa", rem: "ccccccc", head: "ccccccc", remAncH: true, headAncRmt: true, app: "ccccccc", remAncA: true, headAncA: true) == .stageLocalApp && pick("ccccccc", rem: "ccccccc", remAncR: true, head: "ccccccc", headAncR: true, remAncH: true, headAncRmt: true) == .none)
+        let cargoLog = """
+        [phase 2/5] Building Rust binaries (hive, hive-server)
+           Compiling hive-server v0.1.0 (/Users/you/hive/cloud/server)
+        \u{001B}[1m\u{001B}[31merror[E0425]\u{001B}[0m: cannot find value `missing_fn` in this scope
+          --> cloud/server/src/http.rs:42:9
+        warning: `hive-server` generated 1 warning
+        error: could not compile `hive-server` (bin "hive-server") due to 1 previous error
+        """
+        precondition(TestNS.extractBuildErrorLine(from: cargoLog) == "error[E0425]: cannot find value `missing_fn` in this scope")
+        let swiftLog = """
+        10 | let s = "ignored: error: string literal"
+        automation/desktop/mac/RuntimeSync.swift:42:9: error: cannot find 'bar' in scope
+        error: build failed
+        """
+        precondition(TestNS.extractBuildErrorLine(from: swiftLog) == "automation/desktop/mac/RuntimeSync.swift:42:9: error: cannot find 'bar' in scope")
+        precondition(TestNS.extractBuildErrorLine(from: "Compiling...\nerror: could not compile `hive`") == "error: could not compile `hive`")
+        let logDir = NSTemporaryDirectory() + "hive-update-log-test-\(UUID().uuidString)"
+        let logFile = logDir + "/last-update-build.log"
+        defer { try? FileManager.default.removeItem(atPath: logDir) }
+        let wipErr = TestNS.formatLocalBuildFailure(output: cargoLog, hasLocalWipEdits: true, writeLogTo: logFile)
+        precondition(TestNS.isUpdateFailureDetail(wipErr) && wipErr.contains("uncommitted edits") && wipErr.contains("error[E0425]: cannot find value `missing_fn` in this scope") && wipErr.contains("last-update-build.log"))
+        precondition((try? String(contentsOfFile: logFile, encoding: .utf8)) == cargoLog)
+        let cleanErr = TestNS.formatLocalBuildFailure(output: swiftLog, hasLocalWipEdits: false)
+        precondition(TestNS.isUpdateFailureDetail(cleanErr) && !cleanErr.contains("uncommitted edits") && cleanErr.contains("cannot find 'bar' in scope"))
+        precondition(TestNS.effectiveUpdateDetail(phase: .available, defaultDetail: "Local checkout has updates", lastInstallError: wipErr) == wipErr)
+        precondition(TestNS.effectiveUpdateDetail(phase: .readyToRestart, defaultDetail: "Installed", lastInstallError: wipErr) == "Installed")
+        precondition(TestNS.effectiveUpdateDetail(phase: .upToDate, defaultDetail: "Up to date", lastInstallError: wipErr) == "Up to date")
+        precondition(!TestNS.isUpdateFailureDetail("Local checkout has updates") && TestNS.isUpdateFailureDetail("Install failed: offline"))
+        precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .buildLocal, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == "ccccccc")
+        precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .buildLocal, effectiveReadySha: "aaaaaaa", remoteSha: "aaaaaaa", remAncReady: false) == nil)
+        precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .buildLocal, effectiveReadySha: "ccccccc", remoteSha: "bbbbbbb", remAncReady: true) == nil)
+        precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: true, failedChoice: .buildLocal, effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == nil)
+        precondition(TestNS.fallbackRemoteReleaseSha(forceLocalBuild: false, failedChoice: .downloadRemote("ccccccc"), effectiveReadySha: "aaaaaaa", remoteSha: "ccccccc", remAncReady: false) == nil)
         precondition(!TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: true) && TestHUD.shouldAutoRelaunch(appActive: false, hasKeyWindow: false, voiceBusy: false, newerAvailable: false) && TestHUD.primaryActionTitle(newerAvailable: true, installing: false) == "Install to Update" && TestHUD.primaryActionTitle(newerAvailable: true, installing: true) == "Installing…" && TestHUD.primaryActionTitle(newerAvailable: false, installing: false) == "Restart to Update" && TestHUD.headlineText(version: "1.889", newerAvailable: true, installing: false) == "Newer Hive update available" && TestHUD.headlineText(version: "1.889", newerAvailable: false, installing: false, stagedPending: true) == "Hive update is ready")
         print("SWIFT_OK")
     }
@@ -180,7 +220,8 @@ else
 fi
 
 # 4. .github/workflows YAML & CI speedup checks
-python3 - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'PY'
+if python3 -c "import yaml" >/dev/null 2>&1; then
+  python3 - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'PY'
 import sys, yaml
 for wf in sys.argv[1:]:
     with open(wf, "r", encoding="utf-8") as f:
@@ -202,6 +243,30 @@ assert "notarize_pair app.zip notary-app.log server.zip notary-server.log" in st
 assert "notarize_pair out/Hive-Server.dmg notary-server-dmg.log out/Hive-Mac.dmg notary-mac-dmg.log" in steps_run, "dmg notarization not parallelized"
 assert 'wait "$p1"' in steps_run and 'wait "$p2"' in steps_run, "missing wait in notarize_pair"
 PY
+else
+  ruby -ryaml - "$REL" "$ROOT/.github/workflows/check.yml" "$ROOT/.github/workflows/phone.yml" <<'RB'
+ARGV.each do |wf|
+  wraw = File.read(wf)
+  YAML.safe_load(wraw, aliases: true)
+  abort "#{wf} still references macos-15-intel" if wraw.include?("macos-15-intel")
+end
+doc = YAML.safe_load(File.read(ARGV[0]), aliases: true)
+mac = doc["jobs"]["mac"]
+abort "expected mac runs-on macos-15, got #{mac['runs-on']}" unless mac["runs-on"] == "macos-15"
+steps_run = mac["steps"].map { |s| s["run"].to_s }.join("\n")
+[
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "lipo -create",
+  "spctl -a -vv",
+  "xcrun stapler validate",
+  "notarize_pair app.zip notary-app.log server.zip notary-server.log",
+  "notarize_pair out/Hive-Server.dmg notary-server-dmg.log out/Hive-Mac.dmg notary-mac-dmg.log",
+  'wait "$p1"',
+  'wait "$p2"'
+].each { |needle| abort "missing #{needle}" unless steps_run.include?(needle) }
+RB
+fi
 ok "release.yml is valid YAML, uses macos-15, preserves universal builds + spctl, and parallelizes notarization"
 
 echo "ALL $pass CHECKS PASSED"

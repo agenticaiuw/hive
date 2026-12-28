@@ -532,3 +532,187 @@ fn subagent_auto_recovers_on_usage_limit_failover_and_transient_backoff_without_
 
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn db_open_preserves_and_repairs_owner_attribution_adds_indexes_and_prunes_ephemeral() {
+    let dir = std::env::temp_dir().join(format!("hive-track3-db-open-{}", now()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("hive.db");
+    let db_str = db_path.to_string_lossy().to_string();
+    {
+        let db = crate::db::Db::open(&db_str);
+        assert!(db.get("select 1 from sqlite_master where type='index' and name='log_request_id'", &[]).is_some());
+        assert!(db.get("select 1 from sqlite_master where type='index' and name='tasks_agent_id'", &[]).is_some());
+        let ss = db.slow_sql_stats();
+        assert_eq!((ss["count_15m"].as_u64(), ss["max_ms_15m"].as_u64(), ss["recent"].as_array().map(Vec::len)), (Some(0), Some(0), Some(0)));
+
+        let r_owner = db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','Build dark mode toggle','{}','done','')", &[]);
+        let r_worker = db.run("insert into requests(at,node,agent,text,context,status,reply) values(2,'worker:#5','','Worker escalation text','{}','done','')", &[]);
+        let r_mon = db.run("insert into requests(at,node,agent,text,context,status,reply) values(3,'monitor:#5','','Monitor check text','{}','done','')", &[]);
+        let t_owner = db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated) values(?,'hive','Dark mode','Build dark mode toggle','working',1,1,1)", args!(r_owner));
+        let t_quote = db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated) values(?,'hive','Contrast','Follow up on contrast','working',1,2,2)", args!(r_owner));
+
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(1,1,?,?,'owner','Build dark mode toggle')", args!(t_owner, r_owner));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(2,1,?,?,'orchestrator','Build dark mode toggle')", args!(t_owner, r_owner));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(3,1,?,?,'orchestrator','Follow up on contrast')", args!(t_quote, r_owner));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(4,1,?,?,'orchestrator','Internal orchestrator directive')", args!(t_owner, r_owner));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(5,1,?,?,'orchestrator','Worker escalation text')", args!(t_owner, r_worker));
+        db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(6,1,?,?,'orchestrator','Monitor check text')", args!(t_owner, r_mon));
+    }
+    for _ in 0..2 {
+        let db = crate::db::Db::open(&db_str);
+        let whos: Vec<String> = db.all("select who from log order by id", &[]).into_iter().map(|r| s(&r["who"])).collect();
+        assert_eq!(whos, vec!["owner", "owner", "owner", "orchestrator", "orchestrator", "orchestrator"]);
+    }
+    let db = crate::db::Db::open(&db_str);
+    let (ts, big) = (now(), "z".repeat(20_000));
+    let id_big_cmd = db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,0,'command',?)", args!(ts - 7 * 3_600_000, big));
+    let id_ctx = db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,0,'context','old ctx')", args!(ts - 8 * 86_400_000));
+    let id_jit = db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,0,'jit','old jit')", args!(ts - 8 * 86_400_000));
+    let id_inf = db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,0,'influence','old inf')", args!(ts - 8 * 86_400_000));
+    let id_keep = db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,1,0,'owner','keep forever')", args!(ts - 30 * 86_400_000));
+    let (_, logs_del) = db.prune_ephemeral();
+    assert_eq!(logs_del, 3);
+    let pruned_cmd = s(&db.get("select text from log where id=?", args!(id_big_cmd)).unwrap()["text"]);
+    assert!(pruned_cmd.len() < 4200 && pruned_cmd.ends_with("...[pruned]"));
+    assert!(db.get("select 1 from log where id in (?,?,?)", args!(id_ctx, id_jit, id_inf)).is_none());
+    assert!(db.get("select 1 from log where id=?", args!(id_keep)).is_some());
+    drop(db);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn fetch_task_log_window_hides_orchestrator_returns_restored_owner_and_handles_all_modes() {
+    let (hive, state) = test_hive("track3-log-window", true);
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'mac','','Initial request prompt','{}','direct','')", &[]);
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','W1','working',1,1)", &[]);
+    let t1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','T1','Initial request prompt','working',?,'direct',1,1)", args!(rid, aid));
+    let t2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'hive','T2','Sibling','working',?,'checklist',2,2)", args!(rid, aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(t1, aid));
+
+    let l_req = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(1,0,0,?,'owner via mac','Initial request prompt')", args!(rid));
+    let l_orch = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(2,?,?,?,'orchestrator','Internal hidden planner steer')", args!(aid, t1, rid));
+    let l_owner = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(3,?,?,?,'owner','Restored owner prompt')", args!(aid, t1, rid));
+    for i in 0..8 { hive.log(aid, t1, 0, "tool-item", &format!("early tool #{i}")); }
+    let l_sib = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(20,0,?,0,'owner','Sibling task owner note')", args!(t2));
+    let l_agent = hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(21,?,?,0,'agent','Latest agent reply')", args!(aid, t1));
+    for i in 0..12 { hive.log(aid, t1, 0, "command", &format!("late cmd #{i}")); }
+
+    let has = |rows: &[Value], id: i64| rows.iter().any(|r| r["id"].as_i64() == Some(id));
+    let asc = |rows: &[Value]| rows.windows(2).all(|w| w[0]["id"].as_i64().unwrap() < w[1]["id"].as_i64().unwrap());
+
+    // 1. Initial window (after=0)
+    let (w0, _) = fetch_task_log_window(&hive, true, aid, t1, (0, 0, 0, false, 10));
+    assert!(asc(&w0) && !has(&w0, l_orch) && has(&w0, l_req) && has(&w0, l_owner) && has(&w0, l_sib) && has(&w0, l_agent));
+
+    // 2. Older pagination (before=l_agent)
+    let (wb, _) = fetch_task_log_window(&hive, true, aid, t1, (0, l_agent, 0, false, 10));
+    assert!(asc(&wb) && !has(&wb, l_orch) && has(&wb, l_owner) && has(&wb, l_sib) && wb.iter().all(|r| r["id"].as_i64().unwrap() < l_agent));
+
+    // 3. Jump window (around=l_sib)
+    let (wa, _) = fetch_task_log_window(&hive, true, aid, t1, (0, 0, l_sib, false, 60));
+    assert!(asc(&wa) && !has(&wa, l_orch) && has(&wa, l_sib) && has(&wa, l_owner) && has(&wa, l_agent));
+
+    // 4. Incremental poll (after=l_owner), both normal & overflowed tail
+    let (wi, _) = fetch_task_log_window(&hive, true, aid, t1, (l_owner, 0, 0, false, 50));
+    assert!(asc(&wi) && !has(&wi, l_orch) && has(&wi, l_sib) && has(&wi, l_agent) && wi.iter().all(|r| r["id"].as_i64().unwrap() > l_owner));
+    let (wo, _) = fetch_task_log_window(&hive, true, aid, t1, (l_owner, 0, 0, false, 5));
+    assert!(asc(&wo) && !has(&wo, l_orch) && has(&wo, l_sib) && has(&wo, l_agent));
+
+    // 5. Single-task mode (is_sess=false) keeps request owner row and hides orchestrator & sibling-only rows
+    let (ws, _) = fetch_task_log_window(&hive, false, aid, t1, (0, 0, 0, false, 50));
+    assert!(asc(&ws) && !has(&ws, l_orch) && !has(&ws, l_sib) && has(&ws, l_req) && has(&ws, l_owner) && has(&ws, l_agent));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn node_hello_preserves_power_and_merges_vitals_via_json_patch() {
+    let (hive, state) = test_hive("track3-node-hello-patch", true);
+    let auth = format!("Bearer {}", new_token(&hive, "mac:Mac"));
+    let hello = |body: Value| handle(&hive, req("POST", "/api/node/hello", &[], &[("authorization", &auth)], &serde_json::to_vec(&body).unwrap(), "127.0.0.1"));
+
+    assert_eq!(hello(json!({"id":"mac-1","kind":"mac","name":"Mac","engine":"antigravity","platform":"darwin","tools":[],"locks":[]})).status, 200);
+    hive.db.run("update nodes set meta=json_set(meta, '$.power', 'awake', '$.power_at', 1700000000) where id='mac-1'", &[]);
+
+    assert_eq!(hello(json!({"id":"mac-1","kind":"mac","name":"Mac","tools":[],"vitals":{"cpu_pct":14.5,"mem_free_mb":8192}})).status, 200);
+    let m1: Value = serde_json::from_str(&s(&hive.db.get("select meta from nodes where id='mac-1'", &[]).unwrap()["meta"])).unwrap();
+    assert_eq!((m1["power"].as_str(), m1["power_at"].as_i64(), m1["engine"].as_str(), m1["platform"].as_str(), m1["vitals"]["cpu_pct"].as_f64()), (Some("awake"), Some(1700000000), Some("antigravity"), Some("darwin"), Some(14.5)));
+
+    // Subsequent 60s keepalive without vitals/power must never wipe power, power_at, or vitals.
+    assert_eq!(hello(json!({"id":"mac-1","kind":"mac","name":"Mac","tools":[]})).status, 200);
+    let m2: Value = serde_json::from_str(&s(&hive.db.get("select meta from nodes where id='mac-1'", &[]).unwrap()["meta"])).unwrap();
+    assert_eq!((m2["power"].as_str(), m2["power_at"].as_i64(), m2["vitals"]["mem_free_mb"].as_i64()), (Some("awake"), Some(1700000000), Some(8192)));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn project_slug_canonicalization_cross_machine_rules_noisy_hydration_and_needs_error_guard() {
+    let (hive, state) = test_hive("track3-proj-rules", true);
+
+    assert!(!ops::is_named_project("/Users/you/agenticaiuw") && !ops::is_named_project("C:\\Users\\you\\agenticaiuw") && ops::is_named_project("agenticaiuw"));
+    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/agenticaiuw"), "agenticaiuw");
+    assert_eq!(ops::resolve_project(&hive, "/Users/you/agenticaiuw", "/Users/you/agenticaiuw"), "agenticaiuw");
+    ops::touch_project(&hive, "/Users/you/agenticaiuw", &json!([]));
+    assert!(hive.db.get("select 1 from projects where slug='/Users/you/agenticaiuw'", &[]).is_none());
+
+    ops::upsert_project_full(&hive, Actor::owner(), "agenticaiuw-hub", "AgenticAIUW", "", None, (Some("/Users/you/agenticaiuw"), None)).unwrap();
+    assert_eq!(ops::resolve_project(&hive, "", "/Users/you/agenticaiuw"), "agenticaiuw-hub");
+
+    // Cross-machine folder:<mac-path> rule matches VM clone path by inferred project slug.
+    let r_match = ops::add_rule(&hive, "Preserve Han glyph metrics", "Preserve metrics", "folder:/Users/you/sinosphere-sans").unwrap();
+    let r_other = ops::add_rule(&hive, "Other repo rule", "Other repo", "folder:/Users/you/other-font").unwrap();
+    let vm_rules = ops::rules_for(&hive, &[], "", "", "/var/lib/hive/work/sinosphere-sans", "");
+    assert!(vm_rules.iter().any(|r| r["id"].as_i64() == Some(r_match)));
+    assert!(!vm_rules.iter().any(|r| r["id"].as_i64() == Some(r_other)));
+
+    // hydrate_rule uses exposures (not just acks) so 20 exposures + 2 overrides + 0 acks is NOT noisy.
+    assert_eq!(ops::hydrate_rule(json!({"id": 1, "text": "Use Svelte 5", "hits": 0, "exposures": 20, "acks": 0, "overrides": 2}))["noisy"], json!(false));
+    assert_eq!(ops::hydrate_rule(json!({"id": 2, "text": "Actually noisy", "hits": 0, "exposures": 2, "acks": 0, "overrides": 2}))["noisy"], json!(true));
+
+    // is_needs_error_row returns false for non-error/active/settled task statuses even if stale needs_is_error=1.
+    for st in ["working", "open", "done", "dropped", "waiting_on"] {
+        assert!(!ops::is_needs_error_row(&json!({"status": st, "needs_is_error": 1, "why": "stale"})));
+    }
+    assert!(ops::is_needs_error_row(&json!({"status": "needs", "needs_is_error": 1, "why": "real error"})));
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn agy_subagents_in_dirs_deduplicates_symlinked_dirs_and_hides_orchestrator_in_subagent_history() {
+    let dir = std::env::temp_dir().join(format!("hive-track3-sym-dedup-{}", now()));
+    std::fs::remove_dir_all(&dir).ok();
+    let real_brain = dir.join("real-brain");
+    let ptx = real_brain.join("p-sym/.system_generated/logs/transcript.jsonl");
+    let ctx = real_brain.join("c-sym/.system_generated/logs/transcript.jsonl");
+    std::fs::create_dir_all(ptx.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ctx.parent().unwrap()).unwrap();
+    std::fs::write(&ptx, "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Role\":\"\\\"Perf Auditor\\\"\",\"Prompt\":\"\\\"Check symlink dedup\\\"\",\"Model\":\"\\\"flash\\\"\"}}]}\n{\"type\":\"GENERIC\",\"content\":\"Created At: now\\nCreated the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"c-sym\\\"\\n}\"}\n").unwrap();
+    std::fs::write(&ctx, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Verified dedup.\"}\n").unwrap();
+
+    let mut dirs = vec![real_brain.clone()];
+    #[cfg(unix)]
+    for i in 0..3 {
+        let sym = dir.join(format!("agy-home-{i}-brain"));
+        std::os::unix::fs::symlink(&real_brain, &sym).unwrap();
+        dirs.insert(0, sym);
+    }
+    let found = state::agy_subagents_in_dirs(&dirs, "p-sym", "Mac", false);
+    assert_eq!((found.len(), found[0].0["id"].as_str(), found[0].0["name"].as_str(), found[0].0["summary"].as_str(), found[0].0["device"].as_str()), (1, Some("c-sym"), Some("Perf Auditor"), Some("Verified dedup."), Some("Mac")));
+    let cached = state::agy_subagents_in_dirs(&dirs, "p-sym", "VM", false);
+    assert_eq!((cached.len(), cached[0].0["id"].as_str(), cached[0].0["device"].as_str()), (1, Some("c-sym"), Some("VM")));
+
+    // subagent_history excludes who='orchestrator'.
+    let (hive, state_dir) = test_hive("track3-sub-hist-orch", true);
+    let parent = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated,mode) values(0,'hive','Lead','Lead','working',10,1,1,'direct')", &[]);
+    let sub_aid = hive.db.run("insert into agents(kind,name,role,status,task_id,at,updated) values('agy','Sub','subagent','working',0,1,1)", &[]);
+    let child = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,at,updated,mode) values(0,'hive','Child','Child prompt','working',?,2,2,'direct')", args!(sub_aid));
+    hive.log(sub_aid, child, 0, "orchestrator", "Internal orchestrator steer");
+    hive.log(sub_aid, child, 0, "agent", "Visible child reply");
+    let res = subagent_history(&hive, parent, &format!("task-{child}"));
+    assert_eq!(res.status, 200);
+    let rows = serde_json::from_slice::<Value>(&res.body).unwrap()["log"].as_array().unwrap().clone();
+    assert!(rows.iter().any(|r| r["text"] == "Visible child reply") && !rows.iter().any(|r| r["who"] == "orchestrator"));
+
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(state_dir).ok();
+}

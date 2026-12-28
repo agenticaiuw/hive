@@ -46,7 +46,7 @@ extension IdeStore {
     nonisolated static let latestReleaseVersionURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/version")!
     nonisolated static let latestReleaseZipURL = URL(string: "https://github.com/agenticaiuw/hive/releases/download/latest/Hive-Mac.zip")!
     nonisolated static let remoteCheckInterval: TimeInterval = 120, localCheckoutCheckInterval: TimeInterval = 30
-    static var remoteReleaseSha: String? = nil, localCheckoutSha: String? = nil, localCheckoutDirtyMacSwift = false, localCheckoutDirtyMacSwiftDate: Date? = nil, localCheckoutIsAncestor = false
+    static var remoteReleaseSha: String? = nil, localCheckoutSha: String? = nil, localCheckoutDirtyMacSwift = false, localCheckoutDirtyMacSwiftDate: Date? = nil, localCheckoutIsAncestor = false, lastInstallError: String? = nil
     private static var remoteReleaseIsAncestor = false, remoteAncestorTargetSha: String? = nil, localCheckoutAncestorTargetSha: String? = nil, lastRemoteReleaseCheck: Date = .distantPast, remoteCheckInFlight = false, lastLocalCheckoutCheck: Date = .distantPast, localCheckoutCheckInFlight = false
 
     nonisolated static func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool) -> MacUpdatePhase {
@@ -122,6 +122,67 @@ extension IdeStore {
         return .none
     }
 
+    nonisolated static func fallbackRemoteReleaseSha(
+        forceLocalBuild: Bool, failedChoice: InstallSourceChoice, effectiveReadySha: String?, remoteSha: String?, remAncReady: Bool
+    ) -> String? {
+        guard !forceLocalBuild, failedChoice == .buildLocal,
+              let rem = validGitSha(remoteSha), !remAncReady,
+              !sameGitSha(effectiveReadySha, rem) else { return nil }
+        return rem
+    }
+
+    nonisolated static func isUpdateFailureDetail(_ detail: String) -> Bool {
+        detail.hasPrefix("Install failed") || detail.hasPrefix("Local build failed")
+    }
+
+    nonisolated static func effectiveUpdateDetail(phase: MacUpdatePhase, defaultDetail: String, lastInstallError: String?) -> String {
+        if phase == .available, let err = lastInstallError, !err.isEmpty { return err }
+        return defaultDetail
+    }
+
+    nonisolated static func writeUpdateBuildLog(_ output: String, to logPath: String) {
+        let dir = (logPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? output.write(toFile: logPath, atomically: true, encoding: .utf8)
+    }
+
+    nonisolated static func extractBuildErrorLine(from output: String) -> String {
+        let lines = output.split(whereSeparator: \.isNewline).map { raw -> String in
+            String(raw).replacingOccurrences(of: "\u{001B}\\[[0-9;]*[A-Za-z]", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        let isCodeErr: (String) -> Bool = { l in
+            l.hasPrefix("error[E") || l.range(of: #"^[^|"'`]+:\d+(:\d+)?: error\[E"#, options: .regularExpression) != nil
+        }
+        let isPlainErr: (String) -> Bool = { l in
+            let low = l.lowercased()
+            if low.hasPrefix("error:") { return true }
+            return l.range(of: #"^[^|"'`\s][^|"'`]*: error:\s"#, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        let isGeneric: (String) -> Bool = { l in
+            let low = l.lowercased()
+            return low.hasPrefix("error: could not compile")
+                || low.hasPrefix("error: aborting due to")
+                || low.hasPrefix("error: build failed")
+                || low.hasPrefix("error: process didn't exit successfully")
+                || low.hasPrefix("error: failed to compile")
+                || low == "** build failed **"
+        }
+        let picked = lines.first { (isCodeErr($0) || isPlainErr($0)) && !isGeneric($0) }
+            ?? lines.first { isCodeErr($0) || isPlainErr($0) }
+            ?? lines.first { $0.lowercased().hasPrefix("fatal:") }
+            ?? lines.last
+            ?? "build failed"
+        return picked.count > 120 ? String(picked.prefix(119)) + "…" : picked
+    }
+
+    nonisolated static func formatLocalBuildFailure(output: String, hasLocalWipEdits: Bool, writeLogTo logPath: String? = nil) -> String {
+        if let logPath { writeUpdateBuildLog(output, to: logPath) }
+        let summary = extractBuildErrorLine(from: output)
+        let prefix = hasLocalWipEdits ? "Local build failed (~/hive has uncommitted edits)" : "Local build failed"
+        return "\(prefix): \(summary) — log: ~/.config/hive/last-update-build.log"
+    }
+
     nonisolated private static func cacheBustedURL(_ base: URL, key: String, value: String) -> URL {
         var comps = URLComponents(url: base, resolvingAgainstBaseURL: false)
         comps?.queryItems = [URLQueryItem(name: key, value: value)]
@@ -173,15 +234,21 @@ extension IdeStore {
         let remoteSha = Self.remoteReleaseSha
         let remoteAvailable = Self.isRemoteReleaseNewer(runningSha: runSha, remoteSha: remoteSha, pendingSha: pendingSha, stagedPending: stagedPending, staleOnDisk: stale, newerLocalSource: newerLocalSource, remoteAlreadyAncestor: remoteAncestor, diskSha: diskSha)
         let phase = Self.macUpdatePhase(staleOnDisk: stale, stagedPending: stagedPending, newerSourceAvailable: newerLocalSource || localCheckoutNewer || remoteAvailable)
-        let oldAvailable = macUpdateAvailable, oldRestart = macUpdateNeedsRestart, oldStaged = macUpdateStaged
+        let oldAvailable = macUpdateAvailable, oldRestart = macUpdateNeedsRestart, oldStaged = macUpdateStaged, oldDetail = macUpdateDetail
         macUpdateAvailable = phase == .available; macUpdateStaged = stagedPending && phase == .readyToRestart; macUpdateNeedsRestart = phase == .readyToRestart
-        if phase == .readyToRestart { macUpdateDetail = stale && !stagedPending ? "Update installed on disk — restart Hive when ready" : "Installed — restart Hive when ready (or applies on next quit)" }
-        else if dirtySinceBaseline { macUpdateDetail = "Local Mac/Safari changes ready — builds, notarizes, and stages locally" }
-        else if remoteAvailable, let sha = remoteSha, (!localCheckoutNewer || Self.sameGitSha(sha, checkoutSha)) { macUpdateDetail = "New GitHub release (\(sha.prefix(7))) — installs without restarting" }
-        else if localCheckoutNewer { macUpdateDetail = checkoutSha.map { "Local checkout (\($0.prefix(7))) is newer — builds, notarizes, and stages locally" } ?? "Local checkout has updates — builds, notarizes, and stages locally" }
-        else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; macUpdateDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
-        else { macUpdateDetail = "Up to date" }
-        if oldAvailable != macUpdateAvailable || oldRestart != macUpdateNeedsRestart || oldStaged != macUpdateStaged { NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
+        let defaultDetail: String
+        if phase == .readyToRestart {
+            Self.lastInstallError = nil
+            defaultDetail = stale && !stagedPending ? "Update installed on disk — restart Hive when ready" : "Installed — restart Hive when ready (or applies on next quit)"
+        } else if dirtySinceBaseline { defaultDetail = "Local Mac/Safari changes ready — builds, notarizes, and stages locally" }
+        else if remoteAvailable, let sha = remoteSha, (!localCheckoutNewer || Self.sameGitSha(sha, checkoutSha)) { defaultDetail = "New GitHub release (\(sha.prefix(7))) — installs without restarting" }
+        else if localCheckoutNewer { defaultDetail = checkoutSha.map { "Local checkout (\($0.prefix(7))) is newer — builds, notarizes, and stages locally" } ?? "Local checkout has updates — builds, notarizes, and stages locally" }
+        else if newerLocalSource { let fmt = DateFormatter(); fmt.dateFormat = "h:mm a"; defaultDetail = "New build ready (\(fmt.string(from: sourceDate ?? Date()))) — installs without restarting" }
+        else { Self.lastInstallError = nil; defaultDetail = "Up to date" }
+        if !(macUpdateInstalling && phase == .available && !macUpdateDetail.isEmpty) {
+            macUpdateDetail = Self.effectiveUpdateDetail(phase: phase, defaultDetail: defaultDetail, lastInstallError: Self.lastInstallError)
+        }
+        if oldAvailable != macUpdateAvailable || oldRestart != macUpdateNeedsRestart || oldStaged != macUpdateStaged || oldDetail != macUpdateDetail { NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil) }
         return (runDate, diskDate, pendingDate, runSha, readySha, baselineDate, stale, stagedPending, newerLocalSource, localCheckoutNewer, remoteAvailable, remoteSha)
     }
 
@@ -276,48 +343,75 @@ extension IdeStore {
     nonisolated private final class BuildLineState: @unchecked Sendable {
         private let lock = NSLock()
         private var buf = ""
-        private var lastLine = "failed"
+        private var fullLog = ""
         func append(_ text: String, parse: (String) -> String?) -> [String] {
             var emit: [String] = []
             lock.lock()
+            fullLog += text
             buf += text
             let parts = buf.components(separatedBy: .newlines)
             buf = parts.last ?? ""
             for raw in parts.dropLast() {
                 let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !s.isEmpty { lastLine = s; if let ph = parse(s) { emit.append(ph) } }
+                if !s.isEmpty, let ph = parse(s) { emit.append(ph) }
             }
             lock.unlock()
             return emit
         }
         func finish(_ tail: String) -> String {
             lock.lock()
-            let rem = (buf + tail).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rem.isEmpty, let last = rem.split(whereSeparator: \.isNewline).last { lastLine = String(last) }
-            let out = lastLine
+            fullLog += tail
+            let out = fullLog
             lock.unlock()
             return out
         }
     }
 
-    nonisolated private static func runLocalFastBuild(home: String, pkg: String, pending: String, minDate: Date, onProgress: @escaping @Sendable (String) -> Void) -> String? {
+    nonisolated private static func hasUncommittedRepoEdits(repoDir: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: repoDir + "/.git") else { return false }
+        let res = runSync("/usr/bin/git", ["-C", repoDir, "status", "--porcelain", "--untracked-files=no"], cwd: repoDir, pathEnv: "")
+        return res.0 && !res.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    nonisolated private static func downloadAndStageRemoteRelease(sha: String, to pending: String, minExeDate: Date) async -> String? {
+        let fm = FileManager.default
+        let dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
+        defer { try? fm.removeItem(atPath: dlDir) }
+        do {
+            try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
+            let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: cacheBustedURL(latestReleaseZipURL, key: "v", value: sha), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release from GitHub"]) }
+            try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
+            guard try spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
+            let unpackedApp = unpackDir + "/Hive.app"
+            guard fm.fileExists(atPath: unpackedApp) else { throw NSError(domain: "HiveUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded archive missing Hive.app"]) }
+            return stageNotarizedApp(from: unpackedApp, to: pending, minExeDate: minExeDate, unnotarizedError: "Downloaded build failed notarization/stapler verification")
+        } catch { return error.localizedDescription }
+    }
+
+    nonisolated private static func runLocalFastBuild(home: String, repoDir: String, pkg: String, pending: String, minDate: Date, onProgress: @escaping @Sendable (String) -> Void) -> String? {
         let buildPath = "\(home)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
+        let logPath = home + "/.config/hive/last-update-build.log"
         let p = Process(), pipe = Pipe(), state = BuildLineState()
         p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = [pkg, "mac-fast"]
-        p.currentDirectoryURL = URL(fileURLWithPath: home)
+        p.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.fileExists(atPath: repoDir) ? repoDir : home)
         p.environment = ProcessInfo.processInfo.environment.merging(["PATH": buildPath]) { _, n in n }
         p.standardOutput = pipe; p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { h in
             let chunk = h.availableData; guard !chunk.isEmpty else { return }
             for ph in state.append(String(decoding: chunk, as: UTF8.self), parse: Self.parseBuildPhaseLine) { onProgress(ph) }
         }
-        do { try p.run() } catch { return "Local build failed: \(error.localizedDescription)" }
+        do { try p.run() } catch {
+            writeUpdateBuildLog("Failed to launch \(pkg): \(error.localizedDescription)\n", to: logPath)
+            return "Local build failed: \(error.localizedDescription)"
+        }
         p.waitUntilExit()
         pipe.fileHandleForReading.readabilityHandler = nil
-        let finalLine = state.finish(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
-        guard p.terminationStatus == 0 else { return "Local build failed: \(finalLine.prefix(120))" }
-        guard FileManager.default.fileExists(atPath: pending) else { return "Local build finished but no staged bundle was found" }
-        guard isNotarizedAndStapled(at: pending) else { return "Local build failed notarization/stapler verification" }
+        let fullLog = state.finish(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        writeUpdateBuildLog(fullLog, to: logPath)
+        guard p.terminationStatus == 0 else { return formatLocalBuildFailure(output: fullLog, hasLocalWipEdits: hasUncommittedRepoEdits(repoDir: repoDir)) }
+        guard FileManager.default.fileExists(atPath: pending) else { return "Local build failed: finished without staging Hive.app — log: ~/.config/hive/last-update-build.log" }
+        guard isNotarizedAndStapled(at: pending) else { return "Local build failed: notarization/stapler verification failed — log: ~/.config/hive/last-update-build.log" }
         ensureMinExeDate(at: pending, minDate: minDate)
         return nil
     }
@@ -335,14 +429,17 @@ extension IdeStore {
 
     private func runMacInstall(forceLocalBuild: Bool) {
         guard !macUpdateInstalling else { return }
+        Self.lastInstallError = nil
         flushAllDraftsSynchronously()
         let state = evaluateLocalAndCachedUpdate()
         let home = NSHomeDirectory(), repoDir = home + "/hive", pkg = repoDir + "/automation/desktop/package.sh"
         let source = repoDir + "/target/Hive.app", pending = Self.pendingUpdateBundlePath
         let minDate = max(Date(), state.baselineDate.addingTimeInterval(10)), readySha = state.effectiveReadySha ?? state.runSha
+        macUpdateDetail = forceLocalBuild ? "Building and notarizing local Hive update…" : "Checking for newest Hive version…"
         setUpdateInstalling(true); flash(forceLocalBuild ? "Building and notarizing local Hive update in background (Hive will stay open)…" : "Checking for newest Hive version…")
         Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default, hasGit = fm.fileExists(atPath: repoDir + "/.git"), hasPkg = fm.fileExists(atPath: pkg)
+            var freshRemoteSha: String? = nil, freshRemAncReady = false
             let choice: InstallSourceChoice
             if forceLocalBuild {
                 choice = .buildLocal
@@ -354,54 +451,76 @@ extension IdeStore {
                 let appSha = appValid ? Self.bundleGitSha(at: source) : nil
                 let anc: (String?, String?) -> Bool = { a, d in hasGit && a != nil && d != nil && Self.gitIsAncestor(repoDir: repoDir, ancestor: a!, descendant: d!) }
                 let remAncReady = anc(remoteSha, readySha), headAncReady = anc(localInfo.headSha, readySha)
+                freshRemoteSha = remoteSha; freshRemAncReady = remAncReady
                 choice = Self.selectNewestInstallSource(effectiveReadySha: readySha, baselineDate: state.baselineDate, remoteSha: remoteSha, remAncReady: remAncReady, checkoutSha: localInfo.headSha, headAncReady: headAncReady, remAncHead: anc(remoteSha, localInfo.headSha), headAncRem: anc(localInfo.headSha, remoteSha), dirtyDate: localInfo.dirty ? localInfo.dirtyDate : nil, hasBuildScript: hasPkg, localAppSha: appSha, localAppDate: appDate, remAncApp: anc(remoteSha, appSha), headAncApp: anc(localInfo.headSha, appSha))
                 await MainActor.run { [weak self] in
                     if let rem = remoteSha { Self.remoteReleaseSha = rem; Self.remoteReleaseIsAncestor = remAncReady; Self.remoteAncestorTargetSha = readySha; Self.lastRemoteReleaseCheck = Date() }
                     Self.localCheckoutSha = localInfo.headSha; Self.localCheckoutIsAncestor = headAncReady; Self.localCheckoutAncestorTargetSha = readySha
                     Self.localCheckoutDirtyMacSwift = localInfo.dirty; Self.localCheckoutDirtyMacSwiftDate = localInfo.dirtyDate; Self.lastLocalCheckoutCheck = Date()
                     let msg: String? = switch choice { case .buildLocal: "Building and notarizing newest local Hive update (Hive will stay open)…"; case .stageLocalApp: "Installing newest local Hive build in background (Hive will stay open)…"; case .downloadRemote(let r): "Downloading Hive \(r.prefix(7)) in background (Hive will stay open)…"; case .none: nil }
-                    if let msg { self?.flash(msg) }
+                    if let msg { self?.macUpdateDetail = msg; self?.flash(msg) }
                 }
             }
             let errMsg: String?
+            let fellBackToRemoteSha: String?
             switch choice {
             case .buildLocal:
-                errMsg = Self.runLocalFastBuild(home: home, pkg: pkg, pending: pending, minDate: minDate) { phase in
+                let buildErr = Self.runLocalFastBuild(home: home, repoDir: repoDir, pkg: pkg, pending: pending, minDate: minDate) { phase in
                     Task { @MainActor [weak self] in
                         self?.macUpdateDetail = phase
                         self?.flash(phase)
                         NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil)
                     }
                 }
-            case .stageLocalApp: errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first")
-            case .downloadRemote(let rem):
-                let dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
-                defer { try? fm.removeItem(atPath: dlDir) }
-                do {
-                    try fm.createDirectory(atPath: unpackDir, withIntermediateDirectories: true)
-                    let (tempURL, resp) = try await URLSession.shared.download(for: URLRequest(url: Self.cacheBustedURL(Self.latestReleaseZipURL, key: "v", value: rem), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180))
-                    guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "HiveUpdate", code: 1, userInfo: [NSLocalizedDescriptionKey: "Couldn’t download Hive release from GitHub"]) }
-                    try fm.moveItem(at: tempURL, to: URL(fileURLWithPath: zipPath))
-                    guard try Self.spawnTool("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir], wait: true) == 0 else { throw NSError(domain: "HiveUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn’t unpack downloaded Hive update"]) }
-                    let unpackedApp = unpackDir + "/Hive.app"
-                    guard fm.fileExists(atPath: unpackedApp) else { throw NSError(domain: "HiveUpdate", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded archive missing Hive.app"]) }
-                    errMsg = Self.stageNotarizedApp(from: unpackedApp, to: pending, minExeDate: minDate, unnotarizedError: "Downloaded build failed notarization/stapler verification")
-                } catch { errMsg = error.localizedDescription }
-            case .none: errMsg = nil
+                if let buildErr, let fallbackSha = Self.fallbackRemoteReleaseSha(forceLocalBuild: forceLocalBuild, failedChoice: choice, effectiveReadySha: readySha, remoteSha: freshRemoteSha, remAncReady: freshRemAncReady) {
+                    await MainActor.run { [weak self] in
+                        let note = "Local build failed — falling back to GitHub release \(fallbackSha.prefix(7))…"
+                        self?.macUpdateDetail = note; self?.flash(note)
+                        NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil)
+                    }
+                    if let dlErr = await Self.downloadAndStageRemoteRelease(sha: fallbackSha, to: pending, minExeDate: minDate) {
+                        errMsg = "\(buildErr); GitHub fallback failed: \(dlErr)"; fellBackToRemoteSha = nil
+                    } else {
+                        fellBackToRemoteSha = fallbackSha; errMsg = nil
+                    }
+                } else {
+                    errMsg = buildErr; fellBackToRemoteSha = nil
+                }
+            case .stageLocalApp: errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first"); fellBackToRemoteSha = nil
+            case .downloadRemote(let rem): errMsg = await Self.downloadAndStageRemoteRelease(sha: rem, to: pending, minExeDate: minDate); fellBackToRemoteSha = nil
+            case .none: errMsg = nil; fellBackToRemoteSha = nil
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.setUpdateInstalling(false)
                 if choice == .buildLocal { Self.lastRemoteReleaseCheck = .distantPast; Self.lastLocalCheckoutCheck = .distantPast }
                 if choice == .none {
+                    Self.lastInstallError = nil
                     _ = self.evaluateLocalAndCachedUpdate()
                     if self.macUpdateNeedsRestart { self.flash("Already staged the newest version — click Restart to Update whenever you’re ready") }
                     else if let u = URL(string: "https://github.com/agenticaiuw/hive/releases/latest") { NSWorkspace.shared.open(u); self.flash("Opened latest Hive release") }
                     return
                 }
-                if let errMsg { self.flash(errMsg); return }
+                if let errMsg {
+                    let formatted = Self.isUpdateFailureDetail(errMsg) ? errMsg : "Install failed: \(errMsg)"
+                    Self.lastInstallError = formatted
+                    _ = self.evaluateLocalAndCachedUpdate()
+                    if self.macUpdateDetail != formatted {
+                        self.macUpdateDetail = formatted
+                        NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil)
+                    }
+                    self.flash(formatted)
+                    return
+                }
+                Self.lastInstallError = nil
                 self.refreshMacUpdateAvailability()
-                self.flash(self.macUpdateAvailable ? "A newer version appeared — click Install Update again" : "Update installed — click Restart Hive whenever you’re ready")
+                if let fallbackSha = fellBackToRemoteSha {
+                    self.flash(self.macUpdateAvailable
+                        ? "Local build failed — staged GitHub release \(fallbackSha.prefix(7)) (local checkout still has unbuilt changes)"
+                        : "Local build failed — installed GitHub release \(fallbackSha.prefix(7)); click Restart Hive whenever you’re ready")
+                } else {
+                    self.flash(self.macUpdateAvailable ? "A newer version appeared — click Install Update again" : "Update installed — click Restart Hive whenever you’re ready")
+                }
             }
         }
     }

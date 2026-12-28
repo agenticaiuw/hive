@@ -64,16 +64,18 @@ pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, p
     let mut scored: Vec<(i64, i64, &Value, String)> = standing.into_iter().zip(rels).filter_map(|((r, low), rel)| {
         let (sc, exps, acks, ov) = (r["scope"].as_str().unwrap_or("").trim(), r["exposures"].as_f64().unwrap_or(0.0).max(r["hits"].as_f64().unwrap_or(0.0)), r["acks"].as_f64().unwrap_or(0.0), r["overrides"].as_f64().unwrap_or(0.0));
         let (util, cw) = (((acks + 1.0) / (exps + 5.0)).clamp(0.12, 1.0) * (1.0 - (ov * 0.35).min(0.8)), consequence_weight_low(&low, r["enforcement_mode"].as_str().unwrap_or("")));
-        (!(sc.is_empty() && cw < 1.4 && exps >= 15.0 && acks <= 0.0 && rel < 0.32)).then(|| (((scope_w(sc) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9) * 1000.0) as i64, rid(r), r, low))
+        let has_when = rule_when_obj(r).as_ref().is_some_and(|o| !o.is_empty());
+        (!(sc.is_empty() && !has_when && cw < 1.2 && exps >= 15.0 && acks <= 0.0 && rel < 0.32)).then(|| (((scope_w(sc) * 0.75 + cw * 0.55 + rel * 3.4 + util * 0.9) * 1000.0) as i64, rid(r), r, low))
     }).collect();
     scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     pins.sort_by_key(|a| std::cmp::Reverse(rid(a.0)));
     let combined: Vec<(&Value, String, bool)> = pins.into_iter().map(|(r, l)| (r, l, true)).chain(scored.into_iter().map(|(_, _, r, l)| (r, l, false))).collect();
     let (kept_idx, deduped_count) = deduplicate_prose_indices(&combined.iter().map(|(r, l, _)| (*r, content_words(l))).collect::<Vec<_>>());
     let (cap, kept_pins, kept_stand) = (max_chars.max(200), kept_idx.iter().copied().filter(|&i| combined[i].2).collect::<Vec<_>>(), kept_idx.iter().copied().filter(|&i| !combined[i].2).collect::<Vec<_>>());
-    let pin_cap = if !kept_stand.is_empty() && cap >= 500 { (cap * 45 / 100).max(240) } else { cap };
-    let (mut chosen, mut ids, mut omitted, mut used, mut pin_used) = (Vec::<(&'static str, String)>::new(), Vec::new(), jit_hidden, 0usize, 0usize);
-    for (is_pin, idx) in kept_pins.into_iter().take(6).map(|i| (true, i)).chain(kept_stand.into_iter().map(|i| (false, i))) {
+    let pin_cap = if !kept_stand.is_empty() && cap >= 500 { (cap * 60 / 100).max(240) } else { cap };
+    let extra_pins = kept_pins.len().saturating_sub(12);
+    let (mut chosen, mut ids, mut omitted, mut used, mut pin_used) = (Vec::<(&'static str, String)>::new(), Vec::new(), jit_hidden + extra_pins, 0usize, 0usize);
+    for (is_pin, idx) in kept_pins.into_iter().take(12).map(|i| (true, i)).chain(kept_stand.into_iter().map(|i| (false, i))) {
         let (r, ref low, _) = combined[idx];
         let (cw, sc) = (consequence_weight_low(low, r["enforcement_mode"].as_str().unwrap_or("")), r["scope"].as_str().unwrap_or("").trim());
         let txt = compact_rule_text(r["text"].as_str().unwrap_or(""), if cw >= 1.4 { 260 } else { 220 });
@@ -242,4 +244,25 @@ pub fn preflight_alignment_guidance(prompt: &str, in_workspace: bool) -> Option<
     if !in_workspace || low.trim().len() < 12 { return None; }
     const CUES: &[&str] = &["new page", "new route", "new view", "new screen", "new tab", "new dashboard", "redesign", "build a ui", "build ui", "create a page", "add a page", "choose a stack", "pick a stack", "which framework", "which database", "migrate to ", "rewrite in ", "switch database", "architecture for", "deploy to prod", "production deploy", "ship to prod", "publish to ", "release to prod", "drop table", "delete database", "migrate prod", "remove the ", "delete the ", "deprecate ", "rip out ", "sunset ", "remove feature", "delete feature"];
     CUES.iter().any(|k| low.contains(k)).then_some("Pre-flight alignment: this task touches a high-blast-radius or underspecified surface (new UI/route, stack choice, prod deploy, or feature removal). Ground in the repo first; if scope, UX, or tradeoffs are ambiguous, pause BEFORE coding with one concise `ask_owner(question, grounded_in, options=[...])` (or `fields=[...]`) pre-filled with your recommended default so the owner can align in 1 click.")
+}
+
+#[cfg(test)]
+mod compiler_regression_tests {
+    use super::*;
+    #[test]
+    fn raises_pin_cap_and_protects_guardrails_and_when_rules_from_exposure_starvation() {
+        let mut pin_rules: Vec<Value> = vec![json!({"id": 268, "scope": "", "text": "Follow the Bitter Lesson: prefer scalable general solutions.", "when_json": r#"{"pin_workspace":true}"#})];
+        pin_rules.extend((1..=9i64).map(|i| json!({"id": 300 + i, "scope": "", "text": format!("Distinct pinned principle #{i} covering alpha_{i} beta_{i}."), "when_json": r#"{"pin_workspace":true}"#})));
+        pin_rules.push(json!({"id": 500, "scope": "", "text": "Standing baseline workflow guidance for general tasks."}));
+        let m = compile_taste_manifesto(&pin_rules, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS);
+        assert!(m.rule_ids.contains(&268) && m.rule_ids.iter().filter(|id| **id != 500).count() >= 10, "pins={:?}", m.rule_ids);
+        let starve_rules = vec![
+            json!({"id": 1, "scope": "", "exposures": 40, "acks": 0, "text": "Prefer concise commit descriptions for chores."}),
+            json!({"id": 2, "scope": "", "exposures": 40, "acks": 0, "enforcement_mode": "negative_guardrail", "text": "Verify rollback plans before altering storage layout."}),
+            json!({"id": 3, "scope": "", "exposures": 40, "acks": 0, "text": "Keep workspace formatting consistent with local linter.", "when_json": r#"{"workspace_only":true}"#}),
+            json!({"id": 4, "scope": "", "exposures": 40, "acks": 0, "text": "Never bypass authentication checks on internal routes."}),
+        ];
+        let ms = compile_taste_manifesto(&starve_rules, "session_start", "/repo/app", "", DEFAULT_MANIFESTO_CHARS);
+        assert!(!ms.rule_ids.contains(&1) && ms.rule_ids.contains(&2) && ms.rule_ids.contains(&3) && ms.rule_ids.contains(&4), "ids={:?}", ms.rule_ids);
+    }
 }

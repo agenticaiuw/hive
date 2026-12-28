@@ -8,11 +8,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 // MARK: - Store Actions
 @MainActor enum RecentSendDedup {
+    nonisolated static let defaultWindow: TimeInterval = 2.0
     static var inFlight: Set<String> = [], recent: [String: TimeInterval] = [:]
-    static func begin(_ fp: String, window: TimeInterval = 3.0) -> Bool {
+    static func begin(_ fp: String, window: TimeInterval = defaultWindow) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        recent = recent.filter { now - $0.value < max(window, 3.0) }
-        if inFlight.contains(fp) || recent[fp].map({ now - $0 < window }) == true { return false }
+        recent = recent.filter { now - $0.value < max(window, defaultWindow) }
+        if inFlight.contains(fp) || (window > 0 && recent[fp].map({ now - $0 < window }) == true) { return false }
         inFlight.insert(fp); recent[fp] = now; return true
     }
     static func finish(_ fp: String, ok: Bool) { inFlight.remove(fp); if !ok { recent.removeValue(forKey: fp) } }
@@ -564,7 +565,7 @@ extension IdeStore {
         if let auditPlan { sb["audit_plan"] = auditPlan }
         return sb
     }
-    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false) async -> Bool {
+    func send(_ draft: String, files: [URL], auditPlan: [String: Any]? = nil, option: ClarifyOption? = nil, queue: Bool = false, clarifyTaskId: Int? = nil, followUpIds: [Int] = [], targetTaskId: Int? = nil, draftKeyOverride: String? = nil, projectOverride: String? = nil, folderOverride: String? = nil, forceNewSession: Bool = false, deduplicatedByUI: Bool = false) async -> Bool {
         let uiChat = forceNewSession ? nil : selectedChat, tid = forceNewSession ? nil : (targetTaskId ?? selectedChat), proj = projectOverride ?? selectedProject, cwd = activeCwd, folder = folderOverride ?? chatFolder, m = mode, eff = effort, prov = provider, mod = model, fresh = forceNewSession || (tid == nil && (direct || !folder.isEmpty))
         let draftKey = draftKeyOverride ?? (tid.map { self.draftKey(for: $0) } ?? (folder.isEmpty ? "chat:new" : "folder:\(folder)"))
         let clientMsgId = UUID().uuidString
@@ -575,7 +576,7 @@ extension IdeStore {
         let previewText = previewParts.joined(separator: "\n\n")
         guard !previewText.isEmpty else { return false }
         let sendFingerprint = "api:\(tid ?? -999)|\(proj)|\(folder)|\(queue)|\(option?.label ?? "")|\(previewText)"
-        guard RecentSendDedup.begin(sendFingerprint) else { return true }
+        guard RecentSendDedup.begin(sendFingerprint, window: deduplicatedByUI ? 0 : 2.0) else { return false }
         if (!vmConnected || (!forceNewSession && local != nil)), !folder.isEmpty && FileManager.default.fileExists(atPath: folder),
            let exe = localExecutable((forceNewSession ? nil : local?.provider) ?? prov) {
             if forceNewSession { selectedChat = nil; selectedProject = proj }
@@ -589,7 +590,7 @@ extension IdeStore {
         let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
         let pid = nextPendingId; nextPendingId -= 1
         if !queue {
-            pendingMessages.append(PendingMessage(id: pid, target: uiChat ?? tid, folder: folder, text: previewText))
+            pendingMessages.append(PendingMessage(id: pid, target: uiChat ?? tid, folder: folder, text: previewText, createdAt: Date()))
             if selectedChat == (uiChat ?? tid) && chatFolder == folder {
                 ownerSendRevision &+= 1
                 applyLog(target: uiChat ?? tid, folder: folder)
@@ -683,11 +684,11 @@ extension IdeStore {
             } else {
                 clearDraftNow(draftKey)
                 if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
-                    pendingMessages[idx].sent = true
+                    pendingMessages[idx].sent = true; pendingMessages[idx].sentAt = Date()
                 }
             }
             RecentSendDedup.finish(sendFingerprint, ok: ok != nil)
-            refreshState(); refreshChat(); return ok != nil
+            refreshState(); refreshChat(forceFollowUp: true); return ok != nil
         }
         sendQueue = Task { _ = await task.value }
         return await task.value

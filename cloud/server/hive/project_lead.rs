@@ -98,6 +98,8 @@ pub fn merge_duplicate_session_agents(hive: &Hive) -> usize {
 pub fn is_named_project(slug: &str) -> bool {
     let trimmed = slug.trim();
     !trimmed.is_empty()
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
         && !matches!(
             trimmed.to_ascii_lowercase().as_str(),
             "general" | "_general" | "scratch"
@@ -638,7 +640,7 @@ pub fn project_secondary_subagents(hive: &Hive, task: &Value, nodes: &[Value]) -
 /// Loads full chronological logs for an `agent-<aid>` secondary project subagent.
 pub fn agent_subagent_logs(hive: &Hive, aid: i64) -> Vec<Value> {
     let mut rows = hive.db.all(
-        "select * from log where (agent_id=?1 or task_id in (select id from tasks where agent_id=?1 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator input','session configuration','tool result','monitor') order by id limit 4000",
+        "select * from log where (agent_id=?1 or task_id in (select id from tasks where agent_id=?1 and coalesce(assignee,'agent')!='owner')) and who not in ('orchestrator','orchestrator input','session configuration','tool result','monitor') order by id limit 4000",
         args!(aid),
     );
     for r in &mut rows {

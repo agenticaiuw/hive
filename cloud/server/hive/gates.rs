@@ -417,6 +417,10 @@ impl Hive {
                 t += &format!("\n- {note}");
             }
         }
+        let vitals_line = self.vitals_brief_line();
+        if !vitals_line.is_empty() {
+            t += &format!("\n\n{vitals_line}");
+        }
         t
     }
 
@@ -453,8 +457,10 @@ impl Hive {
                 .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"))
                 .or_else(|| self.recurring_workflow_preference_hint(body, task["agent_id"].as_i64().unwrap_or(0), task["id"].as_i64().unwrap_or(0), &folder, &proj).map(|h| format!("[{h}]")))
         }).flatten();
-        if add_lines.is_empty() && cue_note.is_none() { return text.to_string(); }
+        let vitals_alert = self.vitals_alerts_only_brief();
+        if add_lines.is_empty() && cue_note.is_none() && vitals_alert.is_empty() { return text.to_string(); }
         let mut prefix = Vec::new();
+        if !vitals_alert.is_empty() { prefix.push(vitals_alert); }
         if let Some(c) = cue_note { prefix.push(c); }
         if !add_lines.is_empty() {
             ops::record_rule_exposures(self, &add_ids);
@@ -1283,7 +1289,7 @@ impl Hive {
                 self.nudges.lock().unwrap().remove(&agent);
                 self.rechecked.lock().unwrap().remove(&agent);
                 self.evidence.lock().unwrap().remove(&agent); self.bump();
-                if self.has_unseen_owner_steer(agent, task) { let _ = self.drain_queued_messages(agent, task); }
+                if self.has_unseen_owner_steer(agent, task) || self.has_unseen_queued_owner(agent, task) { let _ = self.drain_queued_messages(agent, task); }
                 return;
             }
             if let Some(apr) = self.turn_decided_approval(agent, task) {
@@ -1299,7 +1305,7 @@ impl Hive {
                 self.nudges.lock().unwrap().remove(&agent);
                 self.rechecked.lock().unwrap().remove(&agent);
                 self.evidence.lock().unwrap().remove(&agent); self.bump();
-                if self.has_unseen_owner_steer(agent, task) { let _ = self.drain_queued_messages(agent, task); }
+                if self.has_unseen_owner_steer(agent, task) || self.has_unseen_queued_owner(agent, task) { let _ = self.drain_queued_messages(agent, task); }
                 return;
             }
         }

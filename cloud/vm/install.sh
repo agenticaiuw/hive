@@ -92,4 +92,43 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload && systemctl enable --now hive-server && systemctl restart hive-server
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=150M\nSystemKeepFree=500M\nMaxRetentionSec=7day\n' >/etc/systemd/journald.conf.d/hive.conf
+systemctl restart systemd-journald 2>/dev/null || true
+cat >/usr/local/sbin/hive-disk-hygiene.sh <<'EOF'
+#!/bin/bash
+set -uo pipefail
+in_use() {
+  local p="$1" b pid f; b="$(basename "$p")"
+  [[ "$b" =~ ^agy-home-([0-9]+) ]] && kill -0 "${BASH_REMATCH[1]}" 2>/dev/null && return 0
+  for f in /proc/[0-9]*/environ; do
+    [ -r "$f" ] || continue
+    pid="${f#/proc/}"; pid="${pid%/environ}"
+    [ "$pid" != "$$" ] && grep -qFa -- "$p" "$f" 2>/dev/null && return 0
+  done; return 1
+}
+avail_gb() { df -BG --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9'; }
+# Tier 1: leaked agy-home-*/hive-* (>60m, excluding active PIDs), schemas (>60m), CLI logs (>2d), VNC log cap (10MB), journald 150M.
+while IFS= read -r -d '' d; do in_use "$d" || rm -rf -- "$d" 2>/dev/null || true; done < <(find /tmp /var/lib/hive -maxdepth 1 -mindepth 1 -type d -name 'agy-home-*' -mmin +60 -print0 2>/dev/null)
+while IFS= read -r -d '' p; do in_use "$p" || rm -rf -- "$p" 2>/dev/null || true; done < <(find /tmp -maxdepth 1 -mindepth 1 -name 'hive-*' -mmin +60 -print0 2>/dev/null)
+find /tmp /var/lib/hive -maxdepth 1 -type f \( -name 'end-schema-*.json' -o -name 'plan-schema-*.json' \) -mmin +60 -delete 2>/dev/null || true
+for d in /root/.claude/debug /root/.codex/log /root/.gemini/antigravity/logs /root/.gemini/antigravity-cli/logs /home/ubuntu/.cache/hive /var/log/hive; do [ -d "$d" ] && find "$d" -type f -mtime +2 -delete 2>/dev/null || true; done
+for f in /home/ubuntu/.vnc/*.log; do [ -f "$f" ] && [ "$(stat -c%s "$f" 2>/dev/null || echo 0)" -gt 10485760 ] && truncate -s 0 "$f" 2>/dev/null || true; done
+journalctl --vacuum-size=150M >/dev/null 2>&1 || true
+# Tier 2 (<20G): prune package/browser caches and old CLI transcripts (>7d).
+g="$(avail_gb)"
+if [ -n "$g" ] && [ "$g" -lt 20 ]; then
+  for d in /root/.npm/_cacache /root/.cache/pip /root/.cache/uv /home/ubuntu/.cache/pip /home/ubuntu/.cache/uv /home/ubuntu/.cache/chromium "/home/ubuntu/.config/vm-chrome/Default/Cache" "/home/ubuntu/.config/vm-chrome/Default/Code Cache"; do [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true; done
+  apt-get clean >/dev/null 2>&1 || true
+  for d in /root/.claude/projects /root/.codex/sessions /root/.gemini/antigravity/brain /root/.gemini/antigravity-cli/brain; do [ -d "$d" ] && find "$d" -type f -name '*.jsonl' -mtime +7 -delete 2>/dev/null || true; [ -d "$d" ] && find "$d" -mindepth 1 -type d -empty -mtime +7 -delete 2>/dev/null || true; done
+fi
+# Tier 3 (<12G): cargo-idle-safe dev/incremental cleanup (preserves release hive-server binary).
+g="$(avail_gb)"
+if [ -n "$g" ] && [ "$g" -lt 12 ] && ! pgrep -x cargo >/dev/null 2>&1 && ! pgrep -x rustc >/dev/null 2>&1; then
+  for d in /opt/hive/target/debug /opt/hive/target/release/incremental /opt/hive/target/release/deps /root/.cargo/registry/cache /root/.cargo/git/checkouts; do [ -d "$d" ] && rm -rf -- "$d" 2>/dev/null || true; done
+fi
+EOF
+chmod 755 /usr/local/sbin/hive-disk-hygiene.sh
+printf '[Unit]\nDescription=Hive VM multi-tier disk hygiene cleanup\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/hive-disk-hygiene.sh\nNice=19\nIOSchedulingClass=idle\n' >/etc/systemd/system/hive-disk-hygiene.service
+printf '[Unit]\nDescription=Run Hive VM disk hygiene every 30 minutes\n[Timer]\nOnBootSec=5m\nOnUnitActiveSec=30m\nPersistent=true\n[Install]\nWantedBy=timers.target\n' >/etc/systemd/system/hive-disk-hygiene.timer
+systemctl daemon-reload && systemctl enable --now hive-server hive-disk-hygiene.timer && systemctl restart hive-server

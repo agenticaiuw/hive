@@ -315,3 +315,81 @@ fn repeating_done_task_fires_at_most_once_per_interval_and_skips_checklist_and_w
     let fires_while_working = hive.db.get("select count(*) as c from log where task_id=? and who='hive' and text like 'Time for this task''s next run%'", args!(primary)).unwrap()["c"].as_i64().unwrap();
     assert_eq!(fires_while_working, 1, "must not re-fire repeat while agent is already working");
 }
+
+#[test]
+fn scheduler_steer_dedup_followup_premature_done_redirect_reconcile_resume_and_spin_breaker() {
+    let (hive, ts) = (make_test_hive(), now());
+    let mk_a = |k: &str, st: &str| hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,?,'worker','W',?,?,?)", args!(k, st, ts, ts));
+    let mk_t = |rid: i64, p: &str, st: &str, a: i64, m: &str, out: &str, comp: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,outcome,completed_at,at,updated) values(?,?,'T','q','[\"vm\"]','normal',?,?,?,?,?,?,?)", args!(rid, p, st, a, m, out, comp, ts, ts));
+    let st_of = |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]);
+    let last_in = |a: i64| s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(a)).unwrap()["text"]);
+    let log_cnt = |tid: i64, txt: &str| hive.db.get("select count(*) as c from log where task_id=? and who='owner' and text=?", args!(tid, txt)).unwrap()["c"].as_i64().unwrap();
+    // 1. Busy a.task_id != task_id owner msg persists unseen owner_steer and drains cleanly.
+    let aid = mk_a("antigravity", "working");
+    let (ta, tb) = (mk_t(0, "hive", "working", aid, "direct", "", 0), mk_t(0, "hive", "open", aid, "direct", "", 0));
+    hive.db.run("update agents set task_id=? where id=?", args!(ta, aid));
+    hive.message_task(tb, 0, "Clarify budget cap", "owner").unwrap();
+    assert_eq!((st_of(tb).as_str(), hive.has_unseen_owner_steer(aid, tb)), ("queued", true));
+    hive.db.run("update agents set status='idle' where id=?", args!(aid));
+    assert!(hive.drain_queued_messages(aid, tb) && !hive.has_unseen_owner_steer(aid, tb) && log_cnt(tb, "Clarify budget cap") == 1 && last_in(aid).contains("Clarify budget cap"));
+    // 2. Busy-turn approval logs ONCE (owner_steer, not queued_owner) and non-approval queues queued_event.
+    hive.running.lock().unwrap().insert(aid, Arc::new(std::sync::Mutex::new(None)));
+    hive.notify_agent_event(aid, ta, "approval", "Approved deploy");
+    hive.notify_agent_event(aid, ta, "approval", "Approved deploy");
+    hive.notify_agent_event(aid, ta, "device", "Mac online");
+    assert_eq!((log_cnt(ta, "Approved deploy"), hive.has_unseen_owner_steer(aid, ta), hive.has_unseen_queued_owner(aid, ta)), (1, true, false));
+    assert_eq!(hive.db.get("select count(*) as c from messages where to_task=? and kind='queued_event' and seen=0 and text='[device] Mac online'", args!(ta)).unwrap()["c"], 1);
+    hive.running.lock().unwrap().remove(&aid);
+    hive.db.run("update agents set task_id=?, status='idle' where id=?", args!(ta, aid));
+    assert!(hive.drain_queued_messages(aid, ta) && log_cnt(ta, "Approved deploy") == 1);
+    // 3. Cross-project and dropped follows_up_task_id rejected by validate_follows_up_task_id.
+    let (a1, a2) = (mk_a("codex", "working"), mk_a("codex", "idle"));
+    let (t1, t1_live, t1_drop, t2) = (mk_t(10, "alpha", "done", a1, "checklist", "ok", ts), mk_t(10, "alpha", "working", a1, "direct", "", 0), mk_t(10, "alpha", "dropped", a1, "checklist", "", 0), mk_t(20, "beta", "done", a2, "checklist", "ok", ts));
+    assert_eq!((hive.validate_follows_up_task_id(a1, 10, "alpha", t1), hive.validate_follows_up_task_id(a1, 10, "alpha", t2), hive.validate_follows_up_task_id(a1, 10, "alpha", t1_drop)), (t1, 0, 0));
+    let q = hive.queue_owner_message(t1_live, "Follow up", t2).unwrap();
+    assert_eq!(hive.db.get("select from_task from messages where id=?", args!(q["id"].as_i64().unwrap())).unwrap()["from_task"], 0);
+    // 4. Premature Done prevention (#4395): root with active subagent or open checklist stays non-done.
+    let (laid, rreq) = (mk_a("antigravity", "working"), hive.db.run("insert into requests(text,node,context,status,at) values('Ship','direct','{\"project\":\"hive\"}','direct',?)", args!(ts)));
+    let rtid = mk_t(rreq, "hive", "working", laid, "direct", "", 0);
+    hive.db.run("update agents set task_id=? where id=?", args!(rtid, laid));
+    let _ck_done = mk_t(rreq, "hive", "done", laid, "checklist", "Done", ts);
+    let sreq = hive.db.run("insert into requests(text,node,context,status,at) values('Sub','direct',?,'direct',?)", args!(json!({"parent_task_id": rtid}).to_string(), ts));
+    let stid = mk_t(sreq, "hive", "working", 0, "direct", "", 0);
+    hive.with_evidence_mut(laid, |ev| ev.turn_started_at = ts - 1000);
+    assert!(hive.finish(laid, rtid, &json!({"done": true, "outcome": "Closed checklist", "reply": "Subagent running"})));
+    assert_eq!((st_of(rtid).as_str(), hive.db.get("select coalesce(completed_at,0) as c from tasks where id=?", args!(rtid)).unwrap()["c"].as_i64()), ("working", Some(0)));
+    hive.db.run("update tasks set status='done', completed_at=? where id=?", args!(ts, stid));
+    let _ck_open = mk_t(rreq, "hive", "open", laid, "checklist", "", 0);
+    hive.with_evidence_mut(laid, |ev| ev.turn_started_at = ts - 1000);
+    assert!(hive.finish(laid, rtid, &json!({"done": true, "outcome": "Closed checklist"})));
+    assert_eq!((st_of(rtid).as_str(), hive.db.get("select coalesce(completed_at,0) as c from tasks where id=?", args!(rtid)).unwrap()["c"].as_i64()), ("idle", Some(0)));
+    // 5. Dropped child subagent redirects owner message to parent Lead task.
+    let (p_aid, d_req) = (mk_a("antigravity", "idle"), hive.db.run("insert into requests(text,node,context,status,at) values('P','direct','{}','direct',?)", args!(ts)));
+    let p_tid = mk_t(d_req, "hive", "idle", p_aid, "direct", "", 0);
+    hive.db.run("update agents set task_id=? where id=?", args!(p_tid, p_aid));
+    let drop_req = hive.db.run("insert into requests(text,node,context,status,at) values('D','direct',?,'direct',?)", args!(json!({"parent_task_id": p_tid}).to_string(), ts));
+    let drop_tid = mk_t(drop_req, "hive", "dropped", 0, "direct", "", 0);
+    hive.message_task(drop_tid, 0, "Finish migration instead", "owner").unwrap();
+    assert_eq!((st_of(drop_tid).as_str(), st_of(p_tid).as_str()), ("dropped", "working"));
+    assert!(hive.db.get("select 1 from log where task_id=? and who='hive' and text like '%dropped subagent%'", args!(p_tid)).is_some() && last_in(p_aid).contains("Finish migration instead"));
+    // 6. reconcile_statuses must NOT flip owner-paused or dep-blocked tasks with partial outcome to done.
+    let (p_idle, p_q, r_done) = (mk_t(0, "hive", "idle", p_aid, "direct", "Halfway", 0), mk_t(0, "hive", "queued", p_aid, "direct", "Queued", 0), mk_t(0, "hive", "idle", p_aid, "direct", "Shipped", ts));
+    hive.db.run("update tasks set progress='Paused by owner.' where id=?", args!(p_idle)); hive.db.run("update tasks set depends_on=? where id=?", args!(p_idle, p_q)); hive.reconcile_statuses();
+    assert_eq!((st_of(p_idle).as_str(), st_of(p_q).as_str(), st_of(r_done).as_str()), ("idle", "queued", "done"));
+    // 7. resume_working recovers working native Lead whose root task is done when it has unseen owner_steer.
+    let (r_aid, r_tid) = { let a = mk_a("antigravity", "working"); let t = mk_t(0, "hive", "done", a, "direct", "Answered", ts - 5000); hive.db.run("update agents set task_id=? where id=?", args!(t, a)); (a, t) };
+    let sid = hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'owner_steer',1,'Follow up after restart',0)", args!(ts, r_aid, r_tid));
+    hive.resume_working();
+    assert!(hive.db.get("select seen from messages where id=?", args!(sid)).unwrap()["seen"] == 1 && last_in(r_aid).contains("Follow up after restart"));
+    // 8. Spin circuit breaker trips on automated loop turns and resets cleanly on owner message.
+    let (s_aid, s_tid) = { let a = mk_a("codex", "idle"); let t = mk_t(0, "hive", "idle", a, "direct", "", 0); hive.db.run("update agents set task_id=? where id=?", args!(t, a)); (a, t) };
+    let mut tripped = false;
+    for i in 0..50 {
+        let before = hive.db.get("select count(*) as c from log where agent_id=? and who='model input'", args!(s_aid)).unwrap()["c"].as_i64().unwrap();
+        hive.message_task(s_tid, 0, &format!("Auto loop {i}"), "hive").unwrap();
+        if hive.db.get("select count(*) as c from log where agent_id=? and who='model input'", args!(s_aid)).unwrap()["c"].as_i64().unwrap() == before { tripped = true; break; }
+    }
+    assert!(tripped && hive.check_spin_breaker(s_tid).is_err());
+    hive.message_task(s_tid, 0, "Owner override", "owner").unwrap();
+    assert!(hive.check_spin_breaker(s_tid).is_ok());
+}

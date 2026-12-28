@@ -106,7 +106,7 @@ const SOURCES = [['antigravity', 'Antigravity'], ['claude', 'Claude Code'], ['co
 const sourceLabel = t => {
   const n = String(t?.agent_name || '').toLowerCase();
   const hit = (t?.agent_role === 'external' || t?.mode === 'external' || (t?.agent_role !== 'worker' && n.includes(':'))) && SOURCES.find(([p]) => n.startsWith(p));
-  return hit ? hit[1] : t?.agent_role === 'external' || t?.mode === 'external' ? 'External' : t?.mode === 'direct' ? 'Direct' : 'Orchestrator';
+  return hit ? hit[1] : t?.agent_role === 'external' || t?.mode === 'external' ? 'External' : t?.mode === 'direct' ? 'Direct' : 'Hive';
 };
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 async function api(path, body, method, opts = {}) {
@@ -195,7 +195,7 @@ function indexTasks() {
 }
 const pane = () => view === 'chat' ? (panes[chat] || 'dashboard') : 'chat';
 const isBgSvc = t => !!(t && (t.is_system_service || String(t.title || '').startsWith('Index My Life (Incremental')));
-const harness = t => ['Orchestrator','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
+const harness = t => ['Hive','Direct'].includes(sourceLabel(t)) ? 'Hive' : sourceLabel(t);
 const originLabel = t => {
   const o = String(t?.origin || '').trim();
   if (o) return `From ${o}`;
@@ -383,7 +383,8 @@ function message(r, sources, inSession = Boolean(chat)) {
     const title = single ? `${esc(s0.label)}${stat0}` : `${r.steps.length} steps`;
     return `<details class="steps"${opened.has(r.id) ? ' open' : ''} ontoggle="this.open?opened.add(${r.id}):opened.delete(${r.id})"><summary>${title}</summary>${body}</details>`;
   }
-  const id = r.task_id || chat, src = sourceLabel(byId.get(id)), ext = !['Orchestrator', 'Direct'].includes(src);
+  if (r.who === 'orchestrator') return '';
+  const id = r.task_id || chat, src = sourceLabel(byId.get(id)), ext = !['Hive', 'Direct'].includes(src);
   sources?.set(id, src);
   if (r.who === 'session input') {
     return `<details class="input-record" data-log="${Number(r.id)}"${opened.has(r.id) ? ' open' : ''}><summary>Agent instructions</summary><small>The task, rules and context Hive gave the agent.</small><pre>${esc(fullInputs.get(r.id) ?? r.text)}</pre></details>`;
@@ -391,7 +392,7 @@ function message(r, sources, inSession = Boolean(chat)) {
   if (r.who === 'influence') return influenceMsgHtml(r, esc);
   if (r.who === 'image') try { const u = esc(JSON.parse(r.text).url); return `<button type="button" class="shot" onclick="openLightbox('${u}','Screenshot')"><img src="${u}" loading="lazy" alt="Screenshot"></button>`; } catch { return ''; }
   const worker = !inSession && r.task_id && r.who === 'hive' && r.text.startsWith('New task #');
-  if (worker) return `<button class="worker-link" onclick="openChat(${r.task_id})">Open ${src === 'Orchestrator' ? 'worker' : `${esc(src)} session`} #${r.task_id} — ${esc(r.task_title || r.text)}</button>`;
+  if (worker) return `<button class="worker-link" onclick="openChat(${r.task_id})">Open ${src === 'Hive' ? 'worker' : `${esc(src)} session`} #${r.task_id} — ${esc(r.task_title || r.text)}</button>`;
   let text = stripTrailingEndTurn(String(r.text || '').replace(/<!--[\s\S]*?-->/g, '').trim());
   if (!text) return '';
   if (r.who.startsWith('owner')) {
@@ -410,7 +411,7 @@ function message(r, sources, inSession = Boolean(chat)) {
     const done = text.startsWith('done: '); if (done) text = text.slice(6);
     tag = `<button class="tag${done ? ' ok' : ''}" onclick="openChat(${r.task_id})">${esc(r.task_title || `Task #${r.task_id}`)}</button>`;
   }
-  const author = (ext || ['hive', 'orchestrator'].includes(r.who) ? src : 'Worker') + (r.who === 'handoff' ? ' handoff' : '');
+  const author = (r.who === 'hive' ? 'Hive' : (ext ? src : 'Worker')) + (r.who === 'handoff' ? ' handoff' : '');
   return `<div class="msg"><div class="who">${esc(author)}${tag}</div>${renderRichOutcomeHtml(text, esc, { baseDir: projObj?.path || '', project: msgProj })}</div>`;
 }
 const fullInputs = new Map();

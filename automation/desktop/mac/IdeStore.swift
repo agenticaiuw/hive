@@ -8,7 +8,7 @@ final class IdeStore: ObservableObject {
     static let shared = IdeStore()
     nonisolated static let pending: Set<String> = ["open", "queued", "idle", "waiting_on"]
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle", "waiting_on"]
-    nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "model input", "tool result", "monitor", "context", "check", "diff", "handoff", "state", "lease", "heartbeat"]
+    nonisolated static let hidden: Set<String> = ["orchestrator", "orchestrator input", "session configuration", "model input", "tool result", "monitor", "context", "check", "diff", "handoff", "state", "lease", "heartbeat"]
     @Published var searching = false
     @Published var macUpdateAvailable = false; @Published var macUpdateStaged = false; @Published var macUpdateNeedsRestart = false; @Published var macUpdateInstalling = false
     @Published var macUpdateDetail = ""; var applyingUpdateRestart = false
@@ -265,6 +265,7 @@ final class IdeStore: ObservableObject {
     private var pollingState = false
     private var pollingProviders = false
     private var pollingChat: Int?? = nil
+    private var chatRefreshQueued = false
     private var rawRows: [[String: Any]] = []
     private var rawTarget: Int? = nil
     private var rawActive = false
@@ -273,7 +274,7 @@ final class IdeStore: ObservableObject {
     private var rawLocalRows: [[String: Any]] = []
     private var serverOverlayRows: [[String: Any]] = []
     private var serverOverlayAfter: Int = 0
-    struct PendingMessage { let id: Int; let target: Int?; let folder: String; let text: String; var sent = false }
+    struct PendingMessage { let id: Int; let target: Int?; let folder: String; let text: String; var createdAt: Date = Date(); var sent = false; var sentAt: Date? = nil; var createdAtMs: Int64 { Int64(createdAt.timeIntervalSince1970 * 1000) } }
     var pendingMessages: [PendingMessage] = []
     var nextPendingId = -1
 
@@ -758,7 +759,7 @@ final class IdeStore: ObservableObject {
     func applyLog(target: Int?, folder: String) {
         var next = Self.entries(rawRows, inTask: target != nil)
         let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
-        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000), delivery: p.sent ? "queued" : "sending")) }
+        for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: p.createdAtMs, delivery: p.sent ? "queued" : "sending")) }
         if next != log { log = next }
         let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
         if newest != latestRowId { latestRowId = newest }
@@ -1015,11 +1016,19 @@ final class IdeStore: ObservableObject {
         notificationNavSeq += 1
     }
 
-    func refreshChat() {
+    nonisolated static func shouldClearPendingMessage(_ p: PendingMessage, target: Int?, folder: String, pollStartedAt: Date, after: Int = 0, returnedRows: [[String: Any]] = []) -> Bool {
+        guard p.target == target && p.folder == folder else { return false }
+        let norm: (String) -> String = { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }, want = norm(p.text)
+        if !want.isEmpty, returnedRows.contains(where: { r in ((r["who"] as? String) ?? "").hasPrefix("owner") && norm((r["text"] as? String) ?? "") == want && (after > 0 || (((r["at"] as? NSNumber)?.int64Value ?? 0) >= p.createdAtMs - 5_000)) }) { return true }
+        guard p.sent else { return false }
+        return p.sentAt.map { $0 <= pollStartedAt && p.createdAt <= pollStartedAt } ?? (p.createdAt < pollStartedAt)
+    }
+
+    func refreshChat(forceFollowUp: Bool = false) {
         let target = selectedChat, folder = chatFolder, folderQuery = chatFolderQuery
         if direct || local != nil { return }
-        if let busy = pollingChat, busy == target { return }
-        pollingChat = .some(target)
+        if let busy = pollingChat, busy == target { if forceFollowUp { chatRefreshQueued = true }; return }
+        pollingChat = .some(target); let pollStartedAt = Date()
         let targetTask = target.flatMap { id in tasks.first { $0.id == id } ?? (loadedTask?.id == id ? loadedTask : nil) }
         let agentName = targetTask?.agentName ?? ""
         let isLocalExternal = targetTask?.isExternalSession == true && targetTask?.executionTarget != "vm"
@@ -1040,6 +1049,7 @@ final class IdeStore: ObservableObject {
             defer {
                 if let busy = pollingChat, busy == target { pollingChat = nil }
                 if selectedChat == target { loadingChat = false }
+                if chatRefreshQueued { chatRefreshQueued = false; refreshChat() }
             }
             var got: [[String: Any]]? = nil
             var overlayDelta: [[String: Any]] = []
@@ -1128,35 +1138,46 @@ final class IdeStore: ObservableObject {
             guard selectedChat == target && chatFolder == folder && !direct else { return }
             if let rows = got {
                 chatError = ""
+                var rowsChanged = false
+                let appendFresh: (inout [[String: Any]], [[String: Any]]) -> Bool = { dst, inc in
+                    guard !inc.isEmpty else { return false }
+                    let seen = Set(dst.compactMap { $0["id"] as? Int })
+                    let fresh = inc.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }
+                    guard !fresh.isEmpty else { return false }
+                    dst.append(contentsOf: fresh); return true
+                }
                 if usedLocal {
                     rawLocalActive = true; rawLocalOffset = nextOffset
-                    if !rawActive || rawTarget != target || localAfter == 0 || resetLocal { rawLocalRows = rows }
-                    else if !rows.isEmpty { let seen = Set(rawLocalRows.compactMap { $0["id"] as? Int }); rawLocalRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
+                    var localChanged = false, overlayChanged = false
+                    if !rawActive || rawTarget != target || localAfter == 0 || resetLocal { rawLocalRows = rows; localChanged = true }
+                    else { localChanged = appendFresh(&rawLocalRows, rows) }
                     if rawLocalRows.count > 250 { rawLocalRows = Array(rawLocalRows.suffix(250)) }
-                    if rawTarget != target || overlayAfter == 0 { serverOverlayRows = overlayDelta }
-                    else if !overlayDelta.isEmpty { let seen = Set(serverOverlayRows.compactMap { $0["id"] as? Int }); serverOverlayRows.append(contentsOf: overlayDelta.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true }) }
-                    if let ds = serverDeliveryState { Self.reconcileLogDelivery(&serverOverlayRows, deliveryState: ds) }
+                    if rawTarget != target || overlayAfter == 0 { serverOverlayRows = overlayDelta; overlayChanged = true }
+                    else { overlayChanged = appendFresh(&serverOverlayRows, overlayDelta) }
+                    if let ds = serverDeliveryState, Self.reconcileLogDelivery(&serverOverlayRows, deliveryState: ds) { overlayChanged = true }
                     if let maxSid = serverOverlayRows.compactMap({ $0["id"] as? Int }).max() { serverOverlayAfter = max(serverOverlayAfter, maxSid) }
-                    let lSnap = rawLocalRows, sSnap = serverOverlayRows
-                    let merged = await Task.detached(priority: .userInitiated) { ChatEntry.mergeLocalAndServerLogs(local: lSnap, server: sSnap) }.value
-                    guard selectedChat == target && chatFolder == folder && !direct else { return }
-                    rawRows = merged; rawTarget = target; rawActive = true; hasOlder = false
+                    rowsChanged = localChanged || overlayChanged || !rawActive || rawTarget != target
+                    if rowsChanged {
+                        let lSnap = rawLocalRows, sSnap = serverOverlayRows
+                        let merged = await Task.detached(priority: .userInitiated) { ChatEntry.mergeLocalAndServerLogs(local: lSnap, server: sSnap) }.value
+                        guard selectedChat == target && chatFolder == folder && !direct else { return }
+                        rawRows = merged; rawTarget = target; rawActive = true; hasOlder = false
+                    }
                 } else if !rawActive || rawTarget != target || after == 0 || wantAround > 0 {
-                    rawRows = rows; rawTarget = target; rawActive = true
-                    hasOlder = serverHasOlder ?? (target == nil && rows.count >= 80)
-                } else if !rows.isEmpty {
-                    let seen = Set(rawRows.compactMap { $0["id"] as? Int })
-                    rawRows.append(contentsOf: rows.filter { ($0["id"] as? Int).map { !seen.contains($0) } ?? true })
-                }
-                if !usedLocal, let ds = serverDeliveryState { Self.reconcileLogDelivery(&rawRows, deliveryState: ds) }
-                if let tid = target, wantAround == 0 { cacheLog(tid, rawRows, hasOlder: hasOlder) }
-                pendingMessages.removeAll { $0.sent && $0.target == target && $0.folder == folder }
+                    rawRows = rows; rawTarget = target; rawActive = true; hasOlder = serverHasOlder ?? (target == nil && rows.count >= 80); rowsChanged = true
+                } else { rowsChanged = appendFresh(&rawRows, rows) }
+                if !usedLocal, let ds = serverDeliveryState, Self.reconcileLogDelivery(&rawRows, deliveryState: ds) { rowsChanged = true }
+                if rowsChanged, let tid = target, wantAround == 0 { cacheLog(tid, rawRows, hasOlder: hasOlder) }
+                pendingMessages.removeAll { Self.shouldClearPendingMessage($0, target: target, folder: folder, pollStartedAt: pollStartedAt, after: usedLocal ? overlayAfter : after, returnedRows: usedLocal ? overlayDelta : rows) }
+                let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
+                let logPend = log.compactMap { $0.id < 0 ? ($0.id, $0.delivery) : nil }, nxtPend = pending.map { ($0.id, $0.sent ? "queued" : "sending") }
+                let pendingChanged = logPend.count != nxtPend.count || zip(logPend, nxtPend).contains { $0.0 != $1.0 || $0.1 != $1.1 }
+                if !rowsChanged && !pendingChanged { return }
                 let rowsSnap = rawRows, inTask = target != nil
                 let built = await Task.detached(priority: .userInitiated) { Self.entries(rowsSnap, inTask: inTask) }.value
                 guard selectedChat == target && chatFolder == folder && !direct else { return }
                 var next = built
-                let pending = pendingMessages.filter { $0.target == target && $0.folder == folder }
-                for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: Int64(Date().timeIntervalSince1970 * 1000), delivery: p.sent ? "queued" : "sending")) }
+                for p in pending { next.append(ChatEntry(id: p.id, who: "owner", text: p.text, at: p.createdAtMs, delivery: p.sent ? "queued" : "sending")) }
                 if next != log { log = next }
                 let newest = pending.last?.id ?? (rawRows.last?["id"] as? Int ?? next.count)
                 if newest != latestRowId { latestRowId = newest }
@@ -1343,9 +1364,10 @@ final class IdeStore: ObservableObject {
         var out: [ChatEntry] = [], calls: [String: Int] = [:]
         for row in rows {
             let who = row["who"] as? String ?? "", raw = row["text"] as? String ?? ""
+            if hidden.contains(who) { continue }
             var text = raw.replacingOccurrences(of: "<!--[\\s\\S]*?-->", with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-            if ["agent", "done", "needs you", "worker", "hive", "orchestrator"].contains(who) { text = stripTrailingEndTurn(text) }
-            if hidden.contains(who) || text.isEmpty { continue }
+            if ["agent", "done", "needs you", "worker", "hive"].contains(who) { text = stripTrailingEndTurn(text) }
+            if text.isEmpty { continue }
             if !who.hasPrefix("owner") && who != "influence" && who != "session input" && !["tool-item", "tool", "gate", "image", "command", "subagent", "files"].contains(who) {
                 if isRawJSONPayload(text) || (text.hasPrefix("{") && summary(text).isEmpty) { continue }
             }
@@ -1412,7 +1434,7 @@ extension IdeStore {
     var tccNotice: Bool { (tccStale || tccMissing) && !tccDismissed }
     func sourceLabel(_ id: Int) -> String {
         if let local { return providers.first { $0.id == local.provider }?.label ?? local.provider.capitalized }
-        return (id > 0 ? tasks.first { $0.id == id } : task)?.sourceLabel ?? "Orchestrator"
+        return (id > 0 ? tasks.first { $0.id == id } : task)?.sourceLabel ?? "Hive"
     }
     var waiting: Bool {
         if selectedChat != nil { return task?.status == "working" }

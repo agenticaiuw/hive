@@ -101,22 +101,16 @@ fn join() -> Result<hive_protocol::Conf, String> {
 }
 
 fn serve(c: hive_protocol::Conf) {
-    #[cfg(target_os = "macos")]
-    phone_setup::start(&c);
-    hive_protocol::run(
+    #[cfg(target_os = "macos")] phone_setup::start(&c);
+    #[cfg(target_os = "macos")] let vitals_fn: Option<fn() -> serde_json::Value> = Some(os::collect_mac_vitals);
+    #[cfg(not(target_os = "macos"))] let vitals_fn: Option<fn() -> serde_json::Value> = None;
+    hive_protocol::run_with_vitals(
         c,
         hive_protocol::Node {
-            kind: os::KIND,
-            name: os::host(),
-            package: "hive",
-            tools: common::tools(),
-            notes: format!(
-                "The owner's {}: {}_* tools. One agent drives input at a time; shell ({}) and files run alongside.",
-                os::NAME,
-                os::KIND,
-                os::SHELL
-            ),
+            kind: os::KIND, name: os::host(), package: "hive", tools: common::tools(),
+            notes: format!("The owner's {}: {}_* tools. One agent drives input at a time; shell ({}) and files run alongside.", os::NAME, os::KIND, os::SHELL),
         },
+        vitals_fn,
         common::run,
     )
 }
@@ -1392,6 +1386,10 @@ mod instance_tests {
         assert_eq!((rv["token"].as_str(), rv["server"].as_str()), (Some("minted-browser-tok"), Some(addr.as_str())));
         let got = srv.join().unwrap();
         assert!(got.to_ascii_lowercase().contains("authorization: bearer vm-node-tok") && got.contains(r#""kind":"browser""#) && got.contains(r#""name":"Chrome""#) && got.contains(r#""code":"""#), "mock saw: {got}");
+    }
+
+    #[cfg(target_os = "macos")] #[test] fn serve_vitals_probe_reports_mac_host_metrics() {
+        let v = crate::os::collect_mac_vitals(); assert!(v["disk_total_gb"].as_f64().unwrap_or(0.0) > 0.0 && v["cpu_cores"].as_u64().unwrap_or(0) >= 1);
     }
 }
 

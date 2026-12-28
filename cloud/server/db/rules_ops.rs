@@ -24,7 +24,7 @@ pub fn hydrate_rule(mut r: Value) -> Value {
     let exp = r["exposures"].as_i64().unwrap_or(0).max(h);
     let mode = hive_protocol::rules::infer_enforcement_mode(&s(&r["text"]), &s(&r["enforcement_mode"])).to_string();
     let u = (((acks.max(0) as f64 + 1.0) / (exp.max(0) as f64 + 5.0)) * 100.0).round() / 100.0;
-    for (k, v) in [("overrides", json!(o)), ("exposures", json!(exp)), ("acks", json!(acks)), ("enforcement_mode", json!(mode)), ("utility", json!(u)), ("unused_noise", json!(false)), ("noisy", json!(rule_is_noisy(acks.max(1), o)))] { r[k] = v; }
+    for (k, v) in [("overrides", json!(o)), ("exposures", json!(exp)), ("acks", json!(acks)), ("enforcement_mode", json!(mode)), ("utility", json!(u)), ("unused_noise", json!(false)), ("noisy", json!(rule_is_noisy(exp.max(acks).max(1), o)))] { r[k] = v; }
     r
 }
 
@@ -78,6 +78,7 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
             let sc = r["scope"].as_str().unwrap_or("");
             scope_applies(sc, nodes, site, app, folder, &eff_proj)
                 || (!proj_path.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| crate::db::folder_matches(&proj_path, v)))
+                || (!eff_proj.is_empty() && sc.strip_prefix("folder:").is_some_and(|v| hive_protocol::infer_project(v).eq_ignore_ascii_case(&eff_proj)))
         })
         .map(hydrate_rule)
         .collect();

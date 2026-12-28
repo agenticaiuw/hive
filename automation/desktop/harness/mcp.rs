@@ -28,7 +28,7 @@ fn mcp_tasks_html() -> &'static str {
     }).as_str()
 }
 
-const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; ask_owner(question, grounded_in, options?, fields?) to pause and present grounded clarification options or pre-filled structured fields (prefer fields whenever asking 2+ decisions/parameters) when high-impact ambiguity remains after checking repo/KB; add_tasks, start_tasks & end_tasks as the unified human+agent task graph tracker (supports assignee='owner'|'agent', due_at, estimated_mins, depends_on); ui(action='list_apps'|'export_addon'|'search_addons'|'install_addon'|'publish_app'|'update_app_meta'|'publish_addon') for standalone Hive Apps & Marketplace Add-ons; handoff (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); get_rules and add_rule for durable owner preferences (default to folder:<cwd> project scope; confirm global via ask_owner + owner_confirmed_global=true); memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; reinstall.";
+const INSTRUCTIONS: &str = "Use Hive MCP tools: device(list|call) for live Safari/Chrome, Mac/Calendar, iPhone, Windows; ask_owner(question, grounded_in, options?, fields?) to pause and present grounded clarification options or pre-filled structured fields (prefer fields whenever asking 2+ decisions/parameters) when high-impact ambiguity remains after checking repo/KB; add_tasks, start_tasks & end_tasks as the unified human+agent task graph tracker (supports assignee='owner'|'agent', due_at, estimated_mins, depends_on); ui(action='list_apps'|'export_addon'|'search_addons'|'install_addon'|'publish_app'|'update_app_meta'|'publish_addon') for standalone Hive Apps & Marketplace Add-ons; handoff (provider/model/effort/folder, or remote=true + sync_workspace=true + optional delay_minutes to run on always-on Hive Server without SSH/SCP); get_rules and add_rule for durable owner preferences (default to folder:<cwd> project scope; confirm global via ask_owner + owner_confirmed_global=true); memory for durable facts/contacts/playbooks (never secrets); objects for structured JSON & core feedback; sessions + `hive wait --task <id>` for A2A wakeup; task_status; vitals; reinstall.";
 
 pub type Hive<'a> = &'a dyn Fn(&str, &str, Option<&Value>) -> Result<Value, String>;
 
@@ -69,6 +69,7 @@ fn tools() -> Vec<Value> {
         tool("memory", "Use add_rule for preferences and confirm the ID before local memory. Proactively synthesize, upsert, search & actively acknowledge durable, high-signal facts about the owner (`save_profile` with clean topical snake_case keys and optional free-form topic `category` — NEVER spam micro-rows, secrets, or one-off trivia), people (`save_contact`), and verified site workflows (`save_playbook`). Call `ack` with `ids` ONLY when a memory genuinely shaped your decision (helpful=true|false). Always pass `source` and brief `context` when saving.", json!({"action":s("search|get|save_profile|save_contact|save_playbook|report_playbook|ack|restore|delete"),"kind":s("profile|contact|playbook"),"category":s("Optional free-form topic tag"),"query":s("Query"),"key":s("Key"),"value":s("Value"),"id":n("Id"),"ids":{"type":"array","items":{"type":"integer"},"description":"Memory IDs actively used/acknowledged"},"helpful":{"type":"boolean","description":"Whether the acknowledged memory helped (true) or misled/was stale (false)"},"name":s("Name"),"relation":s("Relation"),"email":s("Email"),"phone":s("Phone"),"org":s("Org"),"notes":s("Notes"),"host":s("Host"),"title":s("Title"),"steps":s("Steps"),"selectors":s("Selectors"),"source":s("Where this info came from"),"context":s("Brief context of when/how observed"),"ok":{"type":"boolean"}}), &["action"]),
         tool("objects", "Generalized structured JSON collections in Hive Knowledge Base (reuse canonical kinds like person_profile/life_timeline/relationships/behavioral_model/code_audit — NEVER invent ad-hoc per-subagent kinds like atlas_* or task ledgers) and privacy-scrubbed core feedback (action='feedback').", json!({"action":s("list|search|put|update|delete|feedback"),"id":n("Id"),"kind":s("Kind slug"),"scope":s("Scope"),"status":s("Status"),"title":s("Title"),"query":s("Query"),"source":s("Where this data came from"),"context":s("Brief context"),"data":{"type":"object"},"when":{"type":"object"},"check_cmd":s("Command"),"view_html":s("HTML view"),"category":s("bug|ux|gap|perf|harness"),"component":s("Component"),"detail":s("Details")}), &["action"]),
         tool("set_project_workspace", "Create or attach a real project workspace folder for this session (e.g. when building a new standalone project from an ephemeral scratch/unassigned conversation) so all tasks in this session get their own real Project instead of General.", json!({"path":s("Absolute folder path for the project workspace (e.g. ~/my-app)"),"title":s("Optional human-friendly project title"),"slug":s("Optional project slug (auto-derived from path if omitted)"),"node":s("Optional host node kind (e.g. mac, vm, windows)"),"summary":s("Optional brief project summary"),"task":n("Optional task id (defaults to this session's active task)"),"session":s("Optional session id"),"folder":s("Optional workspace folder")}), &["path"]),
+        tool("vitals", "Inspect live Hive system vitals across VM, Mac, DB, quotas, and cloud health (read-only).", json!({"refresh":{"type":"boolean","description":"Force fresh probe bypassing short server cache (default false)"}}), &[]),
         tool("reinstall", "Test, build, and restart Hive Server from any node.", json!({"pull":{"type":"boolean","description":"Pull origin/main before building when clean on main (default true)."}}), &[]),
     ]
 }
@@ -596,6 +597,7 @@ fn run(name: &str, a: &Value, me: &Session, hive: Hive) -> Result<(String, Vec<S
             let r = hive("POST", &format!("/api/tasks/{tid}/workspace"), Some(&json!({"path": path, "title": text("title"), "slug": text("slug"), "node": node, "summary": text("summary")})))?;
             ok(serde_json::to_string(&r).unwrap_or_else(|_| "Attached project workspace.".into()))
         }
+        "vitals" => ok(serde_json::to_string(&hive("GET", if a["refresh"] == true { "/api/vitals?refresh=1" } else { "/api/vitals" }, None)?).unwrap_or_default()),
         "reinstall" => {
             let r = hive("POST", "/api/reinstall", Some(&json!({"pull": a["pull"].as_bool().unwrap_or(true)})))?;
             ok(r["text"].as_str().or(r["message"].as_str()).unwrap_or("Reinstalled Hive Server.").into())
@@ -1052,6 +1054,8 @@ mod tests {
                 "/api/device/tools" => json!({"devices":[{"id":"b1","kind":"browser","name":"Safari on Mac","online":true}],"tools":[{"name":"browser_screenshot"}]}),
                 "/api/device/call" => json!({"ok":true,"text":"Captured Safari tab.","images":["data:image/png;base64,iVBORw0KGgo="]}),
                 "/api/tasks/12/workspace" => json!({"ok":true,"task_id":12,"project":"my-game","title":"My Game","path":"/Users/you/my-game"}),
+                "/api/vitals" => json!({"status":"ok","cached":true,"vm":{"disk_free_gb":28.4},"alerts":[]}),
+                "/api/vitals?refresh=1" => json!({"status":"warn","cached":false,"vm":{"disk_free_gb":9.1},"alerts":["WARN: VM disk 9.1 GB free"]}),
                 "/api/reinstall" => json!({"ok":true,"text":"Verified workspace tests and built at abc123."}),
                 _ => return Err("Hive refused".into()),
             })
@@ -1061,7 +1065,7 @@ mod tests {
         let init = send(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"Codex MCP"}}}));
         assert!(init.to_string().contains("add_tasks") && init["result"]["capabilities"]["resources"].is_object());
         let tlist = send(json!({"id":2,"method":"tools/list"}))["result"]["tools"].as_array().unwrap().clone();
-        assert_eq!(tlist.len(), 16);
+        assert_eq!(tlist.len(), 17);
         let schema = &tlist.iter().find(|t| t["name"] == "add_tasks").unwrap()["inputSchema"];
         assert_eq!((&schema["required"], &schema["properties"]["tasks"]["items"]["required"]), (&json!(["rules"]), &json!(["title", "estimated_mins"])));
         assert!(schema["properties"]["estimated_mins"]["description"].as_str().unwrap_or("").contains("Required"));
@@ -1181,6 +1185,7 @@ mod tests {
         assert!(tool("memory", json!({"action":"search","query":"Madison"})).1.contains("UW Madison"));
         assert!(tool("objects", json!({"action":"put","kind":"flight_watch","title":"MSN-SFO"})).1.contains("MSN-SFO"));
         assert!(tool("objects", json!({"action":"feedback","title":"Hook gap","component":"hooks"})).1.contains("#21"));
+        assert!(tool("vitals", json!({})).1.contains("\"cached\":true") && tool("vitals", json!({"refresh":true})).1.contains("WARN: VM disk 9.1 GB free"));
         assert!(tool("reinstall", json!({})).1.contains("abc123"));
         assert_eq!(tlist.iter().find(|t| t["name"] == "device").unwrap()["inputSchema"]["properties"]["task"]["type"], json!("integer"));
         assert!(tool("device", json!({"action":"list"})).1.contains("Safari on Mac"));
@@ -1243,7 +1248,7 @@ mod tests {
         assert_eq!(panel_tool["_meta"]["ui"]["visibility"], json!(["app"]));
         assert_eq!(panel_tool["_meta"]["ui"]["resourceUri"], MCP_TASKS_URI);
         assert_eq!(panel_tool["inputSchema"]["required"], json!([]));
-        for model_tool in ["add_tasks", "start_tasks", "end_tasks", "ask_owner", "task_status", "ui", "device", "handoff"] {
+        for model_tool in ["add_tasks", "start_tasks", "end_tasks", "ask_owner", "task_status", "ui", "device", "handoff", "vitals"] {
             let t = all.iter().find(|t| t["name"] == model_tool).unwrap();
             assert!(t["_meta"].is_null(), "{model_tool} must not attach UI entrypoints that hijack Antigravity's right sidebar");
         }

@@ -976,7 +976,7 @@ struct AgentMessageCard: View {
 
 struct MessageView: View, Equatable {
     let e: ChatEntry
-    var source = "Orchestrator"   // the task's real source, so an outside harness's lines are never labelled Orchestrator
+    var source = "Hive"
     var projectSlug: String? = nil
     var baseDir: String? = nil
     let openTask: (Int) -> Void
@@ -984,7 +984,8 @@ struct MessageView: View, Equatable {
     @State private var inputOpen = false
     static func == (a: MessageView, b: MessageView) -> Bool { a.e == b.e && a.source == b.source && a.projectSlug == b.projectSlug && a.baseDir == b.baseDir }
     var body: some View {
-        if e.who == "influence" {
+        if e.who == "orchestrator" { EmptyView() }
+        else if e.who == "influence" {
             InfluenceDisclosureView(raw: e.text)
         } else if e.inputLabel != nil {
             LogInputView(entry: e, open: $inputOpen)
@@ -1015,7 +1016,7 @@ struct MessageView: View, Equatable {
             AgentMessageCard(msg: agentMsg, at: e.at, baseDir: baseDir, projectSlug: projectSlug, openAgent: { IdeStore.shared.openAgentView(forTaskId: $0) }, quoteText: quoteText)
         } else {
             VStack(alignment: .leading, spacing: 7) {
-                if e.task > 0 || ["done", "needs you", "hive", "orchestrator"].contains(e.who) {
+                if e.task > 0 || ["done", "needs you", "hive"].contains(e.who) {
                     VStack(alignment: .leading, spacing: 4) {   // sender lines sit in their own block, clear of the text below
                         if e.task > 0 {
                             Button { openTask(e.task) } label: {
@@ -1035,7 +1036,7 @@ struct MessageView: View, Equatable {
                             let color: Color = nk == "error" ? Ink.alert : ((nk == "parent" || nk == "harness") ? Ink.muted : Ink.honey)
                             Text(label).font(inter(13, .semibold)).foregroundStyle(color)
                         }
-                        if ["hive", "orchestrator"].contains(e.who) { Text(source).font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
+                        if e.who == "hive" { Text("Hive").font(inter(12, .semibold)).foregroundStyle(Ink.muted) }
                     }
                 }
                 RichOutcomeView(markdown: e.text, baseDir: baseDir, projectSlug: projectSlug, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0, projectSlug: projectSlug, baseDir: baseDir) })
@@ -1312,14 +1313,15 @@ struct ChatView: View {
         var id: Int { switch self { case .message(let e): return e.id; case .steps(let id, _): return id } }
     }
     private var hasChecklistTasks: Bool {
-        guard let t = s.task, let sess = s.sessions.first(where: { $0.id == t.groupKey }) else { return false }
-        return sess.tasks.contains { $0.mode == "checklist" }
+        guard let gk = s.task?.groupKey else { return false }
+        return s.tasks.contains { $0.status != "dropped" && !$0.isSubagentTask && $0.mode == "checklist" && $0.groupKey == gk }
     }
     private var footerStatus: String {
         guard let t = s.task, t.status == "working" else { return "" }
         let raw = t.progress.trimmingCharacters(in: .whitespacesAndNewlines), p = raw.hasPrefix("[working] ") ? String(raw.dropFirst(10)) : raw
         if !p.isEmpty && !p.hasPrefix("[done] ") && !p.hasPrefix("[blocked] ") && !p.hasPrefix("[needs] ") { return p }
-        return s.sessions.first(where: { $0.id == t.groupKey })?.tasks.first(where: { $0.mode == "checklist" && $0.status == "working" }).map { "Working on \($0.title)" } ?? ""
+        let gk = t.groupKey
+        return s.tasks.lazy.filter { $0.status == "working" && !$0.isSubagentTask && $0.mode == "checklist" && $0.groupKey == gk }.max { ($0.updated, $0.id) < ($1.updated, $1.id) }.map { "Working on \($0.title)" } ?? ""
     }
     static func visibleRows(from log: [ChatEntry], hasChecklist: Bool, showRawReplies: Bool, isWaiting: Bool) -> [Row] {
         var out: [Row] = [], lastMsg = "", seenBanners = Set<String>()
@@ -1343,7 +1345,7 @@ struct ChatView: View {
                 entry.text = cleaned
             }
             let norm = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if ["hive", "system", "orchestrator"].contains(entry.who) && !norm.isEmpty && !seenBanners.insert("\(entry.who)|\(norm)").inserted { continue }
+            if ["hive", "system"].contains(entry.who) && !norm.isEmpty && !seenBanners.insert("\(entry.who)|\(norm)").inserted { continue }
             if !norm.isEmpty && norm == lastMsg && !entry.who.hasPrefix("owner") && entry.inputLabel == nil { continue }
             lastMsg = norm; out.append(.message(entry))
         }
@@ -1374,7 +1376,7 @@ struct ChatView: View {
         let shown = (list.count > visibleCount && focusedId == nil) ? Array(list.suffix(visibleCount)) : list
         ScrollViewReader { proxy in
           ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 if let t = s.task, !t.proofStrip.items.isEmpty {
                     HStack(spacing: 12) {
                         ForEach(Array(t.proofStrip.items.enumerated()), id: \.offset) { _, item in
