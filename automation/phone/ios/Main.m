@@ -43,6 +43,17 @@ static uint16_t pairingPort(void) {
 + (void)start:(NSURL *)idURL progress:(void (^)(NSString *))prog completion:(void (^)(BOOL))done;
 @end
 @implementation HiveMount
++ (void)startTunnel:(NETunnelProviderManager *)mgr idURL:(NSURL *)idURL progress:(void (^)(NSString *))prog completion:(void (^)(BOOL))done fail:(void (^)(NSString *))fail {
+    NSError *se = nil;
+    if (mgr.connection.status != NEVPNStatusConnected && mgr.connection.status != NEVPNStatusConnecting) [mgr.connection startVPNTunnelAndReturnError:&se];
+    if (se) { fail(@"Couldn't start phone connection."); return; }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *dl = [NSDate dateWithTimeIntervalSinceNow:20];
+        while (mgr.connection.status != NEVPNStatusConnected && dl.timeIntervalSinceNow > 0) [NSThread sleepForTimeInterval:0.1];
+        if (mgr.connection.status != NEVPNStatusConnected) { fail(@"Phone connection didn't start."); return; }
+        [self mount:idURL progress:prog completion:done];
+    });
+}
 + (void)start:(NSURL *)idURL progress:(void (^)(NSString *))prog completion:(void (^)(BOOL))done {
     void (^fail)(NSString *) = ^(NSString *m) { dispatch_async(dispatch_get_main_queue(), ^{ prog(m); done(NO); }); };
     [NSFileManager.defaultManager setAttributes:@{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication} ofItemAtPath:idURL.path error:nil];
@@ -50,7 +61,11 @@ static uint16_t pairingPort(void) {
     [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> *ms, NSError *err) {
         if (err) { fail(@"Couldn't load phone connection."); return; }
         NETunnelProviderManager *mgr = nil;
-        for (NETunnelProviderManager *c in ms) if ([((NETunnelProviderProtocol *)c.protocolConfiguration).providerBundleIdentifier isEqualToString:@"app.hive.xctrunner.loopback"]) { mgr = c; break; }
+        for (NETunnelProviderManager *c in ms) {
+            if ([c.protocolConfiguration isKindOfClass:NETunnelProviderProtocol.class] &&
+                [((NETunnelProviderProtocol *)c.protocolConfiguration).providerBundleIdentifier isEqualToString:@"app.hive.xctrunner.loopback"]) { mgr = c; break; }
+        }
+        if (mgr && mgr.isEnabled) { [self startTunnel:mgr idURL:idURL progress:prog completion:done fail:fail]; return; }
         if (!mgr) {
             mgr = [NETunnelProviderManager new]; NETunnelProviderProtocol *p = [NETunnelProviderProtocol new];
             p.providerBundleIdentifier = @"app.hive.xctrunner.loopback"; p.serverAddress = @"This iPhone";
@@ -60,15 +75,8 @@ static uint16_t pairingPort(void) {
         [mgr saveToPreferencesWithCompletionHandler:^(NSError *e) {
             if (e) { fail(@"Allow Hive's VPN connection to start phone control."); return; }
             [mgr loadFromPreferencesWithCompletionHandler:^(NSError *e2) {
-                NSError *se = nil;
-                if (!e2 && mgr.connection.status != NEVPNStatusConnected) [mgr.connection startVPNTunnelAndReturnError:&se];
-                if (e2 || se) { fail(@"Couldn't start phone connection."); return; }
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    NSDate *dl = [NSDate dateWithTimeIntervalSinceNow:20];
-                    while (mgr.connection.status != NEVPNStatusConnected && dl.timeIntervalSinceNow > 0) [NSThread sleepForTimeInterval:0.1];
-                    if (mgr.connection.status != NEVPNStatusConnected) { fail(@"Phone connection didn't start."); return; }
-                    [self mount:idURL progress:prog completion:done];
-                });
+                if (e2) { fail(@"Couldn't start phone connection."); return; }
+                [self startTunnel:mgr idURL:idURL progress:prog completion:done fail:fail];
             }];
         }];
     }];
@@ -125,6 +133,23 @@ static uint16_t pairingPort(void) {
     self.backgroundTask = UIBackgroundTaskInvalid;
     __weak HiveLauncher *weakSelf = self;
     HiveLink.shared.onRequestPhoneControl = ^{ [weakSelf startPhoneControl]; };
+    [NSNotificationCenter.defaultCenter addObserverForName:@"hive.developerPairingSynced" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification * _Nonnull n) {
+        HiveLauncher *s = weakSelf;
+        if (!s || s.started) return;
+#if !TARGET_OS_SIMULATOR
+        if (s.pairing) {
+            hive_cancel_pair_on_device();
+            s.pairing = NO;
+            s.pairingAttempt += 1;
+#if !HIVE_APPSTORE
+            [HiveLink.shared setPairingKeepAlive:NO];
+#endif
+        }
+#endif
+#if !HIVE_APPSTORE
+        if (HiveLink.shared.autoStartPhoneControl || s.phoneControlRequested) [HiveLink.shared requestPhoneControl];
+#endif
+    }];
     [HiveDashboard show];
     [HiveLink.shared start];
     return YES;

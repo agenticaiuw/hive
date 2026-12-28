@@ -157,12 +157,37 @@ final class HivePhone: XCTestCase {
         try? safeJSONData(["url": "iroh:14f25afd0000", "token": tok])?.write(to: file)
         let r4 = store.loadAndMigrate()
         XCTAssertEqual(r4.pairing, Pairing(url: edge, token: tok)); XCTAssertNil(r4.migrationReason)
-        // 5. Developer pairing plist survives Documents container deletion via Keychain backup.
-        let devPlist = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>identifier</key><string>test-id</string></dict></plist>".utf8)
+        // 5. Developer pairing plist survives Documents container deletion via Keychain backup & Managed App Config OTA restore.
+        let devPlist = try! PropertyListSerialization.data(fromPropertyList: [
+            "private_key": Data(repeating: 0x11, count: 32),
+            "public_key": Data(repeating: 0x22, count: 32),
+            "identifier": "12345678-1234-1234-1234-1234567890AB",
+        ], format: .binary, options: 0)
         store.saveDeveloperPairing(devPlist, udid: "00008140-001251EE0E80801C")
         let loadedDev = store.loadDeveloperPairing()
         XCTAssertEqual(loadedDev?.data, devPlist)
         XCTAssertEqual(loadedDev?.udid, "00008140-001251EE0E80801C")
+
+        // 6. Managed App Config delivers developer_pairing_b64 + auto_start_phone_control OTA and rejects malformed plists.
+        kc.map.removeAll()
+        defs.set([
+            "edge_url": edge,
+            PairingStore.devPairingB64Key: Data("not-a-plist".utf8).base64EncodedString(),
+            PairingStore.autoStartManagedKey: true,
+        ], forKey: PairingStore.managedKey)
+        XCTAssertNil(store.loadManagedDeveloperPairing())
+        XCTAssertEqual(store.loadManagedAutoStart(), true)
+        defs.set([
+            "edge_url": edge,
+            PairingStore.devPairingB64Key: devPlist.base64EncodedString(),
+            PairingStore.devPairingUdidKey: "00008140-001251EE0E80801C",
+            PairingStore.autoStartManagedKey: "true",
+        ], forKey: PairingStore.managedKey)
+        let managedDev = store.loadManagedDeveloperPairing()
+        XCTAssertEqual(managedDev?.data, devPlist)
+        XCTAssertEqual(managedDev?.udid, "00008140-001251EE0E80801C")
+        XCTAssertEqual(store.loadDeveloperPairing()?.data, devPlist)
+        XCTAssertEqual(store.loadManagedAutoStart(), true)
     }
 
     private func verifyKeepAliveBackoffAndAuthSelfHeal() {

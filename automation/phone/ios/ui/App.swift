@@ -543,6 +543,9 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 @objc(HiveLink) public final class Link: NSObject, URLSessionWebSocketDelegate {
     @objc public static let shared = Link()
     static let changed = Notification.Name("hive.changed")
+#if !HIVE_APPSTORE
+    static let developerPairingSynced = Notification.Name("hive.developerPairingSynced")
+#endif
     static let protocolVersion = 1
 #if !HIVE_APPSTORE
     var calls: ((String, String, String, @escaping (Int, String) -> Void) -> Void)? { didSet { if calls != nil { phoneControlPrompted = false } else { phoneControlKeepAliveActive = false }; syncKeepAlive(); changed() } }
@@ -607,6 +610,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
             mon.start(queue: DispatchQueue.global(qos: .utility)); pathMonitor = mon
         }
         if pairing != nil { connect() } else { changed() }
+        syncManagedConfig()
 #if !HIVE_APPSTORE
         checkPublishedUpdate()
 #endif
@@ -645,6 +649,18 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         pair(ticket: raw); return true
     }
     private func syncManagedConfig() {
+#if !HIVE_APPSTORE
+        if let auto = PairingStore.shared.loadManagedAutoStart(), auto != autoStartPhoneControl {
+            autoStartPhoneControl = auto
+        }
+        if PairingStore.shared.loadManagedDeveloperPairing() != nil,
+           let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let idURL = docs.appendingPathComponent("developer-pairing.plist")
+            if !FileManager.default.fileExists(atPath: idURL.path), restoreDeveloperPairingIfNeeded(toPath: idURL.path) {
+                NotificationCenter.default.post(name: Link.developerPairingSynced, object: nil)
+            }
+        }
+#endif
         guard let m = Pairing.loadManaged(fallbackToken: pairing?.token ?? Pairing.loadPreservedToken()), Pairing.isUsableURL(m.url) else { return }
         if pairing == nil || (pairing?.url != m.url && m.url.lowercased().hasPrefix("https://")) { m.save(); migrationReason = nil; pairNote = ""; adopt(m) }
     }
@@ -837,7 +853,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
             }
             return true
         }
-        guard let saved = PairingStore.shared.loadDeveloperPairing() else { return false }
+        guard let saved = PairingStore.shared.loadDeveloperPairing() ?? PairingStore.shared.loadManagedDeveloperPairing() else { return false }
         let url = URL(fileURLWithPath: path)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

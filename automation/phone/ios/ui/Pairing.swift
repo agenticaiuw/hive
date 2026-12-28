@@ -38,6 +38,7 @@ final class PairingStore {
     static let shared = PairingStore()
     static let urlKey = "HivePairingURL", tokKey = "HivePairingToken", edgeKey = "HiveLastEdgeURL", preservedKey = "HivePreservedToken", managedKey = "com.apple.configuration.managed"
     static let devPairingKey = "developer_pairing_plist", devPairingUdidKey = "developer_pairing_udid"
+    static let devPairingB64Key = "developer_pairing_b64", autoStartManagedKey = "auto_start_phone_control"
     let savedFile: URL, defaults: UserDefaults, keychain: PairingKeychain, allowLoopback: Bool
     init(savedFile: URL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/phone-relay.json"),
          defaults: UserDefaults = .standard, keychain: PairingKeychain = SystemKeychain(), allowLoopback: Bool = Pairing.defaultAllowLoopback) {
@@ -49,6 +50,14 @@ final class PairingStore {
     }
     func savePreservedToken(_ tok: String) { guard let t = validTok(tok) else { return }; defaults.set(t, forKey: Self.preservedKey); keychain.write(Data(t.utf8), account: "preserved_token") }
     func loadPreservedToken() -> String? { keychain.read(account: "preserved_token").flatMap { validTok(String(data: $0, encoding: .utf8)) } ?? validTok(defaults.string(forKey: Self.preservedKey)) ?? validTok(defaults.string(forKey: Self.tokKey)) }
+    static func isValidDeveloperPairingPlist(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let priv = plist["private_key"] as? Data, !priv.isEmpty,
+              let pub = plist["public_key"] as? Data, !pub.isEmpty,
+              let ident = plist["identifier"] as? String, !ident.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return true
+    }
     func saveDeveloperPairing(_ data: Data, udid: String? = nil) {
         guard !data.isEmpty else { return }
         keychain.write(data, account: Self.devPairingKey)
@@ -58,6 +67,28 @@ final class PairingStore {
         guard let data = keychain.read(account: Self.devPairingKey), !data.isEmpty else { return nil }
         let udid = keychain.read(account: Self.devPairingUdidKey).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (data, udid?.isEmpty == true ? nil : udid)
+    }
+    func loadManagedDeveloperPairing() -> (data: Data, udid: String?)? {
+        guard let cfg = defaults.dictionary(forKey: Self.managedKey) else { return nil }
+        let rawData: Data? = (cfg["developer_pairing"] as? Data) ?? (cfg[Self.devPairingB64Key] as? String).flatMap { Data(base64Encoded: $0, options: .ignoreUnknownCharacters) }
+        guard let data = rawData, Self.isValidDeveloperPairingPlist(data) else { return nil }
+        let udid = (cfg[Self.devPairingUdidKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUdid = udid?.isEmpty == true ? nil : udid
+        saveDeveloperPairing(data, udid: cleanUdid)
+        return (data, cleanUdid)
+    }
+    func loadManagedAutoStart() -> Bool? {
+        guard let cfg = defaults.dictionary(forKey: Self.managedKey), let raw = cfg[Self.autoStartManagedKey] else { return nil }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        if let s = raw as? String {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "yes": return true
+            case "0", "false", "no": return false
+            default: return nil
+            }
+        }
+        return nil
     }
     func recordEdgeURL(_ raw: String) { guard let u = validEdge(raw) else { return }; defaults.set(u, forKey: Self.edgeKey); keychain.write(Data(u.utf8), account: "last_edge_url") }
     func loadLastEdgeURL() -> String? { keychain.read(account: "last_edge_url").flatMap { validEdge(String(data: $0, encoding: .utf8)) } ?? validEdge(defaults.string(forKey: Self.edgeKey)) }
