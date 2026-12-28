@@ -6,7 +6,7 @@ extension CalmRailV5RootView {
     var homeCanvas: some View {
         let live = s.allTasks.filter { $0.status != "dropped" && !$0.isSubagentTask && !CalmRailModel.isSecondaryProjectSubagent($0, projects: s.projects) && (!$0.isBackgroundService || $0.status == "needs") && !$0.isOwnerTask }
         let waiting = live.filter { $0.countsAsWaiting }.sorted { $0.updated > $1.updated }
-        let working = live.filter { CalmRailModel.activeAgentStatuses.contains($0.status) }.sorted { $0.updated > $1.updated }
+        let working = live.filter { $0.status == "working" }.sorted { $0.updated > $1.updated }
         let readyToReview = CalmRailModel.homeReadyToReviewTasks(from: s.allTasks, projects: s.projects)
         let dateFmt: String = { let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f.string(from: Date()) }()
         return centeredCanvas {

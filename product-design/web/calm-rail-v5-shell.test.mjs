@@ -684,7 +684,7 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
     assert.ok(!h.includes('Your tasks') && !h.includes('Owner tasks') && !h.includes('Legacy owner todo') && !h.includes('data-v5-add-proj-owner'), `route ${ui.route} must omit Your tasks/Owner tasks`);
   }
   const homeH = renderCalmRailShellHtml({ state: st, ui: { route: 'home' }, projects: deriveProjects(st), views: [], market: [], esc });
-  assert.ok(homeH.includes('data-v5-review-unread="1"') && homeH.includes('Review unread') && homeH.includes('⌘⇧U'));
+  assert.ok(!homeH.includes('Review unread') && !homeH.includes('data-v5-review-unread'), 'redundant Review unread button must be removed while ⌘⇧U shortcut stays active');
 
   // Controller keydown wiring: ⌘1-4 filter switch, ⌘⇧U open unread review, ⌘⇧R focus composer (overlay vs session)
   const dl = new Map(), rl = new Map(), store = new Map(), focused = [];
@@ -709,7 +709,7 @@ test('#4016/#4022 Calm HCI shortcuts (⌘1-4 filter tabs, ⌘⇧U review unread,
 
     ctl.openProject('hive');
     assert.ok(html.includes('Not started (⌘1 or Alt+1)') && html.includes('In progress (⌘2 or Alt+2)') && html.includes('Unread (⌘3 or Alt+3)') && html.includes('Done (⌘4 or Alt+4)'));
-    assert.ok(html.includes('data-v5-review-unread="1"'));
+    assert.ok(!html.includes('data-v5-review-unread="1"') && !html.includes('Review unread'));
     // Editable input ignores ⌘2
     press({ key: '2', metaKey: true, target: { tagName: 'INPUT' } });
     assert.ok(!html.includes('data-v5-atfilt="in_progress" class') && !store.has('hive.v5.taskFilterByScope'));

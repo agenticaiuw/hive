@@ -101,26 +101,51 @@ export function renderOutboundPreviewHtml(a, rawDetail, { esc }) {
   const safeHtml = p.html ? p.html.replace(/<a\b([^>]*)>/gi, (_, attrs) => `<a${attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')} target="_blank" rel="noopener">`) : '';
   const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere;scrollbar-width:thin;scrollbar-color:#353a47 transparent}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>${safeHtml}` : '';
   const content = p.html
-    ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:64px;min-height:44px;max-height:320px;border:0;background:#0e0f12" onload="try{const d=this.contentDocument,h=Math.ceil(d?.body?.getBoundingClientRect?.().height||d?.body?.scrollHeight||0);if(h>20){const cap=320;this.style.height=Math.min(cap,Math.max(44,h))+'px';if(h<=cap&&d?.documentElement)d.documentElement.style.overflow='hidden'}}catch{}" srcdoc="${esc(srcdoc)}"></iframe>`
-    : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:240px;overflow:auto;padding:10px 12px">${esc(p.plainBody)}</div>`;
+    ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:64px;min-height:44px;max-height:320px;border:0;background:#0e0f12" onload="try{const d=this.contentDocument,h=Math.ceil(d?.body?.getBoundingClientRect?.().height||d?.body?.scrollHeight||0),ex=this.closest('.banner.approval')?.classList.contains('is-expanded');if(h>20){const cap=ex?Math.max(420,Math.floor((window.innerHeight||800)*0.72)):320;this.style.height=Math.min(cap,Math.max(44,h))+'px';if(d?.documentElement)d.documentElement.style.overflow=h<=cap?'hidden':'auto'}}catch{}" srcdoc="${esc(srcdoc)}"></iframe>`
+    : `<div class="ap-plain-body" style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:240px;overflow:auto;padding:10px 12px">${esc(p.plainBody)}</div>`;
   return `<div class="ap-preview-wrap" style="margin:2px 0;border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
 }
 
+if (typeof globalThis !== 'undefined' && !globalThis.__hiveToggleApprovalExpand) {
+  globalThis.__hiveExpandedApprovals = globalThis.__hiveExpandedApprovals || new Set();
+  globalThis.__hiveToggleApprovalExpand = (btn, id) => {
+    const card = btn?.closest?.('.banner.approval');
+    const set = globalThis.__hiveExpandedApprovals;
+    const next = !set.has(id);
+    if (next) set.add(id); else set.delete(id);
+    if (card) card.classList.toggle('is-expanded', next);
+    if (btn) { btn.textContent = next ? 'Compact' : 'Expand'; btn.setAttribute('aria-expanded', String(next)); }
+    const frame = card?.querySelector?.('.ap-preview-frame');
+    if (frame) {
+      try {
+        const d = frame.contentDocument, h = Math.ceil(d?.body?.getBoundingClientRect?.().height || d?.body?.scrollHeight || 0);
+        const cap = next ? Math.max(420, Math.floor((globalThis.innerHeight || 800) * 0.72)) : 320;
+        if (h > 20) frame.style.height = Math.min(cap, Math.max(44, h)) + 'px';
+        if (d?.documentElement) d.documentElement.style.overflow = h <= cap ? 'hidden' : 'auto';
+      } catch {}
+    }
+  };
+}
+
 export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, esc }) {
+  const expandedSet = globalThis.__hiveExpandedApprovals instanceof Set ? globalThis.__hiveExpandedApprovals : new Set();
   return list.map(a => {
     const rescue = a.tool === 'human_rescue', url = /^https?:\/\//i.test(a.target_url || '') ? a.target_url : '';
     const headline = cleanApprovalSummary(a.summary) || a.task_title || a.target_app || 'Approval needed';
     const rawDetail = String(a.detail || a.target_url || a.target_app || '').trim();
     const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { esc });
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
+    const inlineDetailHtml = detail ? `<div class="ap-preview-wrap" style="margin:2px 0;border-radius:10px;background:var(--bg);overflow:hidden"><pre class="ap-detail-pre">${esc(detail)}</pre></div>` : '';
     const commentOpen = openApprovalComments.has(a.id), taskId = Number(a.task_id) > 0 ? Number(a.task_id) : 0;
     const parsedPrev = enhanceOutboundPreview(a, rawDetail);
     const primary = approvalPrimaryAction(a);
-    const techDetail = parsedPrev?.rawDetail || '';
-    return `<div class="banner approval" data-id="${esc(a.id)}">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b>${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer;flex-shrink:0" onclick="openChat(${taskId})">Open task ↗</button>` : ''}</div>
-      ${previewHtml}
-      ${detail || techDetail ? `<details><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">${techDetail ? 'Technical details' : 'Show details'}</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail || techDetail)}</pre></details>` : ''}
+    const hasMedia = /<(?:video|audio|img|source)\b|\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpe?g|webp|gif)\b/i.test([parsedPrev?.html || '', parsedPrev?.plainBody || '', a.detail || '', a.target_url || ''].join(' '));
+    const canExpand = Boolean(parsedPrev?.html || (parsedPrev?.plainBody?.length || 0) > 200 || detail.length > 240 || hasMedia);
+    const isExp = canExpand && expandedSet.has(a.id);
+    const expandBtn = canExpand ? `<button type="button" class="ap-expand-btn" aria-expanded="${isExp}" onclick="window.__hiveToggleApprovalExpand?.(this,'${esc(a.id)}')">${isExp ? 'Compact' : 'Expand'}</button>` : '';
+    return `<div class="banner approval${isExp ? ' is-expanded' : ''}" data-id="${esc(a.id)}">
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><div style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${expandBtn}${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer;flex-shrink:0" onclick="openChat(${taskId})">Open task ↗</button>` : ''}</div></div>
+      ${previewHtml || inlineDetailHtml}
       <div class="acts">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
         <button class="btn primary ap-approve-btn" onclick="decide(this,'approve')">${esc(primary.label)}</button>
@@ -296,7 +321,7 @@ export function syncViewedOutcomeRev(viewedMap, taskId, detail, itemUpdated = 0)
 export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagents = [], replyTargets = [], ttsSpeaking = false, loading = false, failed = false, hasCanvas, kept, now, ago, stepInfo, esc, inlineDecision = null, selectedOptionIndex = null, revView = null, baseDir = '', project = '' }) {
   const mdOpts = { baseDir: baseDir || '', project: project || String(inspected?.project || '') };
   const isDone = inspected.status === 'done', isNeeds = inspected.status === 'needs', unread = isPanelTaskUnread(inspected);
-  const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : 'Open'));
+  const stLbl = isNeeds ? 'Waiting' : (isDone ? 'Done' : (inspected.status === 'working' ? 'Working' : (inspected.status === 'waiting_on' ? 'Waiting' : (inspected.status === 'idle' ? 'Paused' : 'Queued'))));
   const keepLbl = unread ? (kept ? 'Keeping unread' : 'Keep unread') : 'Mark unread';
   const mac = typeof navigator === 'undefined' || /Mac|iPhone|iPad/.test(navigator.platform || ''), listenKey = mac ? '⌘L' : 'Ctrl+L';
   const topActions = `<div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">`
@@ -391,7 +416,7 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const jumpDecisionHtml = srClarify ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('structured-review')?.scrollIntoView({behavior:'smooth',block:'center'})">↓ Review fields</button>` : (ownInlineDec ? `<button type="button" class="btn decision-jump" onclick="document.getElementById('inline-decision')?.scrollIntoView({behavior:'smooth',block:'center'})">${hasChoiceSel ? '✓ Choice selected' : (ownInlineDec.clarify?.options?.length ? '↓ Decision' : '↓ Reply needed')}</button>` : '');
   const loadNote = (loading && stale) ? `<small style="color:var(--muted)">${bodyText ? 'Loading remaining details…' : 'Loading full outcome…'}</small>`
     : (failed && !det && stale) ? `<div style="display:flex;align-items:center;gap:10px"><small style="color:var(--muted)">${bodyText ? 'Couldn’t load remaining details.' : 'Couldn’t load the full outcome.'}</small><button type="button" class="btn" style="min-height:28px;padding:0 10px;font-size:var(--t-meta)" onclick="fetchPanelTaskOutcome(${inspected.id},true)">Retry</button></div>`
-      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : 'In progress — updates will appear here.'}</small>`)) : '');
+      : (!bodyText && !liveProgress && !activeSubs.length && !fullHtml && !fullDiff && !ownInlineDec && !srClarify ? (archivedRev ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">No details recorded for this update.</small>` : '') : (isNeeds ? (!showWhy && !showNeed ? `<small style="color:var(--faint)">${hasPendingApr ? 'Waiting for your response in the approval banner above.' : (hasClarify && inspected.clarify?.options?.length ? 'Choose an option below to continue.' : 'Waiting for your reply below.')}</small>` : '') : `<small style="color:var(--faint)">${isDone ? 'Completed with no extra details recorded.' : (inspected.status === 'working' ? 'In progress — updates will appear here.' : (inspected.status === 'waiting_on' ? 'Waiting — starts automatically once its prerequisite finishes.' : (inspected.status === 'idle' ? 'Paused — resume to continue.' : 'Queued — updates will appear once work starts.')))}</small>`)) : '');
   const timingHtml = formatTimingPillHtml(inspected, det, now || Date.now(), esc);
   const statusEl = isDone ? `<span style="font-size:var(--t-meta);font-weight:500;color:var(--good)">Completed</span>` : `<i class="pill ${esc(inspected.status)}">${esc(stLbl)}</i>`;
   const bodyHtml = `${lblSec('Context', showWhy)}${lblSec('Waiting on', showNeed)}${frameSec(fullHtml, archivedRev, inspected.title)}${liveProgHtml}${activeSubsHtml}${bodyText ? renderRichOutcomeHtml(bodyText, esc, mdOpts) : ''}${loadNote}${diffSec(fullDiff)}`;

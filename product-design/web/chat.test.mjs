@@ -942,36 +942,61 @@ test('#3723 Life Coach is completely removed from Web UI sources and obsolete HT
   }
 });
 
-test('#4019/#4142 Approval cards stay minimal without Edit, Expand preview, consequence subtitle, filename chips, Approval label, Always allow, or app/domain subtitle', () => {
+test('#4019/#4142/#4198 Approval cards stay minimal with Expand toggle, inline detail preview, ZERO Show details, and ZERO primitive <details> triangles', () => {
   const html = approvalsHtml([{
     id: 'apr-4019', task_id: 4019, tool: 'publish_approval', action: 'publish_action',
     summary: 'Publish release note', target_app: 'Discord', target_url: 'https://discord.com/channels/1',
-    preview_html: '<div style="border:1px solid #333;padding:12px"><audio controls src="/api/files/sample.wav"></audio><img src="/api/files/compare.png" alt="compare"></div>',
+    detail: JSON.stringify({ format: 'outbound_preview', html: '<div style="border:1px solid #333;padding:12px"><audio controls src="/api/files/sample.wav"></audio><img src="/api/files/compare.png" alt="compare"></div>', raw_detail: 'raw-tech-payload' }),
   }], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => true, esc });
   assert.ok(html.includes('Approve &amp; send') && html.includes('Comment') && html.includes('Decline'));
-  for (const banned of ['Edit</button>', 'Expand preview', 'Compact preview', '__hiveToggleApprovalPreview', 'Lets the agent send/publish this exact content.', 'sample.wav</button>', 'compare.png</button>', 'border:1px solid var(--line);border-radius:10px', '>Approval</small>', 'Always allow this action', 'Discord — discord.com', 'discord.com</div>']) {
+  assert.ok(html.includes('ap-expand-btn') && html.includes('>Expand</button>'), 'HTML approval card must restore clean Expand toggle');
+  for (const banned of ['Edit</button>', 'Expand preview', 'Compact preview', 'Show details', 'Technical details', '<details', 'Lets the agent send/publish this exact content.', 'sample.wav</button>', 'compare.png</button>', 'border:1px solid var(--line);border-radius:10px', '>Approval</small>', 'Always allow this action', 'Discord — discord.com', 'discord.com</div>', 'raw-tech-payload']) {
     assert.ok(!html.includes(banned), `approval HTML must not contain ${banned}`);
   }
   assert.ok(html.includes('body&gt;div:only-child') && html.includes('border:0!important'));
   assert.ok(html.includes('min-height:44px;max-height:320px'), 'HTML preview iframe must auto-fit without forced 160px empty gap');
+
+  const plainHtml = approvalsHtml([{
+    id: 'apr-plain', task_id: 4198, tool: 'run_command', action: 'run',
+    summary: 'Run deployment script', detail: 'systemctl restart hive-server',
+  }], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => false, esc });
+  assert.ok(plainHtml.includes('systemctl restart hive-server') && plainHtml.includes('ap-detail-pre'), 'plain detail must render directly inside ap-preview-wrap');
+  assert.ok(!plainHtml.includes('Show details') && !plainHtml.includes('<details'), 'plain approval must never render Show details disclosure');
+
+  const webDir = path.dirname(new URL(import.meta.url).pathname);
+  for (const file of ['app.css', 'calm-rail-v5.css', 'catchup.html', 'knowledge.html', 'mcp-tasks.html']) {
+    const src = fs.readFileSync(path.join(webDir, file), 'utf8');
+    assert.ok(src.includes('::-webkit-details-marker'), `${file} must strip native WebKit disclosure triangles`);
+    assert.ok(!/[▸▶]/.test(src), `${file} must not contain hardcoded primitive triangle markers`);
+  }
 });
 
-test('#4051/#4131 parseAgentMessage and renderAgentMessageHtml stay clean without View agent button, branch icon, or routine kind badges', () => {
-  const resolveTask = id => (id === 4040 ? { id: 4040, session_title: 'Worker Session A', title: 'Fallback' } : null);
-  const f = parseAgentMessage({ who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report\n\n1. Ghost status' }, { resolveTask });
-  assert.deepEqual(f, { sourceTaskId: 4040, senderLabel: 'Worker Session A', kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
+test('#4051/#4131/#4246 parseAgentMessage and renderAgentMessageHtml stay clean and attribute child subagents without echoing project slug', () => {
+  const resolveTask = id => (id === 4040
+    ? { id: 4040, session_title: 'Worker Session A', title: 'Fallback', project: 'other-proj' }
+    : id === 4234
+      ? { id: 4234, session_title: 'sinosphere-sans', title: 'Render Visual Mockups for Nav', project: 'sinosphere-sans', parent_task_id: 4100 }
+      : null);
+  const f = parseAgentMessage({ who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report\n\n1. Ghost status' }, { resolveTask, currentProject: 'hive' });
+  assert.deepEqual(f, { sourceTaskId: 4040, senderLabel: 'Worker Session A', isSubagent: false, kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
+  const sub = parseAgentMessage({ who: 'worker #4234', text: '[handoff:artifact from worker #4234]: Rendered mockup' }, { resolveTask, currentProject: 'sinosphere-sans' });
+  assert.deepEqual(sub, { sourceTaskId: 4234, senderLabel: 'Render Visual Mockups for Nav', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
+  const subCard = renderAgentMessageHtml(sub, { esc });
+  assert.ok(subCard.includes('From subagent') && subCard.includes('Render Visual Mockups for Nav') && !subCard.includes('sinosphere-sans') && !subCard.includes('Message from agent'));
+  const subExplicit = parseAgentMessage({ who: 'worker #4234', text: '[handoff:artifact from subagent #4234 (Render Visual Mockups)]: Rendered mockup' });
+  assert.deepEqual(subExplicit, { sourceTaskId: 4234, senderLabel: 'Render Visual Mockups', isSubagent: true, kindLabel: 'Artifact', body: 'Rendered mockup' });
   const a = parseAgentMessage({ who: 'agent', text: '[handoff:artifact from worker #123]: Saved /tmp/report.md' });
-  assert.deepEqual(a, { sourceTaskId: 123, senderLabel: 'Worker #123', kindLabel: 'Artifact', body: 'Saved /tmp/report.md' });
+  assert.deepEqual(a, { sourceTaskId: 123, senderLabel: 'Worker #123', isSubagent: false, kindLabel: 'Artifact', body: 'Saved /tmp/report.md' });
   const lr = parseAgentMessage({ who: 'worker #123', text: '[handoff:lock_release from worker #123]: Released build lock' });
   assert.equal(lr.kindLabel, 'Lock release');
   const q = parseAgentMessage({ who: 'agent', text: 'Handoff [question] from #77: Ready to merge?' });
-  assert.deepEqual(q, { sourceTaskId: 77, senderLabel: 'Worker #77', kindLabel: 'Question', body: 'Ready to merge?' });
+  assert.deepEqual(q, { sourceTaskId: 77, senderLabel: 'Worker #77', isSubagent: false, kindLabel: 'Question', body: 'Ready to merge?' });
   const mh = parseAgentMessage({ who: 'agent', text: 'Message from handoff: Picked up task' });
-  assert.deepEqual(mh, { sourceTaskId: 0, senderLabel: 'Agent', kindLabel: 'Handoff', body: 'Picked up task' });
+  assert.deepEqual(mh, { sourceTaskId: 0, senderLabel: 'Agent', isSubagent: false, kindLabel: 'Handoff', body: 'Picked up task' });
   const hf = parseAgentMessage({ who: 'handoff', text: 'Subagent #88 (Audit) finished: All checks green' });
-  assert.deepEqual(hf, { sourceTaskId: 88, senderLabel: 'Worker #88', kindLabel: 'Handoff', body: 'Subagent #88 (Audit) finished: All checks green' });
+  assert.deepEqual(hf, { sourceTaskId: 88, senderLabel: 'Audit', isSubagent: true, kindLabel: 'Handoff', body: 'Subagent #88 (Audit) finished: All checks green' });
   const dep = parseAgentMessage({ who: 'hive-dependency', text: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
-  assert.deepEqual(dep, { sourceTaskId: 0, senderLabel: 'Hive dependency', kindLabel: 'Dependency', body: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
+  assert.deepEqual(dep, { sourceTaskId: 0, senderLabel: 'Hive dependency', isSubagent: false, kindLabel: 'Dependency', body: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
   const dep2 = parseAgentMessage({ who: 'hive-dependency', text: 'Dependency #3999 (API) completed! Unblocked.' });
   assert.equal(dep2.sourceTaskId, 3999);
   assert.equal(dep2.senderLabel, 'Worker #3999');

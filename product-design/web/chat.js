@@ -194,7 +194,7 @@ function originDrawerHtml(o, esc) {
 }
 
 export const PENDING_STATUSES = ['open', 'queued', 'idle', 'waiting_on'];
-export const STATUS_LABELS = { needs: 'Ready for you', working: 'Working', open: 'Pending', queued: 'Queued', idle: 'Idle', waiting_on: 'Up next', done: 'Done', dropped: 'Dropped' };
+export const STATUS_LABELS = { needs: 'Ready for you', working: 'Working', open: 'Queued', queued: 'Queued', idle: 'Paused', waiting_on: 'Waiting', done: 'Done', dropped: 'Dropped' };
 export function inferredTaskProvider(t) {
   const norm = v => { const s = String(v || '').trim().toLowerCase(); return s === 'agy' ? 'antigravity' : s === 'claude-agent' ? 'claude' : s; };
   const explicit = norm(t?.provider); if (explicit) return explicit;
@@ -318,7 +318,7 @@ export function createOptimisticReadGuard() {
   };
 }
 export function decorateTaskWorkspaceHtml(html, inspected, pTasks, esc) {
-  let out = String(html || '').replace('<i class="pill waiting_on">Open</i>', '<i class="pill waiting_on">◷ Up next</i>').replace(/>Keep(?:ing)? unread<\/button>/g, '>Mark read</button>');
+  let out = String(html || '').replace(/<i class="pill waiting_on">(?:Open|Waiting)<\/i>/, '<i class="pill waiting_on">◷ Up next</i>').replace(/>Keep(?:ing)? unread<\/button>/g, '>Mark read</button>');
   if (!inspected || inspected.status === 'done') return out;
   const depIds = [];
   if (inspected.depends_on_json) { try { for (const x of JSON.parse(inspected.depends_on_json)) { const n = Number(x); if (n > 0 && !depIds.includes(n)) depIds.push(n); } } catch {} }
@@ -529,8 +529,8 @@ export function knowledgePageHtml({ mem, objects, kinds, creds, tab, kbSubTab, q
   const factRow = f => {
     const open = openId === f.id, uKey = f.memId > 0 ? `memory:${f.memId}` : '', uOpen = uKey && usageKey === uKey;
     const lbl = f.acks > 0 ? `${f.acks} ack${f.acks === 1 ? '' : 's'} / ${f.exposures} shown` : `${f.exposures} shown`;
-    const util = (f.acks > 0 || f.exposures > 0) ? `<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="event.stopPropagation();toggleUsage('memory',${f.memId})" title="Inspect usage">${esc(lbl)} ${uOpen ? '▴' : '▾'}</button>` : '';
-    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<small style="color:var(--faint)">${open ? '▾' : '›'}</small></div>${originFoot(f.origin, esc)}${uOpen ? usageHistoryHtml(usageCache?.[uKey], usageLoading, now, ago, esc) : ''}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
+    const util = (f.acks > 0 || f.exposures > 0) ? `<button type="button" class="ref-pill${uOpen ? ' on' : ''}" onclick="event.stopPropagation();toggleUsage('memory',${f.memId})" title="Inspect usage">${esc(lbl)}</button>` : '';
+    return `<div id="${esc(f.id)}" class="row" style="cursor:pointer;flex-direction:column;align-items:stretch;gap:2px" onclick="toggleKbOrigin(${JSON.stringify(f.id).replace(/"/g, '&quot;')})"><div style="display:flex;gap:14px;align-items:flex-start"><b style="min-width:150px;max-width:200px">${esc(f.key)}</b><span style="flex:1">${esc(f.value)}</span>${util}<span class="kb-row-chev${open ? ' open' : ''}" aria-hidden="true"></span></div>${originFoot(f.origin, esc)}${uOpen ? usageHistoryHtml(usageCache?.[uKey], usageLoading, now, ago, esc) : ''}${open ? originDrawerHtml(f.origin, esc) : ''}</div>`;
   };
   const objCard = o => {
     const oid = `obj:${o.id}`, open = openId === oid, orig = o.origin || o.data?._origin || null;
@@ -1134,7 +1134,7 @@ export function renderRichOutcomeHtml(raw, esc, { baseDir = '', project = '' } =
       let body = inner.join('\n').trim(), sum = 'Details';
       const sm = body.match(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
       if (sm) { const s = sm[1].replace(/<[^>]+>/g, '').trim(); if (s) sum = s; body = body.replace(sm[0], '').trim(); }
-      if (body) out.push(`<details class="outcome-details" style="margin:8px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--card)"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted);font-weight:500">${inline(sum)}</summary><div style="margin-top:8px">${renderRichOutcomeHtml(body, esc, { baseDir, project })}</div></details>`);
+      if (body) out.push(`<details class="outcome-details"><summary>${inline(sum)}</summary><div class="outcome-details-body">${renderRichOutcomeHtml(body, esc, { baseDir, project })}</div></details>`);
       flushGallery(); continue;
     }
     if (t.startsWith('|') && t.endsWith('|') && t.includes('|')) { flushList(); tbl.push(t); continue; }
@@ -1459,26 +1459,40 @@ export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn,
   return { open, step, reset, zoomTo };
 }
 const agentKindLabel = k => ({ fact: 'Fact', artifact: 'Artifact', question: 'Question', lock_release: 'Lock release', dependency: 'Dependency', handoff: 'Handoff' }[String(k || '').trim().toLowerCase()] || (String(k || '').trim() ? String(k).trim().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : 'Handoff'));
-export function parseAgentMessage(row, { text, resolveTask } = {}) {
+export function parseAgentMessage(row, { text, resolveTask, currentProject = '' } = {}) {
   const who = String(row?.who || '').trim(), whoLow = who.toLowerCase();
   if (!whoLow || whoLow.startsWith('owner') || ['influence', 'image', 'session input', 'thinking', 'tool', 'tool-item', 'command', 'files', 'subagent', 'progress', 'gate'].includes(whoLow)) return null;
   const raw = String(text ?? row?.text ?? '').trim();
   if (!raw) return null;
-  const titleOf = id => { const t = id > 0 && resolveTask ? resolveTask(id) : null; return String(t?.session_title || t?.title || '').trim(); };
-  let m = raw.match(/^\[handoff:([a-z0-9_-]+)\s+from\s+(?:worker|agent)\s+#(\d+)\]:\s*([\s\S]*)$/i) || raw.match(/^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:worker\s+)?#(\d+):\s*([\s\S]*)$/i);
-  if (m) { const id = Number(m[2]) || 0; return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Agent'), kindLabel: agentKindLabel(m[1]), body: m[3].trim() || raw }; }
-  if ((m = raw.match(/^Message from handoff:\s*([\s\S]*)$/i))) return { sourceTaskId: 0, senderLabel: 'Agent', kindLabel: 'Handoff', body: m[1].trim() || raw };
-  if (whoLow === 'hive-dependency') { const id = Number(raw.match(/\bDependency\s+#(\d+)/i)?.[1] || 0); return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Hive dependency'), kindLabel: 'Dependency', body: raw }; }
-  if (whoLow === 'handoff' || whoLow.startsWith('worker #')) { const id = Number(who.match(/^worker\s+#(\d+)/i)?.[1] || (whoLow === 'handoff' ? raw.match(/\bSubagent\s+#(\d+)/i)?.[1] : 0) || 0); return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Agent'), kindLabel: 'Handoff', body: raw }; }
+  const curProj = String(currentProject || '').trim().toLowerCase();
+  const resolveSender = (id, explicitSub, inlineTitle, fb) => {
+    const t = id > 0 && resolveTask ? resolveTask(id) : null;
+    const sameProj = Boolean(curProj && t && String(t.project || '').trim().toLowerCase() === curProj);
+    const isSub = Boolean(explicitSub || (t && (t.is_subagent === true || Number(t.parent_task_id || 0) > 0 || Number(t.effective_parent_task_id || 0) > 0 || t.agent_role === 'subagent' || t.mode === 'subagent' || (sameProj && String(t.title || '').trim()))));
+    const inl = String(inlineTitle || '').trim();
+    const lbl = inl || String((isSub || sameProj) ? (t?.title || t?.session_title || '') : (t?.session_title || t?.title || '')).trim() || (id > 0 ? (isSub ? `Subagent #${id}` : `Worker #${id}`) : fb);
+    return { senderLabel: lbl, isSubagent: isSub };
+  };
+  let m = raw.match(/^\[handoff:([a-z0-9_-]+)\s+from\s+(subagent|worker|agent)\s+#(\d+)(?:\s+\(([^)\n]+)\))?\]:\s*([\s\S]*)$/i);
+  if (m) { const id = Number(m[3]) || 0, s = resolveSender(id, m[2].toLowerCase() === 'subagent', m[4], 'Agent'); return { sourceTaskId: id, ...s, kindLabel: agentKindLabel(m[1]), body: m[5].trim() || raw }; }
+  if ((m = raw.match(/^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:(subagent|worker)\s+)?#(\d+):\s*([\s\S]*)$/i))) { const id = Number(m[3]) || 0, s = resolveSender(id, (m[2] || '').toLowerCase() === 'subagent', '', 'Agent'); return { sourceTaskId: id, ...s, kindLabel: agentKindLabel(m[1]), body: m[4].trim() || raw }; }
+  if ((m = raw.match(/^Message from handoff:\s*([\s\S]*)$/i))) return { sourceTaskId: 0, senderLabel: 'Agent', isSubagent: false, kindLabel: 'Handoff', body: m[1].trim() || raw };
+  if (whoLow === 'hive-dependency') { const id = Number(raw.match(/\bDependency\s+#(\d+)/i)?.[1] || 0); return { sourceTaskId: id, ...resolveSender(id, false, '', 'Hive dependency'), kindLabel: 'Dependency', body: raw }; }
+  if (whoLow === 'handoff' || whoLow.startsWith('worker #')) {
+    const subM = whoLow === 'handoff' ? raw.match(/\bSubagent\s+#(\d+)(?:\s+\(([^)\n]+)\))?/i) : null;
+    const id = Number(who.match(/^worker\s+#(\d+)/i)?.[1] || subM?.[1] || 0);
+    return { sourceTaskId: id, ...resolveSender(id, Boolean(subM), subM?.[2] || '', 'Agent'), kindLabel: 'Handoff', body: raw };
+  }
   return null;
 }
 export function renderAgentMessageHtml(msg, { time = '', renderBody, esc = s => String(s ?? ''), openFn = 'openAgentView' } = {}) {
   if (!msg) return '';
   const tid = Number(msg.sourceTaskId) > 0 ? Number(msg.sourceTaskId) : 0, fn = /^[a-zA-Z_$][\w$]*$/.test(openFn) ? openFn : 'openAgentView';
   const showKind = String(msg.kindLabel || '').trim().toLowerCase() === 'question', kind = showKind ? `<span class="v5-amsg-kind">${esc(msg.kindLabel)}</span>` : '', ts = time ? `<time class="v5-amsg-time">${esc(time)}</time>` : '';
-  const inner = `<span class="v5-amsg-lbl">Message from agent</span><span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
-  const lead = tid > 0 ? `<button type="button" class="v5-amsg-nav" onclick="${fn}(${tid})" title="${esc(`Open agent: ${msg.senderLabel}`)}">${inner}</button>` : inner;
+  const prefix = msg.isSubagent ? 'From subagent' : 'Message from agent';
+  const inner = `<span class="v5-amsg-lbl">${prefix}</span><span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
+  const lead = tid > 0 ? `<button type="button" class="v5-amsg-nav" onclick="${fn}(${tid})" title="${esc(`${msg.isSubagent ? 'Open subagent' : 'Open agent'}: ${msg.senderLabel}`)}">${inner}</button>` : inner;
   const end = ts ? `<span class="v5-amsg-end">${ts}</span>` : '';
   const body = renderBody ? renderBody(msg.body) : `<div class="md-rich"><p>${esc(msg.body)}</p></div>`;
-  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd">${lead}${kind}${end}</header><div class="v5-amsg-body">${body}</div></article>`;
+  return `<article class="v5-amsg" role="note" aria-label="${prefix} ${esc(msg.senderLabel)}"><header class="v5-amsg-hd">${lead}${kind}${end}</header><div class="v5-amsg-body">${body}</div></article>`;
 }

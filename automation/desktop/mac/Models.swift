@@ -282,7 +282,7 @@ struct TaskItem: Identifiable, Equatable {
         case "needs": return effectiveNeedsIsError ? "Needs attention" : (clarifyOptions.isEmpty ? "Waiting" : "Choose")
         case "working": return "Working"
         case "done": return "Done"
-        case "open": return "Pending"
+        case "open": return "Queued"
         case "queued": return "Queued"
         case "idle": return (completedAt > 0 && !outcome.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? "Done" : "Paused"
         case "dropped": return "Dropped"

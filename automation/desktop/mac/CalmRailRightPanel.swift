@@ -538,8 +538,6 @@ struct CalmRailRightPanel: View {
     @State private var fileFilter = ""
     @State private var expandedFolders: Set<String> = []
     @State private var initializedTreeSlug = ""
-    @State private var subReplyDraft = ""
-    @State private var sendingSubReply = false
 
     private var ownerWaitingSubs: [SubagentItem] { sortedSubs.filter(\.isOwnerWaiting) }
     private var activeSubs: [SubagentItem] { sortedSubs.filter(\.isWorking) }
@@ -748,24 +746,6 @@ struct CalmRailRightPanel: View {
                 .background(Ink.bg)
                 Hair()
                 SubagentHistoryBody(sub: sub, s: s, opened: $openedSubSteps)
-                if sub.taskId > 0 {
-                    Hair()
-                    HStack(spacing: 6) {
-                        TextField("Reply to subagent…", text: $subReplyDraft)
-                            .textFieldStyle(.plain)
-                            .font(Ink.metaFont)
-                            .foregroundStyle(Ink.text)
-                            .onSubmit { sendSubagentReply(taskId: sub.taskId) }
-                            .padding(.horizontal, 8).frame(height: 28)
-                            .background(Ink.bg, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.line))
-                        Button(sendingSubReply ? "Sending…" : "Send reply") { sendSubagentReply(taskId: sub.taskId) }
-                            .buttonStyle(Pill(primary: true))
-                            .disabled(sendingSubReply || subReplyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(Ink.card)
-                }
             }
         } else {
             ScrollView {
@@ -884,18 +864,6 @@ struct CalmRailRightPanel: View {
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-    }
-
-    private func sendSubagentReply(taskId: Int) {
-        let msg = subReplyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard taskId > 0, !msg.isEmpty, !sendingSubReply else { return }
-        sendingSubReply = true
-        s.replyToSubagent(taskId: taskId, text: msg) { ok in
-            Task { @MainActor in
-                sendingSubReply = false
-                if ok { subReplyDraft = "" }
-            }
-        }
     }
 
     @ViewBuilder private var filesBody: some View {

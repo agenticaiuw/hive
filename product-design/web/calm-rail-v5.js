@@ -27,7 +27,6 @@ const fmtDay = now => { try { return new Date(now || Date.now()).toLocaleDateStr
 const agoS = (now, at) => !at ? '' : (() => { const m = Math.max(0, (now - at) / 60000); return m < 1 ? 'now' : m < 60 ? `${m | 0}m` : m < 1440 ? `${m / 60 | 0}h` : `${m / 1440 | 0}d`; })();
 const v5Tabs = (items, cur, attr, esc) => `<div class="v5-tabs" role="tablist">${items.map(([id, lbl]) => `<button type="button" class="v5-tbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}">${esc(lbl)}</button>`).join('')}</div>`;
 const v5FilterTabs = (items, cur, attr, esc) => `<div class="v5-filter-tabs" role="tablist">${items.map(([id, lbl], i) => `<button type="button" class="v5-fbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}" title="${esc(`${String(lbl).replace(/\s*\(\d+\)$/, '')} (⌘${i + 1} or Alt+${i + 1})`)}">${esc(lbl)}</button>`).join('')}</div>`;
-const reviewUnreadBtnHtml = '<button type="button" class="v5-qbtn" data-v5-review-unread="1" title="Review unread tasks (⌘⇧U or Alt+Shift+U)">Review unread</button>';
 const v5Row = (title, right, attrs, esc, cls = 'v5-srow', lead = '', tip = '') => `<button type="button" class="${cls}" ${attrs} title="${esc(tip || title)}">${lead}<span class="v5-trunc">${esc(cleanLabel(title))}</span><span class="v5-acts" style="flex:none;flex-wrap:nowrap">${right}<span class="v5-chev">${CHEV}</span></span></button>`;
 
 export function renderCalmRailShellHtml({
@@ -43,7 +42,7 @@ export function renderCalmRailShellHtml({
 }) {
   const now = state?.now || Date.now(), tasks = state?.tasks || [], aps = state?.approvals || [], apps = state?.apps || [], alwaysOn = state?.always_on_agents || [], regProjs = state?.projects || [];
   const waitT = tasks.filter(t => t && isTaskOwnerWaiting(t) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
-  const workT = tasks.filter(t => t && ACTIVE_AGENT_STATUSES.has(t.status) && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
+  const workT = tasks.filter(t => t && t.status === 'working' && !isBg(t) && !isSub(t, regProjs) && t.assignee !== 'owner');
   const fProjects = folderProjects ?? deriveFolderProjects(state), sSessions = standaloneSessions ?? deriveStandaloneSessions(state);
   const railTab = ui.railTab === 'sessions' ? 'sessions' : 'projects';
   const vmConnected = Boolean((state?.nodes || []).some(n => String(n?.kind || '').toLowerCase() === 'vm' && (now - Number(n?.seen || 0)) < 90000));
@@ -61,7 +60,7 @@ export function renderCalmRailShellHtml({
   const activeAgentKey = resolvedAgent?.key || ui.agentKey || '';
   const locIconHtml = rt => `<span class="v5-rail-loc" data-v5-loc="${rt.isCloud ? 'cloud' : 'local'}" title="${esc(rt.location || (rt.isCloud ? 'Cloud' : 'Local'))}">${rt.icon === 'cloud' ? IC.cloud : IC.device}</span>`;
   const pBtn = p => {
-    const actCnt = Number(p.active ?? p.working ?? 0), waitCntP = Number(p.waiting || 0), unreadDone = Number(p.unreadDone || 0);
+    const actCnt = Number(p.working || 0), waitCntP = Number(p.waiting || 0), unreadDone = Number(p.unreadDone || 0);
     const sm = sidebarRowMeta({ waiting: waitCntP, unreadDone });
     const pLead = isNamedProject(p.slug) ? deriveProjectLead(p.slug, state).leadAgent : null;
     const pRep = isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep;
@@ -74,7 +73,7 @@ export function renderCalmRailShellHtml({
   const sBtn = s => {
     const sm = sidebarRowMeta({ waiting: s.waiting, unreadDone: s.unreadDone, hasError: s.hasError });
     const sRt = sessionRuntimeStatus(s.rep, s.tasks, { vmConnected });
-    const tipParts = [s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.active > 0 ? `${s.active} running` : ''].filter(Boolean);
+    const tipParts = [s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.working > 0 ? `${s.working} running` : ''].filter(Boolean);
     const tip = tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title;
     const isOn = (ui.route === 'agent' || ui.route === 'task') && activeAgentKey === s.key;
     return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tip)}"><span class="v5-dot${sm.dotCls}"></span>${locIconHtml(sRt)}<span class="v5-trunc">${esc(s.title)}</span>${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
@@ -95,7 +94,7 @@ export function renderCalmRailShellHtml({
     t.title || t.session_title || 'Task',
     t.status === 'needs'
       ? `<span class="v5-exc${isNeedsError(t) ? ' alert' : ''}">${isNeedsError(t) ? 'Attention' : 'Waiting'}</span>`
-      : (t.status === 'working' ? '<span class="v5-meta">Running</span>' : (t.status === 'waiting_on' ? '<span class="v5-meta">Up next</span>' : (t.status === 'idle' && !isTaskDone(t) ? '<span class="v5-meta">Paused</span>' : `<span class="v5-meta">${esc(agoS(now, t.updated))}</span>`))),
+      : (t.status === 'working' ? '' : (t.status === 'waiting_on' ? '<span class="v5-meta">Waiting</span>' : ((t.status === 'open' || t.status === 'queued') ? '<span class="v5-meta">Queued</span>' : (t.status === 'idle' && !isTaskDone(t) ? '<span class="v5-meta">Paused</span>' : `<span class="v5-meta">${esc(agoS(now, t.updated))}</span>`)))),
     `data-v5-task="${t.id}"`, esc, `v5-srow${isTaskDone(t) && !isTaskUnreadDone(t) ? ' is-read' : ''}`,
     taskStatusIconHtml(t)
   );
@@ -176,7 +175,7 @@ export function renderCalmRailShellHtml({
       return v5Row(t.title || t.session_title || 'Task', `<span class="v5-meta">${esc(meta)}</span>`, `data-v5-task="${t.id}"`, esc, 'v5-row', taskStatusIconHtml(t));
     }).join('');
     const moreRevBtn = reviewT.length > reviewCap ? `<button type="button" class="v5-row" data-v5-more-review="1" style="color:var(--muted);font-size:var(--t-meta);font-weight:500">${showAllRev ? 'Show fewer' : `Show all ${reviewT.length}`}</button>` : '';
-    const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts">${reviewUnreadBtnHtml}<button type="button" class="v5-qbtn" data-v5-mark-all-read="all">Mark all read</button><span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-col" style="gap:0">${reviewRows}${moreRevBtn}</div></section>` : '';
+    const reviewSecHtml = reviewT.length ? `<section${waitFeed.length ? ' style="margin-top:24px"' : ''}><div class="v5-flex-sb" style="margin-bottom:10px"><h2 class="v5-h2">Ready to review</h2><div class="v5-acts"><button type="button" class="v5-qbtn" data-v5-mark-all-read="all">Mark all read</button><span class="v5-meta v5-good">${reviewT.length}</span></div></div><div class="v5-col" style="gap:0">${reviewRows}${moreRevBtn}</div></section>` : '';
     const homeCompHtml = renderInlineComposerHtml({
       formId: 'v5-home-composer', formClass: 'v5-comp',
       inputId: 'v5-compose-inp', target: 'home', placeholder: 'Ask or delegate anything…', sendLabel: 'Send request', sendPrimary: false, sendIconHtml: IC.send,
@@ -192,12 +191,11 @@ export function renderCalmRailShellHtml({
     const shownAgents = agents.filter(a => matchesAgentFilter(a, flt) && matchQ(a)).slice(0, 80);
     const shownTaskCount = shownAgents.reduce((n, a) => n + filterVisibleSessionTasks(a.tasks).length, 0);
     const summary = shownAgents.length ? `${shownAgents.length} ${shownAgents.length === 1 ? 'agent' : 'agents'}, ${shownTaskCount} ${shownTaskCount === 1 ? 'task' : 'tasks'}` : 'No agents';
-    const hasProjUnread = agents.some(a => a.unreadDone > 0);
     const agentMeta = a => a.waiting > 0 ? `<span class="v5-exc${a.hasError ? ' alert' : ''}">${esc(a.hasError ? 'Attention' : (a.waiting > 1 ? `${a.waiting} waiting` : 'Waiting'))}</span>` : (a.working > 0 ? `<span class="v5-meta">Running, ${a.total} ${a.total === 1 ? 'task' : 'tasks'}</span>` : `<span class="v5-meta">${a.total} ${a.total === 1 ? 'task' : 'tasks'}${agoS(now, a.latest) ? `, ${esc(agoS(now, a.latest))}` : ''}</span>`);
     const agentRow = a => v5Row(a.title, agentMeta(a), `data-v5-agent="${esc(a.key)}" data-v5-agent-task="${a.rep.id}"`, esc, 'v5-srow', agentStatusIconHtml(a));
     const agentsSec = shownAgents.length ? `<section class="v5-grp"><div class="v5-card">${shownAgents.map(agentRow).join('')}</div></section>` : `<div class="v5-card v5-pad"><span class="v5-muted">${esc(taskFilterEmptyText(flt))}</span></div>`;
     const projStartComp = renderStartComposer({ slug: p.slug || '', label: p.label || 'General' });
-    main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${hasProjUnread ? reviewUnreadBtnHtml : ''}${pTabs.length ? v5FilterTabs(pTabs, flt, 'data-v5-pfilt', esc) : ''}${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}</div></div>${projStartComp}</div>`;
+    main = `<div class="v5-sub-bar"><div class="v5-crumb"><button type="button" data-v5-route="home">Home</button><span>/</span><span class="v5-crumb-cur" title="${esc(p.label)}">${esc(p.label)}</span></div><div class="v5-acts">${pTabs.length ? v5FilterTabs(pTabs, flt, 'data-v5-pfilt', esc) : ''}${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:22px"><div><h1 class="v5-h1">${esc(p.label)}</h1><div class="v5-meta" style="margin-top:4px">${esc(summary)}</div></div><input id="v5-proj-q" class="v5-in" type="search" value="${esc(ui.projQuery || '')}" placeholder="Filter ${esc(p.label)}…" aria-label="Filter project agents"></div>${agentsSec}</div></div>${projStartComp}</div>`;
   } else if (ui.route === 'agent') {
     const namedSlug = isNamedProject(resolvedAgent?.projectSlug || reqProjSlug) ? (resolvedAgent?.projectSlug || reqProjSlug) : '';
     if (namedSlug && !leadInfo) leadInfo = deriveProjectLead(namedSlug, state, agentSubagents);
@@ -235,7 +233,7 @@ export function renderCalmRailShellHtml({
         const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
         const unreadAids = [...new Set(unreadDoneTasks.map(t => Number(t.agent_id || 0)).filter(n => n > 0))];
         const marAid = unreadAids.length === 1 ? unreadAids[0] : (unreadAids.length === 0 ? Number(agent.rep?.agent_id || 0) : 0);
-        const markAllBtn = hasUnreadDone ? `${reviewUnreadBtnHtml}<button type="button" class="v5-qbtn" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
+        const markAllBtn = hasUnreadDone ? `<button type="button" class="v5-qbtn" data-v5-mark-all-read="1" data-v5-mar-proj="${esc(projSlug)}" data-v5-mar-agent="${marAid}">Mark all read</button>` : '';
         const headerHtml = namedSlug ? '' : `<div class="v5-flex-sb" style="flex-wrap:wrap;margin-bottom:18px"><div><h1 class="v5-h1">${esc(agent.title)}</h1><div class="v5-sess-meta"><span class="v5-meta">${esc(metaTxt)}</span></div></div></div>`;
         const firstWaitSub = ownerWaitingSubs[0];
         const subWaitRowHtml = ownerWaitingSubs.length > 0

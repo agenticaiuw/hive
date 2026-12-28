@@ -192,12 +192,6 @@ struct LightboxItem: Equatable {
             clipPath.addClip()
             image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)])
             NSGraphicsContext.restoreGraphicsState()
-
-            if zoom <= 1.05 {
-                NSColor(Ink.strong).setStroke()
-                clipPath.lineWidth = 1
-                clipPath.stroke()
-            }
         }
 
         private func stopAnim() {

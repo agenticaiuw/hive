@@ -144,8 +144,8 @@ export function canonicalProjectSlug(raw, projects = []) {
   return trimmed;
 }
 
-// Only truly running/queued agent work counts as Active (never waiting-for-owner `needs`, `idle`, or `waiting_on`).
-export const ACTIVE_AGENT_STATUSES = new Set(['working', 'open', 'queued']);
+// Only actively executing tasks (`working`) count as running/active — never `open`, `queued`, `needs`, `idle`, or `waiting_on`.
+export const ACTIVE_AGENT_STATUSES = new Set(['working']);
 
 export function deriveProjects(state) {
   const reg = state?.projects || [], map = new Map(), meta = new Map(reg.map(p => [String(p?.slug || '').trim().toLowerCase(), p]));
@@ -492,7 +492,7 @@ export function sessionRuntimeStatus(rep, tasks = [], opts = {}) {
   else if (!locFromNodes(taskNodes) && !locFromNodes(projNodes) && vmConnected) { isCloud = true; icon = 'cloud'; location = 'Cloud'; }
   const hasWorking = all.some(t => t.status === 'working') || activeSubsCount > 0;
   const hasError = all.some(t => t.status === 'needs' && isNeedsError(t));
-  const hasWaiting = all.some(t => t.status === 'needs');
+  const hasWaiting = all.some(t => isTaskOwnerWaiting(t));
   const hasQueued = all.some(t => t.status === 'open' || t.status === 'queued' || t.status === 'waiting_on');
   const [verb, tone] = hasWorking ? ['Running', 'running'] : hasError ? ['Needs attention', 'alert'] : hasWaiting ? ['Waiting', 'waiting'] : hasQueued ? ['Queued', 'neutral'] : ['Idle', 'neutral'];
   const label = !location ? verb : (location === 'Local' ? `${verb} locally` : (isCloud ? `${verb} in ${location}` : `${verb} on ${location}`));
@@ -543,15 +543,8 @@ export function filterVisibleSessionTasks(tasks = []) {
 const hasCompletedDeliverable = t => Number(t?.completed_at || 0) > 0 && Boolean(String(t?.outcome || '').trim());
 export const isTaskDone = t => Boolean(t && (t.status === 'done' || (t.status === 'idle' && hasCompletedDeliverable(t))));
 export const isTaskUnreadDone = t => isTaskDone(t) && (t.status === 'done' ? isPanelTaskUnread(t) : !(Number(t?.reviewed_at) > 0 && Number(t?.reviewed_at) >= Number(t?.updated)));
-export const isTaskNotStarted = t => {
-  if (!t || t.status === 'dropped' || isTaskDone(t)) return false;
-  if (t.status === 'waiting_on') return true;
-  if (t.status !== 'open' && t.status !== 'queued') return false;
-  return (Array.isArray(t.blocked_by) && t.blocked_by.length > 0)
-    || (Array.isArray(t.depends_on_ids) && t.depends_on_ids.length > 0)
-    || Number(t.depends_on) > 0;
-};
-export const isTaskInProgress = t => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && !isTaskNotStarted(t));
+export const isTaskNotStarted = t => Boolean(t && t.status !== 'dropped' && !isTaskDone(t) && t.status !== 'working');
+export const isTaskInProgress = t => Boolean(t && t.status === 'working');
 export function matchesTaskFilter(t, filter) {
   if (!t) return false;
   if (filter === 'not_started') return isTaskNotStarted(t);

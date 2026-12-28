@@ -254,24 +254,33 @@ test('#3897/#3898/#3900/#3905/#3906 Sidebar unread-only counts, outcome-based st
   assert.deepEqual(deriveFolderProjects(ordSt).map(p => p.slug), ['proj-newer-outcome', 'proj-waiting-volatile', 'proj-older-outcome']);
   assert.deepEqual(deriveStandaloneSessions(ordSt).map(s => s.title), ['Session A', 'Session B']);
 
-  // 3. #3900: Exact 4 task filter bucket predicates
+  // 3. #3900/#4190: Exact 4 task filter bucket predicates — ONLY working counts as In progress / running
   const tDep1 = { id: 1, status: 'waiting_on' };
   const tDep2 = { id: 2, status: 'open', blocked_by: [1] };
   const tDep3 = { id: 3, status: 'queued', depends_on_ids: [2] };
   const tDep4 = { id: 4, status: 'open', depends_on: 1 };
   const tProg1 = { id: 5, status: 'working' };
-  const tProg2 = { id: 6, status: 'needs' };
-  const tProg3 = { id: 7, status: 'open' };
+  const tNeed = { id: 6, status: 'needs' };
+  const tOpen = { id: 7, status: 'open' };
   const tUnread = { id: 8, status: 'done', updated: 100, reviewed_at: 0 };
   const tRead = { id: 9, status: 'done', updated: 100, reviewed_at: 200 };
   const tDrop = { id: 10, status: 'dropped' };
-  const allBucketTasks = [tDep1, tDep2, tDep3, tDep4, tProg1, tProg2, tProg3, tUnread, tRead, tDrop];
-  assert.ok([tDep1, tDep2, tDep3, tDep4].every(isTaskNotStarted) && !isTaskNotStarted(tProg3));
-  assert.ok([tProg1, tProg2, tProg3].every(isTaskInProgress) && !isTaskInProgress(tDep2) && !isTaskInProgress(tDrop));
+  const allBucketTasks = [tDep1, tDep2, tDep3, tDep4, tProg1, tNeed, tOpen, tUnread, tRead, tDrop];
+  assert.ok([tDep1, tDep2, tDep3, tDep4, tNeed, tOpen].every(isTaskNotStarted) && !isTaskNotStarted(tProg1));
+  assert.ok(isTaskInProgress(tProg1) && [tDep1, tDep2, tDep3, tDep4, tNeed, tOpen, tDrop].every(t => !isTaskInProgress(t)));
   assert.ok(isTaskUnreadDone(tUnread) && !isTaskUnreadDone(tRead));
   assert.ok(isTaskDone(tUnread) && isTaskDone(tRead) && !isTaskDone(tProg1));
-  assert.deepEqual(countTaskFilterBuckets(allBucketTasks), { notStarted: 4, inProgress: 3, unread: 1, done: 2 });
-  assert.ok(matchesTaskFilter(tDep2, 'not_started') && matchesTaskFilter(tProg3, 'in_progress') && matchesTaskFilter(tUnread, 'unread') && matchesTaskFilter(tRead, 'done'));
+  assert.deepEqual(countTaskFilterBuckets(allBucketTasks), { notStarted: 6, inProgress: 1, unread: 1, done: 2 });
+  assert.ok(matchesTaskFilter(tDep2, 'not_started') && matchesTaskFilter(tOpen, 'not_started') && matchesTaskFilter(tProg1, 'in_progress') && matchesTaskFilter(tUnread, 'unread') && matchesTaskFilter(tRead, 'done'));
+  const homeSt4190 = {
+    now: 5000, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+    projects: [{ slug: 'demo', name: 'Demo', has_folder: true, lead_agent_id: 1 }],
+    tasks: [tProg1, tOpen, tDep1, tDep3].map(t => ({ ...t, agent_id: 1, project: 'demo', title: `Task ${t.id}` })),
+  };
+  const homeHtml4190 = renderCalmRailShellHtml({ state: homeSt4190, ui: { route: 'home' }, projects: deriveProjects(homeSt4190), views: [], market: [], esc });
+  assert.ok(homeHtml4190.includes('0 waiting on you, 1 running'), 'Home running count must include ONLY status===working tasks (never open/queued/waiting_on)');
+  const agentHtml4190 = renderCalmRailShellHtml({ state: homeSt4190, ui: { route: 'agent', projectSlug: 'demo', agentKey: 'a:1', agentTab: 'tasks', agentTaskFilter: 'not_started' }, projects: deriveProjects(homeSt4190), views: [], market: [], esc });
+  assert.ok(agentHtml4190.includes('>Queued<') && agentHtml4190.includes('>Waiting<') && agentHtml4190.includes('In progress (1)'), 'open/queued must label Queued and waiting_on must label Waiting');
 
   // 4. #3906: isExtTask / sessionTransferMeta never flag Hive-native workers/subagents/orchestrators
   assert.equal(isExtTask(null), false);
@@ -525,8 +534,9 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
   assert.equal(isTaskNotStarted(ckIdleDone), false);
   assert.equal(isTaskDone(ckIdlePaused), false);
   assert.equal(isTaskUnreadDone(ckIdlePaused), false);
-  assert.equal(isTaskInProgress(ckIdlePaused), true);
-  assert.deepEqual(countTaskFilterBuckets([ckWorking, ckDone, ckIdleDone, ckIdlePaused]), { notStarted: 0, inProgress: 2, unread: 1, done: 2 });
+  assert.equal(isTaskInProgress(ckIdlePaused), false);
+  assert.equal(isTaskNotStarted(ckIdlePaused), true);
+  assert.deepEqual(countTaskFilterBuckets([ckWorking, ckDone, ckIdleDone, ckIdlePaused]), { notStarted: 1, inProgress: 1, unread: 1, done: 2 });
 
   const st3969 = {
     now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
@@ -535,10 +545,10 @@ test('#3969 filterVisibleSessionTasks, completed vs paused idle classification, 
   };
   const html3969 = renderCalmRailShellHtml({
     state: st3969,
-    ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'in_progress' },
+    ui: { route: 'agent', projectSlug: 'font-ml', agentKey: 'a:50', agentTab: 'tasks', agentTaskFilter: 'not_started' },
     projects: deriveProjects(st3969), views: [], market: [], esc,
   });
-  assert.ok(html3969.includes('Not started (0)') && html3969.includes('In progress (2)') && html3969.includes('Unread (1)') && html3969.includes('Done (2)'), '4 tab counts must exclude hidden root anchor and classify completed idle as Done/Unread');
+  assert.ok(html3969.includes('Not started (1)') && html3969.includes('In progress (1)') && html3969.includes('Unread (1)') && html3969.includes('Done (2)'), '4 tab counts must exclude hidden root anchor, keep paused idle out of In progress, and classify completed idle as Done/Unread');
   assert.ok(!html3969.includes('Sinosphere Font ML'), 'hidden session-root anchor row must not render inside Tasks list');
   assert.ok(html3969.includes('Eval fonts') && html3969.includes('>Paused<'), 'non-completed idle task must display Paused status label instead of misleading age');
 

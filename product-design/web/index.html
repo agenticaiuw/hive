@@ -52,7 +52,7 @@
     <nav class="end" id="actions">
       <button id="top-tts-stop" type="button" class="tab tts-stop" hidden onclick="stopReadAloud()" title="Stop reading aloud (Esc)">■ Stop<span class="kbd">Esc</span></button>
       <div class="tabs" id="panes" role="group" aria-label="View mode" hidden><button class="tab" data-pane="dashboard">Workspace</button><button class="tab" data-pane="tasks" hidden>Tasks</button><button class="tab" data-pane="chat">Logs</button></div>
-      <details id="more" hidden><summary class="tab">Session ▾</summary><div>
+      <details id="more" hidden><summary class="tab" style="display:inline-flex;align-items:center;gap:5px">Session<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary><div>
       <button id="pause-btn" class="tab" hidden style="min-width:74px" onclick="pauseTask()">Pause</button>
       <button id="resume-btn" class="tab" hidden style="min-width:74px" onclick="resumeTask()">Resume</button>
       <div id="cu-nav" hidden style="display:inline-flex;align-items:center;gap:2px;background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:2px 4px"><button id="cu-prev" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Previous session">‹</button><span id="cu-pos" style="font-size:var(--t-meta);color:var(--faint);padding:0 3px;min-width:26px;text-align:center;font-variant-numeric:tabular-nums"></span><button id="cu-next" class="tab" type="button" style="min-height:22px;padding:0 6px" aria-label="Next session">›</button></div>
@@ -401,7 +401,7 @@ function message(r, sources, inSession = Boolean(chat)) {
   }
   const taskObj = byId.get(id), msgProj = String(taskObj?.project || '').trim();
   const projObj = msgProj ? (state.projects || []).find(p => String(p?.slug || '').toLowerCase() === msgProj.toLowerCase()) : null;
-  const agentMsg = parseAgentMessage(r, { text, resolveTask: tid => byId.get(tid) });
+  const agentMsg = parseAgentMessage(r, { text, resolveTask: tid => byId.get(tid), currentProject: msgProj });
   if (agentMsg) return renderAgentMessageHtml(agentMsg, { time: formatMsgTime(r.at), renderBody: b => renderRichOutcomeHtml(b, esc, { baseDir: projObj?.path || '', project: msgProj }), esc, openFn: 'openAgentView' });
   let tag = r.who === 'done' ? '<span class="tag ok">Done</span>' : r.who === 'needs you' ? '<span class="tag warn">Waiting</span>' : '';
   if (!inSession && r.task_id) {
@@ -1068,7 +1068,7 @@ function renderAiPicks() {
     const opts = [...sel.options].map(o => ({ v: o.value, l: o.textContent || o.value }));
     const cur = opts.find(o => o.v === sel.value)?.l || fallback;
     const menu = openPop === id ? `<div class="pop-menu">${opts.map(o => `<button type="button" class="${o.v === sel.value ? 'on' : ''}" onclick="pickAiOpt('${id}',${JSON.stringify(o.v)})"><span>${esc(o.l)}</span>${o.v === sel.value ? '<span>✓</span>' : ''}</button>`).join('')}</div>` : '';
-    return `<span class="pop-wrap"><button type="button" class="pop-btn" onclick="toggleAiPop('${id}')"><span>${esc(cur)}</span><span>▾</span></button>${menu}</span>`;
+    return `<span class="pop-wrap"><button type="button" class="pop-btn" onclick="toggleAiPop('${id}')"><span>${esc(cur)}</span><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></button>${menu}</span>`;
   };
   host.innerHTML = pick('provider', provider, 'Provider') + pick('model', model, 'Model') + pick('effort', effortSel, 'Effort');
 }

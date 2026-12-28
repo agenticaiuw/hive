@@ -626,7 +626,7 @@ struct SubagentsRail: View {
         let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
         let agentTasks = IdeStore.sortPanelTasks(tasks)
         let unreadCount = agentTasks.filter(IdeStore.isPanelTaskUnread).count
-        let activeCount = agentTasks.filter { !["done", "dropped", "needs"].contains($0.status) }.count
+        let activeCount = agentTasks.filter { $0.status == "working" }.count
         let both = !tasks.isEmpty && !s.subagents.isEmpty
         VStack(spacing: 0) {
             if let rawSub = s.inspectedSubagent {

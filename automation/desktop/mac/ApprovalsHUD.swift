@@ -60,7 +60,6 @@ struct ApprovalCard: View {
     @ObservedObject private var hud = ApprovalHUD.shared
     @State private var comment = ""
     @State private var sending = false
-    @State private var showDetails = false
     @State private var showComment = false
     @State private var actionError = ""
 
@@ -83,31 +82,27 @@ struct ApprovalCard: View {
     }
 
     var body: some View {
-        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, isFull = hud.expandedReview
+        let detail = a.cleanDetail, preview = a.outboundPreview, isFull = hud.expandedReview
         let mediaSource = [preview?.html ?? "", preview?.body ?? "", a.detail ?? "", a.targetUrl].joined(separator: " ")
         let hasMedia = mediaSource.range(of: #"<(?:video|audio|img|source)\b|\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpe?g|webp|gif)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
         let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 200 || (detail?.count ?? 0) > 240 || hasMedia
         let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
         let compactHtmlH: CGFloat = !hasMedia && (preview?.html.count ?? 0) < 420 ? 96 : 170
-        let htmlH = isFull ? max(220, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : compactHtmlH
+        let htmlH = isFull ? max(220, basePreviewH - (showComment ? 44 : 0)) : compactHtmlH
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Text(a.cleanSummary).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if canFullReview || isFull || a.taskId > 0 { HStack(spacing: 6) {
                     if canFullReview || isFull {
-                        Button { hud.expandedReview.toggle(); if hud.expandedReview && preview == nil && detail != nil { showDetails = true } } label: {
-                            HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)); Text(isFull ? "Compact" : "Full review") }
+                        Button { hud.expandedReview.toggle() } label: {
+                            HStack(spacing: 4) { Image(systemName: isFull ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right").font(.system(size: 10, weight: .semibold)); Text(isFull ? "Compact" : "Expand") }
                                 .font(Ink.metaFont(.medium)).foregroundStyle(isFull ? Ink.onHoney : Ink.link).padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(isFull ? Ink.honey : Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(isFull ? Ink.honey : Ink.line))
-                        }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact corner popup" : "Expand to centered review sheet")
+                        }.buttonStyle(HandPlain()).handCursor().fixedSize().help(isFull ? "Return to compact popup" : "Expand preview")
                     }
                     if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)) }.font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
                 } }
-            }
-            if inspectDetail != nil {
-                Button(showDetails ? "Hide details" : (preview != nil ? "Technical details" : "Details")) { showDetails.toggle() }
-                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(preview != nil ? Ink.faint : Ink.link)
             }
             if let preview {
                 VStack(alignment: .leading, spacing: 0) {
@@ -162,11 +157,15 @@ struct ApprovalCard: View {
                 }
                 .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-            if showDetails, let inspectDetail {
-                ScrollView { Text(inspectDetail).font(mono(12)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8) }
-                    .scrollIndicators(.never)
-                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 180).clipped().padding(10).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
+            } else if let detail, !detail.isEmpty {
+                ScrollView {
+                    Text(detail).font(mono(12)).foregroundStyle(Ink.muted).lineSpacing(3).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                }
+                .scrollIndicators(.never)
+                .frame(maxHeight: isFull ? min(440, basePreviewH) : 180).fixedSize(horizontal: false, vertical: true)
+                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
             if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
                 Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())

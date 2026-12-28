@@ -897,7 +897,7 @@ struct OwnerInlineMessageView: NSViewRepresentable {
 }
 
 struct AgentMessage: Equatable {
-    let sourceTaskId: Int, senderLabel: String, kindLabel: String, body: String
+    let sourceTaskId: Int, senderLabel: String, kindLabel: String, body: String, isSubagent: Bool
     private static func kindName(_ raw: String) -> String {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "fact": return "Fact"
@@ -911,23 +911,46 @@ struct AgentMessage: Equatable {
     }
     private static func cap(_ pat: String, in text: String) -> [String]? {
         guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]), let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
-        return (1..<m.numberOfRanges).map { Range(m.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
+        return (1..<m.numberOfRanges).map { m.range(at: $0).location != NSNotFound ? (Range(m.range(at: $0), in: text).map { String(text[$0]) } ?? "") : "" }
     }
-    static func parse(_ e: ChatEntry, titleForTask: (Int) -> String = { _ in "" }) -> AgentMessage? {
+    static func parse(_ e: ChatEntry, titleForTask: (Int) -> String = { _ in "" }, isSubagentTask: (Int) -> Bool = { _ in false }) -> AgentMessage? {
         let who = e.who.trimmingCharacters(in: .whitespacesAndNewlines), whoLow = who.lowercased(), raw = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty || whoLow.isEmpty || whoLow.hasPrefix("owner") || ["influence", "image", "session input", "thinking", "tool", "tool-item", "command", "files", "subagent", "progress", "gate"].contains(whoLow) { return nil }
-        func label(_ id: Int, _ fb: String) -> String { let t = id > 0 ? titleForTask(id).trimmingCharacters(in: .whitespacesAndNewlines) : ""; return !t.isEmpty ? t : (id > 0 ? "Worker #\(id)" : fb) }
-        if let g = cap(#"^\[handoff:([a-z0-9_-]+)\s+from\s+(?:worker|agent)\s+#(\d+)\]:\s*([\s\S]*)$"#, in: raw) ?? cap(#"^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:worker\s+)?#(\d+):\s*([\s\S]*)$"#, in: raw) {
-            let id = Int(g[1]) ?? 0, b = g[2].trimmingCharacters(in: .whitespacesAndNewlines)
-            return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Agent"), kindLabel: kindName(g[0]), body: b.isEmpty ? raw : b)
+        func label(_ id: Int, _ inline: String, _ sub: Bool, _ fb: String) -> String {
+            let inl = inline.trimmingCharacters(in: .whitespacesAndNewlines); if !inl.isEmpty { return inl }
+            let t = id > 0 ? titleForTask(id).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return !t.isEmpty ? t : (id > 0 ? (sub ? "Subagent #\(id)" : "Worker #\(id)") : fb)
         }
-        if let g = cap(#"^Message from handoff:\s*([\s\S]*)$"#, in: raw) { let b = g[0].trimmingCharacters(in: .whitespacesAndNewlines); return AgentMessage(sourceTaskId: 0, senderLabel: "Agent", kindLabel: "Handoff", body: b.isEmpty ? raw : b) }
-        if whoLow == "hive-dependency" { let id = cap(#"\bDependency\s+#(\d+)"#, in: raw).flatMap { Int($0[0]) } ?? 0; return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Hive dependency"), kindLabel: "Dependency", body: raw) }
+        if let g = cap(#"^\[handoff:([a-z0-9_-]+)\s+from\s+(subagent|worker|agent)\s+#(\d+)(?:\s+\(([^)\n]+)\))?\]:\s*([\s\S]*)$"#, in: raw) {
+            let id = Int(g[2]) ?? 0, sub = g[1].lowercased() == "subagent" || (id > 0 && isSubagentTask(id)), b = g[4].trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentMessage(sourceTaskId: id, senderLabel: label(id, g[3], sub, "Agent"), kindLabel: kindName(g[0]), body: b.isEmpty ? raw : b, isSubagent: sub)
+        }
+        if let g = cap(#"^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:(subagent|worker)\s+)?#(\d+):\s*([\s\S]*)$"#, in: raw) {
+            let id = Int(g[2]) ?? 0, sub = g[1].lowercased() == "subagent" || (id > 0 && isSubagentTask(id)), b = g[3].trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentMessage(sourceTaskId: id, senderLabel: label(id, "", sub, "Agent"), kindLabel: kindName(g[0]), body: b.isEmpty ? raw : b, isSubagent: sub)
+        }
+        if let g = cap(#"^Message from handoff:\s*([\s\S]*)$"#, in: raw) { let b = g[0].trimmingCharacters(in: .whitespacesAndNewlines); return AgentMessage(sourceTaskId: 0, senderLabel: "Agent", kindLabel: "Handoff", body: b.isEmpty ? raw : b, isSubagent: false) }
+        if whoLow == "hive-dependency" { let id = cap(#"\bDependency\s+#(\d+)"#, in: raw).flatMap { Int($0[0]) } ?? 0; return AgentMessage(sourceTaskId: id, senderLabel: label(id, "", false, "Hive dependency"), kindLabel: "Dependency", body: raw, isSubagent: false) }
         if whoLow == "handoff" || whoLow.hasPrefix("worker #") {
-            let id = cap(#"^worker\s+#(\d+)"#, in: who).flatMap { Int($0[0]) } ?? (whoLow == "handoff" ? cap(#"\bSubagent\s+#(\d+)"#, in: raw).flatMap { Int($0[0]) } ?? 0 : 0)
-            return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Agent"), kindLabel: "Handoff", body: raw)
+            let subHit = whoLow == "handoff" ? cap(#"\bSubagent\s+#(\d+)(?:\s+\(([^)\n]+)\))?"#, in: raw) : nil
+            let id = cap(#"^worker\s+#(\d+)"#, in: who).flatMap { Int($0[0]) } ?? subHit.flatMap { Int($0[0]) } ?? 0
+            let sub = subHit != nil || (id > 0 && isSubagentTask(id))
+            return AgentMessage(sourceTaskId: id, senderLabel: label(id, subHit?[1] ?? "", sub, "Agent"), kindLabel: "Handoff", body: raw, isSubagent: sub)
         }
         return nil
+    }
+    @MainActor static func parseInStore(_ e: ChatEntry, projectSlug: String?) -> AgentMessage? {
+        let projLow = (projectSlug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return parse(e, titleForTask: { tid in
+            if let t = IdeStore.shared.allTasks.first(where: { $0.id == tid }) {
+                let sameProj = !projLow.isEmpty && t.project.lowercased() == projLow
+                return (t.isSubagentTask || sameProj) ? (!t.title.isEmpty ? t.title : t.displayTitle) : (!t.sessionTitle.isEmpty ? t.sessionTitle : t.displayTitle)
+            }
+            return IdeStore.shared.subagents.first(where: { $0.taskId == tid })?.name ?? ""
+        }, isSubagentTask: { tid in
+            if let t = IdeStore.shared.allTasks.first(where: { $0.id == tid }) { return t.isSubagentTask || (!projLow.isEmpty && t.project.lowercased() == projLow && !t.title.isEmpty) }
+            return IdeStore.shared.subagents.contains(where: { $0.taskId == tid })
+        })
     }
 }
 struct AgentMessageCard: View {
@@ -935,11 +958,11 @@ struct AgentMessageCard: View {
     var baseDir: String? = nil, projectSlug: String? = nil
     var openAgent: (Int) -> Void = { IdeStore.shared.openAgentView(forTaskId: $0) }; let quoteText: (String) -> Void
     var body: some View {
-        let ts = Prose.formatTimestamp(at), isQ = msg.kindLabel.lowercased() == "question"
-        let headerLead = HStack(spacing: 7) { Text("Message from agent").font(inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1); Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }
+        let ts = Prose.formatTimestamp(at), isQ = msg.kindLabel.lowercased() == "question", prefix = msg.isSubagent ? "From subagent" : "Message from agent"
+        let headerLead = HStack(spacing: 7) { Text(prefix).font(inter(12, .medium)).foregroundStyle(Ink.muted).lineLimit(1); Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                if msg.sourceTaskId > 0 { Button { openAgent(msg.sourceTaskId) } label: { headerLead }.buttonStyle(HandPlain()).handCursor().help("Open agent: \(msg.senderLabel)") }
+                if msg.sourceTaskId > 0 { Button { openAgent(msg.sourceTaskId) } label: { headerLead }.buttonStyle(HandPlain()).handCursor().help(msg.isSubagent ? "Open subagent: \(msg.senderLabel)" : "Open agent: \(msg.senderLabel)") }
                 else { headerLead }
                 if isQ { Text("Question").font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1) }
                 Spacer(minLength: 8)
@@ -988,7 +1011,7 @@ struct MessageView: View, Equatable {
                     }.padding(.trailing, 6)
                 }
             }.frame(maxWidth: .infinity, alignment: .trailing)
-        } else if let agentMsg = AgentMessage.parse(e, titleForTask: { tid in IdeStore.shared.allTasks.first(where: { $0.id == tid }).map { !$0.sessionTitle.isEmpty ? $0.sessionTitle : $0.displayTitle } ?? "" }) {
+        } else if let agentMsg = AgentMessage.parseInStore(e, projectSlug: projectSlug) {
             AgentMessageCard(msg: agentMsg, at: e.at, baseDir: baseDir, projectSlug: projectSlug, openAgent: { IdeStore.shared.openAgentView(forTaskId: $0) }, quoteText: quoteText)
         } else {
             VStack(alignment: .leading, spacing: 7) {
@@ -1423,20 +1446,9 @@ struct ChatView: View {
           }))
           .overlay(alignment: .bottom) {
               if !following && !list.isEmpty {
-                  Button {
-                      following = true
-                      withAnimation { proxy.scrollTo("end", anchor: .bottom) }
-                  } label: {
-                      Image(systemName: "arrow.down")
-                          .font(.system(size: 13, weight: .semibold))
-                          .foregroundStyle(Ink.muted)
-                          .padding(10)
-                          .background(Ink.card, in: Circle())
-                  }
-                  .buttonStyle(HandPlain())
-                  .help("Scroll to latest message")
-                  .accessibilityLabel("Scroll to latest message")
-                  .padding(.bottom, 8)
+                  Button { following = true; withAnimation { proxy.scrollTo("end", anchor: .bottom) } } label: {
+                      Image(systemName: "arrow.down").font(.system(size: 13, weight: .semibold)).foregroundStyle(Ink.muted).padding(10).background(Ink.card, in: Circle())
+                  }.buttonStyle(HandPlain()).help("Scroll to latest message").accessibilityLabel("Scroll to latest message").padding(.bottom, 8)
               }
           }
           .onPreferenceChange(ChatHistoryTop.self) { frame in
@@ -1444,33 +1456,21 @@ struct ChatView: View {
               if #unavailable(macOS 15.0), frame.minY >= -160 { s.loadOlder() }
           }
           .onChange(of: s.latestRowId) { _, _ in
-              if let tid = focusTarget(in: list, lid: s.focusLogId) {
-                  following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
-              } else if s.focusLogId <= 0 && following { scrollToLatest(proxy) }
+              if let tid = focusTarget(in: list, lid: s.focusLogId) { following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } } }
+              else if s.focusLogId <= 0 && following { scrollToLatest(proxy) }
           }
-          .onChange(of: s.loadingChat) { wasLoading, isLoading in
-              if wasLoading && !isLoading && following && s.focusLogId <= 0 { scrollToLatest(proxy) }
-          }
-          .onChange(of: shown.count) { oldCount, newCount in
-              if newCount > oldCount && following && s.focusLogId <= 0 { scrollToLatest(proxy) }
-          }
+          .onChange(of: s.loadingChat) { wasLoading, isLoading in if wasLoading && !isLoading && following && s.focusLogId <= 0 { scrollToLatest(proxy) } }
+          .onChange(of: shown.count) { oldCount, newCount in if newCount > oldCount && following && s.focusLogId <= 0 { scrollToLatest(proxy) } }
           .onChange(of: s.focusLogId) { _, lid in
               guard let tid = focusTarget(in: list, lid: lid) else { return }
               following = false; DispatchQueue.main.async { withAnimation { proxy.scrollTo(tid, anchor: .center) } }
           }
           .onChange(of: s.ownerSendRevision) { _, _ in following = true; scrollToLatest(proxy) }
-          .onChange(of: s.selectedChat) { _, _ in
-              opened = []; visibleCount = 35; following = s.focusLogId <= 0
-              scrollToLatest(proxy)
-          }
+          .onChange(of: s.selectedChat) { _, _ in opened = []; visibleCount = 35; following = s.focusLogId <= 0; scrollToLatest(proxy) }
           .onAppear {
               if s.log.isEmpty && !s.loadingChat && s.selectedChat != nil { s.refreshChat() }
-              if let tid = focusTarget(in: list, lid: s.focusLogId) {
-                  following = false; DispatchQueue.main.async { proxy.scrollTo(tid, anchor: .center) }
-              } else {
-                  following = true
-                  scrollToLatest(proxy)
-              }
+              if let tid = focusTarget(in: list, lid: s.focusLogId) { following = false; DispatchQueue.main.async { proxy.scrollTo(tid, anchor: .center) } }
+              else { following = true; scrollToLatest(proxy) }
           }
         }
         .overlay {
@@ -1478,17 +1478,14 @@ struct ChatView: View {
                 VStack(spacing: 10) {
                     if s.loadingChat || s.waiting {
                         Spinner()
-                        Text(s.loadingChat ? "Loading logs…" : (footerStatus.isEmpty ? "Working…" : footerStatus))
-                            .font(inter(13)).foregroundStyle(Ink.faint).lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 420)
+                        Text(s.loadingChat ? "Loading logs…" : (footerStatus.isEmpty ? "Working…" : footerStatus)).font(inter(13)).foregroundStyle(Ink.faint).lineLimit(2).multilineTextAlignment(.center).frame(maxWidth: 420)
                     } else if !s.chatError.isEmpty {
                         Text(s.chatError).font(inter(13)).foregroundStyle(Ink.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                         Button("Retry") { s.refreshChat() }.buttonStyle(Pill())
                     } else {
                         Logo(size: 52)
                         if let t = s.task { Text(t.status == "open" ? "Waiting to start…" : t.status.capitalized).font(inter(13)).foregroundStyle(Ink.faint) }
-                        else if s.direct {
-                            Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint)
-                        }
+                        else if s.direct { Text("Start a new agent").font(inter(13)).foregroundStyle(Ink.faint) }
                     }
                 }
             }

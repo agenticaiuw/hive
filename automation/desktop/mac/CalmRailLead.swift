@@ -245,8 +245,8 @@ extension CalmRailModel {
         return trimmed
     }
 
-    /// Only truly running/queued agent work counts as Active (never waiting-for-owner `needs`, `idle`, or `waiting_on`).
-    static let activeAgentStatuses: Set<String> = ["working", "open", "queued"]
+    /// Only actively executing tasks (`working`) count as Active/running (never `open`, `queued`, `needs`, `idle`, or `waiting_on`).
+    static let activeAgentStatuses: Set<String> = ["working"]
 
     static func isNamedProject(_ slug: String) -> Bool {
         let s = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -463,10 +463,13 @@ extension CalmRailModel {
             return .init(title: title, rightText: n == 1 ? "1 subagent waiting" : "\(n) subagents waiting", isException: true, isAlert: false)
         }
         if t.status == "working" {
-            return .init(title: title, rightText: projectLabel.isEmpty ? "Running" : projectLabel, isException: false, isAlert: false)
+            return .init(title: title, rightText: projectLabel, isException: false, isAlert: false)
         }
         if t.status == "waiting_on" {
-            return .init(title: title, rightText: "Up next", isException: false, isAlert: false)
+            return .init(title: title, rightText: "Waiting", isException: false, isAlert: false)
+        }
+        if t.status == "open" || t.status == "queued" {
+            return .init(title: title, rightText: "Queued", isException: false, isAlert: false)
         }
         if t.status == "idle" && !isTaskDone(t) {
             return .init(title: title, rightText: "Paused", isException: false, isAlert: false)
@@ -693,12 +696,11 @@ extension CalmRailModel {
     }
 
     static func isTaskNotStarted(_ t: TaskItem) -> Bool {
-        guard t.status != "dropped", !isTaskDone(t) else { return false }
-        return t.status == "waiting_on" || ((t.status == "open" || t.status == "queued") && !t.dependsOn.isEmpty)
+        t.status != "dropped" && !isTaskDone(t) && t.status != "working"
     }
 
     static func isTaskInProgress(_ t: TaskItem) -> Bool {
-        t.status != "dropped" && !isTaskDone(t) && !isTaskNotStarted(t)
+        t.status == "working"
     }
 
     static func matchesTaskFilter(_ t: TaskItem, filter: String) -> Bool {

@@ -13,6 +13,8 @@
   --font:var(--font-sans,Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif);
 }
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#353a47 transparent}
+details>summary{list-style:none}details>summary::-webkit-details-marker{display:none}details>summary::marker{content:"";display:none}
+.item details>summary,.diff-card>summary{display:flex;align-items:center;gap:6px}.item details>summary::before{content:"";flex:none;width:5.5px;height:5.5px;border-right:1.5px solid var(--faint);border-bottom:1.5px solid var(--faint);transform:rotate(-45deg);transition:transform .14s ease}.item details[open]>summary::before{transform:rotate(45deg);border-color:var(--muted)}
 ::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#353a47;border-radius:999px}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--fg);font:var(--t-body)/1.45 var(--font);-webkit-font-smoothing:antialiased}
 body{padding:12px 14px 16px}

@@ -1,6 +1,7 @@
 <style>
 @font-face{font-family:Inter;src:local("Inter"),url(/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#353a47 transparent}
+details>summary{list-style:none}details>summary::-webkit-details-marker{display:none}details>summary::marker{content:"";display:none}
 ::-webkit-scrollbar{width:6px;height:6px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#353a47;border-radius:999px}
 html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;background:#0e0f12;color:#f3f4f6;font-family:Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;font-size:13.5px;-webkit-font-smoothing:antialiased}
 .cu{--bg:#0e0f12;--surf:#15171c;--surf2:#1d2027;--line:#23262f;--line2:#353a47;--fg:#f3f4f6;--mut:#9ca3af;--fnt:#6b7280;--honey:#5b9bf8;--honey-surf:#132036;--good:#8fc79a;--alert:#f08a6c;--alert-surf:#2a1814;--alert-line:#553026;--t-meta:12px;--t-body:13.5px;--t-sub:15px;--t-title:19px;--sans:Inter,-apple-system,BlinkMacSystemFont,system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg)}
@@ -53,8 +54,8 @@ html,body{margin:0!important;padding:0!important;height:100%;overflow:hidden;bac
 .cu-ic{width:15px;flex:none;text-align:center;font-size:var(--t-meta);color:var(--good)}.cu-ic.dim{color:var(--fnt)}.cu-ic.upd{color:var(--honey)}
 .cu-rt{flex:1;min-width:0;font:500 var(--t-body)/1.35 var(--sans);color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cu-row.dim .cu-rt{color:var(--mut);font-weight:400}
-.cu-chev{flex:none;color:var(--fnt);font-size:var(--t-body);transition:transform .12s;opacity:.55}
-.cu-row[open]>summary .cu-chev{transform:rotate(90deg);opacity:1}
+.cu-chev{flex:none;width:6px;height:6px;border-right:1.5px solid var(--fnt);border-bottom:1.5px solid var(--fnt);transform:rotate(-45deg);transition:transform .14s ease,border-color .14s ease;display:inline-block;margin-right:2px}
+.cu-row[open]>summary .cu-chev,.cu-disc[open]>summary .cu-chev,.cu-inf[open]>summary .cu-chev{transform:rotate(45deg);border-color:var(--mut)}
 .cu-rb{padding:2px 8px 11px 28px;font:var(--t-meta)/1.55 var(--sans);color:var(--mut);white-space:pre-wrap;overflow-wrap:anywhere}
 .cu-upd{display:flex;align-items:flex-start;gap:9px;padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.05);font:var(--t-body)/1.5 var(--sans);color:var(--fg)}.cu-upd:last-child{border-bottom:0}
 .cu-proof{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:9px 0 0;margin-top:6px;border-top:1px solid rgba(255,255,255,.05);font:var(--t-meta)/1.35 var(--sans);color:var(--fnt)}
@@ -132,7 +133,7 @@ function renderBar(){
 function rowHtml(t,dim){
   const hasDetail=!!(t.outcome&&t.outcome.trim());
   if(!hasDetail)return `<div class="cu-upd"><span class="cu-ic${dim?' dim':''}">✓</span><span>${E(t.title)}</span></div>`;
-  return `<details class="cu-row${dim?' dim':''}"><summary><span class="cu-ic${dim?' dim':''}">✓</span><span class="cu-rt">${E(t.title)}</span><span class="cu-chev">›</span></summary><div class="cu-rb">${E(t.outcome)}</div></details>`;
+  return `<details class="cu-row${dim?' dim':''}"><summary><span class="cu-ic${dim?' dim':''}">✓</span><span class="cu-rt">${E(t.title)}</span><span class="cu-chev" aria-hidden="true"></span></summary><div class="cu-rb">${E(t.outcome)}</div></details>`;
 }
 function waitingCard(){
   let h='';
@@ -171,7 +172,7 @@ function renderBody(){
     const updCount=ds.length+us.length;
     const stripTxt=S.waiting?(S.waiting.need||S.waiting.why||'Waiting on you'):(ds[0]?.title||us[0]?.text||S.current_step||'Live Workspace');
     const stripTag=S.waiting?'Waiting on you':(S.baseline_kind==='checked'?`Since ${ago(S.checked_at)}`:'Latest');
-    let topHtml=`<div class="cu-strip${S.waiting?' wait':''}"><span class="cu-strip-tag">${E(stripTag)}</span><span class="cu-strip-txt" title="${E(stripTxt)}">${E(stripTxt)}</span>${updCount?`<button type="button" class="cu-strip-btn" id="b-upop">${showUpdatesPop?'Hide updates ▴':`Updates (${updCount}) ▾`}</button>`:''}</div>`;
+    let topHtml=`<div class="cu-strip${S.waiting?' wait':''}"><span class="cu-strip-tag">${E(stripTag)}</span><span class="cu-strip-txt" title="${E(stripTxt)}">${E(stripTxt)}</span>${updCount?`<button type="button" class="cu-strip-btn" id="b-upop">${showUpdatesPop?'Hide updates':`Updates (${updCount})`}</button>`:''}</div>`;
     if(needTopWait){
       topHtml+=`<div class="cu-strip-pop" style="max-height:240px">${waitingCard()}</div>`;
     }else if(showUpdatesPop&&updCount){
@@ -213,7 +214,7 @@ function renderBody(){
   }
   const de=S.done_earlier||[],ue=S.updates_earlier||[];
   if(de.length||ue.length){
-    parts.push(`<details class="cu-disc"><summary>▸ Earlier (${de.length+ue.length})</summary><div class="cu-list" style="margin-top:6px">${de.map(t=>rowHtml(t,true)).join('')}${ue.map(u=>`<div class="cu-upd" style="color:var(--mut)"><span class="cu-ic dim">•</span><span>${E(u.text)}</span></div>`).join('')}</div></details>`);
+    parts.push(`<details class="cu-disc"><summary><span class="cu-chev" aria-hidden="true"></span><span>Earlier (${de.length+ue.length})</span></summary><div class="cu-list" style="margin-top:6px">${de.map(t=>rowHtml(t,true)).join('')}${ue.map(u=>`<div class="cu-upd" style="color:var(--mut)"><span class="cu-ic dim">•</span><span>${E(u.text)}</span></div>`).join('')}</div></details>`);
   }
   B.innerHTML=`<main class="cu-canvas"><div class="cu-col">${parts.join('')}</div></main>`;
   wireActions(B);

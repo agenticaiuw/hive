@@ -832,7 +832,7 @@ struct CalmRailV5RootView: View {
                             }()
                             let sm = CalmRailModel.sidebarCountMeta(waiting: ag.waitingCount, unreadDone: ag.unreadDoneCount, done: ag.doneCount, active: ag.activeCount, hasError: ag.hasError)
                             let isCloud = CalmRailModel.rowIsCloud(project: nil, focusTask: ag.representative, tasks: ag.tasks, vmConnected: s.vmConnected)
-                            let tipParts = [ag.waitingCount > 0 ? "\(ag.waitingCount) waiting" : nil, ag.unreadDoneCount > 0 ? "\(ag.unreadDoneCount) unread" : nil, ag.activeCount > 0 ? "\(ag.activeCount) running" : nil].compactMap { $0 }
+                            let tipParts = [ag.waitingCount > 0 ? "\(ag.waitingCount) waiting" : nil, ag.unreadDoneCount > 0 ? "\(ag.unreadDoneCount) unread" : nil, ag.workingCount > 0 ? "\(ag.workingCount) running" : nil].compactMap { $0 }
                             railItem(
                                 ag.title,
                                 dot: sm.dot,
@@ -1118,9 +1118,6 @@ struct CalmRailV5RootView: View {
                 Text("/").font(Ink.metaFont).foregroundStyle(Ink.faint)
                 Text(label).font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                 Spacer(minLength: 8)
-                if !unreadAgents.isEmpty {
-                    reviewUnreadButton()
-                }
                 if !projTabs.isEmpty {
                     HStack(spacing: 2) {
                         ForEach(Array(projTabs.enumerated()), id: \.element.id) { idx, tab in
@@ -1206,13 +1203,6 @@ struct CalmRailV5RootView: View {
         }.buttonStyle(HandPlain()).handCursor().help(s.rightPanelOpen ? "Hide right panel (⌘\\)" : "Toggle right panel (⌘\\)")
     }
 
-    func reviewUnreadButton() -> some View {
-        Button { reviewFirstUnread() } label: {
-            Text("Review unread").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 8).frame(height: 22)
-                .background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)).contentShape(Capsule())
-        }.buttonStyle(HandPlain()).handCursor().help("Review unread tasks (⌘⇧U)")
-    }
-
     func agentSessionBody(
         agentTitle: String,
         projSlug slug: String,
@@ -1294,7 +1284,6 @@ struct CalmRailV5RootView: View {
                             HStack(spacing: 8) {
                                 Text("Tasks").font(Ink.subheadFont).foregroundStyle(Ink.text)
                                 if unreadDoneCount > 0 {
-                                    reviewUnreadButton()
                                     Button {
                                         let ids = unreadDoneTasks.map(\.id)
                                         if isNamedProjectLead && !slug.isEmpty {
