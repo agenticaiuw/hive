@@ -555,13 +555,14 @@ impl Hive {
     }
 
     pub(super) fn finish(self: &Arc<Self>, agent: i64, task: i64, e: &Value) -> bool {
-        let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(reviewed_at,0) as reviewed_at, coalesce(every,0) as every, coalesce((select cast(json_extract(r.context,'$.repeat_every_mins') as integer) from requests r where r.id=tasks.request_id), 0) as repeat_mins, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let info = self.db.get("select request_id, project, title, status, coalesce(mode,'worker') as mode, coalesce(outcome,'') as outcome, coalesce(outcome_html,'') as outcome_html, coalesce(outcome_diff,'') as outcome_diff, coalesce(controls_json,'') as controls_json, coalesce(why,'') as why, coalesce(need,'') as need, coalesce(at,0) as at, coalesce(updated,0) as updated, coalesce(completed_at,0) as completed_at, coalesce(reviewed_at,0) as reviewed_at, coalesce(title_refined,0) as title_refined, coalesce(every,0) as every, coalesce((select cast(json_extract(r.context,'$.repeat_every_mins') as integer) from requests r where r.id=tasks.request_id), 0) as repeat_mins, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(task)).unwrap_or(json!({}));
         let (req_id, proj, title, mode) = (info["request_id"].as_i64().unwrap_or(0), s(&info["project"]), s(&info["title"]), s(&info["mode"]));
         let is_repeating = info["every"].as_i64().unwrap_or(0) > 0 || info["repeat_mins"].as_i64().unwrap_or(0) > 0;
         let reply_txt = s(&e["reply"]);
         let turn_start = self.current_evidence(agent).turn_started_at;
-        let is_root = e["manual"] != true && agent > 0 && !matches!(mode.as_str(), "checklist" | "external");
-        let closed_ck_this_turn = is_root && turn_start > 0 && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1", args!(agent, task, turn_start)).is_some();
+        let is_session_anchor = e["manual"] != true && e["_explicit_end_task"] != true && agent > 0 && mode != "external";
+        let is_root = is_session_anchor && mode != "checklist";
+        let closed_ck_this_turn = is_session_anchor && turn_start > 0 && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (coalesce(completed_at,0)>=?3 or coalesce(updated,0)>=?3) limit 1", args!(agent, task, turn_start)).is_some();
         let delivered_in_checklist = closed_ck_this_turn || (is_root && (!s(&info["outcome"]).trim().is_empty() || !s(&info["outcome_html"]).trim().is_empty() || !s(&info["outcome_diff"]).trim().is_empty()) && self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and mode='checklist' and coalesce(assignee,'agent')!='owner' and status='done' and (id>?2 or coalesce(at,0)>coalesce(?3,0)) limit 1", args!(agent, task, info["at"].as_i64().unwrap_or(0))).is_some());
         if e["done"] == true {
             let (out, out_html, out_diff, out_ctrl) = (s(&e["outcome"]), s(&e["outcome_html"]), s(&e["outcome_diff"]), s(&info["controls_json"]));
@@ -576,17 +577,38 @@ impl Hive {
                     if prev.trim() != reply_txt.trim() { self.log(agent, task, 0, "agent", reply_txt.trim()); }
                 }
             }
-            if is_root && s(&info["status"]) != "done" && delivered_in_checklist {
-                let has_active_subs = self.session_subagent_counts(task).0 > 0;
-                let has_open_ck = self.db.get("select 1 from tasks where agent_id=?1 and id!=?2 and coalesce(mode,'worker')='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','waiting_on') limit 1", args!(agent, task)).is_some();
-                if has_active_subs || has_open_ck {
-                    self.db.run("update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, completed_at=0, updated=? where id=? and status!='dropped'", args!(if has_active_subs { "working" } else { "idle" }, ts, task));
+            let already_completed = s(&info["status"]) == "done" || info["completed_at"].as_i64().unwrap_or(0) > 0;
+            if is_session_anchor && !already_completed && !self.is_subagent_task(agent, task) {
+                let unresolved = self.unresolved_deps(&self.task_deps(&info));
+                let has_unfinished_sibs = self.db.get(
+                    "select 1 from tasks where agent_id=? and id!=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle','waiting_on','needs') and coalesce(progress,'')!='Paused by owner.' limit 1",
+                    args!(agent, task),
+                ).is_some();
+                let has_active_subs = !self.non_done_child_subagents(task, agent, false).is_empty() || self.session_subagent_counts(task).0 > 0;
+                let has_any_sib_ck = self.db.get(
+                    "select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status!='dropped' limit 1",
+                    args!(agent, task),
+                ).is_some();
+                let is_unclosed_tracked = has_any_sib_ck
+                    && (mode == "checklist" || info["title_refined"].as_i64().unwrap_or(0) == 1 || !s(&info["outcome"]).trim().is_empty())
+                    && (closed_ck_this_turn || e["_from_mcp_end_turn"] == true);
+                if !unresolved.is_empty() || has_unfinished_sibs || has_active_subs || is_unclosed_tracked {
+                    if !unresolved.is_empty() && s(&info["status"]) != "waiting_on" {
+                        let wait_lbl = unresolved.iter().map(|d| format!("#{d}")).collect::<Vec<_>>().join(", ");
+                        self.db.run(
+                            "update tasks set status='waiting_on', progress=case when trim(coalesce(progress,''))='' then ? else progress end, updated=? where id=?",
+                            args!(format!("Waiting on {wait_lbl}"), ts, task),
+                        );
+                    }
                     self.advance_or_set_agent_status(agent, "idle");
                     self.release_all(agent);
-                    self.close_agent_tabs(task, "finish_keep_open");
-                    self.monitors.lock().unwrap().remove(&task); self.nudges.lock().unwrap().remove(&agent);
-                    self.rechecked.lock().unwrap().remove(&agent); self.evidence.lock().unwrap().remove(&agent);
-                    self.bump(); let _ = self.drain_queued_messages(agent, task);
+                    self.close_agent_tabs(task, "finish_turn_park");
+                    self.monitors.lock().unwrap().remove(&task);
+                    self.nudges.lock().unwrap().remove(&agent);
+                    self.rechecked.lock().unwrap().remove(&agent);
+                    self.evidence.lock().unwrap().remove(&agent);
+                    self.bump();
+                    let _ = self.drain_queued_messages(agent, task);
                     return true;
                 }
             }
@@ -738,7 +760,15 @@ impl Hive {
             if !passed_deps.is_empty() { self.update_task_depends_on(task, &json!(passed_deps))?; }
             if e["is_error"] != true && !s(&e["need"]).trim().is_empty() { self.check_browser_autonomy_before_punt(agent, task, &format!("{} {}", s(&e["why"]), s(&e["need"])))?; }
         }
-        if self.finish(agent, task, e) {
+        let mut explicit_e;
+        let finish_e = if e.is_object() && e["manual"] != true {
+            explicit_e = e.clone();
+            if let Some(m) = explicit_e.as_object_mut() { m.insert("_explicit_end_task".into(), json!(true)); }
+            &explicit_e
+        } else {
+            e
+        };
+        if self.finish(agent, task, finish_e) {
             if let Some(infs) = e["influences"].as_array().filter(|x| !x.is_empty()) {
                 crate::db::catchup_view::record_influences(self, agent, task, "end_tasks", infs);
             }

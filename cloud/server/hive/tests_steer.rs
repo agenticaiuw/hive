@@ -393,3 +393,68 @@ fn scheduler_steer_dedup_followup_premature_done_redirect_reconcile_resume_and_s
     hive.message_task(s_tid, 0, "Owner override", "owner").unwrap();
     assert!(hive.check_spin_breaker(s_tid).is_ok());
 }
+
+#[test]
+fn end_turn_done_never_prematurely_closes_unfinished_session_root_or_anchor_task() {
+    let hive = make_test_hive();
+    let ts = now();
+
+    // 1. Exact #4029 / #4395 repro: session anchor `agents.task_id` is an unfinished `mode='checklist'`
+    //    training task (`completed_at=0`) holding an interim status outcome. When the Lead answers quick
+    //    owner questions in sibling checklist tasks via `end_tasks` and ends the turn via `end_turn(done=true)`,
+    //    the unfinished anchor task MUST NOT be marked `done` or have its outcome overwritten (even across `tick()`).
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Bopomo Lead','working',?,?)", args!(ts, ts));
+    let interim = "Track A Studio TTS 714-utterance corpus verified; background timer waiting for Colab GPU.";
+    let train_tid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,completed_at,at,updated) values(0,'bopomo','Build & train Track A studio TTS','Train Track A','[\"vm\"]','normal','working',?,'checklist',1,?,0,?,?)",
+        args!(aid, interim, ts - 10_000, ts - 10_000),
+    );
+    hive.db.run("update agents set task_id=? where id=?", args!(train_tid, aid));
+    hive.with_evidence_mut(aid, |ev| ev.turn_started_at = ts - 1_000);
+    let q_tid = hive.db.run(
+        "insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,title_refined,outcome,completed_at,at,updated) values(0,'bopomo','Explain how to type phrase','how do i say it?','[\"vm\"]','normal','done',?,'checklist',1,'Full phonetic answer.',?,?,?)",
+        args!(aid, ts, ts, ts),
+    );
+    assert!(q_tid > 0);
+    hive.last.lock().unwrap().insert(
+        aid,
+        json!({"done": true, "reply": "", "outcome": "Answered question; Track A training still running.", "_from_mcp_end_turn": true}).to_string(),
+    );
+    hive.after_turn(aid, train_tid, "completed", None);
+
+    let r1 = hive.db.get("select status, outcome, completed_at from tasks where id=?", args!(train_tid)).unwrap();
+    assert_ne!(s(&r1["status"]), "done", "unfinished anchor checklist task must NOT be marked done by end_turn");
+    assert_eq!(r1["completed_at"].as_i64(), Some(0));
+    assert_eq!(s(&r1["outcome"]), interim, "interim outcome on unfinished anchor task must NOT be overwritten");
+    assert_eq!(s(&hive.db.get("select status from agents where id=?", args!(aid)).unwrap()["status"]), "idle");
+
+    // Subsequent scheduler ticks (including if task is idle) must NEVER auto-heal an unfinished (`completed_at=0`) task to `done`.
+    hive.tick();
+    hive.db.run("update tasks set status='idle' where id=?", args!(train_tid));
+    hive.tick();
+    let r1_after_tick = hive.db.get("select status, outcome, completed_at from tasks where id=?", args!(train_tid)).unwrap();
+    assert_ne!(s(&r1_after_tick["status"]), "done", "reconcile_statuses must never heal completed_at=0 task to done");
+    assert_eq!(s(&r1_after_tick["outcome"]), interim);
+
+    // 2. Project Lead root task (`mode='direct'`, `completed_at=0`) with active child subagent + `waiting_on`
+    //    checklist task calling `end_turn(done=true, outcome="Delegated subagent")` stays unfinished until work completes.
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','worker','Project Lead','working',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Ship v2','vm','{\"project\":\"demo\"}','direct',?)", args!(ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,completed_at,at,updated) values(?,'demo','Ship v2','Ship v2','[\"vm\"]','normal','working',?,'direct',0,?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'antigravity','subagent','Backend Worker','working',?,?)", args!(ts, ts));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Build API','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "demo"}).to_string(), ts));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Build API','Build API','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+    let _wait_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'demo','Ship API','Ship v2','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, sub_tid, json!([sub_tid]).to_string(), ts, ts));
+
+    hive.last.lock().unwrap().insert(
+        lead_aid,
+        json!({"done": true, "reply": "", "outcome": "Delegated API track to subagent.", "_from_mcp_end_turn": true}).to_string(),
+    );
+    hive.after_turn(lead_aid, lead_root, "completed", None);
+    let lr = hive.db.get("select status, outcome, completed_at from tasks where id=?", args!(lead_root)).unwrap();
+    assert_ne!(s(&lr["status"]), "done", "Lead root task with active child subagent / waiting_on checklist must NOT be marked done");
+    assert_eq!(lr["completed_at"].as_i64(), Some(0));
+    assert_eq!(s(&lr["outcome"]), "", "Lead root outcome must not be overwritten with turn delegation wrap-up");
+}
+}
