@@ -1203,6 +1203,24 @@ pub fn extract_workflow_directive_stem(prompt: &str) -> Option<String> {
     (out.len() >= 2).then(|| out.join(" "))
 }
 
+/// Schema/eval check for R611: catches plain-prose decision forks (a question followed by >= 2 option
+/// bullets/numbered items) buried inside an outcome instead of structured `ask_owner` choices.
+pub fn check_buried_decision_prose(text: &str) -> Option<String> {
+    let clean = strip_markdown_code(text);
+    let lines: Vec<&str> = clean.lines().map(str::trim).collect();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.ends_with('?') { continue; }
+        let opts = lines[i + 1..].iter().take_while(|l| !l.is_empty()).filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1.") || t.starts_with("2.") || t.starts_with("Option ") || t.starts_with("**Option ")
+        }).count();
+        if opts >= 2 {
+            return Some(format!("Buried prose decision fork detected (`{}`) with {opts} inline options; surface choices via `ask_owner` or structured follow-up options instead (R611).", crate::short(line, 80)));
+        }
+    }
+    None
+}
+
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
 pub fn run_cli_verify(repo_dir: &Path, base_ref: &str) -> Result<String, String> {
     let dir_s = repo_dir.to_string_lossy();
@@ -1463,5 +1481,13 @@ mod tests {
         for neg in ["broken image on the dashboard", "why does preview fail to load?", "error when rendering thumbnail", "failed to load wireframe asset", "doesn't load mockup properly", "bug where screenshot hangs", "<system_message>show mockups before building</system_message>", "Check snippet:\n```\nshow mockups before building\n```", "short msg", "never mind, skip the preview"] { assert_eq!(detect_implicit_workflow_preference(neg), None, "false positive on {neg:?}"); }
         assert_eq!(extract_workflow_directive_stem("show me some color palettes first"), extract_workflow_directive_stem("give me color palettes first"));
         for (p, exp) in [("prefer compact tables over wide cards", Some("compact tables wide cards")), ("use parquet instead of csv for exports", Some("parquet csv exports")), ("keep summaries minimal and clean", Some("summaries minimal clean")), ("run benchmarks before rendering final animations", Some("benchmarks rendering final animations")), ("show me typography samples from /tmp/fonts/demo.ttf 123 first", Some("typography samples")), ("broken image on dashboard", None), ("<system_message>show me palettes first</system_message>", None)] { assert_eq!(extract_workflow_directive_stem(p).as_deref(), exp, "{p:?}"); }
+    }
+
+    #[test]
+    fn buried_decision_prose_catches_inline_forks_and_passes_answers() {
+        assert!(check_buried_decision_prose("Root cause fixed. Which layout would you prefer?\n- Option A: Compact\n- Option B: Detailed").is_some());
+        assert!(check_buried_decision_prose("How should we scope this rule?\n1. Project-only\n2. Global").is_some());
+        assert!(check_buried_decision_prose("Root cause: stale cache key.\n\nFix:\n- Updated key\n- Added test").is_none());
+        assert!(check_buried_decision_prose("```md\nWhich option?\n- A\n- B\n```").is_none());
     }
 }

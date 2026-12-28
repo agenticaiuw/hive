@@ -46,27 +46,26 @@ pub fn compact_rule_text(raw: &str, max_chars: usize) -> String {
     if cut > 0 { s[..cut].trim().into() } else if ws_cut > 0 { format!("{}…", s[..ws_cut].trim_end()) } else { format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
 }
 pub fn is_compiled_rule(r: &Value) -> bool {
-    if !r["check_cmd"].as_str().unwrap_or("").trim().is_empty() { return true; }
-    if r["verifier_kind"].as_str().is_some_and(|k| !matches!(k.trim(), "" | "rubric" | "guide" | "none")) { return true; }
-    if rule_when_obj(r).as_ref().and_then(|o| o.get("check")).and_then(|c| c.get("kind")).and_then(Value::as_str).is_some_and(|k| !matches!(k.trim(), "" | "rubric" | "guide" | "none")) { return true; }
-    compile_single_rule_check(r).is_some()
+    let w = rule_when_obj(r);
+    compile_rule_status(r, w.as_ref()).1
 }
 
 pub fn compile_taste_manifesto(rows: &[Value], event: &str, target_path: &str, prompt: &str, max_chars: usize) -> TasteManifesto {
     let (prompt_low, has_folder, rid) = (prompt.to_ascii_lowercase(), !target_path.trim().is_empty(), |r: &Value| r["id"].as_i64().unwrap_or(0));
     let (pwords, scope_w) = (content_words(&prompt_low), |sc: &str| match sc.trim().split(':').next().unwrap_or("") { "site" | "app" => 1.6, "folder" | "project" => 1.3, "node" => 1.0, _ => 0.45 });
-    let compiled_checks = compile_rule_checks(rows);
-    let compiled_ids: HashSet<i64> = compiled_checks.iter().map(|c| c.rule_id).filter(|&id| id != 0).collect();
+    let (mut compiled_checks, mut compiled_ids) = (Vec::new(), HashSet::new());
     let (mut jit_hidden, mut pins, mut standing) = (0usize, Vec::new(), Vec::new());
     for r in rows {
-        if !(r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty)) || r["noisy"] == true { continue; }
-        let id = rid(r);
-        let is_comp = (id != 0 && compiled_ids.contains(&id))
-            || !r["check_cmd"].as_str().unwrap_or("").trim().is_empty()
-            || r["verifier_kind"].as_str().is_some_and(|k| !matches!(k.trim(), "" | "rubric" | "guide" | "none"))
-            || rule_when_obj(r).as_ref().and_then(|o| o.get("check")).and_then(|c| c.get("kind")).and_then(Value::as_str).is_some_and(|k| !matches!(k.trim(), "" | "rubric" | "guide" | "none"));
+        if r["noisy"] == true { continue; }
+        let w = rule_when_obj(r);
+        let (chk, is_comp) = compile_rule_status(r, w.as_ref());
+        if let Some(c) = chk {
+            if c.rule_id == 0 || compiled_ids.insert(c.rule_id) { compiled_checks.push(c); }
+        }
+        if !(r["code"].is_null() || r["code"].as_str().is_some_and(str::is_empty)) { continue; }
+        // @synthesis: unify retirement on compile_rule_status() so script-backed design/taste rules also leave prose budget (#4227/#4354).
         if is_comp { jit_hidden += 1; continue; }
-        let (w, low) = (rule_when_obj(r), r["text"].as_str().unwrap_or("").to_ascii_lowercase());
+        let low = r["text"].as_str().unwrap_or("").to_ascii_lowercase();
         if w.as_ref().is_some_and(is_jit_when) || !category_matches(rule_category(r, &low), w.as_ref().and_then(|o| o.get("category")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()), target_path, &prompt_low, "") { jit_hidden += 1; continue; }
         if !w.as_ref().is_none_or(|o| when_obj_matches(o, event, target_path, &prompt_low)) { continue; }
         if has_folder && w.as_ref().is_some_and(|o| o.get("pin_workspace") == Some(&Value::Bool(true))) { pins.push((r, low)); } else { standing.push((r, low)); }
@@ -220,6 +219,27 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     if low.contains("download and clicks") && low.contains("command list") {
         return Some(("diff_ban", json!({"literals": ["curl -", "chmod +x", "npm install", "cargo install", "brew install"], "path_glob": "product-design/web/setup.html"})));
     }
+    if (low.contains("badges") && low.contains("zero-layout-shift")) || (low.contains("anti-ai-slop") && low.contains("colored left-accent borders")) {
+        return Some(("ui_dom", json!({"script": "product-design/verify/ui-verify.mjs"})));
+    }
+    if low.contains("4-in-1 comparison") || (low.contains("literal in-app ui pixels") && low.contains("mockup")) || (low.contains("architecture posters") && low.contains("flat calm dark")) {
+        return Some(("mockup_pixel", json!({"script": "product-design/verify/mockup-verify.mjs"})));
+    }
+    if low.contains("hardcode word, phrase, or keyword lists") || (low.contains("composable primitives") && low.contains("numbered taxonomies")) {
+        return Some(("ast_structure", json!({"script": ".hive/check-structure.mjs"})));
+    }
+    if low.contains("ask_owner") && low.contains("plain prose") && low.contains("decision") {
+        return Some(("schema_eval", json!({"fn": "check_buried_decision_prose"})));
+    }
+    if low.contains("personal project names") && low.contains("privacy.test.mjs") {
+        return Some(("command", json!({"cmd": "node --test .github/privacy.test.mjs"})));
+    }
+    if low.contains("pre-push verification") && low.contains("break ci runs") {
+        return Some(("command", json!({"cmd": "bash scripts/verify-ci.sh"})));
+    }
+    if (low.contains("internal orchestrator") && low.contains("user-facing logs")) || (low.contains("who == \"agent\"") && low.contains("chat/logs")) {
+        return Some(("command", json!({"cmd": "bash automation/desktop/chat_static.test.sh"})));
+    }
     let pkgs = dep_ban_pkgs(text, &low);
     if !pkgs.is_empty() { return Some(("dependency_ban", json!({"packages": pkgs}))); }
     if (low.contains("unique") || low.contains("no duplicate") || low.contains("never duplicate")) && (low.contains("route") || low.contains("endpoint")) { return Some(("route_unique", json!({}))); }
@@ -233,20 +253,41 @@ pub fn compile_verifier_metadata(text: &str) -> Option<(&'static str, Value)> {
     }
     None
 }
+fn compile_rule_status(r: &Value, w: Option<&serde_json::Map<String, Value>>) -> (Option<CompiledCheck>, bool) {
+    if r["noisy"] == true { return (None, false); }
+    let has_cmd = !r["check_cmd"].as_str().unwrap_or("").trim().is_empty();
+    let exp_obj = w.and_then(|o| o.get("check")).and_then(Value::as_object);
+    let exp_kind = exp_obj.and_then(|c| c.get("kind")).and_then(Value::as_str).or_else(|| r["verifier_kind"].as_str()).unwrap_or("").trim();
+    let has_exp_kind = !matches!(exp_kind, "" | "rubric" | "guide" | "none");
+    let (rid, text) = (r["id"].as_i64().unwrap_or(0), r["text"].as_str().unwrap_or("").trim());
+    let pg = || w.and_then(|o| o.get("path_glob").or_else(|| o.get("diff_glob"))).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*");
+    if has_exp_kind {
+        let cfg = if let Some(c) = exp_obj { Value::Object(c.clone()) } else if let Some(raw) = r["verifier_config"].as_str().filter(|s| !s.trim().is_empty()) { serde_json::from_str(raw).unwrap_or_else(|_| json!({})) } else { w.cloned().map(Value::Object).unwrap_or_else(|| json!({})) };
+        return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), exp_kind, &cfg), true);
+    }
+    if let Some(o) = w {
+        for (k, ck) in [("cmd_guard", "cmd_guard"), ("ban_dependency", "dependency_ban"), ("diff_ban", "diff_ban")] {
+            if let Some(v) = o.get(k) {
+                let arr: Vec<String> = v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| vec![s.into()])).unwrap_or_default();
+                if !arr.is_empty() {
+                    return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), ck, &json!({"deny_patterns": arr, "packages": arr, "literals": arr})), true);
+                }
+            }
+        }
+        if o.get("route_unique") == Some(&Value::Bool(true)) {
+            return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), "route_unique", &json!({})), true);
+        }
+    }
+    if !text.is_empty() {
+        if let Some((k, c)) = compile_verifier_for_rule(text) {
+            return (check_from_kind(rid, &compact_rule_text(text, 140), pg(), k, &c), true);
+        }
+    }
+    (None, has_cmd)
+}
 pub fn compile_single_rule_check(r: &Value) -> Option<CompiledCheck> {
     if r["noisy"] == true { return None; }
-    let (rid, text, w) = (r["id"].as_i64().unwrap_or(0), r["text"].as_str().unwrap_or("").trim(), rule_when_obj(r));
-    let (summary, pg) = (compact_rule_text(text, 140), w.as_ref().and_then(|o| o.get("path_glob").or_else(|| o.get("diff_glob"))).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("*").to_string());
-    let exp_obj = w.as_ref().and_then(|o| o.get("check")).and_then(Value::as_object).cloned();
-    let exp_kind = exp_obj.as_ref().and_then(|c| c.get("kind")).and_then(Value::as_str).or_else(|| r["verifier_kind"].as_str()).unwrap_or("").trim().to_string();
-    let cfg: Value = if let Some(c) = exp_obj { Value::Object(c) } else if let Some(raw) = r["verifier_config"].as_str().filter(|s| !s.trim().is_empty()) { serde_json::from_str(raw).unwrap_or_else(|_| json!({})) } else { w.clone().map(Value::Object).unwrap_or_else(|| json!({})) };
-    if let Some(c) = check_from_kind(rid, &summary, &pg, &exp_kind, &cfg) { return Some(c); }
-    if let Some(o) = &w {
-        let ov = Value::Object(o.clone());
-        for (k, ck) in [("cmd_guard", "cmd_guard"), ("ban_dependency", "dependency_ban"), ("diff_ban", "diff_ban")] { if let Some(c) = (!str_arr(&ov, k).is_empty()).then(|| check_from_kind(rid, &summary, &pg, ck, &json!({"deny_patterns": str_arr(&ov, k), "packages": str_arr(&ov, k), "literals": str_arr(&ov, k)}))).flatten() { return Some(c); } }
-        if o.get("route_unique") == Some(&Value::Bool(true)) { return check_from_kind(rid, &summary, &pg, "route_unique", &json!({})); }
-    }
-    (!text.is_empty()).then(|| compile_verifier_for_rule(text).and_then(|(k, c)| check_from_kind(rid, &summary, &pg, k, &c))).flatten()
+    compile_rule_status(r, rule_when_obj(r).as_ref()).0
 }
 pub fn compile_rule_checks(rows: &[Value]) -> Vec<CompiledCheck> { let mut s = HashSet::new(); rows.iter().filter_map(compile_single_rule_check).filter(|c| c.rule_id == 0 || s.insert(c.rule_id)).collect() }
 

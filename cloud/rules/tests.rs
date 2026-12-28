@@ -459,17 +459,26 @@ fn pinned_utility_ranking_demotion_and_compiled_rule_retirement() {
     assert!(m.text.contains("R-15 "), "shared R-15 must survive alongside R268: {}", m.text);
     assert!(m.text.contains("R429") && !m.text.contains(&"Extra verbose step details for edge cases. ".repeat(10)), "oversized R429 pin must be compacted");
 
-    // Compiled rules (check_cmd, non-rubric verifier_kind, or auto-compiled checks) are excluded from prose prompt budget.
+    // Compiled rules (check_cmd, non-rubric verifier_kind, auto-compiled checks, and compiled design/taste rules) are excluded from prose prompt budget.
     let compiled_mix = vec![
         json!({"id": 1, "scope": "", "text": "Never use `eval(` in app code", "when_json": r#"{"path_glob":"**/*.js"}"#}),
         json!({"id": 2, "scope": "", "text": "Enforce strict UI rules", "verifier_kind": "ui_dom"}),
         json!({"id": 3, "scope": "", "text": "Run privacy test", "check_cmd": "node --test .github/privacy.test.mjs"}),
         json!({"id": 4, "scope": "folder:/Users/you/hive", "text": "Never call raw JSONSerialization.data(withJSONObject: in Swift"}),
+        json!({"id": 446, "scope": "folder:/Users/you/hive", "text": "Badges, controls, charts & zero-layout-shift craft across all Hive UI surfaces."}),
+        json!({"id": 599, "scope": "folder:/Users/you/hive", "text": "For UI mockups shown to the owner, render ONE clean, realistic, full-screen app UI view per image (never 4-in-1 comparison posters)."}),
+        json!({"id": 609, "scope": "", "text": "Never hardcode word, phrase, or keyword lists in Hive verifiers, classifiers, or gates."}),
+        json!({"id": 311, "scope": "", "text": "Design generalized, composable primitives instead of rigid hardcoded categories or numbered taxonomies."}),
+        json!({"id": 611, "scope": "", "text": "Always surface important owner decisions as clickable ask_owner choices instead of burying decision questions in plain prose."}),
         json!({"id": 5, "scope": "", "text": "Prefer calm minimalist visual hierarchy across views."}),
     ];
     let mc = compile_taste_manifesto(&compiled_mix, "session_start", "/Users/you/hive", "", 1600);
     assert_eq!(mc.rule_ids, vec![5], "only non-scriptable principle R5 consumes prose budget: {:?}", mc.rule_ids);
     assert!(!mc.compiled_checks.is_empty());
+    for id in [446, 599, 609, 311, 611] {
+        let row = compiled_mix.iter().find(|r| r["id"] == id).unwrap();
+        assert!(is_compiled_rule(row), "rule {id} must compile to executable verifier");
+    }
 
     // Newly compiled #4227 rules catch violations and pass clean code.
     let r585 = json!({"id": 585, "scope": "", "text": "Never render primitive browser default <details>/<summary> triangle markers or unstyled Show details links; strip ::-webkit-details-marker."});

@@ -289,6 +289,33 @@
       }
     },
     {
+      "id": "hive.no-hardcoded-phrase-lists",
+      "severity": "block",
+      "exempt_tag": true,
+      "summary": "Never hardcode English word/phrase lists or numbered taxonomy identifiers in verifiers, classifiers, or gates (R609, R311).",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "cloud/rules/**|cloud/server/hive/**|automation/desktop/harness/**"
+      },
+      "check": {
+        "kind": "ast_structure"
+      }
+    },
+    {
+      "id": "hive.mockup-pixel-hygiene",
+      "severity": "block",
+      "exempt_tag": false,
+      "summary": "Verify UI mockup PNGs render a single dark-mode full-screen UI view without 4-in-1 grids or slide headers (R599, R600).",
+      "when": {
+        "events": ["stop", "pre_commit", "ci"],
+        "diff_glob": "*.png"
+      },
+      "check": {
+        "kind": "command",
+        "cmd": "node product-design/verify/mockup-verify.mjs --verify-changed"
+      }
+    },
+    {
       "id": "hive.bitter-lesson-general-mechanisms",
       "severity": "guide",
       "exempt_tag": false,

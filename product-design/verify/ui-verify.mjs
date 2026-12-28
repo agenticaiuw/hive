@@ -289,8 +289,11 @@ try {
   const detailsMarkers = [...document.querySelectorAll('details > summary')].filter(vis).filter(el => getComputedStyle(el).listStyleType !== 'none' || /[▸▶]/.test(el.textContent || '')).map(tagCls);
   const showDetailsBtns = [...document.querySelectorAll('button,summary,a')].filter(vis).filter(el => /^(?:show details|technical details)$/i.test((el.innerText || '').trim())).map(tagCls);
   const routineBadges = [...document.querySelectorAll('.tag,.badge,.pill,.v5-pill')].filter(vis).filter(el => /^(?:done|active|on time|completed|working|idle)$/i.test((el.innerText || '').trim())).map(el => (el.innerText || '').trim());
+  const svgChartViolations = [...document.querySelectorAll('svg.chart,[data-chart] svg,svg[data-chart]')].filter(vis).filter(svg => svg.querySelector('linearGradient,radialGradient') || [...svg.querySelectorAll('path')].some(p => /[CSQ]/i.test(p.getAttribute('d') || ''))).map(tagCls);
+  const monoControls = [...document.querySelectorAll('nav button,nav a,[role=tab],[role=menuitem],.v5-tab,.v5-dd-item')].filter(vis).filter(el => /mono|courier|menlo|consolas/i.test(getComputedStyle(el).fontFamily)).map(tagCls);
+  const nestedModals = [...document.querySelectorAll('.modal,[role=dialog],.v5-modal')].filter(vis).length > 1;
   const visibleSidebars = [...document.querySelectorAll('aside,#v5-rail,#sub-rail')].filter(vis).length, listRowSubtitles = [...document.querySelectorAll('.v5-row,.v5-srow')].filter(vis).reduce((n, r) => n + r.querySelectorAll('small,p,.sub,.subtitle,.preview').length, 0);
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges };
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 4000) => {
@@ -352,6 +355,9 @@ try {
         [r.detailsMarkers?.length, `R585 primitive <details> marker: ${r.detailsMarkers.join(', ')}`],
         [r.showDetailsBtns?.length, `R585 unstyled Show/Technical details link: ${r.showDetailsBtns.join(', ')}`],
         [r.routineBadges?.length, `R446 routine-state badge(s): ${r.routineBadges.join(', ')}`],
+        [r.svgChartViolations?.length, `R446 chart curved path/gradient fill: ${r.svgChartViolations.join(', ')}`],
+        [r.monoControls?.length, `R446 monospace UI control/menu: ${r.monoControls.join(', ')}`],
+        [r.nestedModals, 'R446 nested modal overlays open simultaneously'],
       ];
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
