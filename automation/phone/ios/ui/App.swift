@@ -551,7 +551,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     static let autoStartControlKey = "HiveAutoStartPhoneControl"
     private(set) var phoneControlRequested = false, phoneControlPrompted = false
     private(set) var update: URL?, latestInstallURL: URL?
-    private var lastUpdateCheckAt: Date = .distantPast, pairingKeepAliveActive = false, phoneControlKeepAliveActive = false
+    private var lastUpdateCheckAt: Date = .distantPast, pairingKeepAliveRequested = false, phoneControlKeepAliveActive = false
     @objc public var autoStartPhoneControl: Bool {
         get { UserDefaults.standard.bool(forKey: Self.autoStartControlKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.autoStartControlKey); changed() }
@@ -676,7 +676,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
     func disconnect() {
         Pairing.clear()
 #if !HIVE_APPSTORE
-        update = nil; phoneControlKeepAliveActive = false; syncKeepAlive()
+        update = nil; pairingKeepAliveRequested = false; phoneControlKeepAliveActive = false; syncKeepAlive()
 #endif
         reconnectWork?.cancel(); reconnectWork = nil; probeWork?.cancel(); probeWork = nil; probeGen += 1
         pairing = nil; migrationReason = nil; refused = false; failing = false; hostOffline = false; retry = 0; wsConnected = false; httpConnected = false; activeBase = nil; infoCheckedFor = nil; pairNote = ""
@@ -829,8 +829,8 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
 #if !HIVE_APPSTORE
     @objc public func saveDeveloperIdentity(_ device: String) { UserDefaults.standard.set(device, forKey: "HiveIdentityToSend"); sendDeveloperIdentity() }
-    func syncKeepAlive() { PairingKeepAlive.shared.setActive((pairingKeepAliveActive || (phoneControlKeepAliveActive && calls != nil && pairing != nil)) && !WakeWordListener.shared.active) }
-    @objc public func setPairingKeepAlive(_ on: Bool) { pairingKeepAliveActive = on; syncKeepAlive() }
+    func syncKeepAlive() { BackgroundKeepAlive.shared.setActive((pairingKeepAliveRequested || calls != nil || (phoneControlKeepAliveActive && pairing != nil)) && !WakeWordListener.shared.active) }
+    @objc public func setPairingKeepAlive(_ on: Bool) { pairingKeepAliveRequested = on; syncKeepAlive() }
     @objc public func appWillResignActive() { phoneControlKeepAliveActive = calls != nil && pairing != nil; syncKeepAlive() }
     @objc public func appDidEnterBackground() { phoneControlKeepAliveActive = calls != nil && pairing != nil; syncKeepAlive() }
     private func sendDeveloperIdentity() {
@@ -851,6 +851,13 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
         return connected ? p.label : "Connecting…"
     }
 
+    static func reconnectDelay(retry: Int, pcActive: Bool, refused: Bool, httpConnected: Bool) -> Int {
+        let r = max(retry, 0)
+        if pcActive { return min(10, 1 << min(r, 3)) }
+        if refused { return 60 }
+        return httpConnected ? min(15, 1 << min(r, 4)) : min(15, 1 << min(r, 4))
+    }
+
     private func reconnect(_ ws: URLSessionWebSocketTask) {
         guard ws == socket else { return }; socket = nil; failing = true; wsConnected = false; wsPingPending = false
         let http = ws.response as? HTTPURLResponse, st = http?.statusCode ?? 0
@@ -862,7 +869,7 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 #else
         let pcActive = false
 #endif
-        let delay = pcActive ? min(10, 1 << min(retry, 3)) : (refused ? 60 : (httpConnected ? 45 : min(30, 1 << min(retry, 5)))); retry += 1
+        let delay = Self.reconnectDelay(retry: retry, pcActive: pcActive, refused: refused, httpConnected: httpConnected); retry += 1
         reconnectWork?.cancel(); let work = DispatchWorkItem { [weak self] in guard let self, self.socket == nil, self.pairing != nil else { return }; self.reconnectWork = nil; self.connect() }
         reconnectWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
     }
@@ -1349,7 +1356,7 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
     private func startEngineAndRecognition() {
         installObserversIfNeeded()
 #if !HIVE_APPSTORE
-        PairingKeepAlive.shared.setActive(false)
+        BackgroundKeepAlive.shared.setActive(false)
 #endif
         cancelTaskOnly()
         do {
@@ -1373,6 +1380,9 @@ final class WakeWordListener: NSObject, ObservableObject, @unchecked Sendable {
             rotateRecognitionTask()
         } catch {
             active = false; lastError = error.localizedDescription
+#if !HIVE_APPSTORE
+            Link.shared.syncKeepAlive()
+#endif
             NotificationCenter.default.post(name: Link.changed, object: nil)
         }
     }

@@ -84,6 +84,7 @@ final class HivePhone: XCTestCase {
         XCTAssertTrue(Link.shared.handleOpenURL(URL(string: "hive://automation/start")!))
         XCTAssertEqual(controlTriggered, 2)
         Link.shared.onRequestPhoneControl = prevHandler
+        verifyKeepAliveBackoffAndAuthSelfHeal()
         let sid = call("GET", "/status")["sessionId"] as? String ?? ""
         XCTAssertFalse(sid.isEmpty)
         XCTAssertGreaterThan((Data(base64Encoded: call("GET", "/screenshot")["value"] as? String ?? "") ?? Data()).count, 24)
@@ -157,6 +158,63 @@ final class HivePhone: XCTestCase {
         let r4 = store.loadAndMigrate()
         XCTAssertEqual(r4.pairing, Pairing(url: edge, token: tok)); XCTAssertNil(r4.migrationReason)
     }
+
+    private func verifyKeepAliveBackoffAndAuthSelfHeal() {
+        // 1. Reconnect backoff cap <= 15s (min(15, 1 << min(retry, 4)) instead of 45s when calls == nil && httpConnected).
+        for r in 0...8 {
+            let idleDelay = Link.reconnectDelay(retry: r, pcActive: false, refused: false, httpConnected: true)
+            XCTAssertEqual(idleDelay, min(15, 1 << min(r, 4)))
+            XCTAssertLessThanOrEqual(idleDelay, 15)
+            XCTAssertLessThanOrEqual(Link.reconnectDelay(retry: r, pcActive: false, refused: false, httpConnected: false), 15)
+            XCTAssertLessThanOrEqual(Link.reconnectDelay(retry: r, pcActive: true, refused: false, httpConnected: true), 10)
+        }
+        XCTAssertEqual(Link.reconnectDelay(retry: 0, pcActive: false, refused: true, httpConnected: false), 60)
+
+        // 2. BackgroundKeepAlive activates whenever Link.shared.calls != nil (yielding to WakeWordListener).
+        let prevCalls = Link.shared.calls
+        defer { Link.shared.calls = prevCalls }
+        Link.shared.setPairingKeepAlive(false)
+        Link.shared.calls = nil
+        XCTAssertFalse(BackgroundKeepAlive.shared.active)
+        Link.shared.calls = Runner.shared.handle
+        XCTAssertEqual(BackgroundKeepAlive.shared.active, !WakeWordListener.shared.active)
+        Link.shared.calls = nil
+        XCTAssertFalse(BackgroundKeepAlive.shared.active)
+
+        // 3. Code-41 ("Not authorized for performing UI testing actions") re-auth retry hook runs once and retries once.
+        let prevEnable = Runner.shared.enableAutomation
+        let prevOverride = Runner.shared.overrideAnswer
+        defer { Runner.shared.enableAutomation = prevEnable; Runner.shared.overrideAnswer = prevOverride }
+        var reauthCalls = 0, attempts = 0
+        Runner.shared.enableAutomation = { reauthCalls += 1; return true }
+        Runner.shared.overrideAnswer = { _, _, _ in
+            attempts += 1
+            if attempts == 1 {
+                Runner.shared.failed("Error Domain=com.apple.dt.XCTest.XCUITestErrorDomain Code=41 \"Not authorized for performing UI testing actions.\"")
+                return (200, NSNull())
+            }
+            return (200, ["healed": true])
+        }
+        var healedOut: (Int, String)?
+        Runner.shared.handle("POST", "/wda/homescreen", "{}") { healedOut = ($0, $1) }
+        XCTAssertEqual(healedOut?.0, 200)
+        XCTAssertEqual(reauthCalls, 1)
+        XCTAssertEqual(attempts, 2)
+        let healedVal = (healedOut.flatMap { try? JSONSerialization.jsonObject(with: Data($0.1.utf8)) } as? [String: Any])?["value"] as? [String: Any]
+        XCTAssertEqual(healedVal?["healed"] as? Bool, true)
+
+        // Persistent Code-41 retries only once (never infinite-loops) and returns 500 error.
+        reauthCalls = 0; attempts = 0
+        Runner.shared.overrideAnswer = { _, _, _ in
+            attempts += 1
+            return (500, ["error": "unknown error", "message": "Not authorized for performing UI testing actions (Code=41)", "traceback": ""])
+        }
+        var failOut: (Int, String)?
+        Runner.shared.handle("GET", "/source", "") { failOut = ($0, $1) }
+        XCTAssertEqual(failOut?.0, 500)
+        XCTAssertEqual(reauthCalls, 1)
+        XCTAssertEqual(attempts, 2)
+    }
 }
 
 final class Runner {
@@ -166,22 +224,44 @@ final class Runner {
     private static let screenshotQueue = DispatchQueue(label: "app.hive.screenshot", qos: .utility)
     private var session = UUID().uuidString, found: [String: Found] = [:], queue: [(String, String, String, (Int, String) -> Void)] = [], busy = false, failure: String?, stale = Set<String>()
     private(set) var inCall = false
+    var enableAutomation: () -> Bool = { HiveEnableAutomation() }
+    var overrideAnswer: ((String, String, String) -> (Int, Any))?
+
+    static func isUnauthorizedAutomationError(_ msg: String) -> Bool {
+        let low = msg.lowercased()
+        return low.contains("not authorized for performing ui testing actions") || low.contains("code=41") || low.contains("code: 41")
+    }
 
     func failed(_ msg: String) { if failure == nil { failure = msg } }
     func handle(_ m: String, _ p: String, _ b: String, reply: @escaping (Int, String) -> Void) {
         queue.append((m, p, b, reply)); guard !busy else { return }; busy = true
         while !queue.isEmpty {
-            let (m, p, b, r) = queue.removeFirst(); failure = nil; inCall = true
-            if let img = captureScreenshotIfRequested(m, p) {
-                inCall = false; let sid = session, failMsg = failure
-                Runner.screenshotQueue.async {
-                    let (st, val) = failMsg.map { Runner.fail(500, "unknown error", $0) } ?? Runner.encodeScreenshot(img)
-                    r(st, safeJSONString(["value": val, "sessionId": sid]) ?? "")
+            let (m, p, b, r) = queue.removeFirst()
+            if overrideAnswer == nil, let img = captureScreenshotIfRequested(m, p) {
+                let sid = session, failMsg = failure
+                if let errMsg = failMsg, Runner.isUnauthorizedAutomationError(errMsg) {
+                    _ = enableAutomation()
+                    let retryImg = captureScreenshotIfRequested(m, p)
+                    let retryFail = failure
+                    Runner.screenshotQueue.async {
+                        let (st, val) = retryFail.map { Runner.fail(500, "unknown error", $0) } ?? retryImg.map(Runner.encodeScreenshot) ?? Runner.fail(500, "unknown error", errMsg)
+                        r(st, safeJSONString(["value": val, "sessionId": sid]) ?? "")
+                    }
+                } else {
+                    Runner.screenshotQueue.async {
+                        let (st, val) = failMsg.map { Runner.fail(500, "unknown error", $0) } ?? Runner.encodeScreenshot(img)
+                        r(st, safeJSONString(["value": val, "sessionId": sid]) ?? "")
+                    }
                 }
                 continue
             }
-            var (st, val) = answer(m, p, b); inCall = false
-            if let f = failure, st < 400 { (st, val) = Runner.fail(500, "unknown error", f) }
+            let run = overrideAnswer ?? { [unowned self] m, p, b in self.answer(m, p, b) }
+            var (st, val) = invokeOnce(m, p, b, run: run)
+            if let errMsg = ((val as? [String: Any])?["message"] as? String) ?? failure,
+               Runner.isUnauthorizedAutomationError(errMsg) {
+                _ = enableAutomation()
+                (st, val) = invokeOnce(m, p, b, run: run)
+            }
             let payload: [String: Any] = ["value": val, "sessionId": session]; r(st, safeJSONString(payload) ?? "")
         }
         busy = false
@@ -192,7 +272,10 @@ final class Runner {
         var c = (path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "").split(separator: "/").map(String.init)
         if c.first == "session", c.count >= 2 { guard c[1] == session else { return nil }; c.removeFirst(2) }
         guard c.count == 1 && c[0] == "screenshot" else { return nil }
-        return XCUIScreen.main.screenshot().image
+        failure = nil; inCall = true
+        let img = XCUIScreen.main.screenshot().image
+        inCall = false
+        return img
     }
 
     private static func encodeScreenshot(_ img: UIImage) -> (Int, Any) {
@@ -203,6 +286,13 @@ final class Runner {
         } else { target = img }
         guard let data = target.jpegData(compressionQuality: 0.72) ?? target.pngData() ?? img.pngData() else { return Runner.fail(500, "unknown error", "Couldn't encode screenshot") }
         return (200, data.base64EncodedString())
+    }
+
+    private func invokeOnce(_ m: String, _ p: String, _ b: String, run: (String, String, String) -> (Int, Any)) -> (Int, Any) {
+        failure = nil; inCall = true
+        var (st, val) = run(m, p, b); inCall = false
+        if let f = failure, st < 400 { (st, val) = Runner.fail(500, "unknown error", f) }
+        return (st, val)
     }
 
     private static func fail(_ st: Int, _ err: String, _ msg: String) -> (Int, Any) { (st, ["error": err, "message": msg, "traceback": ""]) }
@@ -245,8 +335,7 @@ final class Runner {
             if !bid.isEmpty { remember(bid) }
             let (tid, app) = bid.isEmpty ? target() : (bid, XCUIApplication(bundleIdentifier: bid))
             app.typeText(txt)
-            if failure != nil && bid.isEmpty && tid == Runner.springboard {
-                let firstErr = failure ?? ""
+            if let firstErr = failure, !Runner.isUnauthorizedAutomationError(firstErr), bid.isEmpty && tid == Runner.springboard {
                 for rid in recent where XCUIApplication(bundleIdentifier: rid).state == .runningForeground { failure = nil; XCUIApplication(bundleIdentifier: rid).typeText(txt); if failure == nil { return (200, NSNull()) } }
                 failure = nil
                 return Runner.fail(400, "focus error", "Foreground app is unknown to Hive Phone (\(firstErr)). Pass bundle_id to phone_input(action='type') or call phone_open_app first.")

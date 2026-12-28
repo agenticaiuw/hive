@@ -1193,4 +1193,38 @@ mod tests {
         assert!(observe_prompt_rule_cue(&p, "rc2", "Never skip tests").is_some() && observe_prompt_rule_cue(&p, "rc2", "Refactor utils.rs").is_none() && stop_rule_cue_nudge(&p, "rc2").is_none());
         let _ = std::fs::remove_file(&p);
     }
+
+    #[test]
+    fn external_hooks_surface_preedit_rationale_and_block_policy_reversals() {
+        let dir = std::env::temp_dir().join(format!("hive-hs-rat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cloud/prompts")).unwrap();
+        std::fs::create_dir_all(dir.join(".hive")).unwrap();
+        let git = |a: &[&str]| {
+            let st = std::process::Command::new("git").args(["-C", &dir.to_string_lossy()]).args(a).status().unwrap();
+            assert!(st.success(), "git {a:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("cloud/prompts/worker.md"), "Lead delegates coding tracks.\nLead keeps short Q&A inline.\n").unwrap();
+        std::fs::write(dir.join(".hive/decisions.jsonl"), r#"{"id":"D-001","date":"2026-12-27","files":["cloud/prompts/**"],"decision":"Split lead vs subagent","failure_mode_prevented":"blocking lead interruptions"}"#.to_string() + "\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "Add lead delegation boundary"]);
+
+        let seen = dir.join("seen.json");
+        let hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/objects") { json!([{"title":"Prompt drift","invariant":"Keep lead block in worker.md","detection_pattern":"worker.md"}]) } else { json!([]) });
+        let target = dir.join("cloud/prompts/worker.md").to_string_lossy().into_owned();
+        let pre = super::super::hook::handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":&target,"Replacement":"ok"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).unwrap();
+        let msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("Pre-edit rationale (cloud/prompts/worker.md):") && msg.contains("[D-001]") && msg.contains("Prompt drift"));
+        assert!(super::super::hook::handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"toolCall":{"name":"edit_file","args":{"Path":&target,"Replacement":"ok"}}}), "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "rationale must fire once per (session, rel_path)");
+
+        // Deleting >=2 recent policy lines triggers Stop oscillation block.
+        std::fs::write(dir.join("cloud/prompts/worker.md"), "Do everything solo.\n").unwrap();
+        let stop = super::super::hook::handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"rat-1","workspacePaths":[dir.to_string_lossy()],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &hive, Some(&seen)).unwrap();
+        assert_eq!(stop["decision"], "continue");
+        assert!(stop["reason"].as_str().unwrap().contains("Oscillation warning on `cloud/prompts/worker.md`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

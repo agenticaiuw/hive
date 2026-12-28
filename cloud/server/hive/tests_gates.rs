@@ -1238,8 +1238,56 @@ fn non_blocking_project_lead_never_stops_subagents_or_active_tasks_on_new_prompt
     assert!(crate::hive::planner::WORKER.contains("Pure non-blocking lead manager"));
     let lead_task_row = hive.db.get("select * from tasks where id=?", args!(lead_root)).unwrap();
     let sub_task_row = hive.db.get("select * from tasks where id=?", args!(sub_tid)).unwrap();
-    assert!(hive.instructions(&lead_task_row).contains("Project Lead Manager (strict pure non-blocking orchestrator)"));
-    assert!(!hive.instructions(&sub_task_row).contains("Project Lead Manager (strict pure non-blocking orchestrator)"));
+    let lead_instr = hive.instructions(&lead_task_row);
+    let sub_instr = hive.instructions(&sub_task_row);
+    assert!(lead_instr.contains("Project Lead Manager (strict pure non-blocking orchestrator)") && lead_instr.contains("Hive Project Lead Manager") && !lead_instr.contains("Hive Specialist Subagent"));
+    assert!(!sub_instr.contains("Project Lead Manager (strict pure non-blocking orchestrator)") && sub_instr.contains("Hive Specialist Subagent") && !sub_instr.contains("Hive Project Lead Manager"));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn rule_rationale_jit_injection_writes_rationale_and_lead_subagent_split() {
+    let state = std::env::temp_dir().join(format!("hive-w3b-rationale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    let repo = state.join("repo");
+    std::fs::create_dir_all(repo.join("cloud/prompts")).unwrap();
+    std::fs::create_dir_all(repo.join(".hive")).unwrap();
+    let run_git = |a: &[&str]| {
+        let st = std::process::Command::new("git").args(["-C", &repo.to_string_lossy()]).args(a).status().unwrap();
+        assert!(st.success(), "git {a:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("cloud/prompts/worker.md"), "Lead delegates edits.\n").unwrap();
+    std::fs::write(repo.join(".hive/decisions.jsonl"), r#"{"id":"D-001","date":"2026-12-28","files":["cloud/prompts/**"],"decision":"Split lead and subagent","failure_mode_prevented":"blocking lead interruptions"}"#.to_string() + "\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "Seed worker prompt rationale"]);
+
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), Some(repo.clone()), Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    let ts = now();
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+    let req = hive.db.run("insert into requests(text,node,context,status,at) values('Update prompts','vm',?,'direct',?)", args!(json!({"folder": repo.to_string_lossy(), "project": "hive"}).to_string(), ts));
+    let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'hive','Update prompts','Update prompts','[\"vm\"]','normal','working',?,'direct',?,?)", args!(req, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
+
+    // add_rule saves rationale/failure_mode/tradeoff/origin_task_id, hides (why:) from baseline manifesto, surfaces it in get_rules & JIT.
+    let ar_res = s(&hive.tool_inner("add_rule", &json!({"text":"Keep prompt short","quote":"keep prompt short","scope":"folder:/Users/you/hive","rationale":"Prompt budget","failure_mode":"CRLF cap overflow","tradeoff":"Compact wording","when":{"path_glob":"cloud/prompts/**"}}), aid, tid).unwrap());
+    assert!(ar_res.starts_with("Saved as R"));
+    let rrow = hive.db.get("select rationale, origin_task_id, failure_mode, tradeoff from rules order by id desc limit 1", &[]).unwrap();
+    assert_eq!((rrow["rationale"].as_str(), rrow["origin_task_id"].as_i64(), rrow["failure_mode"].as_str(), rrow["tradeoff"].as_str()), (Some("Prompt budget"), Some(tid), Some("CRLF cap overflow"), Some("Compact wording")));
+    let gr = s(&hive.tool_inner("get_rules", &json!({"folder": "/Users/you/hive"}), aid, tid).unwrap());
+    assert!(gr.contains("(why: CRLF cap overflow)"), "get_rules must surface why: {gr}");
+    let baseline = hive_protocol::rules::compile_taste_manifesto(&[json!({"id": 1, "scope": "", "text": "Keep prompt short", "failure_mode": "CRLF cap overflow"})], "session_start", "/Users/you/hive", "", 1600);
+    assert!(!baseline.text.contains("(why:"), "baseline manifesto must stay bloat-free");
+
+    // add_tasks with writes surfaces file_rationale once per session; start_tasks does not re-emit already-seen path.
+    let add_out: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"title":"Update worker prompt","quote":"Update prompts","estimated_mins":10,"writes":["cloud/prompts/worker.md"]}), aid, tid).unwrap())).unwrap();
+    let rats = add_out["file_rationale"].as_array().expect("file_rationale expected on add_tasks");
+    assert!(rats[0].as_str().unwrap().contains("[D-001]") && rats[0].as_str().unwrap().contains("blocking lead interruptions"));
+    let ck_id = add_out["tasks"][0]["id"].as_i64().unwrap();
+    let start_out: Value = serde_json::from_str(&s(&hive.tool_inner("start_tasks", &json!({"task": ck_id}), aid, tid).unwrap())).unwrap();
+    assert!(start_out.get("file_rationale").is_none(), "seen rationale path must deduplicate per session");
     let _ = std::fs::remove_dir_all(&state);
 }
 

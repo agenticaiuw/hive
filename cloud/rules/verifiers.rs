@@ -875,8 +875,38 @@ fn has_direct_visual_phrase(low: &str) -> bool {
         })
 }
 
+fn strip_attachment_wrappers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let t = line.trim_start();
+        let tl = t.to_ascii_lowercase();
+        if tl.starts_with("attachment:") { continue; }
+        let mut rest = line;
+        while let Some(pos) = rest.find('[') {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + 1..];
+            let alow = after.to_ascii_lowercase();
+            let is_wrap = alow.starts_with("image ") || alow.starts_with("attachment:") || alow.starts_with("file:");
+            if is_wrap {
+                if let Some(close) = after.find(']') {
+                    out.push(' ');
+                    rest = &after[close + 1..];
+                    continue;
+                }
+            }
+            out.push('[');
+            rest = after;
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out
+}
+
 fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
-    let title_low = strip_markdown_code(title).to_ascii_lowercase();
+    let clean_title = strip_attachment_wrappers(title);
+    let clean_quote = strip_attachment_wrappers(quote);
+    let title_low = strip_markdown_code(&clean_title).to_ascii_lowercase();
     if has_direct_visual_phrase(&title_low) { return true; }
     const UI_CHANGE: &[&str] = &[
         "redesign", "ui cleanup", "visual cleanup", "visual redesign", "visual change", "visual polish",
@@ -899,7 +929,7 @@ fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
     ];
     let title_has_ui = UI_CHANGE.iter().any(|k| title_low.contains(k))
         || ["screenshot", "video", "screencast", "visual", "preview", "ui ", " ui"].iter().any(|k| title_low.contains(k));
-    let raw_quote = strip_markdown_code(quote);
+    let raw_quote = strip_markdown_code(&clean_quote);
     let quote_no_examples = strip_quoted_examples(&raw_quote);
     let quote_lines_clean: String = quote_no_examples.lines().filter(|line| {
         let l = line.trim().to_ascii_lowercase();
@@ -958,7 +988,7 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
 /// Enforces generalized task-to-outcome alignment: visual proof when requested, concise `"Done"` allowed on
 /// straightforward action tasks, substantive results on diagnosis/bug/question/design tasks, and subject match.
 pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
-    let (spec, has_html, has_diff, has_visual) = (format!("{title} {quote}"), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
+    let (spec, has_html, has_diff, has_visual) = (strip_attachment_wrappers(&format!("{title} {quote}")), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
     if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
     if has_html || has_diff || has_visual { return None; }
     let out_trim = outcome.trim();
@@ -1171,6 +1201,24 @@ pub fn extract_workflow_directive_stem(prompt: &str) -> Option<String> {
         if tok.len() >= 3 && tok.chars().any(|ch| ch.is_ascii_alphabetic()) && !STOP.contains(&tok) && !out.iter().any(|x| x == tok) { out.push(tok.to_string()); if out.len() >= 5 { break; } }
     }
     (out.len() >= 2).then(|| out.join(" "))
+}
+
+/// Schema/eval check for R611: catches plain-prose decision forks (a question followed by >= 2 option
+/// bullets/numbered items) buried inside an outcome instead of structured `ask_owner` choices.
+pub fn check_buried_decision_prose(text: &str) -> Option<String> {
+    let clean = strip_markdown_code(text);
+    let lines: Vec<&str> = clean.lines().map(str::trim).collect();
+    for (i, line) in lines.iter().enumerate() {
+        if !line.ends_with('?') { continue; }
+        let opts = lines[i + 1..].iter().take_while(|l| !l.is_empty()).filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1.") || t.starts_with("2.") || t.starts_with("Option ") || t.starts_with("**Option ")
+        }).count();
+        if opts >= 2 {
+            return Some(format!("Buried prose decision fork detected (`{}`) with {opts} inline options; surface choices via `ask_owner` or structured follow-up options instead (R611).", crate::short(line, 80)));
+        }
+    }
+    None
 }
 
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
@@ -1433,5 +1481,13 @@ mod tests {
         for neg in ["broken image on the dashboard", "why does preview fail to load?", "error when rendering thumbnail", "failed to load wireframe asset", "doesn't load mockup properly", "bug where screenshot hangs", "<system_message>show mockups before building</system_message>", "Check snippet:\n```\nshow mockups before building\n```", "short msg", "never mind, skip the preview"] { assert_eq!(detect_implicit_workflow_preference(neg), None, "false positive on {neg:?}"); }
         assert_eq!(extract_workflow_directive_stem("show me some color palettes first"), extract_workflow_directive_stem("give me color palettes first"));
         for (p, exp) in [("prefer compact tables over wide cards", Some("compact tables wide cards")), ("use parquet instead of csv for exports", Some("parquet csv exports")), ("keep summaries minimal and clean", Some("summaries minimal clean")), ("run benchmarks before rendering final animations", Some("benchmarks rendering final animations")), ("show me typography samples from /tmp/fonts/demo.ttf 123 first", Some("typography samples")), ("broken image on dashboard", None), ("<system_message>show me palettes first</system_message>", None)] { assert_eq!(extract_workflow_directive_stem(p).as_deref(), exp, "{p:?}"); }
+    }
+
+    #[test]
+    fn buried_decision_prose_catches_inline_forks_and_passes_answers() {
+        assert!(check_buried_decision_prose("Root cause fixed. Which layout would you prefer?\n- Option A: Compact\n- Option B: Detailed").is_some());
+        assert!(check_buried_decision_prose("How should we scope this rule?\n1. Project-only\n2. Global").is_some());
+        assert!(check_buried_decision_prose("Root cause: stale cache key.\n\nFix:\n- Updated key\n- Added test").is_none());
+        assert!(check_buried_decision_prose("```md\nWhich option?\n- A\n- B\n```").is_none());
     }
 }

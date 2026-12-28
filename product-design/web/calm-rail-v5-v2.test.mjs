@@ -283,7 +283,7 @@ test('Piggyback fixes: panels.js honors server-authoritative n.online & index.ht
   });
   const phoneRow = html.slice(html.indexOf('My iPhone'), html.indexOf('</div>', html.indexOf('My iPhone')));
   const macRow = html.slice(html.indexOf('My Mac'), html.indexOf('</div>', html.indexOf('My Mac')));
-  assert.ok(!phoneRow.includes('Connected') && phoneRow.includes('<small>now</small>'), 'n.online=false must override recent n.seen');
+  assert.ok(!phoneRow.includes('Connected') && phoneRow.includes('<small>Offline</small>'), 'n.online=false must override recent n.seen and show Offline');
   assert.ok(macRow.includes('Connected'), 'n.online=true renders Connected');
 
   const idxSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');

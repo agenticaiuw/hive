@@ -24,12 +24,13 @@ run_cargo() {
 echo "==> [1/8] Web inline script syntax check"
 node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
 
-echo "==> [2/8] Privacy, browser extension, headless browser & web unit tests"
+echo "==> [2/8] Privacy, browser extension, headless browser, mockup & structural unit tests"
 node --test \
   .github/privacy.test.mjs \
   automation/browser/browser.test.cjs \
   automation/browser/chat.test.cjs \
-  product-design/verify/headless-browser.test.mjs \
+  product-design/verify/*.test.mjs \
+  .hive/*.test.mjs \
   product-design/web/*.test.mjs
 
 echo "==> [3/8] rules.json verifier (base=$BASE)"

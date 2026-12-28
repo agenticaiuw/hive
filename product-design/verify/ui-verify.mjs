@@ -305,8 +305,14 @@ try {
     const why = [...(ls > 3 ? [ls + ' lines'] : []), ...(red && grn ? ['red+green'] : [])];
     return why.length ? { el: (row.className || row.tagName).slice(0, 32), why } : null;
   }).filter(Boolean);
+  const detailsMarkers = [...document.querySelectorAll('details > summary')].filter(vis).filter(el => getComputedStyle(el).listStyleType !== 'none' || /[▸▶]/.test(el.textContent || '')).map(tagCls);
+  const showDetailsBtns = [...document.querySelectorAll('button,summary,a')].filter(vis).filter(el => /^(?:show details|technical details)$/i.test((el.innerText || '').trim())).map(tagCls);
+  const routineBadges = [...document.querySelectorAll('.tag,.badge,.pill,.v5-pill')].filter(vis).filter(el => /^(?:done|active|on time|completed|working|idle)$/i.test((el.innerText || '').trim())).map(el => (el.innerText || '').trim());
+  const svgChartViolations = [...document.querySelectorAll('svg.chart,[data-chart] svg,svg[data-chart]')].filter(vis).filter(svg => svg.querySelector('linearGradient,radialGradient') || [...svg.querySelectorAll('path')].some(p => /[CSQ]/i.test(p.getAttribute('d') || ''))).map(tagCls);
+  const monoControls = [...document.querySelectorAll('nav button,nav a,[role=tab],[role=menuitem],.v5-tab,.v5-dd-item')].filter(vis).filter(el => /mono|courier|menlo|consolas/i.test(getComputedStyle(el).fontFamily)).map(tagCls);
+  const nestedModals = [...document.querySelectorAll('.modal,[role=dialog],.v5-modal')].filter(vis).length > 1;
   const visibleSidebars = [...document.querySelectorAll('aside,#v5-rail,#sub-rail')].filter(vis).length, listRowSubtitles = [...document.querySelectorAll('.v5-row,.v5-srow')].filter(vis).reduce((n, r) => n + r.querySelectorAll('small,p,.sub,.subtitle,.preview').length, 0);
-  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter };
+  return { bgLum, font, interLoaded, overflow, yellowCount, rawSelects, middleDots, emojiIcons, uppercaseLabels, coloredLeftBorders, decorativeGradients, chromaticGlows, pulsingDots, fontSizes, weightShifts, unexpandableEllipsis, severeOverlaps, visibleSidebars, listRowSubtitles, minTargetPx, fittsSmall, aboveFold: aboveFoldHeading && aboveFoldCta, denseCards, rowClutter, detailsMarkers, showDetailsBtns, routineBadges, svgChartViolations, monoControls, nestedModals };
 })()`;
 
   const waitReady = async (selector, timeoutMs = 4000) => {
@@ -365,6 +371,12 @@ try {
         [vp.name === 'desktop-1440' && !r.aboveFold, 'primary/CTA below fold'],
         [r.denseCards.length, `prose >140w: ${r.denseCards.map(d => `${d.el}(${d.words}w)`).join(', ')}`],
         [r.rowClutter?.length, `row clutter: ${r.rowClutter.map(c => `${c.el}[${c.why.join('+')}]`).join(', ')}`],
+        [r.detailsMarkers?.length, `R585 primitive <details> marker: ${r.detailsMarkers.join(', ')}`],
+        [r.showDetailsBtns?.length, `R585 unstyled Show/Technical details link: ${r.showDetailsBtns.join(', ')}`],
+        [r.routineBadges?.length, `R446 routine-state badge(s): ${r.routineBadges.join(', ')}`],
+        [r.svgChartViolations?.length, `R446 chart curved path/gradient fill: ${r.svgChartViolations.join(', ')}`],
+        [r.monoControls?.length, `R446 monospace UI control/menu: ${r.monoControls.join(', ')}`],
+        [r.nestedModals, 'R446 nested modal overlays open simultaneously'],
       ];
       for (const [bad, msg] of checks) if (bad) failures.push(`${label}: ${msg}`);
     }
@@ -455,6 +467,7 @@ try {
   const agRes = (await cdp('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(async () => {
     const noLegacyTopSub = !document.querySelector('[data-v5-atab-sess="subagents"]') && !document.querySelector('[data-v5-atab-sess="live"]');
     const noStandaloneLogs = !document.querySelector('[data-v5-atab-sess="logs"]');
+    const noViewUnread = !document.querySelector('[data-v5-view-unread]') && ![...document.querySelectorAll('button,a')].some(el => /^view unread$/i.test((el.innerText || '').trim()));
     const hasPromptsDefault = Boolean(document.querySelector('[data-v5-atfilt="prompts"].on'));
     document.querySelector('[data-v5-trace-toggle="p-106"]')?.click();
     await new Promise(r => setTimeout(r, 200));
@@ -466,9 +479,9 @@ try {
     document.querySelector('#v5-rpanel [data-v5-launcher-sub="sub-run-1"]')?.click();
     await new Promise(r => setTimeout(r, 250));
     const subText = document.querySelector('#v5-rpanel')?.innerText || '';
-    return { noLegacyTopSub, noStandaloneLogs, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
+    return { noLegacyTopSub, noStandaloneLogs, noViewUnread, hasPromptsDefault, traceExpanded, singleEmptyTab: tabCount === 1 && hasEmptyLauncher, hasSubTranscript: subText.includes('Audit dark palette') && subText.includes('Contrast verified') };
   })()` })).result?.value;
-  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
+  if (!agRes?.noLegacyTopSub || !agRes?.noStandaloneLogs || !agRes?.noViewUnread || !agRes?.hasPromptsDefault || !agRes?.traceExpanded || !agRes?.singleEmptyTab || !agRes?.hasSubTranscript) failures.push(`interactive: agent prompt timeline + right-panel launcher failed (${JSON.stringify(agRes)})`);
 
   if (jsErrors.length) failures.push(`JS runtime exceptions: ${jsErrors.join('; ')}`);
   console.log(`\n${klm.md}\n[klm-audit] ${JSON.stringify(klm.report.summary)}`);

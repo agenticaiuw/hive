@@ -61,6 +61,7 @@ pub(super) struct TurnEvidence {
     pub(super) protected_baseline: Option<HashMap<String, Option<String>>>,
     pub(super) needs_add_task: Option<String>,
     pub(super) seen_jit_rules: HashSet<i64>,
+    pub(super) seen_rationale_paths: HashSet<String>,
     pub(super) pending_follows_up: i64,
     pub(super) turn_started_at: i64,
     pub(super) created_approvals: Vec<String>,
@@ -136,6 +137,8 @@ pub(super) const AGY_AGENT: &str = "agy";
 pub(super) const STALL_MS: i64 = 25 * 60_000;
 pub(super) const MAX_STALL_CHECKS: u8 = 2;
 pub(crate) const PHONE_ID: &str = "phone-iphone";
+#[cfg(test)]
+pub(crate) static PHONE_TEST_GUARD: Mutex<()> = Mutex::new(());
 pub(super) const NO_HOOKS: &str = r#"{"disableAllHooks": true}"#;
 pub(super) const RECHECK: &str = "Before stopping for the owner: is this truly only theirs (a decision, one-way door, or biometric)? If you need another device node, call request_help(kind=\"capability\", ...). Otherwise keep going; if truly theirs, end the same way again.";
 pub(super) const MCP_NOTES: &str = "Hive tools are exposed via the `hive` MCP server. End every turn by calling `end_turn` (or outputting the end JSON) with done=true+outcome ONLY AFTER the actual observable deliverable has already happened, been delivered/rendered, and been verified (pass `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]` whenever a rule or memory changed what you would have done); otherwise use done=false+why+need.";
@@ -248,6 +251,15 @@ impl Hive {
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         project_lead::dedupe_projects(&hive);
         project_lead::merge_duplicate_session_agents(&hive);
+        let weak = Arc::downgrade(&hive);
+        hive_phone::on_change(move |live| {
+            let Some(h) = weak.upgrade() else { return false };
+            if live {
+                h.db.run("update nodes set seen=? where id=?", args!(now(), PHONE_ID));
+            }
+            h.bump();
+            true
+        });
         hive
     }
 

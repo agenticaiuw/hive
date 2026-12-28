@@ -102,25 +102,39 @@ pub fn compute_duration_and_waits(status: &str, started_at: i64, completed_at: i
     (TaskDuration { started_at, ended_at: end_ms, wall_ms, human_wait_ms, active_ms, in_human_wait }, waits)
 }
 
-fn fetch_timing_logs_batch(hive: &Hive, task_ids: &[i64]) -> HashMap<i64, Vec<(i64, String, String)>> {
-    let mut by_task: HashMap<i64, Vec<(i64, String, String)>> = HashMap::new();
-    let mut unique: Vec<i64> = task_ids.iter().copied().filter(|&id| id > 0).collect();
-    unique.sort_unstable(); unique.dedup();
-    for chunk in unique.chunks(200) {
+fn fetch_timing_logs_for_tasks(hive: &Hive, targets: &[(i64, &str)]) -> HashMap<i64, Vec<(i64, String, String)>> {
+    let (mut need_full, mut check_wait) = (HashSet::new(), Vec::new());
+    for &(tid, st) in targets {
+        if tid > 0 { if matches!(st, "needs" | "waiting_on") { need_full.insert(tid); } else { check_wait.push(tid); } }
+    }
+    check_wait.sort_unstable(); check_wait.dedup();
+    for chunk in check_wait.chunks(200) {
         let in_list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        let sql = format!("select task_id, at, who, substr(coalesce(text,''),1,120) as text from log where task_id in ({in_list}) and who in {TIMING_WHO_SQL} order by task_id asc, at asc, id asc");
+        let sql = format!("select task_id, who, case when who in ('hive','progress') then substr(coalesce(text,''),1,120) else '' end as text from log where task_id in ({in_list}) and who in ('needs you','hive','progress')");
         for r in hive.db.all(&sql, &[]) {
-            let tid = r["task_id"].as_i64().unwrap_or(0);
-            if tid > 0 { by_task.entry(tid).or_default().push((r["at"].as_i64().unwrap_or(0), s(&r["who"]), s(&r["text"]))); }
+            let (tid, who) = (r["task_id"].as_i64().unwrap_or(0), s(&r["who"]));
+            if tid > 0 && !need_full.contains(&tid) && (who == "needs you" || (who == "hive" && is_pause_hive(&s(&r["text"]))) || (who == "progress" && is_wait_progress_text(&s(&r["text"])))) { need_full.insert(tid); }
         }
     }
-    by_task
+    let mut full_ids: Vec<i64> = need_full.into_iter().collect();
+    full_ids.sort_unstable();
+    let mut raw: HashMap<i64, Vec<(i64, i64, String, String)>> = HashMap::new();
+    for chunk in full_ids.chunks(200) {
+        let in_list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let sql = format!("select task_id, id, at, who, case when who in ('hive','progress') then substr(coalesce(text,''),1,120) else '' end as text from log where task_id in ({in_list}) and who in {TIMING_WHO_SQL}");
+        for r in hive.db.all(&sql, &[]) {
+            let tid = r["task_id"].as_i64().unwrap_or(0);
+            if tid > 0 { raw.entry(tid).or_default().push((r["at"].as_i64().unwrap_or(0), r["id"].as_i64().unwrap_or(0), s(&r["who"]), s(&r["text"]))); }
+        }
+    }
+    raw.into_iter().map(|(tid, mut rows)| { rows.sort_unstable_by_key(|(at, id, _, _)| (*at, *id)); (tid, rows.into_iter().map(|(at, _, w, t)| (at, w, t)).collect()) }).collect()
 }
 
 /// Batch-computes `(TaskDuration, human_wait_intervals)` for a slice of task rows without N+1 queries.
 pub fn task_durations_with_waits_batch(hive: &Hive, tasks: &[Value], now_ms: i64) -> HashMap<i64, (TaskDuration, Vec<(i64, i64)>)> {
-    let ids: Vec<i64> = tasks.iter().filter(|r| r["started_at"].as_i64().unwrap_or(0) > 0).filter_map(|r| r["id"].as_i64()).collect();
-    let logs = fetch_timing_logs_batch(hive, &ids);
+    let targets: Vec<(i64, String)> = tasks.iter().filter(|r| r["started_at"].as_i64().unwrap_or(0) > 0).filter_map(|r| r["id"].as_i64().map(|id| (id, s(&r["status"])))).collect();
+    let refs: Vec<(i64, &str)> = targets.iter().map(|(id, st)| (*id, st.as_str())).collect();
+    let logs = fetch_timing_logs_for_tasks(hive, &refs);
     let mut out = HashMap::with_capacity(tasks.len());
     for r in tasks {
         let tid = r["id"].as_i64().unwrap_or(0);
@@ -138,11 +152,11 @@ pub fn task_durations_batch(hive: &Hive, tasks: &[Value], now_ms: i64) -> HashMa
 
 /// Computes decomposed `TaskDuration` for a single task row.
 pub fn task_duration(hive: &Hive, task: &Value, now_ms: i64) -> TaskDuration {
-    let tid = task["id"].as_i64().unwrap_or(0);
-    let s0 = task["started_at"].as_i64().unwrap_or(0);
+    let (tid, s0) = (task["id"].as_i64().unwrap_or(0), task["started_at"].as_i64().unwrap_or(0));
     if tid <= 0 || s0 <= 0 { return TaskDuration::default(); }
-    let logs = fetch_timing_logs_batch(hive, &[tid]);
-    compute_duration_and_waits(&s(&task["status"]), s0, task["completed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0), now_ms, logs.get(&tid).map(Vec::as_slice).unwrap_or(&[])).0
+    let st = s(&task["status"]);
+    let logs = fetch_timing_logs_for_tasks(hive, &[(tid, st.as_str())]);
+    compute_duration_and_waits(&st, s0, task["completed_at"].as_i64().unwrap_or(0), task["updated"].as_i64().unwrap_or(0), now_ms, logs.get(&tid).map(Vec::as_slice).unwrap_or(&[])).0
 }
 
 fn recent_done_rows(hive: &Hive, estimated_only: bool) -> Vec<Value> {
@@ -417,5 +431,17 @@ mod tests {
         let st_rows = crate::ops::session_tasks(&hive, "sess-timing", false);
         let row = st_rows.iter().find(|r| r["id"].as_i64() == Some(auto_tid)).expect("missing session task");
         assert_eq!((row["estimated_mins"].as_i64(), row["started_at"].as_i64(), row["completed_at"].as_i64()), (Some(16), Some(done_ts - 5 * m), Some(done_ts)));
+    }
+
+    #[test]
+    fn two_phase_timing_batch_matches_wait_and_non_wait_tasks() {
+        let (hive, t0, m) = (test_hive(), now() - 2 * 3_600_000, 60_000i64);
+        let (t_clean, t_needs, t_hive, t_prog, t_open) = (add(&hive, ("p", "Clean", "done", "agent"), (10, t0, t0 + 20 * m), (0, "", 0)), add(&hive, ("p", "Needs", "done", "agent"), (10, t0, t0 + 30 * m), (0, "", 0)), add(&hive, ("p", "Hive", "done", "agent"), (10, t0, t0 + 25 * m), (0, "", 0)), add(&hive, ("p", "Prog", "done", "agent"), (10, t0, t0 + 20 * m), (0, "", 0)), add(&hive, ("p", "Open", "needs", "agent"), (10, t0, 0), (0, "", 0)));
+        hive.db.run("update tasks set updated=? where id=?", args!(t0 + 10 * m, t_open));
+        for (at, tid, who, txt) in [(t0 + m, t_clean, "tool-item", "big"), (t0 + 5 * m, t_needs, "needs you", "Approve?"), (t0 + 15 * m, t_needs, "tool-item", "ok"), (t0 + 5 * m, t_hive, "hive", "Paused by owner."), (t0 + 20 * m, t_hive, "hive", "Resumed by owner."), (t0 + 2 * m, t_prog, "progress", "[blocked] wait"), (t0 + 12 * m, t_prog, "command", "test"), (t0 + 6 * m, t_open, "tool-item", "work")] {
+            hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,1,?,1,?,?)", args!(at, tid, who, txt));
+        }
+        let durs = task_durations_batch(&hive, &hive.db.all("select id,status,started_at,completed_at,updated from tasks where id in (?,?,?,?,?)", args!(t_clean, t_needs, t_hive, t_prog, t_open)), t0 + 30 * m);
+        assert_eq!((durs[&t_clean].active_ms, durs[&t_clean].human_wait_ms, durs[&t_needs].active_ms, durs[&t_needs].human_wait_ms, durs[&t_hive].active_ms, durs[&t_hive].human_wait_ms, durs[&t_prog].active_ms, durs[&t_prog].human_wait_ms, durs[&t_open].active_ms, durs[&t_open].human_wait_ms, durs[&t_open].in_human_wait), (20 * m, 0, 20 * m, 10 * m, 10 * m, 15 * m, 10 * m, 10 * m, 10 * m, 20 * m, true));
     }
 }

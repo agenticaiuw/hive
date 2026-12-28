@@ -24,12 +24,12 @@ class MockWebSocket {
       if (this.peer.onPeerMessage) this.peer.onPeerMessage(data);
     }
   }
-  close() {
+  close(code = 1000, reason = '') {
     if (this.closed) return;
-    this.closed = true; this.readyState = 3;
+    this.closed = true; this.readyState = 3; this.closeCode = code; this.closeReason = reason;
     if (this.peer && !this.peer.closed) {
-      this.peer.closed = true; this.peer.readyState = 3;
-      for (const fn of this.peer.listeners.get('close') || []) fn({});
+      this.peer.closed = true; this.peer.readyState = 3; this.peer.closeCode = code; this.peer.closeReason = reason;
+      for (const fn of this.peer.listeners.get('close') || []) fn({ code, reason });
       if (this.peer.onPeerClose) this.peer.onPeerClose();
     }
   }
@@ -57,7 +57,7 @@ function createMockD1(d1Rows) {
   return { async exec(query) { db.exec(query); }, prepare(query) { return wrapStmt(query); } };
 }
 
-function createTestEnv(token = 'edge-secret-token', { d1 = true, r2 = true } = {}) {
+function createTestEnv(token = 'edge-secret-token', { d1 = true, r2 = true, hostGraceMs = undefined } = {}) {
   const sqlite = new DatabaseSync(':memory:'), taggedSockets = new Map(), r2Store = new Map(), d1Rows = new Map();
   let hubInstance = null, doFetchCount = 0;
   const ctx = {
@@ -85,6 +85,7 @@ function createTestEnv(token = 'edge-secret-token', { d1 = true, r2 = true } = {
   const env = {
     EDGE_TOKEN: token,
     HIVE_EDGE_MODE: 'single-path',
+    ...(hostGraceMs !== undefined ? { HOST_GRACE_MS: hostGraceMs } : {}),
     ASSETS: r2 ? {
       async put(key, value) { r2Store.set(key, String(value)); },
       async get(key) { if (!r2Store.has(key)) return null; const val = r2Store.get(key); return { text: async () => val }; },
@@ -441,13 +442,71 @@ test('/phone/device WebSocket relay enforces host auth (401), tunnels bidirectio
   phoneWs.close();
   assert.ok(hostEvents.some((e) => e.type === 'ws_close' && e.id === activePhoneId));
 
-  // Host disconnect closes active tunneled phone sockets
+  // 5. Host restart within 15s grace window keeps iPhone tunnel open and replays ws_open in-place
   const okRes2 = await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', {
-    headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key' },
+    headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key', 'x-hive-version': '1.2.4', 'x-hive-build': '99' },
   }), env);
   assert.equal(okRes2.status, 101);
+  const survivingPhoneWs = okRes2.webSocket;
+  const survivingTunId = activePhoneId;
   hostWs.close();
-  assert.equal(okRes2.webSocket.closed, true);
+  assert.equal(survivingPhoneWs.closed, false, 'iPhone tunnel must remain open during 15s host grace window');
+  // Frame sent by phone while host is restarting is queued and delivered upon rebind
+  survivingPhoneWs.send(JSON.stringify({ id: 'grace-1', status: 200, body: '{"queued":true}' }));
+  assert.equal(survivingPhoneWs.closed, false);
+
+  const rebindEvents = [];
+  const hostWs2 = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-phone&name=host&platform=linux', { headers: { authorization: 'Bearer phone-edge-tok' } }), env)).webSocket;
+  hostWs2.onPeerMessage = (raw) => {
+    const m = JSON.parse(raw);
+    rebindEvents.push(m);
+    if (m.type === 'ws_open') hostWs2.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 101 }));
+    else if (m.type === 'ws_msg') hostWs2.send(JSON.stringify({ type: 'ws_msg', id: m.id, data: JSON.stringify({ rebound_echo: JSON.parse(m.data) }) }));
+  };
+  await new Promise((r) => setTimeout(r, 15));
+  const replayed = rebindEvents.find((e) => e.type === 'ws_open' && e.id === survivingTunId);
+  assert.ok(replayed, 'DO must replay ws_open with original wsId when host reconnects within grace window');
+  assert.equal(replayed.path, '/phone/device');
+  assert.equal(replayed.headers.authorization, 'Bearer valid-phone-key');
+  assert.equal(replayed.headers['x-hive-version'], '1.2.4');
+  assert.equal(replayed.headers['x-hive-build'], '99');
+  assert.equal(survivingPhoneWs.closed, false);
+  // Queued frame during grace window + fresh bidirectional frames work on the exact same phone WebSocket
+  assert.deepEqual(survivingPhoneWs.popJson(), { rebound_echo: { id: 'grace-1', status: 200, body: '{"queued":true}' } });
+  survivingPhoneWs.send(JSON.stringify({ id: 'grace-2', status: 200, body: '{"live":true}' }));
+  assert.deepEqual(survivingPhoneWs.popJson(), { rebound_echo: { id: 'grace-2', status: 200, body: '{"live":true}' } });
+  hostWs2.close();
+  survivingPhoneWs.close();
+
+  // 6. Grace window expiry with 0 hosts closes surviving iPhone tunnels with 1001; non-101 rebind also closes tunnel
+  const { env: expEnv } = createTestEnv('phone-exp-tok', { hostGraceMs: 40 });
+  const expHost = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-exp&name=host&platform=linux', { headers: { authorization: 'Bearer phone-exp-tok' } }), expEnv)).webSocket;
+  expHost.onPeerMessage = (raw) => {
+    const m = JSON.parse(raw);
+    if (m.type === 'ws_open') expHost.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 101 }));
+  };
+  const expPhone = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', {
+    headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key' },
+  }), expEnv)).webSocket;
+  assert.equal(expPhone.closed, false);
+  expHost.close();
+  assert.equal(expPhone.closed, false, 'tunnel stays open before grace timer expires');
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(expPhone.closed, true, 'tunnel closes once grace timer expires with 0 hosts');
+  assert.equal(expPhone.closeCode, 1001);
+
+  // 7. Reconnecting host rejecting rebind (status 401) closes surviving tunnel cleanly
+  const { env: rejEnv } = createTestEnv('phone-rej-tok', { hostGraceMs: 5000 });
+  const rejHost1 = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-rej&name=host&platform=linux', { headers: { authorization: 'Bearer phone-rej-tok' } }), rejEnv)).webSocket;
+  rejHost1.onPeerMessage = (raw) => { const m = JSON.parse(raw); if (m.type === 'ws_open') rejHost1.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 101 })); };
+  const rejPhone = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/phone/device', { headers: { upgrade: 'websocket', authorization: 'Bearer valid-phone-key' } }), rejEnv)).webSocket;
+  rejHost1.close();
+  assert.equal(rejPhone.closed, false);
+  const rejHost2 = (await handleEdgeRequest(new Request('https://hive-edge.example.workers.dev/ws/host?device=vm-rej&name=host&platform=linux', { headers: { authorization: 'Bearer phone-rej-tok' } }), rejEnv)).webSocket;
+  rejHost2.onPeerMessage = (raw) => { const m = JSON.parse(raw); if (m.type === 'ws_open') rejHost2.send(JSON.stringify({ type: 'ws_open_res', id: m.id, status: 401 })); };
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(rejPhone.closed, true, 'tunnel must close if reconnected host rejects ws_open rebind');
+  rejHost2.close();
 });
 
 test('HEAD and Range 206 media responses preserve Content-Length, Content-Range, and Accept-Ranges', async () => {

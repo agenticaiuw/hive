@@ -1,6 +1,6 @@
 //! iPhone node driver (hosted inside hive-server): WebSocket relay, WDA tools, pairing identity store, OTA updates.
 use hive_protocol::{n, s, tool};
-pub use link::{accept, connected, device, device_bridge, set_on_change};
+pub use link::{accept, connected, device, device_bridge, on_change, set_on_change};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -149,25 +149,82 @@ mod link {
     static LINK: Mutex<Option<Link>> = Mutex::new(None);
     static ON_CHANGE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    type ChangeHook = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+    static HOOKS: Mutex<Vec<(u64, ChangeHook)>> = Mutex::new(Vec::new());
     #[cfg(test)]
     pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     pub fn set_on_change(cb: Arc<dyn Fn() + Send + Sync>) { *ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb); }
-    fn notify_change() { if let Some(cb) = ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()).clone() { cb(); } }
-    fn touch_rx(me: u64) { if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me) { l.last_rx = Instant::now(); l.rx_seq = l.rx_seq.wrapping_add(1); } }
-    fn fresh(me: u64) -> bool {
-        let (ok, ev) = { let mut g = LINK.lock().unwrap(); let ev = g.as_ref().is_some_and(|l| l.id == me && l.stale()); if ev { *g = None; } (g.as_ref().is_some_and(|l| l.id == me), ev) };
-        if ev { notify_change(); }
-        ok
+
+    /// Registers a connect/disconnect listener; returning `false` prunes dropped listeners.
+    pub fn on_change(f: impl Fn(bool) -> bool + Send + Sync + 'static) {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push((id, Arc::new(f)));
     }
-    fn clear_if(me: u64) {
-        let ev = { let mut g = LINK.lock().unwrap(); let hit = g.as_ref().is_some_and(|l| l.id == me); if hit { *g = None; } hit };
-        if ev { notify_change(); }
+
+    fn notify_change(live: bool) {
+        if let Some(cb) = ON_CHANGE.lock().unwrap_or_else(|e| e.into_inner()).clone() { cb(); }
+        let hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if hooks.is_empty() { return; }
+        let mut dead = Vec::new();
+        for (id, f) in hooks {
+            if !f(live) { dead.push(id); }
+        }
+        if !dead.is_empty() {
+            HOOKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _)| !dead.contains(id));
+        }
+    }
+
+    fn log_connect(transport: &str, me: u64, version: &str, build: u64) {
+        let ver = if version.trim().is_empty() { "unknown" } else { version.trim() };
+        eprintln!("phone ws: {transport} connected (id={me}, version={ver}, build={build})");
+    }
+
+    fn log_disconnect(me: u64, reason: &str) {
+        eprintln!("phone ws: disconnected (id={me}, reason={reason})");
+    }
+
+    fn touch_rx(me: u64) {
+        if let Some(l) = LINK.lock().unwrap().as_mut().filter(|l| l.id == me) {
+            l.last_rx = Instant::now();
+            l.rx_seq = l.rx_seq.wrapping_add(1);
+        }
+    }
+    fn fresh(me: u64) -> bool {
+        let (alive, evicted) = {
+            let mut g = LINK.lock().unwrap();
+            let ev = g.as_ref().is_some_and(|l| l.id == me && l.stale());
+            if ev { *g = None; }
+            (g.as_ref().is_some_and(|l| l.id == me), ev)
+        };
+        if evicted {
+            log_disconnect(me, "stale_timeout");
+            notify_change(false);
+        }
+        alive
+    }
+    fn clear_if(me: u64, reason: &str) {
+        let cleared = {
+            let mut g = LINK.lock().unwrap();
+            if g.as_ref().is_some_and(|l| l.id == me) { *g = None; true } else { false }
+        };
+        if cleared {
+            log_disconnect(me, reason);
+            notify_change(false);
+        }
     }
     fn send_to(me: u64, msg: String) -> bool { LINK.lock().unwrap().as_ref().filter(|l| l.id == me).is_some_and(|l| l.out.send(msg).is_ok()) }
     pub fn connected() -> bool {
-        let (ok, ev) = { let mut g = LINK.lock().unwrap(); let ev = g.as_ref().is_some_and(Link::stale); if ev { *g = None; } (g.is_some(), ev) };
-        if ev { notify_change(); }
+        let (ok, evicted) = {
+            let mut g = LINK.lock().unwrap();
+            let ev = g.as_ref().filter(|l| l.stale()).map(|l| l.id);
+            if ev.is_some() { *g = None; }
+            (g.is_some(), ev)
+        };
+        if let Some(id) = evicted {
+            log_disconnect(id, "stale_timeout");
+            notify_change(false);
+        }
         ok
     }
 
@@ -188,31 +245,50 @@ mod link {
 
     pub(crate) fn call_timeout(method: &str, path: &str, body: &str, timeout: Duration) -> Result<(u16, String), String> {
         let ((tx, rx), id) = (channel(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let send_res: Result<(u64, u64), (&'static str, bool)> = {
+        let mut stale_evicted = None;
+        let mut closed_evicted = None;
+        let prep = {
             let mut g = LINK.lock().unwrap();
-            let ev = g.as_ref().is_some_and(Link::stale);
-            if ev { *g = None; }
+            if let Some(lid) = g.as_ref().filter(|l| l.stale()).map(|l| l.id) {
+                *g = None;
+                stale_evicted = Some(lid);
+            }
             match g.as_mut() {
-                None => Err(("phone offline: Hive Phone isn't connected", ev)),
-                Some(l) if l.pending.len() >= 4 => Err(("the phone is busy", false)),
+                None => Err("phone offline: Hive Phone isn't connected".to_string()),
+                Some(l) if l.pending.len() >= 4 => Err("the phone is busy".to_string()),
                 Some(l) => {
                     let (lid, seq) = (l.id, l.rx_seq);
                     l.pending.insert(id, tx);
-                    if l.out.send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string()).is_err() { *g = None; Err(("phone disconnected", true)) } else { Ok((lid, seq)) }
+                    if l.out.send(json!({"id":id.to_string(),"method":method,"path":path,"body":body}).to_string()).is_err() {
+                        *g = None;
+                        closed_evicted = Some(lid);
+                        Err("phone disconnected".to_string())
+                    } else {
+                        Ok((lid, seq))
+                    }
                 }
             }
         };
-        let (link_id, rx_before) = send_res.map_err(|(m, ev)| { if ev { notify_change(); } m.to_string() })?;
+        if let Some(lid) = stale_evicted { log_disconnect(lid, "stale_timeout"); notify_change(false); }
+        if let Some(lid) = closed_evicted { log_disconnect(lid, "closed"); notify_change(false); }
+        let (link_id, rx_before) = prep?;
         match rx.recv_timeout(timeout) {
             Ok(v) => Ok(v),
             Err(RecvTimeoutError::Timeout) => {
                 let evicted = {
                     let mut g = LINK.lock().unwrap();
                     let mut ev = false;
-                    if let Some(l) = g.as_mut().filter(|l| l.id == link_id) { l.pending.remove(&id); l.chunks.remove(&id); if l.rx_seq == rx_before { *g = None; ev = true; } }
+                    if let Some(l) = g.as_mut().filter(|l| l.id == link_id) {
+                        l.pending.remove(&id);
+                        l.chunks.remove(&id);
+                        if l.rx_seq == rx_before { *g = None; ev = true; }
+                    }
                     ev
                 };
-                if evicted { notify_change(); }
+                if evicted {
+                    log_disconnect(link_id, "unresponsive_timeout");
+                    notify_change(false);
+                }
                 Err(if evicted { "phone unresponsive: timed out with no response" } else { "phone request timed out" }.into())
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -243,7 +319,8 @@ mod link {
     pub(crate) fn device_with_timeouts(mut conn: TcpStream, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
-        notify_change();
+        log_connect("device", me, &version, build);
+        notify_change(true);
         spawn_update_check(me, version, build);
         conn.set_read_timeout(Some(Duration::from_millis(25))).ok();
         conn.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -276,7 +353,7 @@ mod link {
             Ok(())
         })();
         let _ = conn.shutdown(std::net::Shutdown::Both);
-        clear_if(me);
+        clear_if(me, "closed");
     }
 
     /// Registers an Edge-tunneled iPhone WebSocket bridge synchronously (so `connected()` is true
@@ -288,7 +365,8 @@ mod link {
     pub(crate) fn device_bridge_with_timeouts(bridge: hive_protocol::p2p::EdgeWsBridge, version: String, build: u64, ping_every: Duration, stale_after: Duration) {
         let (me, (out, out_rx)) = (NEXT.fetch_add(1, Ordering::Relaxed), channel::<String>());
         *LINK.lock().unwrap() = Some(Link::new(me, out, stale_after));
-        notify_change();
+        log_connect("device_bridge", me, &version, build);
+        notify_change(true);
         spawn_update_check(me, version, build);
         let (edge_rx, edge_tx) = (bridge.rx, bridge.tx);
         let poll = (ping_every / 3).min(stale_after / 3).min(Duration::from_millis(250)).max(Duration::from_millis(10));
@@ -307,7 +385,7 @@ mod link {
                     last_ping = Instant::now();
                 }
             }
-            clear_if(me);
+            clear_if(me, "closed");
         });
         std::thread::spawn(move || {
             while fresh(me) {
@@ -317,7 +395,7 @@ mod link {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
-            clear_if(me);
+            clear_if(me, "closed");
         });
     }
 

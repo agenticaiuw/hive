@@ -141,6 +141,7 @@ impl Hive {
             let me = self.clone();
             std::thread::spawn(move || {
                 if !me.is_stub() {
+                    std::thread::sleep(Duration::from_secs(15));
                     me.db.prune_ephemeral();
                     let _ = me.cleanup_ephemeral_state_dir();
                     if crate::setup::find_bin(&me.state, "antigravity").is_some() {
@@ -1387,7 +1388,7 @@ impl Hive {
         let busy = self.db.get("select 1 from tasks t join requests r on r.id=t.request_id where t.status in ('open','working','queued','waiting_on') and (coalesce(json_extract(r.context,'$.personal_audit_mode'),'')!='' or coalesce(json_extract(r.context,'$.personal_audit_depth'),'')!='') limit 1", &[]).is_some();
         if busy { return None; }
         let ts = now();
-        if self.db.get("select 1 from nodes where kind in ('browser','mac','windows','phone') and seen>=? limit 1", args!(ts - 600_000)).is_none() { return None; }
+        if !self.db.all("select id, seen from nodes where kind in ('browser','mac','windows','phone')", &[]).iter().any(super::node_online) { return None; }
         let last_done = self.db.get("select coalesce(max(updated),0) as t from tasks where status='done' and coalesce(title,'') like 'Index My Life%'", &[]).and_then(|r| r["t"].as_i64()).unwrap_or(0);
         let last = cfg["last_run_at"].as_i64().unwrap_or(0).max(last_done);
         let interval_ms = cfg["interval_hours"].as_i64().unwrap_or(24).clamp(12, 168) * 3_600_000;

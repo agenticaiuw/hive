@@ -662,7 +662,7 @@ struct DevicesPage: View {
                             } else { Tag(text: "All granted", color: Ink.good, fill: Ink.goodBg) }
                         }
                         Hair()
-                        let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.seen > s.now - 90_000 && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
+                        let safariConnected = s.nodes.contains { n in n.kind == "browser" && n.isOnline(now: s.now) && (n.engine == "safari" || (n.engine.isEmpty && n.name.localizedCaseInsensitiveContains("safari"))) }
                         devRow("safari", "Safari Extension", safariConnected ? "Connected" : "Bundled in Hive — turn on once in Safari Settings.") {
                             if safariConnected { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) }
                             else { Button("Enable Safari Extension") { s.enableSafariExtension() }.buttonStyle(Pill()) }
@@ -679,7 +679,7 @@ struct DevicesPage: View {
                                 Image(systemName: icon(n.kind)).font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                                 Text(n.name.isEmpty ? n.kind : n.name).font(Ink.bodyFont(.medium)).lineLimit(1)
                                 Spacer()
-                                if n.isOnline(now: s.now) { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(n.seen > 0 ? "Offline, \(IdeStore.ago(s.now, n.seen))" : "Offline").font(Ink.metaFont).foregroundStyle(Ink.faint) }
+                                if n.isOnline(now: s.now) { Tag(text: "Connected", color: Ink.good, fill: Ink.goodBg) } else { Text(n.seen > 0 && s.now - n.seen >= 60_000 ? "Offline, \(IdeStore.ago(s.now, n.seen))" : "Offline").font(Ink.metaFont).foregroundStyle(Ink.faint) }
                             }.padding(.horizontal, 14).frame(height: 48)
                         }
                     }

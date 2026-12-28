@@ -72,7 +72,7 @@ pub fn rules_for(hive: &Hive, nodes: &[String], site: &str, app: &str, folder: &
     let eff_proj = resolve_project(hive, folder, project);
     let proj_path = (!eff_proj.is_empty()).then(|| crate::db::project_paths(&hive.db).into_iter().find(|(sl, _)| sl.eq_ignore_ascii_case(&eff_proj)).map(|(_, p)| p)).flatten().unwrap_or_default();
     let mut rows: Vec<Value> = hive.db
-        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode from rules where active=1 order by id", &[])
+        .all("select id, text, scope, code, coalesce(check_cmd,'') as check_cmd, coalesce(when_json,'') as when_json, coalesce(hits,0) as hits, coalesce(fails,0) as fails, coalesce(last_hit,0) as last_hit, coalesce(overrides,0) as overrides, coalesce(exposures,0) as exposures, coalesce(acks,0) as acks, coalesce(last_ack,0) as last_ack, coalesce(enforcement_mode,'') as enforcement_mode, coalesce(verifier_kind,'') as verifier_kind, coalesce(verifier_config,'') as verifier_config, coalesce(rationale,'') as rationale, coalesce(origin_task_id,0) as origin_task_id, coalesce(failure_mode,'') as failure_mode, coalesce(tradeoff,'') as tradeoff from rules where active=1 order by id", &[])
         .into_iter()
         .filter(|r| {
             let sc = r["scope"].as_str().unwrap_or("");
@@ -116,32 +116,131 @@ pub fn resolve_rule_scope(requested_scope: &str, folder: &str, quote: &str, owne
 fn validate_scope(hive: &Hive, scope: &str) -> Result<String, String> {
     hive_protocol::rules::canonical_scope_with_projects(scope, &crate::db::project_paths(&hive.db), &[])
 }
+#[derive(Default, Clone, Copy)]
+pub struct RuleRationale<'a> {
+    pub rationale: &'a str,
+    pub failure_mode: &'a str,
+    pub tradeoff: &'a str,
+    pub synthesis_note: &'a str,
+    pub origin_task_id: i64,
+}
+
+fn rule_polarity(text: &str) -> (bool, bool) {
+    let low = format!(" {} ", text.to_ascii_lowercase());
+    let neg = hive_protocol::rules::infer_enforcement_mode(text, "") == "negative_guardrail"
+        || ["never ", "do not ", "don't ", "ban ", "forbid", "prohibit", "stop ", "avoid ", "no "]
+            .iter().any(|p| low.contains(p));
+    let pos = ["allow ", "directly", "direct ", "solo", "always ", "enable ", "restore ", "permit ", "prefer ", "keep "]
+        .iter().any(|p| low.contains(p));
+    (neg, pos)
+}
+
+fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: i64, synthesis_note: &str) -> Result<Option<i64>, String> {
+    let cutoff = now().saturating_sub(30 * 86_400_000);
+    let rows = hive.db.all(
+        "select id, text, coalesce(quote,'') as quote, coalesce(failure_mode,'') as failure_mode, coalesce(rationale,'') as rationale, active, coalesce(archived_at,0) as archived_at, coalesce(superseded_by,0) as superseded_by from rules where lower(scope)=lower(?) and (active=1 or coalesce(archived_at,0)>=?) order by id desc",
+        args!(scope, cutoff),
+    );
+    let new_toks = hive_protocol::rules::content_words(text);
+    let (new_neg, new_pos) = rule_polarity(text);
+    let mut active_conflict: Option<i64> = None;
+    for r in rows {
+        let oid = r["id"].as_i64().unwrap_or(0);
+        let otext = s(&r["text"]);
+        let is_act = r["active"].as_i64().unwrap_or(0) == 1;
+        if is_act && replaces == 0 && is_duplicate_rule(&otext, text) { continue; }
+        let old_toks = hive_protocol::rules::content_words(&otext);
+        let inter = new_toks.iter().filter(|w| old_toks.iter().any(|ow| {
+            hive_protocol::rules::word_stem_eq(ow, w)
+                || (ow.len().min(w.len()) >= 6 && ow.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count() >= 5)
+        })).count();
+        let min_l = new_toks.len().min(old_toks.len());
+        let topic_hit = hive_protocol::rules::prose_tokens_overlap(&new_toks, &old_toks)
+            || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5);
+        if !topic_hit && replaces != oid { continue; }
+        let (old_neg, old_pos) = rule_polarity(&otext);
+        let reverses = (old_neg && !new_neg && new_pos) || (new_neg && !old_neg && old_pos);
+        let reverts_superseded = !is_act && r["superseded_by"].as_i64().unwrap_or(0) > 0 && is_duplicate_rule(&otext, text);
+        if reverses || reverts_superseded {
+            if is_act && active_conflict.is_none() { active_conflict = Some(oid); }
+            if synthesis_note.trim().is_empty() {
+                let fm = {
+                    let f = s(&r["failure_mode"]);
+                    if !f.trim().is_empty() { f } else { s(&r["rationale"]) }
+                };
+                let status_lbl = if is_act { "active" } else { "recently superseded (<30d)" };
+                return Err(format!(
+                    "Rule-reversal oscillation guard: new rule conflicts with {status_lbl} R{oid}.\n- Prior rule: {otext}\n- Prior quote: \"{}\"\n- Prior failure_mode: {}\nPass explicit `synthesis_note` explaining how the prior failure mode remains prevented{}.",
+                    short(&s(&r["quote"]), 180),
+                    if fm.trim().is_empty() { "(none recorded)" } else { fm.trim() },
+                    if is_act && replaces == 0 { format!(" (and optionally `replaces: {oid}`)") } else { String::new() }
+                ));
+            }
+        }
+    }
+    Ok(active_conflict)
+}
+
 pub fn add_rule(hive: &Hive, text: &str, quote: &str, scope: &str) -> Result<i64, String> { add_rule_replacing(hive, text, quote, scope, 0) }
 pub fn add_rule_in_folder(hive: &Hive, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64) -> Result<(i64, String, Option<String>), String> {
+    add_rule_in_folder_with_rationale(hive, text, quote, scope, folder, owner_confirmed_global, replaces, RuleRationale::default())
+}
+#[allow(clippy::too_many_arguments)]
+pub fn add_rule_in_folder_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, folder: &str, owner_confirmed_global: bool, replaces: i64, meta: RuleRationale<'_>) -> Result<(i64, String, Option<String>), String> {
     let (eff_scope, note) = resolve_rule_scope(scope, folder, quote, owner_confirmed_global);
-    Ok((add_rule_replacing(hive, text, quote, &eff_scope, replaces)?, eff_scope, note))
+    Ok((add_rule_replacing_with_rationale(hive, text, quote, &eff_scope, replaces, meta)?, eff_scope, note))
 }
 pub fn add_rule_replacing(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64) -> Result<i64, String> {
+    add_rule_replacing_with_rationale(hive, text, quote, scope, replaces, RuleRationale::default())
+}
+pub fn add_rule_replacing_with_rationale(hive: &Hive, text: &str, quote: &str, scope: &str, replaces: i64, meta: RuleRationale<'_>) -> Result<i64, String> {
     let (text, quote) = (text.trim(), quote.trim());
     if text.is_empty() || quote.is_empty() { return Err("give the rule and the owner's exact words".into()); }
     let scope = validate_scope(hive, scope)?;
+    let active_conflict = check_rule_reversal_conflict(hive, &scope, text, replaces, meta.synthesis_note)?;
     let mode = hive_protocol::rules::infer_enforcement_mode(text, "");
     let (v_kind, v_cfg) = hive_protocol::rules::verifiers::compile_verifier_for_rule(text)
         .map(|(k, c)| (k.to_string(), c.to_string()))
         .unwrap_or_default();
-    if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
-        hive.db.run("update rules set text=?, quote=?, scope=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, active=1, archived_at=0, superseded_by=0, at=? where id=?", args!(text, quote, scope, mode, v_kind, v_cfg, now(), replaces));
-        hive.bump(); return Ok(replaces);
-    }
-    for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
-        if is_duplicate_rule(&s(&row["text"]), text) {
-            let id = row["id"].as_i64().unwrap_or(0);
-            hive.db.run("update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, at=? where id=?", args!(text, quote, mode, v_kind, v_cfg, now(), id));
-            hive.bump(); return Ok(id);
+    let eff_rat = {
+        let (r, syn) = (meta.rationale.trim(), meta.synthesis_note.trim());
+        match (r.is_empty(), syn.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => r.into(),
+            (true, false) => format!("Synthesis: {syn}"),
+            (false, false) => format!("{r} | Synthesis: {syn}"),
+        }
+    };
+    let (fm, tr) = (meta.failure_mode.trim(), meta.tradeoff.trim());
+    if replaces == 0 {
+        for row in hive.db.all("select id, text from rules where active=1 and lower(scope)=lower(?) order by id", args!(scope)) {
+            if is_duplicate_rule(&s(&row["text"]), text) {
+                let id = row["id"].as_i64().unwrap_or(0);
+                hive.db.run(
+                    "update rules set text=?, quote=?, enforcement_mode=?, verifier_kind=?, verifier_config=?, rationale=case when ?!='' then ? else rationale end, failure_mode=case when ?!='' then ? else failure_mode end, tradeoff=case when ?!='' then ? else tradeoff end, origin_task_id=case when coalesce(origin_task_id,0)=0 and ?>0 then ? else origin_task_id end, at=? where id=?",
+                    args!(text, quote, mode, v_kind, v_cfg, eff_rat, eff_rat, fm, fm, tr, tr, meta.origin_task_id, meta.origin_task_id, now(), id),
+                );
+                hive.bump(); return Ok(id);
+            }
         }
     }
-    let rid = hive.db.run("insert into rules(text, quote, scope, enforcement_mode, verifier_kind, verifier_config, at) values(?,?,?,?,?,?,?)", args!(text, quote, scope, mode, v_kind, v_cfg, now()));
+    let ts = now();
+    let rid = hive.db.run(
+        "insert into rules(text, quote, scope, enforcement_mode, verifier_kind, verifier_config, rationale, origin_task_id, failure_mode, tradeoff, at) values(?,?,?,?,?,?,?,?,?,?,?)",
+        args!(text, quote, scope, mode, v_kind, v_cfg, eff_rat, meta.origin_task_id, fm, tr, ts),
+    );
     if rid <= 0 { return Err("Hive could not save this rule.".into()); }
+    let supersede_target = if replaces > 0 && hive.db.get("select 1 from rules where id=?", args!(replaces)).is_some() {
+        Some(replaces)
+    } else if !meta.synthesis_note.trim().is_empty() {
+        active_conflict
+    } else {
+        None
+    };
+    if let Some(old_id) = supersede_target.filter(|&n| n > 0 && n != rid) {
+        hive.db.run("update rules set active=0, archived_at=?, superseded_by=? where id=?", args!(ts, rid, old_id));
+        crate::db::manager::prune_stale_decisions(hive);
+    }
     hive.log(0, 0, 0, "hive", &format!("New rule R{rid} [{scope}]: {text}"));
     crate::db::manager::emit_event(hive, "rule_added", &scope, rid, text);
     hive.bump(); Ok(rid)

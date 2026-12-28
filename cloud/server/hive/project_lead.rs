@@ -273,8 +273,11 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
              and coalesce(t.quote,'')!='Imported session'
              and coalesce(a.role,'')!='subagent'
              and coalesce(t.mode,'worker')!='subagent'
-             and coalesce(nullif(cast(json_extract(r.context,'$.parent_task_id') as integer),0), cast(json_extract(r.context,'$.monitor_task') as integer), 0)=0
-             and trim(coalesce(json_extract(r.context,'$.handoff_from'),''))=''
+             and (t.request_id=0 or (
+                 (instr(coalesce(r.context,''), 'parent_task_id')=0 or coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer),0)=0)
+                 and (instr(coalesce(r.context,''), 'monitor_task')=0 or coalesce(cast(json_extract(r.context,'$.monitor_task') as integer),0)=0)
+                 and (instr(coalesce(r.context,''), 'handoff_from')=0 or trim(coalesce(json_extract(r.context,'$.handoff_from'),''))='')
+             ))
            group by t.agent_id
            order by errored_only asc,
                     case when prio >= 3 then 2 when prio >= 2 then 1 else 0 end desc,
@@ -288,14 +291,14 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
     if candidates.is_empty() {
         return None;
     }
-    let stored = hive
+    let stored_row = hive
         .db
         .get(
             "select coalesce(lead_agent_id,0) as lid from projects where lower(slug)=lower(?)",
             args!(canon.clone()),
         )
-        .and_then(|r| r["lid"].as_i64())
-        .unwrap_or(0);
+        .and_then(|r| r["lid"].as_i64());
+    let stored = stored_row.unwrap_or(0);
     let top_err = candidates[0]["errored_only"].as_i64().unwrap_or(1);
     let top_prio = candidates[0]["prio"].as_i64().unwrap_or(0);
     let chosen = if stored > 0 {
@@ -322,7 +325,7 @@ pub fn resolve_project_lead(hive: &Hive, slug: &str) -> Option<(i64, i64)> {
     if aid <= 0 || tid <= 0 {
         return None;
     }
-    if stored != aid {
+    if stored_row.is_some_and(|cur| cur != aid) {
         hive.db.run(
             "update projects set lead_agent_id=? where lower(slug)=lower(?)",
             args!(aid, canon),
@@ -384,19 +387,216 @@ pub fn worker_role_for_task(hive: &Hive, task: &Value) -> &'static str {
     }
 }
 
-/// Annotates each project row with its resolved `lead_agent_id` and `lead_task_id`.
+fn rep_task_status_rank(status: &str, needs_is_error: i64) -> u8 {
+    match status {
+        "needs" if needs_is_error == 0 => 0,
+        "working" => 1,
+        "open" => 2,
+        "queued" => 3,
+        "idle" => 4,
+        "waiting_on" => 5,
+        "done" => 6,
+        _ => 7,
+    }
+}
+
+/// Annotates each project row with its resolved `lead_agent_id` and `lead_task_id`
+/// using batched queries instead of N per-project full-table scans.
 pub fn annotate_projects_with_leads(hive: &Hive, projects: &mut [Value]) -> HashMap<String, (i64, i64)> {
     let mut map = HashMap::new();
     for p in projects.iter_mut() {
-        let slug = s(&p["slug"]);
-        if let Some((aid, tid)) = resolve_project_lead(hive, &slug) {
-            p["lead_agent_id"] = json!(aid);
-            p["lead_task_id"] = json!(tid);
-            map.insert(slug.to_ascii_lowercase(), (aid, tid));
+        p["lead_agent_id"] = json!(0);
+        p["lead_task_id"] = json!(0);
+    }
+    if projects.is_empty() {
+        return map;
+    }
+    // Load stored DB project metadata (canonical slug, title, path, lead_agent_id) in one query
+    // so alias matching and persistence match `resolve_project_lead` without per-project queries
+    // or spurious writes for inferred non-DB projects.
+    let db_proj_rows = hive.db.all(
+        "select slug, coalesce(title,'') as title, coalesce(path,'') as path, coalesce(lead_agent_id,0) as lid from projects",
+        &[],
+    );
+    let mut db_by_slug: HashMap<String, (String, String, String, i64)> = HashMap::new();
+    for r in db_proj_rows {
+        let slug = s(&r["slug"]).trim().to_string();
+        if slug.is_empty() { continue; }
+        db_by_slug.insert(
+            slug.to_ascii_lowercase(),
+            (slug, s(&r["title"]).trim().to_string(), norm_path(&s(&r["path"])), r["lid"].as_i64().unwrap_or(0)),
+        );
+    }
+    struct ProjMeta {
+        idx: usize,
+        canon: String,
+        slug_low: String,
+        title_low: String,
+        path_low: String,
+        stored_row: Option<i64>,
+    }
+    let mut metas: Vec<ProjMeta> = Vec::with_capacity(projects.len());
+    for (idx, p) in projects.iter().enumerate() {
+        let raw_slug = s(&p["slug"]).trim().to_string();
+        if raw_slug.is_empty() { continue; }
+        let raw_low = raw_slug.to_ascii_lowercase();
+        let (canon, title, path, stored_row) = if let Some((cs, ct, cp, lid)) = db_by_slug.get(&raw_low) {
+            (cs.clone(), ct.clone(), cp.clone(), Some(*lid))
         } else {
-            p["lead_agent_id"] = json!(0);
-            p["lead_task_id"] = json!(0);
+            let raw_np = norm_path(&raw_slug).to_ascii_lowercase();
+            if let Some((cs, ct, cp, lid)) = db_by_slug.values().find(|(_, ct, cp, _)| {
+                (!ct.is_empty() && ct.to_ascii_lowercase() == raw_low)
+                    || (!cp.is_empty() && cp.to_ascii_lowercase() == raw_np)
+            }) {
+                (cs.clone(), ct.clone(), cp.clone(), Some(*lid))
+            } else {
+                (raw_slug.clone(), s(&p["title"]).trim().to_string(), norm_path(&s(&p["path"])), None)
+            }
+        };
+        if !is_named_project(&canon) { continue; }
+        metas.push(ProjMeta {
+            idx,
+            slug_low: canon.to_ascii_lowercase(),
+            title_low: title.to_ascii_lowercase(),
+            path_low: path.to_ascii_lowercase(),
+            canon,
+            stored_row,
+        });
+    }
+    if metas.is_empty() {
+        return map;
+    }
+    // Single batched scan for all candidate (project, agent_id) aggregates across the entire DB.
+    let agg_rows = hive.db.all(
+        r#"select lower(trim(t.project)) as proj,
+                  t.agent_id,
+                  sum(case when not (t.status='needs' and coalesce(t.needs_is_error,0)!=0) then 1 else 0 end) as non_err,
+                  max(case
+                      when t.status='needs' and coalesce(t.needs_is_error,0)=0 then 4
+                      when t.status='working' or coalesce(a.status,'')='working' then 3
+                      when t.status in ('open','queued','idle','waiting_on') then 2
+                      when t.status='done' then 1
+                      else 0
+                  end) as prio,
+                  count(*) as task_count,
+                  max(coalesce(t.updated, t.at, 0)) as latest,
+                  max(t.id) as max_tid
+           from tasks t
+           left join agents a on a.id=t.agent_id
+           left join requests r on r.id=t.request_id
+           where trim(coalesce(t.project,''))!=''
+             and t.agent_id>0
+             and t.status!='dropped'
+             and coalesce(t.assignee,'agent')!='owner'
+             and coalesce(t.quote,'')!='Imported session'
+             and coalesce(a.role,'')!='subagent'
+             and coalesce(t.mode,'worker')!='subagent'
+             and (t.request_id=0 or (
+                 (instr(coalesce(r.context,''), 'parent_task_id')=0 or coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer),0)=0)
+                 and (instr(coalesce(r.context,''), 'monitor_task')=0 or coalesce(cast(json_extract(r.context,'$.monitor_task') as integer),0)=0)
+                 and (instr(coalesce(r.context,''), 'handoff_from')=0 or trim(coalesce(json_extract(r.context,'$.handoff_from'),''))='')
+             ))
+           group by lower(trim(t.project)), t.agent_id"#,
+        &[],
+    );
+    let matches_proj = |raw_proj: &str, m: &ProjMeta| -> bool {
+        raw_proj == m.slug_low
+            || (!m.title_low.is_empty() && raw_proj == m.title_low)
+            || (!m.path_low.is_empty() && norm_path(raw_proj) == m.path_low)
+    };
+    // Index candidate rows by each project meta and aggregate per agent_id.
+    let mut chosen_by_meta: Vec<Option<(i64, i64)>> = vec![None; metas.len()];
+    let mut chosen_aids: Vec<i64> = Vec::new();
+    for (mi, meta) in metas.iter().enumerate() {
+        let mut by_agent: HashMap<i64, (i64, i64, i64, i64, i64)> = HashMap::new();
+        for r in &agg_rows {
+            let rp = s(&r["proj"]);
+            if !matches_proj(&rp, meta) { continue; }
+            let aid = r["agent_id"].as_i64().unwrap_or(0);
+            if aid <= 0 { continue; }
+            let non_err = r["non_err"].as_i64().unwrap_or(0);
+            let prio = r["prio"].as_i64().unwrap_or(0);
+            let cnt = r["task_count"].as_i64().unwrap_or(0);
+            let latest = r["latest"].as_i64().unwrap_or(0);
+            let max_tid = r["max_tid"].as_i64().unwrap_or(0);
+            by_agent
+                .entry(aid)
+                .and_modify(|e| {
+                    e.0 += non_err;
+                    e.1 = e.1.max(prio);
+                    e.2 += cnt;
+                    e.3 = e.3.max(latest);
+                    e.4 = e.4.max(max_tid);
+                })
+                .or_insert((non_err, prio, cnt, latest, max_tid));
         }
+        if by_agent.is_empty() { continue; }
+        let mut cands: Vec<(i64, i64, i64, i64, i64, i64)> = by_agent
+            .into_iter()
+            .map(|(aid, (non_err, prio, cnt, latest, max_tid))| {
+                (aid, if non_err > 0 { 0 } else { 1 }, prio, cnt, latest, max_tid)
+            })
+            .collect();
+        cands.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| (b.2 >= 2).cmp(&(a.2 >= 2)))
+                .then_with(|| (b.3 >= 3).cmp(&(a.3 >= 3)))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        let stored = meta.stored_row.unwrap_or(0);
+        let (top_err, top_prio) = (cands[0].1, cands[0].2);
+        let chosen = if stored > 0 {
+            cands
+                .iter()
+                .find(|c| c.0 == stored && c.1 <= top_err && (c.2 >= 2 || c.2 >= top_prio || c.3 >= 3))
+                .unwrap_or(&cands[0])
+        } else {
+            &cands[0]
+        };
+        if chosen.0 > 0 {
+            chosen_by_meta[mi] = Some((chosen.0, chosen.5));
+            if !chosen_aids.contains(&chosen.0) { chosen_aids.push(chosen.0); }
+        }
+    }
+    // Fetch representative tasks for all chosen lead agents in a single indexed query (`tasks_agent_id`).
+    let mut tasks_by_agent: HashMap<i64, Vec<(String, i64, u8, i64)>> = HashMap::new();
+    for chunk in chosen_aids.chunks(200) {
+        let in_list = chunk.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "select agent_id, lower(trim(project)) as proj, id, status, coalesce(needs_is_error,0) as needs_is_error, coalesce(updated, at, 0) as upd from tasks where agent_id in ({in_list}) and status!='dropped' and coalesce(assignee,'agent')!='owner' and trim(coalesce(project,''))!=''"
+        );
+        for r in hive.db.all(&sql, &[]) {
+            let aid = r["agent_id"].as_i64().unwrap_or(0);
+            let tid = r["id"].as_i64().unwrap_or(0);
+            if aid <= 0 || tid <= 0 { continue; }
+            let rank = rep_task_status_rank(&s(&r["status"]), r["needs_is_error"].as_i64().unwrap_or(0));
+            tasks_by_agent.entry(aid).or_default().push((s(&r["proj"]), tid, rank, r["upd"].as_i64().unwrap_or(0)));
+        }
+    }
+    for (mi, meta) in metas.iter().enumerate() {
+        let Some((aid, fallback_tid)) = chosen_by_meta[mi] else { continue };
+        let rep_tid = tasks_by_agent
+            .get(&aid)
+            .into_iter()
+            .flatten()
+            .filter(|(rp, _, _, _)| matches_proj(rp, meta))
+            .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)).then_with(|| b.1.cmp(&a.1)))
+            .map(|x| x.1)
+            .unwrap_or(fallback_tid);
+        if rep_tid <= 0 { continue; }
+        if meta.stored_row.is_some_and(|cur| cur != aid) {
+            hive.db.run(
+                "update projects set lead_agent_id=? where lower(slug)=lower(?)",
+                args!(aid, meta.canon.clone()),
+            );
+        }
+        let key = s(&projects[meta.idx]["slug"]).to_ascii_lowercase();
+        projects[meta.idx]["lead_agent_id"] = json!(aid);
+        projects[meta.idx]["lead_task_id"] = json!(rep_tid);
+        map.insert(key, (aid, rep_tid));
     }
     map
 }
@@ -1128,6 +1328,40 @@ mod tests {
         let hive_rows: Vec<&Value> = listed.iter().filter(|p| s(&p["slug"]).eq_ignore_ascii_case("hive")).collect();
         assert_eq!(hive_rows.len(), 1, "must never emit duplicate hive project rows: {listed:?}");
         assert_eq!(s(&hive_rows[0]["slug"]), "hive");
+        std::fs::remove_dir_all(state).ok();
+    }
+
+    #[test]
+    fn annotate_projects_with_leads_matches_resolve_project_lead_in_batch() {
+        let (hive, state) = mk_hive("batch-leads");
+        let ts = now();
+        hive.db.run("insert into projects(slug,title,path,node,updated) values('alpha','Alpha App','/tmp/alpha','mac',?)", args!(ts));
+        hive.db.run("insert into projects(slug,title,path,node,updated) values('beta','Beta Tool','/tmp/beta','mac',?)", args!(ts));
+        let a1 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Alpha Lead','working',?,?)", args!(ts, ts));
+        let a_err = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Alpha Errored','idle',?,?)", args!(ts, ts));
+        let a2 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Beta Lead','idle',?,?)", args!(ts, ts));
+        let a3 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Gamma Inferred','idle',?,?)", args!(ts, ts));
+        let t1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'/tmp/alpha/','Alpha path task','q','[]','normal','working',?,'direct',?,?)", args!(a1, ts, ts));
+        let _t_err = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,needs_is_error,why,agent_id,mode,at,updated) values(0,'alpha','Errored launch','q','[]','normal','needs',1,'boom',?,'direct',?,?)", args!(a_err, ts + 100, ts + 100));
+        let t2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'Beta Tool','Beta title task','q','[]','normal','open',?,'direct',?,?)", args!(a2, ts, ts));
+        let t3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'gamma','Inferred task','q','[]','normal','done',?,'direct',?,?)", args!(a3, ts, ts));
+
+        let mut projs = vec![
+            json!({"slug":"alpha","title":"Alpha App","path":"/tmp/alpha"}),
+            json!({"slug":"beta","title":"Beta Tool","path":"/tmp/beta"}),
+            json!({"slug":"gamma","title":"gamma","path":""}),
+            json!({"slug":"general","title":"General","path":""}),
+        ];
+        let map = annotate_projects_with_leads(&hive, &mut projs);
+        assert_eq!(map.get("alpha"), Some(&(a1, t1)));
+        assert_eq!(map.get("beta"), Some(&(a2, t2)));
+        assert_eq!(map.get("gamma"), Some(&(a3, t3)));
+        assert_eq!(map.get("general"), None);
+        assert_eq!(resolve_project_lead(&hive, "alpha"), Some((a1, t1)));
+        assert_eq!(resolve_project_lead(&hive, "beta"), Some((a2, t2)));
+        assert_eq!(resolve_project_lead(&hive, "gamma"), Some((a3, t3)));
+        assert_eq!(hive.db.get("select lead_agent_id from projects where slug='alpha'", &[]).unwrap()["lead_agent_id"].as_i64(), Some(a1));
+
         std::fs::remove_dir_all(state).ok();
     }
 }

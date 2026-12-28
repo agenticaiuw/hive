@@ -185,9 +185,18 @@ impl Hive {
         } else {
             String::new()
         };
+        let aid_for_tasks = task["agent_id"].as_i64().unwrap_or(0);
+        let tid_for_subs = task["id"].as_i64().unwrap_or(0);
+        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
+            || ctx["monitor_task"].as_i64().unwrap_or(0) > 0
+            || !s(&ctx["handoff_from"]).trim().is_empty()
+            || s(&task["mode"]) == "subagent"
+            || (aid_for_tasks > 0 && self.db.get("select coalesce(role,'') as r from agents where id=?", args!(aid_for_tasks)).is_some_and(|r| s(&r["r"]) == "subagent"));
+        let mut prompt_tags = nodes.clone();
+        prompt_tags.push(if is_subagent { "subagent".into() } else { "lead".into() });
         let mut t = format!(
             "{}\n\nTask #{} {}\nOwner words: \"{}\"\nRequest (from {}): {}\n",
-            self.prompt_for("worker", &nodes),
+            self.prompt_for("worker", &prompt_tags),
             task["id"],
             s(&task["title"]),
             s(&task["quote"]),
@@ -224,8 +233,6 @@ impl Hive {
         for (who_lbl, txt) in kept {
             t += &format!("\n{who_lbl} follow-up: {txt}\n");
         }
-        let aid_for_tasks = task["agent_id"].as_i64().unwrap_or(0);
-        let tid_for_subs = task["id"].as_i64().unwrap_or(0);
         if aid_for_tasks > 0 {
             let open_items = self.db.all("select id, title, status from tasks where agent_id=? and mode='checklist' and coalesce(assignee,'agent')!='owner' and status in ('open','working','queued','idle') and coalesce(progress,'')!='Paused by owner.' and not (coalesce(completed_at,0)>0 and trim(coalesce(outcome,''))!='') order by id", args!(aid_for_tasks));
             if !open_items.is_empty() {
@@ -283,11 +290,6 @@ impl Hive {
                 t += &format!("- Done #{} {}: {}\n", r["id"], s(&r["title"]), short(&s(&r["outcome"]), 240));
             }
         }
-        let is_subagent = ctx["parent_task_id"].as_i64().unwrap_or(0) > 0
-            || ctx["monitor_task"].as_i64().unwrap_or(0) > 0
-            || !s(&ctx["handoff_from"]).trim().is_empty()
-            || s(&task["mode"]) == "subagent"
-            || (aid_for_tasks > 0 && self.db.get("select coalesce(role,'') as r from agents where id=?", args!(aid_for_tasks)).is_some_and(|r| s(&r["r"]) == "subagent"));
         t += &super::model_routing::build_runtime_model_guidance(self, task, is_subagent);
         if !is_subagent {
             let aid_nm = task["agent_id"].as_i64().unwrap_or(0);
@@ -516,7 +518,7 @@ impl Hive {
         if !ids.is_empty() {
             ops::record_rule_exposures(self, &ids);
             ops::record_telemetry_event(self, tid, agent, "before_edit", "shown", &ids, &[], &short(cmd_or_paths.trim(), 120));
-            self.log(agent, tid, 0, "jit", &hits.iter().map(|r| format!("- R{} {}", r["id"], s(&r["text"]))).collect::<Vec<_>>().join("\n"));
+            self.log(agent, tid, 0, "jit", &hits.iter().map(|r| hive_protocol::rules::format_rule_with_why(r)).collect::<Vec<_>>().join("\n"));
         }
         ids
     }

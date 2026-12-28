@@ -8,13 +8,15 @@ export interface D1PreparedStatementLike { bind(...values: unknown[]): D1Prepare
 export interface D1DatabaseLike { exec?(query: string): Promise<unknown>; prepare(query: string): D1PreparedStatementLike; }
 export interface R2BucketLike { put(key: string, value: string | ArrayBuffer | Uint8Array, options?: Record<string, unknown>): Promise<unknown>; get(key: string): Promise<{ text(): Promise<string> } | null>; delete(key: string): Promise<void>; }
 export interface DurableObjectNamespaceLike { idFromName(name: string): unknown; get(id: unknown): { fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> }; }
-export interface EdgeEnv { HIVE_HUB: DurableObjectNamespaceLike; EDGE_TOKEN?: string; DB?: D1DatabaseLike; ASSETS?: R2BucketLike; HIVE_EDGE_MODE?: string; PUBLIC_APP_CSP?: string; }
+export interface EdgeEnv { HIVE_HUB: DurableObjectNamespaceLike; EDGE_TOKEN?: string; DB?: D1DatabaseLike; ASSETS?: R2BucketLike; HIVE_EDGE_MODE?: string; PUBLIC_APP_CSP?: string; HOST_GRACE_MS?: string | number; }
 export interface AppRecord { slug: string; title: string; description: string; html: string; state: Record<string, unknown>; version: number; is_public: boolean; updated_at: number; }
 export interface MarketplaceAddonMeta { slug: string; title: string; description: string; kind: string; category: string; tags: string[]; oss_engines: string[]; author: string; repo_url: string; preview_url: string; how_to_use: string; tweakable: boolean; votes: number; sha256: string; url: string; updated_at: number; }
 interface SocketMeta { kind: 'host' | 'client' | 'room' | 'tunnel'; deviceId: string; name: string; platform: string; slug?: string; wsId?: string; path?: string; connectedAt: number; }
+interface TunnelOrigin { wsId: string; path: string; headers: Record<string, string>; }
+interface PendingWsRebind { timer: ReturnType<typeof setTimeout>; queued: Array<string | ArrayBuffer>; }
 interface PendingHttp { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; method?: string; status?: number; headers?: Record<string, string>; chunks?: Uint8Array[]; }
-interface PendingWsOpen { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; reqUpgrade: boolean; path: string; }
-const HTTP_CHUNK_BYTES = 512 * 1024, WS_TEXT_INLINE_BYTES = 350 * 1024, HTTP_TIMEOUT_MS = 75_000, WS_OPEN_TIMEOUT_MS = 15_000, MAX_APP_BYTES = 2 * 1024 * 1024;
+interface PendingWsOpen { resolve: (res: Response) => void; timer: ReturnType<typeof setTimeout>; reqUpgrade: boolean; path: string; headers: Record<string, string>; }
+const HTTP_CHUNK_BYTES = 512 * 1024, WS_TEXT_INLINE_BYTES = 350 * 1024, HTTP_TIMEOUT_MS = 75_000, WS_OPEN_TIMEOUT_MS = 15_000, HOST_GRACE_MS = 15_000, MAX_REBIND_QUEUE = 32, MAX_APP_BYTES = 2 * 1024 * 1024;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const DEFAULT_CSP = "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' https: wss:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data:; form-action 'none'";
 function bytesToBase64(bytes: Uint8Array): string { if (!bytes.length) return ''; let bin = ''; for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(bin); }
@@ -197,7 +199,38 @@ export async function buildPortableBundle(app: AppRecord): Promise<Record<string
 export class HiveEdgeHubDO {
   private ctx: DurableObjectStateLike; private env: EdgeEnv; private schemaReady = false;
   private localSockets = new Map<EdgeWebSocket, SocketMeta>(); private pendingRpc = new Map<string, EdgeWebSocket>(); private pendingHttp = new Map<string, PendingHttp>(); private pendingWsOpen = new Map<string, PendingWsOpen>(); private pendingWsChunks = new Map<string, Uint8Array[]>();
+  private tunnelOrigins = new Map<string, TunnelOrigin>(); private pendingWsRebind = new Map<string, PendingWsRebind>(); private graceQueuedFrames = new Map<string, Array<string | ArrayBuffer>>(); private hostGraceTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(ctx: DurableObjectStateLike, env: EdgeEnv) { this.ctx = ctx; this.env = env; }
+  private hostGraceMs(): number { const r = this.env.HOST_GRACE_MS; return r !== undefined && r !== '' && Number.isFinite(Number(r)) ? Math.max(0, Number(r)) : HOST_GRACE_MS; }
+  private clearTunnelState(id: string): void { this.tunnelOrigins.delete(id); this.graceQueuedFrames.delete(id); this.pendingWsChunks.delete(id); const rb = this.pendingWsRebind.get(id); if (rb) { clearTimeout(rb.timer); this.pendingWsRebind.delete(id); } }
+  private closeTunnelSocket(id: string, code: number, reason: string): void { this.clearTunnelState(id); for (const t of this.socketsForTag(`tun:${id}`)) { try { t.close(code, reason); } catch {} this.localSockets.delete(t); } }
+  private closeAllTunnels(code: number, reason: string): void {
+    for (const id of Array.from(this.tunnelOrigins.keys())) this.clearTunnelState(id);
+    for (const t of this.socketsForTag('tunnel')) { const m = this.socketMeta(t); if (m?.wsId) this.clearTunnelState(m.wsId); try { t.close(code, reason); } catch {} this.localSockets.delete(t); }
+  }
+  private scheduleTunnelRebind(host: EdgeWebSocket): void {
+    if (this.hostGraceTimer !== null) { clearTimeout(this.hostGraceTimer); this.hostGraceTimer = null; }
+    const surviving: TunnelOrigin[] = [];
+    for (const t of this.socketsForTag('tunnel')) {
+      const id = this.socketMeta(t)?.wsId, orig = id ? this.tunnelOrigins.get(id) : undefined;
+      if (!id || !orig) continue;
+      surviving.push(orig);
+      const prev = this.pendingWsRebind.get(id); if (prev) clearTimeout(prev.timer);
+      const queued = prev?.queued || this.graceQueuedFrames.get(id) || []; this.graceQueuedFrames.delete(id);
+      const timer = setTimeout(() => { if (this.pendingWsRebind.has(id)) this.closeTunnelSocket(id, 1001, 'host rebind timeout'); }, WS_OPEN_TIMEOUT_MS);
+      (timer as any).unref?.();
+      this.pendingWsRebind.set(id, { timer, queued });
+    }
+    if (!surviving.length) return;
+    const kick = setTimeout(() => {
+      if (!this.socketsForTag('host').includes(host)) return;
+      for (const orig of surviving) {
+        if (!this.socketsForTag(`tun:${orig.wsId}`).length) { this.clearTunnelState(orig.wsId); continue; }
+        if (!this.sendJson(host, { type: 'ws_open', id: orig.wsId, path: orig.path, headers: orig.headers })) this.closeTunnelSocket(orig.wsId, 1001, 'host offline');
+      }
+    }, 0);
+    (kick as any).unref?.();
+  }
   private ensureSchema(): void {
     if (this.schemaReady || !this.ctx.storage.sql) return;
     this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS edge_apps (slug TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', html TEXT NOT NULL DEFAULT '', state_json TEXT NOT NULL DEFAULT '{}', version INTEGER NOT NULL DEFAULT 1, is_public INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 0)");
@@ -257,7 +290,7 @@ export class HiveEdgeHubDO {
     const id = crypto.randomUUID(), path = `${url.pathname}${url.search}`, reqUpgrade = (req.headers.get('upgrade') || '').toLowerCase() === 'websocket';
     return await new Promise<Response>((resolve) => {
       const timer = setTimeout(() => { this.sendJson(host, { type: 'ws_close', id }); this.finishWsOpen(id, jsonRes({ error: 'Host timed out answering WebSocket upgrade.', host_timeout: true, edge_online: true }, 504)); }, WS_OPEN_TIMEOUT_MS);
-      this.pendingWsOpen.set(id, { resolve, timer, reqUpgrade, path });
+      this.pendingWsOpen.set(id, { resolve, timer, reqUpgrade, path, headers });
       if (!this.sendJson(host, { type: 'ws_open', id, path, headers })) this.finishWsOpen(id, jsonRes({ error: 'Host connection dropped while opening WebSocket.', host_offline: true, edge_online: true }, 503));
     });
   }
@@ -288,13 +321,26 @@ export class HiveEdgeHubDO {
     this.localSockets.set(server, meta); server.serializeAttachment?.(meta);
     if (this.ctx.acceptWebSocket) this.ctx.acceptWebSocket(server, [tag, `dev:${meta.deviceId}`, ...extraTags]);
     else { server.accept?.(); server.addEventListener?.('message', (ev: any) => { void this.webSocketMessage(server, ev?.data ?? ''); }); server.addEventListener?.('close', () => { void this.webSocketClose(server); }); server.addEventListener?.('error', () => { void this.webSocketClose(server); }); }
-    this.recordDevice(meta); return wsUpgradeResponse(client);
+    this.recordDevice(meta);
+    if (meta.kind === 'host') this.scheduleTunnelRebind(server);
+    return wsUpgradeResponse(client);
   }
   async webSocketMessage(ws: EdgeWebSocket, raw: string | ArrayBuffer): Promise<void> {
     const meta = this.socketMeta(ws); if (!meta) return;
     if (meta.kind === 'tunnel' && meta.wsId) {
+      const rb = this.pendingWsRebind.get(meta.wsId);
+      if (rb) { if (rb.queued.length < MAX_REBIND_QUEUE) rb.queued.push(raw); return; }
       const hosts = this.socketsForTag('host');
-      if (!hosts.length || !this.sendWsTextToHost(hosts[hosts.length - 1], meta.wsId, raw)) { try { ws.close(1001, 'host offline'); } catch {} }
+      if (!hosts.length) {
+        if (this.hostGraceTimer !== null) {
+          const q = this.graceQueuedFrames.get(meta.wsId) || [];
+          if (q.length < MAX_REBIND_QUEUE) { q.push(raw); this.graceQueuedFrames.set(meta.wsId, q); }
+          return;
+        }
+        try { ws.close(1001, 'host offline'); } catch {}
+        return;
+      }
+      if (!this.sendWsTextToHost(hosts[hosts.length - 1], meta.wsId, raw)) { try { ws.close(1001, 'host offline'); } catch {} }
       return;
     }
     let msg: Record<string, any>;
@@ -314,10 +360,21 @@ export class HiveEdgeHubDO {
       else if (msg.type === 'http_res_end' && msg.id) { const p = this.pendingHttp.get(String(msg.id)); if (p) this.finishHttp(String(msg.id), await this.buildHttpResponse(p.status ?? 200, p.headers, concatBytes(p.chunks || []), p.method === 'HEAD')); }
       else if (msg.type === 'ws_open_res' && msg.id) {
         const id = String(msg.id), status = Number(msg.status || 401), pending = this.pendingWsOpen.get(id);
-        if (!pending) { if (status === 101) this.sendJson(ws, { type: 'ws_close', id }); return; }
+        if (!pending) {
+          const existing = this.socketsForTag(`tun:${id}`), rb = this.pendingWsRebind.get(id);
+          if (rb) { clearTimeout(rb.timer); this.pendingWsRebind.delete(id); }
+          if (existing.length > 0) {
+            if (status !== 101) this.closeTunnelSocket(id, 1001, 'host rejected rebind');
+            else if (rb?.queued.length) for (const frame of rb.queued) if (!this.sendWsTextToHost(ws, id, frame)) { this.closeTunnelSocket(id, 1001, 'host offline'); break; }
+          } else if (status === 101) this.sendJson(ws, { type: 'ws_close', id });
+          return;
+        }
         if (status !== 101) { this.finishWsOpen(id, await this.buildHttpResponse(status, msg.headers, typeof msg.body_b64 === 'string' ? base64ToBytes(msg.body_b64) : String(msg.body ?? ''))); }
         else if (!pending.reqUpgrade) { this.sendJson(ws, { type: 'ws_close', id }); this.finishWsOpen(id, jsonRes({ error: 'WebSocket upgrade required.' }, 426, { upgrade: 'websocket' })); }
-        else { this.finishWsOpen(id, this.acceptSocket({ kind: 'tunnel', wsId: id, deviceId: id, name: 'phone', platform: 'ios', path: pending.path, connectedAt: Date.now() }, 'tunnel', [`tun:${id}`])); }
+        else {
+          this.tunnelOrigins.set(id, { wsId: id, path: pending.path, headers: pending.headers });
+          this.finishWsOpen(id, this.acceptSocket({ kind: 'tunnel', wsId: id, deviceId: id, name: 'phone', platform: 'ios', path: pending.path, connectedAt: Date.now() }, 'tunnel', [`tun:${id}`]));
+        }
       }
       else if (msg.type === 'ws_msg' && msg.id && typeof msg.data === 'string') {
         const id = String(msg.id), targets = this.socketsForTag(`tun:${id}`);
@@ -335,8 +392,7 @@ export class HiveEdgeHubDO {
         }
       }
       else if (msg.type === 'ws_close' && msg.id) {
-        const id = String(msg.id); this.pendingWsChunks.delete(id);
-        for (const t of this.socketsForTag(`tun:${id}`)) { try { t.close(1000, 'closed by host'); } catch {} this.localSockets.delete(t); }
+        const id = String(msg.id); this.closeTunnelSocket(id, 1000, 'closed by host');
       }
       else if (msg.type === 'rpc_res' && msg.id) { const target = this.pendingRpc.get(String(msg.id)); if (target) { this.pendingRpc.delete(String(msg.id)); this.sendJson(target, msg); } }
       else if (msg.type === 'event') { const tid = typeof msg.target === 'string' ? msg.target : ''; for (const c of this.socketsForTag('client')) if (!tid || this.socketMeta(c)?.deviceId === tid) this.sendJson(c, msg); }
@@ -359,7 +415,10 @@ export class HiveEdgeHubDO {
     const meta = this.socketMeta(ws); this.localSockets.delete(ws);
     for (const [id, waiting] of this.pendingRpc.entries()) if (waiting === ws) this.pendingRpc.delete(id);
     if (meta?.kind === 'tunnel' && meta.wsId) {
-      this.pendingWsChunks.delete(meta.wsId);
+      this.clearTunnelState(meta.wsId);
+      if (this.hostGraceTimer !== null && this.socketsForTag('tunnel').filter((t) => t !== ws).length === 0) {
+        clearTimeout(this.hostGraceTimer); this.hostGraceTimer = null;
+      }
       for (const h of this.socketsForTag('host')) this.sendJson(h, { type: 'ws_close', id: meta.wsId });
       return;
     }
@@ -368,7 +427,16 @@ export class HiveEdgeHubDO {
       for (const id of Array.from(this.pendingHttp.keys())) this.finishHttp(id, jsonRes({ error: 'Host disconnected — reconnecting…', host_offline: true, edge_online: true, last_seen: lastSeen }, 503));
       for (const id of Array.from(this.pendingWsOpen.keys())) this.finishWsOpen(id, jsonRes({ error: 'Host disconnected — reconnecting…', host_offline: true, edge_online: true, last_seen: lastSeen }, 503));
       this.pendingWsChunks.clear();
-      for (const t of this.socketsForTag('tunnel')) { try { t.close(1001, 'host disconnected'); } catch {} this.localSockets.delete(t); }
+      for (const [id, rb] of this.pendingWsRebind.entries()) { clearTimeout(rb.timer); if (rb.queued.length) this.graceQueuedFrames.set(id, rb.queued); this.pendingWsRebind.delete(id); }
+      if (this.socketsForTag('tunnel').length > 0) {
+        if (this.hostGraceTimer !== null) clearTimeout(this.hostGraceTimer);
+        const graceMs = this.hostGraceMs();
+        if (graceMs <= 0) this.closeAllTunnels(1001, 'host disconnected');
+        else {
+          this.hostGraceTimer = setTimeout(() => { this.hostGraceTimer = null; if (this.socketsForTag('host').length === 0) this.closeAllTunnels(1001, 'host disconnected'); }, graceMs);
+          (this.hostGraceTimer as any).unref?.();
+        }
+      }
     }
     if (meta?.kind === 'room' && meta.slug) {
       const peers = this.socketsForTag(`room:${meta.slug}`).filter((p) => p !== ws);

@@ -159,7 +159,7 @@ final class IdeStore: ObservableObject {
     nonisolated static func isVmConnected(nodeServer: String, statusServer: String, serverOnline: Bool, nodes: [NodeItem], now: Int64) -> Bool {
         guard serverOnline else { return false }
         if nodeServer.hasPrefix("https://") || statusServer.hasPrefix("https://") { return true }
-        return nodes.contains { $0.kind == "vm" && (now - $0.seen) < 90_000 }
+        return nodes.contains { $0.kind == "vm" && $0.isOnline(now: now) }
     }
     var vmConnected: Bool {
         Self.isVmConnected(nodeServer: Self.config("node")["server"] as? String ?? "", statusServer: serverAddress, serverOnline: serverOnline, nodes: nodes, now: now)
