@@ -820,18 +820,11 @@ struct CalmRailRightPanel: View {
             } label: {
                 HStack(spacing: 8) {
                     TaskStatusIcon(subGlyph)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(sub.name.isEmpty ? "Subagent" : sub.name)
-                            .font(Ink.bodyFont(.medium))
-                            .foregroundStyle(Ink.text)
-                            .lineLimit(1)
-                        if !sub.liveLine.isEmpty {
-                            Text(sub.liveLine)
-                                .font(Ink.metaFont)
-                                .foregroundStyle(Ink.faint)
-                                .lineLimit(1)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    Text(sub.name.isEmpty ? "Subagent" : sub.name)
+                        .font(Ink.bodyFont(.medium))
+                        .foregroundStyle(Ink.text)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(rightText)
                         .font(Ink.metaFont(.medium).monospacedDigit())
                         .foregroundStyle(textColor)

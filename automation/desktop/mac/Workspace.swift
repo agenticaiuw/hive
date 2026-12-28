@@ -566,14 +566,11 @@ struct SubagentsBar: View {
                         let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ") : ""
                         let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
                         HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
-                                    if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
-                                    if !diffSpec.isEmpty { Tag(text: diffSpec) }
-                                    if !diffDev.isEmpty { Tag(text: diffDev) }
-                                }
-                                if !sub.liveLine.isEmpty { Text(sub.liveLine).font(inter(12)).foregroundStyle(Ink.muted).lineLimit(2) }
+                            HStack(spacing: 6) {
+                                Text(sub.name.isEmpty ? "Subagent" : sub.name).font(inter(13.5, .medium)).lineLimit(1)
+                                if !sub.status.isEmpty { Tag(text: sub.status, color: sub.status == "done" ? Ink.good : Ink.honey, fill: sub.status == "done" ? Ink.goodBg : Ink.honeyBg) }
+                                if !diffSpec.isEmpty { Tag(text: diffSpec) }
+                                if !diffDev.isEmpty { Tag(text: diffDev) }
                             }
                             Spacer(minLength: 6)
                             Button("History ›") { s.openSubagentHistory(sub) }.buttonStyle(Pill())
@@ -623,7 +620,6 @@ struct SubagentsRail: View {
     }
 
     var body: some View {
-        let pModel = s.task?.agentModel ?? "", pEff = s.task?.agentEffort ?? "", pDev = s.task?.device ?? ""
         let agentTasks = IdeStore.sortPanelTasks(tasks)
         let unreadCount = agentTasks.filter(IdeStore.isPanelTaskUnread).count
         let activeCount = agentTasks.filter { $0.status == "working" }.count
@@ -728,25 +724,15 @@ struct SubagentsRail: View {
                             }
                         } else {
                             ForEach(s.subagents) { sub in
-                                let diffSpec = (sub.model != pModel || sub.effort != pEff) ? [sub.model, sub.effort.isEmpty ? "" : Composer.effortLabel(sub.effort)].filter { !$0.isEmpty }.joined(separator: " ") : ""
-                                let diffDev = (!sub.device.isEmpty && sub.device != pDev) ? sub.device : ""
                                 let isErr = sub.status == "error" || sub.status == "failed"
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 6) {
-                                        if sub.isWorking { WorkingRing(size: 10) }
-                                        Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
-                                        if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
-                                        Spacer(minLength: 0)
-                                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
-                                    }
-                                    Text(sub.liveLine.isEmpty ? (sub.status == "done" ? "Finished" : "Working…") : sub.liveLine)
-                                        .font(Ink.metaFont).foregroundStyle(sub.liveLine.isEmpty ? Ink.faint : Ink.muted).lineLimit(3)
-                                    if !diffSpec.isEmpty || !diffDev.isEmpty {
-                                        HStack(spacing: 4) {
-                                            if !diffSpec.isEmpty { Tag(text: diffSpec).lineLimit(1) }
-                                            if !diffDev.isEmpty { Tag(text: diffDev).lineLimit(1).truncationMode(.middle) }
-                                        }
-                                    }
+                                HStack(spacing: 6) {
+                                    if sub.isWorking { WorkingRing(size: 10) }
+                                    Text(sub.name.isEmpty ? "Subagent" : sub.name).font(Ink.bodyFont(.semibold)).lineLimit(1)
+                                    if sub.isWorking || isErr { Tag(text: sub.status, color: isErr ? Ink.alert : Ink.honey, fill: isErr ? Ink.alertBg : Ink.honeyBg).fixedSize() }
+                                    Spacer(minLength: 0)
+                                    Text(sub.isWorking ? "Running" : (sub.updated > 0 ? IdeStore.ago(s.now, sub.updated) : "Done"))
+                                        .font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint).fixedSize()
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
                                 }.padding(12).background(Ink.card, in: RoundedRectangle(cornerRadius: 12))
                                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(sub.isWorking ? Ink.honey.opacity(0.35) : Ink.line))
                                     .contentShape(RoundedRectangle(cornerRadius: 12))
