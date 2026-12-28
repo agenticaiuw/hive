@@ -402,18 +402,29 @@ pub fn handoff(hive: &Arc<Hive>, actor: Actor, to_task: i64, kind: &str, text: &
     if to_task <= 0 || text.is_empty() { return Err("Give a valid target task id and handoff text.".into()); }
     if to_task == actor.task_id { return Err("Cannot send a handoff to your own task or agent session.".into()); }
     let kind = match kind.trim() { "" | "fact" => "fact", "artifact" => "artifact", "lock_release" => "lock_release", "question" => "question", o => return Err(format!("invalid handoff kind '{o}'")) };
-    let target = hive.db.get("select id, project, request_id, status, agent_id from tasks where id=?", args!(to_task)).ok_or(format!("no task #{to_task}"))?;
+    let mut to_task = to_task;
+    let mut target = hive.db.get("select id, project, request_id, status, agent_id from tasks where id=?", args!(to_task)).ok_or(format!("no task #{to_task}"))?;
     let target_aid = target["agent_id"].as_i64().unwrap_or(0);
     if actor.agent_id > 0 && target_aid == actor.agent_id {
         return Err("Cannot send a handoff to your own agent session.".into());
     }
-    if !matches!(s(&target["status"]).as_str(), "open" | "queued" | "waiting_on" | "working" | "needs" | "idle") { return Err(format!("task #{to_task} is not active")); }
+    if !matches!(s(&target["status"]).as_str(), "open" | "queued" | "waiting_on" | "working" | "needs" | "idle") {
+        if let Some(alt) = (target_aid > 0).then(|| hive.db.get(
+            "select id, project, request_id, status, agent_id from tasks where agent_id=? and id!=? and status in ('working','open','queued','waiting_on','needs','idle') order by case status when 'working' then 0 when 'open' then 1 when 'needs' then 2 when 'queued' then 3 when 'idle' then 4 else 5 end, id desc limit 1",
+            args!(target_aid, to_task),
+        )).flatten() {
+            to_task = alt["id"].as_i64().unwrap_or(to_task);
+            target = alt;
+        } else {
+            return Err(format!("task #{to_task} is not active"));
+        }
+    }
     if actor.role == Role::Worker && actor.task_id > 0 {
         let hops = hive.db.get("select count(*) as n from messages where at>? and ((from_task=? and to_task=?) or (from_task=? and to_task=?))",
             args!(reset_at(hive, actor.task_id, to_task), actor.task_id, to_task, to_task, actor.task_id)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
         if hops >= MAX_HANDOFF_HOPS { return Err(format!("Handoff hop limit ({MAX_HANDOFF_HOPS}) reached; use request_help.")); }
         let hop = hops + 1;
-        hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,?,?,?,?)", args!(now(), actor.agent_id, actor.task_id, to_task, kind, hop, text));
+        hive.db.run("insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,?,?,?,?,?,?,?,0)", args!(now(), actor.agent_id, actor.task_id, target_aid, to_task, kind, hop, text));
         hive.log(0, to_task, 0, "handoff", &format!("#{} -> #{to_task} [{kind} hop {hop}/{MAX_HANDOFF_HOPS}]: {}", actor.task_id, short(text, 400)));
         if target["agent_id"].is_null() { hive.bump(); return Ok(format!("Queued {kind} handoff for task #{to_task}.")); }
         let is_sub = hive.is_subagent_task(actor.agent_id, actor.task_id);

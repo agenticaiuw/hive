@@ -1,14 +1,55 @@
-//! Deterministic provider health, quota cooldown, expired-subscription detection, and 7-day reliability routing.
+//! Deterministic provider health, model-bucket quota cooldown, expired-subscription detection,
+//! 14-day empirical scorecard, and healthy failover routing.
 use crate::{args, db::now, hive::Hive, ops};
 use hive_protocol::{short, str_val as s};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderErrorKind {
     Cooldown(i64),
     Expired,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelQuotaState {
+    Healthy { remaining_pct: Option<i64> },
+    LowQuota { remaining_pct: i64, reset_hint: String },
+    Exhausted { reason: String, reset_hint: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelScorecard {
+    pub done_n: i64,
+    pub fail_n: i64,
+    pub quota_err_n: i64,
+    pub median_mins: Option<i64>,
+}
+
+impl ModelScorecard {
+    pub fn total(&self) -> i64 { self.done_n + self.fail_n }
+    pub fn done_pct(&self) -> i64 {
+        let t = self.total();
+        if t <= 0 { 100 } else { (self.done_n * 100 + t / 2) / t }
+    }
+}
+
+pub fn is_third_party_quota_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("third-party quota")
+        || low.contains("third party quota")
+        || low.contains("switch to gemini")
+}
+
+pub fn is_antigravity_third_party_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    if low.is_empty() || low.contains("gemini") {
+        return false;
+    }
+    ["claude", "opus", "sonnet", "haiku", "gpt", "o1-", "o3-", "o4-"]
+        .iter()
+        .any(|k| low.contains(k))
 }
 
 pub fn classify_provider_error(err: &str) -> ProviderErrorKind {
@@ -50,6 +91,7 @@ pub fn classify_provider_error(err: &str) -> ProviderErrorKind {
         "capacity",
         "overloaded",
         "try again in",
+        "try again at",
     ]
     .iter()
     .any(|k| low.contains(k))
@@ -59,8 +101,61 @@ pub fn classify_provider_error(err: &str) -> ProviderErrorKind {
     ProviderErrorKind::Other
 }
 
+fn parse_compact_hms_ms(low: &str) -> Option<i64> {
+    // Matches strings like "143h10m51s", "2h30m", "45m12s", "24h"
+    let bytes = low.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut total_ms = 0i64;
+            let mut matched = false;
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                let d_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
+                let Ok(n) = low[d_start..j].parse::<i64>() else { break; };
+                if j >= bytes.len() { break; }
+                let unit = bytes[j] as char;
+                let mult = match unit {
+                    'd' => 86_400_000i64,
+                    'h' => 3_600_000,
+                    'm' => 60_000,
+                    's' => 1_000,
+                    _ => 0,
+                };
+                if mult == 0 { break; }
+                // Avoid matching words like "10mb" or "5ms" or "3d" inside model names unless followed by delimiter or digit.
+                let next_ok = j + 1 >= bytes.len()
+                    || !bytes[j + 1].is_ascii_alphabetic()
+                    || matches!(bytes[j + 1] as char, 'h' | 'm' | 's');
+                if !next_ok || (unit == 'd' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_alphabetic()) {
+                    break;
+                }
+                total_ms = total_ms.saturating_add(n.saturating_mul(mult));
+                matched = true;
+                j += 1;
+            }
+            if matched && total_ms > 0 {
+                // Ensure preceding char wasn't alphanumeric (avoid "gpt4h" or hex).
+                let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                if prev_ok {
+                    return Some(total_ms.clamp(60_000, 14 * 86_400_000));
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn parse_retry_after_ms(low: &str) -> Option<i64> {
-    for unit in [("hour", 3_600_000i64), ("hr", 3_600_000), ("min", 60_000), ("sec", 1_000)] {
+    if let Some(ms) = parse_compact_hms_ms(low) {
+        return Some(ms);
+    }
+    for unit in [("day", 86_400_000i64), ("hour", 3_600_000i64), ("hr", 3_600_000), ("min", 60_000), ("sec", 1_000)] {
         if let Some(pos) = low.find(unit.0) {
             let num: String = low[..pos]
                 .chars()
@@ -73,7 +168,7 @@ fn parse_retry_after_ms(low: &str) -> Option<i64> {
                 .collect();
             if let Ok(n) = num.parse::<i64>() {
                 if n > 0 {
-                    return Some((n * unit.1).clamp(60_000, 6 * 3_600_000));
+                    return Some((n * unit.1).clamp(60_000, 14 * 86_400_000));
                 }
             }
         }
@@ -81,9 +176,35 @@ fn parse_retry_after_ms(low: &str) -> Option<i64> {
     None
 }
 
-fn save_health(hive: &Hive, provider: &str, state: &str, until_ms: i64, reason: &str) {
-    let prov = provider.trim().to_ascii_lowercase();
-    if prov.is_empty() {
+pub fn format_reset_duration(rem_ms: i64) -> String {
+    if rem_ms <= 0 {
+        return String::new();
+    }
+    let mins = (rem_ms + 59_999) / 60_000;
+    if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 48 * 60 {
+        let hrs = mins / 60;
+        let rm = mins % 60;
+        if rm >= 10 { format!("{hrs}h{rm}m") } else { format!("{hrs}h") }
+    } else {
+        let days = (mins + 720) / 1440;
+        format!("{days}d")
+    }
+}
+
+fn norm_model_family(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let canon = super::model_routing::canonicalize_display_model(trimmed);
+    super::strip_effort_suffix(&canon).trim().to_ascii_lowercase()
+}
+
+fn save_health(hive: &Hive, scope: &str, state: &str, until_ms: i64, reason: &str) {
+    let sc = scope.trim().to_ascii_lowercase();
+    if sc.is_empty() {
         return;
     }
     let ts = now();
@@ -91,16 +212,16 @@ fn save_health(hive: &Hive, provider: &str, state: &str, until_ms: i64, reason: 
         .db
         .get(
             "select id from objects where kind='provider_health' and lower(scope)=lower(?) and status!='deleted' order by id desc limit 1",
-            args!(prov.clone()),
+            args!(sc.clone()),
         )
         .and_then(|r| r["id"].as_i64());
     let payload = json!({
         "kind": "provider_health",
-        "scope": prov,
+        "scope": sc,
         "status": "open",
-        "title": format!("Provider health: {prov}"),
+        "title": format!("Provider health: {sc}"),
         "data": {
-            "provider": prov,
+            "provider": sc,
             "state": state,
             "until_ms": until_ms,
             "reason": short(reason.trim(), 220),
@@ -123,6 +244,33 @@ pub fn record_provider_failure(hive: &Hive, provider: &str, err: &str) -> Provid
     kind
 }
 
+/// Records provider or model-bucket failure without falsely blacklisting healthy Antigravity Gemini models
+/// when only Antigravity's third-party model quota (e.g. `claude-opus-5-5`) is exhausted.
+pub fn record_model_failure(hive: &Hive, provider: &str, model: &str, err: &str) -> ProviderErrorKind {
+    let prov = provider.trim().to_ascii_lowercase();
+    let fam = norm_model_family(model);
+    let kind = classify_provider_error(err);
+    match kind {
+        ProviderErrorKind::Cooldown(ms) => {
+            let until = now() + ms;
+            if prov == "antigravity" && (is_third_party_quota_error(err) || is_antigravity_third_party_model(&fam)) {
+                save_health(hive, "antigravity:third_party", "cooling_down", until, err);
+                if !fam.is_empty() {
+                    save_health(hive, &format!("antigravity:{fam}"), "cooling_down", until, err);
+                }
+            } else {
+                save_health(hive, &prov, "cooling_down", until, err);
+                if !fam.is_empty() {
+                    save_health(hive, &format!("{prov}:{fam}"), "cooling_down", until, err);
+                }
+            }
+        }
+        ProviderErrorKind::Expired => save_health(hive, &prov, "expired", 0, err),
+        ProviderErrorKind::Other => {}
+    }
+    kind
+}
+
 pub fn record_provider_healthy(hive: &Hive, provider: &str) {
     let prov = provider.trim().to_ascii_lowercase();
     if prov.is_empty() {
@@ -140,8 +288,8 @@ pub fn record_provider_healthy(hive: &Hive, provider: &str) {
     }
 }
 
-pub fn provider_health(hive: &Hive, provider: &str) -> Value {
-    let prov = provider.trim().to_ascii_lowercase();
+pub fn provider_health(hive: &Hive, scope: &str) -> Value {
+    let prov = scope.trim().to_ascii_lowercase();
     let Some(row) = hive.db.get(
         "select data_json from objects where kind='provider_health' and lower(scope)=lower(?) and status!='deleted' order by id desc limit 1",
         args!(prov.clone()),
@@ -167,6 +315,256 @@ pub fn provider_health(hive: &Hive, provider: &str) -> Value {
 
 pub fn is_provider_available(hive: &Hive, provider: &str) -> bool {
     provider_health(hive, provider)["available"].as_bool().unwrap_or(true)
+}
+
+/// Scans recent task failures & logs (last 6 hours) for quota/rate-limit drops so models are flagged
+/// EXHAUSTED even when provider APIs omit explicit remaining percentages (e.g. "Third-party quota reached").
+pub fn recent_db_quota_drops(hive: &Hive) -> HashMap<String, (String, i64)> {
+    let ts = now();
+    let cutoff = ts - 6 * 3_600_000;
+    let mut out: HashMap<String, (String, i64)> = HashMap::new();
+    let mut record_drop = |key: String, reason: &str, at: i64| {
+        let dur = parse_retry_after_ms(&reason.to_ascii_lowercase()).unwrap_or(60 * 60_000);
+        let until = at.saturating_add(dur);
+        if until > ts {
+            out.entry(key)
+                .and_modify(|e| { if until > e.1 { *e = (short(reason, 160), until); } })
+                .or_insert_with(|| (short(reason, 160), until));
+        }
+    };
+    for r in hive.db.all(
+        "select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, \
+                coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, \
+                coalesce(t.why,'') as why, coalesce(t.updated,t.at,0) as at \
+         from tasks t left join agents a on a.id=t.agent_id \
+         where coalesce(t.updated,t.at,0)>=? and trim(coalesce(t.why,''))!='' \
+           and (coalesce(t.needs_is_error,0)=1 or t.status in ('needs','dropped')) \
+         order by coalesce(t.updated,t.at,0) desc limit 60",
+        args!(cutoff),
+    ) {
+        let (mut prov, mdl, why, at) = (s(&r["prov"]), s(&r["mdl"]), s(&r["why"]), r["at"].as_i64().unwrap_or(0));
+        if prov == "agy" { prov = "antigravity".into(); }
+        if prov.is_empty() || !matches!(classify_provider_error(&why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) {
+            continue;
+        }
+        let fam = norm_model_family(&mdl);
+        if prov == "antigravity" && (is_third_party_quota_error(&why) || is_antigravity_third_party_model(&fam)) {
+            record_drop("antigravity:third_party".into(), &why, at);
+            if !fam.is_empty() { record_drop(format!("antigravity:{fam}"), &why, at); }
+        } else {
+            record_drop(prov.clone(), &why, at);
+            if !fam.is_empty() { record_drop(format!("{prov}:{fam}"), &why, at); }
+        }
+    }
+    for r in hive.db.all(
+        "select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, \
+                coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, \
+                l.text as why, l.at as at \
+         from log l join tasks t on t.id=l.task_id left join agents a on a.id=t.agent_id \
+         where l.at>=? and l.who='hive' and l.text like 'Turn failed:%' \
+         order by l.id desc limit 40",
+        args!(cutoff),
+    ) {
+        let (mut prov, mdl, raw_why, at) = (s(&r["prov"]), s(&r["mdl"]), s(&r["why"]), r["at"].as_i64().unwrap_or(0));
+        if prov == "agy" { prov = "antigravity".into(); }
+        let why = raw_why.strip_prefix("Turn failed:").unwrap_or(&raw_why).trim();
+        if prov.is_empty() || !matches!(classify_provider_error(why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) {
+            continue;
+        }
+        let fam = norm_model_family(&mdl);
+        if prov == "antigravity" && (is_third_party_quota_error(why) || is_antigravity_third_party_model(&fam)) {
+            record_drop("antigravity:third_party".into(), why, at);
+            if !fam.is_empty() { record_drop(format!("antigravity:{fam}"), why, at); }
+        } else {
+            record_drop(prov.clone(), why, at);
+            if !fam.is_empty() { record_drop(format!("{prov}:{fam}"), why, at); }
+        }
+    }
+    out
+}
+
+fn bucket_matches_model(provider: &str, model_fam: &str, bucket: &Value) -> bool {
+    let prov = provider.trim().to_ascii_lowercase();
+    if prov != "antigravity" || model_fam.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {} {} {}", s(&bucket["group"]), s(&bucket["id"]), s(&bucket["label"]), s(&bucket["description"])).to_ascii_lowercase();
+    let is_3p_model = is_antigravity_third_party_model(model_fam);
+    let is_3p_bucket = hay.contains("claude") || hay.contains("third-party") || hay.contains("third party") || hay.contains("anthropic") || hay.contains("gpt") || hay.contains("openai");
+    let is_gem_bucket = hay.contains("gemini") || hay.contains("google") || hay.contains("neon") || hay.contains("carbon") || hay.contains("helium") || hay.contains("pro") || hay.contains("flash");
+    if is_3p_model {
+        return is_3p_bucket || (!is_gem_bucket && hay.contains(model_fam));
+    }
+    // Gemini model on Antigravity: never match a third-party/Claude-only bucket.
+    if is_3p_bucket && !is_gem_bucket {
+        return false;
+    }
+    // Match specific Gemini tier bucket if named (e.g. flash/helium vs pro/neon), else match general Gemini bucket.
+    let is_flash_model = model_fam.contains("flash") || model_fam.contains("helium");
+    let is_pro_model = model_fam.contains("neon") || model_fam.contains("carbon") || model_fam.contains("pro");
+    let mentions_flash = hay.contains("flash") || hay.contains("helium");
+    let mentions_pro = hay.contains("pro") || hay.contains("neon") || hay.contains("carbon");
+    if mentions_flash && !mentions_pro && is_pro_model { return false; }
+    if mentions_pro && !mentions_flash && is_flash_model { return false; }
+    true
+}
+
+fn parse_bucket_reset_hint(bucket: &Value, ts: i64) -> String {
+    if let Some(ra) = bucket["resets_at"].as_i64().filter(|&x| x > 0) {
+        let ms = if ra > 10_000_000_000 { ra } else { ra * 1000 };
+        if ms > ts { return format_reset_duration(ms - ts); }
+    }
+    let rt = s(&bucket["reset_time"]);
+    if !rt.trim().is_empty() {
+        if let Some(ms) = parse_retry_after_ms(&rt.to_ascii_lowercase()) {
+            return format_reset_duration(ms);
+        }
+        return short(rt.trim(), 24);
+    }
+    String::new()
+}
+
+pub fn model_quota_status(
+    hive: &Hive,
+    provider: &str,
+    model: &str,
+    quotas: &Value,
+    db_drops: &HashMap<String, (String, i64)>,
+) -> ModelQuotaState {
+    let prov = provider.trim().to_ascii_lowercase();
+    let fam = norm_model_family(model);
+    let ts = now();
+
+    // 1. Provider-wide health (expired or cooling_down)
+    let ph = provider_health(hive, &prov);
+    if ph["available"].as_bool() == Some(false) {
+        let until = ph["until_ms"].as_i64().unwrap_or(0);
+        let reset_hint = if s(&ph["state"]) == "expired" { "re-sign in".into() } else { format_reset_duration(until.saturating_sub(ts)) };
+        return ModelQuotaState::Exhausted { reason: s(&ph["reason"]), reset_hint };
+    }
+
+    // 2. Model/bucket-specific health (e.g. antigravity:third_party or antigravity:claude-opus-5-5)
+    let mut scopes = Vec::new();
+    if prov == "antigravity" && is_antigravity_third_party_model(&fam) {
+        scopes.push("antigravity:third_party".to_string());
+    }
+    if !fam.is_empty() {
+        scopes.push(format!("{prov}:{fam}"));
+    }
+    for sc in &scopes {
+        let mh = provider_health(hive, sc);
+        if mh["available"].as_bool() == Some(false) {
+            let until = mh["until_ms"].as_i64().unwrap_or(0);
+            return ModelQuotaState::Exhausted {
+                reason: s(&mh["reason"]),
+                reset_hint: format_reset_duration(until.saturating_sub(ts)),
+            };
+        }
+    }
+
+    // 3. Live provider_quotas buckets
+    let mut min_pct: Option<i64> = None;
+    let mut min_reset = String::new();
+    if let Some(buckets) = quotas["providers"][&prov]["buckets"].as_array() {
+        for b in buckets {
+            if !bucket_matches_model(&prov, &fam, b) { continue; }
+            if let Some(pct) = b["remaining_pct"].as_i64() {
+                if min_pct.is_none_or(|cur| pct < cur) {
+                    min_pct = Some(pct);
+                    min_reset = parse_bucket_reset_hint(b, ts);
+                }
+            }
+        }
+    }
+    if let Some(pct) = min_pct {
+        if pct <= 0 {
+            return ModelQuotaState::Exhausted {
+                reason: "quota bucket at 0%".into(),
+                reset_hint: min_reset,
+            };
+        }
+    }
+
+    // 4. Recent DB quota-drop detection (even when provider APIs omit explicit remaining %)
+    let mut drop_keys = scopes;
+    drop_keys.push(prov.clone());
+    for k in &drop_keys {
+        if let Some((reason, until)) = db_drops.get(k) {
+            if *until > ts {
+                return ModelQuotaState::Exhausted {
+                    reason: reason.clone(),
+                    reset_hint: format_reset_duration(until.saturating_sub(ts)),
+                };
+            }
+        }
+    }
+
+    if let Some(pct) = min_pct {
+        if pct < 15 {
+            return ModelQuotaState::LowQuota { remaining_pct: pct, reset_hint: min_reset };
+        }
+    }
+    ModelQuotaState::Healthy { remaining_pct: min_pct }
+}
+
+pub fn is_model_available(hive: &Hive, provider: &str, model: &str) -> bool {
+    let quotas = crate::api::provider_quotas(hive, false);
+    let drops = recent_db_quota_drops(hive);
+    !matches!(model_quota_status(hive, provider, model, &quotas, &drops), ModelQuotaState::Exhausted { .. })
+}
+
+/// Rolling 14-day empirical scorecard (`done%`, median duration in minutes, recent quota errors) per `(provider, model_family)`.
+pub fn empirical_model_scorecard_14d(hive: &Hive) -> HashMap<(String, String), ModelScorecard> {
+    let cutoff = now() - 14 * 86_400_000;
+    let rows = hive.db.all(
+        "select lower(coalesce(nullif(t.provider,''), nullif(a.kind,''), '')) as prov, \
+                coalesce(nullif(t.model,''), nullif(a.model,''), '') as mdl, \
+                t.status, coalesce(t.needs_is_error,0) as is_err, coalesce(t.why,'') as why, \
+                coalesce(t.active_ms,0) as active_ms, coalesce(t.started_at,0) as started_at, coalesce(t.completed_at,0) as completed_at \
+         from tasks t left join agents a on a.id=t.agent_id \
+         where coalesce(t.mode,'worker')!='checklist' and coalesce(t.updated,t.at,0)>=? \
+           and (t.status in ('done','dropped') or coalesce(t.needs_is_error,0)=1)",
+        args!(cutoff),
+    );
+    let mut acc: HashMap<(String, String), (i64, i64, i64, Vec<i64>)> = HashMap::new();
+    for r in rows {
+        let mut p = s(&r["prov"]);
+        if p == "agy" { p = "antigravity".into(); }
+        let m = norm_model_family(&s(&r["mdl"]));
+        if p.is_empty() || m.is_empty() { continue; }
+        let entry = acc.entry((p, m)).or_insert_with(|| (0, 0, 0, Vec::new()));
+        let st = s(&r["status"]);
+        let why = s(&r["why"]);
+        if matches!(classify_provider_error(&why), ProviderErrorKind::Cooldown(_) | ProviderErrorKind::Expired) {
+            entry.2 += 1;
+        }
+        if st == "done" {
+            entry.0 += 1;
+            let active = r["active_ms"].as_i64().unwrap_or(0);
+            let wall = {
+                let sa = r["started_at"].as_i64().unwrap_or(0);
+                let ca = r["completed_at"].as_i64().unwrap_or(0);
+                if sa > 0 && ca > sa { ca - sa } else { 0 }
+            };
+            let dur_ms = if active > 0 { active } else { wall };
+            if dur_ms > 0 {
+                entry.3.push(((dur_ms + 30_000) / 60_000).max(1));
+            }
+        } else {
+            entry.1 += 1;
+        }
+    }
+    acc.into_iter()
+        .map(|(k, (done_n, fail_n, quota_err_n, mut durs))| {
+            let median_mins = if durs.is_empty() {
+                None
+            } else {
+                durs.sort_unstable();
+                Some(durs[durs.len() / 2])
+            };
+            (k, ModelScorecard { done_n, fail_n, quota_err_n, median_mins })
+        })
+        .collect()
 }
 
 /// Models with >=8 completed/dropped runs in the last 7 days and >20% drop rate are auto-quarantined from default routing.
@@ -209,6 +607,100 @@ pub fn pick_healthy_failover(hive: &Hive, current: &str, candidates: &[&str]) ->
     None
 }
 
+/// Picks the highest-scoring healthy `(provider, model, effort)` failover target, supporting:
+/// 1. Intra-provider failover (e.g., `antigravity/claude-opus-5-5` third-party quota exhausted → `antigravity/gemini-4-neon`),
+/// 2. Cross-provider failover across signed-in/configured providers,
+/// 3. Live quota + recent DB quota-drop exclusion + 7-day quarantine exclusion + 14-day empirical scorecard ranking.
+pub fn pick_best_failover_target(
+    hive: &Hive,
+    cur_provider: &str,
+    cur_model: &str,
+    cur_effort: &str,
+) -> Option<(String, String, String)> {
+    let cur_p = cur_provider.trim().to_ascii_lowercase();
+    let cur_fam = norm_model_family(cur_model);
+    let want_heavy = matches!(cur_effort.trim().to_ascii_lowercase().as_str(), "high" | "xhigh" | "max" | "ultra")
+        || cur_fam.contains("opus")
+        || cur_fam.contains("neon");
+    let quotas = crate::api::provider_quotas(hive, false);
+    let db_drops = recent_db_quota_drops(hive);
+    let scorecard = empirical_model_scorecard_14d(hive);
+    let quarantined = quarantined_models_7d(hive);
+    let stub = hive.is_stub();
+
+    let mut candidates: Vec<(i64, String, String, String)> = Vec::new();
+    for prov in ["antigravity", "claude", "codex"] {
+        if !is_provider_available(hive, prov) {
+            continue;
+        }
+        let prov_ready = if stub {
+            prov == cur_p
+                || hive.engine_name().eq_ignore_ascii_case(prov)
+                || hive.model_cache.lock().unwrap().contains_key(prov)
+        } else {
+            hive.resolve_engine(prov).is_ok() && crate::setup::probe_account(&hive.state, prov).1
+        };
+        if !prov_ready {
+            continue;
+        }
+        let mut models = hive.provider_models(prov);
+        if models.is_empty() {
+            if let Ok(eng) = hive.resolve_engine(prov) {
+                let (dm, _) = Hive::default_for_engine(&eng);
+                if !dm.is_empty() { models.push(dm.to_string()); }
+            }
+        }
+        if models.is_empty() && stub {
+            models.push(match prov {
+                "antigravity" => "gemini-4-neon".into(),
+                "claude" => "claude-sonnet-4-5".into(),
+                _ => "gpt-5".into(),
+            });
+        }
+        let mut seen_fam: HashSet<String> = HashSet::new();
+        for raw_m in models {
+            let fam = norm_model_family(&raw_m);
+            if fam.is_empty() || !seen_fam.insert(fam.clone()) { continue; }
+            if fam.contains("orchestrator") { continue; }
+            if prov == cur_p && (fam == cur_fam || cur_fam.is_empty()) { continue; }
+            if quarantined.contains(&(prov.to_string(), fam.clone())) { continue; }
+            let qstate = model_quota_status(hive, prov, &fam, &quotas, &db_drops);
+            let quota_score: i64 = match qstate {
+                ModelQuotaState::Exhausted { .. } => continue,
+                ModelQuotaState::LowQuota { remaining_pct, .. } => -120 + remaining_pct,
+                ModelQuotaState::Healthy { remaining_pct } => remaining_pct.unwrap_or(80),
+            };
+            let same_prov_bonus = if prov == cur_p { 45 } else { 0 };
+            let sc_bonus = scorecard.get(&(prov.to_string(), fam.clone())).map(|sc| {
+                let base = if sc.total() >= 2 { sc.done_pct() - 50 } else { 0 };
+                base - sc.quota_err_n * 25
+            }).unwrap_or(0);
+            let tier_bonus = if want_heavy {
+                if fam.contains("neon") || fam.contains("opus") { 35 }
+                else if fam.contains("carbon") || fam.contains("sonnet") || fam.contains("codex") || fam.contains("gpt") { 20 }
+                else { 5 }
+            } else if fam.contains("helium") || fam.contains("flash") || fam.contains("mini") || fam.contains("haiku") {
+                25
+            } else if fam.contains("carbon") || fam.contains("sonnet") || fam.contains("neon") {
+                18
+            } else {
+                10
+            };
+            let eff = if !cur_effort.trim().is_empty() {
+                cur_effort.trim().to_string()
+            } else if want_heavy {
+                "high".into()
+            } else {
+                "medium".into()
+            };
+            let total_score = quota_score + same_prov_bonus + sc_bonus + tier_bonus;
+            candidates.push((total_score, prov.to_string(), fam, eff));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    candidates.into_iter().next().map(|(_, p, m, e)| (p, m, e))
+}
+
 pub fn health_map(hive: &Hive) -> Value {
     json!({
         "antigravity": provider_health(hive, "antigravity"),
@@ -231,6 +723,7 @@ mod tests {
         let hive = test_hive();
         assert_eq!(classify_provider_error("HTTP 402 subscription expired — please renew"), ProviderErrorKind::Expired);
         assert!(matches!(classify_provider_error("429 rate limit exceeded, try again in 10 min"), ProviderErrorKind::Cooldown(600_000)));
+        assert!(matches!(classify_provider_error("Third-party quota reached. Please switch to Gemini models. Resets in 143h10m51s."), ProviderErrorKind::Cooldown(ms) if ms > 140 * 3_600_000));
         assert_eq!(classify_provider_error("syntax error in main.rs"), ProviderErrorKind::Other);
 
         record_provider_failure(&hive, "codex", "HTTP 401 unauthorized: token expired");
@@ -244,6 +737,26 @@ mod tests {
         assert_eq!(pick_healthy_failover(&hive, "codex", &["claude", "antigravity", "codex"]).as_deref(), Some("antigravity"));
         record_provider_healthy(&hive, "codex");
         assert!(is_provider_available(&hive, "codex"));
+    }
+
+    #[test]
+    fn third_party_quota_on_antigravity_fails_over_to_gemini_without_blacklisting_provider() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-helium-low"]);
+        let kind = record_model_failure(
+            &hive,
+            "antigravity",
+            "claude-opus-5-5",
+            "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 143h10m51s.",
+        );
+        assert!(matches!(kind, ProviderErrorKind::Cooldown(_)));
+        // Provider-wide Antigravity stays healthy while third-party bucket is exhausted!
+        assert!(is_provider_available(&hive, "antigravity"));
+        assert!(!is_model_available(&hive, "antigravity", "claude-opus-5-5"));
+        assert!(is_model_available(&hive, "antigravity", "gemini-4-neon"));
+
+        let target = pick_best_failover_target(&hive, "antigravity", "claude-opus-5-5", "high").expect("should pick gemini-4-neon");
+        assert_eq!(target, ("antigravity".into(), "gemini-4-neon".into(), "high".into()));
     }
 
     #[test]

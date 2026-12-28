@@ -982,7 +982,10 @@ export function createCalmRailV5Controller(deps) {
         if (subTid) {
           b.disabled = true;
           try {
-            await deps.api(`/api/tasks/${subTid}/${isRetry ? 'resume' : 'drop'}`, {});
+            const res = await deps.api(`/api/tasks/${subTid}/${isRetry ? 'resume' : 'drop'}`, isRetry ? { retry: true } : {});
+            if (isRetry && res?.switched && res?.model) {
+              ui.toast = { title: 'Resumed subagent', detail: `Switched to ${res.model}` };
+            }
             if (!isRetry && ui.openSubId) { ui.openSubId = ''; setHash(buildHash()); }
             await deps.tick?.();
             const a = findAgent();

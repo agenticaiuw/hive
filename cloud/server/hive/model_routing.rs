@@ -183,7 +183,74 @@ pub fn match_catalog_model(provider: &str, raw_models: &[String], requested: &st
         .map(|(_, m)| m.clone())
 }
 
+fn format_model_annotations(
+    hive: &Hive,
+    prov: &str,
+    model: &str,
+    quotas: &Value,
+    db_drops: &std::collections::HashMap<String, (String, i64)>,
+    scorecard: &std::collections::HashMap<(String, String), super::router::ModelScorecard>,
+) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    match super::router::model_quota_status(hive, prov, model, quotas, db_drops) {
+        super::router::ModelQuotaState::Exhausted { reset_hint, .. } => {
+            if reset_hint.is_empty() {
+                tags.push("EXHAUSTED".into());
+            } else {
+                tags.push(format!("EXHAUSTED (resets in {reset_hint})"));
+            }
+        }
+        super::router::ModelQuotaState::LowQuota { remaining_pct, reset_hint } => {
+            if reset_hint.is_empty() {
+                tags.push(format!("LOW QUOTA (<15%: {remaining_pct}%)"));
+            } else {
+                tags.push(format!("LOW QUOTA (<15%: {remaining_pct}%, resets in {reset_hint})"));
+            }
+        }
+        super::router::ModelQuotaState::Healthy { remaining_pct } => {
+            if let Some(pct) = remaining_pct {
+                if pct <= 50 {
+                    tags.push(format!("{pct}% quota"));
+                }
+            }
+        }
+    }
+    let fam = super::strip_effort_suffix(&canonicalize_display_model(model)).to_ascii_lowercase();
+    if let Some(sc) = scorecard.get(&(prov.to_ascii_lowercase(), fam)) {
+        if sc.total() >= 2 || sc.quota_err_n > 0 {
+            let mut bits = Vec::new();
+            if sc.total() >= 2 {
+                bits.push(format!("{}% done/{}", sc.done_pct(), sc.total()));
+            }
+            if let Some(med) = sc.median_mins {
+                bits.push(format!("{med}m med"));
+            }
+            if sc.quota_err_n > 0 {
+                bits.push(format!("{} quota err{}", sc.quota_err_n, if sc.quota_err_n == 1 { "" } else { "s" }));
+            }
+            if !bits.is_empty() {
+                tags.push(bits.join(", "));
+            }
+        }
+    }
+    if tags.is_empty() { String::new() } else { format!(" ({})", tags.join("; ")) }
+}
+
 fn format_provider_catalog(hive: &Hive, prov: &str, limit: usize) -> String {
+    let quotas = crate::api::provider_quotas(hive, false);
+    let db_drops = super::router::recent_db_quota_drops(hive);
+    let scorecard = super::router::empirical_model_scorecard_14d(hive);
+    format_provider_catalog_with_state(hive, prov, limit, &quotas, &db_drops, &scorecard)
+}
+
+fn format_provider_catalog_with_state(
+    hive: &Hive,
+    prov: &str,
+    limit: usize,
+    quotas: &Value,
+    db_drops: &std::collections::HashMap<String, (String, i64)>,
+    scorecard: &std::collections::HashMap<(String, String), super::router::ModelScorecard>,
+) -> String {
     let models = hive.provider_models(prov);
     let efforts_map = hive.provider_efforts(prov);
     let star_eff = efforts_map.get("*").cloned().unwrap_or_default();
@@ -192,14 +259,57 @@ fn format_provider_catalog(hive: &Hive, prov: &str, limit: usize) -> String {
         .take(limit)
         .map(|m| {
             let effs = efforts_map.get(m).filter(|v| !v.is_empty()).unwrap_or(&star_eff);
+            let ann = format_model_annotations(hive, prov, m, quotas, db_drops, scorecard);
             if effs.is_empty() {
-                m.clone()
+                format!("{m}{ann}")
             } else {
-                format!("{m} [{}]", effs.join("|"))
+                format!("{m} [{}]{ann}", effs.join("|"))
             }
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Builds a concise live quota + 14-day empirical model scorecard block for Orchestrator,
+/// Consolidation Manager, and Lead Agents so all control-plane agents route around exhausted buckets.
+pub fn build_quota_and_scorecard_summary(hive: &Hive) -> String {
+    let quotas = crate::api::provider_quotas(hive, false);
+    let db_drops = super::router::recent_db_quota_drops(hive);
+    let scorecard = super::router::empirical_model_scorecard_14d(hive);
+    let provs = configured_providers(hive, hive.engine_name());
+    let mut lines: Vec<String> = Vec::new();
+    for prov in &provs {
+        let cat = format_provider_catalog_with_state(hive, prov, 10, &quotas, &db_drops, &scorecard);
+        if !cat.is_empty() {
+            lines.push(format!("- `{prov}`: {cat}"));
+            continue;
+        }
+        let ann = format_model_annotations(hive, prov, "", &quotas, &db_drops, &scorecard);
+        if !ann.is_empty() {
+            lines.push(format!("- `{prov}`{ann}"));
+        }
+    }
+    // Surface any live quota buckets or recent DB drops on providers outside `provs` (e.g. codex/claude snapshots).
+    for (p, pval) in quotas["providers"].as_object().into_iter().flatten() {
+        if provs.iter().any(|x| x.eq_ignore_ascii_case(p)) { continue; }
+        let b_str: Vec<String> = pval["buckets"].as_array().into_iter().flatten().filter_map(|b| {
+            let pct = b["remaining_pct"].as_i64()?;
+            let lbl = s(&b["label"]);
+            let tag = if pct <= 0 { "EXHAUSTED".into() } else if pct < 15 { format!("LOW QUOTA (<15%: {pct}%)") } else { format!("{pct}%") };
+            Some(format!("{lbl}: {tag}"))
+        }).collect();
+        if !b_str.is_empty() {
+            lines.push(format!("- `{p}` quotas: {}", b_str.join(", ")));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Live provider/model quotas & 14-day empirical scorecard:\n{}\n\
+         - Auto-failover routing rule: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Route to the highest-scoring healthy available provider/model.",
+        lines.join("\n")
+    )
 }
 
 fn configured_providers(hive: &Hive, primary: &str) -> Vec<String> {
@@ -316,6 +426,7 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
         "\nRuntime & subagent model routing:\n\
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
+         - Live quota & scorecard awareness: NEVER pick models tagged `EXHAUSTED`; avoid `LOW QUOTA (<15%)` unless required. Prefer the highest-scoring healthy available provider/model (auto-routing around exhausted buckets such as Antigravity third-party Claude quota to healthy Gemini models).\n\
          - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort to match task complexity and latency needs instead of inheriting blindly. Use faster/lighter models and `low`/`medium` effort for latency-sensitive, interactive, routine coding, fetching, search, or extraction work; reserve flagship models and `high`/`xhigh`/`max` effort for complex architecture, deep debugging, or subtle reasoning.\n\
          - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
@@ -459,5 +570,73 @@ mod tests {
         // Missing runtime error lists missing fields and live catalog.
         let err = missing_subagent_runtime_error(&hive, "antigravity", &["model", "effort"]);
         assert!(err.contains("missing: model, effort") && err.contains("antigravity:") && err.contains("gemini-helium"));
+    }
+
+    #[test]
+    fn quota_annotations_db_drops_and_scorecard_wire_into_lead_orchestrator_and_manager() {
+        let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, Engine::Antigravity { cmd: String::new(), env: vec![] }, String::new(), String::new());
+        hive.seed_agy_models(&[
+            "claude-opus-5-5-high",
+            "gemini-4-neon-high",
+            "gemini-4-carbon-medium",
+            "gemini-helium-low",
+        ]);
+        let ts = crate::db::now();
+        // 1. Live quota snapshot with low-quota (<15%) Gemini Flash/Helium bucket + healthy Gemini Pro/Neon bucket.
+        let _ = crate::ops::put_object(&hive, &json!({
+            "kind": "quota_snapshot",
+            "scope": "",
+            "status": "open",
+            "title": "Quota snapshot",
+            "data": {
+                "providers": {
+                    "antigravity": {
+                        "available": true,
+                        "buckets": [
+                            {"group": "Gemini", "id": "gemini-pro", "label": "Gemini Pro", "remaining_pct": 85, "reset_time": "6h"},
+                            {"group": "Gemini", "id": "gemini-flash", "label": "Gemini Flash", "remaining_pct": 10, "reset_time": "2h"}
+                        ]
+                    },
+                    "codex": {
+                        "available": true,
+                        "buckets": [
+                            {"group": "Codex", "id": "codex-primary", "label": "Codex Primary (5h)", "remaining_pct": 0, "reset_time": "4h"}
+                        ]
+                    }
+                }
+            }
+        }));
+        // 2. Recent DB quota drop on Antigravity third-party model (even though quota snapshot omits a Claude bucket!).
+        hive.db.run(
+            "insert into tasks(title,quote,status,needs_is_error,why,provider,model,mode,at,updated) values('Sub A','q','dropped',1,'Third-party quota reached. Please switch to Gemini models. Resets in 143h10m51s.','antigravity','claude-opus-5-5','direct',?,?)",
+            crate::args!(ts - 60_000, ts - 60_000),
+        );
+        // 3. 14-day empirical scorecard runs for gemini-4-neon (3/3 done, ~5m median).
+        for i in 0..3 {
+            hive.db.run(
+                "insert into tasks(title,quote,status,provider,model,mode,active_ms,at,updated) values(?,'q','done','antigravity','gemini-4-neon','direct',300000,?,?)",
+                crate::args!(format!("Run {i}"), ts - 3_600_000, ts - 1_000_000 + i),
+            );
+        }
+
+        let parent = json!({"provider": "antigravity", "model": "gemini-4-neon", "effort": "high"});
+        let guidance = build_runtime_model_guidance(&hive, &parent, false);
+        assert!(guidance.contains("claude-opus-5-5") && guidance.contains("EXHAUSTED (resets in"), "expected EXHAUSTED tag on claude-opus-5-5:\n{guidance}");
+        assert!(guidance.contains("gemini-helium") && guidance.contains("LOW QUOTA (<15%: 10%"), "expected LOW QUOTA tag on gemini-helium:\n{guidance}");
+        assert!(guidance.contains("gemini-4-neon") && guidance.contains("100% done/3") && guidance.contains("5m med"), "expected 14d scorecard on gemini-4-neon:\n{guidance}");
+        assert!(!guidance.contains("gemini-4-neon [high] (EXHAUSTED"), "gemini-4-neon must stay healthy when only third-party quota dropped:\n{guidance}");
+
+        // 4. Orchestrator planner_input & Consolidation Manager build_manager_input both surface live quota & scorecard.
+        let req_id = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Route next task','{}','new')", crate::args!(ts));
+        let req = hive.db.get("select * from requests where id=?", crate::args!(req_id)).unwrap();
+        let orch_in = hive.planner_input(&req);
+        assert!(orch_in.contains("Live provider/model quotas & 14-day empirical scorecard") && orch_in.contains("EXHAUSTED") && orch_in.contains("LOW QUOTA (<15%"), "orchestrator input missing quota summary:\n{orch_in}");
+        let mgr_in = crate::db::manager::build_manager_input(&hive, 0);
+        let mgr_q = s(&mgr_in["quota_and_scorecard"]);
+        assert!(mgr_q.contains("EXHAUSTED") && mgr_q.contains("LOW QUOTA (<15%") && mgr_q.contains("100% done/3"), "manager input missing quota summary:\n{mgr_q}");
+
+        // 5. Failover automatically excludes exhausted claude-opus-5-5 and low-quota gemini-helium in favor of healthy gemini-4-neon.
+        let next = crate::hive::router::pick_best_failover_target(&hive, "antigravity", "claude-opus-5-5", "high").unwrap();
+        assert_eq!(next, ("antigravity".into(), "gemini-4-neon".into(), "high".into()));
     }
 }

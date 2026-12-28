@@ -798,8 +798,8 @@ impl Hive {
         }
         for t in self.db.all("select id from tasks where status='queued' and coalesce(resume_at,0)>0 and resume_at<=?", args!(now())) {
             let id = t["id"].as_i64().unwrap_or(0);
-            self.db.run("update tasks set resume_at=0 where id=?", args!(id));
-            let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue your /goal right where you left off.", "orchestrator");
+            self.db.run("update tasks set resume_at=0, needs_is_error=0, needs_kind='' where id=?", args!(id));
+            let _ = self.message_task(id, 0, "Scheduled retry/quota resume time reached — continue right where you left off.", "orchestrator");
         }
         for t in self.db.all(
             "select t.id, t.every, cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer) as repeat_mins from tasks t left join requests r on r.id=t.request_id where t.status='done' and (t.every>0 or cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0) and t.updated<=?-case when cast(coalesce(json_extract(r.context,'$.repeat_every_mins'),0) as integer)>0 then cast(json_extract(r.context,'$.repeat_every_mins') as integer)*60000 else t.every*3600000 end",
@@ -1210,7 +1210,11 @@ impl Hive {
         let repeat_mins = b["repeat_every_mins"].as_i64().or_else(|| b["every"].as_i64()).unwrap_or(0).clamp(0, 43_200);
         let approved_draft = b["approved_draft"].as_bool().unwrap_or(false);
         let eff_parent_tid = super::project_lead::effective_parent_task_id(self, b, &proj, parent_tid, repeat_mins > 0 || pa_plan.is_some() || b["audit_plan"].is_object());
+        let target_tasks = Self::parse_depends_on(&b["target_tasks"]);
         let mut ctx = json!({"folder": folder, "project": proj, "provider": provider, "model": model, "effort": effort, "direct": true, "goal": is_goal, "personal_audit_mode": pa_mode, "personal_audit_exclude": pa_exclude, "edit_on_device": if on_device { dev_node.as_str() } else { "" }, "parent_task_id": eff_parent_tid, "handoff_from": s(&b["handoff_from"]), "run_at": run_at, "repeat_every_mins": repeat_mins, "approved_draft": approved_draft});
+        if !target_tasks.is_empty() {
+            ctx["target_tasks"] = json!(target_tasks);
+        }
         if !exec_target.is_empty() {
             ctx["execution_target"] = json!(exec_target);
         }

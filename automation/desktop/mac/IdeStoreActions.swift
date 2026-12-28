@@ -908,8 +908,16 @@ extension IdeStore {
     func retrySubagent(taskId: Int, onDone: ((Bool) -> Void)? = nil) {
         guard taskId > 0 else { onDone?(false); return }
         Task {
-            let ok = await api("POST", "/api/tasks/\(taskId)/resume", body: [:], timeout: 20) != nil
-            flash(ok ? "Retrying subagent." : "Couldn’t retry subagent.")
+            let res = await api("POST", "/api/tasks/\(taskId)/resume", body: ["retry": true], timeout: 20, silent: true) as? [String: Any]
+            let ok = res != nil && (res?["ok"] as? Bool != false)
+            if ok {
+                let switched = res?["switched"] as? Bool == true
+                let mdl = (res?["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                flash(switched && !mdl.isEmpty ? "Resumed subagent on \(mdl)." : "Retrying subagent.")
+            } else {
+                let detail = lastFailure.trimmingCharacters(in: .whitespacesAndNewlines)
+                flash(detail.isEmpty ? "Couldn’t retry subagent." : "Couldn’t retry subagent: \(detail)")
+            }
             refreshState(); refreshChat(); refreshInspectedSubagent()
             onDone?(ok)
         }

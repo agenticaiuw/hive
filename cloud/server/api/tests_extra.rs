@@ -432,3 +432,103 @@ fn video_head_range_outcome_csp_and_removed_legacy_routes() {
 
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn subagent_resume_succeeds_across_paused_errored_quota_stale_working_and_missing_agent_states() {
+    let state = std::env::temp_dir().join(format!("hive-sub-resume-4269-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(
+        crate::db::Db::open(":memory:"),
+        state.clone(),
+        None,
+        crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] },
+        "dev".into(),
+        String::new(),
+    );
+    hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-4-neon-high", "gemini-helium-low"]);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let call = |m: &str, p: &str, body: Value| -> (u16, Value) {
+        let r = handle(&hive, req(m, p, &[], &[("authorization", &auth)], &serde_json::to_vec(&body).unwrap(), "127.0.0.1"));
+        (r.status, serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null))
+    };
+
+    // 1. Usage-limited subagent (`needs`, `needs_is_error=1`, third-party quota exhausted):
+    //    clicking Resume succeeds with 200, clears needs_is_error, and auto-switches off exhausted claude-opus-5-5 to gemini-4-neon!
+    let a1 = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','subagent','Sub Quota','idle','claude-opus-5-5','high',1,1)", &[]);
+    let t1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,needs_kind,why,need,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Quota','q','[\"vm\"]','needs',1,'error','Third-party quota reached. Please switch to Gemini models. Resets in 143h10m51s.','Retry','antigravity','claude-opus-5-5','high',?,'direct',1,1)", args!(a1));
+    hive.db.run("update agents set task_id=? where id=?", args!(t1, a1));
+    let (st1, v1) = call("POST", &format!("/api/tasks/{t1}/resume"), json!({"retry": true}));
+    assert_eq!((st1, v1["ok"].as_bool(), v1["switched"].as_bool(), v1["model"].as_str()), (200, Some(true), Some(true), Some("gemini-4-neon")));
+    let r1 = hive.db.get("select status, needs_is_error, needs_kind, model from tasks where id=?", args!(t1)).unwrap();
+    assert_eq!((s(&r1["status"]).as_str(), r1["needs_is_error"].as_i64(), s(&r1["needs_kind"]).as_str(), s(&r1["model"]).as_str()), ("working", Some(0), "", "gemini-4-neon"));
+
+    // 2. Stale-working subagent (DB status='working', agent idle/dead, needs_is_error=1): Resume must succeed cleanly (no 409!).
+    let a2 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Sub Stale','idle',1,1)", &[]);
+    let t2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,why,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Stale','q','[\"vm\"]','working',1,'crash','antigravity','gemini-4-neon','high',?,'direct',1,1)", args!(a2));
+    hive.db.run("update agents set task_id=? where id=?", args!(t2, a2));
+    let (st2, v2) = call("POST", &format!("/api/tasks/{t2}/resume"), json!({"retry": true}));
+    assert_eq!((st2, v2["ok"].as_bool()), (200, Some(true)));
+    assert_eq!(hive.db.get("select needs_is_error from tasks where id=?", args!(t2)).unwrap()["needs_is_error"].as_i64(), Some(0));
+
+    // 3. Subagent with orphaned/deleted agent_id row: Resume repairs agent_id and starts fresh cleanly (no 409 "no such agent"!).
+    let t3 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,needs_is_error,needs_kind,why,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Orphan','q','[\"vm\"]','needs',1,'error','stale','antigravity','gemini-helium','low',999999,'direct',1,1)", &[]);
+    let (st3, v3) = call("POST", &format!("/api/tasks/{t3}/resume"), json!({"retry": true}));
+    assert_eq!((st3, v3["ok"].as_bool()), (200, Some(true)));
+    let r3 = hive.db.get("select status, needs_is_error, agent_id from tasks where id=?", args!(t3)).unwrap();
+    assert_eq!((s(&r3["status"]).as_str(), r3["needs_is_error"].as_i64()), ("working", Some(0)));
+    assert!(r3["agent_id"].as_i64().unwrap_or(0) > 0 && r3["agent_id"].as_i64() != Some(999999));
+
+    // 4. Explicit /retry on a done/error/open subagent also succeeds cleanly with 200.
+    let a4 = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','subagent','Sub Done','done',1,1)", &[]);
+    let t4 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,provider,model,effort,agent_id,mode,at,updated) values(0,'hive','Sub Done','q','[\"vm\"]','done','antigravity','gemini-helium','low',?,'direct',1,1)", args!(a4));
+    hive.db.run("update agents set task_id=? where id=?", args!(t4, a4));
+    let (st4, v4) = call("POST", &format!("/api/tasks/{t4}/retry"), json!({}));
+    assert_eq!((st4, v4["ok"].as_bool()), (200, Some(true)));
+    assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(t4)).unwrap()["status"]), "working");
+
+    std::fs::remove_dir_all(state).ok();
+}
+
+#[test]
+fn subagent_auto_recovers_on_usage_limit_failover_and_transient_backoff_without_owner_clicks() {
+    let state = std::env::temp_dir().join(format!("hive-sub-autorecov-4267-{}", now()));
+    std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(
+        crate::db::Db::open(":memory:"),
+        state.clone(),
+        None,
+        crate::hive::Engine::Antigravity { cmd: String::new(), env: vec![] },
+        "dev".into(),
+        String::new(),
+    );
+    hive.seed_agy_models(&["claude-opus-5-5-high", "gemini-4-neon-high", "gemini-helium-low"]);
+
+    // Parent session
+    let p_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Lead','working',1,1)", &[]);
+    let p_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,agent_id,mode,at,updated) values(0,'hive','Lead','Lead','[\"vm\"]','working',?,'direct',1,1)", args!(p_aid));
+    hive.db.run("update agents set task_id=? where id=?", args!(p_tid, p_aid));
+
+    // Case 1: Subagent hits Antigravity third-party quota on claude-opus-5-5 -> auto-fails over to gemini-4-neon and stays working!
+    let r1 = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Sub 1',?,'direct','')", args!(json!({"parent_task_id": p_tid, "project": "hive"}).to_string()));
+    let a1 = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','subagent','Sub 1','working','claude-opus-5-5','high',1,1)", &[]);
+    let t1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,provider,model,effort,agent_id,mode,at,updated) values(?,'hive','Sub 1','Sub 1','[\"vm\"]','working','antigravity','claude-opus-5-5','high',?,'direct',1,1)", args!(r1, a1));
+    hive.db.run("update agents set task_id=? where id=?", args!(t1, a1));
+
+    hive.after_turn(a1, t1, "completed", Some("Third-party quota reached. Please switch to Gemini models. Resets in 143h10m51s."));
+    let after1 = hive.db.get("select status, needs_is_error, provider, model, effort, progress from tasks where id=?", args!(t1)).unwrap();
+    assert_eq!((s(&after1["status"]).as_str(), after1["needs_is_error"].as_i64(), s(&after1["provider"]).as_str(), s(&after1["model"]).as_str()), ("working", Some(0), "antigravity", "gemini-4-neon"));
+    assert!(s(&after1["progress"]).contains("[failover]"), "progress={}", s(&after1["progress"]));
+
+    // Case 2: Subagent hits transient 503 overloaded error (no failover needed) -> auto-queues with backoff (`resume_at > 0`, `needs_is_error=0`, NOT paused in `needs`!).
+    let r2 = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(1,'direct','','Sub 2',?,'direct','')", args!(json!({"parent_task_id": p_tid, "project": "hive"}).to_string()));
+    let a2 = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','subagent','Sub 2','working','gemini-helium','low',1,1)", &[]);
+    let t2 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,status,provider,model,effort,agent_id,mode,at,updated) values(?,'hive','Sub 2','Sub 2','[\"vm\"]','working','antigravity','gemini-helium','low',?,'direct',1,1)", args!(r2, a2));
+    hive.db.run("update agents set task_id=? where id=?", args!(t2, a2));
+
+    hive.after_turn(a2, t2, "completed", Some("HTTP 503 service temporarily unavailable"));
+    let after2 = hive.db.get("select status, needs_is_error, resume_at, progress from tasks where id=?", args!(t2)).unwrap();
+    assert_eq!((s(&after2["status"]).as_str(), after2["needs_is_error"].as_i64()), ("queued", Some(0)));
+    assert!(after2["resume_at"].as_i64().unwrap_or(0) > 0 && s(&after2["progress"]).contains("Auto-retrying"));
+
+    std::fs::remove_dir_all(state).ok();
+}

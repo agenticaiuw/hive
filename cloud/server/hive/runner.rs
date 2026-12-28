@@ -1029,14 +1029,9 @@ impl Hive {
         };
         let turn_text = if !fresh {
             self.with_followup_rules(&task, &sys, text)
-        } else if rollover {
-            let mut hfs: Vec<String> = self.db.all(
-                "select from_task, kind, text from messages where to_task=? and kind in ('fact','artifact','question','lock_release') order by id desc limit 5",
-                args!(tid),
-            ).into_iter().map(|r| format!("- [handoff:{} from #{}]: {}", s(&r["kind"]), r["from_task"], short(&s(&r["text"]), 500))).collect();
-            if hfs.is_empty() { text.to_string() } else { hfs.reverse(); format!("[Recent handoff facts preserved across thread rollover:\n{}\n]\n\n{text}", hfs.join("\n")) }
         } else {
-            text.to_string()
+            let hf_block = self.collect_pending_handoffs_for_fresh_turn(agent, tid, rollover);
+            if hf_block.is_empty() { text.to_string() } else { format!("{hf_block}\n\n{text}") }
         };
         if !self.is_stub() && agent > 0 && tid > 0 {
             let req = self.db.get("select context, text from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
@@ -1307,6 +1302,40 @@ impl Hive {
         Ok(())
     }
 
+    /// Collects all undelivered (`seen=0`) handoff payloads addressed to `tid` OR any task belonging to `agent`
+    /// (and recent handoffs on thread rollover) so pending `handoff(kind="fact"|"artifact"|"question"|"lock_release")`
+    /// payloads are never lost when a parent agent rolls over or starts a fresh conversation thread.
+    pub(crate) fn collect_pending_handoffs_for_fresh_turn(&self, agent: i64, tid: i64, rollover: bool) -> String {
+        let mut rows = self.db.all(
+            "select id, from_task, kind, text from messages where seen=0 and kind in ('fact','artifact','question','lock_release') and (to_task=?1 or (?2>0 and (to_agent=?2 or to_task in (select id from tasks where agent_id=?2)))) order by id asc limit 20",
+            args!(tid, agent),
+        );
+        let mark_ids: Vec<i64> = rows.iter().filter_map(|r| r["id"].as_i64()).filter(|&id| id > 0).collect();
+        for id in mark_ids {
+            self.db.run("update messages set seen=1 where id=?", args!(id));
+        }
+        if rows.is_empty() && rollover {
+            rows = self.db.all(
+                "select id, from_task, kind, text from messages where kind in ('fact','artifact','question','lock_release') and (to_task=?1 or (?2>0 and (to_agent=?2 or to_task in (select id from tasks where agent_id=?2)))) order by id desc limit 8",
+                args!(tid, agent),
+            );
+            rows.reverse();
+        }
+        if rows.is_empty() {
+            return String::new();
+        }
+        let max_each = if rollover { 2400 } else { 4000 };
+        let items: Vec<String> = rows
+            .into_iter()
+            .map(|r| format!("- [handoff:{} from #{}]: {}", s(&r["kind"]), r["from_task"], short(&s(&r["text"]), max_each)))
+            .collect();
+        let hdr = if rollover {
+            "Pending & recent handoffs preserved across thread rollover"
+        } else {
+            "Pending handoffs preserved on fresh thread"
+        };
+        format!("[{hdr}:\n{}\n]", items.join("\n"))
+    }
 }
 
 fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
@@ -1315,18 +1344,33 @@ fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
         return next.to_string();
     };
     if let (Some(po), Some(no)) = (pv.as_object(), nv.as_object_mut()) {
+        let from_mcp = po.get("_from_mcp_end_turn").and_then(Value::as_bool) == Some(true);
+        if from_mcp {
+            no.insert("_from_mcp_end_turn".into(), json!(true));
+        }
         if po.get("done") == no.get("done") {
             let p_out = po.get("outcome").and_then(Value::as_str).map(str::trim).unwrap_or("");
             let n_out = no.get("outcome").and_then(Value::as_str).map(str::trim).unwrap_or("");
-            let preserve_out = !p_out.is_empty() && (n_out.is_empty() || (p_out.len() > n_out.len() && p_out.len() >= 40 && (n_out.split_whitespace().count() <= 14 || (p_out.contains("![") && !n_out.contains("![")))));
+            let n_adds_new_media = (n_out.contains("![") && !p_out.contains("!["))
+                || (n_out.contains("/api/files/") && !p_out.contains("/api/files/"));
+            let preserve_out = !p_out.is_empty()
+                && (n_out.is_empty()
+                    || (from_mcp && p_out.len() >= 20 && n_out.len() < p_out.len() && !n_adds_new_media)
+                    || (p_out.len() > n_out.len()
+                        && p_out.len() >= 40
+                        && !n_adds_new_media
+                        && (n_out.split_whitespace().count() <= 24
+                            || n_out.len() * 3 <= p_out.len() * 2
+                            || (p_out.contains("![") && !n_out.contains("![")))));
             if preserve_out { no.insert("outcome".into(), json!(p_out)); }
-            for k in ["outcome_html", "outcome_diff", "reply"] {
-                let n_empty = no.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty();
-                if n_empty {
-                    if let Some(pv_s) = po.get(k).and_then(Value::as_str).filter(|v| !v.trim().is_empty()) { no.insert(k.into(), json!(pv_s)); }
+            for k in ["outcome_html", "outcome_diff", "reply", "why", "need"] {
+                let p_s = po.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                let n_s = no.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if !p_s.is_empty() && (n_s.is_empty() || (from_mcp && matches!(k, "why" | "need") && n_s.len() < p_s.len())) {
+                    no.insert(k.into(), json!(p_s));
                 }
             }
-            for k in ["setting_controls", "influences"] {
+            for k in ["setting_controls", "influences", "fields"] {
                 let n_empty = no.get(k).and_then(Value::as_array).is_none_or(Vec::is_empty);
                 if n_empty {
                     if let Some(arr) = po.get(k).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) { no.insert(k.into(), arr.clone()); }
@@ -1357,63 +1401,5 @@ fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
 }
 
 #[cfg(test)]
-mod plan_parse_tests {
-    use super::*;
-
-    #[test]
-    fn merge_end_turn_preserves_mcp_options_and_goal_cmd_ignores_quotes() {
-        let mcp_end = json!({"done":false,"reply":"Pick one","outcome":"Ready","why":"Needs choice","need":"Pick","options":[{"label":"A","recommended":true}],"human_required":true}).to_string();
-        let finish_json = json!({"done":false,"reply":"Pick one","outcome":"Ready","why":"Needs choice","need":"Pick"}).to_string();
-        let merged: Value = serde_json::from_str(&merge_end_turn(Some(&mcp_end), &finish_json)).unwrap();
-        assert_eq!(merged["options"][0]["label"], "A");
-        assert_eq!(merged["human_required"], true);
-        let rich_end = json!({"done":true,"outcome":"Verified fix with proof ![shot](/api/files/1) and 42/42 tests green.","outcome_html":"<div>report</div>","reply":"All verified."}).to_string();
-        let short_fin = json!({"done":true,"outcome":"Done.","reply":""}).to_string();
-        let merged_done: Value = serde_json::from_str(&merge_end_turn(Some(&rich_end), &short_fin)).unwrap();
-        assert_eq!(merged_done["outcome"], "Verified fix with proof ![shot](/api/files/1) and 42/42 tests green.");
-        assert_eq!(merged_done["outcome_html"], "<div>report</div>");
-        assert_eq!(merged_done["reply"], "All verified.");
-        assert!(Hive::has_goal_command("/goal ship this"));
-        assert!(Hive::has_goal_command("note\n  /GOAL keep working"));
-        assert!(!Hive::has_goal_command("> because gates.rs restricted failover to /goal tasks\nWe gotta fix this"));
-        assert!(!Hive::has_goal_command("Can you explain how /goal works?"));
-    }
-
-    #[test]
-    fn parse_plan_handles_prose_fences_object_responses_and_trailing_events() {
-        let wrapped = "Updated your schedule:\n```json\n{\"coach_reply\":\"Done\",\"blocks\":[]}\n```\nHope that helps!";
-        assert_eq!(parse_json_text(wrapped).unwrap()["coach_reply"], "Done");
-        let obj_resp = r#"{"status":"SUCCESS","response":{"coach_reply":"Direct object","blocks":[]}}"#;
-        assert_eq!(parse_agy_plan(obj_resp).unwrap().0["coach_reply"], "Direct object");
-        let ndjson = "{\"status\":\"SUCCESS\",\"response\":\"{\\\"coach_reply\\\":\\\"Earlier line\\\"}\"}\n{\"status\":\"SUCCESS\",\"usage\":{\"total_tokens\":42}}";
-        assert_eq!(parse_agy_plan(ndjson).unwrap().0["coach_reply"], "Earlier line");
-    }
-
-    #[test]
-    fn extract_attachment_paths_finds_images_and_parent_dirs() {
-        let dir = std::env::temp_dir().join(format!("hive-att-test-{}", unique_tag()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let img = dir.join("note1.png");
-        let txt = dir.join("notes.txt");
-        std::fs::write(&img, b"png").unwrap();
-        std::fs::write(&txt, b"txt").unwrap();
-        let prompt = format!("Attachment: {}\nAttachment: /nonexistent/file.png", img.display());
-        let input = json!({"EXPLICIT_OWNER_COMMITMENTS":{"attached_files":[img.to_string_lossy(), txt.to_string_lossy()]}}).to_string();
-        let (dirs, imgs) = extract_attachment_paths(&prompt, &input);
-        assert_eq!(dirs, vec![dir.clone()]);
-        assert_eq!(imgs, vec![img]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn worker_selection_honors_deliberate_catalog_model_and_effort() {
-        let agy = Engine::Antigravity { cmd: String::new(), env: vec![] };
-        let hive = Hive::new(crate::db::Db::open(":memory:"), std::env::temp_dir(), None, agy.clone(), String::new(), String::new());
-        hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-medium"]);
-        assert_eq!(hive.resolve_worker_selection(&agy, "gemini-4-neon", "xhigh").unwrap(), ("gemini-4-neon-xhigh".into(), "xhigh".into()));
-        assert_eq!(hive.resolve_worker_selection(&agy, "gemini-helium", "low").unwrap(), ("gemini-helium-low".into(), "low".into()));
-        let task = json!({"provider":"antigravity","model":"gemini-4-neon","effort":"xhigh"});
-        let g = crate::hive::model_routing::build_runtime_model_guidance(&hive, &task, false);
-        assert!(g.contains("task complexity and latency") && g.contains("handoff(action=\"reconfigure\"") && !g.contains("computer use"));
-    }
-}
+#[path = "tests_runner.rs"]
+mod plan_parse_tests;

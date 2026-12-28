@@ -557,12 +557,17 @@ fn agy_subagents_in(hive: &Hive, conv_id: &str, device: &str, working: bool) -> 
     agy_subagents_in_dirs(&dirs, conv_id, device, working)
 }
 
-pub(super) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
+pub(crate) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<(i64, Value)>> = OnceLock::new();
     let (cache, ts) = (CACHE.get_or_init(|| Mutex::new((0, Value::Null))), now());
-    if !refresh { if let Ok(g) = cache.lock() { if g.0 > 0 && ts - g.0 < 60_000 && g.1.is_object() { return g.1.clone(); } } }
+    if !hive.is_stub() && !refresh { if let Ok(g) = cache.lock() { if g.0 > 0 && ts - g.0 < 60_000 && g.1.is_object() { return g.1.clone(); } } }
     let mut providers = serde_json::Map::new();
+    if let Some(snap) = hive.db.get("select data_json from objects where kind='quota_snapshot' and status!='deleted' order by updated desc, id desc limit 1", &[]).and_then(|r| serde_json::from_str::<Value>(&s(&r["data_json"])).ok()) {
+        if let Some(pm) = snap["providers"].as_object() {
+            for (k, v) in pm { providers.insert(k.clone(), v.clone()); }
+        }
+    }
     if !hive.is_stub() {
         let agy_bin = std::env::var("HIVE_AGY_BIN").ok().filter(|v| !v.is_empty()).or_else(|| crate::setup::find_bin(&hive.state, "agy").map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| "agy".into());
         let agy_ready = std::process::Command::new(&agy_bin).args(["login", "--status"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
@@ -601,7 +606,7 @@ pub(super) fn provider_quotas(hive: &Hive, refresh: bool) -> Value {
         }
     }
     let out = json!({"updated_at": ts, "providers": providers});
-    if let Ok(mut g) = cache.lock() { *g = (ts, out.clone()); }
+    if !hive.is_stub() { if let Ok(mut g) = cache.lock() { *g = (ts, out.clone()); } }
     out
 }
 

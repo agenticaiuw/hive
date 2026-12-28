@@ -249,10 +249,12 @@ impl Hive {
                 }
             }
         }
-        for m in self.db.all(
-            "select from_task, kind, text from messages where to_task=? and kind!='inbox' order by id limit 10",
-            args!(task["id"].clone()),
-        ) {
+        let mut seen_hfs = self.db.all(
+            "select from_task, kind, text from messages where kind in ('fact','artifact','question','lock_release') and (to_task=?1 or (?2>0 and (to_agent=?2 or to_task in (select id from tasks where agent_id=?2)))) order by seen asc, id desc limit 15",
+            args!(task["id"].clone(), aid_for_tasks),
+        );
+        seen_hfs.reverse();
+        for m in seen_hfs {
             t += &format!("\nHandoff [{}] from #{}: {}\n", s(&m["kind"]), m["from_task"], s(&m["text"]));
         }
         if !ctx.as_object().is_none_or(|o| o.is_empty()) {
@@ -291,7 +293,18 @@ impl Hive {
             }
         }
         if is_subagent {
-            t += "\nSubagent tracking & reporting: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. You report strictly to your parent lead agent — NEVER ask the human owner directly for scope, file-boundary, sibling-worker coordination, or implementation choices. Return blockers or questions to your lead agent via `end_turn(done=false, why=..., need=...)` or `handoff`; only the lead agent decides whether to escalate to the owner. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
+            let assigned_targets = self.assigned_target_tasks(tid_for_subs);
+            if !assigned_targets.is_empty() {
+                let target_descs: Vec<String> = assigned_targets.iter().map(|&ttid| {
+                    let ttl = self.db.get("select title, status from tasks where id=?", args!(ttid))
+                        .map(|r| format!("#{ttid} “{}” ({})", short(&s(&r["title"]), 72), s(&r["status"])))
+                        .unwrap_or_else(|| format!("#{ttid}"));
+                    ttl
+                }).collect();
+                t += &format!("\nSubagent tracking & direct deliverable saving: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. Assigned parent checklist target task(s): {}. You MUST save each verified deliverable directly onto its target checklist task via `end_tasks(task=<id>, done=true, outcome=...)` (with visible screenshots/links above `<details>`, 1-3 short scannable lines at top) before calling `end_turn` — do NOT dump verified deliverables only into parent logs. You report blockers/questions strictly to your parent lead agent via `end_turn(done=false, why=..., need=...)` or `handoff` (NEVER ask the human owner directly). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n", target_descs.join(", "));
+            } else {
+                t += "\nSubagent tracking & reporting: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. You report strictly to your parent lead agent — NEVER ask the human owner directly for scope, file-boundary, sibling-worker coordination, or implementation choices. Return blockers or questions to your lead agent via `end_turn(done=false, why=..., need=...)` or `handoff`; only the lead agent decides whether to escalate to the owner. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
+            }
         } else {
             t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 4 concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>`), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
         }
@@ -806,10 +819,29 @@ impl Hive {
             self.maybe_log_hardcode_hint(agent, task, &task_row, &cwd, base_ref);
         }
         let outcome_txt = s(&end["outcome"]);
+        let mut all_assigned_done = false;
+        if self.is_subagent_session(agent, &task_row, &ctx) {
+            let assigned = self.assigned_target_tasks(task);
+            let open_assigned: Vec<String> = assigned.iter().filter_map(|&ttid| {
+                let r = self.db.get("select title, status from tasks where id=?", args!(ttid))?;
+                let st = s(&r["status"]);
+                (!matches!(st.as_str(), "done" | "dropped")).then(|| format!("#{ttid} “{}” ({st})", short(&s(&r["title"]), 64)))
+            }).collect();
+            if !open_assigned.is_empty() {
+                return Err((
+                    "assigned target tasks open",
+                    format!(
+                        "Assigned target checklist task(s) are still open: {}. Save each verified deliverable directly via `end_tasks(task=<id>, done=true, outcome=...)` before calling `end_turn(done=true)`.",
+                        open_assigned.join(", ")
+                    ),
+                ));
+            }
+            all_assigned_done = !assigned.is_empty();
+        }
         if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
             return Err(("n-layer taxonomy framing", err));
         }
-        let is_ck_wrapup = agent > 0 && outcome_txt.split_whitespace().count() <= 12 && self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some();
+        let is_ck_wrapup = agent > 0 && outcome_txt.split_whitespace().count() <= 12 && (all_assigned_done || self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some());
         let hyg_err = if is_ck_wrapup { hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_protocol::rules::verifiers::check_outcome_hygiene_for_task(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt) };
         if let Some(err) = hyg_err { return Err(("outcome hygiene", err)); }
         if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
@@ -1088,7 +1120,7 @@ impl Hive {
         match attempt { 0 | 1 => 300, 2 => 900, _ => 1800 }
     }
 
-    fn quota_failover_provider(&self, task: i64) -> Option<&'static str> {
+    pub(super) fn quota_failover_provider(&self, task: i64) -> Option<&'static str> {
         let cur = self.db.get("select provider from tasks where id=?", args!(task)).map(|r| s(&r["provider"])).unwrap_or_default();
         let cur_id = self.resolve_engine(&cur).map(|e| Self::engine_id(&e)).unwrap_or(self.engine_name());
         let recent = self.db.get("select count(*) as n from log where task_id=? and who='hive' and text like 'Auto-switched provider%' and at>?", args!(task, now() - 900_000)).and_then(|r| r["n"].as_i64()).unwrap_or(0);
@@ -1390,58 +1422,15 @@ impl Hive {
             }
             _ if err.is_some_and(|e| !e.trim().is_empty()) => {
                 let why = short(err.unwrap().trim(), 600);
-                let low_err = why.to_ascii_lowercase();
-                let bad_turn_state = low_err.contains("invalid_argument") || low_err.contains("code 400") || low_err.contains("thought_signature") || (why.contains("ActiveTurnOutputSchemaMismatch") && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()));
-                if bad_turn_state {
-                    self.db.run("update agents set thread=NULL where id=?", args!(agent));
-                    let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
-                    let cap = if is_goal { 6 } else { 2 };
-                    if n <= cap {
-                        self.log(agent, task, 0, "hive", &format!("Provider rejected turn state ({}) — auto-recovering cleanly in a fresh thread (attempt {n}/{cap}).", short(&why, 120)));
-                        self.spawn_turn(agent, "Your previous provider turn hit an API 400 / invalid-argument or thread-schema error (often from a large parallel tool batch or context limit). You are now in a fresh thread — inspect what you already saved in Hive (`objects`/`memory`/files) and continue right where you left off in smaller batches (≤4 tool calls per turn) without duplicating saved items.".into());
-                        self.bump(); return;
-                    }
+                if self.try_recover_turn_error(agent, task, is_goal, &why) {
+                    self.bump();
+                    return;
                 }
-                let row = self.db.get("select provider, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
-                let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().to_string() } else { p } };
-                let err_kind = super::router::record_provider_failure(self, &cur_p, &why);
-                let is_quota = matches!(err_kind, super::router::ProviderErrorKind::Cooldown(_));
-                let is_expired = matches!(err_kind, super::router::ProviderErrorKind::Expired);
-                if is_quota || is_expired {
-                    let cand = ["antigravity", "claude", "codex"];
-                    let next_prov = super::router::pick_healthy_failover(self, &cur_p, &cand)
-                        .filter(|p| crate::setup::probe_account(&self.state, p).1)
-                        .or_else(|| self.quota_failover_provider(task).map(String::from).filter(|p| super::router::is_provider_available(self, p)));
-                    if let Some(next_prov) = next_prov {
-                        let cur_lbl = crate::setup::label(&cur_p);
-                        self.db.run("update tasks set status='queued', resume_at=0, updated=? where id=? and status!='dropped'", args!(now(), task));
-                        if let Ok(sw) = self.update_task_config(task, &json!({"provider": next_prov.as_str(), "effort": s(&row["effort"]), "resume": true})) {
-                            let nl = crate::setup::label(&next_prov);
-                            let cause = if is_expired { "expired subscription or sign-in error" } else { "quota/rate limit" };
-                            let note = format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after {cause} ({why}). Re-sign in or switch back anytime in Settings → AI & Harnesses.", s(&sw["model"]));
-                            self.db.run("update tasks set progress=?, updated=? where id=?", args!(format!("[failover] Switched to {nl} after {cur_lbl} {cause}"), now(), task));
-                            self.log(agent, task, 0, "hive", &note);
-                            self.bump(); return;
-                        }
-                    }
+                if self.is_subagent_task(agent, task) {
+                    self.mark_needs_with_kind(agent, task, true, "error", "subagent_error", &why, "Lead agent will recover, switch model/provider, or reassign this subagent.");
+                } else {
+                    self.mark_needs(agent, task, &why, "Review the error above and reply to retry, switch model/provider, or drop this task.");
                 }
-                if is_goal {
-                    let is_transient = is_quota || ["502", "503", "504", "timed out", "connection reset", "unexpected eof", "stream disconnected"].iter().any(|k| low_err.contains(k));
-                    if is_transient {
-                        let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
-                        if n <= 8 {
-                            let wait_secs = Self::backoff_retry_secs(n);
-                            let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
-                            if !is_quota && n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
-                            self.db.run("update tasks set status='queued', needs_is_error=1, resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
-                                args!(resume_at, why.clone(), format!("Switch provider/model below to retry now, or auto-resuming in {mins}m"), format!("[queued] Auto-retrying in {mins}m"), now(), task));
-                            self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-                            self.log(agent, task, 0, "hive", &format!("Provider error ({why}). Goal mode retrying in {mins}m (attempt {n}/8)."));
-                            self.schedule_quota_resume(task, wait_secs); self.bump(); return;
-                        }
-                    }
-                }
-                self.mark_needs(agent, task, &why, "Review the error above and reply to retry, switch model/provider, or drop this task.");
             }
             _ => {
                 let n = { let mut m = self.nudges.lock().unwrap(); let e = m.entry(agent).or_insert(0); *e += 1; *e };

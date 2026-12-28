@@ -283,19 +283,96 @@ impl Hive {
     }
 
     pub fn resume_task(self: &Arc<Self>, task_id: i64) -> Result<(), String> {
-        let task = self.db.get("select status, agent_id from tasks where id=?", args!(task_id)).ok_or("there's no such task")?;
-        if !matches!(s(&task["status"]).as_str(), "idle" | "queued" | "waiting_on" | "needs") {
-            return Err(format!("task is {}, not paused", s(&task["status"])));
+        self.resume_task_with_retry(task_id, false).map(|_| ())
+    }
+
+    /// Resumes or retries a paused, errored, usage-limited, idle, queued, waiting, open,
+    /// or orphaned-working task/subagent cleanly. Automatically clears stale error flags,
+    /// fails over off exhausted provider/model buckets, and repairs missing agent rows.
+    pub fn resume_task_with_retry(self: &Arc<Self>, task_id: i64, is_retry: bool) -> Result<Value, String> {
+        let task = self
+            .db
+            .get(
+                "select status, agent_id, coalesce(provider,'') as provider, coalesce(model,'') as model, coalesce(effort,'') as effort, coalesce(needs_is_error,0) as needs_is_error, coalesce(why,'') as why from tasks where id=?",
+                args!(task_id),
+            )
+            .ok_or("No such task.")?;
+        let st = s(&task["status"]);
+        let aid = task["agent_id"].as_i64().unwrap_or(0);
+        let is_err = task["needs_is_error"].as_i64().unwrap_or(0) == 1;
+        let prev_why = s(&task["why"]);
+        let agent_exists = aid > 0 && self.db.get("select 1 from agents where id=?", args!(aid)).is_some();
+
+        if st == "working" && agent_exists && self.is_agent_running(aid) && !is_err {
+            return Ok(json!({"ok": true, "status": "working", "already_running": true, "switched": false}));
         }
-        if task["agent_id"].as_i64().is_some_and(|id| id > 0) {
-            return self.message_task(task_id, 0, "Resume where you left off.", "owner");
+        if st == "dropped" && !is_retry {
+            return Err("This task was dismissed.".into());
         }
-        self.db.run("update tasks set status='open', needs_kind='', progress='Resuming…', why=null, need=null, updated=? where id=?", args!(now(), task_id));
+        if st == "done" && !is_retry && !is_err {
+            return Err("Task is already done.".into());
+        }
+
+        // If the task's current provider/model is exhausted/cooling down or last failed on quota/expiry,
+        // automatically fail over to the highest-scoring healthy available provider/model before waking.
+        let mut cur_p = s(&task["provider"]);
+        if cur_p.is_empty() { cur_p = self.engine_name().to_string(); }
+        let mut cur_m = s(&task["model"]);
+        let mut cur_e = s(&task["effort"]);
+        let mut switched = false;
+        let prev_quota_or_exp = matches!(
+            super::router::classify_provider_error(&prev_why),
+            super::router::ProviderErrorKind::Cooldown(_) | super::router::ProviderErrorKind::Expired
+        );
+        if prev_quota_or_exp || !super::router::is_model_available(self, &cur_p, &cur_m) {
+            if let Some((next_p, next_m, next_e)) = super::router::pick_best_failover_target(self, &cur_p, &cur_m, &cur_e) {
+                let mut cfg = json!({"provider": next_p.as_str(), "effort": next_e.as_str(), "resume": false});
+                if !next_m.is_empty() { cfg["model"] = json!(next_m.as_str()); }
+                if let Ok(sw) = self.update_task_config(task_id, &cfg) {
+                    cur_p = s(&sw["provider"]);
+                    cur_m = s(&sw["model"]);
+                    cur_e = s(&sw["effort"]);
+                    switched = true;
+                    if agent_exists {
+                        self.db.run("update agents set thread=NULL, updated=? where id=?", args!(now(), aid));
+                    }
+                    self.log(aid, task_id, 0, "hive", &format!("Auto-switched to {} ({cur_m} · {cur_e}) on resume after quota/provider error.", crate::setup::label(&cur_p)));
+                }
+            }
+        }
+
+        let ts = now();
+        if agent_exists {
+            self.db.run(
+                "update tasks set status='idle', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='Resuming…', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?",
+                args!(ts, task_id),
+            );
+            // Reset stale agent status when not actually running so message_task wakes it cleanly.
+            if !self.is_agent_running(aid) {
+                self.db.run("update agents set status='idle', task_id=?, updated=? where id=?", args!(task_id, ts, aid));
+            }
+            let prompt = if switched {
+                format!("Resumed on {} ({cur_m} · {cur_e}) — continue right where you left off.", crate::setup::label(&cur_p))
+            } else {
+                "Resume where you left off.".to_string()
+            };
+            self.message_task(task_id, 0, &prompt, "owner")?;
+            return Ok(json!({"ok": true, "status": "working", "provider": cur_p, "model": cur_m, "effort": cur_e, "switched": switched}));
+        }
+
+        self.db.run(
+            "update tasks set agent_id=null, status='open', needs_is_error=0, needs_kind='', resume_at=0, progress='Resuming…', why=null, need=null, completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?",
+            args!(ts, task_id),
+        );
         self.log(0, task_id, 0, "hive", "Resumed by owner.");
         self.bump();
-        let me = self.clone();
-        std::thread::spawn(move || me.start_agent(task_id));
-        Ok(())
+        if self.is_stub() {
+            self.start_agent(task_id);
+        } else {
+            let me = self.clone();
+            std::thread::spawn(move || me.start_agent(task_id));
+        }
+        Ok(json!({"ok": true, "status": "working", "provider": cur_p, "model": cur_m, "effort": cur_e, "switched": switched}))
     }
 
     pub fn drop_task(self: &Arc<Self>, task_id: i64) {
@@ -312,6 +389,118 @@ impl Hive {
         let sql = if is_ext { "select id from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and status in ('working','open') order by case status when 'working' then 0 else 1 end, id desc limit 1" } else { "select id from tasks where agent_id=? and coalesce(assignee,'agent')!='owner' and status='working' order by id desc limit 1" };
         if let Some(next_id) = self.db.get(sql, args!(agent)).and_then(|r| r["id"].as_i64()) { self.db.run("update agents set task_id=?, status='working', updated=? where id=?", args!(next_id, now(), agent)); }
         else { self.db.run("update agents set status=?, updated=? where id=?", args!(fallback_status, now(), agent)); }
+    }
+
+    pub(crate) fn assigned_target_tasks(&self, task_id: i64) -> Vec<i64> {
+        if task_id <= 0 { return Vec::new(); }
+        let Some(raw_ctx) = self
+            .db
+            .get("select coalesce(r.context,'') as ctx from tasks t left join requests r on r.id=t.request_id where t.id=?", args!(task_id))
+            .map(|r| s(&r["ctx"]))
+        else { return Vec::new(); };
+        let ctx: Value = serde_json::from_str(&raw_ctx).unwrap_or(Value::Null);
+        Self::parse_depends_on(&ctx["target_tasks"])
+    }
+
+    pub(crate) fn is_assigned_target_task(&self, subagent_task_id: i64, target_task_id: i64) -> bool {
+        if subagent_task_id <= 0 || target_task_id <= 0 { return false; }
+        let assigned = self.assigned_target_tasks(subagent_task_id);
+        if !assigned.contains(&target_task_id) { return false; }
+        let Some(parent_tid) = self.db.get(
+            "select cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as pid from tasks t left join requests r on r.id=t.request_id where t.id=?",
+            args!(subagent_task_id),
+        ).and_then(|r| r["pid"].as_i64()).filter(|&p| p > 0) else {
+            return false;
+        };
+        let parent_row = self.db.get("select coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid from tasks where id=?", args!(parent_tid));
+        let target_row = self.db.get("select coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode from tasks where id=?", args!(target_task_id));
+        match (parent_row, target_row) {
+            (Some(pr), Some(tr)) => {
+                matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker")
+                    && ((pr["aid"].as_i64().unwrap_or(0) > 0 && pr["aid"] == tr["aid"])
+                        || (pr["rid"].as_i64().unwrap_or(0) > 0 && pr["rid"] == tr["rid"]))
+            }
+            _ => false,
+        }
+    }
+
+    /// Auto-recovers provider/model errors (API 400 thread reset, intra/cross-provider quota failover,
+    /// and transient/quota backoff auto-resume for `/goal` tasks and child subagents) without owner clicks.
+    pub(super) fn try_recover_turn_error(self: &Arc<Self>, agent: i64, task: i64, is_goal: bool, why: &str) -> bool {
+        let low_err = why.to_ascii_lowercase();
+        let bad_turn_state = low_err.contains("invalid_argument")
+            || low_err.contains("code 400")
+            || low_err.contains("thought_signature")
+            || (why.contains("ActiveTurnOutputSchemaMismatch")
+                && self.db.get("select thread from agents where id=?", args!(agent)).is_some_and(|r| !s(&r["thread"]).is_empty()));
+        if bad_turn_state {
+            self.db.run("update agents set thread=NULL where id=?", args!(agent));
+            let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+            let cap = if is_goal { 6 } else { 2 };
+            if n <= cap {
+                self.log(agent, task, 0, "hive", &format!("Provider rejected turn state ({}) — auto-recovering cleanly in a fresh thread (attempt {n}/{cap}).", short(why, 120)));
+                self.spawn_turn(agent, "Your previous provider turn hit an API 400 / invalid-argument or thread-schema error (often from a large parallel tool batch or context limit). You are now in a fresh thread — inspect what you already saved in Hive (`objects`/`memory`/files) and continue right where you left off in smaller batches (≤4 tool calls per turn) without duplicating saved items.".into());
+                return true;
+            }
+        }
+        let row = self.db.get("select provider, model, effort from tasks where id=?", args!(task)).unwrap_or(json!({}));
+        let cur_p = { let p = s(&row["provider"]); if p.is_empty() { self.engine_name().to_string() } else { p } };
+        let cur_m = s(&row["model"]);
+        let cur_e = s(&row["effort"]);
+        let is_sub = self.is_subagent_task(agent, task);
+        let err_kind = super::router::record_model_failure(self, &cur_p, &cur_m, why);
+        let is_quota = matches!(err_kind, super::router::ProviderErrorKind::Cooldown(_));
+        let is_expired = matches!(err_kind, super::router::ProviderErrorKind::Expired);
+        if is_quota || is_expired {
+            let recent_sw = self.db.get("select count(*) as n from log where task_id=? and who='hive' and text like 'Auto-switched%' and at>?", args!(task, now() - 900_000))
+                .and_then(|r| r["n"].as_i64()).unwrap_or(0);
+            let failover_target = if recent_sw < 3 {
+                super::router::pick_best_failover_target(self, &cur_p, &cur_m, &cur_e).or_else(|| {
+                    let cand = ["antigravity", "claude", "codex"];
+                    super::router::pick_healthy_failover(self, &cur_p, &cand)
+                        .filter(|p| self.is_stub() || crate::setup::probe_account(&self.state, p).1)
+                        .or_else(|| self.quota_failover_provider(task).map(String::from).filter(|p| super::router::is_provider_available(self, p)))
+                        .map(|p| (p, String::new(), cur_e.clone()))
+                })
+            } else { None };
+            if let Some((next_prov, next_mdl, next_eff)) = failover_target {
+                let cur_lbl = crate::setup::label(&cur_p);
+                self.db.run("update tasks set status='queued', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, updated=? where id=? and status!='dropped'", args!(now(), task));
+                let mut cfg = json!({"provider": next_prov.as_str(), "effort": next_eff, "resume": true});
+                if !next_mdl.is_empty() { cfg["model"] = json!(next_mdl); }
+                if let Ok(sw) = self.update_task_config(task, &cfg) {
+                    let nl = crate::setup::label(&next_prov);
+                    let cause = if is_expired { "expired subscription or sign-in error" } else { "quota/rate limit" };
+                    let switched_lbl = if next_prov.eq_ignore_ascii_case(&cur_p) {
+                        format!("Auto-switched model on {nl} from {} to {} after {cause} ({why}).", if cur_m.is_empty() { "previous model" } else { cur_m.as_str() }, s(&sw["model"]))
+                    } else {
+                        format!("Auto-switched provider from {cur_lbl} to {nl} ({}) after {cause} ({why}). Re-sign in or switch back anytime in Settings → AI & Harnesses.", s(&sw["model"]))
+                    };
+                    self.db.run("update tasks set progress=?, needs_is_error=0, needs_kind='', updated=? where id=?", args!(format!("[failover] Switched to {nl} ({}) after {cause}", s(&sw["model"])), now(), task));
+                    self.log(agent, task, 0, "hive", &switched_lbl);
+                    return true;
+                }
+            }
+        }
+        let is_transient = is_quota || ["502", "503", "504", "timed out", "connection reset", "unexpected eof", "stream disconnected", "overloaded", "temporarily unavailable"].iter().any(|k| low_err.contains(k));
+        if (is_goal || is_sub) && is_transient {
+            let n = { let mut m = self.nudges.lock().unwrap(); let c = m.entry(agent).or_insert(0); *c += 1; *c };
+            let max_n = if is_goal { 8 } else { 4 };
+            if n <= max_n {
+                let wait_secs = if is_goal { Self::backoff_retry_secs(n) } else { match n { 0 | 1 => 60, 2 => 180, 3 => 600, _ => 900 } };
+                let (mins, resume_at) = (wait_secs.div_ceil(60), now() + (wait_secs as i64) * 1000);
+                if !is_quota && n >= 2 { self.db.run("update agents set thread=NULL where id=?", args!(agent)); }
+                let err_flag = i64::from(is_goal);
+                self.db.run("update tasks set status='queued', needs_is_error=?, needs_kind='', resume_at=?, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+                    args!(err_flag, resume_at, why, format!("Auto-resuming in {mins}m — switch provider/model anytime to retry immediately"), format!("[queued] Auto-retrying in {mins}m"), now(), task));
+                self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                let mode_lbl = if is_goal { "Goal mode" } else { "Subagent auto-recovery" };
+                self.log(agent, task, 0, "hive", &format!("Provider error ({why}). {mode_lbl} retrying in {mins}m (attempt {n}/{max_n})."));
+                self.schedule_quota_resume(task, wait_secs);
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn is_subagent_task(&self, agent: i64, task: i64) -> bool {

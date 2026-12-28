@@ -189,6 +189,10 @@ impl Hive {
         } else if let Some(hint) = self.recurring_workflow_preference_hint_with_req(&req_text, 0, 0, req["id"].as_i64().unwrap_or(0), &s(&ctx["folder"]), &s(&ctx["project"])) {
             t += &format!("\n{hint}\n");
         }
+        let quota_summary = super::model_routing::build_quota_and_scorecard_summary(self);
+        if !quota_summary.is_empty() {
+            t += &format!("\n{quota_summary}\n");
+        }
         let recent = self.db.all("select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6", args!(req["id"].as_i64().unwrap_or(i64::MAX)));
         if !recent.is_empty() {
             t += "\nRecent conversation (oldest to newest; use inspect/history for older):\n";
@@ -246,8 +250,19 @@ impl Hive {
     fn plan_inner(self: &Arc<Self>, req: &Value, input: &str) -> Result<String, String> {
         let id = req["id"].as_i64().unwrap_or(0);
         let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
-        let eng = self.resolve_engine(&s(&ctx["provider"]))?;
-        let selection = chat_selection_with_models(&eng, &ctx, &self.raw_provider_models(Self::engine_id(&eng)))?;
+        let mut eng = self.resolve_engine(&s(&ctx["provider"]))?;
+        let mut eff_ctx = ctx.clone();
+        if !super::router::is_provider_available(self, Self::engine_id(&eng)) {
+            if let Some((next_p, next_m, next_e)) = super::router::pick_best_failover_target(self, Self::engine_id(&eng), &s(&ctx["model"]), &s(&ctx["effort"])) {
+                if let Ok(next_eng) = self.resolve_engine(&next_p) {
+                    eng = next_eng;
+                    eff_ctx["provider"] = json!(next_p);
+                    eff_ctx["model"] = json!(next_m);
+                    eff_ctx["effort"] = json!(next_e);
+                }
+            }
+        }
+        let selection = chat_selection_with_models(&eng, &eff_ctx, &self.raw_provider_models(Self::engine_id(&eng)))?;
         let (cwd, tok) = (self.repo.as_deref().unwrap_or(&self.state), crate::api::random(24));
         let mcp_url = (!self.local.is_empty()).then(|| {
             self.mcp.lock().unwrap().insert(tok.clone(), (0, 0));

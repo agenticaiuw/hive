@@ -18,8 +18,9 @@ mod project_browser;
 pub(crate) mod session_sync;
 mod state;
 pub(crate) use devices::task_device_label;
+pub(crate) use state::provider_quotas;
 #[cfg(test)] use state::subagent_tail_activity;
-use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_owner_tasks, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, provider_quotas, subagent_history, task_subagents};
+use state::{handle_autonomy, handle_complete_task, handle_dismiss_paused_subagents, handle_owner_tasks, handle_post_tasks, handle_resume_paused_subagents, handle_start_task, handle_state, handle_state_popup, handle_task_progress, subagent_history, task_subagents};
 
 const KIT: &str = include_str!("../../../product-design/web/hive-kit.html");
 
@@ -783,7 +784,8 @@ fn handle_inner(hive: &Arc<Hive>, req: Req) -> Res {
         }
         ("POST", ["api", "tasks", _, "drop"]) => { hive.drop_task(id(2)); Res::json(&json!({"ok":true})) }
         ("POST", ["api", "tasks", _, "pause"]) => ok_or(hive.pause_task(id(2)).map(|()| json!({"ok":true})), 409),
-        ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task(id(2)).map(|()| json!({"ok":true})), 409),
+        ("POST", ["api", "tasks", _, "resume"]) => ok_or(hive.resume_task_with_retry(id(2), b["retry"] == true), 409),
+        ("POST", ["api", "tasks", _, "retry"]) => ok_or(hive.resume_task_with_retry(id(2), true), 409),
         ("POST", ["api", "tasks", _, "pin"]) => {
             let Some(pinned) = b["pinned"].as_bool() else { return Res::err(400, "Choose whether to pin this agent."); };
             let tid = id(2);

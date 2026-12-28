@@ -73,7 +73,21 @@ impl Hive {
             let out_tid = if resolved_tid > 0 { resolved_tid } else { tid };
             let out_folder = if out_tid > 0 { self.task_folder(out_tid) } else { String::new() };
             let out_uploaded = self.auto_upload_outcome_images(&s(&a["outcome"]), &out_folder);
-            let mut rec = json!({"done":a["done"],"reply":s(&a["reply"]),"outcome":out_uploaded,"why":s(&a["why"]),"need":s(&a["need"]),"options":a["options"],"fields":a["fields"],"human_required":a["human_required"]});
+            let mut rec = json!({
+                "done": a["done"],
+                "reply": s(&a["reply"]),
+                "outcome": out_uploaded,
+                "outcome_html": s(&a["outcome_html"]),
+                "outcome_diff": s(&a["outcome_diff"]),
+                "setting_controls": a["setting_controls"],
+                "influences": a["influences"],
+                "why": s(&a["why"]),
+                "need": s(&a["need"]),
+                "options": a["options"],
+                "fields": a["fields"],
+                "human_required": a["human_required"],
+                "_from_mcp_end_turn": true
+            });
             if resolved_tid > 0 { rec["task"] = json!(resolved_tid); }
             if already_paused > 0 { rec["already_paused_checklist"] = json!(already_paused); }
             self.last.lock().unwrap().insert(agent, rec.to_string());
@@ -670,10 +684,26 @@ impl Hive {
                         super::scheduler::MAX_SESSION_SUBAGENTS
                     ));
                 }
+                let target_tasks = Self::parse_depends_on(&a["target_tasks"]);
+                if !target_tasks.is_empty() {
+                    let caller_req = self.db.get("select coalesce(request_id,0) as rid from tasks where id=?", args!(task)).and_then(|r| r["rid"].as_i64()).unwrap_or(0);
+                    for &ttid in &target_tasks {
+                        let Some(tr) = self.db.get("select id, coalesce(agent_id,0) as aid, coalesce(request_id,0) as rid, coalesce(mode,'worker') as mode, status from tasks where id=?", args!(ttid)) else {
+                            return Err(format!("target_tasks contains unknown task #{ttid}."));
+                        };
+                        let same_session = (agent > 0 && tr["aid"].as_i64().unwrap_or(0) == agent)
+                            || (caller_req > 0 && tr["rid"].as_i64().unwrap_or(0) == caller_req);
+                        let valid_mode = matches!(s(&tr["mode"]).as_str(), "checklist" | "direct" | "worker");
+                        if !same_session || !valid_mode || s(&tr["status"]) == "dropped" {
+                            return Err(format!("target_tasks #{ttid} must be an active checklist task belonging to this session."));
+                        }
+                    }
+                }
                 let queue_for_balance = active_kids >= super::scheduler::MAX_CONCURRENT_SUBAGENTS && a["depends_on"].is_null();
                 let mut req = json!({"title": hive_protocol::short(title.trim(), 72), "prompt": prompt.trim(), "parent_task": task, "estimated_mins": a["estimated_mins"], "concurrency_queued": queue_for_balance});
                 for k in ["provider", "model", "effort"] { req[k] = json!(s(&a[k]).trim()); }
                 if !a["depends_on"].is_null() { req["depends_on"] = a["depends_on"].clone(); }
+                if !target_tasks.is_empty() { req["target_tasks"] = json!(target_tasks); }
                 let started = self.start_direct_session(&req)?;
                 let st_str = s(&started["status"]);
                 let (new_active, new_queued) = if st_str == "queued" || st_str == "waiting_on" {
@@ -686,7 +716,7 @@ impl Hive {
                 } else {
                     format!("Subagent launched under this session ({new_active}/{} active slots) and visible live in the Subagents rail. Its outcome will be delivered back here automatically when finished.", super::scheduler::MAX_CONCURRENT_SUBAGENTS)
                 };
-                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note}).to_string()));
+                return Ok(json!(json!({"ok": true, "task_id": started["id"], "title": started["title"], "status": started["status"], "provider": started["provider"], "model": started["model"], "effort": started["effort"], "target_tasks": target_tasks, "active_subagents": new_active, "queued_subagents": new_queued, "max_concurrent": super::scheduler::MAX_CONCURRENT_SUBAGENTS, "note": note}).to_string()));
             }
             "launch_agent" => return self.launch_agent_tool(a, task).map(|m| json!(m)),
             "schedule_task" => return self.schedule_task_tool(a, task).map(|m| json!(m)),
@@ -1045,13 +1075,20 @@ impl Hive {
                         return Err(format!("No such task #{tid}."));
                     };
                     let allow_root = tid == task && matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker");
-                    if row["agent_id"].as_i64().unwrap_or(0) != agent || (s(&row["mode"]) != "checklist" && !allow_root) {
+                    let is_assigned_target = matches!(s(&row["mode"]).as_str(), "checklist" | "direct" | "worker") && self.is_assigned_target_task(task, tid);
+                    let row_aid = row["agent_id"].as_i64().unwrap_or(0);
+                    if !is_assigned_target && (row_aid != agent || (s(&row["mode"]) != "checklist" && !allow_root)) {
                         return Err(format!("Task #{tid} is not a checklist item of this session; use `end_turn` to close the session itself."));
                     }
+                    let owner_agent = if is_assigned_target && row_aid > 0 { row_aid } else { agent };
                     if item["done"] == true {
-                        closed.push(self.close_checklist_task_done(agent, tid, &row, &item, ts)?);
+                        let res = self.close_checklist_task_done(owner_agent, tid, &row, &item, ts)?;
+                        if is_assigned_target {
+                            self.log(agent, task, 0, "hive", &format!("Saved verified deliverable directly to assigned target task #{tid}."));
+                        }
+                        closed.push(res);
                     } else {
-                        closed.push(self.pause_checklist_task(agent, tid, &row, &item, ts)?);
+                        closed.push(self.pause_checklist_task(owner_agent, tid, &row, &item, ts)?);
                     }
                 }
                 self.bump();

@@ -335,8 +335,8 @@ impl Hive {
             self.bump();
             return Ok(());
         }
-        if !is_done_item && matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on") {
-            let sql = if was_needs { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', needs_kind='', why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
+        if !is_done_item && matches!(s(&task["status"]).as_str(), "idle" | "needs" | "done" | "dropped" | "queued" | "waiting_on" | "error" | "failed") {
+            let sql = if was_needs { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, view_rev=coalesce(view_rev,0)+1, updated=? where id=?" } else { "update tasks set status='working', needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, progress='', completed_at=case when status='done' then 0 else completed_at end, updated=? where id=?" };
             self.db.run(sql, args!(ts, task_id));
         }
         if from == "owner" {
@@ -422,8 +422,8 @@ impl Hive {
             let st = s(&t["status"]);
             let cfg_changed = prov_changed || requested != s(&t["model"]) || effort != s(&t["effort"]);
             let want_resume = b["resume"].as_bool().unwrap_or(cfg_changed);
-            let mode = if want_resume && !is_external && (matches!(st.as_str(), "needs" | "queued" | "idle") || (st == "working" && cfg_changed)) {
-                self.db.run("update tasks set why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
+            let mode = if want_resume && !is_external && (matches!(st.as_str(), "needs" | "queued" | "idle" | "error" | "failed") || (st == "working" && cfg_changed)) {
+                self.db.run("update tasks set needs_is_error=0, needs_kind='', resume_at=0, why=NULL, need=NULL, progress='', status=?, updated=? where id=?", args!(if aid > 0 { "working" } else { "open" }, now(), tid));
                 if aid > 0 { self.db.run("update agents set status='working', updated=? where id=?", args!(now(), aid)); 1u8 } else { 2u8 }
             } else { 0u8 };
             (aid, canon_prov, stored_m, effort, mode)
