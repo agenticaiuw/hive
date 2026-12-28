@@ -17,8 +17,8 @@ permissions:
   contents: write
   actions: read
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) && format('manual-{0}', github.ref_name) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
 # Forking copies this workflow: a fork's main is still a fork, so each job checks it is the upstream repo first.
 jobs:
   gate:
@@ -26,7 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.chk.outputs.run }}
+      sha: ${{ steps.chk.outputs.sha }}
     steps:
+      - if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+        uses: actions/checkout@v7
+        with:
+          ref: "${{ github.event.workflow_run.head_sha || github.sha }}"
+          fetch-depth: 0
       - id: chk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -36,29 +42,41 @@ jobs:
           WF_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           run=true
+          sha="${WF_SHA:-$GITHUB_SHA}"
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
             if [ "$WF_CONCLUSION" != "success" ] || [ "$WF_EVENT" = "pull_request" ]; then
               echo "Skipping release for workflow_run (event=$WF_EVENT, conclusion=$WF_CONCLUSION)."; run=false
-            elif [ "$WF_SHA" != "$GITHUB_SHA" ]; then
-              ok=$(gh run list -w check.yml -b main -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+            else
+              ok=$(gh run list -w check.yml -b main -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$sha\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
               if [ "$ok" != "success" ]; then
-                echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
+                echo "::warning::Skipping release for $sha until check.yml is green."; run=false
               fi
             fi
           else
             branch=$([ "${{ github.ref_type }}" = "branch" ] && echo "${GITHUB_REF_NAME}" || echo "main")
-            ok=$(gh run list -w check.yml -b "$branch" -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$GITHUB_SHA\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
+            ok=$(gh run list -w check.yml -b "$branch" -L 20 --json conclusion,headSha -q "[.[] | select(.headSha == \"$sha\" and .conclusion == \"success\")][0].conclusion" 2>/dev/null || true)
             if [ "$ok" != "success" ]; then
-              echo "::warning::Skipping release for $GITHUB_SHA until check.yml is green."; run=false
+              echo "::warning::Skipping release for $sha until check.yml is green."; run=false
             fi
           fi
           if ( [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_run" ] ) && [ "$run" = "true" ]; then
             cur=$(gh release download latest -p version -O - 2>/dev/null | tr -d '\r\n' || true)
-            if [ "$cur" = "${GITHUB_SHA::12}" ]; then
-              echo "Skipping duplicate release: latest is already ${GITHUB_SHA::12}."; run=false
+            if [ "$cur" = "${sha::12}" ]; then
+              echo "Skipping duplicate release: latest is already ${sha::12}."; run=false
+            elif [ -n "$cur" ] && prev_full=$(git rev-parse --verify "${cur}^{commit}" 2>/dev/null); then
+              if git merge-base --is-ancestor HEAD "$prev_full" 2>/dev/null; then
+                echo "Skipping release: latest ($cur) already includes ${sha::12}."; run=false
+              elif git merge-base --is-ancestor "$prev_full" HEAD 2>/dev/null; then
+                files=$(git diff --name-only "$prev_full" HEAD 2>/dev/null || true)
+                release_files=$(printf '%s\n' "$files" | grep -vE '(^product-design/verify/|(^|/)SPECS\.md$|\.(test)\.(cjs|mjs|js|sh)$)' | grep -E '^(Cargo\.(toml|lock)|cloud/|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs)|automation/browser/|product-design/)' || true)
+                if [ -z "$release_files" ]; then
+                  echo "No desktop/server/browser release files changed between $cur and ${sha::12}; skipping release build."
+                  run=false
+                fi
+              fi
             fi
           fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          printf 'run=%s\nsha=%s\n' "$run" "$sha" >> "$GITHUB_OUTPUT"
   mac:
     needs: [gate]
     if: github.repository == 'agenticaiuw/hive' && needs.gate.outputs.run == 'true'
@@ -72,7 +90,7 @@ jobs:
     # downloads, notarized or not, since only an app can carry its ticket. Servers update from the bare hive-server-macos.
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 } # the devices' version is the last commit to their code
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 } # the devices' version is the last commit to their code
       - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
       - uses: actions/cache@v4
         with:
@@ -83,6 +101,13 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-release-mac-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-release-mac-
+      - name: Verify macOS workspace, standalone iOS launcher & Swift targets
+        run: |
+          cargo clippy --workspace --all-targets -- -D dead_code
+          cargo test --workspace
+          cargo test --manifest-path automation/phone/ios/Cargo.toml
+          bash automation/desktop/chat.test.sh
+          swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
       - run: |
           cargo build --release -p hive -p hive-server --target aarch64-apple-darwin
           cargo build --release -p hive -p hive-server --target x86_64-apple-darwin
@@ -167,7 +192,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 } # the devices' version is the last commit to their code
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 } # the devices' version is the last commit to their code
       - uses: actions/setup-dotnet@v6
         with: { dotnet-version: '10.0.x' }
       - uses: actions/cache@v4
@@ -223,7 +248,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with: { fetch-depth: 0 } # the devices' version is the last commit to their code
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 } # the devices' version is the last commit to their code
       - uses: actions/cache@v4
         with:
           path: |
@@ -238,15 +263,18 @@ jobs:
         with: { name: "linux-${{ matrix.os }}", path: out }
   publish:
     if: github.repository == 'agenticaiuw/hive' && (github.event_name == 'schedule' || github.event_name == 'workflow_run' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish != false))
-    needs: [mac, windows, linux]
+    needs: [gate, mac, windows, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with: { ref: "${{ needs.gate.outputs.sha }}", fetch-depth: 0 }
       - uses: actions/download-artifact@v8
         with: { path: out, merge-multiple: true }
       - env:
           GH_TOKEN: ${{ github.token }}
+          REL_SHA: ${{ needs.gate.outputs.sha }}
         run: |
+          SHA="${REL_SHA:-$GITHUB_SHA}"
           TAG=$([ "${{ inputs.canary }}" = "true" ] && echo "canary" || echo "latest")
           PRE=$([ "$TAG" = "canary" ] && echo "--prerelease" || echo "")
           prev=$(gh release download "$TAG" -p version -O - 2>/dev/null | tr -d '\r\n' || true)
@@ -255,5 +283,5 @@ jobs:
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" $PRE --title "Hive ($TAG)" --notes "Automated release."
           (cd cloud/vm/terraform && zip -qr ../../../out/hive-oracle-stack.zip main.tf schema.yaml)
           gh release upload "$TAG" out/* --clobber
-          echo "${GITHUB_SHA::12}" > version && gh release upload "$TAG" version --clobber
-          gh release edit "$TAG" $PRE --title "Hive ($TAG), built $(date -u '+%b %-d %H:%M UTC') from ${GITHUB_SHA::7}" --notes "$(printf 'Built from %s at %s.\n\n### Changes\n%s' "${GITHUB_REF_NAME}" "${GITHUB_SHA::12}" "$log")"
+          echo "${SHA::12}" > version && gh release upload "$TAG" version --clobber
+          gh release edit "$TAG" $PRE --title "Hive ($TAG), built $(date -u '+%b %-d %H:%M UTC') from ${SHA::7}" --notes "$(printf 'Built from %s at %s.\n\n### Changes\n%s' "${GITHUB_REF_NAME}" "${SHA::12}" "$log")"

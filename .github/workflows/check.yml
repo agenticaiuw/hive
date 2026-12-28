@@ -19,15 +19,20 @@ jobs:
           rust=false; mac=false; windows=false
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! files=$(git diff --name-only "$base" HEAD 2>/dev/null); then rust=true; mac=true; windows=true
           elif [ -n "$files" ]; then
-            printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs)|\.github/workflows/check\.yml)' && rust=true || true
+            printf '%s\n' "$files" | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|scripts/verify-ci\.sh|\.github/workflows/check\.yml)' && rust=true || true
             printf '%s\n' "$files" | grep -vE '^automation/desktop/windows/' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|automation/phone/(Cargo\.toml|lib\.rs|provision\.rs|ios/Cargo\.toml|ios/launcher\.rs)|\.github/workflows/check\.yml)' && mac=true || true
-            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
+            printf '%s\n' "$files" | grep -vE '^(automation/desktop/(mac/|mac.*\.rs$|chat\.test\.sh$|chat_static\.test\.sh$|mac_fast_update\.test\.sh$)|cloud/server/ServerApp\.swift)' | grep -qE '^(Cargo\.(toml|lock)|cloud/|product-design/tokens\.json|automation/desktop/|\.github/workflows/check\.yml)' && windows=true || true
           fi
           printf 'base=%s\nrust=%s\nmac=%s\nwindows=%s\n' "$base" "$rust" "$mac" "$windows" >> "$GITHUB_OUTPUT"
       - run: |
           node -e 'const html = require("fs").readFileSync("product-design/web/index.html", "utf8"), m = html.match(/<script>([\s\S]*?)<\/script>/); if (!m) throw new Error("missing inline script"); new Function(m[1]);'
-          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs
+          node --test .github/privacy.test.mjs automation/browser/browser.test.cjs automation/browser/chat.test.cjs product-design/verify/headless-browser.test.mjs product-design/web/*.test.mjs
           node .hive/verify-rules.mjs --ci --base "${{ steps.s.outputs.base }}"
+          bash automation/desktop/chat_static.test.sh
+          bash -n automation/desktop/package.sh
+          bash automation/desktop/mac_fast_update.test.sh
+          bash scripts/verify-ci.test.sh
+          node -e 'const raw = require("fs").readFileSync("cloud/prompts/worker.md", "utf8"), n = Buffer.byteLength(raw.replace(/\r?\n/g, "\r\n"), "utf8"); if (n >= 4500) { console.error(`FAIL: cloud/prompts/worker.md CRLF length ${n} >= 4500`); process.exit(1); }'
   linux:
     needs: [check]
     if: needs.check.outputs.rust == 'true'
@@ -44,10 +49,16 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-linux-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-linux-
-      - run: cargo clippy -p hive-protocol -p hive-server -p hive-phone --all-targets -- -D dead_code && cargo test -p hive-protocol -p hive-server -p hive-phone
+      - run: |
+          cargo clippy -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher --all-targets -- -D dead_code
+          cargo test -p hive-protocol -p hive-server -p hive-phone -p hive-phone-launcher
+          cargo test --manifest-path automation/phone/ios/Cargo.toml
+          cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --lib -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"'
+          cargo rustc --profile=check --manifest-path automation/phone/ios/Cargo.toml --tests -- -A explicit_builtin_cfgs_in_flags --cfg 'target_vendor="apple"' --cfg 'target_os="macos"'
+  # On main pushes in agenticaiuw/hive, release.yml (or phone.yml for iOS-only changes) runs Mac verification and signed packaging in a single macos-15 pass instead of a serial double-Mac waterfall.
   mac:
     needs: [check]
-    if: needs.check.outputs.mac == 'true'
+    if: needs.check.outputs.mac == 'true' && !(github.event_name == 'push' && github.repository == 'agenticaiuw/hive' && github.ref == 'refs/heads/main')
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -61,7 +72,7 @@ jobs:
             target
           key: ${{ runner.os }}-${{ runner.arch }}-check-mac-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-check-mac-
-      - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D dead_code && cargo test --workspace && cargo test --manifest-path automation/phone/ios/Cargo.toml
       - run: bash automation/desktop/chat.test.sh && swiftc -parse-as-library -target $(uname -m)-apple-macos13 -typecheck cloud/server/ServerApp.swift
       - run: cargo build -p hive -p hive-server && automation/desktop/package.sh mac target/Hive-ci.app target/debug/hive target/debug/hive-server && test -x target/Hive-ci.app/Contents/MacOS/HiveIDE && test -x target/Hive-ci.app/Contents/MacOS/hive && rm -rf target/Hive-ci.app
   windows:

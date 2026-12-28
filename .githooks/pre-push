@@ -1,8 +1,46 @@
 #!/usr/bin/env sh
-# Mechanical pre-push CI gate (R588 / #4226): blocks pushing broken commits to origin/main.
+# Mechanical pre-push CI gate: blocks pushing broken commits (including standalone automation/phone/ios/Cargo.toml & Apple-cfg drift) to origin/main.
 set -eu
 if [ "${HIVE_SKIP_PRE_PUSH:-0}" = "1" ]; then
   exit 0
 fi
+
 ROOT="$(git rev-parse --show-toplevel)"
-exec bash "$ROOT/scripts/verify-ci.sh" origin/main
+ZERO="0000000000000000000000000000000000000000"
+BASE="origin/main"
+PUSH_SHA="HEAD"
+HAS_PUSH=0
+
+if [ ! -t 0 ]; then
+  while IFS=' ' read -r _local_ref local_sha _remote_ref remote_sha; do
+    [ -n "${local_sha:-}" ] || continue
+    if [ "$local_sha" = "$ZERO" ]; then
+      continue
+    fi
+    HAS_PUSH=1
+    PUSH_SHA="$local_sha"
+    if [ -n "${remote_sha:-}" ] && [ "$remote_sha" != "$ZERO" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+      BASE="$remote_sha"
+    fi
+  done
+  if [ "$HAS_PUSH" = "0" ]; then
+    exit 0
+  fi
+fi
+
+BASE_SHA="$(git rev-parse --verify "${BASE}^{commit}" 2>/dev/null || printf '%s' "$BASE")"
+
+# When the working tree has unstaged edits (e.g. concurrent sibling WIP or forgotten unstaged fixes),
+# verify the exact pushed commit snapshot so unstaged files can neither mask broken commits nor block clean ones.
+if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/hive-prepush.XXXXXX")"
+  trap 'rm -rf "$STAGE"' EXIT INT TERM
+  git clone --quiet --shared --no-checkout "$ROOT" "$STAGE"
+  git -C "$STAGE" checkout --quiet "$PUSH_SHA"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+  (cd "$STAGE" && bash "$STAGE/scripts/verify-ci.sh" "$BASE_SHA")
+  exit 0
+fi
+
+# Runs full workspace + standalone automation/phone/ios/Cargo.toml + Apple target_vendor="apple" compile guard.
+exec bash "$ROOT/scripts/verify-ci.sh" "$BASE_SHA"
