@@ -1470,3 +1470,26 @@ export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn,
   });
   return { open, reset, zoomTo };
 }
+const AGENT_BRANCH_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
+const agentKindLabel = k => ({ fact: 'Fact', artifact: 'Artifact', question: 'Question', lock_release: 'Lock release', dependency: 'Dependency', handoff: 'Handoff' }[String(k || '').trim().toLowerCase()] || (String(k || '').trim() ? String(k).trim().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : 'Handoff'));
+export function parseAgentMessage(row, { text, resolveTask } = {}) {
+  const who = String(row?.who || '').trim(), whoLow = who.toLowerCase();
+  if (!whoLow || whoLow.startsWith('owner') || ['influence', 'image', 'session input', 'thinking', 'tool', 'tool-item', 'command', 'files', 'subagent', 'progress', 'gate'].includes(whoLow)) return null;
+  const raw = String(text ?? row?.text ?? '').trim();
+  if (!raw) return null;
+  const titleOf = id => { const t = id > 0 && resolveTask ? resolveTask(id) : null; return String(t?.session_title || t?.title || '').trim(); };
+  let m = raw.match(/^\[handoff:([a-z0-9_-]+)\s+from\s+(?:worker|agent)\s+#(\d+)\]:\s*([\s\S]*)$/i) || raw.match(/^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:worker\s+)?#(\d+):\s*([\s\S]*)$/i);
+  if (m) { const id = Number(m[2]) || 0; return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Agent'), kindLabel: agentKindLabel(m[1]), body: m[3].trim() || raw }; }
+  if ((m = raw.match(/^Message from handoff:\s*([\s\S]*)$/i))) return { sourceTaskId: 0, senderLabel: 'Agent', kindLabel: 'Handoff', body: m[1].trim() || raw };
+  if (whoLow === 'hive-dependency') { const id = Number(raw.match(/\bDependency\s+#(\d+)/i)?.[1] || 0); return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Hive dependency'), kindLabel: 'Dependency', body: raw }; }
+  if (whoLow === 'handoff' || whoLow.startsWith('worker #')) { const id = Number(who.match(/^worker\s+#(\d+)/i)?.[1] || (whoLow === 'handoff' ? raw.match(/\bSubagent\s+#(\d+)/i)?.[1] : 0) || 0); return { sourceTaskId: id, senderLabel: titleOf(id) || (id > 0 ? `Worker #${id}` : 'Agent'), kindLabel: 'Handoff', body: raw }; }
+  return null;
+}
+export function renderAgentMessageHtml(msg, { time = '', renderBody, esc = s => String(s ?? ''), openFn = 'openChat' } = {}) {
+  if (!msg) return '';
+  const tid = Number(msg.sourceTaskId) > 0 ? Number(msg.sourceTaskId) : 0, fn = /^[a-zA-Z_$][\w$]*$/.test(openFn) ? openFn : 'openChat';
+  const sender = tid > 0 ? `<button type="button" class="v5-amsg-sender" onclick="${fn}(${tid})" title="Open ${esc(msg.senderLabel)}">${esc(msg.senderLabel)}</button>` : `<span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
+  const kind = msg.kindLabel ? `<span class="v5-amsg-kind">${esc(msg.kindLabel)}</span>` : '', ts = time ? `<time class="v5-amsg-time">${esc(time)}</time>` : '';
+  const body = renderBody ? renderBody(msg.body) : `<div class="md-rich"><p>${esc(msg.body)}</p></div>`;
+  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd"><span class="v5-amsg-ic">${AGENT_BRANCH_SVG}</span><span class="v5-amsg-lbl">Message from agent</span>${sender}${kind}${ts}</header><div class="v5-amsg-body">${body}</div></article>`;
+}

@@ -896,6 +896,62 @@ struct OwnerInlineMessageView: NSViewRepresentable {
     }
 }
 
+struct AgentMessage: Equatable {
+    let sourceTaskId: Int, senderLabel: String, kindLabel: String, body: String
+    private static func kindName(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "fact": return "Fact"
+        case "artifact": return "Artifact"
+        case "question": return "Question"
+        case "lock_release": return "Lock release"
+        case "dependency": return "Dependency"
+        case "handoff", "": return "Handoff"
+        case let k: let s = k.replacingOccurrences(of: "_", with: " "); return s.prefix(1).uppercased() + s.dropFirst()
+        }
+    }
+    private static func cap(_ pat: String, in text: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]), let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (1..<m.numberOfRanges).map { Range(m.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
+    }
+    static func parse(_ e: ChatEntry, titleForTask: (Int) -> String = { _ in "" }) -> AgentMessage? {
+        let who = e.who.trimmingCharacters(in: .whitespacesAndNewlines), whoLow = who.lowercased(), raw = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty || whoLow.isEmpty || whoLow.hasPrefix("owner") || ["influence", "image", "session input", "thinking", "tool", "tool-item", "command", "files", "subagent", "progress", "gate"].contains(whoLow) { return nil }
+        let label: (Int, String) -> String = { id, fb in let t = id > 0 ? titleForTask(id).trimmingCharacters(in: .whitespacesAndNewlines) : ""; return !t.isEmpty ? t : (id > 0 ? "Worker #\(id)" : fb) }
+        if let g = cap(#"^\[handoff:([a-z0-9_-]+)\s+from\s+(?:worker|agent)\s+#(\d+)\]:\s*([\s\S]*)$"#, in: raw) ?? cap(#"^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:worker\s+)?#(\d+):\s*([\s\S]*)$"#, in: raw) {
+            let id = Int(g[1]) ?? 0, b = g[2].trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Agent"), kindLabel: kindName(g[0]), body: b.isEmpty ? raw : b)
+        }
+        if let g = cap(#"^Message from handoff:\s*([\s\S]*)$"#, in: raw) { let b = g[0].trimmingCharacters(in: .whitespacesAndNewlines); return AgentMessage(sourceTaskId: 0, senderLabel: "Agent", kindLabel: "Handoff", body: b.isEmpty ? raw : b) }
+        if whoLow == "hive-dependency" { let id = cap(#"\bDependency\s+#(\d+)"#, in: raw).flatMap { Int($0[0]) } ?? 0; return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Hive dependency"), kindLabel: "Dependency", body: raw) }
+        if whoLow == "handoff" || whoLow.hasPrefix("worker #") {
+            let id = cap(#"^worker\s+#(\d+)"#, in: who).flatMap { Int($0[0]) } ?? (whoLow == "handoff" ? cap(#"\bSubagent\s+#(\d+)"#, in: raw).flatMap { Int($0[0]) } ?? 0 : 0)
+            return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Agent"), kindLabel: "Handoff", body: raw)
+        }
+        return nil
+    }
+}
+struct AgentMessageCard: View {
+    let msg: AgentMessage, at: Int64
+    var baseDir: String? = nil, projectSlug: String? = nil
+    let openTask: (Int) -> Void, quoteText: (String) -> Void
+    var body: some View {
+        let ts = Prose.formatTimestamp(at)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch").font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.honey)
+                Text("Message from agent").font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                if msg.sourceTaskId > 0 { Button { openTask(msg.sourceTaskId) } label: { Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }.buttonStyle(HandPlain()).handCursor().help("Open \(msg.senderLabel)") }
+                else { Text(msg.senderLabel).font(inter(12, .medium)).foregroundStyle(Ink.honey).lineLimit(1).truncationMode(.tail) }
+                if !msg.kindLabel.isEmpty { Text(msg.kindLabel).font(inter(12)).foregroundStyle(Ink.faint).lineLimit(1) }
+                Spacer(minLength: 8)
+                if !ts.isEmpty { Text(ts).font(inter(11.5).monospacedDigit()).foregroundStyle(Ink.faint).lineLimit(1) }
+            }.padding(.horizontal, 14).padding(.vertical, 9).background(Ink.honeyBg.opacity(0.45))
+            Rectangle().fill(Ink.honey.opacity(0.16)).frame(height: 1)
+            RichOutcomeView(markdown: msg.body, baseDir: baseDir, projectSlug: projectSlug, onQuote: quoteText, onOpenLink: { IdeStore.shared.openHiveTarget($0, projectSlug: projectSlug, baseDir: baseDir) }).padding(.horizontal, 14).padding(.vertical, 12).frame(maxWidth: .infinity, alignment: .leading)
+        }.background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).clipShape(RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.honey.opacity(0.28), lineWidth: 1)).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct MessageView: View, Equatable {
     let e: ChatEntry
     var source = "Orchestrator"   // the task's real source, so an outside harness's lines are never labelled Orchestrator
@@ -933,6 +989,8 @@ struct MessageView: View, Equatable {
                     }.padding(.trailing, 6)
                 }
             }.frame(maxWidth: .infinity, alignment: .trailing)
+        } else if let agentMsg = AgentMessage.parse(e, titleForTask: { tid in IdeStore.shared.allTasks.first(where: { $0.id == tid })?.displayTitle ?? "" }) {
+            AgentMessageCard(msg: agentMsg, at: e.at, baseDir: baseDir, projectSlug: projectSlug, openTask: openTask, quoteText: quoteText)
         } else {
             VStack(alignment: .leading, spacing: 7) {
                 if e.task > 0 || ["done", "needs you", "hive", "orchestrator"].contains(e.who) {

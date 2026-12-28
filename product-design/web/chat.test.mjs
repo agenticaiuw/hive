@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
-import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
+import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, parseAgentMessage, renderAgentMessageHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
 import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
@@ -953,5 +953,42 @@ test('#4019 Approval cards omit inline Edit, Expand preview, consequence subtitl
     assert.ok(!html.includes(banned), `approval HTML must not contain ${banned}`);
   }
   assert.ok(html.includes('body&gt;div:only-child') && html.includes('border:0!important'));
+});
+
+test('#4051 parseAgentMessage and renderAgentMessageHtml distinguish agent-to-agent messages safely', () => {
+  const resolveTask = id => (id === 4040 ? { id: 4040, session_title: 'Worker Session A', title: 'Fallback' } : null);
+  const f = parseAgentMessage({ who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report\n\n1. Ghost status' }, { resolveTask });
+  assert.deepEqual(f, { sourceTaskId: 4040, senderLabel: 'Worker Session A', kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
+  const a = parseAgentMessage({ who: 'agent', text: '[handoff:artifact from worker #123]: Saved /tmp/report.md' });
+  assert.deepEqual(a, { sourceTaskId: 123, senderLabel: 'Worker #123', kindLabel: 'Artifact', body: 'Saved /tmp/report.md' });
+  const lr = parseAgentMessage({ who: 'worker #123', text: '[handoff:lock_release from worker #123]: Released build lock' });
+  assert.equal(lr.kindLabel, 'Lock release');
+  const q = parseAgentMessage({ who: 'agent', text: 'Handoff [question] from #77: Ready to merge?' });
+  assert.deepEqual(q, { sourceTaskId: 77, senderLabel: 'Worker #77', kindLabel: 'Question', body: 'Ready to merge?' });
+  const mh = parseAgentMessage({ who: 'agent', text: 'Message from handoff: Picked up task' });
+  assert.deepEqual(mh, { sourceTaskId: 0, senderLabel: 'Agent', kindLabel: 'Handoff', body: 'Picked up task' });
+  const hf = parseAgentMessage({ who: 'handoff', text: 'Subagent #88 (Audit) finished: All checks green' });
+  assert.deepEqual(hf, { sourceTaskId: 88, senderLabel: 'Worker #88', kindLabel: 'Handoff', body: 'Subagent #88 (Audit) finished: All checks green' });
+  const dep = parseAgentMessage({ who: 'hive-dependency', text: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
+  assert.deepEqual(dep, { sourceTaskId: 0, senderLabel: 'Hive dependency', kindLabel: 'Dependency', body: 'Prerequisites completed — task #4051 is now unblocked and ready.' });
+  const dep2 = parseAgentMessage({ who: 'hive-dependency', text: 'Dependency #3999 (API) completed! Unblocked.' });
+  assert.equal(dep2.sourceTaskId, 3999);
+  assert.equal(dep2.senderLabel, 'Worker #3999');
+  assert.equal(parseAgentMessage({ who: 'agent', text: 'Regular assistant reply.' }), null);
+  assert.equal(parseAgentMessage({ who: 'owner', text: '[handoff:fact from worker #4040]: Ignored' }), null);
+
+  const folded = foldLogBlocks([
+    { id: 1, who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report' },
+    { id: 2, who: 'handoff', text: 'Subagent #88 finished' },
+    { id: 3, who: 'hive-dependency', text: 'Prerequisites completed — ready.' },
+  ], { hidden: new Set(), steps: new Set() });
+  assert.equal(folded.length, 3, 'agent-to-agent messages must never be collapsed/hidden by foldLogBlocks');
+
+  const card = renderAgentMessageHtml(f, { time: '02:51', renderBody: b => renderRichOutcomeHtml(b, esc), esc });
+  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('onclick="openChat(4040)"') && card.includes('>Worker Session A</button>') && card.includes('>Fact</span>') && card.includes('<time class="v5-amsg-time">02:51</time>') && !card.includes('[handoff:fact') && !card.includes('·'));
+  const depCard = renderAgentMessageHtml(dep, { time: '02:54', esc });
+  assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick='));
+  const xss = renderAgentMessageHtml({ sourceTaskId: 4040, senderLabel: '<img src=x onerror=alert(1)>', kindLabel: '<b>Fact</b>', body: '<script>alert(1)</script>' }, { openFn: 'x);alert(1)//', esc });
+  assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openChat(4040)"'));
 });
 
