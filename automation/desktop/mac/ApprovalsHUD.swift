@@ -226,6 +226,10 @@ struct ApprovalStack: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { ApprovalHUD.shared.position(size: $0) }
     }
 }
+final class ApprovalHUDPanel: QuickBarPanel, VoiceOverlayExemptPanel {}
+final class UpdateIndicatorPanel: NSPanel, VoiceOverlayExemptPanel {}
+final class MacControlPanel: NSPanel, VoiceOverlayExemptPanel {}
+
 // Top-right by default without taking focus, with optional centered Full review sheet inside this single canonical surface.
 @MainActor
 final class ApprovalHUD: ObservableObject {
@@ -245,7 +249,7 @@ final class ApprovalHUD: ObservableObject {
         guard !pending.isEmpty else { expandedReview = false; activeId = ""; panel?.orderOut(nil); return }
         if !activeId.isEmpty && !pending.contains(where: { $0.id == activeId }) { expandedReview = false }
         if let host { host.rootView = ApprovalStack(items: pending) } else {
-            let p = QuickBarPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let p = ApprovalHUDPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = true; p.hidesOnDeactivate = false
             let h = FirstClickHostingView(rootView: ApprovalStack(items: pending)); p.contentView = h; panel = p; host = h
@@ -375,7 +379,7 @@ final class MacControlIndicator {
     private func render(active: Bool, statusText: String) {
         let width: CGFloat = active ? 460 : 360
         let height: CGFloat = active ? 82 : 54
-        let window = panel ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+        let window = panel ?? MacControlPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                                       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel = window
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
@@ -575,7 +579,7 @@ final class AppUpdateIndicator {
         let stateKey = "\(version)|\(newerAvailable)|\(installing)|\(stagedPending)"
         guard shownStateKey != stateKey || panel?.isVisible != true else { return }
         shownStateKey = stateKey
-        let window = panel ?? NSPanel(
+        let window = panel ?? UpdateIndicatorPanel(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 56),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
         )

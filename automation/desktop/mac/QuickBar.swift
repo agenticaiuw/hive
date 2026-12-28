@@ -226,7 +226,10 @@ final class QuickBar: ObservableObject {
                     box.value = QuickBar.shared.handleEscapeOnly(local: false, timestamp: ts)
                     sem.signal()
                 }
-                _ = sem.wait(timeout: .now() + 0.04)
+                if sem.wait(timeout: .now() + 0.08) == .timedOut, VoiceEngine.isImmediateEscapeCancelActive {
+                    VoiceEngine.abortInFlightFromEventTap()
+                    return true
+                }
                 return box.value
             }
         )
@@ -246,7 +249,7 @@ final class QuickBar: ObservableObject {
         return (nextFn, chord)
     }
 
-    private func handleEscapeOnly(local: Bool, timestamp: TimeInterval?) -> Bool {
+    func handleEscapeOnly(local: Bool, timestamp: TimeInterval?) -> Bool {
         // Priority: always dismiss topmost floating overlay/popover/modal/QuickBar BEFORE cancelling active voice underneath.
         if OverlayEscapeStack.shared.dismissTopmostOverlay(
             quickBarVisible: panel?.isVisible == true, quickBarWindow: panel,
@@ -287,11 +290,7 @@ final class QuickBar: ObservableObject {
         p.level = .floating; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isFloatingPanel = true; p.hidesOnDeactivate = false; p.isOpaque = false
         p.backgroundColor = .clear; p.hasShadow = true; p.isMovable = true; p.isMovableByWindowBackground = true
-        p.onEscape = { [weak self] in
-            guard let self else { return }
-            if OverlayEscapeStack.shared.dismissTopmostOverlay(quickBarVisible: false, quickBarWindow: self.panel, dismissQuickBar: {}, voiceTarget: VoiceEngine.shared.target) { return }
-            self.hide()
-        }
+        p.onEscape = { [weak self] in _ = self?.handleEscapeOnly(local: true, timestamp: NSApp.currentEvent?.timestamp) }
         let hv = NSHostingView(rootView: QuickBarView(b: self)); p.contentView = hv
         panel = p; host = hv; return p
     }
@@ -558,7 +557,7 @@ struct QuickBarView: View {
                 ChatEditor(
                     text: $b.text, pendingQuote: $noQuote, pendingElement: $noElement, pendingAttachments: $b.pendingAttachments,
                     fontSize: 15.5,
-                    onEscape: { b.hide() },
+                    onEscape: { _ = b.handleEscapeOnly(local: true, timestamp: NSApp.currentEvent?.timestamp) },
                     onUserEdit: {
                         if VoiceEngine.shared.target == .quickBar, VoiceEngine.shared.isListening || VoiceEngine.shared.phase == .starting {
                             VoiceEngine.shared.cancel()
