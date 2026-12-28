@@ -599,8 +599,13 @@ impl Hive {
                             "update tasks set status='waiting_on', progress=case when trim(coalesce(progress,''))='' then ? else progress end, updated=? where id=?",
                             args!(format!("Waiting on {wait_lbl}"), ts, task),
                         );
+                    } else if unresolved.is_empty() && mode != "checklist" && s(&info["status"]) == "working" {
+                        self.db.run(
+                            "update tasks set status=?, needs_is_error=0, needs_kind='', resume_at=0, why=null, need=null, completed_at=0, updated=? where id=? and status!='dropped'",
+                            args!(if has_active_subs { "working" } else { "idle" }, ts, task),
+                        );
                     }
-                    self.advance_or_set_agent_status(agent, "idle");
+                    self.db.run("update agents set status='idle', updated=? where id=?", args!(ts, agent));
                     self.release_all(agent);
                     self.close_agent_tabs(task, "finish_turn_park");
                     self.monitors.lock().unwrap().remove(&task);

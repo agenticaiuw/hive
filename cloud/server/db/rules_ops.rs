@@ -138,7 +138,7 @@ fn rule_polarity(text: &str) -> (bool, bool) {
 fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: i64, synthesis_note: &str) -> Result<Option<i64>, String> {
     let cutoff = now().saturating_sub(30 * 86_400_000);
     let rows = hive.db.all(
-        "select id, text, coalesce(quote,'') as quote, coalesce(failure_mode,'') as failure_mode, coalesce(rationale,'') as rationale, active, coalesce(archived_at,0) as archived_at from rules where lower(scope)=lower(?) and (active=1 or coalesce(archived_at,0)>=?) order by id desc",
+        "select id, text, coalesce(quote,'') as quote, coalesce(failure_mode,'') as failure_mode, coalesce(rationale,'') as rationale, active, coalesce(archived_at,0) as archived_at, coalesce(superseded_by,0) as superseded_by from rules where lower(scope)=lower(?) and (active=1 or coalesce(archived_at,0)>=?) order by id desc",
         args!(scope, cutoff),
     );
     let new_toks = hive_protocol::rules::content_words(text);
@@ -150,15 +150,18 @@ fn check_rule_reversal_conflict(hive: &Hive, scope: &str, text: &str, replaces: 
         let is_act = r["active"].as_i64().unwrap_or(0) == 1;
         if is_act && replaces == 0 && is_duplicate_rule(&otext, text) { continue; }
         let old_toks = hive_protocol::rules::content_words(&otext);
-        let inter = new_toks.iter().filter(|w| old_toks.iter().any(|ow| ow == *w)).count();
+        let inter = new_toks.iter().filter(|w| old_toks.iter().any(|ow| {
+            hive_protocol::rules::word_stem_eq(ow, w)
+                || (ow.len().min(w.len()) >= 6 && ow.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count() >= 5)
+        })).count();
         let min_l = new_toks.len().min(old_toks.len());
         let topic_hit = hive_protocol::rules::prose_tokens_overlap(&new_toks, &old_toks)
             || (min_l >= 3 && inter >= 3 && (inter as f64 / min_l as f64) >= 0.5);
         if !topic_hit && replaces != oid { continue; }
         let (old_neg, old_pos) = rule_polarity(&otext);
         let reverses = (old_neg && !new_neg && new_pos) || (new_neg && !old_neg && old_pos);
-        let recent_flip = !is_act && topic_hit;
-        if reverses || recent_flip {
+        let reverts_superseded = !is_act && r["superseded_by"].as_i64().unwrap_or(0) > 0 && is_duplicate_rule(&otext, text);
+        if reverses || reverts_superseded {
             if is_act && active_conflict.is_none() { active_conflict = Some(oid); }
             if synthesis_note.trim().is_empty() {
                 let fm = {

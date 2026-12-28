@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { findChrome, runManagedCommand } from '../product-design/verify/headless-browser.mjs';
+import { checkStructureAddedLines } from './check-structure.mjs';
 
 const ROOT = execGit('rev-parse --show-toplevel') || process.cwd();
 const RULES_PATH = path.join(ROOT, 'rules.json');
@@ -269,6 +270,16 @@ async function runDiffChecks(doc, eventName, diffData, opts = {}) {
       if (res.status !== 0) {
         const tail = ((res.stderr || '') + (res.stdout || '')).trim().slice(-400);
         bucket.push(`[${rule.id}] command failed (${check.cmd}): ${tail}`);
+      }
+    } else if (check.kind === 'ast_structure') {
+      const byFile = new Map();
+      for (const row of diffData.added) {
+        if (!globMatches(diffGlob, row.file)) continue;
+        if (!byFile.has(row.file)) byFile.set(row.file, []);
+        byFile.get(row.file).push(row);
+      }
+      for (const [f, lines] of byFile.entries()) {
+        for (const msg of checkStructureAddedLines(f, lines)) bucket.push(msg);
       }
     } else if (check.kind === 'ui_dom' && check.script) {
       const uiChanged = opts.forceUi || diffData.files.some(f => globMatches(diffGlob, f));

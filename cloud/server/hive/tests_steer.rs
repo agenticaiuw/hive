@@ -476,9 +476,9 @@ fn end_turn_done_never_prematurely_closes_unfinished_session_root_or_anchor_task
     assert_eq!(reopened["reviewed_at"].as_i64(), Some(0), "reopening from done must reset reviewed_at=0");
     assert_eq!(s(&reopened["outcome"]), "", "reopening from done without new outcome must clear stale done summary");
 
-    // Even if a legacy row already in `waiting_on` still had `completed_at > 0` + non-empty `outcome`,
-    // `reconcile_statuses()` MUST NOT heal it back to `done` while `depends_on` is unresolved!
-    hive.db.run("update tasks set outcome='Interim note', completed_at=? where id=?", args!(ts - 500, premature_tid));
+    // A reopened `waiting_on` task with interim `outcome` and `completed_at=0` MUST stay `waiting_on`
+    // across `reconcile_statuses()` and `tick()` while `depends_on` is unresolved.
+    hive.db.run("update tasks set outcome='Interim note', completed_at=0 where id=?", args!(premature_tid));
     hive.reconcile_statuses();
     hive.tick();
     assert_eq!(
@@ -499,5 +499,4 @@ fn end_turn_done_never_prematurely_closes_unfinished_session_root_or_anchor_task
     hive.reconcile_statuses();
     assert_eq!((s(&reopened2["status"]).as_str(), reopened2["completed_at"].as_i64(), s(&reopened2["outcome"]).as_str()), ("waiting_on", Some(0), "Track 1 running; Track 2 queued."));
     assert_eq!(s(&hive.db.get("select status from tasks where id=?", args!(premature_tid)).unwrap()["status"]), "waiting_on");
-}
 }

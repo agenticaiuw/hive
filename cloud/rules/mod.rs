@@ -336,7 +336,7 @@ pub fn content_words(s: &str) -> Vec<String> {
     let mut ws: Vec<String> = words_of(s).into_iter().filter(|w| w.len() >= 3 && !STOP.contains(&w.as_str())).collect();
     ws.sort(); ws.dedup(); ws
 }
-pub(super) fn word_stem_eq(a: &str, b: &str) -> bool {
+pub fn word_stem_eq(a: &str, b: &str) -> bool {
     a == b || { let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) }; s.len() >= 4 && l.len() <= s.len() + 3 && l.starts_with(s) }
 }
 fn score_docs(docs: &[(&Value, Vec<String>)], pwords: &[String]) -> (Vec<f64>, f64) {
