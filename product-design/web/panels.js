@@ -56,18 +56,6 @@ export function formatMsgTime(ms) {
     : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-const expandedApprovalPreviews = new Set();
-if (typeof globalThis !== 'undefined') {
-  globalThis.__hiveToggleApprovalPreview = btn => {
-    const id = btn?.closest?.('[data-id]')?.dataset?.id || '', frame = btn?.closest?.('.ap-preview-wrap')?.querySelector?.('.ap-preview-frame');
-    if (!frame) return;
-    const big = id ? !expandedApprovalPreviews.has(id) : frame.style.height !== '520px';
-    if (id) { if (big) expandedApprovalPreviews.add(id); else expandedApprovalPreviews.delete(id); }
-    frame.style.height = big ? '520px' : '175px';
-    if (btn) btn.textContent = big ? 'Compact preview' : 'Expand preview';
-  };
-}
-
 function decodeComposeUrl(raw) {
   const s = String(raw || '').trim().replace(/^Page:\s*/i, '').split(/\s+/)[0] || '';
   if (!s) return null;
@@ -101,84 +89,43 @@ function enhanceOutboundPreview(a, rawDetail) {
   return p ? { ...p, cc: '', bcc: '', rawDetail: '' } : null;
 }
 
-export function renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, approvalDraftEdits, esc }) {
+export function renderOutboundPreviewHtml(a, rawDetail, { esc }) {
   const p = enhanceOutboundPreview(a, rawDetail);
   if (!p) return '';
-  const editing = openApprovalEdits.has(a.id), expanded = expandedApprovalPreviews.has(a.id);
-  const draft = approvalDraftEdits.get(a.id);
-  const shownSubj = draft ? draft.subject : p.subj;
-  const shownBody = draft ? draft.body : p.plainBody;
-  const edited = !!draft && (draft.subject.trim() !== p.subj.trim() || draft.body.trim() !== p.plainBody.trim());
   const meta = [
     p.rec ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">To</strong><span>${esc(p.rec)}</span></div>` : '',
     p.cc ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Cc</strong><span style="color:var(--muted)">${esc(p.cc)}</span></div>` : '',
     p.bcc ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Bcc</strong><span style="color:var(--muted)">${esc(p.bcc)}</span></div>` : '',
-    editing ? `<div style="display:flex;align-items:center;gap:6px"><strong style="color:var(--faint);font-size:var(--t-meta)">Subject</strong><input class="ap-edit-subject" value="${esc(shownSubj)}" oninput="onApprovalEditInput(this)" style="flex:1;min-width:0;padding:4px 8px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);color:var(--fg);font-size:var(--t-meta)"></div>`
-      : (shownSubj ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Subject</strong><strong>${esc(shownSubj)}</strong></div>` : ''),
+    p.subj ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Subject</strong><strong>${esc(p.subj)}</strong></div>` : '',
   ].filter(Boolean).join('');
   const safeHtml = p.html ? p.html.replace(/<a\b([^>]*)>/gi, (_, attrs) => `<a${attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')} target="_blank" rel="noopener">`) : '';
-  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>${safeHtml}` : '';
-  const content = editing
-    ? `<div style="padding:8px 10px"><textarea class="ap-edit-body" rows="6" oninput="onApprovalEditInput(this)" style="width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid var(--honey);background:var(--surface);color:var(--fg);font:var(--t-body)/1.5 var(--sans);resize:vertical">${esc(shownBody)}</textarea><div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:var(--t-meta);color:var(--faint)"><span>${edited ? '<strong style="color:var(--honey)">Edited — sends your text</strong>' : 'Editing inline'}</span><button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Done editing</button></div></div>`
-    : (p.html
-      ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:${expanded ? 520 : 175}px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe><div style="display:flex;justify-content:flex-end;gap:10px;padding:4px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:var(--t-meta);color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="window.__hiveToggleApprovalPreview?.(this)">${expanded ? 'Compact preview' : 'Expand preview'}</button><button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`
-      : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:220px;overflow:auto;padding:10px 12px 14px">${esc(shownBody)}</div><div style="display:flex;justify-content:flex-end;gap:10px;padding:6px 10px 7px;border-top:1px solid var(--line)">${edited ? '<span style="margin-right:auto;font-size:var(--t-meta);color:var(--honey)">Edited</span>' : ''}<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;cursor:pointer" onclick="toggleApprovalEdit(this)">Edit</button></div>`);
-  return `<div class="ap-preview-wrap" style="margin:8px 0;border:1px solid var(--line);border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
+  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>${safeHtml}` : '';
+  const content = p.html
+    ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:min(260px,28vh);min-height:160px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe>`
+    : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:240px;overflow:auto;padding:10px 12px">${esc(p.plainBody)}</div>`;
+  return `<div class="ap-preview-wrap" style="margin:8px 0;border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
 }
 
-const AP_REF_RE = /https?:\/\/[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])\/api\/files\/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file:\/\/)?(?:~\/|\/(?!\/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b/gi;
-const AP_VID_RE = /\.(?:mp4|mov|m4v|webm|mp3|m4a|wav)$/i, AP_FILE_RE = /\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)$/i;
-export function extractApprovalRefs(a, rawDetail, parsedPrev) {
-  const seen = new Map(), out = [];
-  const add = (cand, hint = '', ico = '') => {
-    let raw = String(cand || '').trim().replace(/&amp;/g, '&').replace(/[.,;:!?)'"\\]+$/, '');
-    if (!raw || /^(?:#|javascript:|mailto:|data:|blob:)/i.test(raw)) return;
-    if (/^file:\/\//i.test(raw)) { try { raw = decodeURIComponent(raw.slice(7)); } catch { raw = raw.slice(7); } }
-    const isUrl = /^https?:\/\//i.test(raw), isSrv = raw.startsWith('/api/files/') || raw.startsWith('/app/'), key = isUrl ? raw.replace(/\/+$/, '').toLowerCase() : raw;
-    const base = (isUrl ? raw.replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '') : raw.split('?')[0]).split('/').pop() || '';
-    const icon = AP_VID_RE.test(base) || AP_VID_RE.test(hint) ? '▶' : (ico || (isUrl && !AP_FILE_RE.test(base) ? '↗' : '▤'));
-    if (seen.has(key)) { const prev = out[seen.get(key)]; if (prev.icon === '▤' && icon !== '▤') prev.icon = icon; if (/^(?:File|Video) #\d+$/.test(prev.label) && hint && hint.length <= 42) prev.label = hint; return; }
-    if (out.length >= 6) return;
-    const fallback = isUrl ? (AP_FILE_RE.test(base) ? base : raw.replace(/^https?:\/\/(?:www\.)?/i, '').split('/')[0]) : (isSrv && /^\d+$/.test(base) ? `${icon === '▶' ? 'Video' : 'File'} #${base}` : (base || raw));
-    seen.set(key, out.length); out.push({ target: raw, label: hint && hint.length <= 42 ? hint : fallback, icon, webLink: isUrl || isSrv });
-  };
-  for (const h of [parsedPrev?.html, String(rawDetail || '').includes('<') ? rawDetail : ''].filter(Boolean)) {
-    for (const m of String(h).matchAll(/<(?:video|audio|source)\b[^>]*\bsrc\s*=\s*(["'])([^"']+)\1/gi)) add(m[2], '', '▶');
-    for (const m of String(h).matchAll(/<a\b[^>]*\bhref\s*=\s*(["'])([^"']+)\1[^>]*>([\s\S]*?)<\/a>/gi)) add(m[2], m[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
-  }
-  for (const src of (parsedPrev ? [parsedPrev.plainBody, parsedPrev.html, a?.target_url] : [rawDetail, a?.target_url])) {
-    for (const m of String(src || '').matchAll(AP_REF_RE)) add(m[0]);
-  }
-  return out;
-}
-
-export function approvalsHtml(list, { openApprovalComments, openApprovalEdits, approvalDraftEdits, cleanApprovalSummary, canAlwaysAllow, esc }) {
-  const liveIds = new Set((list || []).map(a => a.id));
-  for (const id of expandedApprovalPreviews) if (!liveIds.has(id)) expandedApprovalPreviews.delete(id);
+export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, canAlwaysAllow, esc }) {
   return list.map(a => {
     const rescue = a.tool === 'human_rescue', url = /^https?:\/\//i.test(a.target_url || '') ? a.target_url : '';
     const headline = cleanApprovalSummary(a.summary) || a.task_title || a.target_app || 'Approval needed';
     const rawDetail = String(a.detail || a.target_url || a.target_app || '').trim();
-    const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { openApprovalEdits, approvalDraftEdits, esc });
+    const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { esc });
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
     const ctx = [a.target_app, url ? url.replace(/^https?:\/\/(?:www\.)?/, '').split('/')[0] : ''].filter(Boolean).join(' — ');
     const commentOpen = openApprovalComments.has(a.id), taskId = Number(a.task_id) > 0 ? Number(a.task_id) : 0;
-    const parsedPrev = enhanceOutboundPreview(a, rawDetail), draft = approvalDraftEdits.get(a.id);
-    const hasEdits = !!parsedPrev && !!draft && (draft.subject.trim() !== parsedPrev.subj.trim() || draft.body.trim() !== parsedPrev.plainBody.trim());
-    const primary = approvalPrimaryAction(a, hasEdits), refs = extractApprovalRefs(a, rawDetail, parsedPrev);
+    const parsedPrev = enhanceOutboundPreview(a, rawDetail);
+    const primary = approvalPrimaryAction(a);
     const techDetail = parsedPrev?.rawDetail || '';
-    const chipCss = 'display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font-size:var(--t-meta);text-decoration:none;cursor:pointer';
-    const refsHtml = refs.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${refs.map(r => r.webLink ? `<a href="${esc(r.target)}" target="_blank" rel="noopener" title="${esc(r.target)}" style="${chipCss}"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></a>` : `<button type="button" title="Copy path: ${esc(r.target)}" style="${chipCss}" onclick="copyText(this,'${esc(r.target)}')"><i style="font-style:normal;color:var(--honey)">${r.icon}</i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.label)}</span></button>`).join('')}</div>` : '';
     return `<div class="banner approval" data-id="${esc(a.id)}">
       <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer" onclick="openChat(${taskId})">Open task ↗</button>` : ''}<small style="color:var(--honey)">${rescue ? 'Ready for you' : 'Approval'}</small></span></div>
       ${ctx ? `<div style="font-size:var(--t-meta);color:var(--faint);margin-top:2px">${esc(ctx)}</div>` : ''}
       ${previewHtml}
       ${detail || techDetail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">${techDetail ? 'Technical details' : 'Show details'}</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail || techDetail)}</pre></details>` : ''}
-      ${refsHtml}
-      <div style="font-size:var(--t-meta);color:var(--muted);margin-top:6px">${esc(primary.note)}</div>
       <div class="acts" style="margin-top:6px">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
-        <button class="btn primary ap-approve-btn" title="${esc(primary.note)}" onclick="decide(this,'approve')">${esc(primary.label)}</button>
+        <button class="btn primary ap-approve-btn" onclick="decide(this,'approve')">${esc(primary.label)}</button>
         <button class="btn" title="Send feedback to the agent and dismiss this popup" onclick="toggleApprovalComment(this)">Comment</button>
         <button class="btn" title="Decline this action and dismiss this popup" onclick="decide(this,'ignore')">Decline</button>
       </div>

@@ -139,6 +139,10 @@ final class ChatTextView: NSTextView {
     private var lastReportedVisualContent = false
     private var lastSubmitAt: TimeInterval = 0; private var lastSubmitEncoded = ""
     private var cachedAttrFontSize: CGFloat = -1; private var cachedBaseAttrs: [NSAttributedString.Key: Any] = [:]
+    private final class UndoTargetBox: NSObject { weak var view: ChatTextView?; init(_ view: ChatTextView) { self.view = view } }
+    private lazy var undoBox = UndoTargetBox(self)
+    private(set) lazy var editorUndoManager = UndoManager()
+    private var activeUndoManager: UndoManager { undoManager ?? editorUndoManager }
     var baseFontSize: CGFloat = 15; var lockReadOnlyWrap = false
     var hasVisualText: Bool { hasMarkedText() || (textStorage?.length ?? 0) > 0 }
     func reportMarkedState(deferCallback: Bool = false) {
@@ -284,9 +288,50 @@ final class ChatTextView: NSTextView {
         }, onText: { attr.append(NSAttributedString(string: $0, attributes: baseAttributes)) })
         return attr
     }
-    func setEncodedText(_ encoded: String) {
+    func setEncodedText(_ encoded: String, recordUndo: Bool = false) {
+        if recordUndo, isEditable {
+            let prev = encodedText
+            if prev != encoded { recordEncodedSnapshotUndo(from: prev, to: encoded) }
+        }
         textStorage?.setAttributedString(attributedFromEncoded(encoded)); typingAttributes = baseAttributes
         renumberInlineImages(); reportMarkedState(deferCallback: true)
+    }
+    func resetUndoHistory() { editorUndoManager.removeAllActions() }
+    private func recordEncodedSnapshotUndo(from prev: String, to next: String) {
+        guard isEditable, prev != next else { return }
+        let um = activeUndoManager
+        breakUndoCoalescing()
+        let grouped = !um.isUndoing && !um.isRedoing
+        if grouped { um.beginUndoGrouping() }
+        um.registerUndo(withTarget: undoBox) { $0.view?.applyEncodedSnapshot(prev, inverse: next) }
+        if grouped { um.endUndoGrouping() }
+    }
+    private func applyEncodedSnapshot(_ encoded: String, inverse: String) {
+        activeUndoManager.registerUndo(withTarget: undoBox) { $0.view?.applyEncodedSnapshot(inverse, inverse: encoded) }
+        setEncodedText(encoded)
+        let end = NSRange(location: textStorage?.length ?? 0, length: 0)
+        setSelectedRange(end); scrollRangeToVisible(end); didChangeText()
+    }
+    @discardableResult private func runHistory(redo: Bool) -> Bool {
+        guard isEditable else { return false }
+        let um = activeUndoManager; guard (redo ? um.canRedo : um.canUndo) else { return false }
+        if hasMarkedText() { inputContext?.discardMarkedText() }
+        if redo { um.redo() } else { um.undo() }; return true
+    }
+    func handleUndoRedoKey(_ event: NSEvent) -> Bool {
+        guard isEditable, window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == "z" else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if mods == .command { _ = runHistory(redo: false); return true }
+        if mods == [.command, .shift] { _ = runHistory(redo: true); return true }
+        return false
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if isEditable && !allowsUndo { allowsUndo = true }
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleUndoRedoKey(event) { return true }
+        return super.performKeyEquivalent(with: event)
     }
     func copySelectionToPasteboard(_ board: NSPasteboard) -> Bool {
         let range = selectedRange()
@@ -564,8 +609,11 @@ final class ChatTextView: NSTextView {
         lastSubmitAt = now; lastSubmitEncoded = live
         clearLiveText(); return true
     }
-    func clearLiveText() {
-        inputContext?.discardMarkedText(); textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
+    func clearLiveText(recordUndo: Bool = true) {
+        let prev = encodedText
+        inputContext?.discardMarkedText()
+        if recordUndo, isEditable, !prev.isEmpty { recordEncodedSnapshotUndo(from: prev, to: "") }
+        textStorage?.setAttributedString(NSAttributedString()); typingAttributes = baseAttributes
         setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); onDidClearLiveText?()
     }
     override func cancelOperation(_ sender: Any?) {
@@ -574,6 +622,7 @@ final class ChatTextView: NSTextView {
         super.cancelOperation(sender)
     }
     override func keyDown(with event: NSEvent) {
+        if handleUndoRedoKey(event) { return }
         if event.keyCode == 53 && !hasMarkedText() {
             if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: event.timestamp) { return }
             if let onEscape { onEscape(); return }
@@ -593,7 +642,7 @@ struct ChatEditor: NSViewRepresentable {
     @Binding var pendingQuote: (id: Int, text: String)?
     @Binding var pendingElement: (id: Int, ref: WorkspaceElementRef)?
     @Binding var pendingAttachments: [PendingAttachmentItem]
-    var focusToken = 0, fontSize: CGFloat = 15
+    var focusToken = 0, fontSize: CGFloat = 15, contextKey = ""
     var onEscape: (() -> Void)? = nil; var onUserEdit: (() -> Void)? = nil; var onBind: ((ChatTextView) -> Void)? = nil
     var onMarkedChange: ((Bool) -> Void)? = nil; var queueSubmit: ((String) -> Bool)? = nil
     let submit: (String) -> Bool, attach: (URL) -> Void, attachmentError: () -> Void
@@ -601,6 +650,7 @@ struct ChatEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); let view = ChatTextView()
         view.appearance = NSAppearance(named: .darkAqua)
+        view.allowsUndo = true
         view.baseFontSize = fontSize; view.isRichText = true; view.importsGraphics = false; view.allowsImageEditing = false; view.usesFontPanel = false
         view.drawsBackground = false; view.font = .systemFont(ofSize: fontSize); view.textColor = ChatTextView.lightTextColor; view.insertionPointColor = ChatTextView.lightTextColor; view.typingAttributes = view.baseAttributes
         view.registerForDraggedTypes([.fileURL, .png, .tiff, NSPasteboard.PasteboardType("public.jpeg"), NSPasteboard.PasteboardType("public.heic")] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
@@ -613,6 +663,7 @@ struct ChatEditor: NSViewRepresentable {
         view.onBeforeSubmit = { [weak coord = context.coordinator] in coord?.flushPendingSync() }
         view.onDidClearLiveText = { [weak coord = context.coordinator] in coord?.markCleared() }
         context.coordinator.bind(view)
+        context.coordinator.lastContextKey = contextKey
         if !text.isEmpty {
             view.setEncodedText(text)
             view.setSelectedRange(NSRange(location: view.textStorage?.length ?? 0, length: 0))
@@ -625,7 +676,12 @@ struct ChatEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self; guard let view = scroll.documentView as? ChatTextView else { return }
         view.baseFontSize = fontSize; view.onEscape = onEscape; view.onUserEdit = onUserEdit; view.onMarkedChange = onMarkedChange; onBind?(view)
-        context.coordinator.reconcileExternalText(text, into: view)
+        if !contextKey.isEmpty, contextKey != context.coordinator.lastContextKey {
+            context.coordinator.lastContextKey = contextKey; view.resetUndoHistory()
+            context.coordinator.reconcileExternalText(text, into: view, contextSwitch: true)
+        } else {
+            context.coordinator.reconcileExternalText(text, into: view)
+        }
         if let pq = pendingQuote, context.coordinator.lastQuoteId != pq.id { context.coordinator.lastQuoteId = pq.id; view.insertQuote(pq.text); DispatchQueue.main.async { pendingQuote = nil } }
         if let pe = pendingElement, context.coordinator.lastElementId != pe.id { context.coordinator.lastElementId = pe.id; view.insertElement(pe.ref); DispatchQueue.main.async { pendingElement = nil } }
         let freshAttachments = pendingAttachments.filter { $0.id > context.coordinator.lastAttachId }
@@ -646,6 +702,7 @@ struct ChatEditor: NSViewRepresentable {
         static let maxCoalesceDelaySeconds: TimeInterval = 0.25
         var parent: ChatEditor; var lastFocusToken = 0, lastQuoteId = 0, lastElementId = 0, lastAttachId = 0; var syncingFromTextView = false
         var lastSyncedText = ""
+        var lastContextKey = ""
         private var pendingSyncWork: DispatchWorkItem?
         private var pendingLocalText: String?
         private var lastEditAt: TimeInterval = 0
@@ -667,7 +724,9 @@ struct ChatEditor: NSViewRepresentable {
             pendingSyncWork?.cancel()
             if let m = flushMouseMon { NSEvent.removeMonitor(m) }
             for o in lifecycleObservers { NotificationCenter.default.removeObserver(o) }
+            boundView?.resetUndoHistory()
         }
+        func undoManager(for view: NSTextView) -> UndoManager? { (view as? ChatTextView)?.editorUndoManager }
         func bind(_ view: ChatTextView) { boundView = view }
         private static func attachmentTokenCount(_ s: String) -> Int {
             var n = 0
@@ -699,32 +758,32 @@ struct ChatEditor: NSViewRepresentable {
             let live = boundView?.encodedText ?? pendingLocalText ?? lastSyncedText
             pushToBinding(live)
         }
-        func reconcileExternalText(_ incoming: String, into view: ChatTextView) {
+        private func applyEncodedAtEnd(_ value: String, into view: ChatTextView, recordUndo: Bool) {
+            view.setEncodedText(value, recordUndo: recordUndo)
+            let end = NSRange(location: view.textStorage?.length ?? 0, length: 0)
+            view.setSelectedRange(end); view.scrollRangeToVisible(end)
+        }
+        func reconcileExternalText(_ incoming: String, into view: ChatTextView, contextSwitch: Bool = false) {
             boundView = view
+            if contextSwitch {
+                cancelPendingSync(); lastSyncedText = incoming
+                if view.encodedText != incoming { applyEncodedAtEnd(incoming, into: view, recordUndo: false) }
+                return
+            }
             guard !syncingFromTextView, incoming != lastSyncedText else { return }
             if view.hasMarkedText() {
                 guard incoming.isEmpty else { return }
                 cancelPendingSync(); lastSyncedText = ""; view.clearLiveText(); return
             }
             if pendingLocalText != nil, !incoming.isEmpty, !lastSyncedText.isEmpty, incoming.hasPrefix(lastSyncedText) {
-                let delta = String(incoming.dropFirst(lastSyncedText.count))
-                let merged = view.encodedText + delta
+                let merged = view.encodedText + String(incoming.dropFirst(lastSyncedText.count))
                 cancelPendingSync(); lastSyncedText = incoming
-                view.setEncodedText(merged)
-                let end = NSRange(location: view.textStorage?.length ?? 0, length: 0)
-                view.setSelectedRange(end); view.scrollRangeToVisible(end)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.pushToBinding(self.boundView?.encodedText ?? merged)
-                }
+                applyEncodedAtEnd(merged, into: view, recordUndo: true)
+                DispatchQueue.main.async { [weak self] in guard let self else { return }; self.pushToBinding(self.boundView?.encodedText ?? merged) }
                 return
             }
             cancelPendingSync(); lastSyncedText = incoming
-            if view.encodedText != incoming {
-                view.setEncodedText(incoming)
-                let end = NSRange(location: view.textStorage?.length ?? 0, length: 0)
-                view.setSelectedRange(end); view.scrollRangeToVisible(end)
-            }
+            if view.encodedText != incoming { applyEncodedAtEnd(incoming, into: view, recordUndo: true) }
         }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? ChatTextView else { return }
@@ -1186,7 +1245,7 @@ struct Composer: View {
                         }
                     }
                 }
-                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
+                ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, queueSubmit: canQueueMessage ? { send($0, queue: true) } : nil, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" }).frame(height: 74).overlay(alignment: .topLeading) { if currentText.isEmpty && !imeMarked { Text(prompt).font(inter(15)).foregroundStyle(Ink.faint).padding(.leading, 5).allowsHitTesting(false) } }
                 HStack(spacing: 10) {
                     Button(action: chooseFiles) { Image(systemName: "paperclip") }.buttonStyle(HandPlain()).help("Attach images, files, or a folder inline")
                     VoiceMic(target: .composer)

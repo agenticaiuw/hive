@@ -717,7 +717,13 @@ let running = false, offline = false, lastHelloAt = 0, pollStartedAt = 0, loopGe
 let activePoll = null, retryTimer = null, helloInFlight = null, alarmReady = false;
 const isTransientError = (e) => !e || e.timedOut || e.pollTimeout || e.aborted || e.name === 'TimeoutError' || e.name === 'AbortError'
   || (Number(e.status) ? [408, 502, 503, 504, 520, 521, 522, 523, 524].includes(Number(e.status)) : !/\b(400|401|403|404|410)\b/.test(String(e.message || e)));
-const ensureKeepaliveAlarm = () => { try { chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.5 }); alarmReady = true; } catch {} };
+const ensureKeepaliveAlarm = () => {
+  try {
+    const p = chrome.alarms?.create?.(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+    alarmReady = Boolean(chrome.alarms?.create);
+    if (p && typeof p.catch === 'function') p.catch(() => { alarmReady = false; });
+  } catch { alarmReady = false; }
+};
 async function sendHello(c, { force = false } = {}) {
   if (!c) return false;
   if (!force && lastHelloAt > 0 && Date.now() - lastHelloAt < HELLO_INTERVAL_MS) return true;
@@ -769,7 +775,8 @@ async function loop() {
           const healed = await reconnectLocal(c).catch(() => null);
           if (loopGen === myGen) {
             if (healed && (healed.server !== c.server || healed.token !== c.token)) { offline = false; retryDelay = 0; nextDelay = 0; }
-            else { if (healed) offline = false; retryDelay = retryDelay ? Math.min(retryDelay * 2, MAX_RETRY_MS) : (healed || isTransientError(e) ? FAST_RETRY_MS : 3_000); nextDelay = retryDelay; }
+            else if (healed) { offline = false; retryDelay = 0; nextDelay = FAST_RETRY_MS; }
+            else { retryDelay = retryDelay ? Math.min(retryDelay * 2, MAX_RETRY_MS) : (isTransientError(e) ? FAST_RETRY_MS : 3_000); nextDelay = retryDelay; }
           }
         }
       }
@@ -792,11 +799,12 @@ function wakeLoop({ heartbeat = false, restart = false } = {}) {
   loop();
 }
 const reapNow = (force = false) => conf().then((c) => reapAgentTabs(c, { force })).catch(() => {});
-const wakeAll = () => { here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
+const wakeAll = (forceHello = false) => { if (forceHello) lastHelloAt = 0; here(); wakeLoop({ heartbeat: true }); pending(); flushIdeaQueue(); reapNow(true); };
 ensureKeepaliveAlarm();
 chrome.alarms?.onAlarm?.addListener?.((a) => { if (!a?.name || a.name === KEEPALIVE_ALARM || a.name === 'hive') wakeAll(); });
-chrome.runtime?.onStartup?.addListener?.(() => { ensureKeepaliveAlarm(); wakeAll(); });
-chrome.runtime?.onInstalled?.addListener?.(() => { chrome.alarms?.clear?.('hive'); ensureKeepaliveAlarm(); wakeAll(); });
+chrome.runtime?.onStartup?.addListener?.(() => { ensureKeepaliveAlarm(); wakeAll(true); });
+chrome.runtime?.onInstalled?.addListener?.(() => { chrome.alarms?.clear?.('hive'); ensureKeepaliveAlarm(); wakeAll(true); });
+if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('online', () => wakeAll());
 chrome.tabs?.onActivated?.addListener?.(() => wakeLoop());
 chrome.tabs?.onUpdated?.addListener?.(() => wakeLoop());
 chrome.windows?.onFocusChanged?.addListener?.(() => wakeLoop());
@@ -807,8 +815,8 @@ chrome.storage?.onChanged?.addListener?.((ch) => {
 setInterval(() => { if (agentTabs.size) reapNow(false); }, REAP_INTERVAL_MS);
 wakeLoop();
 async function here() {
-  const c = await conf(); if (!c) { await joinLocal().catch(() => {}); return; }
-  if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; lastHelloAt = 0; wakeLoop(); }
+  const c = await conf(); if (!c) { if (await joinLocal().catch(() => null)) wakeLoop({ restart: true }); return; }
+  if (offline && await reconnectLocal(c).catch(() => null)) { offline = false; lastHelloAt = 0; wakeLoop({ heartbeat: true }); }
 }
 here();
 chrome.runtime.onMessage.addListener((m, sender, reply) => {

@@ -3,6 +3,54 @@ const CHIP_SEL = '[data-v5-chip-kind], .v5-inline-chip, .v5-comp-chips';
 const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE', 'PRE']);
 const ZW_RE = /\u200B/g;
 const FIELD_SEL = 'input[type=text],input:not([type=file]),textarea';
+const UNDO_CAP = 40, UNDO_COALESCE_MS = 800;
+const editorHistoryMap = new WeakMap(), scopeHistoryMap = new Map();
+const editorScopeKey = ed => {
+  if (!ed) return '';
+  const explicit = getAttr(ed, 'v5Scope', 'data-v5-scope');
+  if (explicit) return explicit;
+  if (ed.id === 'v5-compose-inp') return 'home';
+  const f = ed.closest?.('form');
+  if (ed.id === 'v5-lead-start-inp') return `lead:${f?.dataset?.v5ProjSlug ?? f?.getAttribute?.('data-v5-proj-slug') ?? ''}`;
+  const assoc = f?.dataset?.v5AssocTask ?? f?.getAttribute?.('data-v5-assoc-task') ?? '';
+  return assoc ? `task:${assoc}` : '';
+};
+const getEditorHistory = ed => {
+  if (!ed || typeof ed !== 'object') return null;
+  const sk = editorScopeKey(ed), map = sk ? scopeHistoryMap : editorHistoryMap, key = sk || ed;
+  let st = map.get(key);
+  if (!st) { st = { undo: [], redo: [], restoredKeys: new Set(), lastOp: '', lastTypeAt: 0 }; map.set(key, st); }
+  return st;
+};
+const snapshotOf = (ed, meta = null) => ({ html: String(ed?.innerHTML ?? ''), text: readInlineComposerText(ed), meta });
+const sameSnap = (a, b) => Boolean(a && b && a.html === b.html && a.text === b.text);
+const pushCapped = (arr, snap) => { if (!sameSnap(arr[arr.length - 1], snap)) { arr.push(snap); if (arr.length > UNDO_CAP) arr.shift(); } };
+const pushUndoSnapshot = (ed, { force = true, op = 'edit', requireContent = false, meta = null } = {}) => {
+  const st = getEditorHistory(ed); if (!st) return;
+  const snap = snapshotOf(ed, meta), now = Date.now();
+  if (requireContent && !snap.html && !snap.text && !getInlineChipNodes(ed).length) return;
+  if (!force && op === st.lastOp && (now - st.lastTypeAt) < UNDO_COALESCE_MS && st.undo.length) { st.lastTypeAt = now; return; }
+  pushCapped(st.undo, snap); st.redo.length = 0; st.lastOp = op; st.lastTypeAt = now;
+};
+const runEditorHistoryStep = (ed, dir, { onRestoreMeta } = {}) => {
+  const st = getEditorHistory(ed); if (!st) return false;
+  const from = dir === 'undo' ? st.undo : st.redo, to = dir === 'undo' ? st.redo : st.undo, cur = snapshotOf(ed);
+  let target = null;
+  while (from.length) { const cand = from.pop(); if (!sameSnap(cand, cur)) { target = cand; break; } }
+  if (!target) return false;
+  pushCapped(to, cur);
+  ed.innerHTML = target.html; renumberInlineChips(ed);
+  setEmpty(ed, !(hasInlineComposerContent(ed) || target.html.trim().length > 0 || target.text.trim().length > 0));
+  const keys = new Set(getInlineChipNodes(ed).map(chipKey).filter(Boolean));
+  if (!keys.size) for (const m of target.html.matchAll(/data-v5-chip-key="([^"]+)"/g)) if (m[1]) keys.add(m[1]);
+  st.restoredKeys = target.meta && onRestoreMeta ? new Set() : keys;
+  st.lastOp = 'undo'; st.lastTypeAt = 0;
+  if (target.meta && onRestoreMeta) onRestoreMeta(target.meta, ed);
+  const doc = ed?.ownerDocument || globalThis.document, sel = globalThis.getSelection?.();
+  if (sel && doc?.createRange) try { const r = doc.createRange(); typeof r.selectNodeContents === 'function' ? r.selectNodeContents(ed) : (ed.childNodes && r.setStart(ed, ed.childNodes.length)); r.collapse(false); sel.removeAllRanges?.(); sel.addRange?.(r); } catch {}
+  if (typeof ed.dispatchEvent === 'function' && typeof Event === 'function') ed.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+};
 
 const getAttr = (el, dsKey, attr) => el?.dataset?.[dsKey] ?? el?.getAttribute?.(attr) ?? '';
 const chipKey = el => getAttr(el, 'v5ChipKey', 'data-v5-chip-key');
@@ -73,7 +121,7 @@ export function buildComposerChips({ atts = [], fus = [], qs = [], els = [], tar
 
 export function renderInlineComposerHtml({
   formId = '', formDataAttr = '', formClass = 'v5-sess-comp', formExtraAttrs = '',
-  inputId = '', target = 'session', placeholder = '', sendLabel = 'Send message',
+  inputId = '', target = 'session', scopeKey = '', placeholder = '', sendLabel = 'Send message',
   sendPrimary = true, sendIconHtml = '', draft = '', atts = [], fus = [], qs = [], els = [],
   cleanLabel, esc,
 }) {
@@ -83,8 +131,9 @@ export function renderInlineComposerHtml({
   const empty = !String(draft || '').length && !atts.length && !fus.length && !qs.length && !els.length;
   const fAttr = formId ? `id="${esc(formId)}"` : formDataAttr;
   const iAttr = inputId ? `id="${esc(inputId)}"` : '';
+  const scAttr = scopeKey ? ` data-v5-scope="${esc(scopeKey)}"` : '';
   const attachBtn = `<label class="v5-att-btn" for="v5-file-picker" data-v5-attach="${esc(target)}" role="button" tabindex="0" aria-label="Attach pictures or files" title="Attach pictures or files">＋</label>`;
-  const editor = `<div ${iAttr} class="v5-comp-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${esc(placeholder)}" data-placeholder="${esc(placeholder)}" data-target="${esc(target)}" data-empty="${empty ? '1' : '0'}" enterkeyhint="send" spellcheck="true">${inner}</div>`;
+  const editor = `<div ${iAttr} class="v5-comp-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="${esc(placeholder)}" data-placeholder="${esc(placeholder)}" data-target="${esc(target)}"${scAttr} data-empty="${empty ? '1' : '0'}" enterkeyhint="send" spellcheck="true">${inner}</div>`;
   const sendBtn = `<button type="submit" class="v5-send"${sendPrimary ? ' data-primary="1"' : ''} aria-label="${esc(sendLabel)}">${sendIconHtml}</button>`;
   return `<form ${fAttr} class="${esc(formClass)}"${formExtraAttrs}><div class="v5-comp-row">${attachBtn}${editor}${sendBtn}</div></form>`;
 }
@@ -168,6 +217,7 @@ const parseChipEl = (html, doc) => {
 export function insertChipIntoEditor(ed, chipHtml, savedRange = null) {
   const doc = ed?.ownerDocument || globalThis.document, chip = parseChipEl(chipHtml, doc);
   if (!ed || !chip) return false;
+  pushUndoSnapshot(ed, { force: true, op: 'chip' });
   appendNodeWithSpacer(ed, chip, doc, (savedRange && ed.contains?.(savedRange.startContainer)) ? savedRange : getCaretIn(ed));
   syncInlineEditorEmpty(ed);
   return true;
@@ -175,6 +225,7 @@ export function insertChipIntoEditor(ed, chipHtml, savedRange = null) {
 
 export function insertPlainTextIntoEditor(ed, text) {
   if (!ed || !text) return false;
+  pushUndoSnapshot(ed, { force: true, op: 'paste' });
   const doc = ed.ownerDocument || globalThis.document;
   try { if (doc?.execCommand?.('insertText', false, text)) { syncInlineEditorEmpty(ed); return true; } } catch {}
   const r = getCaretIn(ed);
@@ -184,11 +235,16 @@ export function insertPlainTextIntoEditor(ed, text) {
 
 function syncInlineEditorChips(curEd, nxtEd) {
   const doc = curEd.ownerDocument || globalThis.document;
+  const restoredKeys = getEditorHistory(curEd)?.restoredKeys;
   const nxtByKey = new Map(getInlineChipNodes(nxtEd).map(el => [chipKey(el), el]));
   const kept = new Set();
   for (const ch of getInlineChipNodes(curEd)) {
     const key = chipKey(ch), match = key ? nxtByKey.get(key) : null;
-    if (!match) { const nxt = ch.nextSibling; ch.remove?.(); if (nxt?.nodeType === 3 && nxt.nodeValue === ' ' && !nxt.nextSibling) nxt.remove?.(); continue; }
+    if (!match) {
+      if (key && restoredKeys?.has(key)) { kept.add(key); continue; }
+      const nxt = ch.nextSibling; ch.remove?.(); if (nxt?.nodeType === 3 && nxt.nodeValue === ' ' && !nxt.nextSibling) nxt.remove?.(); continue;
+    }
+    restoredKeys?.delete(key);
     kept.add(key);
     if (ch.innerHTML !== match.innerHTML) ch.innerHTML = match.innerHTML;
     if (ch.className !== match.className) ch.className = match.className;
@@ -234,6 +290,10 @@ function chipRemovalInfo(el) {
 
 export function removeChipNodeFromEditor(ed, chipEl) {
   if (!chipEl) return null;
+  if (ed) {
+    pushUndoSnapshot(ed, { force: true, op: 'chip-rm' });
+    const k = chipKey(chipEl); if (k) getEditorHistory(ed)?.restoredKeys?.delete(k);
+  }
   const info = chipRemovalInfo(chipEl), nxt = chipEl.nextSibling;
   chipEl.remove?.();
   if (nxt?.nodeType === 3 && nxt.nodeValue === ' ' && !nxt.nextSibling) nxt.remove?.();
@@ -241,9 +301,12 @@ export function removeChipNodeFromEditor(ed, chipEl) {
   return info;
 }
 
-export function handleInlineComposerKeydown(e, { onRemoveChip } = {}) {
+export function handleInlineComposerKeydown(e, { onRemoveChip, onRestoreMeta } = {}) {
   const ed = e?.target;
   if (!ed?.classList?.contains?.('v5-comp-editor') || e.isComposing || e.keyCode === 229) return false;
+  const keyLow = String(e.key || '').toLowerCase(), mod = Boolean(e.metaKey || e.ctrlKey) && !e.altKey;
+  const historyDir = (mod && keyLow === 'z') ? (e.shiftKey ? 'redo' : 'undo') : (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLow === 'y' ? 'redo' : '');
+  if (historyDir) { const handled = runEditorHistoryStep(ed, historyDir, { onRestoreMeta }); if (handled) e.preventDefault?.(); return handled; }
   if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
     e.preventDefault?.();
     const form = ed.closest?.('form');
@@ -252,18 +315,26 @@ export function handleInlineComposerKeydown(e, { onRemoveChip } = {}) {
   }
   if (e.key === 'Backspace' || e.key === 'Delete') {
     const chip = findAdjacentChip(ed, e.key === 'Backspace' ? -1 : 1);
-    if (!chip) return false;
+    if (!chip) { pushUndoSnapshot(ed, { force: false, op: 'del' }); return false; }
     e.preventDefault?.();
     const info = removeChipNodeFromEditor(ed, chip);
     if (info) onRemoveChip?.(info, ed);
     return true;
   }
+  if (e.key === 'Enter' && e.shiftKey) pushUndoSnapshot(ed, { force: true, op: 'newline' });
+  else if (mod && (keyLow === 'x' || keyLow === 'v')) pushUndoSnapshot(ed, { force: true, op: keyLow });
+  else if (!e.metaKey && !e.ctrlKey && !e.altKey && String(e.key || '').length === 1) pushUndoSnapshot(ed, { force: false, op: 'type' });
   return false;
 }
 
-export function clearLiveComposer(form, filePicker = null) {
+export function clearLiveComposer(form, filePicker = null, meta = null) {
   if (form) {
-    for (const ed of queryAll(form, '.v5-comp-editor')) { ed.innerHTML = ''; setEmpty(ed, true); }
+    for (const ed of queryAll(form, '.v5-comp-editor')) {
+      pushUndoSnapshot(ed, { force: true, op: 'clear', requireContent: true, meta });
+      const st = getEditorHistory(ed);
+      if (st) st.restoredKeys.clear();
+      ed.innerHTML = ''; setEmpty(ed, true);
+    }
     for (const c of queryAll(form, CHIP_SEL)) c.remove?.();
     for (const inp of queryAll(form, FIELD_SEL)) if ('value' in inp) inp.value = '';
   }

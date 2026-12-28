@@ -386,6 +386,9 @@ fn session_naming_outbound_grants_and_native_task_gates() {
     assert!(hive.instructions(&nt_row).contains(long_tail), "long owner follow-up (>20k chars) must never be truncated");
     // 12. Immediate add_tasks enforcement on native workers: blocks non-meta tools & done=true until add_tasks runs.
     assert_eq!(super::gates::extract_substantive_owner_prompt("Message from owner: Fix left sidebar", true), Some("Fix left sidebar".into()));
+    assert_eq!(super::gates::extract_substantive_owner_prompt("Message from owner about task #42: update?", true), Some("update?".into()));
+    assert_eq!(super::gates::extract_substantive_owner_prompt("From owner about task #42: Clarification selected: continue, why did this fail?", true), Some("continue, why did this fail?".into()));
+    assert_eq!(super::gates::extract_substantive_owner_prompt("Message from owner: Clarification selected: Approve & build", true), None);
     for skip in ["You are a Hive worker executing one scoped task.", "Message from orchestrator: Check-in", "Approved & running apr-123: Run on Mac"] { assert_eq!(super::gates::extract_substantive_owner_prompt(skip, true), None); }
     assert_eq!(super::gates::extract_substantive_owner_prompt("work", false), None);
     hive.evidence.lock().unwrap().entry(nt_aid).or_default().needs_add_task = Some("Fix left sidebar".into());
@@ -407,7 +410,7 @@ fn autonomous_marketplace_discovery_install_and_use_interface() {
     let ui_schema = super::tool_schema::worker(&[]).into_iter().find(|t| t["name"] == "ui").unwrap();
     let ui_desc = s(&ui_schema["description"]);
     assert!(ui_desc.contains("search_addons") && ui_desc.contains("install_addon") && !ui_desc.contains("task_view") && !ui_desc.contains("use_interface"));
-    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("Conversational default") && planner::WORKER.contains("Full-stack feature removal") && !planner::WORKER.contains("task_view") && !planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
+    assert!(planner::WORKER.contains("search_addons") && planner::WORKER.contains("Conversational default") && planner::WORKER.contains("still require `add_tasks`+`end_tasks`") && planner::WORKER.contains("Full-stack feature removal") && !planner::WORKER.contains("task_view") && !planner::WORKER.contains("use_interface") && planner::WORKER.len() < 4500);
 
     let editor_html = r#"<!doctype html><meta charset="utf-8"><title>Rich Email & Newsletter Editor</title><div id="toolbar"><button data-cmd="ul">Bullets</button><button data-cmd="ol">Numbered</button></div><div id="editor" contenteditable="true"></div><script>window.hive.setState({ready:true});window.hive.action;</script>"#;
     let bundle_json = json!({

@@ -152,6 +152,20 @@ test('reconnectLocal recovers local token rotation, rejects invalid links, and p
   const healed = await lrec.reconnectLocal({ server: lrec.LOCAL, token: 'stale-tok', id: 'b-1', name: 'Safari' });
   assert.deepEqual([healed?.server, healed?.token, srec.hive?.token], [lrec.LOCAL, 'fresh-local-tok', 'fresh-local-tok']);
   await assert.rejects(() => lrec.joinTicket('bad-link'), /Paste an https:\/\//);
+  // A transient blip on a configured remote Edge server must NOT overwrite pairing with local :8790.
+  const remoteUrl = 'https://edge.example.workers.dev';
+  let localPairCalled = false;
+  const { lib: lrem, stored: srem } = hive({
+    fetch: async (u) => {
+      if (u.startsWith(remoteUrl)) throw new Error('network down');
+      if (u === `${lrem.LOCAL}/health`) return new Response('{"ok":true}', { status: 200 });
+      if (u === `${lrem.LOCAL}/api/me`) return new Response('{"error":"unauthorized"}', { status: 401 });
+      if (u === `${lrem.LOCAL}/api/pair`) { localPairCalled = true; return new Response('{"token":"wrong"}', { status: 200 }); }
+      return new Response('{}', { status: 404 });
+    },
+  });
+  const remRes = await lrem.reconnectLocal({ server: remoteUrl, token: 'edge-tok', id: 'b-2', name: 'Safari' });
+  assert.deepEqual([remRes, localPairCalled, srem.hive], [null, false, undefined]);
   const html = code('popup.html'), pop = code('popup.js');
   assert.ok(/#pair\{[^}]*width:100%/.test(html) && /#ticketForm\{[^}]*display:flex[^}]*max-width:100%/.test(html) && /#join\{[^}]*flex:none[^}]*white-space:nowrap/.test(html));
   assert.ok(pop.includes('Run local Hive Server to connect automatically, or paste a pairing link from Hive → Settings.'));
@@ -1011,6 +1025,11 @@ test('chrome.alarms keepalive registers hive-keepalive & wake listeners, restart
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual([calls.filter((p) => p === '/api/node/hello').length, calls.filter((p) => p.startsWith('/api/node/next')).length], [2, 1]);
     h.listeners.onInstalled(); assert.ok(h.alarmsCleared.includes('hive'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.filter((p) => p === '/api/node/hello').length, 3, 'onInstalled must force an immediate hello even inside HELLO_INTERVAL_MS');
+    h.listeners.onStartup();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.filter((p) => p === '/api/node/hello').length, 4, 'onStartup must force an immediate hello even inside HELLO_INTERVAL_MS');
   } finally { if (releasePoll) releasePoll(); h.dispose(); }
 });
 

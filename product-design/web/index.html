@@ -320,8 +320,6 @@ const ASK_FIRST = new Set(['payment_card', 'destructive_shell', 'git_push', 'ins
 const canAlwaysAllow = a => a?.can_always_allow != null ? Boolean(a.can_always_allow) : !ASK_FIRST.has(String(a?.action || '').trim().toLowerCase());
 const cleanApprovalSummary = s => String(s || '').trim().replace(/^Run on (?:Mac|Windows|VM):\s*/i, '');
 const openApprovalComments = new Set();
-const openApprovalEdits = new Set();
-const approvalDraftEdits = new Map();
 function toggleApprovalComment(btn) {
   const box = btn.closest('[data-id]'); if (!box) return;
   const id = box.dataset.id;
@@ -332,31 +330,7 @@ function toggleApprovalComment(btn) {
     if (!row.hidden) row.querySelector('input')?.focus();
   }
 }
-function toggleApprovalEdit(btn) {
-  const box = btn.closest('[data-id]'); if (!box) return;
-  const id = box.dataset.id;
-  if (openApprovalEdits.has(id)) {
-    const s = box.querySelector('.ap-edit-subject')?.value;
-    const b = box.querySelector('.ap-edit-body')?.value;
-    if (s != null || b != null) approvalDraftEdits.set(id, { subject: s ?? '', body: b ?? '' });
-    openApprovalEdits.delete(id);
-  } else {
-    openApprovalEdits.add(id);
-  }
-  barSig = ''; renderBar();
-  if (openApprovalEdits.has(id)) document.querySelector(`[data-id="${CSS.escape(id)}"] .ap-edit-body`)?.focus();
-}
-function onApprovalEditInput(el) {
-  const box = el.closest('[data-id]'); if (!box) return;
-  const id = box.dataset.id;
-  approvalDraftEdits.set(id, {
-    subject: box.querySelector('.ap-edit-subject')?.value ?? '',
-    body: box.querySelector('.ap-edit-body')?.value ?? '',
-  });
-  const approveBtn = box.querySelector('.ap-approve-btn');
-  if (approveBtn) approveBtn.textContent = 'Allow edited';
-}
-const approvals = list => approvalsHtml(list, { openApprovalComments, openApprovalEdits, approvalDraftEdits, cleanApprovalSummary, canAlwaysAllow, esc });
+const approvals = list => approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, canAlwaysAllow, esc });
 function renderBar() {
   const aps = view === 'agents' ? [] : (state.approvals || []);
   const html = (offline ? `<div class="banner off"><span><b>Can't reach Hive</b><small>${esc(offline)}</small></span><button class="btn" onclick="retry(this)">Retry</button></div>` : '') + approvals(aps);
@@ -365,22 +339,14 @@ function renderBar() {
 async function decide(btn, action, alwaysAllow = false) {
   const box = btn.closest('[data-id]'), id = box.dataset.id, field = box.querySelector('.approval-comment input'), comment = field?.value.trim() || '';
   if (action === 'comment' && !comment) return field?.focus();
-  const editSubEl = box.querySelector('.ap-edit-subject'), editBodyEl = box.querySelector('.ap-edit-body');
-  const savedDraft = approvalDraftEdits.get(id);
-  const editedSubj = action === 'approve' ? (editSubEl ? editSubEl.value.trim() : (savedDraft?.subject || '').trim()) : '';
-  const editedBody = action === 'approve' ? (editBodyEl ? editBodyEl.value.trim() : (savedDraft?.body || '').trim()) : '';
   box.querySelectorAll('button,input,textarea').forEach(b => b.disabled = true);
   const wg = waitingGuard.markCleared({ approvalId: id, tasks: state.tasks, approvals: state.approvals });
   indexTasks(); renderBar(); renderTop(); refresh();
   try {
     const payload = { action, decision: action, comment, approved: action === 'approve', ...(alwaysAllow && action === 'approve' ? { always_allow: true } : {}) };
-    if (editedSubj) payload.edited_subject = editedSubj;
-    if (editedBody) payload.edited_body = editedBody;
     await api(`/api/approvals/${encodeURIComponent(id)}/decide`, payload);
     if (field) field.value = '';
     openApprovalComments.delete(id);
-    openApprovalEdits.delete(id);
-    approvalDraftEdits.delete(id);
     tick();
   } catch (e) { waitingGuard.rollback(wg); alert(e.message); tick(); }
   finally { box.querySelectorAll('button,input,textarea').forEach(b => b.disabled = false); }
@@ -1329,7 +1295,7 @@ const renderV5SubagentLogsHtml = (subRows, subName = 'Subagent', subObj = null, 
 const v5 = createCalmRailV5Controller({ api, esc, byId: () => byId, getState: () => state, tick, openSearch: () => $('#search').click(), openLightbox, renderMd: renderRichOutcomeHtml, renameSession, pauseTask, resumeTask: async id => { const wg = waitingGuard.markCleared({ taskIds: [Number(id)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); v5.render(true); try { await resumeTask(id); } catch (e) { waitingGuard.rollback(wg); throw e; } }, retireTask, togglePin, markWaitingCleared: ({ taskIds = [], approvalId = '' } = {}) => { const g = waitingGuard.markCleared({ taskIds, approvalId, tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); return g; }, rollbackWaitingCleared: g => { waitingGuard.rollback(g); tick(); }, onMarkAllReadLocal: (ids, projKey = '', isGlobal = false, agentId = 0) => { const wall = Date.now(); let maxTs = Number(state.now || 0); for (const id of ids || []) { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t) { maxTs = Math.max(maxTs, Number(t.updated) || 0); readGuard.markRead(t, wall, state.now || 0); } } if (isGlobal) readGuard.markProjectCleared('*', wall, maxTs, state.projects); else if (projKey) { const pm = findProjectMeta(projKey, state.projects); if (!agentId || Number(pm?.lead_agent_id || 0) === Number(agentId)) readGuard.markProjectCleared(pm?.slug || projKey, wall, maxTs, state.projects); } }, markTaskRead: id => { keepUnreadTasks.delete(+id); const t = byId.get(+id); if (t && isPanelTaskUnread(t)) setPanelTaskReviewed(+id, true); }, markTaskReadOnLeave: id => { const t = byId.get(+id); if (shouldAutoMarkReadOnLeave(t, keepUnreadTasks)) setPanelTaskReviewed(+id, true); }, fetchOutcome: id => fetchPanelTaskOutcome(id), renderSessionLogs: renderV5LogsHtml, renderSubagentLogs: renderV5SubagentLogsHtml, renderErrorRecovery: t => clarifyNeedsHtml(t, needsText(t) || t.why || t.need || 'Needs attention', esc, accountList.filter(a => a.signed_in), false), ensureSettingsData: () => { if (!pairTicket) loadPairTicket(false); if (!build) loadChangelog(); if (!voiceStatus) loadVoiceStatus(); if (!accountList.length) accounts(); if (!creds.length) api('/api/credentials').then(r => { creds = r.credentials || []; v5.render(true); }).catch(() => {}); }, renderSettingsBody: () => devicesPageHtml({ state, settingsTab, voiceStatus, voiceSaving, ttsStatus, ttsInstalling, ttsSpeaking, pairTicket, pairRevealed, pairNote, build, accountList, quotaInfo, sources: SOURCES, vaultHtml: vaultSectionHtml(creds, addCredOpen, vaultExpanded, credQuery, esc), ago, esc }), renderApprovals: aps => approvals(aps), getTaskOutcomeText: t => taskOutcomes.get(Number(t?.id))?.outcome || t?.outcome || '', renderTaskOutcome: (t, sessSubs = []) => { const iid = Number(t.id), det = taskOutcomes.get(iid), pTasks = sortPanelTasks(panelTasksFor(t)), revView = syncViewedOutcomeRev(viewedOutcomeRev, iid, det, t.updated), mdOpts = projectContextFor(t.project); if ((!det || (Number(t.updated) > 0 && Number(det.updated || 0) < Number(t.updated))) && !taskOutcomeLoading.has(iid) && !taskOutcomeErrors.has(iid)) fetchPanelTaskOutcome(iid); const inlineDecision = !hasStructuredReviewFields(t.clarify) && !hasStructuredReviewFields(det?.clarify) && t.status === 'needs' && !hasPendingApprovalFor(t, state.approvals) && !isNeedsError(t) && answeredClarify.get(iid) !== clarifyKey(t) ? t : null; return decorateTaskWorkspaceHtml(taskOutcomeWorkspaceHtml({ inspected: t, det, pTasks, subagents: sessSubs, replyTargets: v5.getFollowUpsFor(t), ttsSpeaking, loading: taskOutcomeLoading.has(iid), failed: taskOutcomeErrors.has(iid), hasCanvas: hasCanvas(t), kept: keepUnreadTasks.has(iid), now: state.now || Date.now(), ago, stepInfo, esc, inlineDecision, selectedOptionIndex: null, revView, ...mdOpts }), t, pTasks, esc).replace(/<div class="sub-live-card"/g, '<div class="sub-live-card" role="button" tabindex="0"'); } });
 bindStructuredReviewHandlers({ api, getClarify: tid => { const t = byId.get(+tid), d = taskOutcomes.get(+tid); return hasStructuredReviewFields(t?.clarify) ? t.clarify : (hasStructuredReviewFields(d?.clarify) ? d.clarify : null); }, onSubmitted: tid => { const t = byId.get(tid); if (t) answeredClarify.set(tid, clarifyKey(t)); waitingGuard.markCleared({ taskIds: [Number(tid)], tasks: state.tasks, approvals: state.approvals }); indexTasks(); renderTop(); tick(); }, note, rerender: () => { viewSig = null; v5.render(true); } });
 Object.assign(window, { openAutopilotDialog, openGenerateMacAppDialog, setSettingsTab, setAutonomyMode, toggleApprovalPolicy, pauseTask, resumeTask, handoffSession, importHiveSetup, setTaskRailFilter, openSingleKbDialog, showQuoteDialog: t => showQuoteDialog(t, esc), toggleRawLogs: () => { showRawAgentLogs = !showRawAgentLogs; viewSig = null; renderChat(false); }, newAgent, syncComposer, closeSession, openSubagentHistory, closeSubHistory, refreshSubHistory, openPanelTask: id => v5.isActive() ? v5.openTask(id) : openPanelTask(id), closePanelTask, selectOutcomeRev, toggleKeepUnreadTask, setPanelTaskReviewed, openOrchestrator, openHiveTarget, toggleSubRail, setSubRailTab, toggleWebReply, openQuotePreview, deployOracleVm, copyOracleRetry, loadQuota, toggleAiPop, pickAiOpt, accounts, go, addRule, delRule, overrideRule, toggleUsage, toggleManager, toggleManagerSec, runConsolidation, resolveDecision, restoreArchived, answerClarify, switchTaskProvider, setLearnAi, loadAuditPlan, toggleAuditStep, startAudit, dismissAudit, copyText, opened, setAppsTab, setDataTab, openAlwaysOn, setKbQuery, toggleKbOrigin, toggleLearn, toggleLearnExclude, toggleIndexContinuous, toggleDevMode, setLearnFocus, startLearn, toggleAddCred, setCredQuery, saveCred, delCred, delObj, setPane, loadPairTicket, copyPairTicket, toggleRevealPair, setVoiceSetting,
-  openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, toggleApprovalEdit, onApprovalEditInput, setApprovalPolicy, retry });
+  openChat: id => v5.isActive() ? v5.openAgentForTask(id) : openChat(id), retireTask, loadOlder, restoreReview, markDone, enableVoice, openLightbox, openFileViewer, downloadLocalVoice, dismissVoiceDl, reinstallIOSApp, toggleWebPoint, delApp, importApp, copyLink, findMarket, installAddon, tweakApp, openAddonDetail, decide, toggleApprovalComment, setApprovalPolicy, retry });
 document.addEventListener('click', e => {
   if (!e.target.closest('#more summary')) $('#more').open = false;
   document.querySelectorAll('.ov-menu[open]').forEach(el => { if (!el.contains(e.target)) el.open = false; });

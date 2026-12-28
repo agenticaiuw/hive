@@ -509,6 +509,10 @@ private final class EscapePanel: QuickBarPanel {
     var onEscape: (() -> Void)?
     private var dragDown: NSPoint?, dragOrigin: NSPoint?, dragging = false
     override func cancelOperation(_ sender: Any?) { onEscape?() }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let tv = firstResponder as? ChatTextView, tv.handleUndoRedoKey(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
     override func keyDown(with event: NSEvent) {
         if VoiceEngine.isCancelKey(keyCode: event.keyCode, flags: event.modifierFlags) { onEscape?(); return }
         super.keyDown(with: event)

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 PKG="$ROOT/automation/desktop/package.sh"
 SYNC="$ROOT/automation/desktop/mac/RuntimeSync.swift"
+IDE="$ROOT/automation/desktop/mac/HiveIDE.swift"
 REL="$ROOT/.github/workflows/release.yml"
 
 pass=0
@@ -14,35 +15,36 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 sh -n "$PKG" || fail "package.sh failed POSIX sh -n"
 ok "package.sh passes sh -n"
 
-# 2. package.sh mac-fast, incremental reuse, HiveLocalFast, and mac-install verification
+# 2. package.sh mac-fast notarization-by-default, always-rebuild Safari.appex, and safe mac-install verification
 grep -q '"\$1" = "mac-fast"' "$PKG" || fail "package.sh missing mac-fast subcommand"
 [ "$(grep -c '"\$1" = "mac-fast"' "$PKG")" = "1" ] || fail "package.sh should check \$1 = mac-fast exactly once (use fast_mode after shift)"
+grep -q 'do_notarize=1' "$PKG" || fail "package.sh must default do_notarize=1 so Safari never hides Hive.appex"
+grep -q -- '--no-notarize' "$PKG" || fail "package.sh missing explicit --no-notarize dev-only flag"
 grep -q -- '--notarize' "$PKG" || fail "package.sh missing --notarize flag"
 grep -q -- '--install' "$PKG" || fail "package.sh missing --install flag"
 grep -q -- '--no-stage' "$PKG" || fail "package.sh missing --no-stage flag"
 grep -q 'target/Hive.app' "$PKG" || fail "package.sh missing default target/Hive.app output"
 grep -q 'pending-update' "$PKG" || fail "package.sh missing pending-update staging"
+grep -q '"\$notarize_status" = "notarized"' "$PKG" || fail "package.sh must refuse staging unnotarized builds to pending-update"
 grep -q 'ditto --noqtn' "$PKG" || fail "package.sh missing ditto --noqtn staging"
 grep -q 'plist_get "\$inst_plist" HiveGitSha' "$PKG" || fail "package.sh missing HiveGitSha read"
 grep -q 'cargo build --release -p hive -p hive-server' "$PKG" || fail "package.sh missing incremental cargo build fallback"
 for p in 'automation/desktop/*.rs' 'automation/desktop/harness' 'cloud' 'Cargo.toml' 'Cargo.lock'; do
   grep -Fq "$p" "$PKG" || fail "package.sh missing Rust change path $p"
 done
-for p in 'automation/browser' 'product-design/web/chat.js'; do
-  grep -Fq "$p" "$PKG" || fail "package.sh missing Safari change path $p"
-done
 grep -q 'swiftc -O -parse-as-library -target "\$host_arch-apple-macos14"' "$PKG" || fail "package.sh missing native-arch HiveIDE swiftc build"
-grep -q '<key>HiveLocalFast</key><true/>' "$PKG" || fail "package.sh missing HiveLocalFast plist flag"
-grep -q 'com.apple.quarantine' "$PKG" || fail "package.sh missing quarantine strip"
-grep -q 'elapsed=' "$PKG" || fail "package.sh missing elapsed timing output"
-grep -q 'is_trusted_local_fast_bundle' "$PKG" || fail "package.sh mac-install missing local-fast verification helper"
-grep -q 'codesign --verify --deep --strict' "$PKG" || fail "package.sh mac-install missing strict deep codesign verify"
-grep -q 'app.hive.mac' "$PKG" || fail "package.sh mac-install missing bundle ID check"
+! grep -q 'HiveLocalFast' "$PKG" || fail "package.sh must NOT write or trust unnotarized HiveLocalFast bundles"
+! grep -q 'is_trusted_local_fast_bundle' "$PKG" || fail "package.sh mac-install must NOT bypass spctl for local-fast bundles"
+! grep -q 'reuse_safari=1' "$PKG" || fail "package.sh must ALWAYS rebuild Safari.appex cleanly (no reuse_safari=1 skip)"
+grep -q 'spctl -a -t exec -vv "\$src"' "$PKG" || fail "package.sh mac-install missing spctl verification"
+grep -q 'xcrun stapler validate "\$src"' "$PKG" || fail "package.sh mac-install missing xcrun stapler validate"
 grep -q 'HIVE_ALLOW_UNNOTARIZED:-0' "$PKG" || fail "package.sh mac-install lost HIVE_ALLOW_UNNOTARIZED guard"
 grep -q 'replaceItemAt' "$PKG" || fail "package.sh mac-install lost atomic replaceItemAt"
-grep -q 'pluginkit' "$PKG" || fail "package.sh mac-install lost pluginkit registration"
+grep -q 'pluginkit -e use -i app.hive.mac.safari' "$PKG" || fail "package.sh mac-install missing pluginkit -e use enable"
+grep -q 'pluginkit -r' "$PKG" || fail "package.sh mac-install missing stale pluginkit cleanup"
+grep -q '\${dest}\.new' "$PKG" || fail "package.sh mac-install missing stale Hive.app.new cleanup"
 grep -q 'lsreg' "$PKG" || fail "package.sh mac-install lost lsregister"
-ok "package.sh defines mac-fast, incremental reuse, HiveLocalFast, and safe mac-install"
+ok "package.sh enforces notarization+stapling, always rebuilds Safari.appex, and cleans/enables pluginkit"
 
 # 2b. Behavioral check on mac-install trust gate using stubbed macOS tools
 TMP="$(mktemp -d)"
@@ -52,16 +54,12 @@ mkdir -p "$STUB" "$TMP/fake.app/Contents" "$TMP/pkg_root/automation/desktop"
 cp "$PKG" "$TMP/pkg_root/automation/desktop/package.sh"
 cat > "$STUB/spctl" <<'EOF'
 #!/bin/sh
-exit 1
+[ "${STUB_SPCTL_OK:-0}" = "1" ] && exit 0 || exit 1
 EOF
-cat > "$STUB/codesign" <<'EOF'
+cat > "$STUB/xcrun" <<'EOF'
 #!/bin/sh
-if [ "$1" = "--verify" ]; then
-  [ "${STUB_CODESIGN_OK:-1}" = "1" ] && exit 0 || exit 1
-fi
-if [ "$1" = "-dv" ]; then
-  echo "TeamIdentifier=${STUB_SRC_TEAM:-TEAM123456}" >&2
-  exit 0
+if [ "$1" = "stapler" ] && [ "$2" = "validate" ]; then
+  [ "${STUB_STAPLER_OK:-0}" = "1" ] && exit 0 || exit 1
 fi
 exit 0
 EOF
@@ -71,56 +69,51 @@ cat > "$STUB/pgrep" <<'EOF'
 echo 99999
 exit 0
 EOF
-mkdir -p "$TMP/usr_libexec"
-cat > "$TMP/usr_libexec/PlistBuddy" <<'EOF'
-#!/bin/sh
-case "$2" in
-  "Print :HiveLocalFast") echo "${STUB_LOCAL_FAST:-false}" ;;
-  "Print :CFBundleIdentifier") echo "${STUB_BUNDLE_ID:-app.hive.mac}" ;;
-  *) echo "" ;;
-esac
-EOF
-chmod +x "$STUB/spctl" "$STUB/codesign" "$STUB/pgrep" "$TMP/usr_libexec/PlistBuddy"
-sed "s|/usr/libexec/PlistBuddy|$TMP/usr_libexec/PlistBuddy|g" "$PKG" > "$TMP/pkg_root/automation/desktop/package.sh"
+chmod +x "$STUB/spctl" "$STUB/xcrun" "$STUB/pgrep"
 
-# Case A: unnotarized non-local-fast bundle must be refused (exit 1)
-if PATH="$STUB:$PATH" STUB_LOCAL_FAST=false sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1; then
-  fail "mac-install allowed unnotarized non-local-fast bundle"
+# Case A: unnotarized bundle (spctl fails) must be refused (exit 1)
+if PATH="$STUB:$PATH" STUB_SPCTL_OK=0 STUB_STAPLER_OK=1 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1; then
+  fail "mac-install allowed bundle failing spctl"
 fi
-# Case B: HiveLocalFast=true but wrong bundle ID must be refused (exit 1)
-if PATH="$STUB:$PATH" STUB_LOCAL_FAST=true STUB_BUNDLE_ID=com.evil.app sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1; then
-  fail "mac-install allowed HiveLocalFast bundle with wrong bundle ID"
+# Case B: spctl passes but missing stapled ticket must be refused (exit 1)
+if PATH="$STUB:$PATH" STUB_SPCTL_OK=1 STUB_STAPLER_OK=0 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1; then
+  fail "mac-install allowed unstapled bundle"
 fi
-# Case C: HiveLocalFast=true but failing codesign must be refused (exit 1)
-if PATH="$STUB:$PATH" STUB_LOCAL_FAST=true STUB_BUNDLE_ID=app.hive.mac STUB_CODESIGN_OK=0 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1; then
-  fail "mac-install allowed HiveLocalFast bundle failing codesign"
-fi
-# Case D: valid HiveLocalFast bundle passes trust gate (hits open-app exit 2)
+# Case C: both spctl and stapler validate pass -> hits open-app exit 2
 set +e
-PATH="$STUB:$PATH" STUB_LOCAL_FAST=true STUB_BUNDLE_ID=app.hive.mac STUB_CODESIGN_OK=1 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1
+PATH="$STUB:$PATH" STUB_SPCTL_OK=1 STUB_STAPLER_OK=1 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1
 rc=$?
 set -e
-[ "$rc" = "2" ] || fail "expected valid HiveLocalFast bundle to pass trust gate (exit 2), got exit $rc"
+[ "$rc" = "2" ] || fail "expected notarized+stapled bundle to pass trust gate (exit 2), got exit $rc"
+# Case D: explicit HIVE_ALLOW_UNNOTARIZED=1 override -> hits open-app exit 2
+set +e
+PATH="$STUB:$PATH" STUB_SPCTL_OK=0 STUB_STAPLER_OK=0 HIVE_ALLOW_UNNOTARIZED=1 sh "$TMP/pkg_root/automation/desktop/package.sh" mac-install "$TMP/fake.app" "$TMP/dest.app" >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "2" ] || fail "expected HIVE_ALLOW_UNNOTARIZED=1 override to pass trust gate (exit 2), got exit $rc"
 ok "mac-install trust gate behavioral tests pass"
 
-# 3. RuntimeSync.swift checks
+# 3. RuntimeSync.swift & HiveIDE.swift checks
 lines=$(wc -l < "$SYNC" | tr -d ' ')
 [ "$lines" -lt 1000 ] || fail "RuntimeSync.swift exceeded 1000 LOC ($lines)"
 ! grep -q 'JSONSerialization\.data(withJSONObject:' "$SYNC" || fail "RuntimeSync.swift contains raw JSONSerialization.data"
-grep -q 'func isTrustedLocalFastBundle(at path: String) -> Bool' "$SYNC" || fail "RuntimeSync.swift missing isTrustedLocalFastBundle"
-grep -q 'HiveLocalFast' "$SYNC" || fail "RuntimeSync.swift missing HiveLocalFast check"
-grep -q 'app\.hive\.mac' "$SYNC" || fail "RuntimeSync.swift missing app.hive.mac check"
-grep -q '"--verify", "--deep", "--strict"' "$SYNC" || fail "RuntimeSync.swift missing strict deep codesign verify"
-grep -q 'teamIdentifier(at:' "$SYNC" || fail "RuntimeSync.swift missing TeamIdentifier check"
-grep -q 'func isAllowedLocalFastPath(' "$SYNC" || fail "RuntimeSync.swift missing isAllowedLocalFastPath"
-grep -q 'func stageNotarizedApp(.*allowLocalFast: Bool = false)' "$SYNC" || fail "RuntimeSync.swift stageNotarizedApp must default allowLocalFast=false"
-grep -q 'func standaloneInstallScript(reopen: Bool, allowLocalFast: Bool = false)' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript must default allowLocalFast=false"
+! grep -qE 'HiveLocalFast|isTrustedLocalFastBundle|isAllowedLocalFastPath|allowLocalFast' "$SYNC" || fail "RuntimeSync.swift must NOT contain unnotarized local-fast bypasses"
+grep -q 'func isNotarizedAndStapled(at path: String) -> Bool' "$SYNC" || fail "RuntimeSync.swift missing isNotarizedAndStapled"
+grep -q '"stapler", "validate"' "$SYNC" || fail "RuntimeSync.swift missing xcrun stapler validate check"
+grep -q 'func stageNotarizedApp(from source: String, to pending: String, minExeDate: Date, unnotarizedError: String)' "$SYNC" || fail "RuntimeSync.swift altered stageNotarizedApp signature"
+grep -q 'func standaloneInstallScript(reopen: Bool)' "$SYNC" || fail "RuntimeSync.swift altered standaloneInstallScript signature"
+grep -q 'pluginkit -e use -i app.hive.mac.safari' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript missing pluginkit -e use"
+grep -q 'Hive.app.new' "$SYNC" || fail "RuntimeSync.swift standaloneInstallScript missing stale Hive.app.new cleanup"
+grep -q '"automation/browser", "automation/desktop/package.sh"' "$SYNC" || fail "RuntimeSync.swift missing Safari/package.sh dirty check"
+grep -q 'HiveInstance.registerSafariExtension()' "$SYNC" || fail "RuntimeSync.swift didWakeNotification missing registerSafariExtension"
 grep -q 'func buildLocalFastMacUpdate()' "$SYNC" || fail "RuntimeSync.swift missing buildLocalFastMacUpdate"
 grep -q 'func macUpdatePhase(staleOnDisk: Bool, stagedPending: Bool, newerSourceAvailable: Bool)' "$SYNC" || fail "RuntimeSync.swift altered macUpdatePhase signature"
-! (grep -n 'unpackedApp' "$SYNC" | grep -q 'allowLocalFast') || fail "remote GitHub download must NEVER enable allowLocalFast"
 ! (awk '/func installMacApp\(\)/,/func restartToApplyMacUpdate\(\)/' "$SYNC" | grep -qE 'quitCompletely|NSApp\.terminate') || fail "installMacApp must never quit Hive"
 ! (awk '/func standaloneInstallScript/,/^    \}/' "$SYNC" | grep -v '^[[:space:]]*//' | grep -q "'") || fail "standaloneInstallScript must not contain single quotes (embedded inside sh -c)"
-ok "RuntimeSync.swift keeps local-fast trust verified and remote downloads strictly spctl-gated ($lines LOC)"
+grep -q 'func staleSafariExtensionPaths(' "$IDE" || fail "HiveIDE.swift missing staleSafariExtensionPaths helper"
+grep -q 'pluginkit.*-e.*use.*app.hive.mac.safari' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing pluginkit -e use"
+grep -q 'lsregisterPath' "$IDE" || fail "HiveIDE.swift registerSafariExtension missing lsregister"
+ok "RuntimeSync.swift ($lines LOC) & HiveIDE.swift strictly enforce notarization+stapling and Safari auto-heal"
 
 # 4. .github/workflows/release.yml YAML & CI speedup checks
 python3 - "$REL" <<'PY'

@@ -7,7 +7,7 @@ import WebKit
 // Locked-down HTML renderer so outbound email/announcement/media approvals show playable media and clickable links.
 struct ApprovalHTMLPreview: NSViewRepresentable {
     let html, base, token: String
-    nonisolated static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}video,audio{max-width:100%;max-height:100%;max-height:calc(100vh - 24px);border-radius:8px;background:#000;display:block}a{color:#5b9bf8}</style>"
+    nonisolated static let csp = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;\"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13px/1.5 Inter,-apple-system,BlinkMacSystemFont,sans-serif;overflow-wrap:anywhere}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>"
     nonisolated static func rewriteHTML(_ html: String, base: String, token: String) -> String {
         guard !base.isEmpty, let re = try? NSRegularExpression(pattern: #"(?i)\b(src|href|poster)\s*=\s*(["'])((?:/api/files/|/app/)[^"']*)\2"#) else { return html }
         let out = NSMutableString(string: html)
@@ -53,17 +53,6 @@ struct ApprovalHTMLPreview: NSViewRepresentable {
     }
 }
 
-struct ApprovalRef: Equatable, Hashable { let target, label, icon: String; let isLocal: Bool }
-private struct ChipWrap: Layout {
-    private func rows(_ w: CGFloat, _ sub: Subviews) -> (CGSize, [CGPoint]) {
-        var x: CGFloat = 0, y: CGFloat = 0, h: CGFloat = 0, mw: CGFloat = 0, pts: [CGPoint] = []
-        for v in sub { let s = v.sizeThatFits(.init(width: w, height: nil)); if x > 0 && x + s.width > w { y += h + 6; x = 0; h = 0 }; pts.append(.init(x: x, y: y)); mw = max(mw, x + s.width); x += s.width + 6; h = max(h, s.height) }
-        return (.init(width: min(w, mw), height: y + h), pts)
-    }
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { rows(proposal.width ?? .infinity, subviews).0 }
-    func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) { for (v, p) in zip(subviews, rows(b.width, subviews).1) { v.place(at: .init(x: b.minX + p.x, y: b.minY + p.y), proposal: .init(width: b.width, height: nil)) } }
-}
-
 // One thing waiting on you: flexible consequence-labeled decision overlay with exact rendered outbound preview when sending/publishing.
 struct ApprovalCard: View {
     let a: ApprovalItem
@@ -73,47 +62,15 @@ struct ApprovalCard: View {
     @State private var sending = false
     @State private var showDetails = false
     @State private var showComment = false
-    @State private var expandPreview = false
-    @State private var editingPreview = false
-    @State private var editedSubject = ""
-    @State private var editedBody = ""
     @State private var actionError = ""
-
-    private static func editablePlainText(_ preview: OutboundPreview) -> String {
-        if !preview.body.isEmpty { return preview.body }
-        guard preview.hasHtml else { return "" }
-        let spaced = preview.html
-            .replacingOccurrences(of: #"(?i)<\s*br\s*/?\s*>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)</\s*(p|div|li|tr|h[1-6])\s*>"#, with: "\n", options: .regularExpression)
-            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        return spaced
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasInlineEdits: Bool {
-        guard let p = a.outboundPreview, editingPreview || !editedBody.isEmpty || !editedSubject.isEmpty else { return false }
-        let baseBody = Self.editablePlainText(p)
-        let sChanged = !editedSubject.isEmpty && editedSubject.trimmingCharacters(in: .whitespacesAndNewlines) != p.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bChanged = !editedBody.isEmpty && editedBody.trimmingCharacters(in: .whitespacesAndNewlines) != baseBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        return sChanged || bChanged
-    }
 
     private func send(_ action: String, alwaysAllow: Bool = false) {
         let note = comment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sending && (action != "comment" || !note.isEmpty) else { return }
         sending = true
-        let sub = (action == "approve" && hasInlineEdits) ? editedSubject : ""
-        let bod = (action == "approve" && hasInlineEdits) ? editedBody : ""
         Task {
             actionError = ""
-            if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow, editedSubject: sub, editedBody: bod) {
+            if await s.decide(a, action: action, comment: note, alwaysAllow: alwaysAllow) {
                 comment = ""
                 if action == "comment" { showComment = false }
                 hud.expandedReview = false
@@ -125,62 +82,11 @@ struct ApprovalCard: View {
         }
     }
 
-    nonisolated static func extractRefs(detail: String?, targetUrl: String, preview: OutboundPreview? = nil) -> [ApprovalRef] {
-        let vids: Set<String> = ["mp4", "mov", "m4v", "webm"], auds: Set<String> = ["mp3", "m4a", "wav"], imgs: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
-        let exts = vids.union(auds).union(imgs).union(["pdf", "html", "md", "txt", "json", "csv", "zip"]), trim = CharacterSet(charactersIn: ".,;:!?)'\"\\")
-        var seen: [String: Int] = [:], out: [ApprovalRef] = []
-        let addRef: (String, String?, String?) -> Void = { cand, hint, ico in
-            var raw = cand.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: trim)
-            let l0 = raw.lowercased(); guard !raw.isEmpty, !["#", "javascript:", "mailto:", "data:", "blob:"].contains(where: { l0.hasPrefix($0) }) else { return }
-            if l0.hasPrefix("file://") { raw = (URL(string: raw).flatMap { $0.isFileURL ? $0.path : nil }) ?? (String(raw.dropFirst(7)).removingPercentEncoding ?? String(raw.dropFirst(7))) }
-            let low = raw.lowercased(), isUrl = low.hasPrefix("http://") || low.hasPrefix("https://"), isHive = low.hasPrefix("hive://"), isSrv = low.hasPrefix("/api/files/") || low.hasPrefix("/app/"), isLocal = !isUrl && !isSrv && !isHive
-            let key = isLocal ? ((raw.hasPrefix("/") || raw.hasPrefix("~")) ? (raw as NSString).expandingTildeInPath : raw.lowercased()) : (isUrl ? raw.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() : raw)
-            let u = (isUrl || isHive) ? URL(string: raw) : URL(fileURLWithPath: raw), pathPart = (u?.path ?? raw).split(separator: "?").first.map(String.init) ?? raw
-            let ext = (pathPart as NSString).pathExtension.lowercased(), hExt = ((hint ?? "") as NSString).pathExtension.lowercased(), eff = exts.contains(ext) ? ext : (exts.contains(hExt) ? hExt : ext), last = (pathPart as NSString).lastPathComponent
-            let icon = vids.contains(eff) ? "play.fill" : auds.contains(eff) ? "waveform" : imgs.contains(eff) ? "photo" : (ico ?? (isUrl && !exts.contains(eff) ? "globe" : "doc.text"))
-            let cleanHint = (hint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if let idx = seen[key] {
-                let p = out[idx], gen = p.label.hasPrefix("File #") || p.label.hasPrefix("Video #") || p.label.hasPrefix("Audio #")
-                out[idx] = .init(target: p.target, label: (gen && !cleanHint.isEmpty && cleanHint.count <= 42) ? cleanHint : p.label, icon: (p.icon == "doc.text" && icon != "doc.text") ? icon : p.icon, isLocal: p.isLocal); return
-            }
-            guard out.count < 6 else { return }
-            let fb = isUrl ? (exts.contains(ext) && !last.isEmpty ? last : (u?.host ?? raw).replacingOccurrences(of: #"^www\."#, with: "", options: .regularExpression))
-                : (isSrv && !last.isEmpty && last.allSatisfy(\.isNumber) ? (icon == "play.fill" ? "Video #\(last)" : (icon == "waveform" ? "Audio #\(last)" : "File #\(last)")) : (last.isEmpty ? raw : last))
-            seen[key] = out.count; out.append(.init(target: raw, label: (!cleanHint.isEmpty && cleanHint.count <= 42) ? cleanHint : fb, icon: icon, isLocal: isLocal))
-        }
-        if let mediaRe = try? NSRegularExpression(pattern: #"(?i)<(video|audio|source)\b[^>]*\bsrc\s*=\s*(["'])([^"']+)\2"#), let linkRe = try? NSRegularExpression(pattern: #"(?i)<a\b[^>]*\bhref\s*=\s*(["'])([^"']+)\1[^>]*>([\s\S]*?)</a>"#) {
-            for h in [preview?.html ?? "", (detail ?? "").contains("<") ? (detail ?? "") : ""] where !h.isEmpty {
-                let ns = h as NSString, full = NSRange(location: 0, length: ns.length)
-                for m in mediaRe.matches(in: h, range: full) { addRef(ns.substring(with: m.range(at: 3)), nil, ns.substring(with: m.range(at: 1)).lowercased() == "audio" ? "waveform" : "play.fill") }
-                for m in linkRe.matches(in: h, range: full) {
-                    let txt = ns.substring(with: m.range(at: 3)).replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression).replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&#39;", with: "'").replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-                    addRef(ns.substring(with: m.range(at: 2)), txt.isEmpty ? nil : txt, nil)
-                }
-            }
-        }
-        let pat = #"https?://[^\s<>"'`)\]\\]+|(?<![A-Za-z0-9_./])/api/files/[A-Za-z0-9_./-]+|(?<![A-Za-z0-9_./])(?:file://)?(?:~/|/(?!/))[A-Za-z0-9_./-]+\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpg|jpeg|webp|gif|pdf|html|md|txt|json|csv|zip)\b"#
-        if let re = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
-            let det = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            for src in (preview.map { [$0.body, $0.html, targetUrl] } ?? [det, targetUrl]) where !src.isEmpty {
-                let ns = src as NSString; for m in re.matches(in: src, range: NSRange(location: 0, length: ns.length)) { addRef(ns.substring(with: m.range), nil, nil) }
-            }
-        }
-        return out
-    }
-    private func openRef(_ ref: ApprovalRef) {
-        guard ref.isLocal else { s.openHiveTarget(ref.target); return }
-        let exp = (ref.target as NSString).expandingTildeInPath
-        let list = exp.hasPrefix("/") ? [URL(fileURLWithPath: exp)] : ["Downloads", "Desktop", "Movies", "Documents"].map { URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent($0).appendingPathComponent(exp) }
-        if let u = list.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
-            if u.pathExtension.lowercased() == "zip" { NSWorkspace.shared.activateFileViewerSelecting([u]) } else { NSWorkspace.shared.open(u) }; return
-        }
-        if !exp.hasPrefix("/"), let srv = IdeStore.serverFileURL(for: "/api/files/\(exp)", base: s.node?.base ?? "", token: s.node?.token ?? "") { NSWorkspace.shared.open(srv); return }
-        s.flash("File not found: \(ref.label)")
-    }
-
     var body: some View {
-        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, ctx = a.contextLabel, refs = Self.extractRefs(detail: a.detail, targetUrl: a.targetUrl, preview: preview), isFull = hud.expandedReview
-        let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 200 || (detail?.count ?? 0) > 240 || refs.contains { $0.icon == "play.fill" || $0.icon == "photo" || $0.icon == "waveform" }
+        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, ctx = a.contextLabel, isFull = hud.expandedReview
+        let mediaSource = [preview?.html ?? "", preview?.body ?? "", a.detail ?? "", a.targetUrl].joined(separator: " ")
+        let hasMedia = mediaSource.range(of: #"<(?:video|audio|img|source)\b|\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpe?g|webp|gif)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 200 || (detail?.count ?? 0) > 240 || hasMedia
         let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
         let htmlH = isFull ? max(240, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : 170
         VStack(alignment: .leading, spacing: 10) {
@@ -211,8 +117,8 @@ struct ApprovalCard: View {
                 }
             }
             if let preview {
-                VStack(alignment: .leading, spacing: 8) {
-                    if preview.hasHeaders || editingPreview {
+                VStack(alignment: .leading, spacing: 0) {
+                    if preview.hasHeaders {
                         VStack(alignment: .leading, spacing: 5) {
                             if !preview.recipients.isEmpty {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -232,99 +138,49 @@ struct ApprovalCard: View {
                                     Text(preview.bcc).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).textSelection(.enabled)
                                 }
                             }
-                            if !preview.subject.isEmpty || editingPreview {
+                            if !preview.subject.isEmpty {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Text("Subject").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint).frame(width: 48, alignment: .leading)
-                                    if editingPreview {
-                                        TextField("Subject", text: $editedSubject)
-                                            .textFieldStyle(.plain).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text)
-                                            .padding(.horizontal, 6).padding(.vertical, 3)
-                                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 6))
-                                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
-                                    } else {
-                                        Text(editedSubject.isEmpty ? preview.subject : editedSubject).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).textSelection(.enabled)
-                                    }
+                                    Text(preview.subject).font(Ink.metaFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).textSelection(.enabled)
                                 }
                             }
                         }
-                        Hair()
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        if preview.hasHtml || !preview.body.isEmpty { Hair() }
                     }
-                    if preview.hasHtml && !editingPreview {
+                    if preview.hasHtml {
                         ApprovalHTMLPreview(html: preview.html, base: s.node?.base ?? "", token: s.node?.token ?? "")
                             .frame(height: htmlH)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
-                        HStack(spacing: 10) {
-                            if hasInlineEdits { Text("Edited").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey) }
-                            Spacer()
-                            Button("Edit") {
-                                if editedSubject.isEmpty { editedSubject = preview.subject }
-                                if editedBody.isEmpty { editedBody = Self.editablePlainText(preview) }
-                                editingPreview = true
-                                ApprovalHUD.shared.focusForTyping()
-                            }.buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                            Button(isFull ? "Compact preview" : "Expand preview") { hud.expandedReview.toggle() }
-                                .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                        }
-                    } else if editingPreview {
-                        TextEditor(text: $editedBody)
-                            .font(Ink.bodyFont).foregroundStyle(Ink.text).scrollContentBackground(.hidden)
-                            .padding(6).frame(height: isFull ? min(360, htmlH) : (expandPreview ? 260 : 165))
-                            .background(Ink.card, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.honey.opacity(0.45)))
-                        HStack(spacing: 10) {
-                            Text(hasInlineEdits ? "Edited — Approve sends your text" : "Editing inline").font(Ink.metaFont).foregroundStyle(hasInlineEdits ? Ink.honey : Ink.faint)
-                            Spacer()
-                            Button("Done editing") { editingPreview = false }
-                                .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                        }
                     } else if !preview.body.isEmpty {
-                        let shownBody = editedBody.isEmpty ? preview.body : editedBody
-                        let isLongBody = shownBody.count > 220 || shownBody.filter({ $0 == "\n" }).count >= 6
-                        if isLongBody {
-                            ScrollView {
-                                Text(shownBody).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 6)
-                            }.scrollIndicators(.never).frame(height: isFull ? min(440, htmlH) : (expandPreview ? 260 : 176)).clipped()
-                        } else {
-                            Text(shownBody).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Hair()
-                        HStack(spacing: 10) {
-                            if hasInlineEdits { Text("Edited").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey) }
-                            Spacer()
-                            Button("Edit") {
-                                if editedSubject.isEmpty { editedSubject = preview.subject }
-                                if editedBody.isEmpty { editedBody = preview.body }
-                                editingPreview = true
-                                ApprovalHUD.shared.focusForTyping()
-                            }.buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
+                        let isLongBody = preview.body.count > 220 || preview.body.filter({ $0 == "\n" }).count >= 6
+                        Group {
                             if isLongBody {
-                                Button(expandPreview ? "Show less" : "Expand") { expandPreview.toggle() }
-                                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
+                                ScrollView {
+                                    Text(preview.body).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.scrollIndicators(.never).frame(height: isFull ? min(440, htmlH) : 176).clipped()
+                            } else {
+                                Text(preview.body).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
                             }
-                        }.padding(.top, 2)
+                        }
+                        .padding(12)
                     }
-                }.padding(12).background(Ink.bg, in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Ink.line))
+                }
+                .background(Ink.bg, in: RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
             if showDetails, let inspectDetail {
                 ScrollView { Text(inspectDetail).font(mono(12)).foregroundStyle(Ink.muted).lineSpacing(2).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8) }
                     .scrollIndicators(.never)
-                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 180).clipped().padding(8).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line))
+                    .frame(maxHeight: isFull ? (preview == nil ? min(420, basePreviewH) : 130) : 180).clipped().padding(10).background(Ink.bg, in: RoundedRectangle(cornerRadius: 8))
             }
-            if !refs.isEmpty { ChipWrap { ForEach(refs, id: \.self) { ref in
-                Button { openRef(ref) } label: { HStack(spacing: 5) { Image(systemName: ref.icon).font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.honey); Text(ref.label).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.middle) }.padding(.horizontal, 9).padding(.vertical, 4).background(Ink.bg, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().help(ref.target)
-            } } }
             if a.rescue && (!a.targetApp.isEmpty || !a.targetUrl.isEmpty) {
                 Button(a.targetApp.isEmpty ? "Open page" : "Jump to \(a.targetApp)") { s.jump(a) }.buttonStyle(Pill())
             }
-            Text(a.primaryConsequence(hasEdits: hasInlineEdits))
-                .font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {
-                Button(a.primaryActionLabel(hasEdits: hasInlineEdits)) { send("approve") }
+                Button(a.primaryActionLabel(hasEdits: false)) { send("approve") }
                     .buttonStyle(Pill(primary: true)).fixedSize()
-                    .help(a.primaryConsequence(hasEdits: hasInlineEdits))
                 Button("Comment") {
                     showComment.toggle()
                     if showComment { ApprovalHUD.shared.focusForTyping() }

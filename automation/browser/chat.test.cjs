@@ -240,7 +240,7 @@ test('image composer tiles render tight clickable previews and mobile web preven
   const panelsJs = fs.readFileSync(path.join(__dirname, '../../product-design/web/panels.js'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../../product-design/web/app.css'), 'utf8');
   assert.ok(html.includes('href="app.css"') && css.includes('overflow-x:hidden') && html.includes('id="img-lightbox"') && html.includes('id="voice-dl"') && html.includes('openLightbox'));
-  assert.ok(html.includes('toggleApprovalEdit') && html.includes('edited_subject') && html.includes('edited_body'), 'web approvals must support inline editing');
+  assert.ok(!html.includes('toggleApprovalEdit') && !html.includes('onApprovalEditInput') && !html.includes('edited_subject') && !html.includes('edited_body'), 'web approvals must not expose removed inline editing controls or payloads');
   assert.ok(!html.includes("if (action !== 'comment') state.approvals"), 'sending an approval comment must dismiss the approval banner immediately');
   assert.ok((html + panelsJs).includes('hive.pending_view_state') && html.includes('queuePendingViewState') && html.includes('flushPendingViewState'), 'web Workspace state patches must persist and replay across disconnects');
   assert.ok(!html.includes('data-view="rules">Rules<'), 'top nav must not duplicate Rules alongside Knowledge Base');
@@ -547,7 +547,7 @@ test('empty activity recovers from connection errors and reflects planner status
 
 test('approvalPrimaryAction shows Publish now for direct-exec publish_addon approvals', async () => {
   const { approvalPrimaryAction } = await load();
-  const act = approvalPrimaryAction({ tool: 'ui', action: 'publish_addon', direct_exec: true }, false);
+  const act = approvalPrimaryAction({ tool: 'ui', action: 'publish_addon', direct_exec: true });
   assert.equal(act.label, 'Publish now');
   assert.match(act.note, /Marketplace/i);
 });

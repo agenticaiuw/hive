@@ -607,16 +607,16 @@ export function parseOutboundPreview(a, rawDetail) {
   }
   return (rec || subj || body || html) ? { rec, subj, body, html, plainBody: body || stripPreviewHtml(html) } : null;
 }
-export function approvalPrimaryAction(a, hasEdits) {
+export function approvalPrimaryAction(a) {
   if (a.tool === 'human_rescue') return { label: 'I finished this', note: 'Pressing tells the agent you completed this step and to continue.' };
   const act = String(a.action || '').trim().toLowerCase(), isOut = act === 'outbound_message' || act === 'publish_action' || a.tool === 'publish_approval' || Boolean(String(a.preview_html || '').trim());
-  if (isOut) return hasEdits ? { label: 'Send edited', note: 'Sends your edited text to the agent to deliver verbatim.' } : (a.direct_exec ? { label: 'Send now', note: 'Sends/publishes this exact content immediately.' } : { label: 'Approve & send', note: 'Lets the agent send/publish this exact content.' });
-  if (a.direct_exec && !hasEdits) {
+  if (isOut) return a.direct_exec ? { label: 'Send now', note: 'Sends/publishes this exact content immediately.' } : { label: 'Approve & send', note: 'Lets the agent send/publish this exact content.' };
+  if (a.direct_exec) {
     const map = { restart_hive: ['Restart & Install Now', 'Runs the install script immediately and relaunches Hive (no extra agent turn).'], rename_session: ['Rename now', 'Renames this session immediately (no extra agent turn).'], install_addon: ['Install now', 'Installs this add-on immediately.'], publish_addon: ['Publish now', 'Publishes the sanitized add-on bundle to your live Marketplace immediately.'], git_push: ['Push now', 'Runs this git push immediately.'] };
     if (map[act]) return { label: map[act][0], note: map[act][1] };
     return { label: 'Run now', note: a.direct_exec_silent ? 'Runs this exact script immediately (no extra agent turn).' : 'Runs this exact script immediately, then reports the output to the agent.' };
   }
-  return { label: hasEdits ? 'Allow edited' : 'Allow action', note: 'Tells the agent to proceed with this action.' };
+  return { label: 'Allow action', note: 'Tells the agent to proceed with this action.' };
 }
 export const shouldAutoMarkReadOnLeave = (task, keptUnreadSet) => !!(task && isPanelTaskUnread(task)) && !(keptUnreadSet && keptUnreadSet.has(Number(task.id)));
 

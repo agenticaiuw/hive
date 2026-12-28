@@ -87,9 +87,10 @@ export async function joinLocal() {
 
 /** Auto-heal browser connection whenever the configured server or Local Hive (:8790) comes back or rotates tokens. */
 export async function reconnectLocal(c) {
-  const candidates = [];
-  if (c?.server && /^https?:\/\//i.test(c.server)) candidates.push(c.server.replace(/\/+$/, ''));
+  const configured = c?.server && /^https?:\/\//i.test(c.server) ? c.server.replace(/\/+$/, '') : '';
+  const candidates = configured ? [configured] : [];
   if (!candidates.includes(LOCAL)) candidates.push(LOCAL);
+  const canRepairLocal = !configured || configured === LOCAL;
   for (const base of candidates) {
     if (!(await probeHealth(base))) continue;
     if (c?.token) {
@@ -97,12 +98,12 @@ export async function reconnectLocal(c) {
       try {
         if (me.status === 200 && JSON.parse(me.body).ok === true) {
           const next = { ...c, server: base };
-          await chrome.storage.local.set({ hive: next, pairNote: '' });
+          if (base !== configured) await chrome.storage.local.set({ hive: next, pairNote: '' });
           return next;
         }
       } catch {}
     }
-    if (base === LOCAL) {
+    if (base === LOCAL && canRepairLocal) {
       try {
         const paired = await pair(base, '');
         await chrome.storage.local.set({ pairNote: '' });

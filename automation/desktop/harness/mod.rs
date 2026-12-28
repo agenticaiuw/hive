@@ -519,9 +519,9 @@ pub mod hook {
         post_subagent(hive, state_path, session, json!({"id": id, "call_id": call_id, "name": if name.is_empty() { "Subagent" } else { &name }, "status": if is_err { "error" } else if is_async { "working" } else { "done" }, "model": model, "prompt": prompt, "summary": sum}));
         true
     }
-    fn check_stop_inbox(hive: Hive, session: &str, agy: bool, rt: (&str, bool, &str, bool), mark_idle: bool) -> Option<Option<Value>> {
-        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { return Some(None); } else if let Some(reply) = stop_msg_reply(agy, &inbox_texts(&r)) { return Some(Some(reply)); } }
-        mark_idle.then(|| hive("GET", &inbox_url(session, agy, rt, "idle=1"), None).ok().and_then(|r| if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { None } else { stop_msg_reply(agy, &inbox_texts(&r)) })).flatten().map(Some)
+    fn check_stop_inbox(hive: Hive, state_path: &Path, prompt_sid: &str, session: &str, agy: bool, rt: (&str, bool, &str, bool), mark_idle: bool) -> Option<Option<Value>> {
+        if let Ok(r) = hive("GET", &inbox_url(session, agy, rt, ""), None) { if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { return Some(None); } else { let t = inbox_texts(&r); hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &t); if let Some(reply) = stop_msg_reply(agy, &t) { return Some(Some(reply)); } } }
+        mark_idle.then(|| hive("GET", &inbox_url(session, agy, rt, "idle=1"), None).ok().and_then(|r| if r["coordinator_conflict"] == true || hook_state::inbox_ownership_transferred(&r) { None } else { let t = inbox_texts(&r); hook_state::track_inbox_owner_prompts(state_path, prompt_sid, &t); stop_msg_reply(agy, &t) })).flatten().map(Some)
     }
     fn fetch_scope(hive: Hive, state: (&Path, &[&str]), scope: (&str, &str, &str), agy: bool, rt: (&str, bool, &str, bool)) -> (Value, Vec<Value>, Vec<Value>, bool, Option<String>) {
         let ((state_path, sessions), (folder, project, session)) = (state, scope);
@@ -570,13 +570,16 @@ pub mod hook {
                         if let Some(hdr) = hook_state::live_inbox_steer_header(&msgs) {
                             let consumed = hive("GET", &inbox_url(session, true, rt_ctx, ""), None).ok().map(|c| inbox_texts(&c)).unwrap_or_default();
                             let delivered = if consumed.is_empty() { msgs } else { consumed };
+                            hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &delivered);
                             return Some(deny_pretool(true, format!("{hdr} — address this immediately, then retry your tool call if still needed:\n{}", delivered.join("\n"))));
                         }
                     }
                 } else if let Ok(r) = hive("GET", &inbox_url(session, false, rt_ctx, ""), None) {
                     sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r);
                     if let Some(c) = conflict_notice(&r) { seen.dirty = false; return Some(deny_pretool(false, c)); }
-                    for txt in inbox_texts(&r) { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
+                    let texts = inbox_texts(&r);
+                    hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &texts);
+                    for txt in texts { notes.push(format!("Hive inbox / unblocked dependency: {txt}")); }
                 }
             }
             let files = edits(e, &folder);
@@ -725,7 +728,7 @@ pub mod hook {
             let pending_untracked = open_res.is_ok().then(|| hook_state::pending_prompt_full(&state_path, prompt_sid)).flatten().and_then(|(preview, full)| if prompt_tracked_in_session(hive, session, open_slice, &full) { hook_state::mark_prompt_cleared(&state_path, prompt_sid, &full); None } else { Some(preview) });
             match hook_state::evaluate_stop_gate_for(&state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
-                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if skip_checks { return check_stop_inbox(hive, session, agy, rt_ctx, mark_idle).flatten(); } }
+                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if skip_checks { return check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, mark_idle).flatten(); } }
             }
             if !folder.is_empty() && Path::new(&folder).is_dir() {
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
@@ -751,13 +754,13 @@ pub mod hook {
                     if n >= 15 && !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Checkpoint commit reminder: {n} uncommitted files in `{folder}` — verify tests and commit/push this milestone before stopping.")})); }
                 }
             }
-            if let Some(wake) = check_stop_inbox(hive, session, agy, rt_ctx, false) { return wake; }
+            if let Some(wake) = check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, false) { return wake; }
             if open_res.is_ok() {
                 hook_state::prune_prompts(&state_path, session);
                 hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                 if !folder.is_empty() { hook_state::advance_base_head_if_clean(&state_path, &folder, session); }
             }
-            return hive("GET", &inbox_url(session, agy, rt_ctx, "idle=1"), None).ok().and_then(|r| { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); (!hook_state::inbox_must_stand_down(&r, primary)).then(|| stop_msg_reply(agy, &inbox_texts(&r))).flatten() });
+            return hive("GET", &inbox_url(session, agy, rt_ctx, "idle=1"), None).ok().and_then(|r| { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); let t = inbox_texts(&r); if !hook_state::inbox_must_stand_down(&r, primary) { hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &t); stop_msg_reply(agy, &t) } else { None } });
         }
 
         if delegated && event != "SessionStart" { return None; }
@@ -771,7 +774,7 @@ pub mod hook {
             if delegated { return emit(agy, out_event, &out); }
             if reachable && !session.is_empty() { let _ = seen.mark_once(&format!("rules:{session}")); }
             if reachable { inject_brief(&mut out, hive, &folder, &project, session); }
-            if in_ws { out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the entire vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click`/`browser_type` + blind vault `type_password`, Mac/iPhone apps) rather than handing manual dashboard checklists to the owner, write minimal code, delete replaced legacy code in the same commit, whenever fixing a bug shift left to find and fix or guard the entire bug class (including sibling occurrences) so it cannot recur, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n"); if !agy { out += "If this harness has a native checklist, mirror open Hive Tasks there.\n"; } }
+            if in_ws { out += &format!("Hive defaults: answer questions first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth (still log them via `add_tasks` in active workspaces/sessions — this only controls output format) — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the entire vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click`/`browser_type` + blind vault `type_password`, Mac/iPhone apps) rather than handing manual dashboard checklists to the owner, write minimal code, delete replaced legacy code in the same commit, whenever fixing a bug shift left to find and fix or guard the entire bug class (including sibling occurrences) so it cannot recur, add regression/property tests for every bug fix, and verify tests. {DONE_INVARIANT}\n"); if !agy { out += "If this harness has a native checklist, mirror open Hive Tasks there.\n"; } }
             else { out += "Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the full vertical slice rather than only hiding the UI. Execute device/app steps yourself when tools are available rather than handing manual checklists to the owner.\n"; }
             append_open_tasks(&mut out, &tasks);
             let is_compact = e["source"].as_str() == Some("compact");
@@ -837,8 +840,8 @@ pub mod hook {
                 if in_ws || !tasks.is_empty() {
                     if !prompt.trim().is_empty() && !prompt_tracked_in_session(hive, session, &tasks, prompt) { hook_state::set_pending_prompt(&state_path, prompt_sid, prompt); } else { hook_state::mark_prompt_cleared(&state_path, prompt_sid, prompt); }
                     let scope_arg = if !session.is_empty() && !folder.is_empty() { format!("(session=\"{session}\", folder=\"{folder}\")") } else { String::new() };
-                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the full vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click` + vault `type_password`) rather than handing manual dashboard checklists to the owner. Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks via `add_tasks{scope_arg}`; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
-                    else { out += &format!("Hive: log asks via `add_tasks{scope_arg}` before mutating (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
+                    if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw `#N`/`R<N>` IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth (still log them via `add_tasks` in active workspaces/sessions — this only controls output format) — never build unrequested HTML dashboards, mini-apps, or massive standalone artifacts unless explicitly asked. Whenever asked to remove or delete a feature, proactively audit the entire stack (UI, backend routes/APIs, tools/schemas, system prompts, rules, config, creation/caller paths, and tests) and clarify whether to remove the full vertical slice rather than only hiding the visible UI. Execute web dashboard/browser/app steps yourself via `hive_hive:device` (`action=\"list\"` -> signed-in Safari/Chrome extension `browser_open`/`browser_read`/`browser_click` + vault `type_password`) rather than handing manual dashboard checklists to the owner. Ground in repo/KB first (read-only tools allowed before `add_tasks`); if high-impact ambiguity remains call `ask_owner(question, grounded_in, options=[...])` (1–4 options, one `recommended: true`) and stop. Otherwise log asks (including questions, status checks, and explanations) via `add_tasks{scope_arg}`; {RULE_CAPTURE} {MEMORY_INVARIANT} {DONE_INVARIANT} Keep code minimal, delete replaced code, and add regression/property tests for every bug fix.\n"); }
+                    else { out += &format!("Hive: log asks (including questions, status checks, and explanations) via `add_tasks{scope_arg}` before mutating or finishing (read-only grounding allowed first; clarify genuine ambiguity via `ask_owner(question, grounded_in, options=[...])`). {RULE_CAPTURE} Answer first in plain language (no raw IDs). Close verified tasks immediately. Keep code minimal and test fixes.\n"); }
                 } else {
                     hook_state::mark_task_recorded(&state_path, prompt_sid, false);
                     if need_full { out += &format!("Hive: answer questions directly first in plain language (never cite raw internal IDs to the owner). When discussing, prepping, brainstorming, explaining, or exploring, reply directly in concise plain Markdown and invite natural back-and-forth — never build unrequested HTML dashboards or mini-apps unless explicitly asked. {RULE_CAPTURE} {MEMORY_INVARIANT}\n"); }
@@ -850,7 +853,7 @@ pub mod hook {
             return emit(agy, out_event, &out);
         }
         if !session.is_empty() && (inv == 0 || seen.inbox_due(prompt_sid, if primary { 5 } else { 2 })) {
-            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } for txt in inbox_texts(&r) { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
+            if let Ok(r) = hive("GET", &inbox_url(session, agy, rt_ctx, ""), None) { sync_transfer_flag(&state_path, &[session, raw_sid, prompt_sid], &r); if let Some(c) = conflict_notice(&r) { seen.dirty = false; return emit(agy, out_event, &c); } let texts = inbox_texts(&r); hook_state::track_inbox_owner_prompts(&state_path, prompt_sid, &texts); for txt in texts { out += &format!("{}{txt}\n", if txt.starts_with("From owner") { "Live message from the owner via Hive Desktop — address this immediately:\n" } else { "Message: " }); if !out.contains("Hive Browser Automation:") { if let Some(h) = hook_state::browser_autonomy_hint(&txt) { out += h; } } } }
         }
         emit(agy, out_event, &out)
     }
@@ -1467,6 +1470,16 @@ pub mod hook {
             assert!(handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"web/index.html","Replacement":"<div>ok</div>"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).is_none());
             let agy_ban = handle_with_seen(&json!({"hookEventName":"PreToolUse","conversationId":"agy-jit-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"npm install lodash"}}}), "antigravity", "PreToolUse", &jit_hive, Some(&seen)).unwrap();
             assert!(agy_ban["decision"] == "deny" && agy_ban["reason"].as_str().unwrap().contains("R702"));
+            // Live inbox owner questions arm pending_prompt & prompt copy clarifies conversational default still logs tasks.
+            let inb_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #3863: update?"}],"tasks":[]}) } else { json!([]) });
+            let inb_pre = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"agy-inb-q","workspacePaths":[&dir_s],"lastUserInput":"","invocationNum":0}), "antigravity", "PreInvocation", &inb_hive, Some(&seen)).unwrap();
+            assert!(inb_pre["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().contains("update?") && hook_state::pending_prompt(&state, "agy-inb-q").as_deref() == Some("update?"));
+            assert_eq!(handle_with_seen(&json!({"hookEventName":"Stop","conversationId":"agy-inb-q","workspacePaths":[&dir_s],"terminationReason":"NO_TOOL_CALL","continuationActive":false}), "antigravity", "Stop", &hive, Some(&seen)).unwrap()["decision"], "continue");
+            let pure_hive = |_m: &str, p: &str, _: Option<&Value>| Ok(if p.starts_with("/api/inbox?") { json!({"messages":[{"text":"From owner about task #3863: Clarification selected: continue"}],"tasks":[]}) } else { json!([]) });
+            let _ = handle_with_seen(&json!({"hookEventName":"PreInvocation","conversationId":"agy-inb-pure","workspacePaths":[&dir_s],"lastUserInput":"","invocationNum":0}), "antigravity", "PreInvocation", &pure_hive, Some(&seen));
+            assert!(hook_state::pending_prompt(&state, "agy-inb-pure").is_none());
+            let ss = handle_with_seen(&json!({"hookEventName":"SessionStart","conversationId":"agy-ss-q","workspacePaths":[&dir_s]}), "antigravity", "SessionStart", &hive, Some(&seen)).unwrap()["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap().to_string();
+            assert!(ss.contains("still log them via `add_tasks`"));
             std::fs::remove_dir_all(&dir).ok();
         }
     }

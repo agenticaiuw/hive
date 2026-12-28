@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { renderRichOutcomeHtml, renderOwnerMessagePartsHtml, lightboxNativeZoom, clampLightboxPan, zoomLightboxAt, rendersDecisionInline, inlineDecisionCardHtml, selectedChoiceChipHtml, activeDecisionTask, reconcileLogDelivery, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
-import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController } from './panels.js';
+import { homePageHtml, devicesPageHtml, taskOutcomeWorkspaceHtml, resolveOutcomeRevisionView, syncViewedOutcomeRev, resolveHiveTarget, createFileViewerController, approvalsHtml } from './panels.js';
 import { canonicalProjectSlug, sessionGroupKey, stableSessionTitle, deriveProjectAgents, deriveProjectLead, isSecondaryProjectSubagent, groupProjectAgents, groupProjectTasks, sortSessionSubagents, isSubOwnerWaiting, subNeedsLabel, computeOwnerWaitCount, sessionTransferMeta, sessionRuntimeStatus, taskStatusIconHtml, agentStatusIconHtml, buildTaskFilterTabs, effectiveTaskFilter, deriveProjects, sidebarRowMeta, deriveFolderProjects, deriveStandaloneSessions, deriveViews, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, defaultStructuredAnswers, isStructuredReviewModified, validateStructuredReview, buildStructuredReviewPayload, structuredReviewHtml, bindStructuredReviewHandlers } from './calm-rail-v5.js';
 import './calm-rail-v5-waiting.test.mjs';
 import './calm-rail-v5-shell.test.mjs';
@@ -940,5 +940,18 @@ test('#3723 Life Coach is completely removed from Web UI sources and obsolete HT
     const src = fs.readFileSync(path.join(webDir, file), 'utf8');
     assert.ok(!/Life Coach|Stage in Life Coach|\/api\/life\/|life_planner|coach_sources/i.test(src), `${file} must not contain Life Coach references`);
   }
+});
+
+test('#4019 Approval cards omit inline Edit, Expand preview, consequence subtitle, filename ref chips, and nested wrapper borders', () => {
+  const html = approvalsHtml([{
+    id: 'apr-4019', task_id: 4019, tool: 'publish_approval', action: 'publish_action',
+    summary: 'Publish release note', target_app: 'Safari', target_url: 'https://example.com/release',
+    preview_html: '<div style="border:1px solid #333;padding:12px"><audio controls src="/api/files/sample.wav"></audio><img src="/api/files/compare.png" alt="compare"></div>',
+  }], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => false, esc });
+  assert.ok(html.includes('Approve &amp; send') && html.includes('Comment') && html.includes('Decline'));
+  for (const banned of ['Edit</button>', 'Expand preview', 'Compact preview', '__hiveToggleApprovalPreview', 'Lets the agent send/publish this exact content.', 'sample.wav</button>', 'compare.png</button>', 'border:1px solid var(--line);border-radius:10px']) {
+    assert.ok(!html.includes(banned), `approval HTML must not contain ${banned}`);
+  }
+  assert.ok(html.includes('body&gt;div:only-child') && html.includes('border:0!important'));
 });
 

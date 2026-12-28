@@ -453,3 +453,53 @@ fn server_end_tasks_auto_uploads_local_outcome_images_and_preserves_remote_paths
 
     std::fs::remove_dir_all(state).ok();
 }
+
+#[test]
+fn task_followup_clarification_short_question_and_done_false_gates() {
+    use super::gates::{extract_owner_prompt_body, extract_substantive_owner_prompt as ex, gate_completion, is_owner_followup_turn};
+    for msg in ["Message from owner about task #3863: update on training???", "From owner about task #3863: status?", "[Relevant owner rules for this follow-up:\n- R1 Keep concise\n]\n\nMessage from owner about task #3538: status?"] {
+        assert!(is_owner_followup_turn(msg) && ex(msg, true).is_some(), "must detect: {msg}");
+    }
+    assert!(!is_owner_followup_turn("Message from orchestrator: Check-in"));
+    for (inp, req, exp) in [
+        ("Message from owner about task #3863: update on training???", true, Some("update on training???")),
+        ("From owner about task #3863: status?", true, Some("status?")),
+        ("Clarification selected: Approve & build", false, None), ("Clarification selected: continue", false, None),
+        ("Clarification selected: Option 1 — Detail", false, None), ("Clarification selected: Option 2\nAdditional owner note: ok", false, None),
+        ("Clarification selected: Option 2\nAdditional owner note:   ", false, None),
+        ("Message from owner about task #12: Clarification selected: Approve & build", true, None),
+        ("Message from owner about task #3863: Clarification selected: continue, wtf? what's the progress of training???", true, Some("continue, wtf? what's the progress of training???")),
+        ("Clarification selected: Option 2\nAdditional owner note: why did step 40 fail?", false, Some("why did step 40 fail?")),
+        ("Clarification selected: Option 2\nAdditional owner note: also verify dark mode layout", false, Some("also verify dark mode layout")),
+        ("Clarification selected: Option 2\nAdditional owner note: update?", false, Some("update?")),
+        ("Message from owner: update?", true, Some("update?")), ("Message from owner: status?", true, Some("status?")), ("Message from owner: why?", true, Some("why?")),
+        ("Message from owner: progress?", true, Some("progress?")), ("Message from owner: hello???", true, Some("hello???")),
+        ("Message from owner: ok", true, None), ("Message from owner: yes", true, None), ("Message from owner: thanks", true, None),
+        ("Message from owner: continue", true, None), ("Message from owner: ?", true, None), ("Message from owner: ???", true, None), ("Message from owner: a?", true, None),
+        ("Message from owner about task #3863: > Follow up on “Training run”\n\nupdate?", true, Some("update?")),
+        ("> Follow up on \"Propose names...\" let's name it GammaScript", false, Some("let's name it GammaScript")), ("> Follow up on “X”\n\nok", false, None),
+    ] { assert_eq!(ex(inp, req).as_deref(), exp, "{inp}"); }
+    assert_eq!(extract_owner_prompt_body("Message from owner about task #3863: > Follow up on “X”\n\nupdate?").as_deref(), Some("update?"));
+
+    let (hive, ts) = (make_test_hive(), now());
+    let rid = hive.db.run("insert into requests(at,node,agent,text,context,status,reply) values(?,'mac','','Train model on Colab','{}','direct','')", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','Trainer','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Train model','Train model on Colab','[\"vm\"]','normal','working',?,'direct',?,?)", args!(rid, aid, ts, ts));
+    let ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Colab run','Run training','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(rid, aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+    hive.db.run("insert into log(agent_id,task_id,request_id,at,who,text) values(0,?,0,?,'owner',?)", args!(ck, ts, "Clarification selected: Option 1\nAdditional owner note: > Follow up on “Colab”\n\nupdate?"));
+    hive.with_evidence_mut(aid, |ev| ev.needs_add_task = Some("update?".into()));
+    assert!(serde_json::from_str::<Value>(&s(&hive.tool_inner("add_tasks", &json!({"title": "Report training update", "quote": "update?"}), aid, root).unwrap())).unwrap()["tasks"][0]["id"].as_i64().unwrap() > 0);
+    assert!(hive.current_evidence(aid).needs_add_task.is_none());
+
+    let ev_new = super::TurnEvidence { needs_add_task: Some("what is the status?".into()), ..Default::default() };
+    assert!(gate_completion(&json!({"done": false, "options": [{"label": "A"}]}), &ev_new).is_none() && gate_completion(&json!({"done": false, "handled_by_ask_owner": true, "why": "w", "need": "n"}), &ev_new).is_none());
+    assert_eq!((gate_completion(&json!({"done": false, "why": "Colab 503", "need": "Retry later"}), &ev_new).unwrap().0, gate_completion(&json!({"done": false, "already_paused_checklist": ck, "options": [{"label": "Retry"}]}), &ev_new).unwrap().0), ("done:false untracked prompt", "done:false untracked prompt"));
+    hive.with_evidence_mut(aid, |ev| ev.needs_add_task = Some("update on training???".into()));
+    hive.db.run("update tasks set status='needs', updated=? where id=?", args!(ts + 10, ck));
+    hive.last.lock().unwrap().insert(aid, json!({"done": false, "already_paused_checklist": ck, "why": "Colab 503", "need": "Retry", "options": [{"label": "Retry"}]}).to_string());
+    hive.after_turn(aid, root, "completed", None);
+    assert!(hive.db.get("select 1 from log where agent_id=? and who='gate' and text='done:false untracked prompt'", args!(aid)).is_some());
+    let (root_row, req_row) = (hive.db.get("select * from tasks where id=?", args!(root)).unwrap(), hive.db.get("select context, text from requests where id=?", args!(rid)).unwrap());
+    assert_eq!((hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: update on training???"), hive.resolve_needs_add_task_prompt(aid, &root_row, &req_row, &json!({}), false, "Message from owner about task #3863: Clarification selected: Approve & build")), (Some("update on training???".into()), None));
+}

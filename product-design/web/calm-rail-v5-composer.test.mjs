@@ -424,3 +424,57 @@ test('#3940 Right-panel subagent header & mobile CSS prevent clipping on 375px-4
   assert.match(v5Css, /\.v5-comp-editor[^{]*\{[^}]*font-size:16px/);
   assert.match(v5Css, /\.v5-ov-close \.v5-kbd\s*\{\s*display:none/);
 });
+
+test('#4005 Web composer Cmd+Z / Cmd+Shift+Z / Ctrl+Z / Ctrl+Y undo & redo across clear, chips, typing, and session isolation', () => {
+  const mkEd = (id = '', html = '', scope = '') => {
+    const dispatched = [], form = { requestSubmit() {}, querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) };
+    const parseChips = () => [...html.matchAll(/<span([^>]*data-v5-chip-kind="([^"]+)"[^>]*)>(.*?)<\/span>/g)].map(m => {
+      const kind = m[2], key = (m[1].match(/data-v5-chip-key="([^"]+)"/) || [])[1] || '', idx = (m[1].match(/data-v5-chip-idx="([^"]+)"/) || [])[1] || '0', full = m[0];
+      return { nodeType: 1, tagName: 'SPAN', innerHTML: m[3], outerHTML: full, className: 'v5-inline-chip', dataset: { v5ChipKind: kind, v5ChipKey: key, v5ChipIdx: idx }, classList: { contains: c => c === 'v5-inline-chip' }, getAttribute: k => (k === 'data-v5-chip-kind' ? kind : k === 'data-v5-chip-key' ? key : k === 'data-v5-chip-idx' ? idx : null), setAttribute() {}, querySelector: s => (s.includes('att-rm') ? { dataset: { v5AttTarget: 'session' }, setAttribute() {} } : null), remove() { html = html.replace(full, ''); } };
+    });
+    const ed = {
+      id, isContentEditable: true, dataset: { target: 'session', empty: html ? '0' : '1', ...(scope ? { v5Scope: scope } : {}) }, classList: { contains: c => c === 'v5-comp-editor' }, closest: s => (s === 'form' ? form : null),
+      get innerHTML() { return html; }, set innerHTML(v) { html = String(v ?? ''); },
+      get childNodes() { const ch = parseChips(); const plain = html.replace(/<span[^>]*data-v5-chip-kind="[^"]+"[^>]*>.*?<\/span>/g, ''); return plain ? [...ch, { nodeType: 3, nodeValue: plain, textContent: plain }] : ch; },
+      get textContent() { return html.replace(/<[^>]+>/g, ''); },
+      getAttribute: k => (k === 'contenteditable' ? 'true' : k === 'data-target' ? 'session' : k === 'data-v5-scope' ? (ed.dataset.v5Scope || null) : k === 'data-empty' ? ed.dataset.empty : null),
+      setAttribute: (k, v) => { if (k === 'data-empty') ed.dataset.empty = v; },
+      contains: n => n === ed, querySelectorAll: s => (s.includes('data-v5-chip-kind') ? parseChips() : []), querySelector: () => null,
+      dispatchEvent: ev => { dispatched.push(ev.type); return true; }, _dispatched: dispatched, _form: form,
+    };
+    return ed;
+  };
+  const chipHtml = '<span class="attachment attachment-img v5-inline-chip" contenteditable="false" data-v5-chip-kind="att" data-v5-chip-key="att:0" data-v5-chip-idx="0"><button type="button" class="att-open" data-v5-att-preview="0">Image 1</button></span>';
+  const ed1 = mkEd('v5-session-inp', `${chipHtml} explain this`, 'sess:a:1');
+  clearLiveComposer(ed1._form, null, { atts: [{ name: 'pic.png', isImage: true }] });
+  assert.equal(ed1.innerHTML, ''); assert.equal(ed1.dataset.empty, '1');
+  const edOther = mkEd('v5-session-inp', '', 'sess:a:2');
+  assert.equal(handleInlineComposerKeydown({ key: 'z', metaKey: true, target: edOther, preventDefault() {} }), false, 'Cmd+Z in Session B must NOT restore Session A draft');
+  assert.equal(edOther.innerHTML, '');
+  let restoredMeta = null;
+  const ed1New = mkEd('v5-session-inp', '', 'sess:a:1');
+  assert.equal(handleInlineComposerKeydown({ key: 'z', metaKey: true, target: ed1New, preventDefault() {} }, { onRestoreMeta: m => { restoredMeta = m; } }), true);
+  assert.equal(ed1New.innerHTML, `${chipHtml} explain this`); assert.equal(ed1New.dataset.empty, '0'); assert.deepEqual(ed1New._dispatched, ['input']);
+  assert.equal(restoredMeta?.atts?.[0]?.name, 'pic.png');
+  assert.equal(handleInlineComposerKeydown({ key: 'Z', metaKey: true, shiftKey: true, target: ed1New, preventDefault() {} }), true);
+  assert.equal(ed1New.innerHTML, ''); assert.equal(ed1New.dataset.empty, '1');
+
+  const ed2 = mkEd('', chipHtml), origSel = globalThis.getSelection;
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => ({ startContainer: ed2, startOffset: 1, collapsed: true }) });
+  try {
+    let removed = null;
+    assert.equal(handleInlineComposerKeydown({ key: 'Backspace', target: ed2, preventDefault() {} }, { onRemoveChip: info => { removed = info; } }), true);
+    assert.deepEqual(removed, { kind: 'att', idx: 0, target: 'session' }); assert.equal(ed2.innerHTML, '');
+    assert.equal(handleInlineComposerKeydown({ key: 'z', metaKey: true, target: ed2, preventDefault() {} }), true);
+    assert.equal(ed2.innerHTML, chipHtml);
+  } finally { globalThis.getSelection = origSel; }
+
+  const ed3 = mkEd('', '');
+  handleInlineComposerKeydown({ key: 'h', target: ed3, preventDefault() {} }); ed3.innerHTML = 'h';
+  handleInlineComposerKeydown({ key: 'i', target: ed3, preventDefault() {} }); ed3.innerHTML = 'hi';
+  handleInlineComposerKeydown({ key: 'Backspace', target: ed3, preventDefault() {} }); ed3.innerHTML = 'h';
+  assert.equal(handleInlineComposerKeydown({ key: 'z', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'hi');
+  assert.equal(handleInlineComposerKeydown({ key: 'z', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, '');
+  assert.equal(handleInlineComposerKeydown({ key: 'y', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'hi');
+  assert.equal(handleInlineComposerKeydown({ key: 'y', ctrlKey: true, target: ed3, preventDefault() {} }), true); assert.equal(ed3.innerHTML, 'h');
+});

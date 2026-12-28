@@ -441,7 +441,7 @@ struct EmptyProjectComposer: View {
                     }
                 }
             }
-            ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
+            ChatEditor(text: textBinding, pendingQuote: $pendingQuote, pendingElement: $pendingElement, pendingAttachments: $pendingAttachments, focusToken: focusToken, contextKey: draftKey, onBind: { editorRef.view = $0 }, onMarkedChange: { imeMarked = $0 }, submit: { send($0) }, attach: { _ in }, attachmentError: { s.statusNote = "Couldn't read picture" })
                 .frame(height: 74)
                 .overlay(alignment: .topLeading) {
                     if currentText.isEmpty && !imeMarked {

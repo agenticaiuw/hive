@@ -12,9 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 pub(super) fn gate_completion(end: &Value, ev: &TurnEvidence) -> Option<(&'static str, String)> {
-    if end["done"] != true {
-        return None;
-    }
+    if end["done"] != true { return gate_untracked_pause(end, ev, false); }
     if s(&end["outcome"]).trim().is_empty() {
         return Some((
             "done:true empty outcome",
@@ -57,63 +55,69 @@ fn strip_owner_rule_header(text: &str) -> &str {
     body
 }
 
+fn gate_untracked_pause(end: &Value, ev: &TurnEvidence, pausing_older: bool) -> Option<(&'static str, String)> {
+    if end["done"] == true || end["handled_by_ask_owner"] == true { return None; }
+    let prompt = ev.needs_add_task.as_deref()?;
+    let older = pausing_older || end["already_paused_checklist"].as_i64().is_some_and(|n| n > 0);
+    if !older && Hive::is_structured_clarification(end) { return None; }
+    Some((
+        "done:false untracked prompt",
+        format!("You paused with done=false without recording the owner's latest request via `add_tasks` (\"{prompt}\"). Record it with `add_tasks`, verify/close it via `end_tasks` (or call `ask_owner` if genuinely ambiguous), then end again."),
+    ))
+}
+
+fn unwrap_owner_body(raw: &str, require_prefix: bool) -> Option<&str> {
+    let mut body = strip_owner_rule_header(raw);
+    let prefixed = ["Message from owner", "From owner"].into_iter().find_map(|p| {
+        let r = body.strip_prefix(p)?.trim_start();
+        if let Some(m) = r.strip_prefix(':') { return Some(m.trim()); }
+        let d_rest = r.strip_prefix("about task #")?;
+        let d = d_rest.bytes().take_while(u8::is_ascii_digit).count();
+        (d > 0).then(|| d_rest[d..].trim_start().strip_prefix(':').map(str::trim)).flatten()
+    }).or_else(|| body.strip_prefix("Owner follow-up:").map(str::trim));
+    if let Some(rest) = prefixed { body = rest; } else if require_prefix { return None; }
+    loop {
+        let t = body.trim_start();
+        let Some(rest) = t.strip_prefix("> Follow up on ").or_else(|| t.strip_prefix(">Follow up on ")) else { body = t; break; };
+        let end = rest.find('\n');
+        let first = end.map_or(rest, |i| &rest[..i]).trim_start();
+        if let Some(after) = first.strip_prefix('“').and_then(|s| s.split_once('”').map(|(_, r)| r)).or_else(|| first.strip_prefix('"').and_then(|s| s.split_once('"').map(|(_, r)| r))).map(str::trim).filter(|s| !s.is_empty()) {
+            body = rest[after.as_ptr() as usize - rest.as_ptr() as usize..].trim_start();
+            break;
+        }
+        body = end.map_or("", |i| &rest[i + 1..]);
+    }
+    if let Some(after) = body.strip_prefix("Clarification selected:").map(str::trim) {
+        body = after.split_once("\nAdditional owner note:").map(|(_, r)| r).or_else(|| after.strip_prefix("Additional owner note:")).map(str::trim).filter(|s| !s.is_empty()).or_else(|| after.contains('?').then_some(after))?;
+    }
+    (!body.is_empty()).then_some(body)
+}
+
 pub(super) fn is_owner_followup_turn(text: &str) -> bool {
-    let body = strip_owner_rule_header(text);
-    body.starts_with("Message from owner:") || body.starts_with("Owner follow-up:")
+    let b = strip_owner_rule_header(text);
+    b.starts_with("Owner follow-up:") || ["Message from owner", "From owner"].iter().any(|p| b.strip_prefix(p).map(str::trim_start).is_some_and(|r| r.starts_with(':') || r.starts_with("about task #")))
+}
+
+pub(super) fn extract_owner_prompt_body(raw: &str) -> Option<String> {
+    let orig = raw.trim();
+    unwrap_owner_body(orig, false).filter(|&b| b != orig).map(String::from)
 }
 
 pub(super) fn extract_substantive_owner_prompt(text: &str, require_owner_prefix: bool) -> Option<String> {
-    let mut body = strip_owner_rule_header(text);
-    let has_owner_prefix = if let Some(rest) = body.strip_prefix("Message from owner:") {
-        body = rest.trim();
-        true
-    } else if let Some(rest) = body.strip_prefix("Owner follow-up:") {
-        body = rest.trim();
-        true
-    } else {
-        false
-    };
-    if require_owner_prefix && !has_owner_prefix {
-        return None;
-    }
-    if body.is_empty() {
-        return None;
-    }
-    let skip_prefixes = [
-        "You are a Hive worker",
-        "Message from orchestrator:",
-        "Orchestrator follow-up:",
-        "Check-in on ",
-        "Watchdog check-in",
-        "Quick check-in:",
-        "Approved & running ",
-        "Owner APPROVED approval ",
-        "Owner DENIED approval ",
-        "Owner IGNORED approval ",
-        "Owner COMPLETED ",
-        "Clarification selected:",
-        "The task isn't finished",
-        "Your previous provider turn",
-        "Quota limit reset window reached",
-        "Goal mode (/goal)",
-        "Attack the Premise:",
-        "Hive task tracker:",
-        "Unfinished tracked tasks remain",
-        "You ended with done=true",
-        "Last action failed",
-        "Files were edited without",
-        "Blocked:",
-        "<SYSTEM_MESSAGE>",
-        "<CONTEXT_SUMMARY>",
-        "Wait — check your work",
+    let body = unwrap_owner_body(text, require_owner_prefix)?;
+    const SKIP: &[&str] = &[
+        "You are a Hive worker", "Message from orchestrator:", "Orchestrator follow-up:", "Check-in on ",
+        "Watchdog check-in", "Quick check-in:", "Approved & running ", "Owner APPROVED approval ",
+        "Owner DENIED approval ", "Owner IGNORED approval ", "Owner COMPLETED ", "The task isn't finished",
+        "Your previous provider turn", "Quota limit reset window reached", "Goal mode (/goal)",
+        "Attack the Premise:", "Hive task tracker:", "Unfinished tracked tasks remain", "You ended with done=true",
+        "You paused with done=false", "Last action failed", "Files were edited without", "Blocked:",
+        "<SYSTEM_MESSAGE>", "<CONTEXT_SUMMARY>", "Wait — check your work",
     ];
-    if skip_prefixes.iter().any(|p| body.starts_with(p)) {
-        return None;
-    }
+    if SKIP.iter().any(|p| body.starts_with(p)) { return None; }
     let clean = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.len() < 10 || clean.split_whitespace().count() < 2 {
-        return None;
-    }
+    let is_q = clean.contains('?') && clean.split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() >= 2);
+    if !is_q && (clean.len() < 10 || clean.split_whitespace().count() < 2) { return None; }
     Some(short(&clean, 140))
 }
 
@@ -1190,20 +1194,16 @@ impl Hive {
         }
         let is_goal = self.is_goal_task(task);
         let active_tokens = self.db.active_thread_tokens(agent);
-        let end_not_done = end.as_ref().is_none_or(|e| e["done"] != true);
-        if end_not_done && err.is_none_or(|e| e.trim().is_empty()) {
+        let is_older_target = |pid: i64| pid > 0 && (pid != task || self.db.get("select 1 from log where task_id=? and who in ('agent','done') limit 1", args!(pid)).is_some());
+        if end.as_ref().is_none_or(|e| e["done"] != true) && err.is_none_or(|e| e.trim().is_empty()) {
             let paused_tid = end.as_ref().and_then(|e| {
-                if e["handled_by_ask_owner"] == true {
-                    e["task"].as_i64().filter(|&n| n > 0).or(Some(task))
-                } else if e["already_paused_checklist"].as_i64().is_some_and(|n| n > 0) {
-                    e["already_paused_checklist"].as_i64()
-                } else if e["is_error"] != true && e["task"].as_i64().unwrap_or(0) <= 0 {
-                    self.recently_paused_checklist_in_turn(agent)
-                } else {
-                    None
-                }
+                if e["handled_by_ask_owner"] == true { e["task"].as_i64().filter(|&n| n > 0).or(Some(task)) }
+                else if e["already_paused_checklist"].as_i64().is_some_and(|n| n > 0) { e["already_paused_checklist"].as_i64() }
+                else if e["is_error"] != true && e["task"].as_i64().unwrap_or(0) <= 0 { self.recently_paused_checklist_in_turn(agent) }
+                else { None }
             }).or_else(|| if end.is_none() { self.recently_paused_checklist_in_turn(agent).or_else(|| (!ops::open_clarify_for(self, task).is_null()).then_some(task)) } else { None });
-            if let Some(pid) = paused_tid {
+            let ev_pause = self.current_evidence(agent);
+            if let Some(pid) = paused_tid.filter(|&p| !end.as_ref().is_some_and(|e| gate_untracked_pause(e, &ev_pause, is_older_target(p)).is_some())) {
                 if let Some(e) = &end {
                     let reply_txt = s(&e["reply"]);
                     if !reply_txt.trim().is_empty() {
@@ -1250,7 +1250,14 @@ impl Hive {
             }
             Ok(ok)
         };
-        let gate = end.as_ref().filter(|e| e["done"] == true).map(|e| self.check_completion_gates(agent, task, e));
+        let gate = end.as_ref().and_then(|e| {
+            if e["done"] == true { Some(self.check_completion_gates(agent, task, e)) }
+            else if err.is_none_or(|x| x.trim().is_empty()) {
+                let ev_now = self.current_evidence(agent);
+                let pt = e["task"].as_i64().filter(|&n| n > 0).or_else(|| e["already_paused_checklist"].as_i64().filter(|&n| n > 0));
+                gate_untracked_pause(e, &ev_now, pt.is_some_and(is_older_target)).map(Err)
+            } else { None }
+        });
         match (end, gate) {
             (Some(_), Some(Err((tag, mut msg)))) => {
                 let (rejections, same_twice) = self.with_evidence_mut(agent, |ev| {
@@ -1273,6 +1280,7 @@ impl Hive {
                         "anti-bloat guard" => "Paused because the diff exceeded Hive's file-size or diff-growth guard",
                         "independent verifier rejected" => "Paused because the independent code verifier flagged issues",
                         "independent verifier unavailable" => "Paused because the independent code verifier could not run",
+                        "done:true untracked prompt" | "done:false untracked prompt" => "Paused because the owner's latest request was not recorded as a task",
                         _ => "Paused because a final verification check did not pass",
                     };
                     let user_summary = if clean_detail.is_empty() {

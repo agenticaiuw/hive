@@ -569,6 +569,84 @@ fn atomic_swap_bundle(new: &Path, app: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum AppUpdateAction {
+    StagePending,
+    SwapAndRestart,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn choose_app_update_action(hive_ide_running: bool) -> AppUpdateAction {
+    if hive_ide_running { AppUpdateAction::StagePending } else { AppUpdateAction::SwapAndRestart }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_notarized_and_stapled_result(spctl_ok: bool, stapler_ok: bool) -> bool {
+    spctl_ok && stapler_ok
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn stale_safari_plugin_paths(pluginkit_output: &str, expected_appex: &Path) -> Vec<String> {
+    let want = expected_appex.to_string_lossy();
+    let mut out = Vec::new();
+    for raw in pluginkit_output.lines() {
+        let line = raw.trim();
+        let path = line
+            .rsplit_once('\t')
+            .map(|(_, p)| p.trim())
+            .or_else(|| line.rfind(" /").map(|i| line[i + 1..].trim()))
+            .unwrap_or("");
+        if path.starts_with('/') && path.ends_with(".appex") && path != want.as_ref() && !out.iter().any(|x| x == path) {
+            out.push(path.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn stage_pending_app_bundle(new_app: &Path, pending_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(pending_dir).map_err(|e| e.to_string())?;
+    let tmp = pending_dir.join(format!(".Hive.app.tmp.{}", std::process::id()));
+    let dest = pending_dir.join("Hive.app");
+    std::fs::remove_dir_all(&tmp).ok();
+    #[cfg(target_os = "macos")]
+    {
+        let ok = std::process::Command::new("/usr/bin/ditto")
+            .args(["--noqtn"])
+            .arg(new_app)
+            .arg(&tmp)
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if !ok {
+            std::fs::remove_dir_all(&tmp).ok();
+            return Err("failed to stage Hive.app into pending-update".into());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::rename(new_app, &tmp).map_err(|e| e.to_string())?;
+    std::fs::remove_dir_all(&dest).ok();
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        std::fs::remove_dir_all(&tmp).ok();
+        e.to_string()
+    })?;
+    Ok(dest)
+}
+
+#[cfg(target_os = "macos")]
+fn is_hive_ide_running() -> bool {
+    std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", "HiveIDE"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn pending_update_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/hive/pending-update")
+}
+
 fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
     let mut bytes = Vec::new();
     release("Hive-Mac.zip")?.into_reader().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
@@ -584,19 +662,40 @@ fn download_app(app: &Path, package: &str, want: &str) -> Result<(), String> {
         return Err(format!("build is {got:?}, not {want} yet"));
     }
     #[cfg(target_os = "macos")]
-    if !std::process::Command::new("spctl").args(["-a", "-t", "exec", "-vv"]).arg(&new).status().is_ok_and(|s| s.success()) {
-        std::fs::remove_dir_all(&dir).ok();
-        return Err("refusing unnotarized Hive.app update".into());
+    {
+        let spctl_ok = std::process::Command::new("/usr/sbin/spctl").args(["-a", "-t", "exec", "-vv"]).arg(&new).status().is_ok_and(|s| s.success());
+        let stapler_ok = spctl_ok && std::process::Command::new("/usr/bin/xcrun").args(["stapler", "validate"]).arg(&new).status().is_ok_and(|s| s.success());
+        if !is_notarized_and_stapled_result(spctl_ok, stapler_ok) {
+            std::fs::remove_dir_all(&dir).ok();
+            return Err("refusing unnotarized or unstapled Hive.app update".into());
+        }
+        // Respect R299/R336: never overwrite /Applications/Hive.app while HiveIDE is running.
+        if choose_app_update_action(is_hive_ide_running()) == AppUpdateAction::StagePending {
+            let res = stage_pending_app_bundle(&new, &pending_update_dir());
+            std::fs::remove_dir_all(&dir).ok();
+            return res.map(|_| ());
+        }
     }
     atomic_swap_bundle(&new, app)?;
     #[cfg(target_os = "macos")]
     {
         let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+        let stale_new = app.with_extension("app.new");
         let _ = std::process::Command::new("/usr/bin/pluginkit").arg("-r").arg(new.join("Contents/PlugIns/Safari.appex")).status();
         let _ = std::process::Command::new(lsreg).arg("-u").arg(&new).status();
+        if stale_new.exists() {
+            let _ = std::process::Command::new("/usr/bin/pluginkit").arg("-r").arg(stale_new.join("Contents/PlugIns/Safari.appex")).status();
+            let _ = std::process::Command::new(lsreg).arg("-u").arg(&stale_new).status();
+            std::fs::remove_dir_all(&stale_new).ok();
+        }
         std::fs::remove_dir_all(&dir).ok();
         let _ = std::process::Command::new(lsreg).arg("-f").arg(app).status();
         let appex = app.join("Contents/PlugIns/Safari.appex");
+        if let Ok(out) = std::process::Command::new("/usr/bin/pluginkit").args(["-m", "-v", "-i", "app.hive.mac.safari"]).output() {
+            for stale in stale_safari_plugin_paths(&String::from_utf8_lossy(&out.stdout), &appex) {
+                let _ = std::process::Command::new("/usr/bin/pluginkit").args(["-r", &stale]).status();
+            }
+        }
         if appex.is_dir() {
             let _ = std::process::Command::new("/usr/bin/pluginkit").arg("-a").arg(&appex).status();
             let _ = std::process::Command::new("/usr/bin/pluginkit").args(["-e", "use", "-i", "app.hive.mac.safari"]).status();
@@ -645,6 +744,37 @@ mod update_tests {
         std::fs::write(a.join("v"), "old").unwrap(); std::fs::write(b.join("v"), "new").unwrap();
         atomic_swap_bundle(&b, &a).unwrap();
         assert_eq!(std::fs::read_to_string(a.join("v")).unwrap(), "new");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn gates_notarization_stages_when_running_and_prunes_stale_safari_plugins() {
+        assert!(is_notarized_and_stapled_result(true, true));
+        assert!(!is_notarized_and_stapled_result(true, false));
+        assert!(!is_notarized_and_stapled_result(false, true));
+        assert_eq!(choose_app_update_action(true), AppUpdateAction::StagePending);
+        assert_eq!(choose_app_update_action(false), AppUpdateAction::SwapAndRestart);
+        let plug_out = concat!(
+            "+    app.hive.mac.safari(2.0.5)\t1111\t2026-12-27 20:16:11 +0000\t/Applications/Hive.app/Contents/PlugIns/Safari.appex\n",
+            "     app.hive.mac.safari(2.0.4)\t2222\t2026-12-21 10:00:00 +0000\t/Applications/Hive.app.new/Contents/PlugIns/Safari.appex\n",
+            "     app.hive.mac.safari(2.0.3)\t3333\t2026-12-20 09:00:00 +0000\t/Applications/Hive.app.new/Contents/PlugIns/Safari.appex\n",
+            "     app.hive.mac.safari(2.0.2)\t4444\t2026-12-19 08:00:00 +0000\t/tmp/Hive Copy.app/Contents/PlugIns/Safari.appex\n",
+        );
+        assert_eq!(
+            stale_safari_plugin_paths(plug_out, Path::new("/Applications/Hive.app/Contents/PlugIns/Safari.appex")),
+            vec![
+                "/Applications/Hive.app.new/Contents/PlugIns/Safari.appex".to_string(),
+                "/tmp/Hive Copy.app/Contents/PlugIns/Safari.appex".to_string(),
+            ]
+        );
+        let tmp = std::env::temp_dir().join(format!("hive-stage-{}", std::process::id()));
+        let (src, pending) = (tmp.join("src.app"), tmp.join("pending"));
+        std::fs::remove_dir_all(&tmp).ok();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("marker"), "notarized-v2").unwrap();
+        let staged = stage_pending_app_bundle(&src, &pending).unwrap();
+        assert_eq!(staged, pending.join("Hive.app"));
+        assert_eq!(std::fs::read_to_string(staged.join("marker")).unwrap(), "notarized-v2");
         std::fs::remove_dir_all(&tmp).ok();
     }
 }

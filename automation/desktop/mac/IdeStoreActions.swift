@@ -1213,11 +1213,9 @@ extension IdeStore {
     func dismissTcc() { tccDismissed = true; if appBuild != 0 { defaults.set(appBuild, forKey: "tcc.dismissed") } }
     func openPrivacySettings() { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)") { NSWorkspace.shared.open(url) } }
 
-    func decide(_ a: ApprovalItem, action: String, comment: String, alwaysAllow: Bool = false, editedSubject: String = "", editedBody: String = "") async -> Bool {
+    func decide(_ a: ApprovalItem, action: String, comment: String, alwaysAllow: Bool = false) async -> Bool {
         var body: [String: Any] = ["action": action, "decision": action, "approved": action == "approve", "comment": comment]
         if alwaysAllow && action == "approve" { body["always_allow"] = true }
-        if !editedSubject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["edited_subject"] = editedSubject }
-        if !editedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["edited_body"] = editedBody }
         let wg = markWaitingClearedOptimistically(taskIds: a.taskId > 0 ? [a.taskId] : [], approvalId: a.id)
         guard let result = await api("POST", "/api/approvals/\(a.id)/decide", body: body) as? [String: Any] else { rollbackOptimisticWaiting(gen: wg); refreshState(); return false }
         if result["status"] as? String == "pending" { rollbackOptimisticWaiting(gen: wg) }

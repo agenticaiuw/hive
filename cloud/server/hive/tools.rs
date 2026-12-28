@@ -789,7 +789,10 @@ impl Hive {
                     && matches!(parent_mode.as_str(), "direct" | "worker")
                     && matches!(parent_status.as_str(), "open" | "working")
                     && (parent_refined == 0 || (!has_req_checklist && parent_outcome_empty));
-                let owner_prompts = self.collect_session_owner_prompts(agent, task, parent_req_id);
+                let mut owner_prompts = self.collect_session_owner_prompts(agent, task, parent_req_id);
+                if agent > 0 { for r in self.db.all("select text from log where task_id in (select id from tasks where agent_id=?) and who='owner' order by id desc limit 40", args!(agent)) { let t = s(&r["text"]); if !t.trim().is_empty() && !owner_prompts.iter().any(|x| x == t.trim()) { owner_prompts.push(t.trim().into()); } } }
+                let extra: Vec<String> = owner_prompts.iter().filter_map(|p| super::gates::extract_owner_prompt_body(p)).filter(|c| !owner_prompts.contains(c)).collect();
+                owner_prompts.extend(extra);
                 // Pre-validate owner-prompt quote grounding & anti-explosion before mutating DB.
                 let mut batch_quote_counts: HashMap<String, usize> = HashMap::new();
                 let mut replaced_ids: HashSet<i64> = HashSet::new();

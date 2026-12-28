@@ -632,6 +632,35 @@ pub fn live_inbox_steer_header<S: AsRef<str>>(msgs: &[S]) -> Option<&'static str
     else { None }
 }
 
+pub fn extract_substantive_inbox_prompt(raw: &str) -> Option<String> {
+    let mut body = ["From owner", "Message from owner"].into_iter().find_map(|p| {
+        let r = raw.trim().strip_prefix(p)?.trim_start();
+        if let Some(m) = r.strip_prefix(':') { return Some(m.trim()); }
+        let d_rest = r.strip_prefix("about task #")?;
+        let d = d_rest.bytes().take_while(u8::is_ascii_digit).count();
+        (d > 0).then(|| d_rest[d..].trim_start().strip_prefix(':').map(str::trim)).flatten()
+    }).or_else(|| raw.trim().strip_prefix("Owner follow-up:").map(str::trim))?;
+    while let Some(rest) = body.trim_start().strip_prefix("> Follow up on ").or_else(|| body.trim_start().strip_prefix(">Follow up on ")) {
+        let end = rest.find('\n');
+        let first = end.map_or(rest, |i| &rest[..i]).trim_start();
+        if let Some(a) = first.strip_prefix('“').and_then(|s| s.split_once('”').map(|(_, r)| r)).or_else(|| first.strip_prefix('"').and_then(|s| s.split_once('"').map(|(_, r)| r))).map(str::trim).filter(|s| !s.is_empty()) {
+            body = rest[a.as_ptr() as usize - rest.as_ptr() as usize..].trim_start(); break;
+        }
+        body = end.map_or("", |i| &rest[i + 1..]);
+    }
+    if let Some(after) = body.strip_prefix("Clarification selected:").map(str::trim) {
+        body = after.split_once("\nAdditional owner note:").map(|(_, r)| r).or_else(|| after.strip_prefix("Additional owner note:")).map(str::trim).filter(|s| !s.is_empty()).or_else(|| after.contains('?').then_some(after))?;
+    }
+    if body.is_empty() || is_system_only_prompt(body) || ["Approved & running ", "Owner APPROVED approval ", "Owner DENIED approval ", "Owner IGNORED approval ", "Owner COMPLETED "].iter().any(|p| body.starts_with(p)) { return None; }
+    let clean = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_q = clean.contains('?') && clean.split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() >= 2);
+    if !is_q && (clean.len() < 10 || clean.split_whitespace().count() < 2) { return None; }
+    Some(cap_chars(&clean, 800))
+}
+pub fn track_inbox_owner_prompts<S: AsRef<str>>(p: &Path, session: &str, msgs: &[S]) {
+    for raw in msgs { if let Some(prompt) = extract_substantive_inbox_prompt(raw.as_ref()) { set_pending_prompt(p, session, &prompt); } }
+}
+
 fn remote_hive_file_name(raw_path: &str) -> Option<String> {
     let p = raw_path.trim().trim_end_matches([')', ']', ',', ';', '"', '\'', '`']);
     let name = p.strip_prefix("/var/lib/hive/files/").or_else(|| p.strip_prefix("/api/files/"))?.trim();
@@ -1010,6 +1039,13 @@ mod tests {
         let wpid_al = clr.parent().unwrap().join("wait-inbox-rt-4c7a.pid"); std::fs::write(&wpid_al, std::process::id().to_string()).unwrap();
         assert!(wait_inbox_watcher_alive(&clr, "sess-c307")); let _ = std::fs::remove_file(&wpid_al);
         assert_eq!((detect_runtime_kind(true, "desk-nudge", true, Some(desk_brain.parent().unwrap().parent().unwrap())), detect_runtime_kind(true, "cli-only", true, Some(&desk_brain)), detect_runtime_kind(true, "desk-only", false, Some(&desk_brain))), ("cli", "cli", "desktop"));
+        for (inp, exp) in [
+            ("From owner about task #3863: update on training???", Some("update on training???")), ("From owner about task #3863: update?", Some("update?")), ("From owner: why?", Some("why?")),
+            ("From owner about task #9: > Follow up on “Train”\n\nstatus?", Some("status?")), ("From owner about task #9: Clarification selected: continue, wtf? what's the progress???", Some("continue, wtf? what's the progress???")),
+            ("From owner about task #9: Clarification selected: Option 2\nAdditional owner note: why did it fail?", Some("why did it fail?")),
+            ("From owner: ok", None), ("From owner: continue", None), ("From owner: ?", None), ("From owner: Clarification selected: Approve & build", None), ("From worker #1 about task #5: status?", None), ("Ambient Manager advisory: check perf", None),
+        ] { assert_eq!(extract_substantive_inbox_prompt(inp).as_deref(), exp, "{inp}"); }
+        track_inbox_owner_prompts(&clr, "inb-s", &["From owner about task #3863: update?"]); assert_eq!(pending_prompt(&clr, "inb-s").as_deref(), Some("update?"));
         let _ = std::fs::remove_dir_all(&desk_brain);
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }

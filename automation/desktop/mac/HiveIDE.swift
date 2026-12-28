@@ -397,12 +397,53 @@ enum HiveInstance {
         }
         return true
     }
+    private static let safariRegisterQueue = DispatchQueue(label: "app.hive.safari-register", qos: .utility)
+    private static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    static func staleSafariExtensionPaths(pluginkitOutput: String, expectedPath: String = installedApp + "/Contents/PlugIns/Safari.appex") -> [String] {
+        let want = URL(fileURLWithPath: expectedPath).standardizedFileURL.path
+        var stale: [String] = [], seen: Set<String> = []
+        for rawLine in pluginkitOutput.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            let path: String
+            if let tabIdx = line.lastIndex(of: "\t") {
+                path = String(line[line.index(after: tabIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let spRange = line.range(of: " /") {
+                path = String(line[line.index(after: spRange.lowerBound)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else { continue }
+            guard path.hasPrefix("/"), path.hasSuffix(".appex") else { continue }
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            if std != want && seen.insert(std).inserted { stale.append(std) }
+        }
+        return stale
+    }
+    private static func runQuiet(_ exe: String, _ args: [String], captureStdout: Bool = false) -> String {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        let pipe = captureStdout ? Pipe() : nil
+        p.standardOutput = pipe ?? FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let out = pipe.map { String(decoding: $0.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) } ?? ""
+        p.waitUntilExit()
+        return out
+    }
     static func registerSafariExtension(in bundlePath: String = Bundle.main.bundleURL.standardizedFileURL.path) {
-        let appex = (bundlePath as NSString).appendingPathComponent("Contents/PlugIns/Safari.appex")
-        guard bundlePath == installedApp, FileManager.default.fileExists(atPath: appex) else { return }
-        DispatchQueue.global(qos: .utility).async {
-            let add = Process(); add.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit"); add.arguments = ["-a", appex]
-            add.standardOutput = FileHandle.nullDevice; add.standardError = FileHandle.nullDevice; try? add.run(); add.waitUntilExit()
+        let stdBundle = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
+        let appex = (stdBundle as NSString).appendingPathComponent("Contents/PlugIns/Safari.appex")
+        guard stdBundle == installedApp, FileManager.default.fileExists(atPath: appex) else { return }
+        safariRegisterQueue.async {
+            let fm = FileManager.default, staleBundle = installedApp + ".new"
+            if fm.fileExists(atPath: staleBundle) {
+                let staleAppex = staleBundle + "/Contents/PlugIns/Safari.appex"
+                if fm.fileExists(atPath: staleAppex) { _ = runQuiet("/usr/bin/pluginkit", ["-r", staleAppex]) }
+                _ = runQuiet(lsregisterPath, ["-u", staleBundle])
+                try? fm.removeItem(atPath: staleBundle)
+            }
+            let listed = runQuiet("/usr/bin/pluginkit", ["-m", "-v", "-i", "app.hive.mac.safari"], captureStdout: true)
+            for stale in staleSafariExtensionPaths(pluginkitOutput: listed, expectedPath: appex) {
+                _ = runQuiet("/usr/bin/pluginkit", ["-r", stale])
+            }
+            _ = runQuiet(lsregisterPath, ["-f", stdBundle])
+            _ = runQuiet("/usr/bin/pluginkit", ["-a", appex])
+            _ = runQuiet("/usr/bin/pluginkit", ["-e", "use", "-i", "app.hive.mac.safari"])
         }
     }
     static func enforceSingleInstance() {

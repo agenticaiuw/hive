@@ -215,6 +215,7 @@ struct CalmRailV5RootView: View {
     @State var expandedKey: String? = nil
     @State var showSettingsModal = false
     @State var overlayTaskId: Int? = nil
+    @State var unreadNav = UnreadReviewSession()
     @State var transferringId: Int? = nil
     @State var transferStageText = ""
     @State var keepUnreadIds: Set<Int> = []
@@ -336,7 +337,11 @@ struct CalmRailV5RootView: View {
         }
     }
 
-    func openTask(_ id: Int) {
+    func openTask(_ id: Int, keepUnreadSnapshot: Bool = false) {
+        if !keepUnreadSnapshot || !unreadNav.active {
+            let prefA: String = { if case .agent(let k, _) = route { return k }; return "" }()
+            unreadNav.open(id, tasks: s.allTasks, projects: s.projects, project: route == .home ? "" : (activeProjectSlug ?? ""), agentKey: prefA)
+        } else { unreadNav.sync(s.allTasks, s.projects) }
         if let prevId = overlayTaskId, prevId != id {
             overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
             if markedReadVisitTaskId == prevId { markedReadVisitTaskId = nil }
@@ -354,6 +359,17 @@ struct CalmRailV5RootView: View {
         s.sessionTab = .tasks
         s.fetchTaskOutcome(id)
         markOpenedTaskReadIfNeeded(id)
+    }
+
+    func stepUnread(_ delta: Int) {
+        guard let cur = overlayTaskId, let tid = unreadNav.step(delta, from: cur, tasks: s.allTasks, projects: s.projects) else { return }
+        if route != .home, let t = s.allTasks.first(where: { $0.id == tid }) {
+            let tSlug = CalmRailModel.canonicalProjectSlug(t.project, projects: s.projects), curSlug = activeProjectSlug ?? ""
+            let curA: String = { if case .agent(let k, _) = route { return k }; return "" }()
+            if CalmRailModel.isNamedProject(tSlug), tSlug != curSlug { route = .project(tSlug); agentTab = .tasks; agentTaskFilter = CalmRailModel.savedTaskFilter(for: "proj:\(tSlug.lowercased())") }
+            else if !CalmRailModel.isNamedProject(tSlug), !t.isOwnerTask, (tSlug != curSlug || curA != t.groupKey) { route = .agent(t.groupKey, tid); agentTab = .tasks; agentTaskFilter = CalmRailModel.savedTaskFilter(for: "sess:\(t.groupKey)") }
+        }
+        openTask(tid, keepUnreadSnapshot: true)
     }
 
     func restoreUnderlyingSessionIfNeeded() {
@@ -386,6 +402,7 @@ struct CalmRailV5RootView: View {
             s.markPanelTaskReadImmediately(prevId)
         }
         overlayTaskId = nil
+        unreadNav.reset()
         overlayPendingQuote = nil; overlayPendingElement = nil; overlayPendingAttachments.removeAll()
         s.activeOutcomeTaskId = nil
         if case .task(let tid) = route { s.setActiveTaskDraft(tid) } else { s.setActiveTaskDraft(nil) }
@@ -511,6 +528,8 @@ struct CalmRailV5RootView: View {
                     pendingAttachments: $overlayPendingAttachments,
                     focusToken: focusToken,
                     keptUnread: keepUnreadIds.contains(tid),
+                    unreadNav: unreadNav.snapshot(tid: tid, tasks: s.allTasks, projects: s.projects),
+                    onStepUnread: { stepUnread($0) },
                     onClose: { closeTaskOverlay() },
                     onQuote: addQuote,
                     onSelectTask: { openTask($0) },
@@ -567,7 +586,7 @@ struct CalmRailV5RootView: View {
                live.groupKey != k {
                 route = .agent(live.groupKey, fid)
             }
-            if let tid = overlayTaskId { markOpenedTaskReadIfNeeded(tid) }
+            if let tid = overlayTaskId { unreadNav.sync(s.allTasks, s.projects); markOpenedTaskReadIfNeeded(tid) }
             else if case .task(let tid) = route { markOpenedTaskReadIfNeeded(tid) }
         }
         .onChange(of: agentTaskFilter) { _, _ in

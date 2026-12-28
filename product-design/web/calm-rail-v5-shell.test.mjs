@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { renderRichOutcomeHtml, stripTrailingEndTurn, foldLogBlocks } from './chat.js';
 import { devicesPageHtml, resolveHiveTarget } from './panels.js';
-import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller } from './calm-rail-v5.js';
+import { canonicalProjectSlug, sessionRuntimeStatus, deriveProjects, sidebarRowMeta, deriveFolderProjects, renderCalmRailShellHtml, renderRightPanelHtml, createCalmRailV5Controller, buildUnreadTaskQueue, createUnreadReviewSession, isEditableKeyTarget, unreadShortcutDelta, renderUnreadStepperHtml } from './calm-rail-v5.js';
 import { buildProjectFileTree, createRightPanelController, extractSessionMentionedFiles } from './calm-rail-v5-right-panel.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -598,4 +598,49 @@ test('#3878/#3874 Empty project composer (named + general) and Home Ready to rev
   } finally {
     globalThis.document = origDoc; globalThis.history = origHist; globalThis.location = origLoc;
   }
+});
+
+test('#4007 Unread task left/right arrow navigation: ordering, snapshot stability, cross-project stepping, bounds, keyboard guards, and stepper UI', async () => {
+  const now = 1_767_500_000_000, projects = [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }, { slug: 'alpha', name: 'Alpha', path: '/Users/you/alpha', has_folder: true, lead_agent_id: 20, lead_task_id: 10 }];
+  const makeTasks = () => [
+    { id: 1, agent_id: 10, project: 'hive', title: 'H1', status: 'done', updated: now - 40_000, reviewed_at: 0 }, { id: 2, agent_id: 10, project: 'hive', title: 'H2', status: 'done', updated: now - 10_000, reviewed_at: 0 },
+    { id: 3, agent_id: 10, project: 'hive', title: 'Read', status: 'done', updated: now - 5_000, reviewed_at: now - 1_000 }, { id: 4, agent_id: 10, project: 'hive', title: 'Owner', assignee: 'owner', status: 'done', updated: now - 2_000, reviewed_at: 0 },
+    { id: 5, agent_id: 10, project: 'hive', title: 'Drop', status: 'dropped', updated: now - 1_000, reviewed_at: 0 }, { id: 6, agent_id: 11, project: 'hive', parent_task_id: 2, is_subagent: true, title: 'Sub', status: 'done', updated: now - 1_000, reviewed_at: 0 },
+    { id: 10, agent_id: 20, project: 'alpha', title: 'A1', status: 'needs', updated: now - 15_000, reviewed_at: 0 }, { id: 11, agent_id: 20, project: 'alpha', title: 'A2', status: 'done', updated: now - 30_000, reviewed_at: 0 },
+  ];
+  const tasks = makeTasks(), nav = createUnreadReviewSession();
+  assert.deepEqual([buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'hive' }), buildUnreadTaskQueue(tasks, projects, { preferredProjectSlug: 'alpha' }), buildUnreadTaskQueue(tasks, projects)], [[2, 1, 10, 11], [10, 11, 2, 1], [2, 10, 11, 1]]);
+  let s = nav.open(2, tasks, projects, { preferredProjectSlug: 'hive' });
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId, s.curProjLabel], [1, 4, 0, 1, '']);
+  tasks[1].reviewed_at = now; assert.equal(nav.step(1, tasks, projects), 1); s = nav.focus(1, tasks, projects);
+  assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [2, 4, 2, 10]);
+  tasks[0].reviewed_at = now; assert.equal(nav.step(-1, tasks, projects), 2); s = nav.focus(10, tasks, projects);
+  assert.deepEqual([s.position, s.curProjLabel], [3, 'alpha']);
+  tasks.push({ id: 99, agent_id: 20, project: 'alpha', title: 'New', status: 'done', updated: now, reviewed_at: 0 });
+  assert.deepEqual(nav.sync(tasks, projects, 10).queue, [2, 1, 10, 11, 99]);
+  s = nav.focus(99, tasks, projects); assert.deepEqual([s.position, s.nextId, s.prevId], [5, 0, 11]);
+  nav.reset(); s = nav.open(3, tasks, projects, { preferredProjectSlug: 'hive' }); assert.deepEqual([s.position, s.total, s.prevId, s.nextId], [0, 3, 0, 99]);
+  assert.deepEqual([isEditableKeyTarget({ tagName: 'INPUT' }), isEditableKeyTarget({ tagName: 'DIV', isContentEditable: true }), isEditableKeyTarget({ tagName: 'BUTTON' })], [true, true, false]);
+  assert.deepEqual([unreadShortcutDelta({ key: 'ArrowRight', target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'ArrowLeft', altKey: true, target: { tagName: 'BODY' } }), unreadShortcutDelta({ key: 'ArrowRight', target: { tagName: 'INPUT' } }), unreadShortcutDelta({ key: 'ArrowLeft', altKey: true, target: { tagName: 'TEXTAREA' } }), unreadShortcutDelta({ key: 'ArrowRight', metaKey: true, target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'ArrowLeft', shiftKey: true, target: { tagName: 'DIV' } }), unreadShortcutDelta({ key: 'n', target: { tagName: 'DIV' } })], [1, -1, 0, 0, 0, 0, 0]);
+  const eH = renderUnreadStepperHtml(null, esc), cH = renderUnreadStepperHtml(nav.open(10, makeTasks(), projects, { preferredProjectSlug: 'hive' }), esc);
+  assert.ok(eH.includes('data-v5-unread-prev="1" disabled') && eH.includes('data-v5-unread-next="1" disabled') && cH.includes('3 / 4') && cH.includes('alpha') && cH.includes('⌥←') && cH.includes('⌥→') && !eH.includes('·') && !cH.includes('·'));
+  const ct = makeTasks(), rl = new Map(), dl = new Map(); let html = '';
+  const root = { id: 'v5-root', hidden: false, get innerHTML() { return html; }, set innerHTML(v) { html = v; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [], addEventListener: (t, f) => (rl.get(t) || rl.set(t, []).get(t)).push(f) };
+  const od = globalThis.document, oh = globalThis.history, ol = globalThis.location;
+  globalThis.document = { body: { classList: { add() {}, remove() {} }, append() {} }, activeElement: null, getElementById: id => (id === 'v5-root' ? root : null), querySelector: () => null, addEventListener: (t, f) => (dl.get(t) || dl.set(t, []).get(t)).push(f) };
+  globalThis.history = { replaceState() {} }; globalThis.location = { hash: '' };
+  try {
+    const byId = new Map(ct.map(t => [t.id, t])), st = { now, projects, tasks: ct, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [] };
+    const ctl = createCalmRailV5Controller({ api: async () => ({ ok: true, log: [], subagents: [] }), esc, byId: () => byId, getState: () => st, markTaskRead: id => { byId.get(id).reviewed_at = now; }, renderSessionLogs: () => '', renderTaskOutcome: t => `<div>Outcome ${t?.id}</div>`, renderApprovals: () => '', renderSettingsBody: () => '' });
+    ctl.openProject('hive'); ctl.openTask(2);
+    assert.ok(html.includes('1 / 4') && html.includes('data-v5-unread-prev="1" disabled') && byId.get(2).reviewed_at > 0);
+    for (const f of rl.get('click') || []) await f({ preventDefault() {}, stopPropagation() {}, target: { closest: x => (x.includes('data-v5-') ? { dataset: { v5UnreadNext: '1' } } : null) } });
+    assert.ok(ctl.getTaskId() === 1 && html.includes('2 / 4') && !html.includes('data-v5-unread-prev="1" disabled'));
+    for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowRight', target: { tagName: 'DIV' } });
+    assert.ok(ctl.getTaskId() === 10 && ctl.getActiveProject() === 'alpha' && html.includes('3 / 4') && html.includes('v5-ov-unread-proj'));
+    for (const f of dl.get('keydown') || []) f({ preventDefault() {}, key: 'ArrowLeft', altKey: true, target: { tagName: 'DIV' } });
+    assert.deepEqual([ctl.getTaskId(), ctl.getActiveProject()], [1, 'hive']);
+    ctl.closeTaskOverlay(); ctl.openTask(11);
+    assert.ok(html.includes('1 / 1') && html.includes('data-v5-unread-prev="1" disabled') && html.includes('data-v5-unread-next="1" disabled'));
+  } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; }
 });
