@@ -356,7 +356,7 @@ impl Hive {
         }
         ops::resolve_open_clarifications(self, tid, agent, "task_done");
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}")));
-        if self.db.get("select 1 from tasks where agent_id=? and id!=? and status in ('working','open','needs') limit 1", args!(agent, tid)).is_none() { self.close_agent_tabs(tid); }
+        self.close_agent_tabs(tid, "end_tasks");
         if let Some(infs) = item["influences"].as_array().filter(|x| !x.is_empty()) { crate::db::catchup_view::record_influences(self, agent, tid, "end_tasks", infs); }
         let unblocked = self.unblock_dependents(tid);
         let mut entry = json!({"id": tid, "status": "done"});

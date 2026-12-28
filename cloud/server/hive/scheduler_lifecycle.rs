@@ -256,9 +256,11 @@ impl Hive {
                 self.db.run("delete from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{sid}")));
                 self.db.run("update approvals set status='expired', decided_at=? where task_id=? and status='pending'", args!(ts, sid));
                 ops::resolve_open_clarifications(self, sid, aid_row, "task_dropped");
+                self.close_agent_tabs(sid, "drop_sibling");
             }
             ops::resolve_open_clarifications(self, task_id, aid_row, "task_dropped");
         }
+        self.close_agent_tabs(task_id, if drop_it { "drop_task" } else { "pause_task" });
         for cid in self.db.all(child_sql, args!(task_id)).into_iter().filter_map(|r| r["id"].as_i64()) {
             let _ = self.halt_task_locked(cid, drop_it);
         }
@@ -312,20 +314,7 @@ impl Hive {
         else { self.db.run("update agents set status=?, updated=? where id=?", args!(fallback_status, now(), agent)); }
     }
 
-    pub(super) fn close_agent_tabs(self: &Arc<Self>, task: i64) {
-        let tabs = self.agent_tabs.lock().unwrap().remove(&task).unwrap_or_default();
-        if tabs.is_empty() { return; }
-        let hive = Arc::clone(self);
-        std::thread::spawn(move || {
-            for (node_id, tab_id) in tabs {
-                if let Some(node) = hive.db.get("select id, kind, name, seen, tools from nodes where id=?", args!(node_id)) {
-                    let _ = hive.call_node(&node, "browser_close", &json!({"tab": tab_id}), 0, 15);
-                }
-            }
-        });
-    }
-
-    pub(super) fn is_subagent_task(&self, agent: i64, task: i64) -> bool {
+    pub(crate) fn is_subagent_task(&self, agent: i64, task: i64) -> bool {
         if task > 0 {
             if let Some(row) = self.db.get(
                 "select coalesce(t.mode,'') as mode, coalesce(a.role,'') as role, coalesce(cast(json_extract(r.context,'$.parent_task_id') as integer), 0) as pid, coalesce(cast(json_extract(r.context,'$.monitor_task') as integer), 0) as mid, coalesce(json_extract(r.context,'$.handoff_from'), '') as hf from tasks t left join agents a on a.id=t.agent_id left join requests r on r.id=t.request_id where t.id=?",
@@ -414,7 +403,7 @@ impl Hive {
             ops::resolve_open_clarifications(self, task, agent, "task_done");
             self.advance_or_set_agent_status(agent, "done");
             self.release_all(agent);
-            self.close_agent_tabs(task);
+            self.close_agent_tabs(task, "finish_done");
             if !delivered_in_checklist {
                 self.log(agent, task, 0, "done", &eff_out);
                 ops::record_project_outcome(self, &proj, task, &title, &eff_out);
@@ -440,6 +429,7 @@ impl Hive {
                 ops::resolve_open_clarifications(self, task, agent, "waiting_on");
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
+                self.close_agent_tabs(task, "waiting_on");
                 self.log(agent, task, 0, "progress", &prog);
                 self.log(0, task, 0, "worker", &format!("Task #{task} ({}) waiting on {wait_lbl}", short(&title, 100)));
             } else if !s(&e["why"]).trim().is_empty() && !s(&e["need"]).trim().is_empty() {
@@ -465,6 +455,7 @@ impl Hive {
                 }
                 ops::expire_takeover_approvals(self, agent);
                 self.advance_or_set_agent_status(agent, "idle");
+                self.close_agent_tabs(task, "finish_needs");
                 if is_sub {
                     self.notify_parent_subagent_paused(task, needs_kind, &why, &need);
                 }

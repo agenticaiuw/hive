@@ -399,9 +399,14 @@ fn reset_at(hive: &Hive, a: i64, b: i64) -> i64 {
 
 pub fn handoff(hive: &Arc<Hive>, actor: Actor, to_task: i64, kind: &str, text: &str) -> Result<String, String> {
     let text = text.trim();
-    if to_task <= 0 || text.is_empty() || to_task == actor.task_id { return Err("Give a different target task id and handoff text.".into()); }
+    if to_task <= 0 || text.is_empty() { return Err("Give a valid target task id and handoff text.".into()); }
+    if to_task == actor.task_id { return Err("Cannot send a handoff to your own task or agent session.".into()); }
     let kind = match kind.trim() { "" | "fact" => "fact", "artifact" => "artifact", "lock_release" => "lock_release", "question" => "question", o => return Err(format!("invalid handoff kind '{o}'")) };
     let target = hive.db.get("select id, project, request_id, status, agent_id from tasks where id=?", args!(to_task)).ok_or(format!("no task #{to_task}"))?;
+    let target_aid = target["agent_id"].as_i64().unwrap_or(0);
+    if actor.agent_id > 0 && target_aid == actor.agent_id {
+        return Err("Cannot send a handoff to your own agent session.".into());
+    }
     if !matches!(s(&target["status"]).as_str(), "open" | "queued" | "waiting_on" | "working" | "needs" | "idle") { return Err(format!("task #{to_task} is not active")); }
     if actor.role == Role::Worker && actor.task_id > 0 {
         let hops = hive.db.get("select count(*) as n from messages where at>? and ((from_task=? and to_task=?) or (from_task=? and to_task=?))",
@@ -411,7 +416,19 @@ pub fn handoff(hive: &Arc<Hive>, actor: Actor, to_task: i64, kind: &str, text: &
         hive.db.run("insert into messages(at,from_agent,from_task,to_task,kind,hops,text) values(?,?,?,?,?,?,?)", args!(now(), actor.agent_id, actor.task_id, to_task, kind, hop, text));
         hive.log(0, to_task, 0, "handoff", &format!("#{} -> #{to_task} [{kind} hop {hop}/{MAX_HANDOFF_HOPS}]: {}", actor.task_id, short(text, 400)));
         if target["agent_id"].is_null() { hive.bump(); return Ok(format!("Queued {kind} handoff for task #{to_task}.")); }
-        hive.message_task(to_task, 0, &format!("[handoff:{kind} from worker #{}]: {text}", actor.task_id), &format!("worker #{}", actor.task_id))?;
+        let is_sub = hive.is_subagent_task(actor.agent_id, actor.task_id);
+        let sender_title = is_sub
+            .then(|| hive.db.get("select title from tasks where id=?", args!(actor.task_id)).map(|r| short(s(&r["title"]).trim(), 80)))
+            .flatten()
+            .filter(|t| !t.is_empty());
+        let header = if let Some(st) = sender_title {
+            format!("[handoff:{kind} from subagent #{} ({st})]: {text}", actor.task_id)
+        } else if is_sub {
+            format!("[handoff:{kind} from subagent #{}]: {text}", actor.task_id)
+        } else {
+            format!("[handoff:{kind} from worker #{}]: {text}", actor.task_id)
+        };
+        hive.message_task(to_task, 0, &header, &format!("worker #{}", actor.task_id))?;
         return Ok(format!("Delivered {kind} handoff to task #{to_task}."));
     }
     hive.message_task(to_task, 0, text, "orchestrator")?;

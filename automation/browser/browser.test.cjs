@@ -1377,3 +1377,15 @@ test('SW restart recovers persisted agentTabs, rebadges active tabs, recovers UR
   assert.ok(doc.getElementById('__hive_agent_viewport_frame') && doc.getElementById('__hive_agent_tab_badge'), 'stripped overlay must be restored on mutation');
   assert.equal(obsTargets[obsTargets.length - 1], head2, 'observer must re-target when document.head is replaced');
 });
+
+test('#4238 browser_open deduplicates live [Hive agent] tabs on the same normalized URL across agents/tasks without clobbering different URLs', async () => {
+  const h = makeAgentTabHarness({ hasSession: false, runtimeOrigin: 'safari-web-extension://dedup-test' });
+  const first = await h.ctx.RUN.browser_open({ url: 'https://Example.COM:443/docs/guide/', tab: 0, _owner_label: 'Docs A', _task_id: 501, _agent_id: 11 });
+  assert.match(first, /^Tab 200:/);
+  const dup = await h.ctx.RUN.browser_open({ url: 'https://example.com/docs/guide#overview', tab: 0, _owner_label: 'Docs B', _task_id: 502, _agent_id: 12 });
+  assert.match(dup, /^Tab 200:/, 'same normalized URL must reuse live [Hive agent] tab 200 instead of opening a duplicate');
+  assert.equal(h.tabCreated.length, 1, 'no second tab should be created for identical normalized URL');
+  const diffPath = await h.ctx.RUN.browser_open({ url: 'https://example.com/docs/other', tab: 0, _owner_label: 'Docs B', _task_id: 502, _agent_id: 12 });
+  assert.match(diffPath, /^Tab 201:/, 'different URL path on same origin for another agent must still get its own tab');
+  assert.equal(h.tabCreated.length, 2);
+});

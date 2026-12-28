@@ -293,7 +293,7 @@ impl Hive {
         if is_subagent {
             t += "\nSubagent tracking & reporting: this subagent ALREADY IS a single tracked task in the Subagents tab — do NOT call `add_tasks` for internal steps. You report strictly to your parent lead agent — NEVER ask the human owner directly for scope, file-boundary, sibling-worker coordination, or implementation choices. Return blockers or questions to your lead agent via `end_turn(done=false, why=..., need=...)` or `handoff`; only the lead agent decides whether to escalate to the owner. Finish and report your verified deliverable via `end_turn` (1-3 short scannable visible lines + visible screenshots/links above `<details>`). `memory`, `history`, `get_rules`/`add_rule`, `handoff`, `ui`, and `request_help` are available on demand.\n";
         } else {
-            t += "\nUse `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding: every `add_tasks` item MUST correspond to a discrete ask in the owner's prompt with a required verbatim owner `quote` — NEVER invent subtasks for internal implementation, experiment, wave, or testing phases in `add_tasks`, use `spawn_subagent(title, prompt, provider, model, effort)` for parallel workstreams instead; declare `depends_on`/`writes`/`reads` broadly for shared files, UI components, schemas, build/deploy outputs, or prerequisites; for 2+ independent workstreams delegate a balanced 2–4 cohesive parallel subagents via `spawn_subagent` instead of doing everything solo or launching 10–20 at once — max 4 run concurrently per session and extras auto-queue; keep `end_tasks` outcomes to 1-3 short scannable visible lines + visible screenshots/links above `<details>`, using `<details>` only for genuinely long secondary technical reference), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'), `ui` (settings/apps), `request_help` on demand.\n";
+            t += "\nProject Lead Manager (strict pure non-blocking orchestrator): immediately register every discrete owner ask via `add_tasks`, manage rules/tasks/subagents, recover paused subagents, and delegate ALL substantive coding, research, and browser execution to specialist `spawn_subagent(title, prompt, provider, model, effort)` workers (2–4 cohesive tracks; max 4 concurrent, extras auto-queue) — NEVER execute long solo coding/research on the lead thread so new owner prompts are answered immediately without interrupting active work. Use `add_tasks`/`start_tasks`/`end_tasks` (1:1 owner-prompt grounding with verbatim `quote` — NEVER invent subtasks for internal phases; declare `depends_on`/`writes`/`reads` broadly for shared files/schemas/builds; keep `end_tasks` outcomes to 1-3 short scannable lines + visible screenshots/links above `<details>`), `memory`, `history`, `get_rules`/`add_rule`, `handoff` (action='list'|'send'|'resume'|'drop'), `ui`, `request_help` on demand.\n";
         }
         let followups: String = self.db.all(
             "select text from log where task_id=? and who='owner' order by id desc limit 6",
@@ -606,17 +606,23 @@ impl Hive {
         out
     }
 
-    fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str) -> Result<(bool, String), String> {
+    fn verify_diff_independently(&self, cwd: &Path, base_ref: &str, title: &str, quote: &str, scoped: &[String]) -> Result<(bool, String), String> {
         if self.is_stub() { return Ok((true, "stub".into())); }
         let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
         let cwd_s = cwd.to_string_lossy();
-        let diff_stat = Command::new("git").args(["-C", &cwd_s, "diff", "--stat", ref_arg]).output().ok()
+        let mut stat_args: Vec<&str> = vec!["-C", &cwd_s, "diff", "--stat", ref_arg];
+        let mut diff_args: Vec<&str> = vec!["-C", &cwd_s, "diff", ref_arg];
+        if !scoped.is_empty() {
+            stat_args.push("--"); diff_args.push("--");
+            for p in scoped { stat_args.push(p); diff_args.push(p); }
+        }
+        let diff_stat = Command::new("git").args(&stat_args).output().ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        let mut diff = Command::new("git").args(["-C", &cwd_s, "diff", ref_arg]).output().ok()
+        let mut diff = Command::new("git").args(&diff_args).output().ok()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
         let mut untracked = Vec::new();
         if let Ok(u) = Command::new("git").args(["-C", &cwd_s, "ls-files", "--others", "--exclude-standard"]).output() {
-            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()).take(20) {
+            for rel in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty() && (scoped.is_empty() || scoped.iter().any(|p| p == s))).take(20) {
                 untracked.push(rel.to_string());
                 if untracked.len() <= 5 {
                     if let Ok(body) = std::fs::read_to_string(cwd.join(rel)) {
@@ -780,11 +786,18 @@ impl Hive {
                 hive_protocol::rules::bloat_report_from(&cwd_str, base_ref, &[])
             };
             if let Some(report) = bloat_err { return Err(("anti-bloat guard", report)); }
-            let (review, stat, review_files) = hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref);
+            let (review, stat, review_files) = if !is_external && is_subagent && bloat_scope.is_empty() {
+                (false, String::new(), Vec::new())
+            } else if !is_external && !bloat_scope.is_empty() {
+                hive_protocol::rules::diff_needs_review_scoped(&cwd_str, base_ref, &bloat_scope)
+            } else {
+                hive_protocol::rules::diff_needs_review_from(&cwd_str, base_ref)
+            };
             diff_stat = stat; needs_review = review;
             let only_human_specs = is_external && review_files.iter().all(|f| hive_protocol::rules::is_protected_path(f));
             if needs_review && !only_human_specs && !self.current_evidence(agent).verifier_done {
-                match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"])) {
+                let verify_scope: &[String] = if !is_external && !bloat_scope.is_empty() { &bloat_scope } else { &[] };
+                match self.verify_diff_independently(&cwd, base_ref, &s(&task_row["title"]), &s(&task_row["quote"]), verify_scope) {
                     Ok((true, _)) => { self.with_evidence_mut(agent, |ev| ev.verifier_done = true); self.log(agent, task, 0, "check", "pass: verifier"); }
                     Ok((false, issues)) => { self.log(agent, task, 0, "check", &format!("fail: verifier: {}", short(&issues, 240))); return Err(("independent verifier rejected", format!("Independent verifier rejected diff:\n{issues}\nFix these issues, verify, and end again."))); }
                     Err(err) => { self.log(agent, task, 0, "check", &format!("fail: verifier unavailable: {}", short(&err, 200))); return Err(("independent verifier unavailable", format!("Independent verifier could not approve this sensitive diff ({err}). Fix or retry before marking done."))); }
@@ -1312,7 +1325,11 @@ impl Hive {
                         "Verification failed 3 times. Inspect the check log and reply to continue or drop."
                     };
                     self.mark_needs_gate(agent, task, &user_summary, need);
-                    self.log(agent, task, 0, "needs you", &format!("{user_summary} {need}"));
+                    if self.is_subagent_task(agent, task) {
+                        self.log(agent, task, 0, "handoff", &format!("Routed to lead agent (harness): {user_summary} {need}"));
+                    } else {
+                        self.log(agent, task, 0, "needs you", &format!("{user_summary} {need}"));
+                    }
                     self.evidence.lock().unwrap().remove(&agent);
                 } else {
                     if same_twice { msg = format!("Attack the Premise: two attempts failed the same gate — stop patching symptoms and challenge the underlying assumption.\n\n{msg}"); }
@@ -1442,40 +1459,32 @@ impl Hive {
     }
 
     fn mark_needs(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) {
-        self.db.run(
-            "update tasks set status='needs', needs_is_error=1, needs_kind='error', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
-            args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
-        );
-        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-        self.notify_parent_subagent_paused(task, "error", why, need);
+        self.mark_needs_with_kind(agent, task, true, "error", "mark_needs", why, need);
     }
 
     fn mark_needs_gate(self: &Arc<Self>, agent: i64, task: i64, why: &str, need: &str) {
-        // Completion-gate pauses are Hive harness checks, NOT model/provider crashes — keep needs_is_error=0 and tag needs_kind='harness'.
-        self.db.run(
-            "update tasks set status='needs', needs_is_error=0, needs_kind='harness', resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
-            args!(why, need, format!("[needs] {}", short(why, 220)), now(), task),
-        );
-        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
-        self.notify_parent_subagent_paused(task, "harness", why, need);
+        self.mark_needs_with_kind(agent, task, false, "harness", "mark_needs_gate", why, need);
     }
 
+    fn mark_needs_with_kind(self: &Arc<Self>, agent: i64, task: i64, is_err: bool, kind: &str, tab_reason: &str, why: &str, need: &str) {
+        self.db.run(
+            "update tasks set status='needs', needs_is_error=?, needs_kind=?, resume_at=0, why=?, need=?, progress=?, updated=? where id=? and status!='dropped'",
+            args!(i64::from(is_err), kind, why, need, format!("[needs] {}", short(why, 220)), now(), task),
+        );
+        self.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+        self.close_agent_tabs(task, tab_reason);
+        self.notify_parent_subagent_paused(task, kind, why, need);
+    }
 }
 
 fn is_git_mutating_command(cmd: &str) -> bool {
     let mut it = cmd.split_whitespace().peekable();
     while let Some(tok) = it.next() {
-        if tok == "git" {
-            while let Some(&next) = it.peek() {
-                if matches!(next, "-C" | "-c" | "--git-dir" | "--work-tree") { it.next(); it.next(); }
-                else if next.starts_with('-') { it.next(); }
-                else {
-                    if matches!(next, "commit" | "apply" | "cherry-pick" | "merge" | "rebase" | "am" | "revert" | "rm" | "mv") {
-                        return true;
-                    }
-                    break;
-                }
-            }
+        if tok != "git" { continue; }
+        while let Some(&next) = it.peek() {
+            if matches!(next, "-C" | "-c" | "--git-dir" | "--work-tree") { it.next(); it.next(); }
+            else if next.starts_with('-') { it.next(); }
+            else { return matches!(next, "commit" | "apply" | "cherry-pick" | "merge" | "rebase" | "am" | "revert" | "rm" | "mv"); }
         }
     }
     false

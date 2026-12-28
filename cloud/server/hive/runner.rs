@@ -963,6 +963,8 @@ impl Hive {
                     args!(format!("Hive couldn't run worker: {e}"), now(), tid),
                 );
                 me.db.run("update agents set status='idle', updated=? where id=?", args!(now(), agent));
+                me.close_agent_tabs(tid, "worker_crash");
+                me.close_agent_tabs_for_agent(agent, "worker_crash", false);
                 me.log(agent, tid, 0, "hive", &format!("Couldn't run the worker: {e}"));
                 me.bump();
             }
@@ -1025,7 +1027,17 @@ impl Hive {
             self.log(agent, tid, 0, "session input", &s);
             s
         };
-        let turn_text = if !fresh { self.with_followup_rules(&task, &sys, text) } else { text.to_string() };
+        let turn_text = if !fresh {
+            self.with_followup_rules(&task, &sys, text)
+        } else if rollover {
+            let mut hfs: Vec<String> = self.db.all(
+                "select from_task, kind, text from messages where to_task=? and kind in ('fact','artifact','question','lock_release') order by id desc limit 5",
+                args!(tid),
+            ).into_iter().map(|r| format!("- [handoff:{} from #{}]: {}", s(&r["kind"]), r["from_task"], short(&s(&r["text"]), 500))).collect();
+            if hfs.is_empty() { text.to_string() } else { hfs.reverse(); format!("[Recent handoff facts preserved across thread rollover:\n{}\n]\n\n{text}", hfs.join("\n")) }
+        } else {
+            text.to_string()
+        };
         if !self.is_stub() && agent > 0 && tid > 0 {
             let req = self.db.get("select context, text from requests where id=?", args!(task["request_id"].clone())).unwrap_or(json!({}));
             let ctx: Value = serde_json::from_str(&s(&req["context"])).unwrap_or(json!({}));
@@ -1303,6 +1315,24 @@ fn merge_end_turn(prev: Option<&str>, next: &str) -> String {
         return next.to_string();
     };
     if let (Some(po), Some(no)) = (pv.as_object(), nv.as_object_mut()) {
+        if po.get("done") == no.get("done") {
+            let p_out = po.get("outcome").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let n_out = no.get("outcome").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let preserve_out = !p_out.is_empty() && (n_out.is_empty() || (p_out.len() > n_out.len() && p_out.len() >= 40 && (n_out.split_whitespace().count() <= 14 || (p_out.contains("![") && !n_out.contains("![")))));
+            if preserve_out { no.insert("outcome".into(), json!(p_out)); }
+            for k in ["outcome_html", "outcome_diff", "reply"] {
+                let n_empty = no.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty();
+                if n_empty {
+                    if let Some(pv_s) = po.get(k).and_then(Value::as_str).filter(|v| !v.trim().is_empty()) { no.insert(k.into(), json!(pv_s)); }
+                }
+            }
+            for k in ["setting_controls", "influences"] {
+                let n_empty = no.get(k).and_then(Value::as_array).is_none_or(Vec::is_empty);
+                if n_empty {
+                    if let Some(arr) = po.get(k).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) { no.insert(k.into(), arr.clone()); }
+                }
+            }
+        }
         let next_has_opts = no.get("options").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         if !next_has_opts {
             if let Some(opts) = po.get("options").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
@@ -1337,6 +1367,12 @@ mod plan_parse_tests {
         let merged: Value = serde_json::from_str(&merge_end_turn(Some(&mcp_end), &finish_json)).unwrap();
         assert_eq!(merged["options"][0]["label"], "A");
         assert_eq!(merged["human_required"], true);
+        let rich_end = json!({"done":true,"outcome":"Verified fix with proof ![shot](/api/files/1) and 42/42 tests green.","outcome_html":"<div>report</div>","reply":"All verified."}).to_string();
+        let short_fin = json!({"done":true,"outcome":"Done.","reply":""}).to_string();
+        let merged_done: Value = serde_json::from_str(&merge_end_turn(Some(&rich_end), &short_fin)).unwrap();
+        assert_eq!(merged_done["outcome"], "Verified fix with proof ![shot](/api/files/1) and 42/42 tests green.");
+        assert_eq!(merged_done["outcome_html"], "<div>report</div>");
+        assert_eq!(merged_done["reply"], "All verified.");
         assert!(Hive::has_goal_command("/goal ship this"));
         assert!(Hive::has_goal_command("note\n  /GOAL keep working"));
         assert!(!Hive::has_goal_command("> because gates.rs restricted failover to /goal tasks\nWe gotta fix this"));

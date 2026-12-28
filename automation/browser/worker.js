@@ -165,6 +165,19 @@ const isHiveFaviconUrl = (u) => typeof u === 'string' && (
 );
 const cleanLabel = (v) => String(v || 'Hive Agent').trim().slice(0, 36) || 'Hive Agent';
 const urlOrigin = (u) => String(u || '').match(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)/i)?.[1]?.toLowerCase() || '';
+const normalizeDedupUrl = (raw) => {
+  const m = String(raw || '').trim().match(/^(https?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
+  if (!m) return '';
+  const proto = m[1].toLowerCase();
+  let host = m[2].toLowerCase();
+  if (proto === 'http') host = host.replace(/:80$/, '');
+  else if (proto === 'https') host = host.replace(/:443$/, '');
+  let p = m[3] || '/';
+  while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  const q = m[4] || '';
+  const h = m[5] && (m[5].startsWith('#/') || m[5].startsWith('#!')) ? m[5] : '';
+  return `${proto}://${host}${p}${q}${h}`;
+};
 const labelPrefix = (lbl) => String(lbl || '').replace(/…|\.\.\.$/, '').trim().toLowerCase();
 const taskMatchesLabel = (t, lbl) => { const p = labelPrefix(lbl), ttl = String(t?.title || '').trim().toLowerCase(); return Boolean(p && ttl && (ttl.startsWith(p) || p.startsWith(ttl))); };
 const normAgentTab = (v, now = Date.now()) => (v && typeof v === 'object'
@@ -519,6 +532,18 @@ async function closeAllAgentTabs({ taskId = 0, includeKeepOpen = false } = {}) {
   if (dirty) syncAgentTabs();
   return closed;
 }
+async function findSameUrlAgentTab(url) {
+  const want = normalizeDedupUrl(url);
+  if (!want) return null;
+  for (const [id, meta] of [...agentTabs.entries()]) {
+    if (!isActiveAgentTab(id)) continue;
+    const cur = await chrome.tabs.get(id).catch(() => null);
+    if (!cur) { dropAgentTab(id); syncAgentTabs(); continue; }
+    if (await isOwnerActiveTab(cur)) continue;
+    if (normalizeDedupUrl(cur.url) === want || (!cur.url && normalizeDedupUrl(meta.url) === want)) return cur;
+  }
+  return null;
+}
 async function findReusableTab(url, label, taskId, agentId = 0) {
   const sameOwner = (id, m) => isActiveAgentTab(id) && !m.keepOpen
     && !(agentId > 0 && m.agentId > 0 && m.agentId !== agentId)
@@ -640,25 +665,56 @@ const RUN = {
       return res.tab;
     };
     let t;
+    const wantNorm = normalizeDedupUrl(url);
+    const reuseSameUrl = async (cur) => {
+      const prevMeta = agentTabs.get(cur.id);
+      openWinId = cur.windowId; openGrouped = Boolean(prevMeta?.grouped);
+      const curHash = String(cur.url || '').match(/#.*$/)?.[0] || '', wantHash = String(url || '').match(/#.*$/)?.[0] || '';
+      const alreadyThere = Boolean(wantNorm) && normalizeDedupUrl(cur.url) === wantNorm && (!wantHash || wantHash === curHash) && cur.status !== 'loading';
+      t = alreadyThere ? cur : await chrome.tabs.update(cur.id, { url, active: false });
+      const keepOwner = Boolean(prevMeta && ((prevMeta.agentId > 0 && aid > 0 && prevMeta.agentId !== aid) || (prevMeta.taskId > 0 && tid > 0 && prevMeta.taskId !== tid)));
+      trackAgentTab(cur.id, {
+        label: keepOwner ? prevMeta.label : label,
+        taskId: keepOwner ? prevMeta.taskId : tid,
+        agentId: keepOwner ? prevMeta.agentId : aid,
+        url,
+        keepOpen: keepOpen || prevMeta?.keepOpen,
+        windowId: openWinId,
+      });
+      markAgentTab(cur.id, keepOwner ? prevMeta.label : label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
+    };
     if (reqTab) {
       try {
         const cur = await chrome.tabs.get(reqTab).catch(() => null);
         // Never navigate the owner's active tab, taken-over tab, or unowned tab; open a fresh background tab instead.
         if (cur && !(await isOwnerActiveTab(cur)) && isActiveAgentTab(reqTab)) {
-          t = await chrome.tabs.update(reqTab, { url, active: false });
-          openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(reqTab)?.grouped);
-          trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, url, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen, windowId: openWinId });
-          markAgentTab(reqTab, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
-        } else t = await bgCreate();
+          if (wantNorm && normalizeDedupUrl(cur.url) === wantNorm && cur.status !== 'loading') {
+            await reuseSameUrl(cur);
+          } else {
+            t = await chrome.tabs.update(reqTab, { url, active: false });
+            openWinId = cur.windowId; openGrouped = Boolean(agentTabs.get(reqTab)?.grouped);
+            trackAgentTab(reqTab, { label, taskId: tid, agentId: aid, url, keepOpen: keepOpen || agentTabs.get(reqTab)?.keepOpen, windowId: openWinId });
+            markAgentTab(reqTab, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
+          }
+        } else {
+          const dup = await findSameUrlAgentTab(url);
+          if (dup) await reuseSameUrl(dup);
+          else t = await bgCreate();
+        }
       } catch { t = await bgCreate(); }
     } else {
-      const reuse = keepOpen ? 0 : await findReusableTab(url, label, tid, aid);
-      if (reuse) {
-        t = await chrome.tabs.update(reuse, { url, active: false });
-        openWinId = t?.windowId ?? agentTabs.get(reuse)?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
-        trackAgentTab(reuse, { label, taskId: tid, agentId: aid, url, windowId: openWinId });
-        markAgentTab(reuse, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
-      } else t = await bgCreate();
+      const dup = await findSameUrlAgentTab(url);
+      if (dup) {
+        await reuseSameUrl(dup);
+      } else {
+        const reuse = keepOpen ? 0 : await findReusableTab(url, label, tid, aid);
+        if (reuse) {
+          t = await chrome.tabs.update(reuse, { url, active: false });
+          openWinId = t?.windowId ?? agentTabs.get(reuse)?.windowId; openGrouped = Boolean(agentTabs.get(reuse)?.grouped);
+          trackAgentTab(reuse, { label, taskId: tid, agentId: aid, url, windowId: openWinId });
+          markAgentTab(reuse, label, { windowId: openWinId, grouped: openGrouped, skipGroup: true }).catch(() => {});
+        } else t = await bgCreate();
+      }
     }
     const x = await loaded(t.id);
     if (!isSafariBrowser() && chrome.scripting?.executeScript) Promise.resolve(chrome.scripting.executeScript({ target: { tabId: x.id }, world: 'MAIN', func: verifyInPage, args: [[], 0] })).catch(() => {});

@@ -1,5 +1,6 @@
 //! Hive's brain: task scheduling, unified Codex/Claude subprocess runner, HTTP MCP server, and orchestrator planner.
 
+mod browser_tabs;
 mod gates;
 pub mod model_routing;
 pub mod planner;
@@ -111,7 +112,7 @@ pub struct Hive {
     model_cache: Mutex<HashMap<String, ModelCatalog>>,
     pub(super) call_loops: Mutex<HashMap<i64, Vec<(String, bool)>>>,
     pub(super) ui_elements: Mutex<UiElementsCache>,
-    pub(super) agent_tabs: Mutex<HashMap<i64, Vec<(String, i64)>>>,
+    pub(super) agent_tabs: Mutex<HashMap<i64, Vec<browser_tabs::TrackedAgentTab>>>,
     pub(crate) token_cache: Mutex<TokenCache>,
     pub(crate) hive_rules_cache: Mutex<HashMap<PathBuf, (u128, Vec<Value>)>>,
     pub(crate) rule_refs_cache: Mutex<HashMap<RuleRefsKey, RuleRefsPair>>,
@@ -591,7 +592,7 @@ impl Hive {
             if !call_id.is_empty() { let (ck, pk) = (format!("call:{agent}:{call_id}"), format!("pin:{agent}:{call_id}")); if finished { g.remove(&ck); g.remove(&pk); } else { g.insert(ck, (tid, ts)); if pin { g.insert(pk, (tid, ts)); } } }
             if let Some(d) = dom { g.insert(format!("dom:{agent}:{d}"), (tid, ts)); }
             drop(g);
-            if let Some(tab) = tab_id.filter(|_| tool != "browser_close") { let mut tabs = self.agent_tabs.lock().unwrap(); let mut nid = String::new(); for (t, list) in tabs.iter_mut() { if *t != tid { if let Some(pos) = list.iter().position(|(_, id)| *id == tab) { let (old_n, _) = list.remove(pos); if nid.is_empty() && !old_n.is_empty() { nid = old_n; } } } } let list = tabs.entry(tid).or_default(); if let Some(e) = list.iter_mut().find(|(_, id)| *id == tab) { if e.0.is_empty() && !nid.is_empty() { e.0 = nid; } } else { list.push((nid, tab)); } }
+            if let Some(tab) = tab_id.filter(|_| tool != "browser_close") { self.reassign_agent_tab_task(tid, tab); }
         };
         if let Some(tid) = args["task"].as_i64().or_else(|| args["task_id"].as_i64()).filter(|&t| is_act(t)) { save(tid, true); return tid; }
         if !tool.is_empty() { let hit = self.tool_task_affinity.lock().unwrap().remove(&format!("hint:{agent}:{tool}")); if let Some((tid, at)) = hit { if ts.saturating_sub(at) <= 30_000 && is_act(tid) { save(tid, true); return tid; } } }
@@ -600,7 +601,7 @@ impl Hive {
         let tool_sec = tool.replace('_', " ");
         if !out_head.is_empty() { if let Some(tid) = Self::best_matching_active_task(&active, &out_head, &tool_sec) { save(tid, false); return tid; } }
         if let Some((tid, _)) = prev.filter(|&(t, _)| is_act(t)) { save(tid, false); return tid; }
-        if is_browser { if let Some(tab) = tab_id { let hit = self.agent_tabs.lock().unwrap().iter().find_map(|(&t, tabs)| (is_act(t) && tabs.iter().any(|(_, id)| *id == tab)).then_some(t)); if let Some(tid) = hit { save(tid, false); return tid; } } }
+        if is_browser { if let Some(tab) = tab_id { let hit = self.agent_tabs.lock().unwrap().iter().find_map(|(&t, tabs)| (is_act(t) && tabs.iter().any(|e| e.tab_id == tab)).then_some(t)); if let Some(tid) = hit { save(tid, false); return tid; } } }
         let primary = args.as_object().map(|m| m.iter().filter(|(k, _)| !matches!(k.as_str(), "action"|"kind"|"browser"|"enter"|"timeout"|"button"|"modifiers"|"format"|"encoding"|"approval_id"|"one_way_door"|"confirmed")).filter_map(|(_, val)| val.as_str().map(str::trim).filter(|sv| !sv.is_empty()).map(|sv| short(sv, 400))).collect::<Vec<_>>().join(" ")).unwrap_or_default();
         if let Some(tid) = (!primary.is_empty()).then(|| Self::best_matching_active_task(&active, &primary, &tool_sec)).flatten().or_else(dom_hit).or_else(|| primary.is_empty().then(|| Self::best_matching_active_task(&active, "", &tool_sec)).flatten()) { save(tid, false); return tid; }
         default_task
@@ -781,9 +782,7 @@ impl Hive {
 
     pub fn release_all(self: &Arc<Self>, agent: i64) {
         crate::ops::expire_takeover_approvals(self, agent);
-        for row in self.db.all("select id from tasks where agent_id=?", args!(agent)) {
-            if let Some(tid) = row["id"].as_i64() { self.close_agent_tabs(tid); }
-        }
+        self.close_agent_tabs_for_agent(agent, "turn_release", false);
         let (t0, mut macs) = (now(), vec![]);
         self.locks.lock().unwrap().retain(|lock, v| {
             if v.0 != agent {
@@ -1280,12 +1279,12 @@ mod task_routing_tests {
         let mk = |title: &str, quote: &str, dt: i64| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo',?,?,'[]','normal','working',?,'external',?,?)", args!(title, quote, aid, ts - dt, ts - dt));
         let (t_dl, t_pages, t_svelte) = (mk("Design & implement instant pre-generated AlphaSans-Regular.ttf download", "Make font download instant", 2000), mk("Install downloaded Alpha Sans (.ttf) font on MacBook and select it in active app/document", "Install font on MacBook and select it in Pages", 1000), mk("Complete Stage 2 Svelte 5 + SvelteKit 2 SSR migration on demo-svelte.pages.dev", "Finish SvelteKit migration", 0));
         for (dt, who, body) in [(t_dl, "tool-item", json!({"id":"c1","tool":"mac_screenshot","arguments":{"app":"Pages"},"status":"inProgress"})), (t_dl, "image", json!({"url":"api/files/10","tool":"mac_screenshot"})), (t_dl, "tool-item", json!({"id":"c1","tool":"mac_screenshot","arguments":{"app":"Pages"},"status":"completed"})), (t_dl, "tool-item", json!({"id":"c2","tool":"mac_input","arguments":{"action":"click","x":120,"y":80},"status":"completed"})), (t_dl, "tool-item", json!({"id":"c3","tool":"browser_open","arguments":{"url":"https://demo-svelte.pages.dev/results"},"status":"completed","output":"Tab 55: Demo Svelte\nhttps://demo-svelte.pages.dev/results"})), (t_svelte, "tool-item", json!({"id":"c4","tool":"mac_shell","arguments":{"command":"node scripts/build-instant-download.mjs"},"status":"completed"}))] { hive.log(aid, dt, 0, who, &body.to_string()); }
-        hive.agent_tabs.lock().unwrap().entry(t_pages).or_default().push(("browser-safari".into(), 77));
+        hive.register_agent_tab(t_pages, "browser-safari", 77, false);
         for (dt, body) in [(t_pages, json!({"id":"c5","tool":"browser_read","arguments":{"tab":77},"status":"inProgress"})), (t_pages, json!({"id":"c5","tool":"browser_read","arguments":{"tab":77},"status":"completed","output":"AlphaSans Instant Download\nhttps://alphasans.example.com/instant\n\nElements:"})), (t_pages, json!({"id":"c6","tool":"browser_click","arguments":{"tab":77,"i":3},"status":"completed","output":"Clicked."}))] { hive.log(aid, dt, 0, "tool-item", &body.to_string()); }
         let tids = |pat: &str| hive.db.all("select task_id from log where instr(text,?)>0 order by id", args!(pat)).into_iter().filter_map(|r| r["task_id"].as_i64()).collect::<Vec<_>>();
         assert_eq!((tids("\"c1\""), tids("api/files/10"), tids("\"c2\""), tids("\"c3\""), tids("\"c4\""), tids("\"c5\""), tids("\"c6\"")), (vec![t_pages, t_pages], vec![t_pages], vec![t_pages], vec![t_svelte], vec![t_dl], vec![t_pages, t_dl], vec![t_dl]));
         let tabs = hive.agent_tabs.lock().unwrap();
-        assert!(tabs.get(&t_svelte).is_some_and(|v| v.iter().any(|(_, id)| *id == 55)) && tabs.get(&t_dl).is_some_and(|v| v.contains(&("browser-safari".into(), 77))) && !tabs.get(&t_pages).is_some_and(|v| v.iter().any(|(_, id)| *id == 77)));
+        assert!(tabs.get(&t_svelte).is_some_and(|v| v.iter().any(|e| e.tab_id == 55)) && tabs.get(&t_dl).is_some_and(|v| v.iter().any(|e| e.node_id == "browser-safari" && e.tab_id == 77)) && !tabs.get(&t_pages).is_some_and(|v| v.iter().any(|e| e.tab_id == 77)));
         drop(tabs);
         std::fs::remove_dir_all(&dir).ok();
     }

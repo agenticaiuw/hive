@@ -1014,7 +1014,7 @@ fn browser_open_prefers_active_task_over_newer_done_task_and_type_password_rejec
     assert!(open_txt.contains("Tab 200:"));
     let open_args = seen_open.lock().unwrap().clone();
     assert_eq!((open_args["_task_id"].as_i64(), open_args["_agent_id"].as_i64(), open_args["_owner_label"].as_str()), (Some(t_work), Some(aid), Some("Active Research")));
-    assert!(hive.agent_tabs.lock().unwrap().get(&t_work).is_some_and(|v| v.contains(&("browser-test".into(), 200))));
+    assert!(hive.agent_tabs.lock().unwrap().get(&t_work).is_some_and(|v| v.iter().any(|e| e.node_id == "browser-test" && e.tab_id == 200)));
     assert!(!hive.agent_tabs.lock().unwrap().contains_key(&t_done));
     // Verify fallback priority: working done -> needs -> open -> 0 (never done).
     hive.db.run("update tasks set status='done' where id=?", args!(t_work));
@@ -1438,7 +1438,7 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     assert!(crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s1})).unwrap()["demoted_to_open"].as_array().unwrap().is_empty());
     hive.db.run("update tasks set started_at=? where id=?", args!(ts - 5_000, s2));
     assert_eq!((crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": s3})).unwrap()["demoted_to_open"].clone(), st_of(s2).as_str(), st_of(s1).as_str(), st_of(s3).as_str()), (json!([s2]), "open", "working", "working"));
-    // 3. #4026 & #3001: Owner redirect demotes prior working checklist + injects reminder; dropped prereq saves real title & 1-click Proceed/Drop.
+    // 3. #4191 & #4196: New owner prompt NEVER demotes active working checklists while still injecting the session task reminder; ALL dropped prereqs auto-clear to open with zero owner needs escalation.
     let aid3 = mk_a("idle", ts);
     let root3 = mk_t(aid3, "Root3", "done", "direct", ts);
     hive.db.run("update tasks set outcome='Done', completed_at=? where id=?", args!(ts, root3));
@@ -1446,14 +1446,13 @@ fn scheduler_unread_capacity_redirect_and_dropped_prereq_guards() {
     let (ck_w, _) = (mk_t(aid3, "Build billing export", "working", "checklist", ts), mk_t(aid3, "Update docs", "open", "checklist", ts));
     hive.message_task(root3, 0, "Now fix the login modal alignment", "owner").unwrap();
     let mi = s(&hive.db.get("select text from log where agent_id=? and who='model input' order by id desc limit 1", args!(aid3)).unwrap()["text"]);
-    assert!(st_of(ck_w) == "open" && mi.contains("Active/interrupted session tasks — do NOT silently abandon") && mi.contains("Build billing export") && mi.contains("Update docs"));
+    assert!(st_of(ck_w) == "working" && mi.contains("Active/interrupted session tasks — do NOT stop or silently abandon") && mi.contains("Build billing export") && mi.contains("Update docs"));
     let dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,at,updated) values(0,'demo','Set up staging database','q','[\"vm\"]','normal','dropped',?,?)", args!(ts, ts));
     let (w1, w2) = (hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Run migrations','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)), hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Seed fixtures','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(dep, ts, ts)));
     hive.tick();
-    let (row1, cl) = (hive.db.get("select status, needs_kind, why, need from tasks where id=?", args!(w1)).unwrap(), crate::ops::open_clarify_for(&hive, w1));
-    assert_eq!((s(&row1["status"]).as_str(), s(&row1["needs_kind"]).as_str(), s(&row1["why"]).as_str(), s(&row1["need"]).as_str(), s(&cl["options"][0]["label"]).as_str(), cl["options"][0]["recommended"].as_bool(), s(&cl["options"][1]["label"]).as_str(), cl["options"][1]["recommended"].as_bool()), ("needs", "owner", "Prerequisite “Set up staging database” was dropped.", "Proceed without it or drop this task.", "Proceed without prerequisite", Some(true), "Drop this task", Some(false)));
-    crate::ops::answer_clarification(&hive, w1, &json!({"option_index": 0})).unwrap();
-    crate::ops::answer_clarification(&hive, w2, &json!({"option_index": 1})).unwrap();
-    assert_eq!((st_of(w1).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), st_of(w2).as_str()), ("open", Some(0), "dropped"));
+    assert!(matches!(st_of(w1).as_str(), "open" | "working") && matches!(st_of(w2).as_str(), "open" | "working"));
+    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(w1)).unwrap()["depends_on"].as_i64(), crate::ops::open_clarify_for(&hive, w1).is_null()), (Some(0), true));
+    let hlog = s(&hive.db.get("select text from log where task_id=? and who='hive' order by id desc limit 1", args!(w1)).unwrap()["text"]);
+    assert!(hlog.contains("Set up staging database") && hlog.contains("Run migrations"));
 }
 

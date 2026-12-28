@@ -982,7 +982,7 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), "http://127.0.0.1:8790".into());
     let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
 
-    // 1. #4153 & #3001: Dropped internal subagent & auto write-lock deps auto-clear + notify parent (never needs_kind='owner'); genuine user-facing dropped dep exposes real dropped_prereq_titles.
+    // 1. #4196 & #3001: ALL dropped prerequisites (subagent, auto write-lock, AND explicit/owner-assigned) auto-clear + notify lead agent with ZERO owner `needs` escalation.
     let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
     let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead work','vm','{\"project\":\"demo\",\"folder\":\"/tmp/demo-4153\"}','direct',?)", args!(ts));
     let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Lead Root','Lead work','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
@@ -998,16 +998,16 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     let wl_child = added_wl["tasks"][0]["id"].as_i64().unwrap();
     assert_eq!((st_of(wl_child).as_str(), &added_wl["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([wl_dep])));
     hive.db.run("update tasks set status='dropped' where id=?", args!(wl_dep));
-    // Genuine user-facing dropped dep:
+    // Explicit owner-assigned dropped dep (previously escalated to needs_kind='owner'):
     let user_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,assignee,at,updated) values(0,'demo','Provision prod bucket','q','[\"vm\"]','normal','dropped','owner',?,?)", args!(ts, ts));
     let user_wait = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Upload release assets','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(user_dep, ts, ts));
     hive.tick();
     assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
     assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
-    assert_eq!(st_of(user_wait), "needs");
-    let mut uw_row = hive.db.get("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(user_wait)).unwrap();
-    ops::enrich_task_deps(&hive, &mut uw_row);
-    assert_eq!((&uw_row["depends_on_titles"], &uw_row["dropped_prereq_titles"]), (&json!(["Provision prod bucket"]), &json!(["Provision prod bucket"])));
+    assert!(matches!(st_of(user_wait).as_str(), "open" | "working"));
+    assert_eq!((hive.db.get("select depends_on from tasks where id=?", args!(user_wait)).unwrap()["depends_on"].as_i64(), ops::open_clarify_for(&hive, user_wait).is_null()), (Some(0), true));
+    let lead_handoffs = hive.db.all("select text from log where task_id=? and who='handoff' order by id desc", args!(lead_root));
+    assert!(lead_handoffs.iter().any(|r| s(&r["text"]).contains("Provision prod bucket") && s(&r["text"]).contains("Upload release assets")), "lead must receive handoff for explicit dropped prereq: {lead_handoffs:?}");
 
     // 2. #4155: Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
     let cap_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','CapAgent','working',?,?)", args!(ts, ts));
@@ -1048,5 +1048,255 @@ fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_do
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Diagnosed uncommitted trees and enforced atomic commits."}), cap_aid, cap_root).unwrap_err().contains("hollow diagnosis/fix"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Done. See details below.\n<details><summary>Details</summary>Root cause: no dirty file count check existed on stop or end_turn.</details>"}), cap_aid, cap_root).unwrap_err().contains("Do not hide primary answers"));
     assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Root cause: neither the harness nor server checked dirty file counts on stop/end_turn. Fix: added dirty-file commit guards in verifiers.rs, gates.rs, and hook_state.rs."}), cap_aid, cap_root).is_ok());
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn dropped_prerequisites_all_auto_reconcile_to_lead_without_owner_needs() {
+    let state = std::env::temp_dir().join(format!("hive-4196-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
+
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead Orch','idle',?,?)", args!(ts, ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'acme','Acme Lead','q','[\"vm\"]','normal','idle',?,'direct',?,?)", args!(lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    hive.db.run("insert into projects(slug,title,lead_agent_id,updated) values('acme','Acme',?,?)", args!(lead_aid, ts));
+
+    // 1. Explicit non-subagent dropped dep + still-active dep -> prunes dropped ID, stays waiting_on only for active dep, notifies lead.
+    let dropped_explicit = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(0,'acme','Audit legacy billing','q','[\"vm\"]','normal','dropped','direct',?,?)", args!(ts, ts));
+    let active_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(0,'acme','Migrate auth schema','q','[\"vm\"]','normal','working','direct',?,?)", args!(ts, ts));
+    let mixed_wait = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(0,'acme','Cut production release','q','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_aid, dropped_explicit, json!([dropped_explicit, active_dep]).to_string(), ts, ts));
+    // 2. Legacy `needs` task from an older dropped-prerequisite escalation -> auto-heals to `open` and resolves clarification.
+    let legacy_needs = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,needs_kind,why,need,agent_id,mode,depends_on,at,updated) values(0,'acme','Publish SDK','q','[\"vm\"]','normal','needs','owner','Prerequisite “Audit legacy billing” was dropped.','Proceed without it or drop this task.',?,'checklist',?,?,?)", args!(lead_aid, dropped_explicit, ts, ts));
+    ops::save_clarification_with_fields(&hive, legacy_needs, "Prerequisite “Audit legacy billing” was dropped.", "Proceed without it or drop this task.", &json!([{"label":"Proceed without prerequisite","recommended":true}]), &Value::Null);
+
+    hive.tick();
+    let mixed_row = hive.db.get("select status, depends_on, depends_on_json from tasks where id=?", args!(mixed_wait)).unwrap();
+    assert_eq!((s(&mixed_row["status"]).as_str(), mixed_row["depends_on"].as_i64(), s(&mixed_row["depends_on_json"]).as_str()), ("waiting_on", Some(active_dep), format!("[{active_dep}]").as_str()));
+    assert_eq!((st_of(legacy_needs).as_str(), hive.db.get("select depends_on, coalesce(needs_kind,'') as nk from tasks where id=?", args!(legacy_needs)).map(|r| (r["depends_on"].as_i64(), s(&r["nk"]))).unwrap(), ops::open_clarify_for(&hive, legacy_needs).is_null()), ("open", (Some(0), String::new()), true));
+    let handoffs: Vec<String> = hive.db.all("select text from log where task_id=? and who='handoff' order by id asc", args!(lead_root)).into_iter().map(|r| s(&r["text"])).collect();
+    assert!(handoffs.iter().any(|h| h.contains("Audit legacy billing") && h.contains("Cut production release")), "expected handoff for mixed_wait: {handoffs:?}");
+    assert!(handoffs.iter().any(|h| h.contains("Audit legacy billing") && h.contains("Publish SDK")), "expected handoff for legacy_needs: {handoffs:?}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn browser_tabs_deterministic_registry_and_auto_close_on_finish_drop_crash_and_sweep() {
+    let state = std::env::temp_dir().join(format!("hive-4189-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    hive.db.run(
+        "insert into nodes(id,kind,name,notes,tools,seen,version,meta) values('browser-safari','browser','Safari','',?,?,'2.0.4','{}')",
+        args!(json!([{"name":"browser_open"},{"name":"browser_close"}]).to_string(), ts),
+    );
+    let wait_close_call = |tab_id: i64| -> bool {
+        for _ in 0..200 {
+            if let Some(c) = hive.db.get("select id, args from calls where node='browser-safari' and tool='browser_close' and status='queued' order by id desc limit 10", &[])
+                .filter(|r| serde_json::from_str::<Value>(&s(&r["args"])).ok().and_then(|v| v["tab"].as_i64()) == Some(tab_id))
+            {
+                hive.db.run("update calls set status='done', result='{\"text\":\"Closed\"}' where id=?", args!(c["id"].as_i64().unwrap()));
+                hive.bump();
+                return true;
+            }
+            if hive.db.all("select id, args from calls where node='browser-safari' and tool='browser_close'", &[]).into_iter().any(|r| serde_json::from_str::<Value>(&s(&r["args"])).ok().and_then(|v| v["tab"].as_i64()) == Some(tab_id)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    };
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','BrowserWorker','working',?,?)", args!(ts, ts));
+    let root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Root','q','[\"vm\",\"browser\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(root, aid));
+    let ck1 = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Check site A','Check site A','[\"vm\",\"browser\"]','normal','working',?,'checklist',?,?)", args!(aid, ts, ts));
+    let _ck2_open = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Check site B','Check site B','[\"vm\",\"browser\"]','normal','open',?,'checklist',?,?)", args!(aid, ts, ts));
+
+    // 1. Tab extraction supports both text ("Tab N: ...") and JSON ({"tab": N}).
+    assert_eq!(Hive::extract_browser_tab_id(&json!({"text": "Tab 301: Docs\nhttps://example.com"})), Some(301));
+    assert_eq!(Hive::extract_browser_tab_id(&json!({"tab": 302})), Some(302));
+
+    // 2. Register normal tab + explicitly closed tab + keep_open tab on ck1; closing ck1 via end_tasks auto-closes ONLY the normal tab even though _ck2_open is still open!
+    hive.register_agent_tab(ck1, "browser-safari", 301, false);
+    hive.register_agent_tab(ck1, "browser-safari", 302, false);
+    hive.register_agent_tab(ck1, "browser-safari", 303, true);
+    hive.unregister_agent_tab("browser-safari", 302);
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck1, "done": true, "outcome": "Verified site A."}), aid, root).is_ok());
+    assert!(wait_close_call(301), "end_tasks must deterministically close tab 301 even with sibling open tasks");
+    let closed_tabs = || -> Vec<i64> {
+        hive.db.all("select args from calls where node='browser-safari' and tool='browser_close'", &[])
+            .into_iter().filter_map(|r| serde_json::from_str::<Value>(&s(&r["args"])).ok().and_then(|v| v["tab"].as_i64())).collect()
+    };
+    assert!(!closed_tabs().contains(&302), "already-closed tab 302 must not be closed twice");
+    assert!(!closed_tabs().contains(&303), "keep_open tab 303 must NOT be auto-closed");
+
+    // 3. drop_task deterministically closes tracked tabs.
+    let t_drop = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(0,'demo','Drop me','q','[\"browser\"]','normal','working','direct',?,?)", args!(ts, ts));
+    hive.register_agent_tab(t_drop, "browser-safari", 304, false);
+    hive.drop_task(t_drop);
+    assert!(wait_close_call(304), "drop_task must auto-close tab 304");
+
+    // 4. finish(done=true) closes tracked tabs on task completion.
+    let t_fin = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Finish me','q','[\"browser\"]','normal','working',?,'direct',?,?)", args!(aid, ts, ts));
+    hive.register_agent_tab(t_fin, "browser-safari", 305, false);
+    assert!(hive.finish(aid, t_fin, &json!({"done": true, "outcome": "Done"})));
+    assert!(wait_close_call(305), "finish(done=true) must auto-close tab 305");
+
+    // 5. scheduler tick() sweep closes tabs leaked by a task that transitioned to idle/done/dropped outside tool hooks (e.g. crash/restart).
+    let t_sweep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(0,'demo','Crashed task','q','[\"browser\"]','normal','idle','direct',?,?)", args!(ts, ts));
+    hive.register_agent_tab(t_sweep, "browser-safari", 306, false);
+    hive.tick();
+    assert!(wait_close_call(306), "scheduler sweep must auto-close leaked tab 306 on idle task");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn non_blocking_project_lead_never_stops_subagents_or_active_tasks_on_new_prompt() {
+    let state = std::env::temp_dir().join(format!("hive-4191-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
+    hive.db.run("insert into tokens(hash, node, at) values(?,'test',?)", args!(crate::api::hash("tok"), ts));
+
+    // Lead session with 1 active working checklist + 1 running child subagent (`mode='direct'`).
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Project Lead','working',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead','vm','{\"project\":\"alpha\"}','direct',?)", args!(ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Alpha Lead','Lead','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let lead_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','In-flight feature','q','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Sub Worker','working',?,?)", args!(ts, ts));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub work','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "alpha"}).to_string(), ts));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Parallel Subagent','Sub work','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+
+    // Simulate both lead and child subagent actively running live processes in `hive.running`.
+    let lead_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sub_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    hive.running.lock().unwrap().insert(lead_aid, lead_slot.clone());
+    hive.running.lock().unwrap().insert(sub_aid, sub_slot.clone());
+
+    // 1. New owner prompt arrives via POST /api/tasks/:lead/message while lead & subagent are running.
+    let res = crate::api::handle(&hive, crate::http::Req {
+        method: "POST".into(),
+        path: format!("/api/tasks/{lead_root}/message"),
+        query: Default::default(),
+        headers: [("authorization".into(), "Bearer tok".into()), ("content-type".into(), "application/json".into())].into(),
+        body: json!({"text": "Also check dark mode contrast when you get a chance"}).to_string().into_bytes(),
+        peer: "127.0.0.1".into(),
+    });
+    assert_eq!(res.status, 200);
+    let body: Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(body["queued"], json!(true), "new prompt to live running lead must queue non-destructively: {body}");
+    // Neither the lead's live running slot nor the child subagent's live slot was killed/evicted!
+    assert!(hive.running.lock().unwrap().get(&lead_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &lead_slot)));
+    assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &sub_slot)));
+    // Active working tasks & child subagent stay strictly `working` (NEVER stopped or demoted!).
+    assert_eq!((st_of(lead_root).as_str(), st_of(lead_ck).as_str(), st_of(sub_tid).as_str()), ("working", "working", "working"));
+
+    // 2. Internal subagent handoff arriving while lead is running ALSO queues without killing lead!
+    hive.message_task(lead_root, 0, "Subagent progress note", "handoff").unwrap();
+    assert!(hive.running.lock().unwrap().get(&lead_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &lead_slot)));
+
+    // 3. Once the lead finishes its current turn and clears `running`, queued prompt + event drain cleanly while child subagent keeps running untouched.
+    hive.running.lock().unwrap().remove(&lead_aid);
+    assert!(hive.finish(lead_aid, lead_root, &json!({"done": true, "outcome": "Triaged"})));
+    assert!(hive.list_queued_messages(lead_root).is_empty(), "queued owner prompt must drain after lead turn finishes");
+    assert!(hive.db.all("select who, text from log where agent_id=? order by id asc", args!(lead_aid)).iter().any(|r| s(&r["who"]) == "owner" && s(&r["text"]).contains("dark mode contrast")));
+    assert!(hive.running.lock().unwrap().get(&sub_aid).is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &sub_slot)));
+    assert_eq!(st_of(sub_tid), "working");
+
+    // 4. External session with active working checklist keeps it `working` on new owner prompt (never demoted).
+    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','antigravity:lead-ext','working',?,?)", args!(ts, ts));
+    let ext_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'beta','Beta Ext','q','[\"vm\"]','normal','working',?,'external',?,?)", args!(ext_aid, ts, ts));
+    let ext_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'beta','Active build','q','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(ext_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(ext_root, ext_aid));
+    hive.message_task(ext_root, 0, "New follow-up ask", "owner").unwrap();
+    assert_eq!((st_of(ext_root).as_str(), st_of(ext_ck).as_str()), ("working", "working"));
+
+    // 5. Prompt framing establishes pure non-blocking Project Lead Manager & stays within byte budget (< 4500 bytes, including Windows CRLF).
+    let worker_crlf_len = crate::hive::planner::WORKER.len() + crate::hive::planner::WORKER.lines().count();
+    assert!(worker_crlf_len < 4500, "worker.md CRLF byte cap exceeded: {worker_crlf_len}");
+    assert!(crate::hive::planner::WORKER.contains("Pure non-blocking lead manager"));
+    let lead_task_row = hive.db.get("select * from tasks where id=?", args!(lead_root)).unwrap();
+    let sub_task_row = hive.db.get("select * from tasks where id=?", args!(sub_tid)).unwrap();
+    assert!(hive.instructions(&lead_task_row).contains("Project Lead Manager (strict pure non-blocking orchestrator)"));
+    assert!(!hive.instructions(&sub_task_row).contains("Project Lead Manager (strict pure non-blocking orchestrator)"));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn handoff_blocks_self_messaging_and_attributes_subagents_clearly() {
+    let state = std::env::temp_dir().join(format!("hive-handoff-self-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+    let ts = now();
+
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead','vm','{\"project\":\"alpha\"}','direct',?)", args!(ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','alpha','Lead','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    let lead_ck = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Checklist item','Lead','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+
+    let actor_root = ops::Actor { role: ops::Role::Worker, agent_id: lead_aid, task_id: lead_root };
+    let actor_ck = ops::Actor { role: ops::Role::Worker, agent_id: lead_aid, task_id: lead_ck };
+    assert!(ops::handoff(&hive, actor_root, lead_root, "fact", "echo").is_err(), "same task_id handoff must fail");
+    assert!(ops::handoff(&hive, actor_ck, lead_root, "fact", "echo").is_err(), "same agent_id checklist->root handoff must fail");
+
+    let sub_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','subagent','Sub','working',?,?)", args!(ts, ts));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Mockups','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "alpha"}).to_string(), ts));
+    let sub_tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'alpha','Render Visual Mockups','Mockups','[\"vm\"]','normal','working',?,'direct',?,?)", args!(sub_req, sub_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(sub_tid, sub_aid));
+
+    let sub_actor = ops::Actor { role: ops::Role::Worker, agent_id: sub_aid, task_id: sub_tid };
+    let ok = ops::handoff(&hive, sub_actor, lead_root, "artifact", "Saved mockup.png").unwrap();
+    assert!(ok.contains("Delivered artifact handoff"));
+    let delivered = hive.db.all("select text from log where task_id=? order by id desc limit 4", args!(lead_root));
+    assert!(delivered.iter().any(|r| s(&r["text"]).starts_with(&format!("[handoff:artifact from subagent #{sub_tid} (Render Visual Mockups)]: Saved mockup.png"))), "subagent handoff must carry explicit subagent role + title: {delivered:?}");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn browser_open_url_dedup_and_scoped_verifier_isolate_shared_checkouts() {
+    let state = std::env::temp_dir().join(format!("hive-dedup-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(&state).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), String::new());
+
+    // #4238: URL normalization & server-side reusable tab lookup.
+    assert_eq!(
+        crate::hive::browser_tabs::normalize_browser_url("HTTPS://Example.COM:443/docs/api/#section-2"),
+        "https://example.com/docs/api"
+    );
+    assert_eq!(
+        crate::hive::browser_tabs::normalize_browser_url("https://app.example.com/#/settings"),
+        "https://app.example.com/#/settings"
+    );
+    hive.register_agent_tab_with_url(401, "browser-safari", 88, "https://example.com/docs/api/", false);
+    assert_eq!(hive.find_reusable_agent_tab_for_url("browser-safari", "https://EXAMPLE.COM/docs/api#top"), Some(88));
+    assert_eq!(hive.find_reusable_agent_tab_for_url("browser-safari", "https://example.com/other"), None);
+    assert_eq!(hive.find_reusable_agent_tab_for_url("browser-chrome", "https://example.com/docs/api"), None);
+
+    // #4230: scoped diff_needs_review_scoped ignores unrelated sibling dirty files in shared checkouts.
+    let repo = state.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git").args(["-C", &repo.to_string_lossy()]).args(args).status().unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::write(repo.join("auth.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(repo.join("readme.txt"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    // Sibling modifies sensitive auth.rs while this subagent only edits readme.txt.
+    std::fs::write(repo.join("auth.rs"), "pub fn a() { /* changed */ }\n").unwrap();
+    std::fs::write(repo.join("readme.txt"), "hello world\n").unwrap();
+    let (unscoped_rev, _, _) = hive_protocol::rules::diff_needs_review_from(&repo.to_string_lossy(), "HEAD");
+    let (scoped_rev, _, scoped_files) = hive_protocol::rules::diff_needs_review_scoped(&repo.to_string_lossy(), "HEAD", &["readme.txt".into()]);
+    assert!(unscoped_rev, "unscoped diff should flag sensitive auth.rs");
+    assert!(!scoped_rev && scoped_files == vec!["readme.txt".to_string()], "scoped review must ignore sibling auth.rs edits");
     let _ = std::fs::remove_dir_all(&state);
 }

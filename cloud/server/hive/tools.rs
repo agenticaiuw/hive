@@ -1186,6 +1186,12 @@ impl Hive {
         if name.starts_with("browser_") && name != "browser_tabs" && args.is_object() {
             if eff_task > 0 { args["_task_id"] = json!(eff_task); }
             if agent > 0 { args["_agent_id"] = json!(agent); }
+            if name == "browser_open" && args["tab"].as_i64().unwrap_or(0) == 0 {
+                if let Some(reuse_tid) = self.find_reusable_agent_tab_for_url(&s(&node["id"]), &s(&args["url"])) {
+                    args["tab"] = json!(reuse_tid);
+                    args["_dedup_reuse"] = json!(true);
+                }
+            }
             if name == "browser_open" && s(&args["_owner_label"]).is_empty() {
                 let lbl = (eff_task > 0).then(|| self.db.get("select title from tasks where id=?", args!(eff_task)).map(|r| short(&s(&r["title"]), 28))).flatten().filter(|v| !v.is_empty())
                     .or_else(|| (agent > 0).then(|| self.db.get("select name from agents where id=?", args!(agent)).map(|r| short(&s(&r["name"]), 28))).flatten().filter(|v| !v.is_empty() && !(v.starts_with("external:") || v.starts_with("antigravity:") || v.starts_with("claude:") || v.starts_with("codex:"))));
@@ -1206,21 +1212,18 @@ impl Hive {
         }
         if name == "browser_close" && r["error"].is_null() {
             if let Some(tid) = a["tab"].as_i64() {
-                let nid = s(&node["id"]);
-                for tabs in self.agent_tabs.lock().unwrap().values_mut() { tabs.retain(|(n, t)| !(n == &nid && *t == tid)); }
+                self.unregister_agent_tab(&s(&node["id"]), tid);
                 self.ui_elements.lock().unwrap().retain(|k, _| !k.ends_with(&format!(":{tid}")));
             }
         }
         if name == "browser_open" && r["error"].is_null() {
             let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
-            if let Some(tid) = raw_out.strip_prefix("Tab ").and_then(|rest| rest.split(':').next()).and_then(|n| n.trim().parse::<i64>().ok()) {
-                if eff_task > 0 && a["keep_open"] != true {
-                    let entry = (s(&node["id"]), tid);
-                    let mut tabs = self.agent_tabs.lock().unwrap();
-                    let list = tabs.entry(eff_task).or_default();
-                    if !list.contains(&entry) { list.push(entry); }
-                }
+            if let Some(tid) = Self::extract_browser_tab_id(&r) {
+                let owner_task = if eff_task > 0 { eff_task } else { task };
                 let open_url = raw_out.lines().nth(1).map(str::trim).filter(|l| l.starts_with("http")).unwrap_or(&s(&a["url"])).to_string();
+                if owner_task > 0 {
+                    self.register_agent_tab_with_url(owner_task, &s(&node["id"]), tid, &open_url, a["keep_open"] == true);
+                }
                 if !open_url.is_empty() {
                     let key = format!("browser:{}:{tid}", s(&a["browser"]).trim());
                     let mut g = self.ui_elements.lock().unwrap();

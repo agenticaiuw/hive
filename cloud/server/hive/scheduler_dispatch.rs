@@ -141,6 +141,18 @@ impl Hive {
         0
     }
 
+    pub(crate) fn is_agent_running(&self, agent: i64) -> bool {
+        agent > 0 && self.running.lock().unwrap().contains_key(&agent)
+    }
+
+    pub(crate) fn is_task_agent_running(&self, task_id: i64) -> bool {
+        if task_id <= 0 { return false; }
+        let Some(aid) = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()) else {
+            return false;
+        };
+        self.is_agent_running(aid)
+    }
+
     pub fn list_queued_messages(&self, task_id: i64) -> Vec<Value> {
         let aid = self.db.get("select agent_id from tasks where id=?", args!(task_id)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0);
         if aid > 0 { self.db.all("select id, at, from_task as follows_up_task_id, text from messages where kind='queued_owner' and seen=0 and (to_task=? or to_agent=?) order by id asc", args!(task_id, aid)) }
@@ -191,24 +203,35 @@ impl Hive {
     }
 
     pub(super) fn drain_queued_messages(self: &Arc<Self>, agent: i64, task_id: i64) -> bool {
+        if self.is_agent_running(agent) { return false; }
         let rows = self.db.all(
-            "select id, from_task, text from messages where kind='queued_owner' and seen=0 and (to_task=? or (? > 0 and to_agent=?)) order by id asc",
+            "select id, kind, from_task, text from messages where kind in ('queued_owner','queued_event') and seen=0 and (to_task=? or (? > 0 and to_agent=?)) order by id asc",
             args!(task_id, agent, agent),
         );
         if rows.is_empty() { return false; }
-        let mut combined = Vec::new();
-        let mut last_fu = 0i64;
+        let (mut owner_msgs, mut event_msgs, mut last_fu) = (Vec::new(), Vec::new(), 0i64);
         for r in &rows {
             let mid = r["id"].as_i64().unwrap_or(0);
             self.db.run("update messages set seen=1 where id=?", args!(mid));
             let txt = s(&r["text"]);
-            if !txt.trim().is_empty() { combined.push(txt); }
-            let fu = r["from_task"].as_i64().unwrap_or(0);
-            if fu > 0 { last_fu = fu; }
+            if txt.trim().is_empty() { continue; }
+            if s(&r["kind"]) == "queued_owner" {
+                owner_msgs.push(txt);
+                let fu = r["from_task"].as_i64().unwrap_or(0);
+                if fu > 0 { last_fu = fu; }
+            } else {
+                event_msgs.push(txt);
+            }
         }
-        if combined.is_empty() { self.bump(); return false; }
-        let merged = combined.join("\n\n");
-        let _ = self.message_task_with_followup(task_id, 0, &merged, "owner", last_fu);
+        if owner_msgs.is_empty() && event_msgs.is_empty() { self.bump(); return false; }
+        if !owner_msgs.is_empty() {
+            if !event_msgs.is_empty() {
+                owner_msgs.push(format!("[Queued internal updates]\n{}", event_msgs.join("\n")));
+            }
+            let _ = self.message_task_with_followup(task_id, 0, &owner_msgs.join("\n\n"), "owner", last_fu);
+        } else {
+            let _ = self.message_task(task_id, 0, &event_msgs.join("\n\n"), "handoff");
+        }
         true
     }
 
@@ -245,8 +268,34 @@ impl Hive {
             return Ok(());
         };
         if dep_dropped && (from == "owner" || matches!(s(&task["status"]).as_str(), "needs" | "dropped" | "done")) { self.db.run("update tasks set depends_on=0, depends_on_json='' where id=?", args!(task_id)); }
-        self.log(agent, task_id, request, from, text);
         let a = self.db.get("select * from agents where id=?", args!(agent)).ok_or("no such agent")?;
+        let is_ext_agent = s(&a["role"]) == "external" || s(&a["kind"]) == "claude";
+        // Non-blocking orchestrator invariant (#4191): NEVER abort/kill an active native worker turn
+        // or its running child subagents when a new owner prompt or handoff arrives; acquire
+        // `assignments` so the running check is atomic and queue cleanly until the active turn ends.
+        if !is_ext_agent && !matches!(from, "orchestrator" | "hive") {
+            let _lock = self.assignments.lock().unwrap();
+            if self.is_agent_running(agent) {
+                let ts = now();
+                if from == "owner" {
+                    if !self.is_dup_owner_msg(task_id, text, "queue") {
+                        self.db.run(
+                            "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,?,?,?,'queued_owner',1,?,0)",
+                            args!(ts, follows_up_task_id, agent, task_id, text.trim()),
+                        );
+                    }
+                } else {
+                    self.log(agent, task_id, request, from, text);
+                    self.db.run(
+                        "insert into messages(at,from_agent,from_task,to_agent,to_task,kind,hops,text,seen) values(?,0,0,?,?,'queued_event',1,?,0)",
+                        args!(ts, agent, task_id, format!("[{from}] {}", text.trim())),
+                    );
+                }
+                self.bump();
+                return Ok(());
+            }
+        }
+        self.log(agent, task_id, request, from, text);
         let (was_needs, ts) = (s(&task["status"]) == "needs", now());
         let mode = s(&task["mode"]);
         let has_completed_deliverable = s(&task["status"]) == "done"
@@ -323,19 +372,17 @@ impl Hive {
         Ok(())
     }
 
-    fn prepare_owner_redirect_reminder(&self, agent: i64, task_id: i64, ts: i64) -> String {
+    fn prepare_owner_redirect_reminder(&self, agent: i64, task_id: i64, _ts: i64) -> String {
         let rows = self.agent_checklist_rows(agent, task_id, true);
         if rows.is_empty() { return String::new(); }
-        let (mut sub_budget, mut items) = (self.active_subagents_for_agent(agent).max(0), Vec::with_capacity(rows.len()));
+        let mut items = Vec::with_capacity(rows.len());
         for r in rows {
-            let (sid, mut sst) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]));
+            let (sid, sst) = (r["id"].as_i64().unwrap_or(0), s(&r["status"]));
             if sid <= 0 { continue; }
-            if sst == "working" && !self.has_active_task_subagent(sid, ts) {
-                if sub_budget > 0 { sub_budget -= 1; } else { self.demote_working_row_to_open(&r, ts); sst = "open".into(); }
-            }
+            // Never demote or stop active `working` tasks when a new owner prompt arrives (#4191).
             items.push(format!("#{sid} \"{}\" ({sst})", short(s(&r["title"]).trim(), 60)));
         }
-        if items.is_empty() { String::new() } else { format!("\n\n[Active/interrupted session tasks — do NOT silently abandon: {}; complete them, delegate via spawn_subagent, or explicitly pause them]", items.join(", ")) }
+        if items.is_empty() { String::new() } else { format!("\n\n[Active/interrupted session tasks — do NOT stop or silently abandon: {}; keep active tasks running, delegate via spawn_subagent, or explicitly complete/pause them]", items.join(", ")) }
     }
 
     pub fn update_task_config(self: &Arc<Self>, tid: i64, b: &Value) -> Result<Value, String> {

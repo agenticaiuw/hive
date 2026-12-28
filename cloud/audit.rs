@@ -337,8 +337,27 @@ pub fn diff_files_from(folder: &str, base_ref: &str) -> Vec<String> {
 }
 
 pub fn diff_needs_review_from(folder: &str, base_ref: &str) -> (bool, String, Vec<String>) {
+    diff_needs_review_scoped(folder, base_ref, &[])
+}
+
+pub fn diff_needs_review_scoped(folder: &str, base_ref: &str, scoped: &[String]) -> (bool, String, Vec<String>) {
     let ref_arg = if base_ref.trim().is_empty() { "HEAD" } else { base_ref.trim() };
     let Ok(o) = Command::new("git").args(["-C", folder, "diff", ref_arg, "--numstat"]).output() else { return (false, String::new(), vec![]); };
+    let scope_set: Option<HashSet<String>> = (!scoped.is_empty()).then(|| {
+        let nf = crate::normalize_rel_path(folder);
+        let cf = crate::normalize_rel_path(&crate::canonical_folder(folder));
+        let strip = |raw: &str| {
+            let p = crate::normalize_rel_path(raw);
+            for pref in [&nf, &cf] {
+                if !pref.is_empty() {
+                    if let Some(rest) = p.strip_prefix(&format!("{pref}/")) { return rest.to_string(); }
+                }
+            }
+            p
+        };
+        scoped.iter().map(|s| strip(s)).filter(|s| !s.is_empty()).collect()
+    });
+    let in_scope = |f: &str| scope_set.as_ref().is_none_or(|s| s.contains(&crate::normalize_rel_path(f)));
     let (mut added, mut deleted, mut files, mut sensitive) = (0usize, 0usize, Vec::new(), false);
     let is_sens = |f: &str| {
         let low = f.to_ascii_lowercase();
@@ -349,13 +368,14 @@ pub fn diff_needs_review_from(folder: &str, base_ref: &str) -> (bool, String, Ve
         let a = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         let d = cols.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         let Some(f) = cols.next().filter(|s| !s.is_empty()) else { continue };
+        if !in_scope(f) { continue; }
         added += a; deleted += d;
         if is_sens(f) { sensitive = true; }
         files.push(f.to_string());
     }
     if let Ok(u) = Command::new("git").args(["-C", folder, "ls-files", "--others", "--exclude-standard"]).output() {
         for f in String::from_utf8_lossy(&u.stdout).lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if files.iter().any(|x| x == f) { continue; }
+            if !in_scope(f) || files.iter().any(|x| x == f) { continue; }
             let lines = std::fs::read_to_string(Path::new(folder).join(f)).map(|s| s.lines().count()).unwrap_or(0);
             added += lines;
             if is_sens(f) { sensitive = true; }
