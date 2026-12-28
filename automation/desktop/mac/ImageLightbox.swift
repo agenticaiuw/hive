@@ -65,9 +65,23 @@ enum ImageLightboxMath {
     }
 }
 
+struct LightboxItem: Equatable {
+    let source: String
+    let title: String
+    var image: NSImage? = nil
+    var localURL: URL? = nil
+    static func == (lhs: LightboxItem, rhs: LightboxItem) -> Bool { lhs.source == rhs.source && lhs.title == rhs.title }
+}
+
 @MainActor final class ImageLightboxPanel {
     static let shared = ImageLightboxPanel()
     private var panel: LightboxWindow?
+    private var activeCanvas: ZoomCanvasView?
+    private var activePillHost: FirstClickHostingView<ZoomPillView>?
+    private var activeNavHosts: [NSView] = []
+    private var gallery: [LightboxItem] = []
+    private var galleryIndex = 0
+    private var loadTask: Task<Void, Never>?
     private var localClickMon: Any?
     private var globalClickMon: Any?
 
@@ -85,14 +99,16 @@ enum ImageLightboxMath {
     }
 
     private final class ZoomCanvasView: NSView {
-        let image: NSImage
-        let nativeSize: CGSize
-        let fitSize: CGSize
-        let nativeZoom: CGFloat
-        let maxZoom: CGFloat
+        private(set) var image: NSImage
+        private(set) var nativeSize: CGSize
+        private(set) var fitSize: CGSize
+        private(set) var nativeZoom: CGFloat
+        private(set) var maxZoom: CGFloat
         var onClose: () -> Void = {}
+        var onStep: (Int) -> Void = { _ in }
+        var hasMultiple: () -> Bool = { false }
         var onStateChange: (CGFloat) -> Void = { _ in }
-        var controlsExclusionRect: () -> CGRect = { .zero }
+        var isInsideControl: (CGPoint) -> Bool = { _ in false }
 
         private(set) var zoom: CGFloat = 1.0
         private(set) var pan: CGPoint = .zero
@@ -132,10 +148,19 @@ enum ImageLightboxMath {
             return CGRect(x: bounds.midX + pan.x - w / 2, y: bounds.midY + pan.y - h / 2, width: w, height: h)
         }
 
+        func setImage(_ next: NSImage, backingScale: CGFloat) {
+            stopAnim()
+            image = next
+            let native = ImageLightboxMath.nativePointSize(of: next, backingScale: backingScale)
+            let metrics = ImageLightboxMath.fitMetrics(nativeSize: native, viewport: bounds.size)
+            nativeSize = native; fitSize = metrics.fitSize; nativeZoom = metrics.nativeZoom; maxZoom = metrics.maxZoom
+            zoom = 1.0; pan = .zero; needsDisplay = true; onStateChange(zoom)
+        }
+
         private func updateCursor(at pt: CGPoint) {
             if dragStart != nil && zoom > 1.01 {
                 NSCursor.closedHand.set()
-            } else if imageRect.contains(pt) && !controlsExclusionRect().contains(pt) {
+            } else if imageRect.contains(pt) && !isInsideControl(pt) {
                 (zoom > 1.01 ? NSCursor.openHand : NSCursor.pointingHand).set()
             } else {
                 NSCursor.arrow.set()
@@ -248,8 +273,8 @@ enum ImageLightboxMath {
 
         func handleKey(_ event: NSEvent) -> Bool {
             switch event.keyCode {
-            case 123: panBy(dx: 84, dy: 0); return true
-            case 124: panBy(dx: -84, dy: 0); return true
+            case 123: if zoom <= 1.01 && hasMultiple() { onStep(-1) } else { panBy(dx: 84, dy: 0) }; return true
+            case 124: if zoom <= 1.01 && hasMultiple() { onStep(1) } else { panBy(dx: -84, dy: 0) }; return true
             case 125: panBy(dx: 0, dy: -84); return true
             case 126: panBy(dx: 0, dy: 84); return true
             default: break
@@ -270,7 +295,7 @@ enum ImageLightboxMath {
 
         override func mouseDown(with event: NSEvent) {
             let pt = convert(event.locationInWindow, from: nil)
-            if controlsExclusionRect().contains(pt) { return }
+            if isInsideControl(pt) { return }
             if !imageRect.contains(pt) {
                 onClose()
                 return
@@ -330,12 +355,27 @@ enum ImageLightboxMath {
         }
     }
 
+    private struct NavChevronView: View {
+        let systemName: String, help: String, action: () -> Void
+        var body: some View {
+            Button(action: action) {
+                Image(systemName: systemName).font(.system(size: 14, weight: .semibold)).foregroundStyle(Ink.text)
+                    .frame(width: 38, height: 38)
+                    .background(Ink.card.opacity(0.88), in: Circle())
+                    .overlay(Circle().strokeBorder(Ink.strong))
+                    .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+            }.buttonStyle(HandPlain()).handCursor().help(help).preferredColorScheme(.dark)
+        }
+    }
+
     private struct ZoomPillView: View {
         let zoom: CGFloat
         let fitSize: CGSize
         let nativeSize: CGSize
         let nativeZoom: CGFloat
         let maxZoom: CGFloat
+        let galleryPosition: Int
+        let galleryCount: Int
         let onZoomOut: () -> Void
         let onZoomIn: () -> Void
         let onResetFit: () -> Void
@@ -346,6 +386,10 @@ enum ImageLightboxMath {
             let atNative = abs(zoom - nativeZoom) < 0.08
             let pct = ImageLightboxMath.displayPercent(zoom: zoom, fitSize: fitSize, nativeSize: nativeSize)
             HStack(spacing: 2) {
+                if galleryCount > 1 {
+                    Text("\(galleryPosition + 1) / \(galleryCount)").font(Ink.metaFont(.medium).monospacedDigit()).foregroundStyle(Ink.muted).padding(.horizontal, 8)
+                    Rectangle().fill(Ink.line).frame(width: 1, height: 14).padding(.trailing, 4)
+                }
                 Button(action: onZoomOut) {
                     Image(systemName: "minus").font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(atFit ? Ink.faint : Ink.text)
@@ -383,8 +427,43 @@ enum ImageLightboxMath {
         }
     }
 
-    func show(image: NSImage, title: String, localURL: URL?) {
+    private func refreshPill() {
+        guard let canvas = activeCanvas, let pillHost = activePillHost else { return }
+        pillHost.rootView = ZoomPillView(
+            zoom: canvas.zoom, fitSize: canvas.fitSize, nativeSize: canvas.nativeSize,
+            nativeZoom: canvas.nativeZoom, maxZoom: canvas.maxZoom,
+            galleryPosition: galleryIndex, galleryCount: gallery.count,
+            onZoomOut: { [weak canvas] in canvas?.zoomBy(factor: 1.0 / 1.35, animated: true) },
+            onZoomIn: { [weak canvas] in canvas?.zoomBy(factor: 1.35, animated: true) },
+            onResetFit: { [weak canvas] in canvas?.resetFit(animated: true) },
+            onToggleNative: { [weak canvas] in canvas?.toggleNativeDetail() }
+        )
+    }
+
+    func step(_ delta: Int) {
+        guard gallery.count > 1, let canvas = activeCanvas else { return }
+        galleryIndex = (galleryIndex + (delta > 0 ? 1 : -1) + gallery.count) % gallery.count
+        let item = gallery[galleryIndex], scale = panel?.screen?.backingScaleFactor ?? 2.0
+        loadTask?.cancel()
+        if let cached = item.image { canvas.setImage(cached, backingScale: scale); refreshPill(); return }
+        loadTask = Task { @MainActor in
+            if let img = await Self.fetchImage(item.source) {
+                if self.gallery.indices.contains(self.galleryIndex), self.gallery[self.galleryIndex].source == item.source {
+                    self.gallery[self.galleryIndex].image = img
+                    canvas.setImage(img, backingScale: scale); self.refreshPill()
+                }
+            }
+        }
+    }
+
+    func show(image: NSImage, title: String, localURL: URL?, items: [LightboxItem] = [], startIndex: Int = 0) {
         close()
+        let seed = LightboxItem(source: localURL?.path ?? title, title: title, image: image, localURL: localURL)
+        if items.count > 1 {
+            gallery = items
+            galleryIndex = min(max(0, startIndex), items.count - 1)
+            if gallery[galleryIndex].image == nil { gallery[galleryIndex].image = image }
+        } else { gallery = [seed]; galleryIndex = 0 }
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main
         let fullBounds = screen?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         let backingScale = screen?.backingScaleFactor ?? 2.0
@@ -395,11 +474,14 @@ enum ImageLightboxMath {
 
         let canvas = ZoomCanvasView(frame: NSRect(origin: .zero, size: fullBounds.size), image: image, backingScale: backingScale)
         canvas.onClose = { [weak self] in self?.close() }
+        canvas.onStep = { [weak self] d in self?.step(d) }
+        canvas.hasMultiple = { [weak self] in (self?.gallery.count ?? 0) > 1 }
         p.onKeyAction = { [weak canvas] ev in canvas?.handleKey(ev) ?? false }
 
         let pillHost = FirstClickHostingView(rootView: ZoomPillView(
             zoom: 1.0, fitSize: canvas.fitSize, nativeSize: canvas.nativeSize,
             nativeZoom: canvas.nativeZoom, maxZoom: canvas.maxZoom,
+            galleryPosition: galleryIndex, galleryCount: gallery.count,
             onZoomOut: {}, onZoomIn: {}, onResetFit: {}, onToggleNative: {}
         ))
         pillHost.translatesAutoresizingMaskIntoConstraints = false
@@ -408,20 +490,25 @@ enum ImageLightboxMath {
             pillHost.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             pillHost.bottomAnchor.constraint(equalTo: canvas.bottomAnchor, constant: -24),
         ])
-        let updatePill: (CGFloat) -> Void = { [weak canvas, weak pillHost] z in
-            guard let canvas, let pillHost else { return }
-            pillHost.rootView = ZoomPillView(
-                zoom: z, fitSize: canvas.fitSize, nativeSize: canvas.nativeSize,
-                nativeZoom: canvas.nativeZoom, maxZoom: canvas.maxZoom,
-                onZoomOut: { [weak canvas] in canvas?.zoomBy(factor: 1.0 / 1.35, animated: true) },
-                onZoomIn: { [weak canvas] in canvas?.zoomBy(factor: 1.35, animated: true) },
-                onResetFit: { [weak canvas] in canvas?.resetFit(animated: true) },
-                onToggleNative: { [weak canvas] in canvas?.toggleNativeDetail() }
-            )
+        activeNavHosts.removeAll()
+        if gallery.count > 1 {
+            let prev = FirstClickHostingView(rootView: NavChevronView(systemName: "chevron.left", help: "Previous image (←)") { [weak self] in self?.step(-1) })
+            let next = FirstClickHostingView(rootView: NavChevronView(systemName: "chevron.right", help: "Next image (→)") { [weak self] in self?.step(1) })
+            prev.translatesAutoresizingMaskIntoConstraints = false; next.translatesAutoresizingMaskIntoConstraints = false
+            canvas.addSubview(prev); canvas.addSubview(next)
+            NSLayoutConstraint.activate([
+                prev.leadingAnchor.constraint(equalTo: canvas.leadingAnchor, constant: 20), prev.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
+                next.trailingAnchor.constraint(equalTo: canvas.trailingAnchor, constant: -20), next.centerYAnchor.constraint(equalTo: canvas.centerYAnchor),
+            ])
+            activeNavHosts = [prev, next]
         }
-        canvas.controlsExclusionRect = { [weak pillHost] in pillHost?.frame.insetBy(dx: -6, dy: -6) ?? .zero }
-        canvas.onStateChange = updatePill
-        updatePill(1.0)
+        canvas.isInsideControl = { [weak pillHost, weak self] pt in
+            if let f = pillHost?.frame, f.insetBy(dx: -6, dy: -6).contains(pt) { return true }
+            return (self?.activeNavHosts ?? []).contains { $0.frame.insetBy(dx: -6, dy: -6).contains(pt) }
+        }
+        activeCanvas = canvas; activePillHost = pillHost
+        canvas.onStateChange = { [weak self] _ in self?.refreshPill() }
+        refreshPill()
 
         p.contentView = canvas
         panel = p
@@ -430,10 +517,7 @@ enum ImageLightboxMath {
 
         localClickMon = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] ev in
             guard let self, let p, p.isVisible else { return ev }
-            if ev.window !== p {
-                self.close()
-                return nil
-            }
+            if ev.window !== p { self.close(); return nil }
             return ev
         }
         globalClickMon = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak p] _ in
@@ -442,44 +526,37 @@ enum ImageLightboxMath {
         }
     }
 
-    func openSource(_ rawSource: String, title: String = "") {
+    private static func fetchImage(_ rawSource: String) async -> NSImage? {
         let resolved = OutcomeImageSource.resolve(rawSource)
-        let displayTitle = title.isEmpty ? resolved.displayName : title
-        Task { @MainActor in
-            var data: Data?
-            if let loc = resolved.localURL {
-                data = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: loc) }).value
-                if data == nil && resolved.apiPath == nil && loc.deletingLastPathComponent().lastPathComponent == "files" {
-                    let nm = loc.lastPathComponent
-                    let api = nm.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }.map { "/api/files/\($0)" } ?? "/api/files/\(nm)"
-                    data = await IdeStore.shared.apiData("GET", api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
-                }
-            }
-            if data == nil, let api = resolved.apiPath {
-                let encApi = api.contains("%") ? api : (api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
-                data = await IdeStore.shared.apiData("GET", encApi)
-                if data == nil, let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token),
-                   let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200 {
-                    data = d
-                }
-            }
-            if data == nil, let remote = resolved.remoteURL {
-                if let (d, r) = try? await URLSession.shared.data(from: remote), (r as? HTTPURLResponse)?.statusCode == 200 {
-                    data = d
-                }
-            }
-            if let data, let img = NSImage(data: data) {
-                self.show(image: img, title: displayTitle, localURL: resolved.localURL)
+        var data: Data?
+        if let loc = resolved.localURL {
+            data = await Task.detached(priority: .userInitiated, operation: { try? Data(contentsOf: loc) }).value
+            if data == nil && resolved.apiPath == nil && loc.deletingLastPathComponent().lastPathComponent == "files" {
+                let nm = loc.lastPathComponent
+                let api = nm.split(separator: "-", maxSplits: 1).first.flatMap { Int($0) }.map { "/api/files/\($0)" } ?? "/api/files/\(nm)"
+                data = await IdeStore.shared.apiData("GET", api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
             }
         }
+        if data == nil, let api = resolved.apiPath {
+            let encApi = api.contains("%") ? api : (api.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? api)
+            data = await IdeStore.shared.apiData("GET", encApi)
+            if data == nil, let n = IdeStore.shared.node, let u = IdeStore.serverFileURL(for: api, base: n.base, token: n.token),
+               let (d, r) = try? await URLSession.shared.data(from: u), (r as? HTTPURLResponse)?.statusCode == 200 { data = d }
+        }
+        if data == nil, let remote = resolved.remoteURL, let (d, r) = try? await URLSession.shared.data(from: remote), (r as? HTTPURLResponse)?.statusCode == 200 { data = d }
+        return data.flatMap { NSImage(data: $0) }
+    }
+
+    func openSource(_ rawSource: String, title: String = "") {
+        let resolved = OutcomeImageSource.resolve(rawSource), displayTitle = title.isEmpty ? resolved.displayName : title
+        Task { @MainActor in if let img = await Self.fetchImage(rawSource) { self.show(image: img, title: displayTitle, localURL: resolved.localURL) } }
     }
 
     func close() {
+        loadTask?.cancel(); loadTask = nil
         if let m = localClickMon { NSEvent.removeMonitor(m); localClickMon = nil }
         if let m = globalClickMon { NSEvent.removeMonitor(m); globalClickMon = nil }
-        panel?.onClose = {}
-        panel?.onKeyAction = { _ in false }
-        panel?.orderOut(nil)
-        panel = nil
+        panel?.onClose = {}; panel?.onKeyAction = { _ in false }; panel?.orderOut(nil)
+        panel = nil; activeCanvas = nil; activePillHost = nil; activeNavHosts.removeAll(); gallery.removeAll(); galleryIndex = 0
     }
 }

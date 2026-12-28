@@ -199,6 +199,7 @@ struct TaskItem: Identifiable, Equatable {
     var hasOutcomeHtml = false
     var hasOutcomeDiff = false
     var dependsOn: [Int] = []
+    var dependsOnTitles: [String] = []
     var followsUpId = 0
     var threadRootId = 0
     var estimatedMins = 0; var startedAt: Int64 = 0; var completedAt: Int64 = 0
@@ -1337,6 +1338,7 @@ struct TaskOutcomeDetail: Equatable {
     let updated: Int64
     let reviewedAt: Int64
     var dependsOn: [Int] = []
+    var dependsOnTitles: [String] = []
     var followsUpId: Int = 0
     var threadRootId: Int = 0
     var threadChain: [TaskThreadItem] = []

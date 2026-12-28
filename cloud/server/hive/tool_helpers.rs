@@ -304,7 +304,7 @@ impl Hive {
         } else {
             if !out_html.trim().is_empty() { crate::db::view_guard::validate_outcome_html(&out_html)?; }
             if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
-            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
+            if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene_for_task(&s(&row["title"]), &s(&row["quote"]), &out) { return Err(format!("Task #{tid} outcome rejected: {err}")); }
             if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&out) {
                 if self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, tid)).is_none() {
                     return Err(format!("Task #{tid} outcome rejected: {err}"));
@@ -993,34 +993,5 @@ impl Hive {
             ops::save_clarification_with_fields(self, tid, why.trim(), need.trim(), &json!(opts), &json!(fields));
         }
         Ok(json!({"id": tid, "status": "needs", "needs_kind": pause_kind}))
-    }
-
-    pub(crate) fn is_slow_model_for_takeover(&self, task: i64) -> bool {
-        let Some(tr) = (task > 0).then(|| self.db.get("select provider, model, effort from tasks where id=?", args!(task))).flatten() else { return false };
-        let Ok(eng) = self.resolve_engine(&s(&tr["provider"])) else { return false };
-        let (cur_m, cur_e) = self.resolve_worker_selection(&eng, &s(&tr["model"]), &s(&tr["effort"]))
-            .unwrap_or_else(|_| { let (dm, de) = Self::default_for_engine(&eng); (dm.into(), de.into()) });
-        let (fast_m, fast_e) = super::runner::fast_takeover_selection(&eng, &cur_m, &cur_e);
-        super::model_family(&eng, &cur_m).to_ascii_lowercase() != super::model_family(&eng, &fast_m).to_ascii_lowercase()
-            || cur_e.trim().to_ascii_lowercase() != fast_e.trim().to_ascii_lowercase()
-    }
-
-    pub(crate) fn handle_takeover_approved(self: &Arc<Self>, agent: i64, task: i64, a: &Value, r: &mut Value) {
-        let mins = r["lease_minutes"].as_i64().or_else(|| a["minutes"].as_i64()).unwrap_or(5).clamp(1, 15);
-        self.activate_takeover_fast_mode(agent, mins * 60_000);
-        let goal = s(&a["goal"]).trim().to_string();
-        if !goal.is_empty() && agent > 0 && task > 0 && self.is_slow_model_for_takeover(task) {
-            let prev = if r.is_string() { s(r) } else { s(&r["text"]) };
-            let note = match self.run_fast_takeover_subturn(agent, task, &goal) {
-                Ok(summary) => {
-                    self.locks.lock().unwrap().retain(|k, (h, _)| !(*h == agent && k.ends_with(" input")));
-                    self.bump();
-                    r["fast_subturn_summary"] = json!(summary);
-                    format!("[Fast takeover subturn completed: {summary}]")
-                }
-                Err(err) => format!("[Fast takeover subturn failed ({err}); takeover remains active — proceed directly and call hand_back when done.]"),
-            };
-            r["text"] = json!(if prev.is_empty() { note } else { format!("{prev}\n\n{note}") });
-        }
     }
 }

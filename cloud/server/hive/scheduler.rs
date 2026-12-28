@@ -497,7 +497,13 @@ impl Hive {
 
     pub(crate) fn active_subagents_for_agent(&self, aid: i64) -> i64 {
         if aid <= 0 { return 0; }
-        self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status in ('open','working') and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where agent_id=?1)", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0)
+        self.db.get("select count(*) as n from tasks t join requests r on r.id=t.request_id where t.status='working' and coalesce(t.mode,'worker')!='checklist' and cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) in (select id from tasks where agent_id=?1)", args!(aid)).and_then(|r| r["n"].as_i64()).unwrap_or(0)
+    }
+
+    pub(crate) fn lead_agent_is_live(&self, aid: i64) -> bool {
+        if aid <= 0 { return false; }
+        if self.running.lock().unwrap().contains_key(&aid) { return true; }
+        self.db.get("select status from agents where id=?", args!(aid)).is_some_and(|r| s(&r["status"]) == "working")
     }
 
     pub(crate) fn agent_checklist_rows(&self, aid: i64, exclude_tid: i64, include_open: bool) -> Vec<Value> {
@@ -530,12 +536,14 @@ impl Hive {
     }
 
     pub(crate) fn demote_excess_working_checklists(&self, aid: i64, exclude: &std::collections::HashSet<i64>, ts: i64) -> Vec<i64> {
-        let (cap, rows, mut out) = ((1 + self.active_subagents_for_agent(aid)).max(1) as usize, self.agent_checklist_rows(aid, 0, false), Vec::new());
+        let lead_slots = usize::from(self.lead_agent_is_live(aid));
+        let cap = lead_slots + self.active_subagents_for_agent(aid).max(0) as usize;
+        let (rows, mut out) = (self.agent_checklist_rows(aid, 0, false), Vec::new());
         let mut working_cnt = rows.len();
         for r in rows {
             if working_cnt <= cap { break; }
-            let (stid, last_log) = (r["id"].as_i64().unwrap_or(0), r["last_log_at"].as_i64().unwrap_or(0));
-            if stid <= 0 || exclude.contains(&stid) || (last_log > 0 && ts.saturating_sub(last_log) < 120_000) || self.has_active_task_subagent(stid, ts) { continue; }
+            let stid = r["id"].as_i64().unwrap_or(0);
+            if stid <= 0 || exclude.contains(&stid) || self.has_active_task_subagent(stid, ts) { continue; }
             self.demote_working_row_to_open(&r, ts);
             out.push(stid);
             working_cnt -= 1;
@@ -561,27 +569,31 @@ impl Hive {
                 let is_ext_head = a_tid > 0 && tid == a_tid && mode != "checklist";
                 by_agent.entry(aid).or_default().push((is_ext_head, work_at, last_act, r));
             } else if mode == "checklist" {
-                if a_st != "working" && !live.contains(&aid) { if !self.has_active_task_subagent(tid, ts) { self.demote_working_row_to_open(&r, ts); demoted = true; } }
-                else { by_agent.entry(aid).or_default().push((false, work_at, last_act, r)); }
+                if a_st != "working" && !live.contains(&aid) {
+                    if !self.has_active_task_subagent(tid, ts) { self.demote_working_row_to_open(&r, ts); demoted = true; }
+                } else {
+                    by_agent.entry(aid).or_default().push((false, work_at, last_act, r));
+                }
             }
         }
         for (aid, mut items) in by_agent {
-            let cap = (1 + self.active_subagents_for_agent(aid)).max(1) as usize;
+            let lead_slots = usize::from(self.lead_agent_is_live(aid));
+            let cap = lead_slots + self.active_subagents_for_agent(aid).max(0) as usize;
             let root_act = self.db.get("select coalesce((select max(at) from log where task_id=t.id and who not in ('hive','context','cite','hive-nudge','model input','session input')), 0) as la from tasks t join agents a on a.task_id=t.id where a.id=? and t.status='working' and coalesce(t.mode,'worker')!='checklist'", args!(aid)).and_then(|r| r["la"].as_i64()).unwrap_or(0);
             let max_live = items.iter().map(|(_, wla, _, _)| *wla).max().unwrap_or(0).max(root_act);
             let has_live_now = max_live > 0 && ts.saturating_sub(max_live) <= LIVE_WIN_MS;
             let max_act = items.iter().map(|(_, _, la, _)| *la).max().unwrap_or(0).max(root_act);
             items.sort_by_key(|(_, wla, la, r)| (*wla, *la, r["id"].as_i64().unwrap_or(0)));
-            let mut rem = items.iter().filter(|(is_head, _, _, _)| !*is_head).count();
+            let mut rem = items.iter().filter(|(is_head, _, _, r)| !*is_head && !self.has_active_task_subagent(r["id"].as_i64().unwrap_or(0), ts)).count();
             for (is_ext_head, wla, la, r) in items {
                 let tid = r["id"].as_i64().unwrap_or(0);
                 if self.has_active_task_subagent(tid, ts) { continue; }
+                let excess_now = !is_ext_head && rem > cap;
                 let stale_vs_live = has_live_now
                     && wla < max_live
                     && (wla == 0 || max_live.saturating_sub(wla) >= LIVE_GAP_MS || ts.saturating_sub(wla) >= LIVE_OLD_MS);
-                let stale_classic = !is_ext_head
-                    && ((la == 0 && rem > cap) || (la > 0 && ts.saturating_sub(la) >= STALE_MS && (rem > cap || max_act > la)));
-                if stale_vs_live || stale_classic {
+                let stale_classic = !is_ext_head && la > 0 && ts.saturating_sub(la) >= STALE_MS && max_act > la;
+                if excess_now || stale_vs_live || stale_classic {
                     self.demote_working_row_to_open(&r, ts);
                     if !is_ext_head { rem = rem.saturating_sub(1); }
                     demoted = true;
@@ -589,6 +601,81 @@ impl Hive {
             }
         }
         if demoted { self.bump(); }
+    }
+
+    fn is_auto_write_lock_dep(&self, tid: i64, dep: i64, progress: &str) -> bool {
+        if tid > 0 && dep > 0 {
+            if let Some(fp) = self.db.get("select data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))) {
+                if let Ok(v) = serde_json::from_str::<Value>(&s(&fp["data_json"])) {
+                    if v["auto_deps"].as_array().is_some_and(|arr| arr.iter().any(|x| x.as_i64() == Some(dep))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let pl = progress.to_ascii_lowercase();
+        pl.contains("(overlapping writes/reads:") || pl.contains("(shared resource:")
+    }
+
+    fn is_internal_dropped_prereq(&self, tid: i64, progress: &str, dep: i64, dep_row: &Value) -> bool {
+        if s(&dep_row["assignee"]) == "owner" { return false; }
+        let dep_aid = dep_row["agent_id"].as_i64().unwrap_or(0);
+        self.is_subagent_task(dep_aid, dep) || self.is_auto_write_lock_dep(tid, dep, progress)
+    }
+
+    fn reconcile_dropped_internal_deps(self: &Arc<Self>, t: &Value, deps: &[i64], dropped_internal: &[(i64, String, i64)]) -> Vec<i64> {
+        let (tid, aid, proj, st_now, parent_tid, title) = (
+            t["id"].as_i64().unwrap_or(0),
+            t["agent_id"].as_i64().unwrap_or(0),
+            s(&t["project"]),
+            s(&t["status"]),
+            t["parent_task_id"].as_i64().unwrap_or(0),
+            s(&t["title"]),
+        );
+        let drop_ids: Vec<i64> = dropped_internal.iter().map(|(d, _, _)| *d).collect();
+        let kept: Vec<i64> = deps.iter().copied().filter(|d| !drop_ids.contains(d)).collect();
+        let (dep_primary, dep_json) = (kept.first().copied().unwrap_or(0), if kept.is_empty() { String::new() } else { json!(kept).to_string() });
+        let rem_unresolved = self.unresolved_deps(&kept);
+        let ts = now();
+        let next_prog = if rem_unresolved.is_empty() {
+            "[ready] cleared dropped internal prerequisite".into()
+        } else {
+            self.dep_wait_label(&rem_unresolved, &proj).unwrap_or_else(|| "Waiting on prerequisite task(s)".into())
+        };
+        let next_st = if rem_unresolved.is_empty() && st_now == "waiting_on" { "open" } else { st_now.as_str() };
+        self.db.run(
+            "update tasks set depends_on=?, depends_on_json=?, status=?, progress=?, updated=? where id=?",
+            args!(dep_primary, dep_json, next_st, next_prog, ts, tid),
+        );
+        if let Some(fp) = self.db.get("select id, data_json from objects where kind='hive_config' and scope=?", args!(format!("task_footprint:{tid}"))) {
+            if let Ok(mut v) = serde_json::from_str::<Value>(&s(&fp["data_json"])) {
+                if let Some(arr) = v["auto_deps"].as_array_mut() {
+                    arr.retain(|x| !x.as_i64().is_some_and(|d| drop_ids.contains(&d)));
+                    self.db.run("update objects set data_json=?, updated=? where id=?", args!(v.to_string(), ts, fp["id"].clone()));
+                }
+            }
+        }
+        let dep_titles: Vec<String> = dropped_internal.iter().map(|(_, dt, _)| if dt.trim().is_empty() { "internal task".into() } else { short(dt.trim(), 72) }).collect();
+        let notify_tid = if parent_tid > 0 {
+            parent_tid
+        } else if let Some((_, _, dp)) = dropped_internal.iter().find(|(_, _, dp)| *dp > 0) {
+            *dp
+        } else if aid > 0 {
+            self.db.get("select coalesce(task_id,0) as tid from agents where id=?", args!(aid)).and_then(|r| r["tid"].as_i64()).filter(|&n| n > 0).unwrap_or(tid)
+        } else { 0 };
+        let note = format!(
+            "Dropped internal prerequisite ({}) was automatically cleared from “{}” so it does not stall or escalate to the owner. Handle any recovery or replacement work internally.",
+            dep_titles.join(", "),
+            short(title.trim(), 80)
+        );
+        self.log(aid, tid, 0, "hive", &note);
+        if notify_tid > 0 && notify_tid != tid {
+            let _ = self.message_task(notify_tid, 0, &note, "handoff");
+        } else if notify_tid > 0 && aid > 0 && s(&t["assignee"]) != "owner" {
+            let _ = self.message_task(notify_tid, 0, &note, "handoff");
+        }
+        self.bump();
+        kept
     }
 
     pub(crate) fn tick(self: &Arc<Self>) {
@@ -615,10 +702,22 @@ impl Hive {
             }
         }
         let mut woken_agents = std::collections::HashSet::<i64>::new();
-        for t in self.db.all("select t.id, t.agent_id, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
+        for t in self.db.all("select t.id, t.agent_id, t.title, coalesce(t.project,'') as project, coalesce(t.progress,'') as progress, t.status, coalesce(t.mode,'worker') as mode, coalesce(t.assignee,'agent') as assignee, coalesce(t.resume_at,0) as resume_at, t.depends_on, coalesce(t.depends_on_json,'') as depends_on_json, cast(coalesce(json_extract(r.context,'$.run_at'),0) as integer) as run_at, cast(coalesce(json_extract(r.context,'$.parent_task_id'),0) as integer) as parent_task_id from tasks t left join requests r on r.id=t.request_id where t.status in ('open','queued','waiting_on') order by t.id", &[]) {
             let id = t["id"].as_i64().unwrap_or(0);
+            let mut deps = self.task_deps(&t);
+            let prog_now = s(&t["progress"]);
+            let mut dropped_internal: Vec<(i64, String, i64)> = Vec::new();
+            for &dep in &deps {
+                let Some(dr) = self.db.get("select t.status, coalesce(t.title,'') as title, coalesce(t.agent_id,0) as agent_id, coalesce(t.assignee,'agent') as assignee, cast(coalesce((select json_extract(r.context,'$.parent_task_id') from requests r where r.id=t.request_id),0) as integer) as parent_task_id from tasks t where t.id=?", args!(dep)) else { continue };
+                if s(&dr["status"]) == "dropped" && self.is_internal_dropped_prereq(id, &prog_now, dep, &dr) {
+                    dropped_internal.push((dep, s(&dr["title"]), dr["parent_task_id"].as_i64().unwrap_or(0)));
+                }
+            }
+            if !dropped_internal.is_empty() {
+                deps = self.reconcile_dropped_internal_deps(&t, &deps, &dropped_internal);
+            }
             let mut wait_dep = false;
-            for dep in self.task_deps(&t) {
+            for dep in deps {
                 let dr = self.db.get("select status, coalesce(title,'') as title from tasks where id=?", args!(dep));
                 let st = dr.as_ref().map(|r| s(&r["status"])).unwrap_or_default();
                 if st == "dropped" {

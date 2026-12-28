@@ -99,38 +99,35 @@ export function renderOutboundPreviewHtml(a, rawDetail, { esc }) {
     p.subj ? `<div><strong style="color:var(--faint);font-size:var(--t-meta);margin-right:6px">Subject</strong><strong>${esc(p.subj)}</strong></div>` : '',
   ].filter(Boolean).join('');
   const safeHtml = p.html ? p.html.replace(/<a\b([^>]*)>/gi, (_, attrs) => `<a${attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')} target="_blank" rel="noopener">`) : '';
-  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>${safeHtml}` : '';
+  const srcdoc = safeHtml ? `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; media-src data: blob: https: http:; font-src data:;"><base target="_blank"><style>html,body{margin:0;padding:10px 12px;background:#0e0f12;color:#f3f4f6;font:13.5px/1.5 Inter,-apple-system,sans-serif;overflow-wrap:anywhere;scrollbar-width:thin;scrollbar-color:#353a47 transparent}body>div,body>section,body>article,body>main,body>header,body>table{border:0!important;box-shadow:none!important;outline:0!important}body>div:only-child,body>section:only-child,body>article:only-child,body>main:only-child{background:transparent!important;padding:0!important;margin:0!important}img{max-width:100%;height:auto;border-radius:6px}video,audio{max-width:100%;max-height:calc(100vh - 24px);border-radius:8px;display:block}video{background:#000}a{color:#5b9bf8}</style>${safeHtml}` : '';
   const content = p.html
-    ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:min(260px,28vh);min-height:160px;border:0;background:#0e0f12" srcdoc="${esc(srcdoc)}"></iframe>`
+    ? `<iframe class="ap-preview-frame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" allowfullscreen referrerpolicy="no-referrer" style="display:block;width:100%;height:64px;min-height:44px;max-height:320px;border:0;background:#0e0f12" onload="try{const d=this.contentDocument,h=Math.ceil(d?.body?.getBoundingClientRect?.().height||d?.body?.scrollHeight||0);if(h>20){const cap=320;this.style.height=Math.min(cap,Math.max(44,h))+'px';if(h<=cap&&d?.documentElement)d.documentElement.style.overflow='hidden'}}catch{}" srcdoc="${esc(srcdoc)}"></iframe>`
     : `<div style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--t-body);line-height:1.5;max-height:240px;overflow:auto;padding:10px 12px">${esc(p.plainBody)}</div>`;
-  return `<div class="ap-preview-wrap" style="margin:8px 0;border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
+  return `<div class="ap-preview-wrap" style="margin:2px 0;border-radius:10px;background:var(--bg);overflow:hidden">${meta ? `<div style="display:grid;gap:4px;font-size:var(--t-meta);padding:9px 12px;border-bottom:1px solid var(--line)">${meta}</div>` : ''}${content}</div>`;
 }
 
-export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, canAlwaysAllow, esc }) {
+export function approvalsHtml(list, { openApprovalComments, cleanApprovalSummary, esc }) {
   return list.map(a => {
     const rescue = a.tool === 'human_rescue', url = /^https?:\/\//i.test(a.target_url || '') ? a.target_url : '';
     const headline = cleanApprovalSummary(a.summary) || a.task_title || a.target_app || 'Approval needed';
     const rawDetail = String(a.detail || a.target_url || a.target_app || '').trim();
     const previewHtml = renderOutboundPreviewHtml(a, rawDetail, { esc });
     const detail = !previewHtml && rawDetail && rawDetail !== headline ? rawDetail : '';
-    const ctx = [a.target_app, url ? url.replace(/^https?:\/\/(?:www\.)?/, '').split('/')[0] : ''].filter(Boolean).join(' — ');
     const commentOpen = openApprovalComments.has(a.id), taskId = Number(a.task_id) > 0 ? Number(a.task_id) : 0;
     const parsedPrev = enhanceOutboundPreview(a, rawDetail);
     const primary = approvalPrimaryAction(a);
     const techDetail = parsedPrev?.rawDetail || '';
     return `<div class="banner approval" data-id="${esc(a.id)}">
-      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b><span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer" onclick="openChat(${taskId})">Open task ↗</button>` : ''}<small style="color:var(--honey)">${rescue ? 'Ready for you' : 'Approval'}</small></span></div>
-      ${ctx ? `<div style="font-size:var(--t-meta);color:var(--faint);margin-top:2px">${esc(ctx)}</div>` : ''}
+      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px"><b>${esc(headline)}</b>${taskId ? `<button type="button" class="link" style="font-size:var(--t-meta);color:var(--honey);background:none;border:0;padding:0;cursor:pointer;flex-shrink:0" onclick="openChat(${taskId})">Open task ↗</button>` : ''}</div>
       ${previewHtml}
-      ${detail || techDetail ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">${techDetail ? 'Technical details' : 'Show details'}</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail || techDetail)}</pre></details>` : ''}
-      <div class="acts" style="margin-top:6px">
+      ${detail || techDetail ? `<details><summary style="cursor:pointer;font-size:var(--t-meta);color:var(--muted)">${techDetail ? 'Technical details' : 'Show details'}</summary><pre class="step-detail" style="margin:6px 0 0;max-height:220px;overflow:auto;padding-bottom:10px">${esc(detail || techDetail)}</pre></details>` : ''}
+      <div class="acts">
         ${rescue && url ? `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener">Open tab</a>` : ''}
         <button class="btn primary ap-approve-btn" onclick="decide(this,'approve')">${esc(primary.label)}</button>
         <button class="btn" title="Send feedback to the agent and dismiss this popup" onclick="toggleApprovalComment(this)">Comment</button>
         <button class="btn" title="Decline this action and dismiss this popup" onclick="decide(this,'ignore')">Decline</button>
       </div>
-      ${!rescue && canAlwaysAllow(a) ? `<div style="margin-top:4px;font-size:var(--t-meta);color:var(--faint)"><button type="button" class="link" style="font-size:var(--t-meta);color:var(--muted);background:none;border:0;padding:0;cursor:pointer" onclick="decide(this,'approve',true)">Always allow this action</button></div>` : ''}
-      <div class="acts approval-comment" style="margin-top:6px"${commentOpen ? '' : ' hidden'}>
+      <div class="acts approval-comment"${commentOpen ? '' : ' hidden'}>
         <input id="note-${esc(a.id)}" aria-label="Comment" placeholder="Add a comment or steer…" onkeydown="if(event.key==='Enter' && !event.isComposing) decide(this,'comment')">
         <button class="btn" onclick="decide(this,'comment')">Send</button>
       </div>
@@ -259,6 +256,7 @@ export function appsPageHtml({ state, appsTab, market, marketQuery, ruleTab, sco
 
 export function parseDependsOn(t) {
   const out = [];
+  if (Array.isArray(t?.depends_on_ids)) for (const x of t.depends_on_ids) { const n = Number(x); if (n > 0 && !out.includes(n)) out.push(n); }
   if (t?.depends_on_json) {
     try {
       const arr = JSON.parse(t.depends_on_json);
@@ -327,12 +325,12 @@ export function taskOutcomeWorkspaceHtml({ inspected, det, pTasks = [], subagent
   const cleanOut = stripB(fullOutcome), cleanProg = stripB(inspected.progress), progTrunc = cleanProg.length >= 225 || cleanProg.endsWith('…');
   const bodyText = archivedRev ? fullOutcome : (isDone ? fullOutcome : (isNeeds ? (cleanOut ? (!isDupW(cleanOut, [cNeed, cWhy, cPrompt]) ? cleanOut : '') : (!loading && !detailMissing && cleanProg && !progTrunc && !isDupW(cleanProg, [cNeed, cWhy, cPrompt]) ? cleanProg : '')) : fullOutcome));
   const liveProgress = (!isDone && !isNeeds && cleanProg && !isDupW(cleanProg, [fullOutcome, inspected.title || ''])) ? cleanProg : '';
-  const depIds = parseDependsOn(det || inspected);
+  const depIds = parseDependsOn(det || inspected), depTitles = Array.isArray(det?.depends_on_titles) && det.depends_on_titles.length ? det.depends_on_titles : (Array.isArray(inspected?.depends_on_titles) ? inspected.depends_on_titles : []);
   const depHtml = depIds.length
-    ? `<div class="dep-bar"><span>Depends on:</span>${depIds.map(did => {
-        const dt = pTasks.find(x => Number(x.id) === did);
-        const ok = dt?.status === 'done';
-        return `<button type="button" class="dep-chip${ok ? '' : ' wait'}" onclick="openPanelTask(${did})"><span style="color:${ok ? 'var(--good)' : 'var(--honey)'}">${ok ? '✓' : '◷'}</span><span>${esc(dt?.title || 'Prerequisite task')}</span></button>`;
+    ? `<div class="dep-bar"><span>Depends on:</span>${depIds.map((did, idx) => {
+        const dt = pTasks.find(x => Number(x.id) === did), ok = dt?.status === 'done', dropped = dt?.status === 'dropped';
+        const dTitle = String(dt?.title || depTitles[idx] || '').trim() || 'Prerequisite task';
+        return `<button type="button" class="dep-chip${ok ? '' : ' wait'}" onclick="openPanelTask(${did})"><span style="color:${ok ? 'var(--good)' : (dropped ? 'var(--alert)' : 'var(--honey)')}">${ok ? '✓' : (dropped ? '×' : '◷')}</span><span>${esc(dTitle)}</span></button>`;
       }).join('')}</div>`
     : '';
   // Tasks stay flat on the first layer (no nested cross-task dropdowns or follow-up sub-chains inside Task detail).

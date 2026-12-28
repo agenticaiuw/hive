@@ -131,6 +131,7 @@ extension IdeStore {
                     if let d0 = (r["depends_on"] as? NSNumber)?.intValue, d0 > 0, !ids.contains(d0) { ids.insert(d0, at: 0) }
                     return ids
                 }(),
+                dependsOnTitles: (r["depends_on_titles"] as? [String]) ?? [],
                 followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
                 threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
                 threadChain: parseThread(r["thread_chain"] as? [[String: Any]] ?? []),

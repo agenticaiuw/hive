@@ -316,8 +316,8 @@ pub fn build_runtime_model_guidance(hive: &Hive, task: &Value, is_subagent: bool
         "\nRuntime & subagent model routing:\n\
          - Your current runtime: `{prov}` · `{cur_fam}` · effort=`{cur_eff}`.\n\
          {catalog_lines}\
-         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — always pick a canonical slug from the live catalog above (never parenthesized display names like `Gemini Helium (Medium)`) and deliberate effort for the task instead of inheriting blindly. Default to a fast cost-efficient workhorse model (e.g. `gemini-helium` + `low`/`medium`/`high` on `antigravity`, not flagship `gemini-4-neon`) for web fetching, scraping, search, routine coding, UI changes, investigation, and design subagents; reserve flagship + `high`/`xhigh`/`max` for complex architecture, hard debugging, or subtle reasoning.\n\
-         - To switch an already-running subagent's model or effort live, call `handoff(action=\"reconfigure\", task=<id>, model=..., effort=...)`.\n"
+         - `provider`, `model`, and `effort` are REQUIRED on every `spawn_subagent(title, prompt, provider, model, effort)` call — deliberately choose a provider, canonical model slug from the live catalog above (never parenthesized display names), and reasoning effort to match task complexity and latency needs instead of inheriting blindly. Use faster/lighter models and `low`/`medium` effort for latency-sensitive, interactive, routine coding, fetching, search, or extraction work; reserve flagship models and `high`/`xhigh`/`max` effort for complex architecture, deep debugging, or subtle reasoning.\n\
+         - To switch an already-running subagent's provider, model, or effort live as complexity or latency needs change, call `handoff(action=\"reconfigure\", task=<id>, provider=..., model=..., effort=...)`.\n"
     )
 }
 

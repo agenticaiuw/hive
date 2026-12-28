@@ -547,6 +547,27 @@ enum RichOutcomeParser {
         return blocks
     }
 
+    static func collectImages(from blocks: [RichOutcomeBlock]) -> [OutcomeImageItem] {
+        var out: [OutcomeImageItem] = [], seen: Set<String> = []
+        func push(_ caption: String, _ src: String) {
+            let s = src.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty, seen.insert(s).inserted else { return }
+            out.append(OutcomeImageItem(caption: caption.isEmpty ? OutcomeImageSource.resolve(s).displayName : caption, source: s))
+        }
+        func walk(_ bs: [RichOutcomeBlock]) {
+            for b in bs {
+                switch b {
+                case let .image(c, s): push(c, s)
+                case let .imageGallery(items): for it in items { push(it.caption, it.source) }
+                case let .collapsible(_, md): walk(parse(md))
+                default: break
+                }
+            }
+        }
+        walk(blocks)
+        return out
+    }
+
     static func looksLikeUnifiedDiff(_ text: String) -> Bool {
         let lines = text.components(separatedBy: "\n")
         return lines.contains(where: { $0.hasPrefix("@@ ") })
@@ -644,7 +665,7 @@ struct DiffOutcomeView: View {
 }
 
 private struct CollapsibleOutcomeSection: View {
-    let summary: String; let bodyMarkdown: String; var baseDir: String? = nil; var projectSlug: String? = nil
+    let summary: String; let bodyMarkdown: String; var baseDir: String? = nil; var projectSlug: String? = nil; var gallery: [OutcomeImageItem] = []
     let onQuote: (String) -> Void; let onOpenLink: (String) -> Void
     @State private var open = false
     var body: some View {
@@ -658,7 +679,7 @@ private struct CollapsibleOutcomeSection: View {
             }.buttonStyle(HandPlain()).handCursor()
             if open {
                 Hair()
-                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
+                RichOutcomeView(markdown: bodyMarkdown, baseDir: baseDir, projectSlug: projectSlug, sharedGallery: gallery, onQuote: onQuote, onOpenLink: onOpenLink)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
@@ -669,11 +690,16 @@ private struct CollapsibleOutcomeSection: View {
 
 private struct OutcomeImageCard: View {
     private static let cache: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 64 * 1024 * 1024; return c }()
-    let caption, source: String; var compact = false; let onOpenLink: (String) -> Void
+    let caption, source: String; var compact = false; var gallery: [OutcomeImageItem] = []; let onOpenLink: (String) -> Void
     @State private var picture: NSImage?; @State private var loadDone = false; @State private var reloadToken = 0
-    init(caption: String, source: String, compact: Bool = false, onOpenLink: @escaping (String) -> Void) {
-        self.caption = caption; self.source = source; self.compact = compact; self.onOpenLink = onOpenLink
+    init(caption: String, source: String, compact: Bool = false, gallery: [OutcomeImageItem] = [], onOpenLink: @escaping (String) -> Void) {
+        self.caption = caption; self.source = source; self.compact = compact; self.gallery = gallery; self.onOpenLink = onOpenLink
         let cached = Self.cache.object(forKey: source as NSString); _picture = State(initialValue: cached); _loadDone = State(initialValue: cached != nil)
+    }
+    private func openLightbox(picture: NSImage, title: String, localURL: URL?) {
+        let items = gallery.map { LightboxItem(source: $0.source, title: $0.caption, image: Self.cache.object(forKey: $0.source as NSString), localURL: OutcomeImageSource.resolve($0.source).localURL) }
+        let idx = items.firstIndex(where: { $0.source == source }) ?? 0
+        ImageLightboxPanel.shared.show(image: picture, title: title, localURL: localURL, items: items, startIndex: idx)
     }
     private func store(_ img: NSImage) { Self.cache.setObject(img, forKey: source as NSString, cost: max(1, Int(img.size.width * img.size.height * 4))); picture = img; loadDone = true }
     private func fetchAPI(_ api: String) async -> Data? {
@@ -704,7 +730,7 @@ private struct OutcomeImageCard: View {
         let existingLocal = resolved.localURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         Group {
             if let picture {
-                Button { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: existingLocal) } label: {
+                Button { openLightbox(picture: picture, title: title, localURL: existingLocal) } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         Image(nsImage: picture).resizable().scaledToFit().frame(maxWidth: compact ? .infinity : 520, minHeight: compact ? 110 : nil, maxHeight: compact ? 165 : 340)
                             .background(compact ? Ink.bg : Color.clear, in: RoundedRectangle(cornerRadius: 8)).clipShape(RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.line.opacity(0.8)))
@@ -713,7 +739,7 @@ private struct OutcomeImageCard: View {
                         }
                     }.padding(8).background(Ink.card, in: RoundedRectangle(cornerRadius: 12)).overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Ink.line)).contentShape(RoundedRectangle(cornerRadius: 12))
                 }.buttonStyle(HandPlain()).handCursor().help("Click to view full size").contextMenu {
-                    Button("View Full Size") { ImageLightboxPanel.shared.show(image: picture, title: title, localURL: existingLocal) }
+                    Button("View Full Size") { openLightbox(picture: picture, title: title, localURL: existingLocal) }
                     Button("Open in Preview") {
                         if let loc = existingLocal { NSWorkspace.shared.open(loc) }
                         else if let api = resolved.apiPath ?? resolved.localURL.map({ OutcomeImageSource.filePreviewAPIPath(for: $0.path) }),
@@ -752,11 +778,13 @@ struct RichOutcomeView: View {
     let markdown: String
     var baseDir: String? = nil
     var projectSlug: String? = nil
+    var sharedGallery: [OutcomeImageItem]? = nil
     let onQuote: (String) -> Void
     let onOpenLink: (String) -> Void
     private let galleryCols = [GridItem(.adaptive(minimum: 200, maximum: 280), spacing: 10, alignment: .top)]
     var body: some View {
         let blocks = RichOutcomeParser.parse(markdown)
+        let allImages = sharedGallery ?? RichOutcomeParser.collectImages(from: blocks)
         VStack(alignment: .leading, spacing: 14) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
@@ -766,17 +794,17 @@ struct RichOutcomeView: View {
                 case let .diff(patch):
                     DiffOutcomeView(diff: patch)
                 case let .image(caption, path):
-                    OutcomeImageCard(caption: caption, source: path, compact: false, onOpenLink: onOpenLink)
+                    OutcomeImageCard(caption: caption, source: path, compact: false, gallery: allImages, onOpenLink: onOpenLink)
                 case let .imageGallery(items):
                     if items.count == 1, let only = items.first {
-                        OutcomeImageCard(caption: only.caption, source: only.source, compact: false, onOpenLink: onOpenLink)
+                        OutcomeImageCard(caption: only.caption, source: only.source, compact: false, gallery: allImages, onOpenLink: onOpenLink)
                     } else {
                         LazyVGrid(columns: galleryCols, alignment: .leading, spacing: 10) {
-                            ForEach(items) { item in OutcomeImageCard(caption: item.caption, source: item.source, compact: true, onOpenLink: onOpenLink) }
+                            ForEach(items) { item in OutcomeImageCard(caption: item.caption, source: item.source, compact: true, gallery: allImages, onOpenLink: onOpenLink) }
                         }
                     }
                 case let .collapsible(summary, body):
-                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, onQuote: onQuote, onOpenLink: onOpenLink)
+                    CollapsibleOutcomeSection(summary: summary, bodyMarkdown: body, baseDir: baseDir, projectSlug: projectSlug, gallery: allImages, onQuote: onQuote, onOpenLink: onOpenLink)
                 }
             }
         }
@@ -1059,7 +1087,9 @@ struct TaskOutcomeWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(item.title).font(Ink.titleFont).foregroundStyle(Ink.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     let depIds = !(detail?.dependsOn ?? []).isEmpty ? (detail?.dependsOn ?? []) : item.dependsOn
-                    let unmetDeps = depIds.compactMap { did in sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }.filter { $0.status != "done" }
+                    let depTitles = !(detail?.dependsOnTitles ?? []).isEmpty ? (detail?.dependsOnTitles ?? []) : item.dependsOnTitles
+                    let lookupDep: (Int) -> TaskItem? = { did in sessionTasks.first(where: { $0.id == did }) ?? s.allTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }) }
+                    let unmetDeps = depIds.compactMap(lookupDep).filter { $0.status != "done" }
                     let upNextText = Self.upNextSummary(for: item, unmetDeps: unmetDeps)
                     if upNextText != nil || !depIds.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -1069,14 +1099,16 @@ struct TaskOutcomeWorkspaceView: View {
                             if !depIds.isEmpty {
                                 HStack(spacing: 6) {
                                     if upNextText == nil { Image(systemName: "link").font(.system(size: 11)).foregroundStyle(Ink.faint); Text("Depends on:").font(Ink.metaFont(.medium)).foregroundStyle(Ink.faint) }
-                                    ForEach(depIds, id: \.self) { did in
-                                        let depTask = sessionTasks.first(where: { $0.id == did }) ?? s.tasks.first(where: { $0.id == did }), depDone = depTask?.status == "done"
+                                    ForEach(Array(depIds.enumerated()), id: \.element) { idx, did in
+                                        let depTask = lookupDep(did), depDone = depTask?.status == "done", depDropped = depTask?.status == "dropped"
+                                        let fallbackTitle = idx < depTitles.count ? depTitles[idx].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                                        let depLabel = (depTask?.title.isEmpty == false ? depTask!.title : (!fallbackTitle.isEmpty ? fallbackTitle : "Prerequisite task"))
                                         Button {
                                             if let onSelectTask, sessionTasks.contains(where: { $0.id == did }) { onSelectTask(did) } else { s.open(task: did) }
                                         } label: {
                                             HStack(spacing: 4) {
-                                                Image(systemName: depDone ? "checkmark.circle.fill" : "link").font(.system(size: 10)).foregroundStyle(depDone ? Ink.good : Ink.muted)
-                                                Text(depTask?.title ?? "Prerequisite task").font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
+                                                Image(systemName: depDone ? "checkmark.circle.fill" : (depDropped ? "xmark.circle" : "link")).font(.system(size: 10)).foregroundStyle(depDone ? Ink.good : (depDropped ? Ink.alert : Ink.muted))
+                                                Text(depLabel).font(Ink.metaFont(.medium)).foregroundStyle(Ink.text).lineLimit(1)
                                             }.padding(.horizontal, 8).padding(.vertical, 3).background(Ink.card, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line))
                                         }.buttonStyle(HandPlain()).handCursor()
                                     }

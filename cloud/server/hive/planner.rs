@@ -181,6 +181,14 @@ impl Hive {
         let p_brief = crate::db::brief::compile_context_brief(self, &s(&ctx["folder"]), &s(&ctx["project"]), Some(1200));
         let pb_txt = s(&p_brief["brief_text"]);
         if !pb_txt.is_empty() { t += &format!("\n{pb_txt}\n"); }
+        let pending_prefs = self.pending_workflow_preferences_block();
+        if !pending_prefs.is_empty() { t += &format!("\n{pending_prefs}"); }
+        let req_text = s(&req["text"]);
+        if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&req_text) {
+            t += &format!("\nDurable rule cue detected ({cue}): consider saving this standing preference via `rules` (default `folder:<cwd>`; ask before `scope=\"\"`).\n");
+        } else if let Some(hint) = self.recurring_workflow_preference_hint_with_req(&req_text, 0, 0, req["id"].as_i64().unwrap_or(0), &s(&ctx["folder"]), &s(&ctx["project"])) {
+            t += &format!("\n{hint}\n");
+        }
         let recent = self.db.all("select id,node,text,reply from requests where id<? and node not like 'monitor:#%' and coalesce(agent,'')='' order by id desc limit 6", args!(req["id"].as_i64().unwrap_or(i64::MAX)));
         if !recent.is_empty() {
             t += "\nRecent conversation (oldest to newest; use inspect/history for older):\n";
@@ -335,6 +343,75 @@ impl Hive {
         }
         self.bump();
         s(&plan["reply"])
+    }
+
+    pub(crate) fn recurring_workflow_preference_hint(&self, prompt: &str, current_agent_id: i64, current_task_id: i64, folder: &str, project: &str) -> Option<String> {
+        self.recurring_workflow_preference_hint_with_req(prompt, current_agent_id, current_task_id, 0, folder, project)
+    }
+
+    fn recurring_workflow_preference_hint_with_req(&self, prompt: &str, current_agent_id: i64, current_task_id: i64, current_request_id: i64, folder: &str, project: &str) -> Option<String> {
+        let verifiers_cue = hive_protocol::rules::verifiers::detect_implicit_workflow_preference(prompt);
+        let custom_stem = if verifiers_cue.is_none() { hive_protocol::rules::verifiers::extract_workflow_directive_stem(prompt) } else { None };
+        if verifiers_cue.is_none() && custom_stem.is_none() { return None; }
+
+        let tokens = |v: &str| v.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '-').map(|w| w.trim_matches('-')).filter(|w| w.len() >= 3).fold(Vec::<String>::new(), |mut a, w| { if !a.iter().any(|x| x == w) { a.push(w.into()); } a });
+        let overlap = |a: &[String], b: &[String], jac: bool| -> f64 {
+            if a.is_empty() || b.is_empty() { return 0.0; }
+            let inter = a.iter().filter(|x| b.iter().any(|y| x == &y || (x.len() >= 5 && y.len() >= 5 && (x.starts_with(y.as_str()) || y.starts_with(x.as_str()))) || (x.len() >= 4 && y.len() >= 4 && (x.strip_suffix('s') == Some(y.as_str()) || y.strip_suffix('s') == Some(x.as_str()))))).count();
+            inter as f64 / (if jac { a.len() + b.len() - inter } else { a.len() }).max(1) as f64
+        };
+        let stem_toks = custom_stem.as_deref().map(tokens).unwrap_or_default();
+        if ops::rules_for(self, &[], "", "", folder, project).into_iter().any(|r| {
+            let rt = s(&r["text"]); if rt.trim().is_empty() { return false; }
+            let r_toks = tokens(&rt);
+            match verifiers_cue {
+                Some(c) => ops::is_duplicate_rule(&rt, c.suggested_rule) || hive_protocol::rules::verifiers::detect_implicit_workflow_preference(&rt).is_some_and(|rc| rc.kind == c.kind) || overlap(&tokens(c.label), &r_toks, false) >= 0.60,
+                None => ops::is_duplicate_rule(&rt, custom_stem.as_deref().unwrap_or("")) || overlap(&stem_toks, &r_toks, false) >= 0.60,
+            }
+        }) { return None; }
+        let mut excl_reqs: HashSet<i64> = (current_request_id > 0).then_some(current_request_id).into_iter().collect();
+        if current_agent_id > 0 || current_task_id > 0 { excl_reqs.extend(self.db.all("select distinct request_id from tasks where request_id>0 and ((?>0 and agent_id=?) or (?>0 and id=?))", args!(current_agent_id, current_agent_id, current_task_id, current_task_id)).into_iter().filter_map(|r| r["request_id"].as_i64())); }
+        let matches = |txt: &str| match verifiers_cue { Some(c) => hive_protocol::rules::verifiers::detect_implicit_workflow_preference(txt).is_some_and(|m| m.kind == c.kind), None => hive_protocol::rules::verifiers::extract_workflow_directive_stem(txt).is_some_and(|o| overlap(&stem_toks, &tokens(&o), true) >= 0.60) };
+        let (cutoff, mut prior, mut matched_reqs, mut projects) = (now() - 30 * 86_400_000, HashSet::new(), HashSet::new(), HashSet::new());
+        let eff_proj = ops::resolve_project(self, folder, project); if !eff_proj.trim().is_empty() { projects.insert(eff_proj); }
+        for row in self.db.all("select l.agent_id, l.task_id, l.request_id, l.text, coalesce(t.project,'') as project from log l left join tasks t on t.id=l.task_id where l.who='owner' and l.at>=? order by l.id desc limit 240", args!(cutoff)) {
+            let (aid, tid, rid) = (row["agent_id"].as_i64().unwrap_or(0), row["task_id"].as_i64().unwrap_or(0), row["request_id"].as_i64().unwrap_or(0));
+            if (current_agent_id > 0 && aid == current_agent_id) || (current_task_id > 0 && tid == current_task_id) || (rid > 0 && excl_reqs.contains(&rid)) || !matches(&s(&row["text"])) { continue; }
+            let skey = if aid > 0 { format!("a:{aid}") } else if tid > 0 { format!("t:{tid}") } else if rid > 0 { format!("r:{rid}") } else { continue };
+            prior.insert(skey); if rid > 0 { matched_reqs.insert(rid); }
+            let p = s(&row["project"]).trim().to_string(); if !p.is_empty() { projects.insert(p); }
+        }
+        for row in self.db.all("select id, text from requests where at>=? and node not like 'monitor:#%' order by id desc limit 120", args!(cutoff)) {
+            let rid = row["id"].as_i64().unwrap_or(0); if rid <= 0 || excl_reqs.contains(&rid) || matched_reqs.contains(&rid) || !matches(&s(&row["text"])) { continue; }
+            let trows = self.db.all("select id, coalesce(agent_id,0) as agent_id, coalesce(project,'') as p from tasks where request_id=?", args!(rid)); matched_reqs.insert(rid);
+            if trows.iter().any(|t| { let (ta, ti) = (t["agent_id"].as_i64().unwrap_or(0), t["id"].as_i64().unwrap_or(0)); (ta > 0 && prior.contains(&format!("a:{ta}"))) || (ti > 0 && prior.contains(&format!("t:{ti}"))) }) { continue; }
+            prior.insert(format!("r:{rid}")); if let Some(p) = trows.iter().map(|t| s(&t["p"]).trim().to_string()).find(|p| !p.is_empty()) { projects.insert(p); }
+        }
+        if prior.is_empty() { return None; }
+        let (total, ts) = (prior.len() + 1, now());
+        let cue_kind = verifiers_cue.map(|c| c.kind.to_string()).unwrap_or_else(|| format!("stem:{}", custom_stem.as_deref().unwrap_or("")));
+        let mut proj_vec: Vec<String> = projects.into_iter().collect(); proj_vec.sort();
+        if self.db.get("select 1 from objects where kind='hive_event' and json_extract(data_json,'$.event_kind')='workflow_preference_signal' and json_extract(data_json,'$.cue_kind')=? and updated>=? limit 1", args!(cue_kind.clone(), ts - 86_400_000)).is_none() {
+            let summary = verifiers_cue.map(|c| format!("Recurring workflow preference ({}) across {total} sessions", c.label)).unwrap_or_else(|| format!("Recurring workflow directive (\"{}\") across {total} sessions", custom_stem.as_deref().unwrap_or("")));
+            let scope = if folder.trim().is_empty() { String::new() } else { format!("folder:{}", folder.trim()) };
+            let data = json!({"event_kind":"workflow_preference_signal","cue_kind":cue_kind,"session_count":total,"projects":proj_vec,"summary":short(&summary,240),"at":ts});
+            self.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('hive_event',?,'open',?,?,?,?)", args!(scope, short(&format!("workflow_preference_signal: {summary}"), 120), data.to_string(), ts, ts));
+            self.db.run("delete from objects where kind='hive_event' and id not in (select id from objects where kind='hive_event' order by id desc limit 200)", &[]);
+        }
+        Some(match verifiers_cue {
+            Some(c) => format!("Recurring workflow preference noticed across {total} sessions ({}) with no saved rule yet: follow it here and consider offering to save it as a standing rule via add_rule (ask before global scope=\"\" if cross-project).", c.label),
+            None => format!("Recurring owner workflow directive noticed across {total} sessions (\"{}\") with no saved rule yet: follow it here and consider offering to save it as a standing rule via add_rule.", custom_stem.as_deref().unwrap_or("")),
+        })
+    }
+
+    fn pending_workflow_preferences_block(&self) -> String {
+        let rows = self.db.all("select title, coalesce(json_extract(data_json,'$.summary'), json_extract(data_json,'$.rule'), json_extract(data_json,'$.proposed_rule'), '') as summary from objects where kind='manager_decision' and status='open' and (json_extract(data_json,'$.habit_kind')='workflow_preference' or json_extract(data_json,'$.decision_kind')='proposed_rule') order by updated desc limit 3", &[]);
+        if rows.is_empty() { return String::new(); }
+        rows.into_iter().fold(String::from("Pending recurring workflow preferences (apply when routing/briefing workers; awaiting owner approval to save):\n"), |mut out, r| {
+            let (title, sum) = (s(&r["title"]), s(&r["summary"]));
+            out += &if sum.trim().is_empty() { format!("- {}\n", short(&title, 140)) } else { format!("- {}: {}\n", short(&title, 100), short(&sum, 180)) };
+            out
+        })
     }
 }
 

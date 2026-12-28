@@ -118,6 +118,7 @@ extension IdeStore {
                     hasOutcomeHtml: ((r["has_outcome_html"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_html"] as? Bool) == true,
                     hasOutcomeDiff: ((r["has_outcome_diff"] as? NSNumber)?.intValue ?? 0) != 0 || (r["has_outcome_diff"] as? Bool) == true,
                     dependsOn: depIds,
+                    dependsOnTitles: (r["depends_on_titles"] as? [String]) ?? [],
                     followsUpId: (r["follows_up_id"] as? NSNumber)?.intValue ?? 0,
                     threadRootId: (r["thread_root_id"] as? NSNumber)?.intValue ?? 0,
                     estimatedMins: (r["estimated_mins"] as? NSNumber)?.intValue ?? 0,

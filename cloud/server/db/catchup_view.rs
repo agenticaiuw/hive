@@ -432,6 +432,7 @@ pub fn start_tasks_batch(hive: &Hive, a: &Value) -> Result<Value, String> {
     if !blocked_by_deps.is_empty() { out["skipped_blocked"] = json!(blocked_by_deps); }
     if !deferred_to_open.is_empty() {
         out["deferred_to_open"] = json!(deferred_to_open);
+        out["queued_overflow"] = json!(deferred_to_open);
         if let Some((cap, subs)) = max_cap_hint {
             out["warning"] = json!(format!("Active concurrency cap reached ({cap} active slot(s): 1 lead + {subs} running subagent(s)). Only mark tasks In progress when actively worked on right now; link sequential follow-up tasks via depends_on=[<current_task_id>] so they stay in waiting_on."));
         }

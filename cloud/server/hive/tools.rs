@@ -98,7 +98,6 @@ impl Hive {
                 let name = s(&t["name"]);
                 if HIDDEN.contains(&name.as_str()) { continue; }
                 if n["kind"] == "browser" { t["inputSchema"]["properties"]["browser"] = json!({"type":"string","description":"Browser device ID from browser_devices."}); }
-                tools::augment_takeover_schema(&mut t);
                 if seen.insert(name) { out.push(t); }
             }
         }
@@ -128,14 +127,12 @@ impl Hive {
         let had_dev_lock = self.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == aid && !k.starts_with("file "));
         let (ok, text, images) = self.run_tool_opts(name, args, aid, tid, false);
         let hand_back = args["action"].as_str() == Some("hand_back") || matches!(name, "mac_hand_back" | "windows_hand_back");
-        if hand_back { ops::expire_takeover_approvals(self, aid); self.clear_takeover_fast_mode(aid); }
+        if hand_back { ops::expire_takeover_approvals(self, aid); }
         if hand_back || (!had_dev_lock && !matches!(name, "mac_take_over" | "windows_take_over")) {
             self.locks.lock().unwrap().retain(|k, (h, _)| *h != aid || k.starts_with("file "));
             self.bump();
         }
-        if ok && matches!(name, "mac_take_over" | "windows_take_over") && !text.contains("[Fast takeover subturn completed:") {
-            let lease_ms = args["minutes"].as_i64().unwrap_or(5).clamp(1, 15) * 60_000;
-            self.activate_takeover_fast_mode(aid, lease_ms);
+        if ok && matches!(name, "mac_take_over" | "windows_take_over") {
             self.notify_agent_event(aid, tid, name, "Owner approved native mouse & keyboard control — live now (auto-closes after 45s idle); act immediately and call mac_input(action=\"hand_back\") as soon as you finish.");
         }
         if ok { Ok((text, images)) } else { Err(text) }
@@ -508,9 +505,13 @@ impl Hive {
     }
 
     pub(super) fn save_task_footprint(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String])) {
-        if tid <= 0 || (writes.is_empty() && reads.is_empty()) { return; }
+        self.save_task_footprint_with_auto((tid, agent, ts), (project, folder_norm), (writes, reads), &[]);
+    }
+
+    pub(super) fn save_task_footprint_with_auto(&self, (tid, agent, ts): (i64, i64, i64), (project, folder_norm): (&str, &str), (writes, reads): (&[String], &[String]), auto_deps: &[i64]) {
+        if tid <= 0 || (writes.is_empty() && reads.is_empty() && auto_deps.is_empty()) { return; }
         let scope = format!("task_footprint:{tid}");
-        let payload = json!({"task_id": tid, "agent_id": agent, "project": project, "folder": folder_norm, "writes": writes, "reads": reads}).to_string();
+        let payload = json!({"task_id": tid, "agent_id": agent, "project": project, "folder": folder_norm, "writes": writes, "reads": reads, "auto_deps": auto_deps}).to_string();
         self.db.run("delete from objects where kind='hive_config' and scope=?", args!(scope.clone()));
         self.db.run("insert into objects(kind, scope, status, title, data_json, created, updated) values('hive_config', ?, 'open', ?, ?, ?, ?)", args!(scope, format!("Footprint #{tid}"), payload, ts, ts));
     }
@@ -963,7 +964,7 @@ impl Hive {
                         }
                         (new_tid, init_status)
                     };
-                    self.save_task_footprint((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads));
+                    self.save_task_footprint_with_auto((tid, agent, ts), (&parent_proj, &folder_norm), (&writes, &reads), &auto_deps);
                     batch_ids.push(tid);
                     if !adopt_here {
                         if let Some(old_id) = spec["replaces"].as_i64().filter(|&n| n > 0 && n != tid) {
@@ -1198,9 +1199,6 @@ impl Hive {
             self.bump();
         }
         let mut r = res?;
-        if r["error"].is_null() && matches!(name, "mac_take_over" | "windows_take_over") {
-            self.handle_takeover_approved(agent, task, a, &mut r);
-        }
         if r["error"].is_null() && (name == "browser_read" || name == "browser_type" || (name == "mac_input" && s(&a["action"]).trim() == "read")) {
             let raw_out = if r.is_string() { s(&r) } else { s(&r["text"]) };
             self.cache_ui_elements(name, a, &raw_out);
@@ -1278,7 +1276,6 @@ impl Hive {
         if is_hand_back || r["handed_back"] == true {
             let lock = format!("{} input", s(&node["id"]));
             self.locks.lock().unwrap().retain(|l, v| !(*l == lock && v.0 == agent));
-            self.clear_takeover_fast_mode(agent);
             self.bump();
         }
         if let (Some(data), Some(fname)) = (r["data"].as_str(), r["name"].as_str()) {

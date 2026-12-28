@@ -942,20 +942,21 @@ test('#3723 Life Coach is completely removed from Web UI sources and obsolete HT
   }
 });
 
-test('#4019 Approval cards omit inline Edit, Expand preview, consequence subtitle, filename ref chips, and nested wrapper borders', () => {
+test('#4019/#4142 Approval cards stay minimal without Edit, Expand preview, consequence subtitle, filename chips, Approval label, Always allow, or app/domain subtitle', () => {
   const html = approvalsHtml([{
     id: 'apr-4019', task_id: 4019, tool: 'publish_approval', action: 'publish_action',
-    summary: 'Publish release note', target_app: 'Safari', target_url: 'https://example.com/release',
+    summary: 'Publish release note', target_app: 'Discord', target_url: 'https://discord.com/channels/1',
     preview_html: '<div style="border:1px solid #333;padding:12px"><audio controls src="/api/files/sample.wav"></audio><img src="/api/files/compare.png" alt="compare"></div>',
-  }], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => false, esc });
+  }], { openApprovalComments: new Set(), cleanApprovalSummary: s => s, canAlwaysAllow: () => true, esc });
   assert.ok(html.includes('Approve &amp; send') && html.includes('Comment') && html.includes('Decline'));
-  for (const banned of ['Edit</button>', 'Expand preview', 'Compact preview', '__hiveToggleApprovalPreview', 'Lets the agent send/publish this exact content.', 'sample.wav</button>', 'compare.png</button>', 'border:1px solid var(--line);border-radius:10px']) {
+  for (const banned of ['Edit</button>', 'Expand preview', 'Compact preview', '__hiveToggleApprovalPreview', 'Lets the agent send/publish this exact content.', 'sample.wav</button>', 'compare.png</button>', 'border:1px solid var(--line);border-radius:10px', '>Approval</small>', 'Always allow this action', 'Discord — discord.com', 'discord.com</div>']) {
     assert.ok(!html.includes(banned), `approval HTML must not contain ${banned}`);
   }
   assert.ok(html.includes('body&gt;div:only-child') && html.includes('border:0!important'));
+  assert.ok(html.includes('min-height:44px;max-height:320px'), 'HTML preview iframe must auto-fit without forced 160px empty gap');
 });
 
-test('#4051 parseAgentMessage and renderAgentMessageHtml distinguish agent-to-agent messages safely', () => {
+test('#4051/#4131 parseAgentMessage and renderAgentMessageHtml stay clean without View agent button, branch icon, or routine kind badges', () => {
   const resolveTask = id => (id === 4040 ? { id: 4040, session_title: 'Worker Session A', title: 'Fallback' } : null);
   const f = parseAgentMessage({ who: 'worker #4040', text: '[handoff:fact from worker #4040]: Live bug report\n\n1. Ghost status' }, { resolveTask });
   assert.deepEqual(f, { sourceTaskId: 4040, senderLabel: 'Worker Session A', kindLabel: 'Fact', body: 'Live bug report\n\n1. Ghost status' });
@@ -985,12 +986,72 @@ test('#4051 parseAgentMessage and renderAgentMessageHtml distinguish agent-to-ag
   assert.equal(folded.length, 3, 'agent-to-agent messages must never be collapsed/hidden by foldLogBlocks');
 
   const card = renderAgentMessageHtml(f, { time: '02:51', renderBody: b => renderRichOutcomeHtml(b, esc), esc });
-  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('onclick="openAgentView(4040)"') && card.includes('>Worker Session A</button>') && card.includes('class="v5-amsg-open"') && card.includes('>View agent ›</button>') && card.includes('title="View agent: Worker Session A"') && card.includes('>Fact</span>') && card.includes('<time class="v5-amsg-time">02:51</time>') && !card.includes('[handoff:fact') && !card.includes('·'));
+  assert.ok(card.includes('class="v5-amsg"') && card.includes('Message from agent') && card.includes('class="v5-amsg-nav"') && card.includes('onclick="openAgentView(4040)"') && card.includes('>Worker Session A</span>') && card.includes('<time class="v5-amsg-time">02:51</time>'));
+  for (const banned of ['View agent', 'v5-amsg-open', '<svg', 'v5-amsg-ic', '>Fact</span>', '[handoff:fact', '·']) {
+    assert.ok(!card.includes(banned), `agent message card must not contain ${banned}`);
+  }
+  const qCard = renderAgentMessageHtml(q, { esc });
+  assert.ok(qCard.includes('>Question</span>'), 'Question kind indicator should still appear when attention is needed');
   const customFnCard = renderAgentMessageHtml(f, { openFn: 'openChat', esc });
-  assert.ok(customFnCard.includes('onclick="openChat(4040)"') && customFnCard.includes('>View agent ›</button>'));
+  assert.ok(customFnCard.includes('onclick="openChat(4040)"') && !customFnCard.includes('View agent'));
   const depCard = renderAgentMessageHtml(dep, { time: '02:54', esc });
-  assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick=') && !depCard.includes('v5-amsg-open'));
+  assert.ok(depCard.includes('<span class="v5-amsg-sender">Hive dependency</span>') && !depCard.includes('onclick=') && !depCard.includes('v5-amsg-kind'));
   const xss = renderAgentMessageHtml({ sourceTaskId: 4040, senderLabel: '<img src=x onerror=alert(1)>', kindLabel: '<b>Fact</b>', body: '<script>alert(1)</script>' }, { openFn: 'x);alert(1)//', esc });
   assert.ok(!xss.includes('<img src=x') && !xss.includes('<b>Fact</b>') && !xss.includes('<script>alert(1)') && xss.includes('onclick="openAgentView(4040)"'));
+});
+
+test('#4159/#3001 createImageLightboxController navigates multi-image galleries and taskOutcomeWorkspaceHtml resolves depends_on_titles', async () => {
+  const { createImageLightboxController } = await import('./chat.js');
+  const { taskOutcomeWorkspaceHtml } = await import('./panels.js');
+  const mkEl = () => {
+    const ls = {};
+    return {
+      open: false, hidden: false, src: '', alt: '', textContent: '', style: {}, naturalWidth: 0, naturalHeight: 0, offsetWidth: 0, offsetHeight: 0, complete: false,
+      classList: { toggle() {}, remove() {} },
+      addEventListener(t, fn) { (ls[t] ||= []).push(fn); },
+      dispatch(t, e = {}) { for (const fn of ls[t] || []) fn({ preventDefault() {}, stopPropagation() {}, target: { closest: () => null }, ...e }); },
+      showModal() { this.open = true; },
+      close() { this.open = false; this.dispatch('close'); },
+    };
+  };
+  const oldDoc = globalThis.document;
+  const docLs = {};
+  globalThis.document = {
+    addEventListener(t, fn) { (docLs[t] ||= []).push(fn); },
+    dispatch(t, e = {}) { for (const fn of docLs[t] || []) fn({ preventDefault() {}, stopPropagation() {}, ...e }); },
+  };
+  try {
+    const dlg = mkEl(), stage = mkEl(), img = mkEl(), prevBtn = mkEl(), nextBtn = mkEl(), countEl = mkEl();
+    const lb = createImageLightboxController({ dlg, stage, img, prevBtn, nextBtn, countEl });
+    lb.open('/a.png', 'First', [{ src: '/a.png', title: 'First' }, { src: '/b.png', title: 'Second' }, { src: '/c.png', title: 'Third' }], 0);
+    assert.equal(dlg.open, true);
+    assert.equal(prevBtn.hidden, false);
+    assert.equal(nextBtn.hidden, false);
+    assert.equal(countEl.textContent, '1 / 3');
+    globalThis.document.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(img.src, '/b.png');
+    assert.equal(countEl.textContent, '2 / 3');
+    globalThis.document.dispatch('keydown', { key: 'ArrowLeft' });
+    globalThis.document.dispatch('keydown', { key: 'ArrowLeft' });
+    assert.equal(img.src, '/c.png');
+    assert.equal(countEl.textContent, '3 / 3');
+    prevBtn.dispatch('click');
+    assert.equal(img.src, '/b.png');
+    assert.equal(countEl.textContent, '2 / 3');
+    // Single image hides arrows & counter
+    lb.open('/only.png', 'Only', [{ src: '/only.png', title: 'Only' }], 0);
+    assert.equal(prevBtn.hidden, true);
+    assert.equal(nextBtn.hidden, true);
+    assert.equal(countEl.hidden, true);
+  } finally {
+    globalThis.document = oldDoc;
+  }
+
+  const wsHtml = taskOutcomeWorkspaceHtml({
+    inspected: { id: 3001, title: 'Deploy API', status: 'needs', depends_on_ids: [2999], depends_on_titles: ['Set up staging database'], updated: 100 },
+    det: null, pTasks: [{ id: 2999, status: 'dropped', title: '' }], now: 200, ago: () => 'now', esc,
+  });
+  assert.ok(wsHtml.includes('Set up staging database'), 'dropped-prerequisite chip must show real prerequisite title from depends_on_titles');
+  assert.ok(wsHtml.includes('var(--alert)') && wsHtml.includes('>×<'), 'dropped prerequisite must show alert × indicator');
 });
 

@@ -1419,7 +1419,7 @@ export function createCalmRailV5Controller(deps) {
   }
   if (typeof document !== 'undefined') document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ',') { e.preventDefault(); ui.settingsOpen = !ui.settingsOpen; if (ui.settingsOpen) deps.ensureSettingsData?.(); render(true); }
-    else if (ui.overlayTaskId > 0 && unreadShortcutDelta(e)) { e.preventDefault(); stepUnread(unreadShortcutDelta(e)); }
+    else if (ui.overlayTaskId > 0 && !document.getElementById('img-lightbox')?.open && unreadShortcutDelta(e)) { e.preventDefault(); stepUnread(unreadShortcutDelta(e)); }
     else if (!ui.settingsOpen && isFocusComposerShortcut(e)) { if (focusComposer()) { e.preventDefault(); e.stopPropagation?.(); } }
     else if (!ui.settingsOpen && !ui.overlayTaskId && isToggleRightPanelShortcut(e)) { e.preventDefault(); e.stopPropagation?.(); rightPanel.setOpen(!rightPanel.isOpen()); }
     else if (!ui.settingsOpen && !ui.overlayTaskId && isReviewUnreadShortcut(e)) { if (reviewUnread()) { e.preventDefault(); e.stopPropagation?.(); } }

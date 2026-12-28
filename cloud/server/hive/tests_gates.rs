@@ -856,7 +856,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     }), aid, root).unwrap())).unwrap();
     assert!(add_r["rules"].as_array().is_some_and(|a| !a.is_empty() && s(&a[0]).starts_with('R')), "expected saved R<id>: {add_r}");
 
-    // #4046: tools_for augments mac_take_over with optional `goal`; mac_take_over activates fast mode & hand_back clears it; goal on slow flagship runs fast takeover subturn.
+    // #4139: mac_take_over has no hardcoded fast-model override or injected `goal` fast-subturn; deliberate model/effort stays intact & handoff(action='reconfigure') works generally.
     let mac_tools = json!([
         {"name": "mac_take_over", "description": "Ask for native mouse/keyboard.", "inputSchema": {"type": "object", "properties": {"why": {"type": "string"}, "minutes": {"type": "integer"}}, "required": ["why", "minutes"]}},
         {"name": "mac_input", "description": "Drive mac UI.", "inputSchema": {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}}
@@ -864,7 +864,7 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
     hive.db.run("insert into nodes(id,kind,name,tools,seen) values('mac-1','mac','Mac',?,?)", args!(mac_tools, now()));
     let tlist = hive.tools_for(&["vm".into(), "mac".into()]);
     let tk_schema = tlist.iter().find(|t| t["name"] == "mac_take_over").expect("mac_take_over schema");
-    assert!(tk_schema["inputSchema"]["properties"].get("goal").is_some());
+    assert!(tk_schema["inputSchema"]["properties"].get("goal").is_none());
     let answer_next_call = |h: Arc<Hive>, resp: Value| std::thread::spawn(move || {
         for _ in 0..200 {
             if let Some(c) = h.db.get("select id from calls where status='queued' order by id desc limit 1", &[]) {
@@ -875,30 +875,19 @@ fn server_guards_commit_reminder_rollover_image_prompt_rule_cue_and_takeover_fas
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
-    assert!(!hive.is_takeover_fast_active(aid));
-    let j1 = answer_next_call(hive.clone(), json!({"text": "Approved for 4m.", "lease_minutes": 4, "fast_mode_recommended": true}));
+    let j1 = answer_next_call(hive.clone(), json!({"text": "Approved for 4m.", "lease_minutes": 4}));
     let r_tk = hive.tool_inner("mac_take_over", &json!({"why": "Click Allow", "minutes": 4}), aid, root).unwrap();
     j1.join().unwrap();
-    assert!(s(&r_tk["text"]).contains("Approved") && hive.is_takeover_fast_active(aid));
+    assert!(s(&r_tk["text"]).contains("Approved") && !s(&r_tk["text"]).contains("Fast takeover subturn"));
+    let row_after_tk = hive.db.get("select model, effort from tasks where id=?", args!(root)).unwrap();
+    assert_eq!((s(&row_after_tk["model"]).as_str(), s(&row_after_tk["effort"]).as_str()), ("gemini-4-neon", "xhigh"));
     let j2 = answer_next_call(hive.clone(), json!({"text": "Handed Mac back.", "handed_back": true}));
     hive.tool_inner("mac_input", &json!({"action": "hand_back"}), aid, root).unwrap();
     j2.join().unwrap();
-    assert!(!hive.is_takeover_fast_active(aid));
-    // Passing optional `goal` on slow flagship model (`gemini-4-neon`, `xhigh`) invokes run_fast_takeover_subturn right after approval.
-    let j3 = answer_next_call(hive.clone(), json!({"text": "Approved for 3m.", "lease_minutes": 3, "fast_mode_recommended": true}));
-    let r_goal = hive.tool_inner("mac_take_over", &json!({"why": "Approve dialog", "minutes": 3, "goal": "Click Allow button in dialog"}), aid, root).unwrap();
-    j3.join().unwrap();
-    assert!(s(&r_goal["text"]).contains("Fast takeover subturn completed") && s(&r_goal["fast_subturn_summary"]).contains("gemini-helium") && !hive.is_takeover_fast_active(aid));
-    // External harness call_device_tool path also activates fast mode on mac_take_over and clears on hand_back.
-    let ext_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'claude','external','claude:tk-ext','idle',?,?)", args!(ts, ts));
-    let j4 = answer_next_call(hive.clone(), json!({"text": "Approved for 5m.", "lease_minutes": 5}));
-    hive.call_device_tool("mac_take_over", &json!({"why": "Click prompt", "minutes": 5}), "tk-ext").unwrap();
-    j4.join().unwrap();
-    assert!(hive.is_takeover_fast_active(ext_aid));
-    let j5 = answer_next_call(hive.clone(), json!({"text": "Handed Mac back.", "handed_back": true}));
-    hive.call_device_tool("mac_input", &json!({"action": "hand_back"}), "tk-ext").unwrap();
-    j5.join().unwrap();
-    assert!(!hive.is_takeover_fast_active(ext_aid));
+    let sub_req = hive.db.run("insert into requests(text, node, context, status, at) values('Child','vm',?,'direct',?)", args!(json!({"parent_task_id": root}).to_string(), ts));
+    let sub_tid = hive.add_task(sub_req, &json!({"title":"Child worker","quote":"Child","nodes":["vm"],"provider":"antigravity","model":"gemini-4-neon","effort":"high","mode":"direct"}));
+    let reconf: Value = serde_json::from_str(&s(&hive.tool_inner("handoff", &json!({"action":"reconfigure","task":sub_tid,"model":"gemini-helium","effort":"low"}), aid, root).unwrap())).unwrap();
+    assert_eq!((reconf["ok"].as_bool(), s(&hive.db.get("select effort from tasks where id=?", args!(sub_tid)).unwrap()["effort"]).as_str()), (Some(true), "low"));
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -947,4 +936,117 @@ fn demote_stale_working_keeps_only_live_logging_and_subagent_backed_tasks_in_pro
         (st_of(e_live).as_str(), st_of(e_head_zero).as_str(), st_of(e_stale1).as_str(), st_of(e_stale2).as_str()),
         ("working", "open", "open", "open"),
     );
+}
+
+#[test]
+fn recurring_implicit_workflow_preference_detection_across_sessions_and_rule_suppression() {
+    let state = std::env::temp_dir().join(format!("hive-implicit-pref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, String::new(), String::new());
+    let ts = now();
+    let mk = |prompt: &str, proj: &str, at: i64| {
+        let rid = hive.db.run("insert into requests(text, node, context, status, at) values(?,'mac',?,'done',?)", args!(prompt, json!({"folder": format!("/workspace/{proj}"), "project": proj}).to_string(), at));
+        let tid = hive.add_task(rid, &json!({"title": proj, "quote": prompt, "nodes": ["vm"], "project": proj, "mode": "direct"}));
+        let aid = hive.db.run("insert into agents(task_id, kind, role, name, status, at, updated) values(?,'codex','worker',?,'working',?,?)", args!(tid, proj, ts, ts));
+        hive.db.run("update tasks set agent_id=? where id=?", args!(aid, tid));
+        (rid, tid, aid, hive.db.get("select * from requests where id=?", args!(rid)).unwrap(), hive.db.get("select * from tasks where id=?", args!(tid)).unwrap())
+    };
+    let (p1, p2) = ("show me some images first before building the landing page", "let me see a preview frame before rendering the intro clip");
+    let (r1, t1, a1, r1_row, t1_row) = mk(p1, "site-alpha", ts - 10_000);
+    assert!(!hive.instructions(&t1_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t1_row, "", &format!("Message from owner: {p1}")).contains("Recurring workflow preference noticed") && !hive.planner_input(&r1_row).contains("Recurring workflow preference noticed"));
+    assert_eq!(hive.db.get("select count(*) as n from objects where kind='hive_event' and json_extract(data_json,'$.event_kind')='workflow_preference_signal'", &[]).unwrap()["n"].as_i64(), Some(0));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'owner','give me mockups before coding the hero')", args!(ts - 5_000, a1, t1, r1));
+    assert!(!hive.instructions(&t1_row).contains("Recurring workflow preference noticed"));
+    let (_, _, _, r2_row, t2_row) = mk(p2, "video-beta", ts);
+    let fup2 = hive.with_followup_rules(&t2_row, "", &format!("Message from owner: {p2}"));
+    assert!(hive.instructions(&t2_row).contains("Recurring workflow preference noticed across 2 sessions (visual preview before building)") && fup2.contains("[Recurring workflow preference noticed across 2 sessions (visual preview before building)") && is_owner_followup_turn(&fup2) && extract_substantive_owner_prompt(&fup2, true) == Some(p2.to_string()) && hive.planner_input(&r2_row).contains("Recurring workflow preference noticed across 2 sessions (visual preview before building)"));
+    let evs = hive.db.all("select data_json from objects where kind='hive_event' and json_extract(data_json,'$.event_kind')='workflow_preference_signal' and json_extract(data_json,'$.cue_kind')='visual_preview_before_build'", &[]);
+    let ev: Value = serde_json::from_str(&s(&evs[0]["data_json"])).unwrap();
+    let projs: Vec<String> = ev["projects"].as_array().unwrap().iter().map(s).collect();
+    assert!(evs.len() == 1 && ev["session_count"].as_i64() == Some(2) && projs.contains(&"site-alpha".to_string()) && projs.contains(&"video-beta".to_string()));
+    hive.db.run("insert into objects(kind,scope,status,title,data_json,created,updated) values('manager_decision','','open','Visual previews first',?,?,?)", args!(json!({"habit_kind":"workflow_preference","summary":"Share visual samples before full builds."}).to_string(), ts, ts));
+    assert!(hive.planner_input(&r2_row).contains("Pending recurring workflow preferences"));
+    ops::add_rule(&hive, "Show visual previews before building or rendering", "owner preference", "").unwrap();
+    assert!(!hive.instructions(&t2_row).contains("Recurring workflow preference noticed") && !hive.with_followup_rules(&t2_row, "", &format!("Message from owner: {p2}")).contains("Recurring workflow preference noticed") && !hive.planner_input(&r2_row).contains("Recurring workflow preference noticed"));
+    let (_, _, _, _, tc1_row) = mk("prefer parquet over csv for exports", "data-one", ts - 20_000);
+    assert!(!hive.instructions(&tc1_row).contains("Recurring owner workflow directive noticed"));
+    let (_, _, _, rc2_row, tc2_row) = mk("use parquet instead of csv for exports", "data-two", ts);
+    assert!(hive.instructions(&tc2_row).contains("Recurring owner workflow directive noticed across 2 sessions (\"parquet csv exports\")") && hive.planner_input(&rc2_row).contains("Recurring owner workflow directive noticed across 2 sessions (\"parquet csv exports\")"));
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+#[test]
+fn dropped_internal_prereqs_auto_reconcile_live_agent_working_cap_and_concise_done_hygiene() {
+    let state = std::env::temp_dir().join(format!("hive-core-fixes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state); std::fs::create_dir_all(state.join("files")).unwrap();
+    let hive = Hive::new(Db::open(":memory:"), state.clone(), None, Engine::Codex { cmd: String::new(), env: vec![] }, "tok".into(), "http://127.0.0.1:8790".into());
+    let (ts, st_of) = (now(), |id: i64| s(&hive.db.get("select status from tasks where id=?", args!(id)).unwrap()["status"]));
+
+    // 1. #4153 & #3001: Dropped internal subagent & auto write-lock deps auto-clear + notify parent (never needs_kind='owner'); genuine user-facing dropped dep exposes real dropped_prereq_titles.
+    let lead_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Lead','working',?,?)", args!(ts, ts));
+    let lead_req = hive.db.run("insert into requests(text,node,context,status,at) values('Lead work','vm','{\"project\":\"demo\",\"folder\":\"/tmp/demo-4153\"}','direct',?)", args!(ts));
+    let lead_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(?,'demo','Lead Root','Lead work','[\"vm\"]','normal','working',?,'direct',?,?)", args!(lead_req, lead_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(lead_root, lead_aid));
+    let sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('Sub work','vm',?,'direct',?)", args!(json!({"parent_task_id": lead_root, "project": "demo"}).to_string(), ts));
+    let sub_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,at,updated) values(?,'demo','Implicit Pref Subagent','q','[\"vm\"]','normal','dropped','direct',?,?)", args!(sub_req, ts, ts));
+    let downstream_sub = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,depends_on,depends_on_json,at,updated) values(?,'demo','Merge preference miner','q','[\"vm\"]','normal','waiting_on',?,'checklist',?,?,?,?)", args!(lead_req, lead_aid, sub_dep, json!([sub_dep]).to_string(), ts, ts));
+    // Auto write-lock dep from another agent that got dropped:
+    let other_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','Other','working',?,?)", args!(ts, ts));
+    let wl_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Concurrent writer','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(other_aid, ts, ts));
+    hive.save_task_footprint((wl_dep, other_aid, ts), ("demo", "/tmp/demo-4153"), (&["src/shared.rs".into()], &[]));
+    let added_wl: Value = serde_json::from_str(&s(&hive.tool_inner("add_tasks", &json!({"tasks":[{"title":"Update shared module","quote":"Lead work","estimated_mins":4,"writes":["src/shared.rs"]}]}), lead_aid, lead_root).unwrap())).unwrap();
+    let wl_child = added_wl["tasks"][0]["id"].as_i64().unwrap();
+    assert_eq!((st_of(wl_child).as_str(), &added_wl["tasks"][0]["auto_depends_on"]), ("waiting_on", &json!([wl_dep])));
+    hive.db.run("update tasks set status='dropped' where id=?", args!(wl_dep));
+    // Genuine user-facing dropped dep:
+    let user_dep = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,assignee,at,updated) values(0,'demo','Provision prod bucket','q','[\"vm\"]','normal','dropped','owner',?,?)", args!(ts, ts));
+    let user_wait = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,depends_on,at,updated) values(0,'demo','Upload release assets','q','[\"vm\"]','normal','waiting_on',?,?,?)", args!(user_dep, ts, ts));
+    hive.tick();
+    assert_eq!((st_of(downstream_sub).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(downstream_sub)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
+    assert_eq!((st_of(wl_child).as_str(), hive.db.get("select depends_on from tasks where id=?", args!(wl_child)).unwrap()["depends_on"].as_i64()), ("open", Some(0)));
+    assert_eq!(st_of(user_wait), "needs");
+    let mut uw_row = hive.db.get("select id, depends_on, coalesce(depends_on_json,'') as depends_on_json from tasks where id=?", args!(user_wait)).unwrap();
+    ops::enrich_task_deps(&hive, &mut uw_row);
+    assert_eq!((&uw_row["depends_on_titles"], &uw_row["dropped_prereq_titles"]), (&json!(["Provision prod bucket"]), &json!(["Provision prod bucket"])));
+
+    // 2. #4155: Strict live-agent In-progress invariant (start_tasks queued_overflow, zero grace lag on excess working, open subagents excluded, /api/state cap).
+    let cap_aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'codex','worker','CapAgent','working',?,?)", args!(ts, ts));
+    let cap_root = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','CapRoot','q','[\"vm\"]','normal','working',?,'direct',?,?)", args!(cap_aid, ts, ts));
+    hive.db.run("update agents set task_id=? where id=?", args!(cap_root, cap_aid));
+    // An 'open' (not yet working) subagent must NOT increase live-agent slots; keep it blocked on cap_root so tick() doesn't spawn it yet.
+    let open_sub_req = hive.db.run("insert into requests(text,node,context,status,at) values('OpenSub','vm',?,'direct',?)", args!(json!({"parent_task_id": cap_root}).to_string(), ts));
+    let sub_t = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,mode,depends_on,at,updated) values(?,'demo','OpenSub','q','[\"vm\"]','normal','open','direct',?,?,?)", args!(open_sub_req, cap_root, ts, ts));
+    let mk_ck = |title: &str| hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo',?,'q','[\"vm\"]','normal','open',?,'checklist',?,?)", args!(title, cap_aid, ts, ts));
+    let (k1, k2, k3) = (mk_ck("Step 1"), mk_ck("Step 2"), mk_ck("Step 3"));
+    let st_batch = crate::db::catchup_view::start_tasks_batch(&hive, &json!({"tasks": [k1, k2, k3]})).unwrap();
+    assert_eq!((st_of(k1).as_str(), st_of(k2).as_str(), st_of(k3).as_str(), st_batch["queued_overflow"].as_array().unwrap().len()), ("working", "open", "open", 2));
+    // Even if k1 logged 1 second ago, starting k2 immediately demotes k1 with zero 120s lag.
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'agent','Working right now')", args!(ts - 1_000, cap_aid, k1));
+    let st_swap = crate::db::catchup_view::start_tasks_batch(&hive, &json!({"task": k2})).unwrap();
+    assert_eq!((st_of(k1).as_str(), st_of(k2).as_str(), &st_swap["demoted_to_open"]), ("open", "working", &json!([k1])));
+    // Force 3 fresh working tasks (2s old) -> tick() immediately demotes 2 without waiting 180s.
+    hive.db.run("update tasks set status='working', started_at=?, phase_changed_at=?, updated=? where id in (?,?,?)", args!(ts - 2_000, ts - 2_000, ts - 2_000, k1, k2, k3));
+    hive.tick();
+    let working_cnt = [k1, k2, k3].iter().filter(|&&id| st_of(id) == "working").count();
+    assert_eq!(working_cnt, 1, "strict live-agent cap must leave exactly 1 working checklist immediately");
+    // /api/state projection caps visible working tasks to live agents (1 when 0 working subagents, 2 when 1 working subagent).
+    hive.db.run("update tasks set status='working', updated=? where id in (?,?,?)", args!(ts, k1, k2, k3));
+    hive.db.run("insert into tokens(hash, node, at) values(?,'test',?)", args!(crate::api::hash("tok"), ts));
+    let count_vis_working = || -> usize {
+        hive.bump();
+        let st_json: Value = serde_json::from_slice(&crate::api::handle(&hive, crate::http::Req { method: "GET".into(), path: "/api/state".into(), query: Default::default(), headers: [("authorization".into(), "Bearer tok".into())].into(), body: vec![], peer: "127.0.0.1".into() }).body).unwrap();
+        st_json["tasks"].as_array().unwrap().iter().filter(|t| t["agent_id"].as_i64() == Some(cap_aid) && s(&t["status"]) == "working" && t["is_session_root"] != true && t["is_subagent"] != true).count()
+    };
+    assert_eq!(count_vis_working(), 1, "/api/state must cap working tasks to 1 when 0 subagents are working");
+    hive.db.run("update tasks set status='working' where id=?", args!(sub_t));
+    assert_eq!(count_vis_working(), 2, "/api/state must allow 2 working tasks when lead + 1 subagent are working");
+
+    // 3. #4133, #4137, #4138 wired into end_tasks: straightforward Done passes; hollow diagnosis & hidden root cause in <details> fail; concrete root cause passes.
+    let ck_simple = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Rename sidebar tab to Sessions','Rename sidebar tab to Sessions','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(cap_aid, ts, ts));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck_simple, "done": true, "outcome": "Done"}), cap_aid, cap_root).is_ok());
+    let ck_diag = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,mode,at,updated) values(0,'demo','Diagnose why uncommitted trees accumulated','why did uncommitted trees keep accumulating?','[\"vm\"]','normal','working',?,'checklist',?,?)", args!(cap_aid, ts, ts));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Diagnosed uncommitted trees and enforced atomic commits."}), cap_aid, cap_root).unwrap_err().contains("hollow diagnosis/fix"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Done. See details below.\n<details><summary>Details</summary>Root cause: no dirty file count check existed on stop or end_turn.</details>"}), cap_aid, cap_root).unwrap_err().contains("Do not hide primary answers"));
+    assert!(hive.tool_inner("end_tasks", &json!({"task": ck_diag, "done": true, "outcome": "Root cause: neither the harness nor server checked dirty file counts on stop/end_turn. Fix: added dirty-file commit guards in verifiers.rs, gates.rs, and hook_state.rs."}), cap_aid, cap_root).is_ok());
+    let _ = std::fs::remove_dir_all(&state);
 }

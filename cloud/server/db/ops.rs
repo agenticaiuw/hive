@@ -498,17 +498,24 @@ pub fn enrich_task_deps(hive: &Hive, row: &mut Value) {
         row["blocked_by"] = json!([]);
         row["depends_on_ids"] = json!([]);
         row["depends_on_titles"] = json!([]);
+        row["dropped_prereq_titles"] = json!([]);
         return;
     }
-    let titles: Vec<String> = deps.iter().map(|&d| {
-        hive.db.get("select title from tasks where id=?", args!(d))
-            .map(|r| s(&r["title"]).trim().to_string())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| format!("#{d}"))
-    }).collect();
+    let (mut titles, mut dropped_titles) = (Vec::with_capacity(deps.len()), Vec::new());
+    for &d in &deps {
+        if let Some(r) = hive.db.get("select title, status from tasks where id=?", args!(d)) {
+            let t = s(&r["title"]).trim().to_string();
+            let lbl = if t.is_empty() { "Prerequisite".to_string() } else { t };
+            if s(&r["status"]) == "dropped" { dropped_titles.push(lbl.clone()); }
+            titles.push(lbl);
+        } else {
+            titles.push("Prerequisite".to_string());
+        }
+    }
     row["blocked_by"] = json!(hive.unresolved_deps(&deps));
     row["depends_on_ids"] = json!(deps);
     row["depends_on_titles"] = json!(titles);
+    row["dropped_prereq_titles"] = json!(dropped_titles);
 }
 pub fn session_tasks(hive: &Hive, session: &str, open_only: bool) -> Vec<Value> {
     let (raw, bare) = session_args(session);

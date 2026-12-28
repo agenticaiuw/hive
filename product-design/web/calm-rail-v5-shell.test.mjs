@@ -844,15 +844,19 @@ test('#4080/#4081 Right panel project toggle, localStorage persistence, ⌘\\ sh
   } finally { globalThis.document = od; globalThis.history = oh; globalThis.location = ol; globalThis.localStorage = ols; }
 });
 
-test('#4101 Task Detail modal follow-up composer renders as a flush borderless footer dock under a single top hairline', () => {
+test('#4101/#4157 Task Detail modal follow-up composer renders as a flush borderless footer dock under a single top hairline (desktop & mobile)', () => {
   const css = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.css'), 'utf8');
-  assert.ok(css.includes('.v5-task-modal .v5-composer-dock { padding:0; background:var(--surface); border-top:1px solid var(--line); }'), 'modal composer dock must be flush with single top hairline on var(--surface)');
+  const v5js = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.js'), 'utf8');
+  assert.ok(css.includes('.v5-task-modal .v5-composer-dock { padding:0; background:var(--surface); border-top:1px solid var(--line); border-right:0; border-bottom:0; border-left:0; }'), 'modal composer dock must be flush with single top hairline on var(--surface)');
   assert.ok(css.includes('.v5-task-modal .v5-composer-dock:focus-within { border-top-color:var(--honey); }'), 'modal composer dock focus must highlight only top hairline');
   assert.ok(css.includes('.v5-task-modal .v5-composer-dock-in { padding:0; max-width:100%; }'), 'modal composer inner container must remove side gutters');
-  assert.ok(css.includes('.v5-task-modal .v5-sess-comp { padding:10px 16px 12px; border:0; border-radius:0; background:var(--surface); }'), 'modal composer form must have zero nested border and zero border-radius');
-  assert.ok(css.includes('.v5-task-modal .v5-sess-comp:focus-within { border:0; }'), 'modal composer focus must not reinstate a nested box border');
+  assert.ok(css.includes('.v5-task-modal .v5-sess-comp { padding:10px 16px 12px; border:0; border-radius:0; background:var(--surface); box-shadow:none; }'), 'modal composer form must have zero nested border and zero border-radius');
+  assert.ok(css.includes('.v5-task-modal .v5-sess-comp:focus-within { border:0; box-shadow:none; }'), 'modal composer focus must not reinstate a nested box border');
+  assert.ok(css.includes('.v5-task-modal .v5-comp-editor { border:0; outline:none; box-shadow:none; -webkit-appearance:none; }'), 'modal composer editor must have zero browser outline/border');
   assert.ok(css.includes('.v5-task-modal .v5-sess-comp { padding:9px 12px max(10px,env(safe-area-inset-bottom)); }'), 'mobile modal composer must align flush with header and safe-area inset');
   // Standalone session composer outside .v5-task-modal must keep its bordered pill box intact
   assert.ok(css.includes('.v5-sess-comp { display:flex; flex-direction:column; gap:6px; min-width:0; padding:6px 8px 6px 8px; border-radius:12px; background:var(--surface); border:1px solid var(--line-strong); }'));
   assert.ok(css.includes('.v5-sess-comp:focus-within { border-color:var(--honey); }'));
+  // #4159: lightbox takes priority over unread task arrows
+  assert.ok(v5js.includes("!document.getElementById('img-lightbox')?.open && unreadShortcutDelta(e)"), 'unread arrow shortcuts must yield when lightbox is open');
 });

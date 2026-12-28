@@ -479,6 +479,7 @@ pub mod approvals;
 pub mod brief;
 pub mod builtin_apps;
 pub mod catchup_view;
+pub mod habit_miner;
 pub mod kb_view;
 pub mod manager;
 pub mod manager_autopsy;

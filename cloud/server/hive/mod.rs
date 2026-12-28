@@ -122,7 +122,6 @@ pub struct Hive {
     pub(crate) external_wake_inflight: Mutex<HashSet<i64>>,
     pub(crate) last_cli_wake_msgs: Mutex<HashMap<i64, (i64, Vec<i64>)>>,
     pub(super) tool_task_affinity: Mutex<HashMap<String, (i64, i64)>>,
-    pub(crate) takeover_fast_until: Mutex<HashMap<i64, i64>>,
 }
 
 pub(crate) const PLANNER_MODEL: (&str, &str) = ("gpt-6.1-sol", "medium");
@@ -238,7 +237,6 @@ impl Hive {
             external_wake_inflight: Mutex::new(HashSet::new()),
             last_cli_wake_msgs: Mutex::new(HashMap::new()),
             tool_task_affinity: Mutex::new(HashMap::new()),
-            takeover_fast_until: Mutex::new(HashMap::new()),
         });
         crate::db::builtin_apps::seed_builtin_apps(&hive);
         project_lead::merge_duplicate_session_agents(&hive);

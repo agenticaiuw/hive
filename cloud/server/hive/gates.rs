@@ -47,7 +47,7 @@ fn strip_owner_rule_header(text: &str) -> &str {
         for header in ["[Active owner rules you MUST obey on this turn:", "[Relevant owner rules for this follow-up:"] {
             if body.starts_with(header) { if let Some((_, rest)) = body.split_once("\n]\n") { body = rest.trim(); } }
         }
-        if body.starts_with("[Durable rule cue detected ") { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
+        if ["[Durable rule cue detected ", "[Recurring workflow preference noticed ", "[Recurring owner workflow directive noticed "].iter().any(|p| body.starts_with(p)) { if let Some((_, rest)) = body.split_once("]\n") { body = rest.trim(); } }
         if body.starts_with("Context rolled over cleanly") { if let Some((_, rest)) = body.split_once("\n\n").or_else(|| body.split_once('\n')) { body = rest.trim(); } }
         if body == prev { break; }
     }
@@ -320,6 +320,8 @@ impl Hive {
         if !is_subagent {
             if let Some(cue) = hive_protocol::rules::verifiers::detect_durable_rule_cue(&s(&req["text"])) {
                 t += &format!("Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) before finishing.\n");
+            } else if let Some(hint) = self.recurring_workflow_preference_hint(&s(&req["text"]), aid_for_tasks, tid_for_subs, &folder, &proj) {
+                t += &format!("{hint}\n");
             }
         }
         let brief = crate::db::brief::compile_context_brief(self, &target_path, &proj, None);
@@ -428,10 +430,12 @@ impl Hive {
             add_ids.push(id); add_lines.push(line);
             if add_lines.len() >= 4 { break; }
         }
-        let cue_note = is_owner_followup_turn(text)
-            .then(|| hive_protocol::rules::verifiers::detect_durable_rule_cue(unwrap_owner_body(text, false).unwrap_or(text)))
-            .flatten()
-            .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"));
+        let cue_note = is_owner_followup_turn(text).then(|| {
+            let body = unwrap_owner_body(text, false).unwrap_or(text);
+            hive_protocol::rules::verifiers::detect_durable_rule_cue(body)
+                .map(|cue| format!("[Durable rule cue detected ({cue}): save this standing preference via `add_tasks.rules` or `add_rule` (default `folder:<cwd>`; ask before `scope=\"\"`) and confirm the saved R<id>.]"))
+                .or_else(|| self.recurring_workflow_preference_hint(body, task["agent_id"].as_i64().unwrap_or(0), task["id"].as_i64().unwrap_or(0), &folder, &proj).map(|h| format!("[{h}]")))
+        }).flatten();
         if add_lines.is_empty() && cue_note.is_none() { return text.to_string(); }
         let mut prefix = Vec::new();
         if let Some(c) = cue_note { prefix.push(c); }
@@ -792,16 +796,15 @@ impl Hive {
         if let Some(err) = hive_protocol::rules::verifiers::check_n_layer_framing(&outcome_txt) {
             return Err(("n-layer taxonomy framing", err));
         }
-        if let Some(err) = hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) {
-            return Err(("outcome hygiene", err));
-        }
+        let is_ck_wrapup = agent > 0 && outcome_txt.split_whitespace().count() <= 12 && self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some();
+        let hyg_err = if is_ck_wrapup { hive_protocol::rules::verifiers::check_outcome_hygiene(&outcome_txt) } else { hive_protocol::rules::verifiers::check_outcome_hygiene_for_task(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt) };
+        if let Some(err) = hyg_err { return Err(("outcome hygiene", err)); }
         if let Some(err) = hive_protocol::rules::verifiers::check_unmet_owner_prereq(&outcome_txt) {
             let has_open_owner = self.db.get("select 1 from tasks where agent_id=? and id!=? and ((coalesce(assignee,'agent')='owner' and status in ('open','working','needs')) or status='needs') limit 1", args!(agent, task)).is_some();
             if !has_open_owner { return Err(("unmet owner prerequisite", err)); }
         }
         if let Err(err) = self.check_outcome_file_refs(&outcome_txt) { return Err(("broken outcome file reference", err)); }
         if let Err(err) = self.check_deferred_work_tracked(agent, task, &outcome_txt) { return Err(("untracked deferred work", err)); }
-        let is_ck_wrapup = agent > 0 && outcome_txt.split_whitespace().count() <= 12 && self.db.get("select 1 from tasks where agent_id=? and id!=? and mode='checklist' and status='done' limit 1", args!(agent, task)).is_some();
         if !is_ck_wrapup { if let Some(err) = hive_protocol::rules::verifiers::check_task_outcome_alignment(&s(&task_row["title"]), &s(&task_row["quote"]), &outcome_txt, &s(&end["outcome_html"]), &s(&end["outcome_diff"])) { return Err(("task outcome alignment", err)); } }
         if !remote_external_folder && is_git { if let Some(hit) = self.check_dirty_commit_guard(agent, task, &cwd, ever_edited || edited, self.is_subagent_session(agent, &task_row, &ctx), is_external) { return Err(hit); } }
         let cited_rules = hive_protocol::rules::extract_rule_citations(&outcome_txt);

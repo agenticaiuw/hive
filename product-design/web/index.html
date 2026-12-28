@@ -14,10 +14,13 @@
   <div class="row"><input id="find" type="search" placeholder="Search sessions, tasks, rules and Knowledge Base" aria-label="Search Hive" autocomplete="off" autofocus><button class="tab" onclick="this.closest('dialog').close()">Close</button></div>
   <div id="results"></div>
 </dialog>
-<dialog id="img-lightbox" aria-label="Photo preview">
+<dialog id="img-lightbox" tabindex="-1" autofocus aria-label="Photo preview">
   <div class="lb-stage" id="lb-stage">
+    <button type="button" id="lb-prev" class="lb-nav" tabindex="-1" aria-label="Previous image" title="Previous image (←)" hidden>‹</button>
     <img id="lb-img" alt="" draggable="false">
+    <button type="button" id="lb-next" class="lb-nav" tabindex="-1" aria-label="Next image" title="Next image (→)" hidden>›</button>
     <div class="lb-controls" role="toolbar" aria-label="Image zoom">
+      <span id="lb-count" class="lb-count" hidden></span>
       <button type="button" id="lb-out" aria-label="Zoom out" title="Zoom out (-)">−</button>
       <button type="button" id="lb-pct" aria-label="Reset zoom" title="Reset to Fit (0)">Fit</button>
       <button type="button" id="lb-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
@@ -1155,8 +1158,8 @@ document.addEventListener('visibilitychange', () => accounts());
 const note = t => { const el = $('#note'); if (el) el.textContent = t; };
 const grow = () => { const b = $('#prompt'), c = $('#scroll'), end = c.scrollHeight - c.scrollTop - c.clientHeight < 40; b.style.height = '36px'; b.style.height = `${Math.min(Math.max(b.scrollHeight, 36), 200)}px`; if (end) c.scrollTop = c.scrollHeight; const blank = !b.value.trim() && !files.count && !currentChoice(); $('#send').disabled = blank; if ($('#queue-btn')) $('#queue-btn').disabled = blank; syncComposer(); };
 let sendQueue = Promise.resolve();
-const lightbox = createImageLightboxController({ dlg: $('#img-lightbox'), stage: $('#lb-stage'), img: $('#lb-img'), outBtn: $('#lb-out'), pctBtn: $('#lb-pct'), inBtn: $('#lb-in'), nativeBtn: $('#lb-native') });
-const openLightbox = (src, title = 'Photo') => lightbox.open(src, title);
+const lightbox = createImageLightboxController({ dlg: $('#img-lightbox'), stage: $('#lb-stage'), img: $('#lb-img'), outBtn: $('#lb-out'), pctBtn: $('#lb-pct'), inBtn: $('#lb-in'), nativeBtn: $('#lb-native'), prevBtn: $('#lb-prev'), nextBtn: $('#lb-next'), countEl: $('#lb-count') });
+const openLightbox = (src, title = 'Photo', items = null, startIndex = -1) => lightbox.open(src, title, items, startIndex);
 const projectContextFor = (projRaw = '') => {
   const slug = String(projRaw || '').trim();
   if (!slug) return { project: '', baseDir: '' };

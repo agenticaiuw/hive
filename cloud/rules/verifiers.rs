@@ -194,7 +194,44 @@ pub fn check_n_layer_framing(text: &str) -> Option<String> {
     None
 }
 
-/// Rejects outcomes that hide screenshots/images inside `<details>` or invert `<details>` by putting a wall of prose above a shorter collapsed block.
+fn has_causal_explanation(visible_low: &str) -> bool {
+    const CAUSAL: &[&str] = &[
+        "because", "due to", "caused by", "root cause:", "root cause is", "root cause was",
+        "reason:", "happened because", "occurred because", "triggered by", "stems from",
+        "stemmed from", "resulted from", "since ", "as a result of", "lack of", "lacked ",
+        "had no ", "was missing", "were missing", "never checked", "never validated",
+        "did not check", "didn't check", "failed to", "wasn't ", "weren't ", "skipped ",
+        "ignored ", "matched ", "falsely ", "overwrote", "double-counted", "instead of",
+        "only checked", "without checking", "without stripping", "grace period", "lag",
+        "race condition", "deadlock", "timeout", "mismatch", "truncated", "overflow",
+        "stale ", "leak", "unbounded", "missing ", "never stripped", "was counting",
+        "counted ", "blocked ", "rejected ", "instructed ", "told agents", "prompted ",
+    ];
+    CAUSAL.iter().any(|c| visible_low.contains(c))
+}
+
+fn is_vague_details_stub(above_low: &str, above_words: usize) -> bool {
+    if above_words == 0 { return true; }
+    const POINTERS: &[&str] = &[
+        "see details", "details below", "see below", "expand details", "in the details",
+        "in details below", "full answer below", "full explanation below", "summary below",
+        "expanded below", "root cause below",
+    ];
+    if above_words < 25 && POINTERS.iter().any(|p| above_low.contains(p)) { return true; }
+    if above_words >= 12 { return false; }
+    const STUB: &[&str] = &[
+        "all", "applied", "audited", "checked", "clean", "cleanly", "complete", "completed",
+        "details", "diagnosed", "done", "enforced", "explained", "finished", "fixed", "found",
+        "guarded", "handled", "implemented", "investigated", "issue", "issues", "it", "resolved",
+        "reviewed", "root", "cause", "see", "summary", "task", "the", "this", "updated", "verified",
+        "and", "for", "of", "in", "below", "above", "now", "are", "is", "was", "been",
+    ];
+    let toks: Vec<&str> = above_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    !toks.is_empty() && toks.iter().all(|w| STUB.contains(w))
+}
+
+/// Rejects outcomes that hide screenshots/images/videos or primary answers/root causes inside `<details>`,
+/// or invert `<details>` by putting a wall of prose above a shorter collapsed block.
 pub fn check_outcome_hygiene(text: &str) -> Option<String> {
     let clean = strip_markdown_code(text); let low = clean.to_ascii_lowercase();
     let (first_open, _) = find_tag_ci(&clean, &low, 0, "<details")?;
@@ -208,14 +245,63 @@ pub fn check_outcome_hygiene(text: &str) -> Option<String> {
         }};
         bodies.push(&clean[oe..be]);
     }
-    if bodies.iter().any(|b| contains_embedded_image(b)) { return Some("Do not hide screenshots or images inside `<details>`: place screenshots (`![caption](/api/files/...)`) and primary visuals directly visible above `<details>`.".into()); }
+    if bodies.iter().any(|b| contains_embedded_image(b) || b.to_ascii_lowercase().contains("<video")) { return Some("Do not hide screenshots or images inside `<details>`: place screenshots (`![caption](/api/files/...)`), videos, and primary visuals directly visible above `<details>`.".into()); }
     let above_words = prose_word_count(above);
     let details_words: usize = bodies.iter().map(|b| {
         let (bl, mut s, mut p) = (b.to_ascii_lowercase(), String::with_capacity(b.len()), 0usize);
         while let Some((ss, se)) = find_tag_ci(b, &bl, p, "<summary") { s.push_str(&b[p..ss]); p = find_tag_ci(b, &bl, se, "</summary").map_or(se, |(_, ce)| ce); }
         s.push_str(&b[p..]); prose_word_count(&s)
     }).sum();
+    let above_low = above.to_ascii_lowercase();
+    let above_has_visual = contains_embedded_image(above) || above_low.contains("<video");
+    if details_words >= 12 && !above_has_visual && is_vague_details_stub(&above_low, above_words) {
+        return Some("Do not hide primary answers, root causes, or key takeaways inside `<details>`: state the direct answer, root cause, and key findings visibly at the top, and reserve `<details>` strictly for long secondary logs or reference dumps.".into());
+    }
+    const HIDDEN_PRIMARY: &[&str] = &[
+        "root cause", "why it happened", "why this happened", "key findings", "key takeaways",
+        "main answer", "primary answer", "answer:", "tl;dr", "tldr", "diagnosis:",
+        "recommendation:", "verdict:", "conclusion:",
+    ];
+    let details_has_primary = bodies.iter().any(|b| {
+        let bl = b.to_ascii_lowercase();
+        HIDDEN_PRIMARY.iter().any(|k| bl.contains(k))
+    });
+    if details_has_primary && !above_has_visual && (above_words < 20 || !has_causal_explanation(&above_low)) {
+        return Some("Do not hide primary answers, root causes, or key takeaways inside `<details>`: put the direct answer, root cause, and fix visibly at the top, and reserve `<details>` strictly for secondary logs or raw reference dumps.".into());
+    }
     ((above_words >= 75 && above_words > details_words) || above_words > 120).then(|| "Outcome is inverted: keep the top visible takeaway to 1-3 short scannable lines (no wall of prose above `<details>`), keep screenshots/visuals visible above `<details>`, and only use `<details>` for genuinely longer secondary technical reference (omit `<details>` when already brief).".into())
+}
+
+/// Checks outcome hygiene plus task-specific substance guards (rejects hollow diagnosis/fix claims
+/// like `"Diagnosed X and enforced Y"` that omit the actual root cause and concrete fix).
+pub fn check_outcome_hygiene_for_task(title: &str, quote: &str, outcome: &str) -> Option<String> {
+    if let Some(err) = check_outcome_hygiene(outcome) { return Some(err); }
+    let clean = strip_markdown_code(outcome);
+    let low = clean.to_ascii_lowercase();
+    let visible = match find_tag_ci(&clean, &low, 0, "<details") { Some((i, _)) => &clean[..i], None => clean.as_str() };
+    let vis_low = visible.to_ascii_lowercase();
+    let vis_words = prose_word_count(visible);
+    let spec_low = format!(" {} {} ", title.to_ascii_lowercase(), quote.to_ascii_lowercase());
+    let is_why_or_diag = [" why ", "diagnose", "diagnosis", "root cause", "explain why", "explain how", "what caused", "investigate why", "figure out why", "trace why", "explain "]
+        .iter().any(|k| spec_low.contains(k));
+    let is_fix_task = spec_low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "fix" | "fixed" | "fixing" | "bug" | "defect" | "debug" | "crash" | "broken"));
+    let hollow_diag_claim = ["diagnosed ", "investigated ", "found the root cause", "identified the root cause", "traced the root cause", "explained "]
+        .iter().any(|p| vis_low.contains(p))
+        && [" and enforced", " and fixed", " and added", " and updated", " and guarded", " and patched", " and resolved", " and implemented", " and cleaned", " cleanly", " successfully", " the issue", " the bug"]
+            .iter().any(|s| vis_low.contains(s));
+    if hollow_diag_claim && vis_words < 28 && !has_causal_explanation(&vis_low) {
+        return Some("Outcome states a hollow diagnosis/fix summary without the concrete root cause. State the specific cause/mechanism (e.g. `because ...` / `caused by ...` / `Root cause: ...`) and concrete fix visibly at the top.".into());
+    }
+    if is_why_or_diag && !has_causal_explanation(&vis_low) {
+        let has_concrete_detail = vis_words >= 18 && (outcome.contains('`') || outcome.contains("->") || outcome.contains('→') || vis_low.contains("fix:") || vis_low.contains("cause:"));
+        if !has_concrete_detail {
+            return Some("Diagnosis/explanation outcome is missing a concrete root cause or reason. Explain why it happened (e.g. `because ...` / `due to ...` / `Root cause: ...`) and what concrete fix or behavior applies visibly at the top.".into());
+        }
+    }
+    if is_fix_task && hollow_diag_claim && !has_causal_explanation(&vis_low) {
+        return Some("Fix outcome claims a diagnosis without explaining the root cause. State what caused the defect (`because ...` / `Root cause: ...`) and the concrete fix visibly at the top.".into());
+    }
+    None
 }
 
 /// Rejects `done=true` outcomes that admit an unresolved secret, API key, env var, or manual dashboard setup step still required from the owner.
@@ -743,7 +829,25 @@ pub fn check_repo_rules_json_scoped(repo_dir: &Path, base_ref: &str, scoped: &[S
     violations
 }
 
-fn requests_visual_deliverable(spec_low: &str) -> bool {
+fn strip_quoted_examples(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '"' | '“') {
+            let end_ch = if c == '“' { '”' } else { '"' };
+            out.push(' ');
+            while let Some(nx) = chars.next() {
+                if nx == '\\' { let _ = chars.next(); continue; }
+                if nx == end_ch || nx == '\n' { break; }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn has_direct_visual_phrase(low: &str) -> bool {
     const P: &[&str] = &[
         "capture screenshot", "capture a screenshot", "capture screenshots", "capture the screenshot",
         "take screenshot", "take a screenshot", "take screenshots", "take the screenshot",
@@ -757,30 +861,80 @@ fn requests_visual_deliverable(spec_low: &str) -> bool {
         "screenshots in outcome", "visual verification", "visually verify", "verify visually",
         "visual qa", "visual inspection", "visual check", "screenshot verification",
     ];
-    let toks: Vec<&str> = spec_low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if P.iter().any(|p| spec_low.contains(p))
+    let toks: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    P.iter().any(|p| low.contains(p))
         || toks.iter().enumerate().any(|(i, &w)| {
             matches!(w, "capture" | "take" | "attach" | "include" | "grab" | "record" | "render" | "show" | "send" | "share" | "provide" | "embed")
                 && toks[i + 1..(i + 5).min(toks.len())].iter().any(|&n| matches!(n, "screenshot" | "screenshots" | "screencast" | "recording"))
         })
-    {
-        return true;
-    }
+}
+
+fn requests_visual_deliverable(title: &str, quote: &str) -> bool {
+    let title_low = strip_markdown_code(title).to_ascii_lowercase();
+    if has_direct_visual_phrase(&title_low) { return true; }
     const UI_CHANGE: &[&str] = &[
         "redesign", "ui cleanup", "visual cleanup", "visual redesign", "visual change", "visual polish",
         "layout redesign", "layout cleanup", "restyle", "styling", "stylesheet", "css", "sidebar",
         "navbar", "modal", "dialog", "card", "dashboard", "header", "footer", "button", "spacing",
         "alignment", "responsive", "theme", "typography", "component", "page layout", "ui layout",
+        "frontend", "webview", "swiftui", "web ui", "mac ui", "ios ui", "mockup", "wireframe",
     ];
     const UI_VERIFY: &[&str] = &[
         "screenshot", "screenshots", "before/after", "before and after", "rendered ui", "rendered view",
         "rendered page", "rendered layout", "live preview", "visual review", "visual audit",
         "visual diff", "visually", "390px", "mobile and desktop", "desktop and mobile",
     ];
+    const BACKEND_TITLE: &[&str] = &[
+        "rust", ".rs", "server", "backend", "verifier", "verifiers", "scheduler", "orchestrator",
+        "worker", "workers", "harness", "hook", "planner", "habit miner", "preference detection",
+        "model routing", "model selection", "database", "sqlite", "sql", "migration", "schema",
+        "endpoint", "rest api", "graphql", "cli", "unit test", "cargo", "clippy", "rule engine",
+        "parser", "detector", "classifier", "prompt", "prompts", "rules.json", "mcp",
+    ];
+    let title_has_ui = UI_CHANGE.iter().any(|k| title_low.contains(k))
+        || ["screenshot", "video", "screencast", "visual", "preview", "ui ", " ui"].iter().any(|k| title_low.contains(k));
+    let raw_quote = strip_markdown_code(quote);
+    let quote_no_examples = strip_quoted_examples(&raw_quote);
+    let quote_lines_clean: String = quote_no_examples.lines().filter(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        !l.starts_with("rules (") && !l.starts_with("- r") && !l.starts_with("context:")
+            && !l.starts_with("project summary:") && !l.starts_with("subagent tracking")
+            && !l.contains("e.g.") && !l.contains("for example") && !l.contains("false positive")
+            && !l.contains("never hide") && !l.contains("do not hide") && !l.contains("visual proof check")
+            && !l.contains("requests_visual_deliverable")
+    }).collect::<Vec<_>>().join(" ");
+    let quote_low = quote_lines_clean.to_ascii_lowercase();
+    let has_frontend_path = [".html", ".css", ".svelte", ".tsx", ".jsx", ".swift", "product-design/"]
+        .iter().any(|p| raw_quote.to_ascii_lowercase().contains(p));
+    let is_backend_only = !title_has_ui && !has_frontend_path && (
+        BACKEND_TITLE.iter().any(|k| title_low.contains(k))
+        || [".rs", "cloud/server/", "cloud/rules/", "cargo test", "cargo clippy"].iter().any(|k| raw_quote.to_ascii_lowercase().contains(k))
+    );
+    if is_backend_only { return false; }
+    let spec_low = format!("{title_low} {quote_low}");
+    if has_direct_visual_phrase(&spec_low) { return true; }
     const BACKEND_ONLY: &[&str] = &["endpoint", "rest api", "graphql", "migration", "database", "sql", "schema", "verifier", "unit test", "cli flag"];
-    let has_ui = UI_CHANGE.iter().any(|k| spec_low.contains(k));
+    let has_ui = title_has_ui || UI_CHANGE.iter().any(|k| spec_low.contains(k));
     let has_verify = UI_VERIFY.iter().any(|k| spec_low.contains(k));
     has_ui && has_verify && !BACKEND_ONLY.iter().any(|k| spec_low.contains(k))
+}
+
+fn requires_substantive_outcome(title: &str, quote: &str) -> bool {
+    let raw = format!(" {} {} ", title.trim(), quote.trim());
+    if raw.contains('?') { return true; }
+    let low = raw.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "why ", "how ", "what ", "which ", "when ", "where ", "does ", "is it ", "can we ", "should we ",
+        "explain", "investigate", "research", "audit", "analyze", "analyse", "compare", "benchmark",
+        "measure", "find out", "figure out", "root cause", "diagnose", "diagnosis", "status of",
+        "report on", "summarize", "summary of", "check ", "design ", "redesign", "propose", "proposal",
+        "plan ", "architect", "architecture", "spec ", "draft", "review ", "recommend", "tradeoff",
+        "trade-off", "options for", "rfc", "mockup", "wireframe",
+        "fix ", "fixed ", "fixing ", "bug", "broken", "crash", "error", "fail", "regression",
+        "latency", "issue", "defect", "stuck", "hang", "freeze", "leak", "wrong", "dropped",
+        "false positive", "debug", "troubleshoot",
+    ];
+    PHRASES.iter().any(|p| low.contains(p))
 }
 fn outcome_has_visual_deliverable(outcome: &str, outcome_html: &str) -> bool {
     !outcome_html.trim().is_empty() || { let st = strip_markdown_code(outcome); contains_embedded_image(&st) || { let l = st.to_ascii_lowercase(); l.contains("<video") || l.contains("/api/files/") } }
@@ -795,17 +949,20 @@ fn token_stem_matches(a: &str, b: &str) -> bool {
     let min_l = la.min(lb);
     min_l >= 4 && (a.starts_with(b) || b.starts_with(a) || (la >= 6 && a.contains(b)) || (lb >= 6 && b.contains(a)) || { let sh = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count(); sh >= 5 || (sh >= 4 && min_l <= 6) })
 }
-/// Enforces generalized task-to-outcome alignment: visual proof when requested, non-filler substance, and subject match.
+/// Enforces generalized task-to-outcome alignment: visual proof when requested, concise `"Done"` allowed on
+/// straightforward action tasks, substantive results on diagnosis/bug/question/design tasks, and subject match.
 pub fn check_task_outcome_alignment(title: &str, quote: &str, outcome: &str, outcome_html: &str, outcome_diff: &str) -> Option<String> {
     let (spec, has_html, has_diff, has_visual) = (format!("{title} {quote}"), !outcome_html.trim().is_empty(), !outcome_diff.trim().is_empty(), outcome_has_visual_deliverable(outcome, outcome_html));
-    if requests_visual_deliverable(&spec.to_ascii_lowercase()) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
+    if requests_visual_deliverable(title, quote) && !has_visual { return Some("Task explicitly requested visual proof/screenshots, but the outcome contains no embedded image, video, `/api/files/...` link, or `outcome_html` preview. Capture and attach the visual deliverable (e.g. `![caption](/path/to/shot.png)`) or pause with `done=false` if visual capture is blocked.".into()); }
     if has_html || has_diff || has_visual { return None; }
     let out_trim = outcome.trim();
     if out_trim.is_empty() { return Some("Task outcome is empty; provide a concrete verified deliverable addressing what was specified in this task.".into()); }
     const FILLER: &[&str] = &["all", "applied", "addressed", "been", "bug", "changes", "checked", "clean", "cleanly", "complete", "completed", "done", "everything", "finished", "fixed", "go", "good", "handled", "has", "is", "issue", "it", "looks", "made", "now", "ready", "resolved", "set", "sorted", "successfully", "task", "the", "this", "to", "updated", "up", "was", "work", "working", "works", "wrapped"];
     let (out_words, spec_toks): (Vec<String>, Vec<String>) = (out_trim.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect(), distinctive_subject_tokens(&spec));
     let has_ref = out_trim.contains("```") || out_trim.contains("http://") || out_trim.contains("https://") || out_trim.contains("hive://");
-    if !has_ref && !spec_toks.is_empty() && out_words.len() < 4 && out_words.iter().all(|w| FILLER.contains(&w.as_str())) { return Some("Task outcome is generic filler without concrete details. State the verified result that addresses what was specified in this task.".into()); }
+    if !has_ref && !spec_toks.is_empty() && out_words.len() < 4 && out_words.iter().all(|w| FILLER.contains(&w.as_str())) && requires_substantive_outcome(title, quote) {
+        return Some("Task outcome is generic filler without concrete details. State the verified result that addresses what was specified in this task.".into());
+    }
     let short_qa = out_words.len() <= 10 && out_words.first().is_some_and(|w| matches!(w.as_str(), "yes" | "no" | "confirmed" | "correct" | "true" | "false"));
     if spec_toks.len() >= 3 && out_words.len() >= 6 && !short_qa && !spec_toks.iter().any(|st| out_words.iter().any(|ow| token_stem_matches(st, ow))) { return Some("Task outcome does not appear to address what was specified in this task (missing expected deliverable or subject match). Verify you are closing the right task with the requested deliverable.".into()); }
     None
@@ -886,8 +1043,7 @@ fn contains_word_phrase(hay: &str, phrase: &str) -> bool {
     false
 }
 
-/// Detects clear standing preference / durable rule directives in an owner prompt (returns matched cue phrase).
-pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
+fn extract_clean_owner_prompt(prompt: &str) -> Option<String> {
     let raw = prompt.trim();
     if raw.is_empty() { return None; }
     let rlow = raw.to_ascii_lowercase();
@@ -921,8 +1077,20 @@ pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
         break;
     }
     let clean = strip_markdown_code(body).to_ascii_lowercase().replace('’', "'");
-    let t = clean.trim();
-    if t.is_empty() || t.contains("never mind") || t.contains("nevermind") { return None; }
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn is_diagnostic_prompt(t: &str) -> bool {
+    const DIAG: &[&str] = &["why does", "why is", "why did", "broken image", "failed to", "fail to load", "fails to", "error when", "doesn't load", "doesnt load", "not loading", "won't load", "wont load", "bug where", "issue where", "crash when", "crashes when", "stack trace", "exception when", "it never ", "it always ", "this never ", "this always ", "does it always", "is it always", "not always", "hardly ever", "never worked", "never fires", "never triggers", "never returns", "never loads", "never saves", "never runs", "never finishes", "never sends", "always crashes", "always fails", "always hangs", "always returns", "always throws", "where it always", "where it never"];
+    DIAG.iter().any(|d| t.contains(d))
+}
+
+/// Detects clear standing preference / durable rule directives in an owner prompt (returns matched cue phrase).
+pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
+    let clean = extract_clean_owner_prompt(prompt)?;
+    let t = clean.as_str();
+    if t.contains("never mind") || t.contains("nevermind") { return None; }
     let is_q = t.ends_with('?');
     for ph in [
         "from now on", "make it a rule", "project rule", "standing rule", "stop doing",
@@ -939,15 +1107,64 @@ pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
     if t.find("make sure").is_some_and(|i| contains_word_phrase(t[i + 9..].split(['.', '\n']).next().unwrap_or(""), "always")) {
         return Some("make sure ... always");
     }
-    const DEBUG: &[&str] = &[
-        "it never ", "it always ", "this never ", "this always ", "why does", "why is", "why did",
-        "does it always", "is it always", "not always", "hardly ever", "never worked", "never fires",
-        "never triggers", "never returns", "never loads", "never saves", "never runs", "never finishes",
-        "never sends", "always crashes", "always fails", "always hangs", "always returns", "always throws",
-        "where it always", "where it never", "bug where", "issue where",
-    ];
-    if DEBUG.iter().any(|d| t.contains(d)) { return None; }
+    if is_diagnostic_prompt(t) { return None; }
     ["every time", "always", "never"].into_iter().find(|ph| contains_word_phrase(t, ph))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImplicitPreferenceCue { pub kind: &'static str, pub label: &'static str, pub suggested_rule: &'static str }
+fn clean_directive_prompt(prompt: &str) -> Option<String> {
+    let t = extract_clean_owner_prompt(prompt)?;
+    (t.len() >= 12 && !t.contains("never mind") && !t.contains("nevermind") && !is_diagnostic_prompt(&t)).then_some(t)
+}
+fn any_word_phrase(hay: &str, phrases: &[&str]) -> bool { phrases.iter().any(|p| contains_word_phrase(hay, p)) }
+fn has_before_action(hay: &str, actions: &[&str]) -> bool {
+    hay.find("before ").is_some_and(|i| any_word_phrase(&hay[i + 7..].split(['.', ',', ';', '\n']).next().unwrap_or("").chars().take(48).collect::<String>(), actions))
+}
+const IMPLICIT_CUES: &[ImplicitPreferenceCue] = &[
+    ImplicitPreferenceCue { kind: "visual_preview_before_build", label: "visual preview before building", suggested_rule: "Show visual previews, mockups, or sample frames for review before building or rendering." },
+    ImplicitPreferenceCue { kind: "plan_before_edit", label: "plan or options before editing", suggested_rule: "Present a concrete plan, proposal, or design options before editing or refactoring code." },
+    ImplicitPreferenceCue { kind: "draft_before_send", label: "review drafts before sending or publishing", suggested_rule: "Share drafts or previews for review before sending, posting, publishing, or deploying." },
+    ImplicitPreferenceCue { kind: "concise_structured_output", label: "concise structured summaries", suggested_rule: "Keep responses concise and structured with brief bullet points or a TL;DR first." },
+    ImplicitPreferenceCue { kind: "verify_before_done", label: "verify with tests or checks before finishing", suggested_rule: "Run tests, lint, typecheck, or visual checks before marking work done or shipping." },
+    ImplicitPreferenceCue { kind: "explain_tradeoffs", label: "compare alternatives and tradeoffs", suggested_rule: "Compare alternatives and explain tradeoffs or pros and cons before choosing an approach." },
+];
+/// Detects universal implicit workflow-preference intents even without explicit words like "always"/"never".
+pub fn detect_implicit_workflow_preference(prompt: &str) -> Option<ImplicitPreferenceCue> {
+    let clean = clean_directive_prompt(prompt)?; let t = clean.as_str();
+    let seq = |n: &[&str], v: &[&str], a: &[&str]| any_word_phrase(t, n) && any_word_phrase(t, v) && has_before_action(t, a);
+    let idx = if any_word_phrase(t, &["image", "images", "mockup", "mockups", "wireframe", "wireframes", "screenshot", "screenshots", "preview", "previews", "preview frame", "preview frames", "keyframe", "keyframes", "visual sample", "visual samples", "visual concept", "visual concepts", "visual options", "style frame", "style frames", "sample frame", "sample frames", "storyboard"]) && any_word_phrase(t, &["show", "see", "share", "give", "send", "render", "preview", "review", "approve", "look at"]) && (has_before_action(t, &["build", "building", "implement", "implementing", "code", "coding", "render", "rendering", "generate", "generating", "make", "making", "create", "creating", "animate", "animating", "start", "starting", "ship", "shipping", "edit", "editing"]) || (contains_word_phrase(t, "first") && any_word_phrase(t, &["then build", "then implement", "then code", "then render", "then make", "before we"]))) { Some(0) }
+    else if seq(&["plan", "proposal", "architecture options", "options", "design", "approach", "outline", "spec"], &["plan", "proposal", "options", "design", "approach", "outline", "spec", "show", "give", "share", "propose", "walk through", "review"], &["edit", "editing", "implement", "implementing", "refactor", "refactoring", "change", "changing", "modify", "modifying", "touch", "touching", "code", "coding", "writing code"]) { Some(1) }
+    else if seq(&["draft", "drafts", "message", "email", "post", "reply", "copy", "preview", "announcement", "pr", "release"], &["show", "share", "review", "see", "check", "approve", "preview", "let me"], &["send", "sending", "post", "posting", "publish", "publishing", "deploy", "deploying", "submit", "submitting", "email", "emailing", "push", "pushing", "ship", "shipping"]) { Some(2) }
+    else if any_word_phrase(t, &["tl;dr first", "tldr first", "brief bullet points", "short bullet points", "concise bullet points", "bullet points only", "concise summary", "brief summary", "short summary", "no wall of text", "no walls of text", "without walls of text", "without a wall of text", "lead with tl;dr", "lead with tldr", "lead with the summary", "keep it brief", "keep it concise", "keep responses concise", "keep replies concise", "skip the fluff"]) { Some(3) }
+    else if seq(&["test", "tests", "unit tests", "lint", "clippy", "typecheck", "type check", "visual check", "visual checks", "verification", "verify", "checks", "build check"], &["run", "pass", "check", "verify", "do", "make sure", "include"], &["done", "marking done", "closing", "finish", "finishing", "ship", "shipping", "commit", "committing", "push", "pushing", "merge", "merging", "deploy", "deploying", "wrapping up"]) { Some(4) }
+    else if any_word_phrase(t, &["compare options", "compare alternatives", "compare approaches", "explain tradeoffs", "explain trade-offs", "weigh tradeoffs", "weigh trade-offs", "pros and cons", "pros & cons", "tradeoff analysis", "trade-off analysis", "with tradeoffs", "with trade-offs", "list tradeoffs", "list trade-offs"]) || (any_word_phrase(t, &["tradeoff", "tradeoffs", "trade-off", "trade-offs"]) && any_word_phrase(t, &["compare", "explain", "before choosing", "before picking", "before deciding"])) { Some(5) }
+    else { None };
+    idx.map(|i| IMPLICIT_CUES[i])
+}
+/// Extracts a normalized 2-5 content-word stem from general workflow-directive frames so novel
+/// domain-specific preferences can be matched across sessions even outside the built-in archetypes.
+pub fn extract_workflow_directive_stem(prompt: &str) -> Option<String> {
+    let clean = clean_directive_prompt(prompt)?; let t = clean.as_str();
+    let take_clause = |s: &str, n: usize| s[..s.find(['.', ',', ';', '\n']).unwrap_or(s.len())].split_whitespace().take(n).collect::<Vec<_>>().join(" ");
+    let span = [("show me ", " first", 0), ("give me ", " first", 0), ("let me review ", " before", 2), ("let me see ", " before", 2), ("let me check ", " before", 2), ("prefer ", " over ", 3), ("use ", " instead of ", 3)].into_iter().find_map(|(a, b, tn)| {
+        let after = &t[t.find(a)? + a.len()..]; let e = after.find(b)?;
+        Some(if tn == 0 { after[..e].to_string() } else { format!("{} {}", &after[..e], take_clause(&after[e + b.len()..], tn)) })
+    }).or_else(|| ["before building ", "before making ", "before rendering ", "before editing ", "before sending ", "before starting ", "before shipping ", "before deploying "].into_iter().find_map(|act| {
+        let i = t.find(act)?;
+        let pre = t[..i].rsplit(['.', ';', '\n']).next().unwrap_or("").split_whitespace().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
+        Some(format!("{pre} {} {}", act.trim_start_matches("before ").trim(), take_clause(&t[i + act.len()..], 3)))
+    })).or_else(|| {
+        let seg = &t[t.find("keep ")? + 5..]; let seg = &seg[..seg.find(['.', ';', '\n']).unwrap_or(seg.len())];
+        seg.split(|c: char| !c.is_ascii_alphanumeric()).take(8).any(|w| matches!(w, "concise" | "minimal" | "clean" | "simple" | "brief" | "short")).then(|| seg.split_whitespace().take(6).collect::<Vec<_>>().join(" "))
+    })?;
+    const STOP: &[&str] = &["the", "and", "for", "with", "that", "this", "these", "those", "from", "into", "onto", "some", "any", "all", "our", "your", "their", "his", "her", "its", "you", "can", "could", "would", "will", "should", "must", "shall", "have", "has", "had", "been", "being", "are", "was", "were", "not", "but", "yet", "also", "just", "only", "very", "really", "please", "let", "show", "give", "send", "share", "see", "check", "review", "first", "then", "next", "before", "after", "over", "instead", "prefer", "use", "using", "keep", "make", "sure", "get", "got", "put", "run", "try", "want", "need", "like", "here", "there", "when", "what", "which", "while", "where", "how", "who", "more", "most", "less", "few", "each", "every", "both", "same", "other", "such", "about", "around", "through", "during", "between", "under", "out", "off", "back", "down", "now", "still", "even", "ever", "always", "never", "way", "thing", "things", "stuff", "bit", "lot", "new", "old", "one", "two"];
+    let mut out = Vec::new();
+    for raw in span.split_whitespace().filter(|r| !r.contains(['/', '\\', ':']) && !r.starts_with('.')) {
+        let c: String = raw.chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-').collect(); let tok = c.trim_matches('-');
+        if tok.len() >= 3 && tok.chars().any(|ch| ch.is_ascii_alphabetic()) && !STOP.contains(&tok) && !out.iter().any(|x| x == tok) { out.push(tok.to_string()); if out.len() >= 5 { break; } }
+    }
+    (out.len() >= 2).then(|| out.join(" "))
 }
 
 /// Runs all pure-Rust repo verifiers (`rules.json` + anti-bloat guard) for `hive verify`.
@@ -1146,7 +1363,12 @@ mod tests {
         assert!(check_task_outcome_alignment("Capture screenshots of settings modal", "capture screenshots of settings", "Captured settings modal.\n\n![Settings](/api/files/42)", "", "").is_none());
         assert!(check_task_outcome_alignment("Render preview for billing card", "render preview", "Rendered preview widget.", "<div>card</div>", "").is_none());
         assert!(check_task_outcome_alignment("Capture screenshot", "take a screenshot", "Example: `![fake](/api/files/1)`", "", "").is_some());
-        for bad in ["", "Done.", "Completed.", "Fixed.", "All set.", "Bug fixed cleanly."] { assert!(check_task_outcome_alignment("Optimize query planner", "optimize query planner", bad, "", "").is_some(), "expected rejection for {bad:?}"); }
+        for bad in ["", "Done.", "Completed.", "Fixed.", "All set.", "Bug fixed cleanly."] { assert!(check_task_outcome_alignment("Fix query planner latency bug", "fix query planner latency bug", bad, "", "").is_some(), "expected rejection for {bad:?}"); }
+        // #4133: Straightforward non-diagnostic/non-question/non-design tasks may close with crisp "Done" without repeating the title.
+        for ok in ["Done", "Done.", "Updated.", "Renamed."] { assert!(check_task_outcome_alignment("Rename sidebar label to Sessions", "rename sidebar label to Sessions", ok, "", "").is_none(), "expected concise Done allowed for {ok:?}"); }
+        assert!(check_task_outcome_alignment("Rename sidebar label to Sessions", "rename sidebar label to Sessions", "", "", "").is_some());
+        assert!(check_task_outcome_alignment("Why did sync fail?", "why did sync fail?", "Done", "", "").unwrap().contains("generic filler"));
+        assert!(check_task_outcome_alignment("Design caching layer", "design caching strategy", "Done.", "", "").unwrap().contains("generic filler"));
         assert!(check_task_outcome_alignment("Edit db", "edit", "ok", "", "").is_none() && check_task_outcome_alignment("Fix sidebar width", "fix sidebar width", "Fixed sidebar width.", "", "").is_none() && check_task_outcome_alignment("Is latency regression fixed?", "check latency regression across runs", "Yes — 42ms p99 across 3 runs.", "", "").is_none());
         assert!(check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Updated the footer color palette and deployed CSS changes to staging.", "", "").unwrap().contains("does not appear to address"));
         assert!(check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Resolved token refreshing lock contention in the mobile worker queue.", "", "").is_none() && check_task_outcome_alignment("Fix OAuth token refresh deadlock in mobile sync worker", "oauth token refresh deadlock", "Applied unified diff patch across affected modules.", "", "--- a/auth.rs\n+++ b/auth.rs\n").is_none());
@@ -1160,6 +1382,26 @@ mod tests {
         assert!(check_task_outcome_alignment("Redesign settings modal", "Redesign settings modal and visually verify", "Redesigned settings modal.\n\n![Modal](/api/files/9)", "", "").is_none());
         assert!(check_task_outcome_alignment("Add /api/screenshots upload endpoint", "Build screenshot upload REST API endpoint and verify HTTP 200", "Added POST /api/screenshots handler and unit tests pass.", "", "").is_none());
         assert!(check_task_outcome_alignment("Refactor SQL migration schema", "Clean up database schema migration layout", "Refactored schema migration cleanly.", "", "").is_none());
+        // #4153 (#4125 root cause): backend Rust/server tasks mentioning screenshot/visual phrases inside examples, rules, or briefs must NOT falsely require embedded screenshots.
+        assert!(check_task_outcome_alignment(
+            "Add Real-Time Implicit Preference Detection in Workers & Orchestrator",
+            "Implement implicit workflow preference detection in cloud/rules/verifiers.rs and cloud/server/hive/planner.rs. Match prompts like \"show screenshots before building\", \"render a preview frame\", or \"run visual verification before shipping\". Run cargo test.",
+            "Added implicit preference detection in verifiers.rs and planner.rs; all tests pass.",
+            "", ""
+        ).is_none());
+        assert!(check_task_outcome_alignment(
+            "Harden Rust scheduler verifier",
+            "Fix requests_visual_deliverable false positives on visual proof check in cloud/rules/verifiers.rs.\nRules (cite [R<id>]):\n- R99 Include screenshots for UI changes",
+            "Updated requests_visual_deliverable to ignore backend tasks and quoted examples.",
+            "", ""
+        ).is_none());
+        // #4137 & #4138: Reject hollow diagnosis/fix claims and hidden primary answers/root causes/videos inside <details>.
+        assert!(check_outcome_hygiene("Done.\n<details><summary>Details</summary><video src=\"/api/files/demo.mp4\"></video></details>").unwrap().contains("Do not hide screenshots or images"));
+        assert!(check_outcome_hygiene("Done. See details below.\n<details><summary>Details</summary>The scheduler skipped active checks because the grace period hid excess working tasks for three minutes.</details>").unwrap().contains("Do not hide primary answers"));
+        assert!(check_outcome_hygiene("Updated scheduler.\n<details><summary>Root cause</summary>Root cause: grace period skipped excess working tasks.</details>").unwrap().contains("Do not hide primary answers"));
+        assert!(check_outcome_hygiene_for_task("Diagnose why huge uncommitted trees accumulated and enforce atomic commits", "why did huge uncommitted trees keep accumulating?", "Diagnosed uncommitted trees and enforced atomic commits.").unwrap().contains("hollow diagnosis/fix"));
+        assert!(check_outcome_hygiene_for_task("Why did subagent #4125 drop?", "explain why #4125 was dropped", "Updated the visual verifier and added a unit test.").unwrap().contains("missing a concrete root cause"));
+        assert!(check_outcome_hygiene_for_task("Diagnose why huge uncommitted trees accumulated and enforce atomic commits", "why did huge uncommitted trees keep accumulating?", "Root cause: neither the harness nor server checked dirty file counts on stop/end_turn, so edits accumulated without checkpoints. Fix: added dirty-file commit guards (6/10/15 thresholds) in verifiers.rs, gates.rs, and hook_state.rs.").is_none());
     }
 
     #[test]
@@ -1177,5 +1419,13 @@ mod tests {
         assert!(format_commit_reminder(5, 6).is_none());
         assert!(format_commit_reminder(6, 6).unwrap().contains("6 uncommitted files in workspace"));
         assert_eq!(git_dirty_file_count(Path::new("/nonexistent-hive-dir-xyz")), 0);
+    }
+
+    #[test]
+    fn implicit_workflow_preference_archetypes_negatives_and_stems() {
+        for (p, exp) in [("show me some images first before building", "visual_preview_before_build"), ("give me mockups before coding", "visual_preview_before_build"), ("let me see a preview frame before rendering", "visual_preview_before_build"), ("Message from owner: [Image 1: /tmp/a.png]\nCould you share a plan before editing the service?", "plan_before_edit"), ("show me architecture options before refactoring", "plan_before_edit"), ("let me review the draft before sending", "draft_before_send"), ("share a preview before publishing the release", "draft_before_send"), ("give me brief bullet points with a TL;DR first", "concise_structured_output"), ("keep responses concise without walls of text", "concise_structured_output"), ("run tests and lint before marking done", "verify_before_done"), ("do a visual check before shipping", "verify_before_done"), ("compare options and explain tradeoffs before choosing", "explain_tradeoffs"), ("list pros and cons for both approaches", "explain_tradeoffs")] { assert_eq!(detect_implicit_workflow_preference(p).map(|c| c.kind), Some(exp), "{p:?}"); }
+        for neg in ["broken image on the dashboard", "why does preview fail to load?", "error when rendering thumbnail", "failed to load wireframe asset", "doesn't load mockup properly", "bug where screenshot hangs", "<system_message>show mockups before building</system_message>", "Check snippet:\n```\nshow mockups before building\n```", "short msg", "never mind, skip the preview"] { assert_eq!(detect_implicit_workflow_preference(neg), None, "false positive on {neg:?}"); }
+        assert_eq!(extract_workflow_directive_stem("show me some color palettes first"), extract_workflow_directive_stem("give me color palettes first"));
+        for (p, exp) in [("prefer compact tables over wide cards", Some("compact tables wide cards")), ("use parquet instead of csv for exports", Some("parquet csv exports")), ("keep summaries minimal and clean", Some("summaries minimal clean")), ("run benchmarks before rendering final animations", Some("benchmarks rendering final animations")), ("show me typography samples from /tmp/fonts/demo.ttf 123 first", Some("typography samples")), ("broken image on dashboard", None), ("<system_message>show me palettes first</system_message>", None)] { assert_eq!(extract_workflow_directive_stem(p).as_deref(), exp, "{p:?}"); }
     }
 }

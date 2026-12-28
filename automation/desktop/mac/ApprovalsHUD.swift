@@ -83,12 +83,13 @@ struct ApprovalCard: View {
     }
 
     var body: some View {
-        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, ctx = a.contextLabel, isFull = hud.expandedReview
+        let detail = a.cleanDetail, techDetail = a.technicalDetail, inspectDetail = detail ?? techDetail, preview = a.outboundPreview, isFull = hud.expandedReview
         let mediaSource = [preview?.html ?? "", preview?.body ?? "", a.detail ?? "", a.targetUrl].joined(separator: " ")
         let hasMedia = mediaSource.range(of: #"<(?:video|audio|img|source)\b|\.(?:mp4|mov|m4v|webm|mp3|m4a|wav|png|jpe?g|webp|gif)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
         let canFullReview = preview?.hasHtml == true || (preview?.body.count ?? 0) > 200 || (detail?.count ?? 0) > 240 || hasMedia
         let basePreviewH = ApprovalHUD.htmlPreviewHeight(expanded: isFull, screenFrame: ApprovalHUD.activeScreenFrame)
-        let htmlH = isFull ? max(240, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : 170
+        let compactHtmlH: CGFloat = !hasMedia && (preview?.html.count ?? 0) < 420 ? 96 : 170
+        let htmlH = isFull ? max(220, basePreviewH - (showComment ? 44 : 0) - (showDetails ? 140 : 0)) : compactHtmlH
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Text(a.cleanSummary).font(Ink.bodyFont(.semibold)).foregroundStyle(Ink.text).lineLimit(3).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
@@ -104,17 +105,9 @@ struct ApprovalCard: View {
                     if a.taskId > 0 { Button { s.open(task: a.taskId); (AppDelegate.shared ?? (NSApp.delegate as? AppDelegate))?.showDesktopWindow() } label: { HStack(spacing: 3) { Text("Open task"); Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold)) }.font(Ink.metaFont(.medium)).foregroundStyle(Ink.link).padding(.horizontal, 8).padding(.vertical, 3).background(Ink.hover, in: Capsule()).overlay(Capsule().strokeBorder(Ink.line)) }.buttonStyle(HandPlain()).handCursor().fixedSize().help("Inspect requesting task in Hive") }
                 } }
             }
-            if !ctx.isEmpty || inspectDetail != nil {
-                HStack(spacing: 8) {
-                    if !ctx.isEmpty {
-                        Text(ctx).font(Ink.metaFont).foregroundStyle(Ink.muted).lineLimit(1)
-                    }
-                    if inspectDetail != nil {
-                        Button(showDetails ? "Hide details" : (preview != nil ? "Technical details" : "Details")) { showDetails.toggle() }
-                            .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(preview != nil ? Ink.faint : Ink.link)
-                    }
-                    Spacer(minLength: 0)
-                }
+            if inspectDetail != nil {
+                Button(showDetails ? "Hide details" : (preview != nil ? "Technical details" : "Details")) { showDetails.toggle() }
+                    .buttonStyle(HandPlain()).handCursor().font(Ink.metaFont(.medium)).foregroundStyle(preview != nil ? Ink.faint : Ink.link)
             }
             if let preview {
                 VStack(alignment: .leading, spacing: 0) {
@@ -158,7 +151,7 @@ struct ApprovalCard: View {
                                 ScrollView {
                                     Text(preview.body).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                }.scrollIndicators(.never).frame(height: isFull ? min(440, htmlH) : 176).clipped()
+                                }.scrollIndicators(.never).frame(maxHeight: isFull ? min(440, htmlH) : 176).fixedSize(horizontal: false, vertical: true).clipped()
                             } else {
                                 Text(preview.body).font(Ink.bodyFont).foregroundStyle(Ink.text).lineSpacing(4).textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
@@ -198,16 +191,8 @@ struct ApprovalCard: View {
             if !actionError.isEmpty {
                 Text(actionError).font(Ink.metaFont(.medium)).foregroundStyle(Ink.alert)
             }
-            if !a.rescue && a.canAlwaysAllow {
-                HStack(spacing: 12) {
-                    Button("Always allow") { send("approve", alwaysAllow: true) }
-                        .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                    Button("Manage in Rules") { NSApp.activate(); s.openHive(); s.show(.rules) }
-                        .buttonStyle(HandPlain()).font(Ink.metaFont(.medium)).foregroundStyle(Ink.link)
-                }
-            }
         }.disabled(sending)
-        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
         .background(Ink.card, in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.strong))
     }
 }
@@ -267,6 +252,7 @@ final class ApprovalHUD: ObservableObject {
             let h = FirstClickHostingView(rootView: ApprovalStack(items: pending)); p.contentView = h; panel = p; host = h
         }
         guard let panel, let host else { return }
+        host.layoutSubtreeIfNeeded()
         position(size: host.fittingSize); panel.orderFrontRegardless()
     }
     func focusForTyping() { guard let panel, panel.isVisible else { return }; NSApp.activate(ignoringOtherApps: true); panel.makeKeyAndOrderFront(nil) }

@@ -242,64 +242,12 @@ pub fn clear_session_waiting_on_approval(hive: &Hive, agent_id: i64, task_id: i6
     resolve_open_clarifications(hive, task_id, 0, reason);
 }
 
-fn is_takeover_approval(tool: &str, action: &str) -> bool {
-    matches!(tool.trim(), "mac_take_over" | "windows_take_over") || action.trim() == "take_over"
-}
-
-fn has_active_takeover_lock(hive: &Hive, agent: i64) -> bool {
-    agent > 0 && hive.locks.lock().unwrap().iter().any(|(k, (h, _))| *h == agent && k.ends_with(" input"))
-}
-
-fn parse_minutes_in_text(text: &str) -> Option<i64> {
-    if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
-        if let Some(m) = v["minutes"].as_i64().or_else(|| v["args"]["minutes"].as_i64()).filter(|&n| n > 0) {
-            return Some(m);
-        }
-    }
-    let toks: Vec<String> = text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')).to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (i, tok) in toks.iter().enumerate() {
-        if let Some(rest) = tok.strip_prefix("minutes=").or_else(|| tok.strip_prefix("minutes:")) {
-            if let Ok(n) = rest.parse::<i64>() { if n > 0 { return Some(n); } }
-        }
-        for suf in ["minutes", "minute", "mins", "min", "m"] {
-            if let Some(num) = tok.strip_suffix(suf) {
-                if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(n) = num.parse::<i64>() { if n > 0 { return Some(n); } }
-                }
-            }
-        }
-        if let Ok(n) = tok.parse::<i64>() {
-            if n > 0 && toks.get(i + 1).is_some_and(|nx| matches!(nx.as_str(), "m" | "min" | "mins" | "minute" | "minutes")) {
-                return Some(n);
-            }
-        }
-    }
-    None
-}
-
-fn parse_takeover_duration_ms(ex: &Value) -> i64 {
-    let mins = parse_minutes_in_text(&s(&ex["exec_json"]))
-        .or_else(|| parse_minutes_in_text(&s(&ex["detail"])))
-        .or_else(|| parse_minutes_in_text(&s(&ex["summary"])));
-    mins.map(|m| m.saturating_mul(60_000)).unwrap_or(300_000)
-}
-
 pub fn expire_takeover_approvals(hive: &Hive, agent: i64) {
     let ts = now();
     if agent > 0 {
         hive.db.run("update approvals set status='expired', decided_at=? where status='pending' and agent_id=? and (action='take_over' or tool in ('mac_take_over','windows_take_over'))", args!(ts, agent));
-        hive.clear_takeover_fast_mode(agent);
     } else {
-        let expired = hive.db.all("update approvals set status='expired', decided_at=?1 where status='pending' and (action='take_over' or tool in ('mac_take_over','windows_take_over')) and (at < ?1 - 90000 or (task_id > 0 and exists (select 1 from tasks t where t.id=approvals.task_id and t.status not in ('working','open')))) returning agent_id", args!(ts));
-        for row in expired {
-            let aid = row["agent_id"].as_i64().unwrap_or(0);
-            if aid > 0 && !has_active_takeover_lock(hive, aid) {
-                hive.clear_takeover_fast_mode(aid);
-            }
-        }
+        hive.db.run("update approvals set status='expired', decided_at=?1 where status='pending' and (action='take_over' or tool in ('mac_take_over','windows_take_over')) and (at < ?1 - 90000 or (task_id > 0 and exists (select 1 from tasks t where t.id=approvals.task_id and t.status not in ('working','open'))))", args!(ts));
     }
 }
 
@@ -653,23 +601,6 @@ pub fn decide_approval(hive: &Arc<Hive>, id: &str, body: &Value) -> Result<Value
     row["always_allow_saved"] = json!(always);
     row["can_always_allow"] = json!(!ASK_FIRST.contains(&action_k.as_str()));
     let aid = ex["agent_id"].as_i64().unwrap_or(0);
-    let tool_k = s(&ex["tool"]);
-    if is_takeover_approval(&tool_k, &action_k) {
-        let eff_aid = if aid > 0 {
-            aid
-        } else if tid > 0 {
-            hive.db.get("select agent_id from tasks where id=?", args!(tid)).and_then(|r| r["agent_id"].as_i64()).unwrap_or(0)
-        } else {
-            0
-        };
-        if eff_aid > 0 {
-            if approved {
-                hive.activate_takeover_fast_mode(eff_aid, parse_takeover_duration_ms(&ex));
-            } else if !has_active_takeover_lock(hive, eff_aid) {
-                hive.clear_takeover_fast_mode(eff_aid);
-            }
-        }
-    }
     clear_session_waiting_on_approval(hive, aid, tid, approved, if approved { "approval_approved" } else if ignored { "approval_ignored" } else { "approval_denied" });
     if let Some((exec_tool, exec_args, silent_flag)) = direct_spec {
         let task_settled = tid > 0 && hive.db.get("select status from tasks where id=?", args!(tid))
@@ -971,7 +902,7 @@ mod takeover_approval_tests {
     use crate::{db::Db, hive::Engine};
 
     #[test]
-    fn approving_takeover_activates_fast_mode_without_mutating_task_model_and_clears_on_expire_or_deny() {
+    fn takeover_approval_preserves_agent_model_and_effort_without_hardcoded_override() {
         let eng = Engine::Antigravity { cmd: String::new(), env: vec![] };
         let hive = Hive::new(Db::open(":memory:"), std::env::temp_dir(), None, eng.clone(), String::new(), String::new());
         hive.seed_agy_models(&["gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-medium"]);
@@ -979,25 +910,15 @@ mod takeover_approval_tests {
         let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,at,updated) values(0,'agy','worker','w1','working',?,?)", args!(ts, ts));
         let tid = hive.db.run("insert into tasks(request_id,project,title,quote,nodes,level,status,agent_id,provider,model,effort,at,updated) values(0,'hive','GUI step','Click button','[]','normal','working',?,'antigravity','gemini-4-neon','xhigh',?,?)", args!(aid, ts, ts));
         hive.db.run("update agents set task_id=? where id=?", args!(tid, aid));
-        assert_eq!(parse_takeover_duration_ms(&json!({"detail":"4m"})), 240_000);
-        assert_eq!(parse_takeover_duration_ms(&json!({"detail":"3 minutes"})), 180_000);
-        assert_eq!(parse_takeover_duration_ms(&json!({"exec_json":"{\"args\":{\"minutes\":7}}"})), 420_000);
-        assert_eq!(parse_takeover_duration_ms(&json!({"detail":"500ms"})), 300_000);
 
         let apr = create_approval(&hive, (tid, aid), ("mac_take_over", "take_over"), ("Need mouse", "5m", "tk-1"), ("", ""));
-        assert!(!hive.is_takeover_fast_active(aid));
         decide_approval(&hive, &s(&apr["id"]), &json!({"action": "approve"})).unwrap();
-        assert!(hive.is_takeover_fast_active(aid));
         let row = hive.db.get("select model, effort from tasks where id=?", args!(tid)).unwrap();
         assert_eq!((s(&row["model"]).as_str(), s(&row["effort"]).as_str()), ("gemini-4-neon", "xhigh"));
-
-        expire_takeover_approvals(&hive, aid);
-        assert!(!hive.is_takeover_fast_active(aid));
         assert_eq!(hive.resolve_worker_selection(&eng, &s(&row["model"]), &s(&row["effort"])).unwrap(), ("gemini-4-neon-xhigh".into(), "xhigh".into()));
 
-        hive.activate_takeover_fast_mode(aid, 300_000);
         let apr2 = create_approval(&hive, (tid, aid), ("mac_take_over", "take_over"), ("Need mouse again", "5m", "tk-2"), ("", ""));
-        decide_approval(&hive, &s(&apr2["id"]), &json!({"action": "deny"})).unwrap();
-        assert!(!hive.is_takeover_fast_active(aid));
+        expire_takeover_approvals(&hive, aid);
+        assert_eq!(s(&hive.db.get("select status from approvals where id=?", args!(s(&apr2["id"]))).unwrap()["status"]), "expired");
     }
 }

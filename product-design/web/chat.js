@@ -1394,60 +1394,52 @@ export function renderOwnerMessagePartsHtml(text, esc, opts = {}) {
   }).join('');
 }
 
-export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, delegateRoot = '#v5-root, #view' } = {}) {
-  const lb = { zoom: 1, panX: 0, panY: 0, fitW: 0, fitH: 0, nativeZoom: 2, maxZoom: 6, dragging: false, moved: false, justDragged: false, startX: 0, startY: 0, basePanX: 0, basePanY: 0, pointers: new Map(), pinchDist: 0, pinchZoom: 1 };
-  const vp = () => [globalThis.innerWidth || 1280, globalThis.innerHeight || 800];
+export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn, inBtn, nativeBtn, prevBtn, nextBtn, countEl, delegateRoot = '#v5-root, #view' } = {}) {
+  const lb = { zoom: 1, panX: 0, panY: 0, fitW: 0, fitH: 0, nativeZoom: 2, maxZoom: 6, dragging: false, moved: false, justDragged: false, startX: 0, startY: 0, basePanX: 0, basePanY: 0, pointers: new Map(), pinchDist: 0, pinchZoom: 1, items: [], index: 0 };
+  let lastTrigger = null;
+  const vp = () => [globalThis.innerWidth || 1280, globalThis.innerHeight || 800], isIcon = s => /(?:^|\/)icon\.png(?:$|\?)/i.test(String(s || ''));
+  const collectItems = (el, src, title) => {
+    const scope = el?.closest?.('.task-ws, .v5-task-ov-inner, .v5-amsg-body, .md-rich, .v5-logs-wrap, #view');
+    if (!scope?.querySelectorAll) return { items: [{ src, title }], index: 0 };
+    const seen = new Set(), items = [];
+    for (const node of scope.querySelectorAll('img')) { const u = (!node.closest?.('.v5-brand, .hive-pill, .empty, #img-lightbox') && (node.currentSrc || node.getAttribute?.('src'))) || ''; if (u && !isIcon(u) && !seen.has(u)) { seen.add(u); items.push({ src: u, title: node.alt || node.getAttribute?.('alt') || 'Image' }); } }
+    if (!items.length) return { items: [{ src, title }], index: 0 };
+    const idx = items.findIndex(x => x.src === src || x.src.endsWith(src) || src.endsWith(x.src));
+    if (idx < 0) { items.unshift({ src, title }); return { items, index: 0 }; }
+    return { items, index: idx };
+  };
+  const updateNav = () => { const m = lb.items.length > 1; if (prevBtn) prevBtn.hidden = !m; if (nextBtn) nextBtn.hidden = !m; if (countEl) { countEl.hidden = !m; countEl.textContent = m ? `${lb.index + 1} / ${lb.items.length}` : ''; } };
   const measure = () => { if (!img) return; const [vw, vh] = vp(), m = lightboxNativeZoom({ naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, viewportWidth: vw, viewportHeight: vh }); lb.fitW = img.offsetWidth > 0 ? img.offsetWidth : m.fitW; lb.fitH = img.offsetHeight > 0 ? img.offsetHeight : m.fitH; lb.nativeZoom = m.nativeZoom; lb.maxZoom = m.maxZoom; };
   const apply = (instant = false) => {
-    if (!img) return;
-    const [vw, vh] = vp(), c = clampLightboxPan({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh });
-    lb.panX = c.panX; lb.panY = c.panY;
-    if (lb.zoom <= 1.001) { lb.zoom = 1; lb.panX = 0; lb.panY = 0; }
+    if (!img) return; const [vw, vh] = vp(), c = clampLightboxPan({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh });
+    lb.panX = c.panX; lb.panY = c.panY; if (lb.zoom <= 1.001) { lb.zoom = 1; lb.panX = 0; lb.panY = 0; }
     img.classList.toggle('zoomed', lb.zoom > 1.01); img.classList.toggle('dragging', lb.dragging); img.classList.toggle('pinching', instant && !lb.dragging);
     img.style.transform = `translate3d(${lb.panX.toFixed(2)}px,${lb.panY.toFixed(2)}px,0) scale(${lb.zoom.toFixed(4)})`;
     if (pctBtn) pctBtn.textContent = lb.zoom <= 1.01 ? 'Fit' : `${Math.round(lb.zoom * 100)}%`;
     if (nativeBtn) { nativeBtn.textContent = (img.naturalWidth > 0 && lb.fitW > 0 && (img.naturalWidth / lb.fitW) > 1.05) ? '1:1' : '2×'; nativeBtn.classList.toggle('on', lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08); }
   };
   const reset = () => { lb.zoom = 1; lb.panX = 0; lb.panY = 0; lb.dragging = false; apply(false); };
-  const zoomTo = (nextZoom, cx = vp()[0] / 2, cy = vp()[1] / 2, instant = false) => {
-    if (!lb.fitW) measure();
-    const [vw, vh] = vp(), r = zoomLightboxAt({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nextZoom, cursorX: cx, cursorY: cy, centerX: vw / 2, centerY: vh / 2, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh, maxZoom: lb.maxZoom });
-    lb.zoom = r.zoom; lb.panX = r.panX; lb.panY = r.panY; apply(instant);
-  };
-  const open = (src, title = 'Photo') => {
-    if (!dlg || !img || !src) return;
-    lb.pointers.clear(); lb.dragging = false; lb.moved = false; lb.justDragged = false;
-    img.alt = title || 'Photo'; img.src = src; reset();
-    if (!dlg.open) dlg.showModal();
-    if (img.complete && img.naturalWidth > 0) { measure(); apply(true); }
+  const zoomTo = (nextZoom, cx = vp()[0] / 2, cy = vp()[1] / 2, instant = false) => { if (!lb.fitW) measure(); const [vw, vh] = vp(), r = zoomLightboxAt({ zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nextZoom, cursorX: cx, cursorY: cy, centerX: vw / 2, centerY: vh / 2, fitW: lb.fitW, fitH: lb.fitH, viewportWidth: vw, viewportHeight: vh, maxZoom: lb.maxZoom }); lb.zoom = r.zoom; lb.panX = r.panX; lb.panY = r.panY; apply(instant); };
+  const showCurrent = () => { const cur = lb.items[lb.index]; if (!cur || !img) return; img.alt = cur.title || 'Photo'; img.src = cur.src; reset(); updateNav(); if (img.complete && img.naturalWidth > 0) { measure(); apply(true); } };
+  const step = delta => { if (lb.items.length < 2) return false; lb.index = (lb.index + (delta > 0 ? 1 : -1) + lb.items.length) % lb.items.length; showCurrent(); return true; };
+  const open = (src, title = 'Photo', items = null, startIndex = -1) => {
+    if (!dlg || !img || !src) return; lb.pointers.clear(); lb.dragging = false; lb.moved = false; lb.justDragged = false;
+    if (Array.isArray(items) && items.length) { lb.items = items.map(x => typeof x === 'string' ? { src: x, title: 'Image' } : { src: x.src, title: x.title || 'Image' }).filter(x => x.src); lb.index = startIndex >= 0 && startIndex < lb.items.length ? startIndex : Math.max(0, lb.items.findIndex(x => x.src === src)); }
+    else { const col = collectItems(lastTrigger || globalThis.event?.target || null, src, title); lb.items = col.items; lb.index = col.index; }
+    lastTrigger = null; showCurrent(); if (!dlg.open) dlg.showModal();
   };
   if (img && dlg) {
     img.addEventListener('load', () => { measure(); reset(); });
-    dlg.addEventListener('click', e => { if (!lb.justDragged && !e.target.closest('#lb-img, .lb-controls')) { e.preventDefault(); e.stopPropagation(); dlg.close(); } });
+    dlg.addEventListener('click', e => { if (!lb.justDragged && !e.target.closest('#lb-img, .lb-controls, .lb-nav')) { e.preventDefault(); e.stopPropagation(); dlg.close(); } });
     img.addEventListener('click', e => { if (lb.justDragged) return; e.stopPropagation(); measure(); zoomTo(lb.zoom > 1.01 ? 1 : lb.nativeZoom, e.clientX, e.clientY, false); });
     dlg.addEventListener('wheel', e => { if (!dlg.open) return; e.preventDefault(); e.stopPropagation(); zoomTo(lb.zoom * Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0028)), e.clientX, e.clientY, true); }, { passive: false });
-    stage?.addEventListener('pointerdown', e => {
-      if (e.target.closest('.lb-controls')) return;
-      lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (lb.pointers.size === 2) { const [p1, p2] = [...lb.pointers.values()]; lb.pinchDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)); lb.pinchZoom = lb.zoom; lb.dragging = false; lb.moved = true; return; }
-      if (e.target === img && lb.zoom > 1.01) { lb.startX = e.clientX; lb.startY = e.clientY; lb.basePanX = lb.panX; lb.basePanY = lb.panY; lb.moved = false; img.setPointerCapture?.(e.pointerId); }
-    });
-    stage?.addEventListener('pointermove', e => {
-      if (!lb.pointers.has(e.pointerId)) return;
-      lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (lb.pointers.size === 2 && lb.pinchDist > 0) { const [p1, p2] = [...lb.pointers.values()]; zoomTo(lb.pinchZoom * (Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)) / lb.pinchDist), (p1.x + p2.x) / 2, (p1.y + p2.y) / 2, true); return; }
-      if (lb.pointers.size === 1 && lb.zoom > 1.01 && (e.buttons || e.pointerType === 'touch')) {
-        const dx = e.clientX - lb.startX, dy = e.clientY - lb.startY;
-        if (!lb.moved && Math.hypot(dx, dy) > 4) { lb.moved = true; lb.dragging = true; }
-        if (lb.dragging) { lb.panX = lb.basePanX + dx; lb.panY = lb.basePanY + dy; apply(true); }
-      }
-    });
+    stage?.addEventListener('pointerdown', e => { if (e.target.closest('.lb-controls, .lb-nav')) return; lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (lb.pointers.size === 2) { const [p1, p2] = [...lb.pointers.values()]; lb.pinchDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)); lb.pinchZoom = lb.zoom; lb.dragging = false; lb.moved = true; return; } if (e.target === img && lb.zoom > 1.01) { lb.startX = e.clientX; lb.startY = e.clientY; lb.basePanX = lb.panX; lb.basePanY = lb.panY; lb.moved = false; img.setPointerCapture?.(e.pointerId); } });
+    stage?.addEventListener('pointermove', e => { if (!lb.pointers.has(e.pointerId)) return; lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (lb.pointers.size === 2 && lb.pinchDist > 0) { const [p1, p2] = [...lb.pointers.values()]; zoomTo(lb.pinchZoom * (Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)) / lb.pinchDist), (p1.x + p2.x) / 2, (p1.y + p2.y) / 2, true); return; } if (lb.pointers.size === 1 && lb.zoom > 1.01 && (e.buttons || e.pointerType === 'touch')) { const dx = e.clientX - lb.startX, dy = e.clientY - lb.startY; if (!lb.moved && Math.hypot(dx, dy) > 4) { lb.moved = true; lb.dragging = true; } if (lb.dragging) { lb.panX = lb.basePanX + dx; lb.panY = lb.basePanY + dy; apply(true); } } });
     const endPtr = e => { lb.pointers.delete(e.pointerId); if (lb.pointers.size < 2) lb.pinchDist = 0; if (!lb.pointers.size) { if (lb.moved) { lb.justDragged = true; setTimeout(() => { lb.justDragged = false; }, 0); } lb.dragging = false; lb.moved = false; img.classList.remove('dragging', 'pinching'); } };
     stage?.addEventListener('pointerup', endPtr); stage?.addEventListener('pointercancel', endPtr);
-    outBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom / 1.35); });
-    inBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom * 1.35); });
-    pctBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); lb.zoom > 1.01 ? reset() : zoomTo(lb.nativeZoom); });
-    nativeBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); });
+    outBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom / 1.35); }); inBtn?.addEventListener('click', e => { e.stopPropagation(); zoomTo(lb.zoom * 1.35); });
+    pctBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); lb.zoom > 1.01 ? reset() : zoomTo(lb.nativeZoom); }); nativeBtn?.addEventListener('click', e => { e.stopPropagation(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); });
+    prevBtn?.addEventListener('click', e => { e.stopPropagation(); step(-1); }); nextBtn?.addEventListener('click', e => { e.stopPropagation(); step(1); });
     dlg.addEventListener('close', () => { lb.pointers.clear(); reset(); });
     globalThis.addEventListener?.('resize', () => { if (dlg.open) { measure(); apply(true); } });
     globalThis.document?.addEventListener('keydown', e => {
@@ -1457,20 +1449,15 @@ export function createImageLightboxController({ dlg, stage, img, outBtn, pctBtn,
       else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomTo(lb.zoom / 1.35); }
       else if (e.key === '0') { e.preventDefault(); reset(); }
       else if (e.key === '1') { e.preventDefault(); measure(); (lb.zoom > 1.01 && Math.abs(lb.zoom - lb.nativeZoom) < 0.08) ? reset() : zoomTo(lb.nativeZoom); }
-      else if (lb.zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); lb.panX += e.key === 'ArrowLeft' ? 80 : e.key === 'ArrowRight' ? -80 : 0; lb.panY += e.key === 'ArrowUp' ? 80 : e.key === 'ArrowDown' ? -80 : 0; apply(false); }
+      else if (lb.zoom <= 1.01 && lb.items.length > 1 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); e.stopPropagation(); step(e.key === 'ArrowLeft' ? -1 : 1); }
+      else if (lb.zoom > 1.01 && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); e.stopPropagation(); lb.panX += e.key === 'ArrowLeft' ? 80 : e.key === 'ArrowRight' ? -80 : 0; lb.panY += e.key === 'ArrowUp' ? 80 : e.key === 'ArrowDown' ? -80 : 0; apply(false); }
     }, true);
-    if (typeof globalThis !== 'undefined') globalThis.__hiveLightboxState = () => ({ open: dlg.open, zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nativeZoom: lb.nativeZoom });
+    if (typeof globalThis !== 'undefined') globalThis.__hiveLightboxState = () => ({ open: dlg.open, zoom: lb.zoom, panX: lb.panX, panY: lb.panY, nativeZoom: lb.nativeZoom, index: lb.index, count: lb.items.length });
   }
-  globalThis.document?.addEventListener('click', e => {
-    const t = e.target?.tagName === 'IMG' ? e.target : null;
-    if (!t || !t.closest(delegateRoot) || t.closest('.v5-brand, .hive-pill, .empty, [onclick*="openLightbox"], #img-lightbox')) return;
-    const src = t.currentSrc || t.getAttribute('src') || '';
-    if (!src || /(?:^|\/)icon\.png(?:$|\?)/i.test(src)) return;
-    e.preventDefault(); e.stopPropagation(); open(src, t.alt || 'Image');
-  });
-  return { open, reset, zoomTo };
+  globalThis.document?.addEventListener('click', e => { lastTrigger = e.target; }, true);
+  globalThis.document?.addEventListener('click', e => { const t = e.target?.tagName === 'IMG' ? e.target : null; if (!t || !t.closest(delegateRoot) || t.closest('.v5-brand, .hive-pill, .empty, [onclick*="openLightbox"], #img-lightbox')) return; const src = t.currentSrc || t.getAttribute('src') || ''; if (!src || isIcon(src)) return; e.preventDefault(); e.stopPropagation(); lastTrigger = t; open(src, t.alt || 'Image'); });
+  return { open, step, reset, zoomTo };
 }
-const AGENT_BRANCH_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
 const agentKindLabel = k => ({ fact: 'Fact', artifact: 'Artifact', question: 'Question', lock_release: 'Lock release', dependency: 'Dependency', handoff: 'Handoff' }[String(k || '').trim().toLowerCase()] || (String(k || '').trim() ? String(k).trim().replace(/_/g, ' ').replace(/^./, c => c.toUpperCase()) : 'Handoff'));
 export function parseAgentMessage(row, { text, resolveTask } = {}) {
   const who = String(row?.who || '').trim(), whoLow = who.toLowerCase();
@@ -1488,11 +1475,10 @@ export function parseAgentMessage(row, { text, resolveTask } = {}) {
 export function renderAgentMessageHtml(msg, { time = '', renderBody, esc = s => String(s ?? ''), openFn = 'openAgentView' } = {}) {
   if (!msg) return '';
   const tid = Number(msg.sourceTaskId) > 0 ? Number(msg.sourceTaskId) : 0, fn = /^[a-zA-Z_$][\w$]*$/.test(openFn) ? openFn : 'openAgentView';
-  const tip = `View agent: ${msg.senderLabel}`;
-  const sender = tid > 0 ? `<button type="button" class="v5-amsg-sender" onclick="${fn}(${tid})" title="${esc(tip)}">${esc(msg.senderLabel)}</button>` : `<span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
-  const kind = msg.kindLabel ? `<span class="v5-amsg-kind">${esc(msg.kindLabel)}</span>` : '', ts = time ? `<time class="v5-amsg-time">${esc(time)}</time>` : '';
-  const openBtn = tid > 0 ? `<button type="button" class="v5-amsg-open" onclick="${fn}(${tid})" title="${esc(tip)}">View agent ›</button>` : '';
-  const end = (ts || openBtn) ? `<span class="v5-amsg-end">${ts}${openBtn}</span>` : '';
+  const showKind = String(msg.kindLabel || '').trim().toLowerCase() === 'question', kind = showKind ? `<span class="v5-amsg-kind">${esc(msg.kindLabel)}</span>` : '', ts = time ? `<time class="v5-amsg-time">${esc(time)}</time>` : '';
+  const inner = `<span class="v5-amsg-lbl">Message from agent</span><span class="v5-amsg-sender">${esc(msg.senderLabel)}</span>`;
+  const lead = tid > 0 ? `<button type="button" class="v5-amsg-nav" onclick="${fn}(${tid})" title="${esc(`Open agent: ${msg.senderLabel}`)}">${inner}</button>` : inner;
+  const end = ts ? `<span class="v5-amsg-end">${ts}</span>` : '';
   const body = renderBody ? renderBody(msg.body) : `<div class="md-rich"><p>${esc(msg.body)}</p></div>`;
-  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd"><span class="v5-amsg-ic">${AGENT_BRANCH_SVG}</span><span class="v5-amsg-lbl">Message from agent</span>${sender}${kind}${end}</header><div class="v5-amsg-body">${body}</div></article>`;
+  return `<article class="v5-amsg" role="note" aria-label="Message from agent ${esc(msg.senderLabel)}"><header class="v5-amsg-hd">${lead}${kind}${end}</header><div class="v5-amsg-body">${body}</div></article>`;
 }
