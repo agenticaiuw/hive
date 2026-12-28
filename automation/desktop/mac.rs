@@ -228,12 +228,13 @@ fn pulse_native_banner(t: Target) -> Result<(), String> {
 }
 static PROMPT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-pub fn give_back() {
+pub fn give_back() -> Value {
     let pid = PROMPT_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
     if pid > 1 { unsafe { kill(pid as i32, 15); } }
     if HANDED.lock().unwrap().take().is_some() {
         control_indicator(None);
     }
+    json!({ "text": "Handed Mac back.", "handed_back": true })
 }
 pub fn handed() -> bool {
     check_handed().is_ok()
@@ -439,18 +440,23 @@ pub fn take_over(a: &Value) -> Result<Value, String> {
             *held = None; drop(held); control_indicator(None); break;
         }
     });
-    let mut shot = match screenshot("") {
+    let shot = match screenshot("") {
         Ok(shot) => shot,
         Err(e) => {
             give_back();
             return Err(e);
         }
     };
+    Ok(takeover_approved_response(shot, minutes))
+}
+fn takeover_approved_response(mut shot: Value, minutes: u64) -> Value {
     shot["text"] = json!(format!(
         "Approved for {minutes}m. Immediately use native mouse/keyboard; no shell commands. Call mac_input(action=\"hand_back\") when done. {}",
         shot["text"].as_str().unwrap_or("")
     ));
-    Ok(shot)
+    shot["fast_mode_recommended"] = json!(true);
+    shot["lease_minutes"] = json!(minutes);
+    shot
 }
 fn away() -> bool {
     unsafe {
@@ -1369,5 +1375,16 @@ mod control_tests {
     fn lists_installed_mac_apps() {
         let out = list_apps();
         assert!(out.contains("Installed apps (") && out.contains("Safari"));
+    }
+
+    #[test]
+    fn takeover_and_hand_back_metadata_include_fast_mode_fields() {
+        let approved = takeover_approved_response(json!({"text": "Mac screen.", "images": []}), 7);
+        assert_eq!(approved["fast_mode_recommended"], json!(true));
+        assert_eq!(approved["lease_minutes"], json!(7));
+        assert!(approved["text"].as_str().unwrap_or("").contains("Approved for 7m."));
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let handed_back = give_back();
+        assert_eq!(handed_back["handed_back"], json!(true));
     }
 }

@@ -1,6 +1,6 @@
 //! Shared AI harness integration: connect/detect (Antigravity/Claude/Codex/Cursor/Gemini), deterministic hook enforcement, and stdio MCP.
 use hive_protocol::{canonical_folder, infer_project, normalize_host, normalize_rel_path, write_private_atomic};
-const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it, never leave deferred/future items only as prose (register via add_tasks with depends_on), and never close as `done=true` if a required API key, secret, env var, or owner setup step is still missing (execute any web dashboard/browser steps yourself via `hive_hive:device` first when Safari/Chrome extension is online; only pause with `done=false, why, need` or create an `assignee='owner'` task for genuine human-only blockers). Lead `outcome` with 1–3 crisp sentences and fold deep tables/details under `<details><summary>Details</summary>...</details>` (use clickable `[Label](hive://...)` links, `![caption](/api/files/...)` screenshots for UI changes, optional `outcome_html` / `outcome_diff`, and `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]`; use `done=false, why, need` when blocked or awaiting sign-off). Never echo or duplicate Task outcomes into chat/Logs: once deliverables live in `end_tasks`, keep your visible chat reply to at most 1–2 short pointer lines (<=220 chars) and never expose raw internal IDs like `#88` or `R12`.";
+const DONE_INVARIANT: &str = "Call `end_tasks(task=ID, done=true, outcome=..., outcome_html?, outcome_diff?, influences?)` immediately once each task is verified — never wait until session end or pause just for the owner to try it, never leave deferred/future items only as prose (register via add_tasks with depends_on), and never close as `done=true` if a required API key, secret, env var, or owner setup step is still missing (execute any web dashboard/browser steps yourself via `hive_hive:device` first when Safari/Chrome extension is online; only pause with `done=false, why, need` or create an `assignee='owner'` task for genuine human-only blockers). Keep the full direct answer, root causes, key findings, live bugs caught, recommended fixes, next steps, and visuals directly visible in plain Markdown (NEVER hide important explanations or fixes inside `<details>`); use `<details><summary>Logs</summary>...</details>` ONLY for raw command/test logs, stack traces, or huge file/SHA dumps, and omit `<details>` entirely otherwise (use clickable `[Label](hive://...)` links, `![caption](/api/files/...)` screenshots for UI changes, optional `outcome_html` / `outcome_diff`, and `influences:[{kind:'rule'|'memory',id,default_action,changed_to}]`; use `done=false, why, need` when blocked or awaiting sign-off). Never echo or duplicate Task outcomes into chat/Logs: once deliverables live in `end_tasks`, keep your visible chat reply to at most 1–2 short pointer lines (<=220 chars) and never expose raw internal IDs like `#88` or `R12`.";
 const RULE_CAPTURE: &str = "Save durable corrections in Hive via `add_tasks.rules` or `add_rule` and confirm the rule ID before writing local memory. Default to `folder:<cwd>` (project scope); use `scope=\"\"` ONLY for truly domain-independent principles that cannot conflict with other project types (e.g. games needing WASD), and ask the owner when global vs project scope is ambiguous. Skip one-offs, duplicates and secrets.";
 const MEMORY_INVARIANT: &str = "Save durable facts/contacts/playbooks via `memory` or `objects` (never secrets, logs, or `instruction_ledger`) and search them before asking.";
 pub fn urlencode(v: &str) -> String {
@@ -400,7 +400,7 @@ pub mod hook {
     fn can_run_before_add_tasks(e: &Value, tname: &str) -> bool {
         match norm_tool_base(e, tname).as_str() {
             "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "grep_search" | "find_by_name" | "list_dir" | "glob" | "grep" | "read" | "ls" | "search_web" | "read_url_content" | "list_resources" | "read_resource"
-            | "get_rules" | "task_status" | "sessions" | "ask_owner" | "add_tasks" | "end_tasks" | "history" | "inspect" | "report_progress" | "request_help" | "update_steps" | "update_focus" | "manage_subagents" | "manage_task" => true,
+            | "get_rules" | "task_status" | "sessions" | "ask_owner" | "add_tasks" | "add_rule" | "end_tasks" | "history" | "inspect" | "report_progress" | "request_help" | "update_steps" | "update_focus" | "manage_subagents" | "manage_task" => true,
             "memory" => matches!(tool_action(e).as_str(), "search" | "get" | "list"),
             "objects" => matches!(tool_action(e).as_str(), "" | "list" | "get" | "search"),
             "ui" => matches!(tool_action(e).as_str(), "list_apps" | "search_addons" | "settings_catalog"),
@@ -596,6 +596,7 @@ pub mod hook {
                     if let Some(sf) = seen_file.map(|p| p.with_file_name("active-sessions.json")) { super::remember_session_at(&sf, harness, &exp_folder, session); }
                 }
             }
+            if !delegated && hook_state::tool_saves_rule(e, &norm_tool_base(e, &tname)) { hook_state::clear_pending_rule_cue(&state_path, session); }
             if !delegated && norm_tool_base(e, &tname) == "end_tasks" { hook_state::invalidate_cache(&state_path, &format!("open_tasks:{session}")); hook_state::clear_stop_blocks(&state_path, session); }
             if !delegated && is_ask_owner(e, &tname) { hook_state::mark_task_recorded(&state_path, prompt_sid, false); hook_state::set_flag(&state_path, session, "paused_needs"); }
             if is_edit { hook_state::set_flag(&state_path, session, "edited"); }
@@ -669,13 +670,14 @@ pub mod hook {
                     notes.push(format!("Hive rules for `{ctx_lbl}` (cite `[R<id>]` when enforcing):\n{}", hits.join("\n")));
                 }
             }
+            if !delegated { if let Some((k, m)) = hook_state::pretool_dirty_commit_nudge(&state_path, session, &folder, is_edit, shell_cmd(e).is_some_and(|c| git_commit_target(c, &folder).is_some())) { if !seen.mark_once(&k) { notes.push(m); } } }
             notes.extend(super::read_set::on_pre_tool(&rs_path, session, &folder, e, true));
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
 
         if event == "PostToolUse" {
             let (notes, tname) = (super::read_set::on_post_tool(&rs_path, session, &folder, e), tool_name(e));
-            if !delegated { let _ = observe_subagent_tool(hive, &state_path, session, e, tname, true); } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), tname, &touched_path(e, &folder), shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
+            if !delegated { if e["is_error"] != true && e["error"].as_str().is_none_or(|s| s.trim().is_empty()) && hook_state::tool_saves_rule(e, &norm_tool_base(e, tname)) { hook_state::clear_pending_rule_cue(&state_path, session); } let _ = observe_subagent_tool(hive, &state_path, session, e, tname, true); } else if let Some((tid, pay)) = hook_state::subagent_heartbeat_payload(&state_path, root_session_id(e), e["agent_id"].as_str().filter(|id| !id.is_empty() && *id != raw_sid).unwrap_or(raw_sid), tname, &touched_path(e, &folder), shell_cmd(e).unwrap_or(""), 20) { let _ = hive("POST", &format!("/api/tasks/{tid}/progress"), Some(&json!({"who": "subagent", "text": pay.to_string()}))); }
             if !folder.is_empty() && matches!(tname, "edit_file" | "write_file" | "Edit" | "Write" | "MultiEdit" | "replace_file_content" | "multi_replace_file_content" | "apply_patch") { let _ = crate::checkpoints::snapshot(Path::new(&folder), session, &format!("after {tname}")); }
             return (!notes.is_empty()).then(|| emit(agy, out_event, &notes.join("\n"))).flatten();
         }
@@ -728,7 +730,7 @@ pub mod hook {
             let pending_untracked = open_res.is_ok().then(|| hook_state::pending_prompt_full(&state_path, prompt_sid)).flatten().and_then(|(preview, full)| if prompt_tracked_in_session(hive, session, open_slice, &full) { hook_state::mark_prompt_cleared(&state_path, prompt_sid, &full); None } else { Some(preview) });
             match hook_state::evaluate_stop_gate_for(&state_path, raw_sid, session, open_res.is_ok(), open_slice, pending_untracked.as_deref(), DONE_INVARIANT) {
                 hook_state::StopDecision::Block(reason) => return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})),
-                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if skip_checks { return check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, mark_idle).flatten(); } }
+                hook_state::StopDecision::Allow { mark_idle, skip_checks } => { if agy && primary { if let Some(r) = hook_state::desktop_wait_inbox_stop_nudge_for(&state_path, raw_sid, session, open_slice) { return Some(json!({"decision": "continue", "reason": r})); } } if !skip_checks { if let Some(r) = hook_state::stop_rule_cue_nudge(&state_path, session) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": r})); } } if skip_checks { return check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, mark_idle).flatten(); } }
             }
             if !folder.is_empty() && Path::new(&folder).is_dir() {
                 if let Ok(rv) = hive("GET", &format!("/api/rules?folder={}&project={}&node={}", urlencode(&folder), urlencode(&project), crate::os::KIND), None) {
@@ -749,10 +751,7 @@ pub mod hook {
                 }
                 let touched = hook_state::touched_files(&state_path, session);
                 if !touched.is_empty() { if let Some(msg) = bloat_report_scoped(&folder, &base_head, &[], &touched) { if !seen.mark_once(&format!("bloat:{session}:{:016x}", fnv1a(&msg))) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": msg})); } } }
-                if hook_state::has_flag(&state_path, session, "acted") {
-                    let n = super::dirty_file_count(&folder);
-                    if n >= 15 && !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": format!("Checkpoint commit reminder: {n} uncommitted files in `{folder}` — verify tests and commit/push this milestone before stopping.")})); }
-                }
+                if let Some(reason) = hook_state::check_dirty_stop(&state_path, session, &folder, super::dirty_file_count(&folder)) { if !seen.mark_once(&format!("dirty_ckpt:{session}:{}", stop_bucket())) { return Some(json!({"decision": if agy { "continue" } else { "block" }, "reason": reason})); } }
             }
             if let Some(wake) = check_stop_inbox(hive, &state_path, prompt_sid, session, agy, rt_ctx, false) { return wake; }
             if open_res.is_ok() {
@@ -811,7 +810,7 @@ pub mod hook {
             for n in super::read_set::drain_peer_notices(&rs_path, session) { out += &format!("{n}\n"); }
             if hook_state::has_flag(&state_path, session, "r326_remind") {
                 hook_state::set_flag_val(&state_path, session, "r326_remind", false);
-                out += "Hive [R326]: Last turn echoed long text in chat after closing tasks — put deliverables in `end_tasks` outcomes (1–3 sentences + `<details>`) and keep visible chat replies to <=1–2 pointer lines.\n";
+                out += "Hive [R326]: Last turn echoed long text in chat after closing tasks — put the full direct answer, root causes, fixes, and visuals visibly in `end_tasks` outcomes (`<details>` ONLY for raw logs/stack traces/SHA dumps) and keep visible chat replies to <=1–2 pointer lines.\n";
             }
         }
         // Codex reports bypassPermissions for the owner's full-access chats too.
@@ -832,6 +831,8 @@ pub mod hook {
             if let Some(pf) = hive_protocol::rules::preflight_alignment_guidance(prompt, in_ws) { out += &format!("{pf}\n"); }
             let (prev_prompts, constraints) = hook_state::session_state(&state_path, session);
             if need_full { append_bullets(&mut out, "Unfinished owner prompts for this session", &prev_prompts); append_bullets(&mut out, "Anchored session constraints (follow strictly)", &constraints); }
+            if let Some(cn) = hook_state::dirty_commit_notice_for_prompt(&state_path, session, &folder) { out += &format!("{cn}\n"); }
+            if let Some(rc) = hook_state::observe_prompt_rule_cue(&state_path, session, prompt) { out += &format!("{rc}\n"); }
             if reachable {
                 hook_state::record_prompt(&state_path, session, prompt); hook_state::set_flag_val(&state_path, session, "acted", false); hook_state::set_flag_val(&state_path, session, "paused_needs", false);
                 if env_sid.is_none() { for nt in tasks.iter().filter(|t| t["status"] == "needs") { if let Some(nid) = nt["id"].as_i64() { let _ = hive("POST", &format!("/api/tasks/{nid}/progress"), Some(&json!({"who":"owner","text":prompt,"resume":true}))); } } }
@@ -1168,12 +1169,12 @@ pub mod hook {
                 json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"grep_search","args":{"Query":"codec"}}}),
                 json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"memory","Arguments":{"action":"search","query":"codec"}}}}),
                 json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"objects","Arguments":{"action":"list","kind":"fact"}}}}),
+                json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_rule","Arguments":{"scope":"","rule":"r","quote":"q"}}}}),
             ] { assert!(handle_with_seen(&ok_ev, "antigravity", "PreToolUse", &hive, Some(&seen)).is_none(), "read-only tool must be allowed before add_tasks: {ok_ev}"); }
             let edit_ev = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"edit_file","args":{"Path":"a.py","Target":"x","Replacement":"y"}}});
             let run = json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"run_command","args":{"CommandLine":"python3 train.py"}}});
             for bad_ev in [
                 &edit_ev, &run,
-                &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"add_rule","Arguments":{"scope":"","rule":"r","quote":"q"}}}}),
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"memory","Arguments":{"action":"save_profile","key":"k","value":"v"}}}}),
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"ui","Arguments":{"action":"publish_app","slug":"demo","html":"<svg/>"}}}}),
                 &json!({"hookEventName":"PreToolUse","conversationId":"t-1","workspacePaths":[&dir_s],"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"hive","ToolName":"handoff","Arguments":{"request":"do it"}}}}),

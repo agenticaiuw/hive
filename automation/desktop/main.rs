@@ -1368,8 +1368,19 @@ mod instance_tests {
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let srv = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048]; let n = s.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 { break; }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    let cl = hdr.lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                    if raw.len() >= pos + 4 + cl { break; }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw).into_owned();
             let body = r#"{"token":"minted-browser-tok"}"#;
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             req

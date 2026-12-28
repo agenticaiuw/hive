@@ -12,13 +12,111 @@ pub(super) fn fnv1a(s: &str) -> u64 { s.bytes().fold(0xcbf29ce484222325u64, |h, 
 fn norm_words(s: &str) -> String { s.replace("@[Quote]", " ").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ") }
 fn prompt_fp(s: &str) -> String { let n = norm_words(s); if n.is_empty() { String::new() } else { format!("{:016x}", fnv1a(&n)) } }
 fn push_cleared(s: &mut serde_json::Map<String, Value>, fp: &str) { if fp.is_empty() { return; } let mut cur = str_list(s.get("cleared_prompts").unwrap_or(&Value::Null)); cur.retain(|x| x != fp); cur.push(fp.into()); if cur.len() > 24 { cur.drain(0..cur.len() - 24); } s.insert("cleared_prompts".into(), json!(cur)); }
+fn strip_prompt_wrappers(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(r) = s.strip_prefix("> Follow up on ").or_else(|| s.strip_prefix(">Follow up on ")) {
+        let Some(after) = r.split_once('\n').map(|(_, a)| a.trim_start()).filter(|a| !a.is_empty()) else { break };
+        s = after;
+    }
+    let (mut out, mut cur) = (String::with_capacity(s.len()), s);
+    while let Some(i) = cur.find('[') {
+        out.push_str(&cur[..i]);
+        let tail = &cur[i..]; let low = tail.to_ascii_lowercase();
+        if (low.starts_with("[image ") || low.starts_with("[attachment:")) && tail.contains(']') {
+            out.push(' '); cur = &tail[tail.find(']').unwrap() + 1..];
+        } else { out.push('['); cur = &tail[1..]; }
+    }
+    out.push_str(cur);
+    let cleaned = out.trim();
+    if norm_words(cleaned).is_empty() { s.into() } else { cleaned.into() }
+}
+// Reuse match_tokens stopwords, filtering only extra conversational filler words.
+fn quote_tokens(raw: &str) -> std::collections::HashSet<String> {
+    match_tokens(&strip_prompt_wrappers(raw)).into_iter().filter(|w| {
+        (w.len() >= 3 || w.bytes().any(|b| b.is_ascii_digit()))
+            && !matches!(w.as_str(), "you"|"has"|"had"|"would"|"could"|"bug"|"issue"|"update"|"change"|"want"|"need"|"sure"|"yes"|"more"|"some"|"like"|"very"|"still"|"pls"|"don"|"dont"|"did"|"does"|"always"|"never"|"right"|"here"|"there"|"back"|"same"|"other"|"both"|"each"|"good"|"great"|"next"|"last"|"first"|"again")
+    }).collect()
+}
 fn quote_matches(q: &str, p: &str) -> bool {
-    let (qn, pn) = (norm_words(q), norm_words(p));
+    let (qn, pn) = (norm_words(&strip_prompt_wrappers(q)), norm_words(&strip_prompt_wrappers(p)));
     if qn.is_empty() || pn.is_empty() { return false; }
-    if qn == pn || (qn.len() >= 10 && pn.contains(&qn)) || (pn.len() >= 10 && qn.contains(&pn)) { return true; }
-    let (qw, pw): (Vec<&str>, Vec<&str>) = (qn.split_whitespace().filter(|w| w.len() >= 3).collect(), pn.split_whitespace().filter(|w| w.len() >= 3).collect());
-    let ml = qw.len().min(pw.len());
-    ml >= 2 && { let h = qw.iter().filter(|w| pw.contains(*w)).count(); h >= 2 && h * 2 >= ml }
+    if qn == pn || (qn.len() >= 18 && pn.contains(&qn) && qn.len() * 10 >= pn.len() * 6) || (pn.len() >= 18 && qn.contains(&pn) && pn.len() * 10 >= qn.len() * 6) { return true; }
+    let (qw, pw) = (quote_tokens(q), quote_tokens(p));
+    let (min_l, max_l, hit) = (qw.len().min(pw.len()), qw.len().max(pw.len()), qw.intersection(&pw).count());
+    min_l >= 2 && (hit >= 3 || (hit == 2 && min_l == 2 && max_l <= 4)) && hit * 10 >= min_l * 7 && hit * 10 >= max_l * 5
+}
+fn sync_dirty_flag(p: &Path, session: &str, val: bool) {
+    if has_flag(p, session, "dirty_commit_needed") != val { set_flag_val(p, session, "dirty_commit_needed", val); }
+}
+pub fn atomic_commit_reminder(folder: &str, dirty: usize, hard_gate: bool) -> Option<String> {
+    if folder.trim().is_empty() || dirty < if hard_gate { 10 } else { 6 } { return None; }
+    let act = if hard_gate { "run tests and make focused atomic local `git commit`s before stopping or accumulating more edits" } else { "stage and make a focused local `git commit` for this verified slice now before starting new work" };
+    Some(format!("Checkpoint reminder: {dirty} uncommitted files in `{folder}` — {act}. Local `git commit` is safe, reversible, and needs NO owner approval; do NOT `git push` without approval."))
+}
+pub fn check_dirty_stop(p: &Path, session: &str, folder: &str, dirty: usize) -> Option<String> {
+    if folder.trim().is_empty() { return None; }
+    if (has_flag(p, session, "acted") && dirty >= 10) || dirty >= 20 { sync_dirty_flag(p, session, true); return atomic_commit_reminder(folder, dirty, true); }
+    if dirty < 10 { sync_dirty_flag(p, session, false); }
+    None
+}
+pub fn dirty_commit_notice_for_prompt(p: &Path, session: &str, folder: &str) -> Option<String> {
+    if folder.trim().is_empty() || !has_flag(p, session, "dirty_commit_needed") { return None; }
+    let dirty = super::dirty_file_count(folder);
+    if dirty < 10 { sync_dirty_flag(p, session, false); None } else { atomic_commit_reminder(folder, dirty, true) }
+}
+pub fn pretool_dirty_commit_nudge(p: &Path, session: &str, folder: &str, is_edit: bool, is_commit_cmd: bool) -> Option<(String, String)> {
+    let flagged = !is_commit_cmd && !folder.trim().is_empty() && has_flag(p, session, "dirty_commit_needed");
+    if is_commit_cmd || folder.trim().is_empty() || (!is_edit && !flagged) { return None; }
+    let dirty = super::dirty_file_count(folder);
+    if dirty < 10 { if flagged { sync_dirty_flag(p, session, false); } return None; }
+    ((flagged && dirty >= 10) || (is_edit && dirty >= 15)).then(|| atomic_commit_reminder(folder, dirty, false).map(|m| (format!("pre_ckpt:{session}:{}", now_secs() / 300), m))).flatten()
+}
+fn contains_phrase(low: &str, phrase: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = low[from..].find(phrase) {
+        let (st, en) = (from + rel, from + rel + phrase.len());
+        if (st == 0 || !low.as_bytes()[st - 1].is_ascii_alphanumeric()) && (en == low.len() || !low.as_bytes()[en].is_ascii_alphanumeric()) { return true; }
+        from = st + 1;
+    }
+    false
+}
+pub fn detect_durable_rule_cue(prompt: &str) -> Option<&'static str> {
+    if is_system_only_prompt(prompt) { return None; }
+    let low = strip_prompt_wrappers(prompt).to_ascii_lowercase().replace('’', "'"); let t = low.trim();
+    if t.is_empty() || t.contains("never mind") || t.contains("nevermind") { return None; }
+    let is_q = t.ends_with('?');
+    for ph in ["from now on", "make it a rule", "project rule", "stop doing", "don't ever", "dont ever", "do not ever", "should never", "should always", "never again"] {
+        if contains_phrase(t, ph) && !(is_q && matches!(ph, "should never" | "should always")) { return Some(ph); }
+    }
+    if is_q { return None; }
+    for ph in ["default behavior", "by default"] { if contains_phrase(t, ph) { return Some(ph); } }
+    if t.find("make sure").is_some_and(|i| contains_phrase(t[i + 9..].split(['.', '\n']).next().unwrap_or(""), "always")) { return Some("make sure ... always"); }
+    const DEBUG: &[&str] = &["it never ", "it always ", "this never ", "this always ", "why does", "why is", "why did", "does it always", "is it always", "not always", "hardly ever", "never worked", "never fires", "never triggers", "never returns", "never loads", "never saves", "never runs", "never finishes", "never sends", "always crashes", "always fails", "always hangs", "always returns", "always throws", "where it always", "where it never"];
+    if DEBUG.iter().any(|d| t.contains(d)) { return None; }
+    ["every time", "always", "never"].into_iter().find(|ph| contains_phrase(t, ph))
+}
+pub fn clear_pending_rule_cue(p: &Path, session: &str) {
+    if !session.trim().is_empty() && read_doc(p)["sessions"][sid_key(session)].get("pending_rule_cue").is_some() { mutate(p, session, |s, _| { s.remove("pending_rule_cue"); }); }
+}
+pub fn observe_prompt_rule_cue(p: &Path, session: &str, prompt: &str) -> Option<String> {
+    let Some(cue) = detect_durable_rule_cue(prompt) else { clear_pending_rule_cue(p, session); return None; };
+    if !session.trim().is_empty() { mutate(p, session, |s, now| { s.insert("pending_rule_cue".into(), json!({"cue": cue, "at": now, "reminded": false})); }); }
+    Some(format!("Hive rule-capture trigger ({cue}): the owner's prompt contains a standing preference/rule directive — save it durably via add_tasks.rules or add_rule (default folder:<cwd>; ask before scope='') before finishing."))
+}
+pub fn stop_rule_cue_nudge(p: &Path, session: &str) -> Option<String> {
+    let rc = (!session.trim().is_empty()).then(|| read_doc(p)["sessions"][sid_key(session)]["pending_rule_cue"].clone())?;
+    let cue = rc["cue"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    if (rc["at"].as_u64().unwrap_or(0) > 0 && now_secs().saturating_sub(rc["at"].as_u64().unwrap_or(0)) > 1800) || rc["reminded"] == true { return None; }
+    mutate(p, session, |s, _| { if let Some(o) = s.get_mut("pending_rule_cue").and_then(Value::as_object_mut) { o.insert("reminded".into(), json!(true)); } });
+    Some(format!("Hive rule-capture check ({cue}): the owner's prompt included a standing preference/rule directive, and no rule was saved via `add_rule` or `add_tasks.rules` yet. Save the durable rule via `add_rule` (default `folder:<cwd>`; ask before `scope=''`) or confirm it's a one-off before stopping."))
+}
+pub fn tool_saves_rule(e: &Value, base_tool: &str) -> bool {
+    let has_rule = |o: &Value| o["rule"].as_str().is_some_and(|s| !s.trim().is_empty());
+    [&e["tool_input"], &e["toolCall"]["args"], &e["input"], &e["arguments"], e].iter().flat_map(|r| [*r, &r["Arguments"], &r["arguments"]]).any(|o| match base_tool {
+        "add_rule" => has_rule(o),
+        "add_tasks" => o["rules"].as_array().is_some_and(|arr| arr.iter().any(has_rule)),
+        _ => false,
+    })
 }
 pub fn is_system_only_prompt(prompt: &str) -> bool {
     let trimmed = prompt.trim();
@@ -129,7 +227,18 @@ pub(super) fn extract_subagent_summary(v: &Value) -> String {
     String::new()
 }
 pub fn prompt_tracked_in_tasks(prompt: &str, tasks: &[Value]) -> bool {
-    tasks.iter().any(|t| t["status"].as_str() != Some("dropped") && t["quote"].as_str().is_some_and(|q| quote_matches(q, prompt)))
+    let pn = norm_words(&strip_prompt_wrappers(prompt));
+    tasks.iter().any(|t| {
+        let st = t["status"].as_str().unwrap_or("");
+        if st == "dropped" { return false; }
+        let Some(q) = t["quote"].as_str() else { return false };
+        if st == "done" {
+            let qn = norm_words(&strip_prompt_wrappers(q));
+            !pn.is_empty() && qn == pn && pn.len() >= 20
+        } else {
+            quote_matches(q, prompt)
+        }
+    })
 }
 fn push_capped(arr: &mut Vec<String>, item: String, max_items: usize, max_item: usize, max_total: Option<usize>) {
     let clean = cap_chars(&item.split_whitespace().collect::<Vec<_>>().join(" "), max_item);
@@ -172,8 +281,9 @@ pub fn set_pending_prompt(p: &Path, session: &str, prompt: &str) {
         if !fp.is_empty() && str_list(s.get("cleared_prompts").unwrap_or(&Value::Null)).iter().any(|x| x == &fp) { return; }
         let prepaid = s.get("prepaid_at").and_then(Value::as_u64).unwrap_or(0);
         let pqs = str_list(s.get("prepaid_quotes").unwrap_or(&Value::Null));
-        let hit = (!pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 600 && pqs.iter().any(|q| quote_matches(q, prompt)))
-            || (pqs.is_empty() && prepaid > 0 && now.saturating_sub(prepaid) <= 20);
+        let age = now.saturating_sub(prepaid);
+        let hit = (!pqs.is_empty() && prepaid > 0 && age <= 600 && pqs.iter().any(|q| quote_matches(q, prompt) || (age <= 20 && !quote_tokens(q).is_disjoint(&quote_tokens(prompt)))))
+            || (pqs.is_empty() && prepaid > 0 && age <= 20);
         if hit { push_cleared(s, &fp); s.remove("prepaid_at"); s.remove("prepaid_quotes"); s.remove("pending_prompt"); }
         else { s.insert("pending_prompt".into(), json!({"preview": clean, "text": full, "fp": fp, "at": now})); }
     });
@@ -654,7 +764,9 @@ pub fn extract_substantive_inbox_prompt(raw: &str) -> Option<String> {
     if body.is_empty() || is_system_only_prompt(body) || ["Approved & running ", "Owner APPROVED approval ", "Owner DENIED approval ", "Owner IGNORED approval ", "Owner COMPLETED "].iter().any(|p| body.starts_with(p)) { return None; }
     let clean = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let is_q = clean.contains('?') && clean.split(|c: char| !c.is_alphanumeric()).any(|w| w.chars().count() >= 2);
-    if !is_q && (clean.len() < 10 || clean.split_whitespace().count() < 2) { return None; }
+    let is_ack = matches!(clean.to_ascii_lowercase().trim_end_matches(['.', '!']).trim(),
+        "ok" | "okay" | "thanks" | "thank you" | "got it" | "sounds good" | "looks good" | "lgtm" | "go ahead" | "yes please" | "no thanks");
+    if is_ack || (!is_q && clean.split_whitespace().count() < 2) { return None; }
     Some(cap_chars(&clean, 800))
 }
 pub fn track_inbox_owner_prompts<S: AsRef<str>>(p: &Path, session: &str, msgs: &[S]) {
@@ -1049,5 +1161,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&desk_brain);
         let _ = fsrv.join(); let _ = std::fs::remove_dir_all(&cdir);
         for f in [&db, &cp, &clr] { let _ = std::fs::remove_file(f); }
+    }
+
+    #[test]
+    fn commit_reminders_prompt_tracking_and_rule_cues() {
+        let p = std::env::temp_dir().join(format!("hive-hs-new-{}.json", std::process::id())); let _ = std::fs::remove_file(&p);
+        let (soft, hard) = (atomic_commit_reminder("/repo", 6, false).unwrap(), atomic_commit_reminder("/repo", 10, true).unwrap());
+        assert!(atomic_commit_reminder("/repo", 5, false).is_none() && atomic_commit_reminder("/repo", 9, true).is_none());
+        assert!(soft.contains("6 uncommitted files") && soft.contains("local `git commit`") && soft.contains("NO owner approval") && soft.contains("do NOT `git push`") && !soft.contains("commit & push") && !soft.contains("commit/push"));
+        assert!(hard.contains("10 uncommitted files") && hard.contains("atomic local `git commit`s") && hard.contains("do NOT `git push`"));
+        assert!(check_dirty_stop(&p, "ds1", "/repo", 15).is_none()); set_flag(&p, "ds1", "acted");
+        assert!(check_dirty_stop(&p, "ds1", "/repo", 10).is_some() && has_flag(&p, "ds1", "dirty_commit_needed"));
+        assert!(check_dirty_stop(&p, "ds1", "/repo", 5).is_none() && !has_flag(&p, "ds1", "dirty_commit_needed"));
+        assert!(check_dirty_stop(&p, "ds2", "/repo", 20).is_some() && has_flag(&p, "ds2", "dirty_commit_needed"));
+        let old = [json!({"id":1,"status":"done","quote":"Please fix the bug in the app and check the sidebar"}), json!({"id":2,"status":"done","quote":"Can you update the homepage layout and add unit tests"}), json!({"id":3,"status":"done","quote":"run tests"}), json!({"id":4,"status":"done","quote":"Ship the sidebar animation polish and verify tests"})];
+        for np in ["Please check the logs", "Can you fix the header color", "Fix the sidebar padding and also add dark mode tests", "run tests", "[Image 1: login.png] fix the login button alignment", "> Follow up on \"Old Task\"\n\nexplain the auth flow"] { assert!(!prompt_tracked_in_tasks(np, &old), "fp: {np}"); }
+        assert!(prompt_tracked_in_tasks("Ship the sidebar animation polish and verify tests", &old) && prompt_tracked_in_tasks("[Image 1: shot.png] Ship the sidebar animation polish and verify tests", &old));
+        let open = [json!({"id":9,"status":"open","quote":"fix the login button alignment"})];
+        assert!(prompt_tracked_in_tasks("[Image 1: login.png] fix the login button alignment", &open) && prompt_tracked_in_tasks("> Follow up on \"UI\"\n\nfix the login button alignment", &open));
+        assert_eq!((extract_substantive_inbox_prompt("From owner: fix bug").as_deref(), extract_substantive_inbox_prompt("From owner: [Image 1: a.png] align this").as_deref(), extract_substantive_inbox_prompt("From owner: ok"), extract_substantive_inbox_prompt("From owner: looks good")), (Some("fix bug"), Some("[Image 1: a.png] align this"), None, None));
+        set_pending_prompt(&p, "si", "[Image 1: shot.png] fix padding"); set_pending_prompt(&p, "sq", "> Follow up on \"Alpha\"\n\nwhy did CI fail?");
+        assert_eq!((pending_prompt(&p, "si").as_deref(), pending_prompt(&p, "sq").as_deref()), (Some("[Image 1: shot.png] fix padding"), Some("> Follow up on \"Alpha\" why did CI fail?")));
+        mark_task_recorded_with(&p, "sp1", true, &["Fix 0-units bug".into()]); set_pending_prompt(&p, "sp1", "0 units spent? fix metering right now");
+        mark_task_recorded_with(&p, "sp2", true, &["Fix auth redirect".into()]); set_pending_prompt(&p, "sp2", "Change the sidebar color");
+        assert!(pending_prompt(&p, "sp1").is_none() && pending_prompt(&p, "sp2").is_some());
+        for (pr, exp) in [("Always run cargo test", Some("always")), ("Never use mocks", Some("never")), ("From now on commit atomically", Some("from now on")), ("Make it a rule to keep diffs small", Some("make it a rule")), ("Add a project rule", Some("project rule")), ("By default scope locally", Some("by default")), ("Change default behavior", Some("default behavior")), ("Stop doing that", Some("stop doing")), ("Don't ever push", Some("don't ever")), ("Should never hide errors", Some("should never")), ("Should always test", Some("should always")), ("Make sure you always verify", Some("make sure ... always")), ("Every time add a test", Some("every time")), ("Never again skip tests", Some("never again")), ("Why does it always jump?", None), ("Is it always slow?", None), ("It never saves", None), ("Fix where it always crashes", None), ("Never mind, skip", None), ("Refactor utils.rs", None), ("[Notice] All your background tasks have been stopped due to server restart", None)] { assert_eq!(detect_durable_rule_cue(pr), exp, "{pr}"); }
+        assert!(observe_prompt_rule_cue(&p, "rc1", "From now on always use atomic commits").is_some_and(|c| c.contains("Hive rule-capture trigger (from now on):") && c.contains("add_tasks.rules or add_rule")));
+        assert!(stop_rule_cue_nudge(&p, "rc1").is_some_and(|m| m.contains("from now on") && m.contains("add_rule")) && stop_rule_cue_nudge(&p, "rc1").is_none());
+        assert!(tool_saves_rule(&json!({"toolCall":{"args":{"Arguments":{"rule":"r","scope":"folder:/r","quote":"q"}}}}), "add_rule") && tool_saves_rule(&json!({"tool_input":{"title":"t","rules":[{"rule":"r","scope":"folder:/r","quote":"q"}]}}), "add_tasks") && !tool_saves_rule(&json!({"tool_input":{"title":"t","rules":[]}}), "add_tasks"));
+        clear_pending_rule_cue(&p, "rc1"); assert!(stop_rule_cue_nudge(&p, "rc1").is_none());
+        assert!(observe_prompt_rule_cue(&p, "rc2", "Never skip tests").is_some() && observe_prompt_rule_cue(&p, "rc2", "Refactor utils.rs").is_none() && stop_rule_cue_nudge(&p, "rc2").is_none());
+        let _ = std::fs::remove_file(&p);
     }
 }
