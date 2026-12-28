@@ -444,23 +444,133 @@ struct ChatTests {
         precondition(!VoiceEngine.isSilentAudio(samples: softSpeech), "Real soft speech must NEVER be rejected as silent")
         let shortCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 3.0)
         let longCaps = VoiceEngine.transcriptionTimeouts(durationSeconds: 90.0)
-        precondition(shortCaps.noPartialSeconds <= 6.0 && shortCaps.maxSeconds <= 12.0 && longCaps.maxSeconds > shortCaps.maxSeconds, "Short clips must cap stall/overall timeouts (<=6s/12s) while longer clips scale safely")
-        // WAV file silence detection + Esc state transitions (.transcribing -> .idle) + overlay priority above active voice (#2097):
+        precondition(shortCaps.noPartialSeconds <= 6.0 && shortCaps.maxSeconds <= 12.0 && longCaps.maxSeconds > shortCaps.maxSeconds && longCaps.maxSeconds <= 18.0, "Short/long clips must cap timeouts safely well below 30s")
+        precondition(VoiceEngine.overallTranscriptionBudget(durationSeconds: 3.0) <= 10.0 && VoiceEngine.overallTranscriptionBudget(durationSeconds: 90.0) <= 18.0, "Overall shared transcription budget must never allow a 30s hang (#4419)")
+        // #4419 stationary elevated room/fan noise floor (~0.024 RMS, zero syllabic modulation) must fast-reject as silent, while modulated speech over noise passes:
+        var fanNoise = [Int16](repeating: 0, count: 32_000)
+        var lcg: UInt64 = 0x9E3779B97F4A7C15
+        for i in 0..<fanNoise.count {
+            lcg = lcg &* 6364136223846793005 &+ 1442695040888963407
+            let u1 = Double((lcg >> 32) & 0xFFFF) / 65535.0 - 0.5
+            lcg = lcg &* 6364136223846793005 &+ 1442695040888963407
+            let u2 = Double((lcg >> 32) & 0xFFFF) / 65535.0 - 0.5
+            fanNoise[i] = Int16((u1 + u2) * 1900.0)
+        }
+        precondition(VoiceEngine.isSilentAudio(samples: fanNoise), "Steady elevated room/fan noise without speech modulation must be detected as silent (#4419)")
+        var speechOverNoise = fanNoise
+        for i in 6_000..<14_000 {
+            let env = 0.55 + 0.45 * sin(Double(i) * 0.0025)
+            let v = Int32(speechOverNoise[i]) + Int32(sin(Double(i) * 0.14) * 3200.0 * env)
+            speechOverNoise[i] = Int16(max(-32000, min(32000, v)))
+        }
+        precondition(!VoiceEngine.isSilentAudio(samples: speechOverNoise), "Speech modulated above room noise floor must never be rejected as silent (#4419)")
+        // WAV file silence detection + Esc state transitions (.transcribing -> .idle) + overlay priority above active voice (#2097, #4419, #4420):
+        func writeTestWav(_ samples: [Int16], to url: URL) {
+            var b = Data("RIFF".utf8)
+            var riff = UInt32(36 + samples.count * 2).littleEndian; b.append(Data(bytes: &riff, count: 4))
+            b.append(Data("WAVEfmt ".utf8))
+            var fmt = UInt32(16).littleEndian; b.append(Data(bytes: &fmt, count: 4))
+            var pcm = UInt16(1).littleEndian, ch = UInt16(1).littleEndian; b.append(Data(bytes: &pcm, count: 2)); b.append(Data(bytes: &ch, count: 2))
+            var sr = UInt32(16_000).littleEndian, br = UInt32(32_000).littleEndian; b.append(Data(bytes: &sr, count: 4)); b.append(Data(bytes: &br, count: 4))
+            var ba = UInt16(2).littleEndian, bps = UInt16(16).littleEndian; b.append(Data(bytes: &ba, count: 2)); b.append(Data(bytes: &bps, count: 2))
+            b.append(Data("data".utf8))
+            var ds = UInt32(samples.count * 2).littleEndian; b.append(Data(bytes: &ds, count: 4))
+            samples.withUnsafeBytes { b.append(contentsOf: $0) }
+            try? b.write(to: url)
+        }
         let silentWav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-silent-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: silentWav) }
-        var wavBytes = Data("RIFF".utf8)
-        var riffSize = UInt32(36 + 32_000 * 2).littleEndian; wavBytes.append(Data(bytes: &riffSize, count: 4))
-        wavBytes.append(Data("WAVEfmt ".utf8))
-        var fmtSize = UInt32(16).littleEndian; wavBytes.append(Data(bytes: &fmtSize, count: 4))
-        var pcmFmt = UInt16(1).littleEndian, chs = UInt16(1).littleEndian; wavBytes.append(Data(bytes: &pcmFmt, count: 2)); wavBytes.append(Data(bytes: &chs, count: 2))
-        var sr16k = UInt32(16_000).littleEndian, byteRate = UInt32(32_000).littleEndian; wavBytes.append(Data(bytes: &sr16k, count: 4)); wavBytes.append(Data(bytes: &byteRate, count: 4))
-        var blockAlign = UInt16(2).littleEndian, bps = UInt16(16).littleEndian; wavBytes.append(Data(bytes: &blockAlign, count: 2)); wavBytes.append(Data(bytes: &bps, count: 2))
-        wavBytes.append(Data("data".utf8))
-        var dataSize = UInt32(32_000 * 2).littleEndian; wavBytes.append(Data(bytes: &dataSize, count: 4))
-        wavBytes.append(Data(count: 32_000 * 2))
-        try? wavBytes.write(to: silentWav)
-        precondition(VoiceEngine.isSilentAudio(wavURL: silentWav) && !VoiceEngine.hasSpeechEnergy(wavURL: silentWav), "Silent WAV file must short-circuit before transcription")
+        let emptyWav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-empty-\(UUID().uuidString).wav")
+        let speechShortWav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hive-speech-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: silentWav); try? FileManager.default.removeItem(at: emptyWav); try? FileManager.default.removeItem(at: speechShortWav) }
+        writeTestWav([Int16](repeating: 0, count: 32_000), to: silentWav)
+        writeTestWav([], to: emptyWav)
+        var shortSpeechSamples = [Int16](repeating: 30, count: 8_000) // 0.5s (<0.6s) with clear speech burst
+        for i in 1_000..<5_500 { shortSpeechSamples[i] = Int16(sin(Double(i) * 0.13) * 1600.0) }
+        writeTestWav(shortSpeechSamples, to: speechShortWav)
+        precondition(VoiceEngine.isSilentAudio(wavURL: silentWav) && VoiceEngine.isSilentAudio(wavURL: emptyWav) && !VoiceEngine.hasSpeechEnergy(wavURL: silentWav), "Silent and empty WAV files must short-circuit before transcription")
         let ve = VoiceEngine(loadHistory: false)
+        // #4419: silent & empty WAVs must fast-exit in <50ms without calling STT backend or sticking in .transcribing:
+        final class BackendCalls: @unchecked Sendable { let lock = NSLock(); var n = 0; func bump() { lock.withLock { n += 1 } }; var count: Int { lock.withLock { n } } }
+        let backendCalls = BackendCalls()
+        var silentDone = false, silentMs = 0.0, emptyMs = 0.0
+        Task {
+            let t0 = ProcessInfo.processInfo.systemUptime
+            await ve.transcribeFileForControl(silentWav, destination: .composer) { _, _ in backendCalls.bump(); return ("unexpected", false) }
+            silentMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
+            let t1 = ProcessInfo.processInfo.systemUptime
+            await ve.transcribeFileForControl(emptyWav, destination: .quickBar) { _, _ in backendCalls.bump(); return ("unexpected", false) }
+            emptyMs = (ProcessInfo.processInfo.systemUptime - t1) * 1000.0
+            silentDone = true
+        }
+        let silentWaitLimit = Date().addingTimeInterval(0.5)
+        while !silentDone && Date() < silentWaitLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
+        precondition(silentDone && backendCalls.count == 0 && ve.phase == .idle && ve.target == nil && silentMs < 50.0 && emptyMs < 50.0, "Silent/empty WAV must fast-exit <50ms to .idle without invoking STT (silent=\(silentMs)ms empty=\(emptyMs)ms)")
+        // #4419: whitespace-only STT output and stalled backend timeout must both reset cleanly to .idle:
+        var wsDone = false
+        Task {
+            await ve.transcribeFileForControl(speechShortWav, destination: .composer) { _, _ in ("   \n\t  ", false) }
+            wsDone = true
+        }
+        while !wsDone && Date() < Date().addingTimeInterval(0.5) { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
+        precondition(wsDone && ve.phase == .idle && ve.target == nil, "Whitespace-only transcript must reset cleanly to .idle")
+        writeTestWav(shortSpeechSamples, to: speechShortWav)
+        var stallFinished = false
+        let tStall0 = ProcessInfo.processInfo.systemUptime
+        Task {
+            await ve.transcribeFileForControl(speechShortWav, destination: .superwhisper, maxBudgetOverride: 0.08) { _, _ in
+                try? await Task.sleep(for: .seconds(5.0))
+                return ("never", false)
+            }
+            stallFinished = true
+        }
+        let stallLimit = Date().addingTimeInterval(0.8)
+        while !stallFinished && Date() < stallLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(stallFinished && (ProcessInfo.processInfo.systemUptime - tStall0) < 0.6 && ve.phase == .idle && ve.target == nil, "Bounded watchdog timeout must preemptively abort stalled STT backend and reset cleanly to .idle (#4419)")
+        // #4420: Esc during live async .transcribing across surfaces cancels in-flight task, bumps sessionGeneration, drops late callbacks, and resets to .idle:
+        writeTestWav(shortSpeechSamples, to: speechShortWav)
+        QuickBar.shared.text = ""
+        let genBefore = ve.sessionGeneration
+        var inflightExited = false
+        Task {
+            await ve.transcribeFileForControl(speechShortWav, destination: .quickBar) { _, _ in
+                try? await Task.sleep(for: .seconds(2.5))
+                return ("stale late words", false)
+            }
+            inflightExited = true
+        }
+        let waitTranscribing = Date().addingTimeInterval(2.0)
+        while ve.phase != .transcribing && Date() < waitTranscribing { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(ve.phase == .transcribing && ve.isTranscribing && ve.target == .quickBar, "VoiceEngine must enter .transcribing before Esc press")
+        let genDuringTranscribing = ve.sessionGeneration
+        precondition(genDuringTranscribing > genBefore && ve.handleEscape(eventTimestamp: 4242.0), "Esc during .transcribing must immediately cancel and consume key event (#4420)")
+        precondition(ve.phase == .idle && ve.target == nil && !ve.isActive && ve.sessionGeneration > genDuringTranscribing, "Esc during .transcribing must immediately bump sessionGeneration and reset to .idle (#4420)")
+        // Cancelled Task.sleep wakes immediately; pump RunLoop until backend task unwinds and verify stale callback is 100% dropped:
+        let unwindLimit = Date().addingTimeInterval(1.0)
+        while !inflightExited && Date() < unwindLimit { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(inflightExited && QuickBar.shared.text.isEmpty && ve.lastTranscript.isEmpty && !ve.applyTranscriptionResultIfCurrent("stale direct callback", destination: .quickBar, generation: genDuringTranscribing, persistHistory: false) && QuickBar.shared.text.isEmpty, "Late callback with pre-Esc sessionGeneration must be dropped and never inject stale text (#4420)")
+        // #4420: Esc across ALL non-idle dictation phases (.starting, .transcribing, .retry, .notice, .micDenied, .relaunchNeeded, .manual, .done) across all targets must cancel to .idle:
+        for (surf, ph) in [
+            (VoiceEngine.Target.superwhisper, VoiceEngine.Phase.transcribing),
+            (.composer, .starting),
+            (.quickBar, .retry(speechShortWav, .quickBar)),
+            (.superwhisper, .notice("Server voice not set up")),
+            (.composer, .micDenied),
+            (.superwhisper, .relaunchNeeded),
+            (.superwhisper, .manual("saved")),
+            (.superwhisper, .done("Pasted"))
+        ] {
+            let g0 = ve.sessionGeneration
+            ve.setPhaseForControl(target: surf, phase: ph)
+            precondition(ve.isActive && ve.handleEscape(), "Esc must cancel non-idle phase \(ph) on surface \(surf)")
+            precondition(ve.phase == .idle && ve.target == nil && !ve.isActive && ve.sessionGeneration > g0, "Esc on \(ph) must reset to .idle and increment sessionGeneration")
+        }
+        // Passive non-dismissible HUD panels must conform to VoiceOverlayExemptPanel so they never hijack Esc above active transcription (#4420):
+        let exemptChecks: [AnyObject] = [
+            ApprovalHUDPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true),
+            UpdateIndicatorPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true),
+            MacControlPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        ]
+        precondition(exemptChecks.allSatisfy { $0 is VoiceOverlayExemptPanel }, "Passive HUD panels must conform to VoiceOverlayExemptPanel so Esc always reaches active VoiceEngine transcription")
         let pendingTimeout = DispatchWorkItem {}
         ve.setPhaseForControl(target: .composer, phase: .transcribing, pendingTimeout: pendingTimeout)
         precondition(ve.phase == .transcribing && ve.isTranscribing && ve.isActive)

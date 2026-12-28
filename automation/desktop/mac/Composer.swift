@@ -617,7 +617,7 @@ final class ChatTextView: NSTextView {
         setSelectedRange(NSRange(location: 0, length: 0)); reportMarkedState(); onDidClearLiveText?()
     }
     override func cancelOperation(_ sender: Any?) {
-        if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return }
+        if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: NSApp.currentEvent?.timestamp) { return }
         if let onEscape { onEscape(); return }
         super.cancelOperation(sender)
     }
@@ -814,7 +814,7 @@ struct ChatEditor: NSViewRepresentable {
         func textDidEndEditing(_ notification: Notification) { flushPendingSync() }
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape() { return true }
+                if VoiceEngine.shared.isActive, VoiceEngine.shared.handleEscape(eventTimestamp: NSApp.currentEvent?.timestamp) { return true }
                 if let cv = textView as? ChatTextView, let onEscape = cv.onEscape { onEscape(); return true }
             }
             if commandSelector == #selector(NSResponder.insertNewline(_:)), let cv = textView as? ChatTextView, !cv.hasMarkedText(), !(NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) {

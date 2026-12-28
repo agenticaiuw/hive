@@ -592,7 +592,7 @@ final class ReplyTextView: NSTextView {
     private var panel: FloatingPanel?; private var panelSize = NSSize(width: 124, height: 34)
     private weak var ownerView: ReplyTextView?
     private var scrollObs: NSObjectProtocol?; private var resignObs: NSObjectProtocol?; private var closeObs: NSObjectProtocol?; private var resizeObs: NSObjectProtocol?
-    private final class FloatingPanel: NSPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
+    private final class FloatingPanel: NSPanel, VoiceOverlayExemptPanel { override var canBecomeKey: Bool { false }; override var canBecomeMain: Bool { false } }
     private final class PointerHostingView<Content: View>: NSHostingView<Content> {
         override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
         override func updateTrackingAreas() {
