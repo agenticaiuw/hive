@@ -157,6 +157,12 @@ final class HivePhone: XCTestCase {
         try? safeJSONData(["url": "iroh:14f25afd0000", "token": tok])?.write(to: file)
         let r4 = store.loadAndMigrate()
         XCTAssertEqual(r4.pairing, Pairing(url: edge, token: tok)); XCTAssertNil(r4.migrationReason)
+        // 5. Developer pairing plist survives Documents container deletion via Keychain backup.
+        let devPlist = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>identifier</key><string>test-id</string></dict></plist>".utf8)
+        store.saveDeveloperPairing(devPlist, udid: "00008140-001251EE0E80801C")
+        let loadedDev = store.loadDeveloperPairing()
+        XCTAssertEqual(loadedDev?.data, devPlist)
+        XCTAssertEqual(loadedDev?.udid, "00008140-001251EE0E80801C")
     }
 
     private func verifyKeepAliveBackoffAndAuthSelfHeal() {

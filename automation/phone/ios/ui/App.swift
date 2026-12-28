@@ -829,6 +829,25 @@ private struct DashboardContainerView: UIViewControllerRepresentable {
 
 #if !HIVE_APPSTORE
     @objc public func saveDeveloperIdentity(_ device: String) { UserDefaults.standard.set(device, forKey: "HiveIdentityToSend"); sendDeveloperIdentity() }
+    @objc public func backupDeveloperPairing(_ data: Data, udid: String?) { PairingStore.shared.saveDeveloperPairing(data, udid: udid) }
+    @objc public func restoreDeveloperPairingIfNeeded(toPath path: String) -> Bool {
+        if FileManager.default.fileExists(atPath: path) {
+            if let existing = try? Data(contentsOf: URL(fileURLWithPath: path)), !existing.isEmpty {
+                PairingStore.shared.saveDeveloperPairing(existing, udid: nil)
+            }
+            return true
+        }
+        guard let saved = PairingStore.shared.loadDeveloperPairing() else { return false }
+        let url = URL(fileURLWithPath: path)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try saved.data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            if let udid = saved.udid { UserDefaults.standard.set(udid, forKey: "HiveIdentityToSend") }
+            return true
+        } catch {
+            return false
+        }
+    }
     func syncKeepAlive() { BackgroundKeepAlive.shared.setActive((pairingKeepAliveRequested || calls != nil || (phoneControlKeepAliveActive && pairing != nil)) && !WakeWordListener.shared.active) }
     @objc public func setPairingKeepAlive(_ on: Bool) { pairingKeepAliveRequested = on; syncKeepAlive() }
     @objc public func appWillResignActive() { phoneControlKeepAliveActive = calls != nil && pairing != nil; syncKeepAlive() }

@@ -37,6 +37,7 @@ struct SystemKeychain: PairingKeychain {
 final class PairingStore {
     static let shared = PairingStore()
     static let urlKey = "HivePairingURL", tokKey = "HivePairingToken", edgeKey = "HiveLastEdgeURL", preservedKey = "HivePreservedToken", managedKey = "com.apple.configuration.managed"
+    static let devPairingKey = "developer_pairing_plist", devPairingUdidKey = "developer_pairing_udid"
     let savedFile: URL, defaults: UserDefaults, keychain: PairingKeychain, allowLoopback: Bool
     init(savedFile: URL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/phone-relay.json"),
          defaults: UserDefaults = .standard, keychain: PairingKeychain = SystemKeychain(), allowLoopback: Bool = Pairing.defaultAllowLoopback) {
@@ -48,6 +49,16 @@ final class PairingStore {
     }
     func savePreservedToken(_ tok: String) { guard let t = validTok(tok) else { return }; defaults.set(t, forKey: Self.preservedKey); keychain.write(Data(t.utf8), account: "preserved_token") }
     func loadPreservedToken() -> String? { keychain.read(account: "preserved_token").flatMap { validTok(String(data: $0, encoding: .utf8)) } ?? validTok(defaults.string(forKey: Self.preservedKey)) ?? validTok(defaults.string(forKey: Self.tokKey)) }
+    func saveDeveloperPairing(_ data: Data, udid: String? = nil) {
+        guard !data.isEmpty else { return }
+        keychain.write(data, account: Self.devPairingKey)
+        if let u = udid?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty { keychain.write(Data(u.utf8), account: Self.devPairingUdidKey) }
+    }
+    func loadDeveloperPairing() -> (data: Data, udid: String?)? {
+        guard let data = keychain.read(account: Self.devPairingKey), !data.isEmpty else { return nil }
+        let udid = keychain.read(account: Self.devPairingUdidKey).flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (data, udid?.isEmpty == true ? nil : udid)
+    }
     func recordEdgeURL(_ raw: String) { guard let u = validEdge(raw) else { return }; defaults.set(u, forKey: Self.edgeKey); keychain.write(Data(u.utf8), account: "last_edge_url") }
     func loadLastEdgeURL() -> String? { keychain.read(account: "last_edge_url").flatMap { validEdge(String(data: $0, encoding: .utf8)) } ?? validEdge(defaults.string(forKey: Self.edgeKey)) }
     func save(_ p: Pairing) {

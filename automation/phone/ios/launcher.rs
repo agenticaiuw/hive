@@ -41,6 +41,7 @@ pub enum Failure {
     Timeout = 9,
     Runtime = 10,
     LocalNetworkDenied = 11,
+    Cancelled = 12,
 }
 
 pub async fn ensure_mounted(port: u16, identity: &Path, assets: &Path, cryptex: bool) -> Result<(), Failure> {
@@ -150,6 +151,11 @@ pub unsafe extern "C" fn hive_mount_ddi(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn hive_cancel_pair_on_device() {
+    pair::cancel();
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn hive_pair_on_device(identity: *const c_char, device: *mut c_char, capacity: usize) -> i32 {
     if identity.is_null() || device.is_null() {
         return Failure::Arguments as i32;
@@ -157,12 +163,13 @@ pub unsafe extern "C" fn hive_pair_on_device(identity: *const c_char, device: *m
     let Ok(id) = unsafe { CStr::from_ptr(identity) }.to_str().map(str::to_owned) else {
         return Failure::Arguments as i32;
     };
-    let h = std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+    let attempt_id = pair::next_generation();
+    let h = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| Failure::Runtime)?
-            .block_on(pair::pair_on_device())
+            .block_on(pair::pair_on_device(attempt_id))
     });
     let (bytes, udid) = match h.map(|t| t.join()) {
         Ok(Ok(Ok(p))) => p,
@@ -208,15 +215,23 @@ pub unsafe extern "C" fn hive_reflect_ipv4(bytes: *mut u8, count: usize) -> bool
 
 mod pair {
     use crate::Failure;
-    use idevice::remote_pairing::{PairableHost, PairableHostInfo, RpPairingFile, RpPairingSocket};
+    use idevice::{
+        IdeviceError,
+        remote_pairing::{PairableHost, PairableHostInfo, RpPairingFile, RpPairingSocket},
+    };
     use std::{
         hash::{BuildHasher, RandomState},
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        sync::atomic::{AtomicU64, Ordering},
         time::Duration,
     };
     use tokio::net::TcpListener;
 
-    pub async fn pair_on_device() -> Result<(Vec<u8>, String), Failure> {
+    static PAIR_GEN: AtomicU64 = AtomicU64::new(0);
+    pub fn next_generation() -> u64 { PAIR_GEN.fetch_add(1, Ordering::SeqCst) + 1 }
+    pub fn cancel() { PAIR_GEN.fetch_add(1, Ordering::SeqCst); }
+
+    pub async fn pair_on_device(attempt_id: u64) -> Result<(Vec<u8>, String), Failure> {
         let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|_| Failure::Unreachable)?;
         let port = v4.local_addr().map_err(|_| Failure::Unreachable)?.port();
         // Bind IPv6 on the same port when available so iOS 27 remoted can connect over IPv6 or IPv4.
@@ -225,24 +240,33 @@ mod pair {
         let mut host = PairableHostInfo::generate("Hive", "Mac17,7");
         host.allows_pinless_pairing = true;
         let txt = txt(&host.mdns_txt_records(&id.identifier)).ok_or(Failure::Discovery)?;
-        let _ad = bonjour::Advert::new(&id.identifier, port, &txt)?;
+        let ad = bonjour::Advert::new(&id.identifier, port, &txt)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (stream, peer) = match &v6 {
-                Some(l6) => tokio::select! {
-                    r = v4.accept() => r.map_err(|_| Failure::Unreachable)?,
-                    r = l6.accept() => r.map_err(|_| Failure::Unreachable)?,
-                },
-                None => v4.accept().await.map_err(|_| Failure::Unreachable)?,
+            if PAIR_GEN.load(Ordering::Acquire) != attempt_id { return Err(Failure::Cancelled); }
+            if let Some(f) = ad.poll_error() { return Err(f); }
+            let (stream, peer) = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Err(Failure::Timeout),
+                _ = tick.tick() => continue,
+                r = async {
+                    match &v6 {
+                        Some(l6) => tokio::select! { r = v4.accept() => r, r = l6.accept() => r },
+                        None => v4.accept().await,
+                    }
+                } => r.map_err(|_| Failure::Unreachable)?,
             };
             if !stream.local_addr().is_ok_and(|l| same_device(peer.ip(), l.ip())) {
                 continue;
             }
             let (mut attempt, mut pairing) =
                 (id.clone(), PairableHost::new(RpPairingSocket::new_device(stream), host.clone()));
-            if let Ok(Ok(phone)) =
-                tokio::time::timeout(Duration::from_secs(180), pairing.accept(&mut attempt, |_| async {})).await
-            {
-                return Ok((attempt.to_bytes(), phone.remotepairing_udid));
+            match tokio::time::timeout(Duration::from_secs(90), pairing.accept(&mut attempt, |_| async {})).await {
+                Ok(Ok(phone)) => return Ok((attempt.to_bytes(), phone.remotepairing_udid)),
+                Ok(Err(IdeviceError::Socket(io))) if matches!(io.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => continue,
+                Ok(Err(_)) => return Err(Failure::Verification),
+                Err(_) => return Err(Failure::Timeout),
             }
         }
     }
@@ -269,74 +293,62 @@ mod pair {
     #[cfg(target_vendor = "apple")]
     mod bonjour {
         use crate::Failure;
-        use std::ffi::{CString, c_char, c_void};
+        use std::{ffi::{CString, c_char, c_void}, os::unix::io::RawFd, sync::atomic::{AtomicI32, Ordering}};
+
         #[repr(C)]
-        pub struct Service {
-            _p: [u8; 0],
-        }
+        pub struct Service { _p: [u8; 0] }
+        #[repr(C)]
+        struct PollFd { fd: RawFd, events: i16, revents: i16 }
         unsafe extern "C" {
-            fn DNSServiceRegister(
-                s: *mut *mut Service,
-                f: u32,
-                iface: u32,
-                n: *const c_char,
-                k: *const c_char,
-                d: *const c_char,
-                h: *const c_char,
-                p: u16,
-                tl: u16,
-                t: *const c_void,
-                cb: *const c_void,
-                ctx: *mut c_void,
-            ) -> i32;
+            fn DNSServiceRegister(s: *mut *mut Service, f: u32, iface: u32, n: *const c_char, k: *const c_char, d: *const c_char, h: *const c_char, p: u16, tl: u16, t: *const c_void, cb: *const c_void, ctx: *mut c_void) -> i32;
+            fn DNSServiceRefSockFD(s: *mut Service) -> RawFd;
+            fn DNSServiceProcessResult(s: *mut Service) -> i32;
             fn DNSServiceRefDeallocate(s: *mut Service);
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
         }
-        pub struct Advert(*mut Service);
+        unsafe extern "C" fn on_reg(_: *mut Service, _: u32, err: i32, _: *const c_char, _: *const c_char, _: *const c_char, ctx: *mut c_void) {
+            if !ctx.is_null() && err != 0 { unsafe { &*(ctx as *const AtomicI32) }.store(err, Ordering::Release); }
+        }
+        pub struct Advert { svc: *mut Service, async_err: Box<AtomicI32> }
+        // Safety: Service pointer is owned exclusively by Advert and processed on one thread at a time.
+        unsafe impl Send for Advert {}
         impl Advert {
             pub fn new(name: &str, port: u16, txt: &[u8]) -> Result<Self, Failure> {
                 let (n, k, mut svc) = (
                     CString::new(name).map_err(|_| Failure::Discovery)?,
-                    CString::new(idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local."))
-                        .map_err(|_| Failure::Discovery)?,
+                    CString::new(idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local.")).map_err(|_| Failure::Discovery)?,
                     std::ptr::null_mut(),
                 );
-                let err = unsafe {
-                    DNSServiceRegister(
-                        &mut svc,
-                        0,
-                        0,
-                        n.as_ptr(),
-                        k.as_ptr(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        port.to_be(),
-                        u16::try_from(txt.len()).map_err(|_| Failure::Discovery)?,
-                        txt.as_ptr().cast(),
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                    )
-                };
-                if err == 0 && !svc.is_null() {
-                    Ok(Self(svc))
-                } else {
-                    Err(super::bonjour_error_to_failure(err))
+                let async_err = Box::new(AtomicI32::new(0));
+                let ctx = (&*async_err as *const AtomicI32) as *mut c_void;
+                let err = unsafe { DNSServiceRegister(&mut svc, 0, 0, n.as_ptr(), k.as_ptr(), std::ptr::null(), std::ptr::null(), port.to_be(), u16::try_from(txt.len()).map_err(|_| Failure::Discovery)?, txt.as_ptr().cast(), on_reg as *const c_void, ctx) };
+                if err != 0 || svc.is_null() { return Err(super::bonjour_error_to_failure(err)); }
+                let ad = Self { svc, async_err };
+                if let Some(f) = ad.poll_error() { return Err(f); }
+                Ok(ad)
+            }
+            pub fn poll_error(&self) -> Option<Failure> {
+                let fd = unsafe { DNSServiceRefSockFD(self.svc) };
+                if fd >= 0 {
+                    let mut pfd = PollFd { fd, events: 0x0001, revents: 0 };
+                    while unsafe { poll(&mut pfd, 1, 0) } > 0 && (pfd.revents & 0x0001) != 0 {
+                        let rc = unsafe { DNSServiceProcessResult(self.svc) };
+                        if rc != 0 { return Some(super::bonjour_error_to_failure(rc)); }
+                        pfd.revents = 0;
+                    }
                 }
+                match self.async_err.load(Ordering::Acquire) { 0 => None, e => Some(super::bonjour_error_to_failure(e)) }
             }
         }
-        impl Drop for Advert {
-            fn drop(&mut self) {
-                unsafe { DNSServiceRefDeallocate(self.0) }
-            }
-        }
+        impl Drop for Advert { fn drop(&mut self) { unsafe { DNSServiceRefDeallocate(self.svc) } } }
     }
     #[cfg(not(target_vendor = "apple"))]
     mod bonjour {
         use crate::Failure;
         pub struct Advert;
         impl Advert {
-            pub fn new(_: &str, _: u16, _: &[u8]) -> Result<Self, Failure> {
-                Err(Failure::Discovery)
-            }
+            pub fn new(_: &str, _: u16, _: &[u8]) -> Result<Self, Failure> { Err(Failure::Discovery) }
+            pub fn poll_error(&self) -> Option<Failure> { None }
         }
     }
 
@@ -384,6 +396,7 @@ mod pair {
                 (RpPairingFile::generate("Hive-test-advert"), PairableHostInfo::generate("Hive", "Mac17,7"));
             let rec = txt(&host.mdns_txt_records(&id.identifier)).unwrap();
             let _ad = bonjour::Advert::new(&id.identifier, 49999, &rec).unwrap();
+            assert_eq!(_ad.poll_error(), None);
             let kind = idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local.");
             let mut lookup = std::process::Command::new("dns-sd")
                 .args(["-L", &id.identifier, kind, "local."])
@@ -399,6 +412,18 @@ mod pair {
                     && out.contains(&format!("identifier={}", id.identifier)),
                 "{out}"
             );
+        }
+        #[test]
+        fn cancel_invalidates_active_generation_and_dual_stack_binds() {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let g = next_generation();
+            cancel();
+            assert_eq!(rt.block_on(pair_on_device(g)), Err(Failure::Cancelled));
+            rt.block_on(async {
+                let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+                let v6 = TcpListener::bind((Ipv6Addr::UNSPECIFIED, v4.local_addr().unwrap().port())).await;
+                assert!(v6.is_ok(), "v6 bind failed: {:?}", v6.err());
+            });
         }
     }
 }

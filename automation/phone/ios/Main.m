@@ -13,6 +13,7 @@
 
 extern int hive_mount_ddi(uint16_t, const char *, const char *, bool);
 extern int hive_pair_on_device(const char *identity, char *device, size_t capacity);
+extern void hive_cancel_pair_on_device(void);
 
 typedef struct { DNSServiceRef resolver; uint16_t port; } HiveDiscovery;
 static void resolved(DNSServiceRef s, DNSServiceFlags f, uint32_t i, DNSServiceErrorType e, const char *n, const char *h, uint16_t p, uint16_t l, const unsigned char *t, void *ctx) { if (!e) ((HiveDiscovery *)ctx)->port = ntohs(p); }
@@ -114,7 +115,8 @@ static uint16_t pairingPort(void) {
 @end
 
 @interface HiveLauncher : UIResponder <UIApplicationDelegate, UIWindowSceneDelegate>
-@property(nonatomic) BOOL started, waiting, pairing, phoneControlRequested;
+@property(nonatomic) BOOL started, pairing, phoneControlRequested;
+@property(nonatomic) NSUInteger pairingAttempt;
 @property(nonatomic) UIBackgroundTaskIdentifier backgroundTask;
 @end
 
@@ -129,7 +131,7 @@ static uint16_t pairingPort(void) {
 }
 - (void)startPhoneControl {
     self.phoneControlRequested = YES;
-    [self start];
+    [self startWithForceRestart:YES];
 }
 - (void)maybeStartOnActive {
 #if TARGET_OS_SIMULATOR
@@ -137,7 +139,8 @@ static uint16_t pairingPort(void) {
 #else
     if (!self.started && !self.phoneControlRequested && HiveLink.shared.autoStartPhoneControl) {
         NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-        if ([NSFileManager.defaultManager fileExistsAtPath:[docs URLByAppendingPathComponent:@"developer-pairing.plist"].path]) { [HiveLink.shared requestPhoneControl]; return; }
+        NSString *idPath = [docs URLByAppendingPathComponent:@"developer-pairing.plist"].path;
+        if ([HiveLink.shared restoreDeveloperPairingIfNeededToPath:idPath]) { [HiveLink.shared requestPhoneControl]; return; }
     }
 #endif
     if (self.phoneControlRequested) [self start];
@@ -159,18 +162,16 @@ static uint16_t pairingPort(void) {
 - (void)applicationDidBecomeActive:(UIApplication *)a { [self endBg]; [HiveLink.shared appDidBecomeActive]; [self maybeStartOnActive]; }
 - (void)sceneDidBecomeActive:(UIScene *)s { HiveLauncher *a = (HiveLauncher *)UIApplication.sharedApplication.delegate; [a endBg]; [HiveLink.shared appDidBecomeActive]; [a maybeStartOnActive]; }
 
-- (void)start {
+- (void)start { [self startWithForceRestart:NO]; }
+- (void)startWithForceRestart:(BOOL)forceRestart {
     if (self.started) return;
 #if TARGET_OS_SIMULATOR
     self.started = YES; [self scheduleXCTest];
 #else
     NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *idURL = [docs URLByAppendingPathComponent:@"developer-pairing.plist"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:idURL.path]) {
-        [self pairOnDevice:idURL];
-        if (self.waiting) return;
-        self.waiting = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self.waiting = NO; [self start]; });
+    if (![HiveLink.shared restoreDeveloperPairingIfNeededToPath:idURL.path]) {
+        [self pairOnDevice:idURL forceRestart:forceRestart];
         return;
     }
     self.started = YES;
@@ -185,20 +186,23 @@ static NSString *hivePairingFailureMessage(int rc) {
         case 6:  return @"Couldn’t advertise Hive for Developer Mode pairing. Keep Wi-Fi on, allow Local Network in Settings → Apps → Hive, or plug into your Mac once with Hive open.";
         case 3:  return @"Couldn’t open the local pairing listener (code 3). Tap Retry Phone Control, or plug into your Mac once with Hive open.";
         case 4:  return @"Pairing verification didn’t finish (code 4). Return to Hive and tap Retry Phone Control, or plug into your Mac once with Hive open.";
+        case 9:  return @"Pairing timed out waiting for Developer Mode. Keep Wi-Fi & Local Network on, open Settings → Privacy & Security → Developer Mode > and tap Pair with Hive, or plug into your Mac once.";
         case 2:  return @"Couldn’t save developer-pairing.plist (code 2). Check device storage and tap Retry Phone Control.";
         default: return [NSString stringWithFormat:@"On-device pairing paused (code %d) — allow Local Network in Settings → Apps → Hive, keep Wi-Fi on, or plug into your Mac once with Hive open.", rc];
     }
 }
 
-- (void)pairOnDevice:(NSURL *)idURL {
+- (void)pairOnDevice:(NSURL *)idURL forceRestart:(BOOL)forceRestart {
     if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27, 0, 0}]) {
         HiveLink.shared.control = @"Plug iPhone into a computer running Hive once and tap Trust (iOS 27+ supports on-device pairing)."; return;
     }
-    if (self.pairing) {
+    if (self.pairing && !forceRestart) {
         HiveLink.shared.control = @"Still waiting for pairing. Open Settings → Privacy & Security → tap Developer Mode (row with >), then tap Pair with Hive. If no Hive row appears, allow Local Network in Settings → Apps → Hive or plug into your Mac once.";
         return;
     }
+    if (self.pairing) hive_cancel_pair_on_device();
     self.pairing = YES;
+    NSUInteger attempt = ++self.pairingAttempt;
     [HiveLink.shared setPairingKeepAlive:YES];
     HiveLink.shared.control = @"Keep Developer Mode ON, tap into the Developer Mode row (Settings → Privacy & Security → Developer Mode >), then tap Pair with Hive. If no Hive row appears, enable Local Network in Settings → Apps → Hive (Wi-Fi on) or plug into your Mac once with Hive open.";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -206,10 +210,17 @@ static NSString *hivePairingFailureMessage(int rc) {
         int rc = hive_pair_on_device(idURL.path.fileSystemRepresentation, dev, sizeof dev);
         NSString *udid = rc ? nil : [NSString stringWithUTF8String:dev];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (attempt != self.pairingAttempt || rc == 12) return;
+            self.pairing = NO;
             [HiveLink.shared setPairingKeepAlive:NO];
-            if (udid) { self.pairing = NO; [HiveLink.shared saveDeveloperIdentity:udid]; [self start]; return; }
+            if (udid) {
+                NSData *plistData = [NSData dataWithContentsOfURL:idURL];
+                if (plistData.length > 0) [HiveLink.shared backupDeveloperPairing:plistData udid:udid];
+                [HiveLink.shared saveDeveloperIdentity:udid];
+                [self start];
+                return;
+            }
             HiveLink.shared.control = hivePairingFailureMessage(rc);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self.pairing = NO; });
         });
     });
 }
