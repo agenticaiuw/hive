@@ -916,7 +916,7 @@ struct AgentMessage: Equatable {
     static func parse(_ e: ChatEntry, titleForTask: (Int) -> String = { _ in "" }) -> AgentMessage? {
         let who = e.who.trimmingCharacters(in: .whitespacesAndNewlines), whoLow = who.lowercased(), raw = e.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty || whoLow.isEmpty || whoLow.hasPrefix("owner") || ["influence", "image", "session input", "thinking", "tool", "tool-item", "command", "files", "subagent", "progress", "gate"].contains(whoLow) { return nil }
-        let label: (Int, String) -> String = { id, fb in let t = id > 0 ? titleForTask(id).trimmingCharacters(in: .whitespacesAndNewlines) : ""; return !t.isEmpty ? t : (id > 0 ? "Worker #\(id)" : fb) }
+        func label(_ id: Int, _ fb: String) -> String { let t = id > 0 ? titleForTask(id).trimmingCharacters(in: .whitespacesAndNewlines) : ""; return !t.isEmpty ? t : (id > 0 ? "Worker #\(id)" : fb) }
         if let g = cap(#"^\[handoff:([a-z0-9_-]+)\s+from\s+(?:worker|agent)\s+#(\d+)\]:\s*([\s\S]*)$"#, in: raw) ?? cap(#"^Handoff\s+\[([a-z0-9_-]+)\]\s+from\s+(?:worker\s+)?#(\d+):\s*([\s\S]*)$"#, in: raw) {
             let id = Int(g[1]) ?? 0, b = g[2].trimmingCharacters(in: .whitespacesAndNewlines)
             return AgentMessage(sourceTaskId: id, senderLabel: label(id, "Agent"), kindLabel: kindName(g[0]), body: b.isEmpty ? raw : b)
