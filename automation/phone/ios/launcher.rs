@@ -269,6 +269,7 @@ mod pair {
 
     #[cfg(target_vendor = "apple")]
     mod bonjour {
+        use crate::Failure;
         use std::ffi::{CString, c_char, c_void};
         #[repr(C)]
         pub struct Service {
