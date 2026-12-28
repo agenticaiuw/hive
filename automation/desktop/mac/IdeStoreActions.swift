@@ -567,30 +567,31 @@ extension IdeStore {
             return localOk
         }
         if !forceNewSession && local != nil { RecentSendDedup.finish(sendFingerprint, ok: false); flash("Local CLI or folder unavailable."); return false }
-        let transferredPath = transferredWorkspaces[folder]
-        let sessionFolder = transferredPath ?? folder
-        let onMac = vmConnected && !folder.isEmpty && transferredPath == nil
+        let transferredPath = transferredWorkspaces[folder], sessionFolder = transferredPath ?? folder, onMac = vmConnected && !folder.isEmpty && transferredPath == nil
+        let rawProj = !proj.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? proj : (tid.flatMap { id in (tasks.first(where: { $0.id == id }) ?? loadedTask)?.project } ?? task?.project ?? "")
+        let canonProj = CalmRailModel.canonicalProjectSlug(rawProj, projects: projects)
+        let optProj = (CalmRailModel.isNamedProject(canonProj) && (CalmRailModel.projectHasFolder(canonProj, projects: projects) || !projects.contains { $0.slug.caseInsensitiveCompare(canonProj) == .orderedSame })) ? canonProj : ""
+        let fuIdSnap = followUpIds.first ?? replyTargets.first?.id ?? 0
+        let fuTitleSnap = (fuIdSnap > 0 ? (tasks.first(where: { $0.id == fuIdSnap })?.title ?? replyTargets.first?.title) : nil) ?? ""
+        let optBody = option.map { trimmed.isEmpty ? $0.label : "\($0.label)\n\n\(trimmed)" } ?? trimmed
+        let optMsg = (!replyTargets.isEmpty && !optBody.contains("Follow up on ")) ? "\(replyTargets.map { "> Follow up on “\($0.title)”" }.joined(separator: "\n"))\n\n\(optBody)" : optBody
+        PromptTimelineStore.shared.appendOptimistic(clientMsgId: clientMsgId, projectSlug: optProj, taskId: tid ?? uiChat, text: optMsg, attachmentPaths: files.map(\.path), followUpTaskId: fuIdSnap, followUpTaskTitle: fuTitleSnap)
         let pid = nextPendingId; nextPendingId -= 1
         if !queue {
             pendingMessages.append(PendingMessage(id: pid, target: uiChat ?? tid, folder: folder, text: previewText, createdAt: Date()))
-            if selectedChat == (uiChat ?? tid) && chatFolder == folder {
-                ownerSendRevision &+= 1
-                applyLog(target: uiChat ?? tid, folder: folder)
-            }
+            if selectedChat == (uiChat ?? tid) && chatFolder == folder { ownerSendRevision &+= 1; applyLog(target: uiChat ?? tid, folder: folder) }
         }
         return await DurableOutboxStore.shared.queues.enqueue(scope: draftKey) { [self] in
             var parts = [trimmed]
             for url in files {
                 guard let encoded = await Task.detached(priority: .userInitiated, operation: { () -> String? in
                     let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024,
-                          let data = try? Data(contentsOf: url) else { return nil }
+                    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 25 * 1024 * 1024, let data = try? Data(contentsOf: url) else { return nil }
                     return data.base64EncodedString()
-                }).value,
-                      let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+                }).value, let name = url.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
                       let result = await api("POST", "/api/files?node=mac&name=\(name)", body: ["data": encoded], timeout: 60, idempotent: true) as? [String: Any],
                       let path = result["path"] as? String else {
-                    pendingMessages.removeAll { $0.id == pid }
+                    PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId); pendingMessages.removeAll { $0.id == pid }
                     if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
                     RecentSendDedup.finish(sendFingerprint, ok: false)
                     flash("Couldn't attach \(url.lastPathComponent). Files must be readable and 25 MB or smaller."); return false
@@ -599,16 +600,11 @@ extension IdeStore {
             }
             let text = parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
             guard !text.isEmpty || option != nil else {
-                pendingMessages.removeAll { $0.id == pid }
+                PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId); pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
-                RecentSendDedup.finish(sendFingerprint, ok: false)
-                return false
+                RecentSendDedup.finish(sendFingerprint, ok: false); return false
             }
-            statusNote = ""
-            let reqEff = eff == "default" ? "" : eff
-            let ok: Any?
-            var wasQueued = false
-            var waitGuardGen = 0
+            statusNote = ""; let reqEff = eff == "default" ? "" : eff; let ok: Any?; var wasQueued = false; var waitGuardGen = 0
             if let cid = (clarifyTaskId ?? tid), cid > 0, let option {
                 waitGuardGen = markWaitingClearedOptimistically(taskIds: [cid])
                 var cb: [String: Any] = ["option_index": option.index, "choice": option.label, "detail": option.detail, "note": text, "client_msg_id": clientMsgId]
@@ -618,9 +614,7 @@ extension IdeStore {
                 if !queue, await tryDeliverToAntigravityDesktop(taskId: cid, text: reply, files: files) { cb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(cid)/clarify", body: cb, timeout: 30, idempotent: true)
             } else if let tid {
-                let fus = replyTargets
-                let fuId = followUpIds.first ?? fus.first?.id ?? 0
-                let prefix = fus.map { "> Follow up on “\($0.title)”" }.joined(separator: "\n")
+                let fus = replyTargets, fuId = followUpIds.first ?? fus.first?.id ?? 0, prefix = fus.map { "> Follow up on “\($0.title)”" }.joined(separator: "\n")
                 let msgText = (!fus.isEmpty && !text.contains("Follow up on ")) ? "\(prefix)\n\n\(text)" : text
                 var mb: [String: Any] = ["text": msgText, "client_msg_id": clientMsgId]; if m == "plan" { mb["mode"] = "plan" }; if queue { mb["queue"] = true }
                 if fuId > 0 { mb["follows_up_task_id"] = fuId }
@@ -631,20 +625,17 @@ extension IdeStore {
                 if !queue, await tryDeliverToAntigravityDesktop(taskId: tid, text: deliverText, files: files) { mb["delivery"] = "desktop_ui" }
                 ok = await api("POST", "/api/tasks/\(tid)/message", body: mb, timeout: 30, idempotent: true)
                 if let resp = ok as? [String: Any] {
-                    if let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid {
-                        queuedMessages = qarr.map(QueuedMessageItem.init)
-                    }
-                    if resp["queued"] as? Bool == true {
-                        wasQueued = true
-                        flash("Queued for next turn")
-                    }
+                    if let qarr = resp["queued_messages"] as? [[String: Any]], selectedChat == tid { queuedMessages = qarr.map(QueuedMessageItem.init) }
+                    if resp["queued"] as? Bool == true { wasQueued = true; flash("Queued for next turn") }
                 }
             } else if fresh {
                 let reqProj = projectOverride != nil ? proj : (folder.isEmpty ? "" : proj)
                 let sb = Self.newSessionRequestBody(prompt: text, project: reqProj, folder: sessionFolder, provider: prov, model: mod, effort: reqEff, mode: m, onMac: onMac, workspaceTransferred: transferredPath != nil, clientMsgId: clientMsgId, auditPlan: auditPlan)
                 ok = await api("POST", "/api/sessions", body: sb, timeout: 30, idempotent: true)
             } else { ok = await api("POST", "/api/requests", body: ["text": text, "node": "mac", "client_msg_id": clientMsgId, "context": ["project": proj, "folder": cwd, "mode": m, "effort": reqEff, "provider": prov, "model": mod]], timeout: 30, idempotent: true) }
+            let createdId = (ok as? [String: Any])?["id"] as? Int ?? ((ok as? [String: Any])?["id"] as? NSNumber)?.intValue
             if ok == nil {
+                PromptTimelineStore.shared.removeOptimistic(clientMsgId: clientMsgId)
                 if waitGuardGen != 0 { rollbackOptimisticWaiting(gen: waitGuardGen) }
                 pendingMessages.removeAll { $0.id == pid }
                 if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
@@ -652,23 +643,21 @@ extension IdeStore {
             } else if fresh {
                 if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
                 pendingMessages.removeAll { $0.id == pid }
-                let createdId = (ok as? [String: Any])?["id"] as? Int ?? ((ok as? [String: Any])?["id"] as? NSNumber)?.intValue
-                if let id = createdId, id > 0, (forceNewSession || (selectedChat == nil && chatFolder == folder)) {
-                    open(task: id)
-                    if forceNewSession { activeOutcomeTaskId = nil; sessionTab = .tasks }
+                if let id = createdId, id > 0 {
+                    if optProj.isEmpty { PromptTimelineStore.shared.reassignOptimistic(clientMsgId: clientMsgId, projectSlug: optProj, taskId: id) }
+                    if forceNewSession || (selectedChat == nil && chatFolder == folder) { open(task: id); if forceNewSession { activeOutcomeTaskId = nil; sessionTab = .tasks } }
                 }
             } else if wasQueued {
                 if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
-                pendingMessages.removeAll { $0.id == pid }
-                if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
+                pendingMessages.removeAll { $0.id == pid }; if selectedChat == tid && chatFolder == folder { applyLog(target: tid, folder: folder) }
             } else {
                 if (uiDrafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { clearDraftNow(draftKey) }
-                if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) {
-                    pendingMessages[idx].sent = true; pendingMessages[idx].sentAt = Date()
-                }
+                if let idx = pendingMessages.firstIndex(where: { $0.id == pid }) { pendingMessages[idx].sent = true; pendingMessages[idx].sentAt = Date() }
             }
             RecentSendDedup.finish(sendFingerprint, ok: ok != nil)
-            refreshState(); refreshChat(forceFollowUp: true); return ok != nil
+            refreshState(); refreshChat(forceFollowUp: true)
+            if ok != nil { fetchPromptTimeline(projectSlug: optProj, taskId: tid ?? createdId, silent: true) }
+            return ok != nil
         }.value
     }
 

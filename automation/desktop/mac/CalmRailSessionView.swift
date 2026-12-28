@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 private struct RuntimeSubtitleButton: View {
-    let label, fullStatus: String
+    let iconName, label, fullStatus: String
     let isBusy, vmConnected: Bool
     let item: TaskItem?
     let onMac, onCloud, onTransfer: () -> Void
@@ -12,9 +12,9 @@ private struct RuntimeSubtitleButton: View {
     var body: some View {
         Button { open.toggle() } label: {
             HStack(spacing: 5) {
-                if isBusy { Spinner() }
-                Text(label).font(Ink.metaFont).foregroundStyle(isBusy ? Ink.honey : Ink.faint).lineLimit(1)
-            }.padding(.horizontal, 4).frame(height: 24).contentShape(Rectangle())
+                if isBusy { Spinner() } else { Image(systemName: iconName).font(.system(size: 11, weight: .medium)) }
+                Text(label).font(Ink.metaFont).lineLimit(1)
+            }.foregroundStyle(isBusy ? Ink.honey : Ink.faint).padding(.horizontal, 4).frame(height: 24).contentShape(Rectangle())
         }
         .buttonStyle(HandPlain()).handCursor().help(fullStatus)
         .popover(isPresented: $open, arrowEdge: .bottom) {
@@ -32,6 +32,63 @@ private struct RuntimeSubtitleButton: View {
                     }
                 }
             }.padding(6).frame(minWidth: 200).background(Ink.card).preferredColorScheme(.dark)
+        }
+    }
+}
+
+private struct SessionTimelineScrollWrapper<Content: View>: View {
+    @ObservedObject var s: IdeStore
+    @ObservedObject private var tl = PromptTimelineStore.shared
+    let timelineScopeKey: String
+    let isPromptsTab: Bool
+    let isProjectScoped: Bool
+    let taskId: Int?
+    let fallbackTasks: [TaskItem]
+    let sortedSubs: [SubagentItem]
+    @ViewBuilder let content: () -> Content
+    @State private var scrolledTimelineScope = ""
+    @State private var lastTimelineTailId = ""
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = false) {
+        let go = {
+            if animated { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("v5-prompt-timeline-bottom", anchor: .bottom) } }
+            else { proxy.scrollTo("v5-prompt-timeline-bottom", anchor: .bottom) }
+        }
+        DispatchQueue.main.async { go() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { go() }
+    }
+
+    private func syncScroll(_ proxy: ScrollViewProxy, items: [PromptTimelineItem], force: Bool = false, animated: Bool = false) {
+        guard isPromptsTab, !items.isEmpty else { return }
+        let newTail = items.last?.id ?? ""
+        if force || scrolledTimelineScope != timelineScopeKey || newTail != lastTimelineTailId {
+            scrolledTimelineScope = timelineScopeKey
+            lastTimelineTailId = newTail
+            scrollToBottom(proxy, animated: animated)
+        }
+    }
+
+    var body: some View {
+        let items = isPromptsTab ? tl.prompts(forScope: timelineScopeKey, fallbackTasks: fallbackTasks, allTasks: s.allTasks, subagents: sortedSubs, projects: s.projects, taskId: taskId, isProjectScoped: isProjectScoped) : []
+        let tailSig = "\(timelineScopeKey)|\(items.last?.id ?? "")|\(items.count > 0 ? 1 : 0)"
+        ScrollViewReader { proxy in
+            content()
+                .onAppear { syncScroll(proxy, items: items, force: true) }
+                .onChange(of: isPromptsTab) { _, nowPrompts in
+                    if nowPrompts { scrolledTimelineScope = ""; syncScroll(proxy, items: items, force: true) }
+                }
+                .onChange(of: timelineScopeKey) { _, _ in
+                    scrolledTimelineScope = ""; lastTimelineTailId = ""
+                    syncScroll(proxy, items: items, force: true)
+                }
+                .onChange(of: tailSig) { _, _ in
+                    let initialForScope = scrolledTimelineScope != timelineScopeKey
+                    syncScroll(proxy, items: items, animated: !initialForScope)
+                }
+                .onReceive(tl.$optimisticScrollSeq.dropFirst()) { _ in
+                    guard isPromptsTab else { return }
+                    scrollToBottom(proxy, animated: true)
+                }
         }
     }
 }
@@ -144,86 +201,88 @@ extension CalmRailV5RootView {
         let mutedRt = isXfer ? (transferStageText.isEmpty ? "Transferring to Cloud…" : transferStageText) : (rt.location.isEmpty ? rt.label : rt.location)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(isNamedProjectLead ? projLabel : agentTitle).font(Ink.subheadFont).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.tail)
+                HStack(spacing: 4) {
+                    ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
+                        if tab.id == "prompts" {
+                            quietFilterTab("Prompts", active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("Prompts (⌘\(idx + 1))")
+                        } else {
+                            let cnt = tab.id == "not_started" ? nsT.count : (tab.id == "in_progress" ? ipT.count : dnT.count)
+                            let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
+                            quietFilterTab(nm, count: cnt, active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+                if unreadCnt >= 2 {
+                    Button {
+                        let ids = unT.map(\.id)
+                        if isNamedProjectLead && !slug.isEmpty { s.markAllDoneTasksRead(projectSlug: slug, taskIds: ids.isEmpty ? nil : ids) }
+                        else if let item, item.agentId > 0 { s.markAllDoneTasksRead(projectSlug: slug.isEmpty ? nil : slug, agentId: item.agentId, taskIds: ids.isEmpty ? nil : ids) }
+                        else { s.markAllDoneTasksRead(taskIds: ids) }
+                    } label: { Text("Mark all read").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle()) }
+                    .buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
+                }
                 RuntimeSubtitleButton(
-                    label: mutedRt, fullStatus: rt.label, isBusy: isXfer, vmConnected: s.vmConnected, item: item,
+                    iconName: rt.iconName, label: mutedRt, fullStatus: rt.label, isBusy: isXfer, vmConnected: s.vmConnected, item: item,
                     onMac: { if let item { s.handoffSession(taskId: item.id, target: "mac") } },
                     onCloud: { if let item { if item.isExternalSession { runTransfer(item) } else { s.handoffSession(taskId: item.id, target: "vm") } } },
                     onTransfer: { if let item { runTransfer(item) } }
                 )
-                Spacer(minLength: 8)
                 rightPanelToggleButton(ownerWaiting: ownerWaitingSubs.count, activeSubs: activeSubs.count)
             }.padding(.horizontal, 24).frame(height: 48)
             Hair()
             if item != nil || isNamedProjectLead {
-                centeredCanvas {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 8) {
-                            HStack(spacing: 4) {
-                                ForEach(Array(filterTabs.enumerated()), id: \.element.id) { idx, tab in
-                                    if tab.id == "prompts" {
-                                        quietFilterTab("Prompts", active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("Prompts (⌘\(idx + 1))")
-                                    } else {
-                                        let cnt = tab.id == "not_started" ? nsT.count : (tab.id == "in_progress" ? ipT.count : dnT.count)
-                                        let nm = tab.id == "not_started" ? "Not started" : (tab.id == "in_progress" ? "In progress" : "Done")
-                                        quietFilterTab(nm, count: cnt, active: eff == tab.id) { agentTaskFilter = tab.id; CalmRailModel.saveTaskFilter(tab.id, for: scopeKey) }.help("\(nm) (⌘\(idx + 1))")
-                                    }
-                                }
-                            }
-                            Spacer()
-                            if unreadCnt >= 2 {
-                                Button {
-                                    let ids = unT.map(\.id)
-                                    if isNamedProjectLead && !slug.isEmpty { s.markAllDoneTasksRead(projectSlug: slug, taskIds: ids.isEmpty ? nil : ids) }
-                                    else if let item, item.agentId > 0 { s.markAllDoneTasksRead(projectSlug: slug.isEmpty ? nil : slug, agentId: item.agentId, taskIds: ids.isEmpty ? nil : ids) }
-                                    else { s.markAllDoneTasksRead(taskIds: ids) }
-                                } label: { Text("Mark all read").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted).padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle()) }
-                                .buttonStyle(HandPlain()).handCursor().help("Mark all completed tasks as read")
-                            }
-                        }
-                        if eff == "prompts" {
-                            if !ownerWaitingSubs.isEmpty {
-                                let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
-                                FlatHairlineList {
-                                    HStack(spacing: 10) {
-                                        Circle().fill(Ink.honey).frame(width: 6, height: 6)
-                                        Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                        Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
-                                            Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
-                                        }.buttonStyle(HandPlain()).handCursor()
-                                    }.padding(.horizontal, 4).frame(minHeight: 44)
-                                }
-                            }
-                            PromptTimelineView(
-                                s: s, projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id, projectLabel: isNamedProjectLead ? projLabel : agentTitle,
-                                sortedSubs: sortedSubs, onOpenTask: { openTask($0) }, onOpenProject: { openProject($0) }, onOpenAgentTask: { navigateToAgent(taskId: $0) }
-                            )
-                        } else {
-                            let shownGroups = Array(groups.prefix(taskVisibleLimit))
-                            LazyFlatHairlineList {
+                let timelineScopeKey = PromptTimelineStore.scopeKey(projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id)
+                SessionTimelineScrollWrapper(
+                    s: s, timelineScopeKey: timelineScopeKey, isPromptsTab: eff == "prompts",
+                    isProjectScoped: isNamedProjectLead, taskId: item?.id, fallbackTasks: sessTasks, sortedSubs: sortedSubs
+                ) {
+                    centeredCanvas {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if eff == "prompts" {
                                 if !ownerWaitingSubs.isEmpty {
                                     let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
-                                    HStack(spacing: 10) {
-                                        Circle().fill(Ink.honey).frame(width: 6, height: 6)
-                                        Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                        Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
-                                            Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                    FlatHairlineList {
+                                        HStack(spacing: 10) {
+                                            Circle().fill(Ink.honey).frame(width: 6, height: 6)
+                                            Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                            Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
+                                                Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                            }.buttonStyle(HandPlain()).handCursor()
+                                        }.padding(.horizontal, 4).frame(minHeight: 44)
+                                    }
+                                }
+                                PromptTimelineView(
+                                    s: s, projectSlug: isNamedProjectLead ? slug : "", taskId: item?.id, projectLabel: isNamedProjectLead ? projLabel : agentTitle,
+                                    sortedSubs: sortedSubs, onOpenTask: { openTask($0) }, onOpenProject: { openProject($0) }, onOpenAgentTask: { navigateToAgent(taskId: $0) }
+                                )
+                            } else {
+                                let shownGroups = Array(groups.prefix(taskVisibleLimit))
+                                LazyFlatHairlineList {
+                                    if !ownerWaitingSubs.isEmpty {
+                                        let n = ownerWaitingSubs.count, targetSub = ownerWaitingSubs[0]
+                                        HStack(spacing: 10) {
+                                            Circle().fill(Ink.honey).frame(width: 6, height: 6)
+                                            Text(n == 1 ? "1 subagent waiting for your reply" : "\(n) subagents waiting for your reply").font(Ink.bodyFont(.medium)).foregroundStyle(Ink.text).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                                            Button { _ = s.openSubagentTab(subId: targetSub.id, title: targetSub.name.isEmpty ? "Subagent" : targetSub.name, taskId: item?.id ?? targetSub.taskId, projectSlug: slug) } label: {
+                                                Text("Open subagent").font(Ink.metaFont(.medium)).foregroundStyle(Ink.honey)
+                                            }.buttonStyle(HandPlain()).handCursor()
+                                        }.padding(.horizontal, 4).frame(minHeight: 44)
+                                        if !shownGroups.isEmpty { Hair() }
+                                    }
+                                    if groups.isEmpty && ownerWaitingSubs.isEmpty {
+                                        Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16)
+                                    }
+                                    ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
+                                        if idx > 0 { Hair() }
+                                        CalmRailThreadGroupView(group: grp, s: s, sortedSubs: sortedSubs, keepUnreadIds: $keepUnreadIds, expandedThreads: $expandedThreads, collapsedThreads: $collapsedThreads, onOpenTask: { openTask($0) })
+                                    }
+                                    if groups.count > taskVisibleLimit {
+                                        Hair()
+                                        Button { taskVisibleLimit += 60 } label: {
+                                            HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
                                         }.buttonStyle(HandPlain()).handCursor()
-                                    }.padding(.horizontal, 4).frame(minHeight: 44)
-                                    if !shownGroups.isEmpty { Hair() }
-                                }
-                                if groups.isEmpty && ownerWaitingSubs.isEmpty {
-                                    Text(CalmRailModel.taskFilterEmptyMessage(for: eff)).font(Ink.bodyFont).foregroundStyle(Ink.faint).padding(.vertical, 16)
-                                }
-                                ForEach(Array(shownGroups.enumerated()), id: \.element.id) { idx, grp in
-                                    if idx > 0 { Hair() }
-                                    CalmRailThreadGroupView(group: grp, s: s, sortedSubs: sortedSubs, keepUnreadIds: $keepUnreadIds, expandedThreads: $expandedThreads, collapsedThreads: $collapsedThreads, onOpenTask: { openTask($0) })
-                                }
-                                if groups.count > taskVisibleLimit {
-                                    Hair()
-                                    Button { taskVisibleLimit += 60 } label: {
-                                        HStack { Spacer(); Text("Show more (\(groups.count - taskVisibleLimit) remaining)").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted); Spacer() }.frame(minHeight: 40).contentShape(Rectangle())
-                                    }.buttonStyle(HandPlain()).handCursor()
+                                    }
                                 }
                             }
                         }

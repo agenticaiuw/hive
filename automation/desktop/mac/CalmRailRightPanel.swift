@@ -850,19 +850,18 @@ struct CalmRailRightPanel: View {
                         emptyLauncherRow("arrow.left.arrow.right", "Review Changes", "Inspect diffs and modified files") {
                             _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:changes", kind: .changes, title: "Changes", projectSlug: projectSlug))
                         }
-                        Hair()
-                        emptyLauncherRow("person.2", "Subagents", sortedSubs.isEmpty ? "Inspect delegated workers" : "\(sortedSubs.count) in session") {
-                            _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug))
-                        }
                     }
                 }
-                if !liveSubs.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Active Subagents").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
-                            Spacer(); Text("\(liveSubs.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint)
-                        }.padding(.horizontal, 2)
-                        FlatHairlineList {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Subagents").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                        Spacer()
+                        if !liveSubs.isEmpty { Text("\(liveSubs.count)").font(Ink.metaFont.monospacedDigit()).foregroundStyle(Ink.faint) }
+                    }.padding(.horizontal, 2)
+                    FlatHairlineList {
+                        if liveSubs.isEmpty {
+                            Text("No active subagents").font(Ink.metaFont).foregroundStyle(Ink.faint).padding(.horizontal, 10).padding(.vertical, 10)
+                        } else {
                             ForEach(Array(liveSubs.enumerated()), id: \.element.id) { idx, sub in
                                 if idx > 0 { Hair() }
                                 let snippet = sub.isOwnerWaiting ? (sub.needsSummary.isEmpty ? "Waiting for your reply" : sub.needsSummary) : (sub.liveLine.isEmpty ? "Working in background…" : sub.liveLine)
@@ -882,6 +881,19 @@ struct CalmRailRightPanel: View {
                                     }.padding(.horizontal, 10).padding(.vertical, 9).contentShape(Rectangle())
                                 }.buttonStyle(HandPlain()).handCursor()
                             }
+                        }
+                        if !sortedSubs.isEmpty {
+                            Hair()
+                            let extra = max(0, sortedSubs.count - liveSubs.count)
+                            Button {
+                                _ = s.replaceRightPanelTab(id: tab.id, with: RightPanelTabItem(id: "builtin:subagents", kind: .subagents, title: "Subagents", projectSlug: projectSlug))
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(extra > 0 ? "View more (\(extra))" : "View more").font(Ink.metaFont(.medium)).foregroundStyle(Ink.muted)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Ink.faint)
+                                }.padding(.horizontal, 10).frame(minHeight: 36).contentShape(Rectangle())
+                            }.buttonStyle(HandPlain()).handCursor()
                         }
                     }
                 }

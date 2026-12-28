@@ -443,7 +443,7 @@ fn state_cache_coalesces_waiters_across_mid_build_bumps_and_caches_done_timing()
     std::fs::remove_dir_all(&dir).ok(); std::fs::create_dir_all(&dir).unwrap();
     let db = crate::db::Db::open(&dir.join("hive.db").to_string_lossy());
     let hive = Hive::new(db, dir.clone(), None, crate::hive::Engine::Codex { cmd: String::new(), env: vec![] }, "t".into(), "http://127.0.0.1:8790".into());
-    let key: StateCacheKey = (hive.state.as_os_str().len() + 999_999, dir.clone(), false, false, false);
+    let key: StateCacheKey = (hive.state.as_os_str().len() + 999_999, dir.clone(), false, false, false, false);
     let t_waiter = now();
     let t_finish = t_waiter + 5;
     store_state_cache(key.clone(), 10, t_finish, "\"s-10-0-0-0\"".into(), Arc::from(b"{\"ok\":10}".as_slice()), None);

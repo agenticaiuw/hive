@@ -232,6 +232,7 @@ mod pair {
     pub fn cancel() { PAIR_GEN.fetch_add(1, Ordering::SeqCst); }
 
     pub async fn pair_on_device(attempt_id: u64) -> Result<(Vec<u8>, String), Failure> {
+        if PAIR_GEN.load(Ordering::Acquire) != attempt_id { return Err(Failure::Cancelled); }
         let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|_| Failure::Unreachable)?;
         let port = v4.local_addr().map_err(|_| Failure::Unreachable)?.port();
         // Bind IPv6 on the same port when available so iOS 27 remoted can connect over IPv6 or IPv4.

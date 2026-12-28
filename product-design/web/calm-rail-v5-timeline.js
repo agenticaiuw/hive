@@ -5,9 +5,53 @@ import { renderAnsiAndFileLinksHtml, summarizeStepGroup, formatThoughtSummary, p
 
 const ico = (b, sz = 13, sw = 1.8) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
 const CHEV_R = ico('<polyline points="9 18 15 12 9 6"/>'), CHEV_D = ico('<polyline points="6 9 12 15 18 9"/>');
-const MAIL_IC = ico('<rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22 6 12 13 2 6"/>', 13, 1.7), CHECK_IC = ico('<polyline points="20 6 9 17 4 12"/>', 12, 2.2);
+const MAIL_IC = ico('<rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22 6 12 13 2 6"/>', 13, 1.7), CHECK_IC = ico('<polyline points="20 6 9 17 4 12"/>', 12, 2.2), FU_IC = ico('<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>', 12, 1.8);
 const ago = (now, at, suf = '') => { const ts = Number(at || 0); if (!ts) return ''; const m = Math.max(0, (now - ts) / 60000); return m < 1 ? 'now' : m < 60 ? `${m | 0}m${suf}` : m < 1440 ? `${m / 60 | 0}h${suf}` : `${m / 1440 | 0}d${suf}`; };
 const fmtMs = ms => { const n = Number(ms || 0); return !(n > 0) ? '' : (n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1).replace(/\.0$/, '')}s`); };
+const IMG_EXT_RE = /\.(?:png|jpe?g|webp|gif|heic|heif|svg|bmp|tiff?)(?:$|[?#])/i;
+const normAttUrl = raw => String(raw || '').trim().replace(/^\/var\/lib\/hive\/files\//, '/api/files/');
+export const normalizePromptMatchText = s => String(s || '').replace(/^\s*>\s*Follow up on\s+[“"][^”"]+[”"]\s*$/gim, '').replace(/^\s*Attachment:\s*.+$/gim, '').replace(/^\s*\[Image\s+\d+(?::\s*[^\]]+)?\]\s*$/gim, '').replace(/\s+/g, ' ').trim().toLowerCase();
+export const isOptimisticPromptMatched = (op, serverPrompts = []) => {
+  const opAt = Number(op?.at || 0), opNorm = normalizePromptMatchText(op?.text);
+  return (serverPrompts || []).some(sp => {
+    if (op?.client_msg_id && sp?.client_msg_id && sp.client_msg_id === op.client_msg_id) return true;
+    const spAt = Number(sp?.at || 0);
+    if (opAt > 0 && spAt > 0 && Math.abs(spAt - opAt) > 180_000) return false;
+    const spNorm = normalizePromptMatchText(sp?.text);
+    return (opNorm && spNorm) ? opNorm === spNorm : (!opNorm && !spNorm && Array.isArray(op?.attachments) && op.attachments.length > 0);
+  });
+};
+
+function parsePromptContent(rawText = '', rawAtts = []) {
+  const atts = [], seen = new Set();
+  const pushAtt = item => {
+    if (!item) return;
+    const obj = typeof item === 'object', rawPath = normAttUrl(obj ? (item.path || item.url || item.preview || '') : item), rawUrl = normAttUrl(obj ? (item.preview || item.url || item.path || '') : item);
+    const name = String((obj && item.name) ? item.name : (rawPath.split(/[\\/]/).pop() || rawUrl.split(/[\\/]/).pop() || 'Attachment')).trim();
+    if (!rawUrl && !rawPath && (!obj || !item.name)) return;
+    const key = (rawUrl || rawPath || name).toLowerCase(); if (seen.has(key)) return; seen.add(key);
+    atts.push({ url: rawUrl, path: rawPath, name: name || 'Attachment', isImg: Boolean((obj && item.is_image) || /^blob:|^data:image\//i.test(rawUrl) || IMG_EXT_RE.test(rawUrl) || IMG_EXT_RE.test(rawPath) || IMG_EXT_RE.test(name)) });
+  };
+  if (Array.isArray(rawAtts)) rawAtts.forEach(pushAtt);
+  let fuTitle = '';
+  const outLines = [];
+  for (const rawLine of String(rawText || '').replace(/\r\n/g, '\n').split('\n')) {
+    const t = rawLine.trim(), fuM = t.match(/^>\s*Follow up on\s+[“"](.+?)[”"]\s*$/i);
+    if (fuM && !outLines.some(l => l.trim())) { if (!fuTitle) fuTitle = fuM[1].trim(); continue; }
+    const attM = t.match(/^Attachment:\s*(.+?)\s*$/i);
+    if (attM) { pushAtt(attM[1]); continue; }
+    const imgM = t.match(/^\[Image\s+\d+(?::\s*([^\]]+))?\]\s*$/i);
+    if (imgM) { const inner = String(imgM[1] || '').trim(); if (/^(?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|https?:\/\/)/i.test(inner)) pushAtt({ url: inner, path: inner, is_image: true }); continue; }
+    outLines.push(rawLine.replace(/!\[([^\]]*)\]\(((?:\/api\/files\/|\/var\/lib\/hive\/files\/|blob:|data:image\/|https?:\/\/)[^)\s]+)\)/gi, (_, alt, src) => { pushAtt({ url: src, path: src, name: alt || '', is_image: true }); return ''; }));
+  }
+  return { body: outLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(), fuTitle, atts };
+}
+
+const renderAttachmentsHtml = (atts, esc) => !atts.length ? '' : `<div class="v5-tl-atts">${atts.map(a => {
+  if (a.isImg && a.url) return `<button type="button" class="v5-tl-img-btn" data-v5-tl-img="${esc(a.url)}" data-v5-tl-img-name="${esc(a.name)}" title="Preview ${esc(a.name)}"><img src="${esc(a.url)}" alt="${esc(a.name)}" loading="lazy"></button>`;
+  const target = a.path || a.url;
+  return target ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-file="${esc(target)}" title="${esc(target)}">${fileTypeIconSvg(target)}<span>${esc(a.name)}</span></button>` : `<span class="v5-qbtn v5-sub-ibtn">${fileTypeIconSvg(a.name)}<span>${esc(a.name)}</span></span>`;
+}).join('')}</div>`;
 const FILE_EXT_RE = /\.(?:rs|swift|tsx?|m?js|cjs|jsx|svelte|py|md|markdown|mdx|json|css|scss|html?|sh|bash|zsh|sql|ya?ml|toml|txt|pdf|png|jpe?g|webp|svg|gif|heic|mp4|mov|webm|mp3|wav|m4a)$/i;
 const isFile = s => { const c = parseFileLineTarget(s).path.split('?')[0]; return Boolean(c && c.length < 280 && !/^[a-z]+:\/\//i.test(c) && !/\s/.test(c) && (FILE_EXT_RE.test(c) || c.startsWith('/api/files/'))); };
 
@@ -64,19 +108,38 @@ export function synthesizePromptTimeline(tasks = [], subagents = [], logs = [], 
   return prompts.sort((a, b) => (Number(a.at || 0) - Number(b.at || 0)));
 }
 
-export const normalizeTimelineData = (raw, fallbackTasks = [], fallbackSubs = [], fallbackLogs = [], ctx = null) =>
-  (raw && Array.isArray(raw.prompts) && raw.prompts.length > 0) ? { hasMore: Boolean(raw.has_more), nextBeforeAt: Number(raw.next_before_at || 0), prompts: raw.prompts, synthesized: false } : { hasMore: false, nextBeforeAt: 0, prompts: synthesizePromptTimeline(fallbackTasks, fallbackSubs, fallbackLogs, ctx), synthesized: true };
+export const normalizeTimelineData = (raw, fallbackTasks = [], fallbackSubs = [], fallbackLogs = [], ctx = null, optimisticPrompts = []) => {
+  const hasServer = Boolean(raw && Array.isArray(raw.prompts) && raw.prompts.length > 0);
+  const base = hasServer ? raw.prompts : synthesizePromptTimeline(fallbackTasks, fallbackSubs, fallbackLogs, ctx);
+  const opts = Array.isArray(optimisticPrompts) ? optimisticPrompts.filter(Boolean) : [];
+  if (!opts.length) return { hasMore: hasServer && Boolean(raw.has_more), nextBeforeAt: hasServer ? Number(raw.next_before_at || 0) : 0, prompts: base, synthesized: !hasServer };
+  const merged = [...base, ...opts.filter(op => !(hasServer && isOptimisticPromptMatched(op, base)))].sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+  return { hasMore: hasServer && Boolean(raw.has_more), nextBeforeAt: hasServer ? Number(raw.next_before_at || 0) : 0, prompts: merged, synthesized: !hasServer };
+};
 
-export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], projectSlug = '', expandedTraces = null, expandedSteps = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), esc }) {
-  const ctx = { allTasks: allTasks.length ? allTasks : tasks, subagents, projects }, data = normalizeTimelineData(timeline, tasks, subagents, fallbackLogs, ctx);
+export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks = [], subagents = [], projects = [], fallbackLogs = [], optimisticPrompts = [], projectSlug = '', expandedTraces = null, expandedSteps = null, traceCache = null, loading = false, loadingOlder = false, now = Date.now(), renderMd = null, esc }) {
+  const pool = allTasks.length ? allTasks : tasks, ctx = { allTasks: pool, subagents, projects }, data = normalizeTimelineData(timeline, tasks, subagents, fallbackLogs, ctx, optimisticPrompts);
   if (loading && !data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">Loading prompts…</span></div>';
   if (!data.prompts.length) return '<div class="v5-flat-empty"><span class="v5-muted">No prompts in this session yet.</span></div>';
-  const byId = new Map((allTasks.length ? allTasks : tasks).filter(Boolean).map(t => [Number(t.id), t]));
+  const byId = new Map(pool.filter(Boolean).map(t => [Number(t.id), t]));
+  const findTaskByTitle = title => {
+    const target = cleanLabel(title).toLowerCase();
+    if (!target) return null;
+    return pool.find(t => t && t.status !== 'dropped' && cleanLabel(t.title || t.session_title || '').toLowerCase() === target) || null;
+  };
   const loadMoreHtml = data.hasMore ? `<div class="v5-load-older-wrap"><button type="button" class="v5-qbtn" data-v5-tl-more="1"${loadingOlder ? ' disabled' : ''}>${loadingOlder ? 'Loading earlier prompts…' : 'Load earlier prompts'}</button></div>` : '';
   const groupsHtml = data.prompts.map(p => {
     const pid = String(p.id || ''), isCross = Boolean((p.who && p.who !== 'owner') || p.sender_name || p.sender_project || Number(p.sender_task_id || 0) > 0), senderAttrs = `data-v5-tl-sender-proj="${esc(p.sender_project || '')}" data-v5-tl-sender-task="${Number(p.sender_task_id || 0)}"`;
-    const headHtml = isCross ? `<div class="v5-tl-head is-cross"><span class="v5-tl-sender-wrap">${MAIL_IC}<span>Message from</span><button type="button" class="v5-tl-sender-btn" ${senderAttrs}>${esc(cleanLabel(p.sender_name || p.sender_project || 'Agent'))}</button></span><span class="v5-acts" style="flex:none"><span class="v5-meta">${esc(ago(now, p.at))}</span><button type="button" class="v5-qbtn v5-sub-ibtn" ${senderAttrs}>Open agent ${CHEV_R}</button></span></div>` : `<div class="v5-tl-head"><span class="v5-tl-who">You</span><span class="v5-meta">${esc(ago(now, p.at, ' ago'))}</span></div>`;
-    const attsHtml = Array.isArray(p.attachments) && p.attachments.length ? `<div class="v5-tl-atts">${p.attachments.map(a => { const ap = typeof a === 'string' ? a : String(a?.path || a?.url || ''), nm = typeof a === 'string' ? (ap.split(/[\\/]/).pop() || ap) : (a?.name || ap.split(/[\\/]/).pop() || 'Attachment'); return ap ? `<button type="button" class="v5-qbtn v5-sub-ibtn" data-v5-open-file="${esc(ap)}" title="${esc(ap)}">${fileTypeIconSvg(ap)}<span>${esc(nm)}</span></button>` : ''; }).join('')}</div>` : '';
+    const senderLabel = cleanLabel(p.sender_name || '') || (p.sender_project ? `${cleanLabel(p.sender_project)} Lead` : 'Lead Agent');
+    const timeHtml = p._optimistic ? '<span class="v5-tl-sending">Sending…</span>' : `<span class="v5-meta">${esc(ago(now, p.at, isCross ? '' : ' ago'))}</span>`;
+    const headHtml = isCross ? `<div class="v5-tl-head"><span class="v5-tl-sender-wrap">${MAIL_IC}<span>Message from</span><button type="button" class="v5-tl-sender-btn" ${senderAttrs}>${esc(senderLabel)}</button></span><span class="v5-acts" style="flex:none">${timeHtml}<button type="button" class="v5-qbtn v5-sub-ibtn" ${senderAttrs}>Open agent ${CHEV_R}</button></span></div>` : `<div class="v5-tl-head"><span class="v5-tl-who">You</span>${timeHtml}</div>`;
+    const parsed = parsePromptContent(p.text || '', p.attachments || []);
+    let fuId = Number(p.followup_task_id || 0), fuTitle = cleanLabel(p.followup_task_title || parsed.fuTitle || '');
+    if (!fuId && fuTitle) fuId = Number(findTaskByTitle(fuTitle)?.id || 0);
+    if (fuId > 0 && !fuTitle) fuTitle = cleanLabel(byId.get(fuId)?.title || byId.get(fuId)?.session_title || `Task #${fuId}`);
+    const fuHtml = fuId > 0 ? `<button type="button" class="v5-tl-fu-btn" data-v5-task="${fuId}" title="${esc(`Open ${fuTitle}`)}">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span><span class="v5-chev">${CHEV_R}</span></button>` : (fuTitle ? `<div class="v5-tl-fu-btn is-static">${FU_IC}<span>Follow up on ${esc(fuTitle)}</span></div>` : '');
+    const bodyHtml = parsed.body ? `<div class="v5-tl-body">${esc(parsed.body)}</div>` : '';
+    const attsHtml = renderAttachmentsHtml(parsed.atts, esc);
     const pTasks = Array.isArray(p.tasks) ? p.tasks : [];
     const tasksHtml = pTasks.length ? `<div class="v5-tl-tasks">${pTasks.map(pt => {
       const live = byId.get(Number(pt.id)) || pt, merged = { ...pt, ...live, active_subagent_id: pt.active_subagent_id || '', active_subagent_name: pt.active_subagent_name || '' };
@@ -117,7 +180,14 @@ export function renderPromptTimelineHtml({ timeline = null, tasks = [], allTasks
       }
       traceHtml = `<div class="v5-tl-trace"><button type="button" class="v5-tl-trace-btn${isOpen ? ' is-open' : ''}" data-v5-trace-toggle="${esc(pid)}" aria-expanded="${isOpen}">${isOpen ? CHEV_D : CHEV_R}<span>${esc(lbl)}</span></button>${bodyHtml}</div>`;
     }
-    return `<article class="v5-tl-group${isCross ? ' is-cross' : ''}" data-v5-prompt-id="${esc(pid)}">${headHtml}<div class="v5-tl-body">${esc(p.text || '')}</div>${attsHtml}${tasksHtml}${traceHtml}</article>`;
+    const replies = Array.isArray(p.replies) ? p.replies.filter(r => r && (String(r.text || '').trim() || (Array.isArray(r.attachments) && r.attachments.length))) : [];
+    const repliesHtml = replies.length ? `<div class="v5-tl-replies">${replies.map(r => {
+      const rp = parsePromptContent(r.text || '', r.attachments || []);
+      const rBody = rp.body ? `<div class="v5-tl-reply-body${renderMd ? ' md-rich' : ''}">${renderMd ? renderMd(rp.body, esc, { project: projectSlug }) : esc(rp.body)}</div>` : '';
+      const rAtts = renderAttachmentsHtml(rp.atts, esc);
+      return `<div class="v5-tl-reply" data-v5-reply-id="${esc(r.id || '')}"><div class="v5-tl-reply-head"><span class="v5-tl-reply-who">Lead</span><span class="v5-meta">${esc(ago(now, r.at, ' ago'))}</span></div>${rBody}${rAtts}</div>`;
+    }).join('')}</div>` : '';
+    return `<article class="v5-tl-group${isCross ? ' is-cross' : ''}${p._optimistic ? ' is-optimistic' : ''}" data-v5-prompt-id="${esc(pid)}">${headHtml}${fuHtml}${bodyHtml}${attsHtml}${tasksHtml}${traceHtml}${repliesHtml}</article>`;
   }).join('');
   return `<div class="v5-tl-list">${loadMoreHtml}${groupsHtml}</div>`;
 }

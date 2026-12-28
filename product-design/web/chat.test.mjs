@@ -738,7 +738,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
   assert.ok(railSlice.indexOf('data-v5-route="home"') < railSlice.indexOf('data-v5-route="addons"') && !railSlice.includes('data-v5-route="chat"') && !railSlice.includes('data-v5-route="work"') && !railSlice.includes('data-v5-route="objects"') && !railSlice.includes('data-v5-route="new_session"') && !railSlice.includes('New Session'));
   assert.ok(railSlice.includes('>Projects</button>') && railSlice.includes('>Sessions</button>') && !railSlice.includes('Projects (') && !railSlice.includes('Sessions (') && railSlice.includes('data-v5-proj="hive"') && railSlice.includes('data-v5-proj="local-tool"'));
   assert.ok(railSlice.includes('>hive<') && railSlice.includes('>local-tool<'), 'folder-backed projects must display exact folder basename only');
-  assert.ok(!railSlice.includes('v5-rail-loc') && railSlice.includes('title="hive (Cloud, 1 running)"') && railSlice.includes('title="local-tool (Mac)"'));
+  assert.ok(railSlice.includes('v5-rail-loc') && railSlice.includes('title="hive (Cloud, 1 running)"') && railSlice.includes('title="local-tool (Mac)"'));
   assert.ok(!railSlice.includes('<span>Views</span>') && !railSlice.includes('data-v5-view="goals"') && railSlice.includes('data-v5-route="view"') && railSlice.includes('Knowledge') && !railSlice.includes('Always-On'));
 
   // Sessions tab in rail lists standalone sessions with Cloud/Local icons
@@ -763,7 +763,7 @@ test('#3473/#3474/#3475/#3476 Web UI Redesign: Live App removed, unified right p
 
   // 4. v2 minimal 48px header has title + clickable muted runtime subtitle + icon-only Panel toggle (NO standalone Logs tab, NO header segmented pills, NO Live App, NO ov-menu)
   const subBarSlice = projRailHtml.slice(projRailHtml.indexOf('class="v5-sub-bar"'), projRailHtml.indexOf('class="v5-agent-wrap"'));
-  assert.ok(subBarSlice.includes('v5-hdr-title') && subBarSlice.includes('data-v5-runtime-menu="1"') && subBarSlice.includes('data-v5-runtime="Cloud"') && subBarSlice.includes('data-v5-rp-toggle="1"') && !subBarSlice.includes('v5-rt-badge') && !subBarSlice.includes('data-v5-atab-sess='));
+  assert.ok(subBarSlice.includes('data-v5-atfilt="prompts"') && !subBarSlice.includes('v5-hdr-title') && subBarSlice.includes('data-v5-runtime-menu="1"') && subBarSlice.includes('data-v5-runtime="Cloud"') && subBarSlice.includes('data-v5-rp-toggle="1"') && !subBarSlice.includes('v5-rt-badge') && !subBarSlice.includes('data-v5-atab-sess='));
   assert.ok(!projRailHtml.includes('data-v5-atab-sess="logs"') && !subBarSlice.includes('Live App') && !subBarSlice.includes('Subagents') && !subBarSlice.includes('ov-menu') && !projRailHtml.includes('Open Folder'));
   const idxSrc = fs.readFileSync(path.join(import.meta.dirname, 'index.html'), 'utf8');
   const v5Src = fs.readFileSync(path.join(import.meta.dirname, 'calm-rail-v5.js'), 'utf8');

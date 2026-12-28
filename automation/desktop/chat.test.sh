@@ -1389,6 +1389,19 @@ struct ChatTests {
         let parsedClean = IdeStore.parseDashboardState(data: nodeJSON, prevTok: [:])!, parsedNodes = parsedClean.nodes!
         precondition(parsedNodes.count == 3 && !parsedNodes[0].isOnline(now: 1500) && parsedNodes[1].isOnline(now: 999_999) && parsedNodes[1].engine == "antigravity" && parsedNodes[2].isOnline(now: 60000) && !parsedNodes[2].isOnline(now: 200_000), "NodeItem must read flat engine and online flag cleanly")
         precondition(parsedClean.tasks?.first?.tokens == 6000 && parsedClean.tasks?.first?.dependsOn == [10, 12], "parseDashboardState must read agents[i].tokens and depends_on_ids directly")
+        // PromptTimeline v2: followup_task_id, replies, attachment normalization, [Image N:] stripping, & 0ms optimistic lifecycle
+        let tlV2 = PromptTimelineData.parse(["project": "hive", "prompts": [["id": "req:7", "at": 4000, "text": "> Follow up on “Ship v2”\n\nCheck screenshot\n\n[Image 1: shot.png]\nAttachment: /var/lib/hive/files/7-shot.png", "who": "owner", "followup_task_id": 55, "followup_task_title": "Ship v2", "replies": [["id": "r1", "at": 4100, "text": "Done ![shot](/var/lib/hive/files/8-reply.png)"]], "attachments": [["path": "/var/lib/hive/files/7-shot.png", "name": "shot.png"]]]]])
+        let tlCleaned = PromptTimelineItem.cleanContent(tlV2.prompts[0].text, existingAttachments: tlV2.prompts[0].attachments)
+        let repCleaned = PromptTimelineItem.cleanContent(tlV2.prompts[0].replies[0].text, extractFollowup: false)
+        precondition(tlV2.prompts[0].followupTaskId == 55 && tlV2.prompts[0].replies.count == 1 && tlCleaned.text == "Check screenshot" && tlCleaned.attachments.map(\.path) == ["/api/files/7-shot.png"] && repCleaned.text == "Done" && repCleaned.attachments.map(\.path) == ["/api/files/8-reply.png"], "PromptTimeline v2 cleaning/normalization failed")
+        let tlStore = PromptTimelineStore.shared
+        tlStore.appendOptimistic(clientMsgId: "cm-test-1", projectSlug: "hive", taskId: nil, text: "Optimistic prompt", attachmentPaths: ["/tmp/local.png"])
+        precondition(tlStore.optimisticPrompts(forScope: "proj:hive").count == 1 && tlStore.optimisticPrompts(forScope: "proj:hive")[0].isOptimistic)
+        tlStore.reconcileOptimistic(scope: "proj:hive", serverPrompts: [PromptTimelineItem(id: "req:99", at: Int64(Date().timeIntervalSince1970 * 1000) + 10, text: "Optimistic prompt", who: "owner", senderName: "", senderProject: "", senderTaskId: 0, attachments: [], tasks: [], traceSummary: .empty)])
+        precondition(tlStore.optimisticPrompts(forScope: "proj:hive").isEmpty, "reconcileOptimistic must clear matched optimistic item")
+        tlStore.appendOptimistic(clientMsgId: "cm-test-2", projectSlug: "hive", taskId: nil, text: "Failed prompt")
+        tlStore.removeOptimistic(clientMsgId: "cm-test-2")
+        precondition(tlStore.optimisticPrompts(forScope: "proj:hive").isEmpty, "removeOptimistic must clear failed optimistic item")
         let _ = LazyCard { EmptyView() }; let _ = FlatHairlineList { EmptyView() }; let _ = Spinner()
         print("PASS: all Mac HiveIDE unit tests (including Hive v2 dynamic tabs, flat hairline lists, R645 clean core nav, Files scope/tree/deliverables, #4321 node online, #4419/#4420 VoiceEngine, and all prior regression suites)")
     }

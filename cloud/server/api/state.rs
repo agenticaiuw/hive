@@ -7,13 +7,14 @@ use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, OnceLock}};
 const TITLE_CAP: usize = 240; const OUTCOME_CAP: usize = 240; const WHY_CAP: usize = 320; const NEED_CAP: usize = 500; const OBJ_CAP: usize = 300;
 const ALWAYS_ON_CACHE_TTL_MS: i64 = 15_000;
 const STATE_CACHE_TTL_MS: i64 = 30_000;
-type StateCacheKey = (usize, PathBuf, bool, bool, bool);
+type StateCacheKey = (usize, PathBuf, bool, bool, bool, bool);
 struct StateCacheEntry { key: StateCacheKey, ver: u64, at: i64, etag: String, raw: Arc<[u8]>, gz: Option<Arc<[u8]>> }
 type AlwaysOnCacheMap = HashMap<(usize, PathBuf, bool), (i64, Value)>;
 type DoneTimingStamp = (i64, i64, i64, i64, i64);
 type DoneTimingCacheMap = HashMap<(usize, PathBuf, i64), (DoneTimingStamp, i64, i64, bool)>;
 static STATE_CACHE: OnceLock<Mutex<Vec<StateCacheEntry>>> = OnceLock::new();
 static STATE_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static STATE_BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ALWAYS_ON_CACHE: OnceLock<Mutex<AlwaysOnCacheMap>> = OnceLock::new();
 static DONE_TIMING_CACHE: OnceLock<Mutex<DoneTimingCacheMap>> = OnceLock::new();
 fn etag_matches(req: &Req, etag: &str) -> bool { req.headers.get("if-none-match").is_some_and(|inm| inm.split(',').map(|x| x.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*")) }
@@ -479,24 +480,24 @@ pub(super) fn handle_state_popup(hive: &Hive, req: &Req) -> Res {
 
 pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     let (dash, refs, full_objs) = (req.q("view") == "dashboard", req.q("include_refs") == "1", req.q("full_objects") == "1");
-    let ver = hive.state_ver();
-    let etag = format!("\"s-{ver}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs));
+    let (ver, phone_on) = (hive.state_ver(), hive_phone::connected());
+    let etag = format!("\"s-{ver}-{}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs), usize::from(phone_on));
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     let (wants_gzip, cacheable) = (client_wants_gzip(req), hive.state.join("hive.db").is_file());
-    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), dash, refs, full_objs);
+    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), dash, refs, full_objs, phone_on);
     if cacheable {
         if let Some(res) = serve_cached_state(req, &cache_key, ver, None, wants_gzip) { return res; }
     }
-    // Singleflight guard on real on-disk DBs so concurrent pollers share one build instead of
-    // running N overlapping /api/state queries in parallel (or serializing duplicate rebuilds
-    // when state_ver bumps mid-build under active worker traffic).
-    let req_at = now();
+    // Singleflight guard: only coalesce on a mid-build ver bump if another thread actually built while we waited.
+    let (req_at, seq_before) = (now(), STATE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire));
     let _build_guard = cacheable.then(|| STATE_BUILD_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner()));
-    let ver = hive.state_ver();
-    let etag = format!("\"s-{ver}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs));
+    let (ver, phone_on) = (hive.state_ver(), hive_phone::connected());
+    let etag = format!("\"s-{ver}-{}-{}-{}-{}\"", usize::from(dash), usize::from(refs), usize::from(full_objs), usize::from(phone_on));
+    let cache_key: StateCacheKey = (hive as *const Hive as usize, hive.state.clone(), dash, refs, full_objs, phone_on);
     if etag_matches(req, &etag) { return Res::new(304, "application/json", "").header("ETag", &etag); }
     if cacheable {
-        if let Some(res) = serve_cached_state(req, &cache_key, ver, Some(req_at), wants_gzip) { return res; }
+        let waiter_at = (STATE_BUILD_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq_before).then_some(req_at);
+        if let Some(res) = serve_cached_state(req, &cache_key, ver, waiter_at, wants_gzip) { return res; }
     }
     let planning_folders = hive.planning_folders();
     let mut projects_list = ops::list_projects(hive);
@@ -662,9 +663,7 @@ pub(super) fn handle_state(hive: &Hive, req: &Req) -> Res {
     })).unwrap_or_default();
     let raw: Arc<[u8]> = Arc::from(body);
     let gz = if wants_gzip { compress_state_gzip(&raw) } else { None };
-    if cacheable {
-        store_state_cache(cache_key, ver, now(), etag.clone(), Arc::clone(&raw), gz.clone());
-    }
+    if cacheable { store_state_cache(cache_key, ver, now(), etag.clone(), Arc::clone(&raw), gz.clone()); STATE_BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release); }
     state_res(&etag, &raw, gz.as_deref())
 }
 

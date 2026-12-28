@@ -65,12 +65,12 @@ test('v2 Phase 1: flat 1px-hairline list, minimal header, clean core rail (no Ch
   const rail = html.slice(html.indexOf('id="v5-rail"'), html.indexOf('</aside>'));
   const subBar = html.slice(html.indexOf('class="v5-sub-bar"'), html.indexOf('class="v5-agent-wrap"'));
   assert.ok(html.includes('class="v5-flat-list"') && !html.includes('<div class="v5-card"><div class="v5-srow'), 'task list uses flat 1px-hairline container, not outer boxed card');
-  assert.ok(subBar.includes('>hive<') && subBar.includes('>main<') && subBar.includes('data-v5-runtime-menu="1"') && subBar.includes('data-v5-rp-toggle="1"'));
+  assert.ok(subBar.includes('data-v5-atfilt="prompts"') && subBar.includes('data-v5-atfilt="done"') && subBar.includes('>Cloud<') && subBar.includes('data-v5-runtime-menu="1"') && subBar.includes('data-v5-rp-toggle="1"') && !subBar.includes('v5-hdr-title') && !html.includes('v5-grp-hd'));
   assert.ok(!subBar.includes('>Running in Cloud<') && !subBar.includes('v5-rt-badge') && !subBar.includes('Panel ('), 'minimal header omits heavy runtime pill & Panel (N) pill');
   // Core left sidebar has ONLY Home, Add-ons, Projects | Sessions, Knowledge, Settings — ZERO Chat, Work, Objects!
   assert.ok(rail.includes('data-v5-route="home"') && rail.includes('data-v5-route="addons"') && rail.includes('data-v5-railtab="projects"') && rail.includes('data-v5-railtab="sessions"') && rail.includes('data-v5-route="view"') && rail.includes('data-v5-settings="1"'));
   assert.ok(!rail.includes('data-v5-route="chat"') && !rail.includes('data-v5-route="work"') && !rail.includes('data-v5-route="objects"') && !rail.includes('>Chat<') && !rail.includes('>Work<') && !rail.includes('>Objects<'), 'R645: unrequested Chat, Work, and Objects must NOT render in left sidebar');
-  assert.ok(!rail.includes('Always-On') && !rail.includes('Projects (') && !rail.includes('v5-rail-loc'));
+  assert.ok(!rail.includes('Always-On') && !rail.includes('Projects (') && rail.includes('v5-rail-loc'));
   // Standalone Logs tab/button removed from project/session filter bar
   assert.ok(!html.includes('data-v5-atab-sess="logs"') && !html.includes('>Logs<'), 'standalone Logs button must be removed from project/session filter bar');
   assert.ok(html.includes('data-v5-task-menu="1"') && !html.includes('data-v5-toggle-read='), 'Done row uses hover ••• menu without repeating first-layer action buttons');
@@ -134,7 +134,7 @@ test('v2 Wave-2: Antigravity single empty New Tab launcher, in-place conversion,
     await new Promise(r => setTimeout(r, 0));
     ctl.openRightPanel();
     assert.deepEqual(ctl.getRightPanelTabs().map(t => t.kind), ['empty'], 'right panel opens with ONE single empty New Tab');
-    assert.ok(getHtml().includes('Open File') && getHtml().includes('Terminal') && getHtml().includes('Browser') && getHtml().includes('Review Changes') && getHtml().includes('Active Subagents') && getHtml().includes('Helper'));
+    assert.ok(getHtml().includes('Open File') && getHtml().includes('Terminal') && getHtml().includes('Browser') && getHtml().includes('Review Changes') && !getHtml().includes('data-v5-launcher-act="subagents"') && getHtml().includes('>Subagents<') && getHtml().includes('Helper'));
     // Clicking Active Subagent converts empty tab in-place to subagent:sub-9
     await clickAttr({ v5LauncherSub: 'sub-9', v5LauncherTab: 'empty:1' });
     await new Promise(r => setTimeout(r, 0));
@@ -418,5 +418,182 @@ test('Server contract alignment: typed string prompt IDs (req:/log:/task:/ext:),
     ctl.openProject('other'); ctl.openRightPanel('files');
     await new Promise(r => setTimeout(r, 15));
     assert.ok(getHtml().includes('other.rs') && !getHtml().includes('zhuyinwen-demo-v3.7.mp4'), 'switching projects must clear previous project artifacts');
+  });
+});
+
+test('R665/R669 Live Web v2 UX: sticky filter bar, sidebar Mac/Cloud icons, flat timeline, Lead replies, follow-up link, image lightbox & 0ms send', async () => {
+  const now = 1_769_700_000_000, webDir = import.meta.dirname;
+  const v5Css = fs.readFileSync(path.join(webDir, 'calm-rail-v5.css'), 'utf8');
+  assert.ok(!v5Css.includes('.v5-tl-group.is-cross') && !v5Css.includes('.v5-tl-head.is-cross'));
+  assert.match(v5Css, /\.v5-thought-block\s*\{\s*border:0;\s*border-radius:0;\s*background:transparent;/);
+  assert.match(v5Css, /\.v5-tl-think\s*\{\s*border:0;\s*border-radius:0;\s*background:transparent;/);
+  assert.match(v5Css, /\.v5-thought-body\s*\{[^}]*border-left:0;[^}]*background:transparent;/);
+  assert.match(v5Css, /\.v5-tl-think-body\s*\{[^}]*border-left:0;[^}]*background:transparent;/);
+  assert.match(v5Css, /\.v5-tl-reply\s*\{[^}]*border-left:0;[^}]*background:transparent;/);
+  for (const f of ['calm-rail-v5-timeline.js', 'calm-rail-v5-right-panel.js', 'calm-rail-v5.js', 'calm-rail-v5.css']) {
+    const s = fs.readFileSync(path.join(webDir, f), 'utf8');
+    assert.ok(!s.includes('·') && !/#(?:f7df1e|eab308|facc15|ffd700|ffeb3b)/i.test(s), `${f} clean`);
+  }
+  const st = {
+    now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [{ name: 'Cloud VM', kind: 'vm', seen: now - 500, online: true }],
+    projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, default_nodes: ['vm'], lead_agent_id: 10, lead_task_id: 1, unread_done_count: 2 }],
+    tasks: [
+      { id: 1, agent_id: 10, project: 'hive', title: 'Ship flat timeline', status: 'done', mode: 'checklist', device: 'Cloud VM', updated: now - 5000, reviewed_at: 0 },
+      { id: 2, agent_id: 10, project: 'hive', title: 'Verify 0ms send', status: 'done', mode: 'checklist', device: 'Cloud VM', updated: now - 3000, reviewed_at: 0 },
+      { id: 3, agent_id: 20, project: '', title: 'Local Mac', session_title: 'Local Mac', status: 'working', mode: 'direct', device: 'This Mac', execution_target: 'mac', updated: now - 1000 },
+    ],
+  };
+  const projShell = renderCalmRailShellHtml({ state: st, ui: { route: 'agent', projectSlug: 'hive', railTab: 'projects' }, projects: deriveProjects(st), views: [], market: [], esc });
+  const subBar = projShell.slice(projShell.indexOf('class="v5-sub-bar"'), projShell.indexOf('class="v5-agent-wrap"'));
+  assert.ok(subBar.includes('data-v5-atfilt="prompts"') && subBar.includes('data-v5-mark-all-read="1"') && subBar.includes('data-v5-runtime-menu="1"') && subBar.includes('data-v5-rp-toggle="1"') && !subBar.includes('v5-hdr-title') && !projShell.includes('v5-grp-hd'));
+  assert.ok(projShell.slice(projShell.indexOf('id="v5-rail"'), projShell.indexOf('</aside>')).includes('v5-rail-loc'));
+  const sessShell = renderCalmRailShellHtml({ state: st, ui: { route: 'home', railTab: 'sessions' }, projects: deriveProjects(st), views: [], market: [], esc });
+  assert.ok(sessShell.slice(sessShell.indexOf('id="v5-rail"'), sessShell.indexOf('</aside>')).includes('v5-rail-loc'));
+
+  const tlHtml = renderPromptTimelineHtml({
+    timeline: { prompts: [
+      { id: 'p-1', at: now - 60_000, who: 'owner', text: '> Follow up on “Ship flat timeline”\n\nCheck preview.\n\n[Image 1: shot.png]\nAttachment: /var/lib/hive/files/501-shot.png\nAttachment: /repo/notes.txt', attachments: [{ name: 'b.png', url: 'blob:http://localhost/abc', is_image: true }], tasks: [], replies: [{ id: 'r1', at: now - 30_000, text: 'Looks **great**!\n\n![After](/var/lib/hive/files/502-after.png)' }], trace_summary: { has_trace: false } },
+      { id: 'p-2', at: now - 20_000, who: 'handoff', sender_name: '', sender_project: 'sinosphere-sans', sender_task_id: 0, text: 'Fonts updated.', tasks: [], trace_summary: { has_trace: false } },
+      { id: 'p-3', at: now - 10_000, who: 'handoff', sender_name: '', sender_project: '', sender_task_id: 0, text: 'Check done.', tasks: [], trace_summary: { has_trace: false } },
+    ] },
+    allTasks: st.tasks, projectSlug: 'hive', now, renderMd: (md, e) => `<p>${e(md).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')}</p>`, esc,
+  });
+  assert.ok(tlHtml.includes('class="v5-tl-fu-btn" data-v5-task="1"') && tlHtml.includes('Follow up on Ship flat timeline') && !tlHtml.includes('&gt; Follow up on') && !tlHtml.includes('Attachment: /var/lib/hive') && !tlHtml.includes('[Image 1:'));
+  assert.ok(tlHtml.includes('data-v5-tl-img="blob:http://localhost/abc"') && tlHtml.includes('data-v5-tl-img="/api/files/501-shot.png"') && tlHtml.includes('data-v5-open-file="/repo/notes.txt"'));
+  assert.ok(tlHtml.includes('class="v5-tl-reply"') && tlHtml.includes('>Lead<') && tlHtml.includes('<strong>great</strong>') && tlHtml.includes('data-v5-tl-img="/api/files/502-after.png"'));
+  assert.ok(tlHtml.includes('sinosphere-sans Lead') && tlHtml.includes('Lead Agent') && !tlHtml.includes('>Agent</button>'));
+
+  await withFakeDom(async ({ listeners, clickAttr, getHtml }) => {
+    const lbCalls = [], fakeScroll = { scrollTop: 0, scrollHeight: 900 };
+    let resolveMsg = null, rejectMsg = null, tlCalls = 0;
+    globalThis.document.getElementById('v5-root').querySelector = sel => (sel === '.v5-agent-scroll' ? fakeScroll : null);
+    const ctl = createCalmRailV5Controller({
+      api: (url, _b, method) => {
+        if (url === '/api/projects/hive/timeline') return Promise.resolve({ project: 'hive', has_more: false, next_before_at: 0, prompts: ++tlCalls === 1 ? [] : [{ id: 'srv-99', at: Date.now(), text: 'Instant prompt', who: 'owner', tasks: [], replies: [], trace_summary: { has_trace: false } }] });
+        if (method === 'POST' && url.endsWith('/message')) return new Promise((res, rej) => { resolveMsg = res; rejectMsg = rej; });
+        return Promise.resolve({ ok: true, log: [], subagents: [] });
+      },
+      esc, byId: () => new Map(st.tasks.map(t => [t.id, t])), getState: () => st,
+      openLightbox: (src, name) => lbCalls.push({ src, name }), renderMd: (md, e) => `<p>${e(md)}</p>`,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 10));
+    await clickAttr({ v5TlImg: '/api/files/501-shot.png', v5TlImgName: '501-shot.png' });
+    assert.deepEqual(lbCalls, [{ src: '/api/files/501-shot.png', name: '501-shot.png' }]);
+    const mkForm = txt => { const ed = { isContentEditable: true, getAttribute: k => (k === 'contenteditable' ? 'true' : null), setAttribute() {}, innerHTML: txt, childNodes: [{ nodeType: 3, nodeValue: txt }], querySelectorAll: () => [] }; return { id: 'v5-session-composer', querySelector: s => (s === '.v5-comp-editor' ? ed : null), querySelectorAll: s => (s === '.v5-comp-editor' ? [ed] : []) }; };
+    const p1 = (async () => { for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('Instant prompt') }); })();
+    assert.ok(getHtml().includes('Instant prompt') && getHtml().includes('Sending…') && getHtml().includes('is-optimistic') && fakeScroll.scrollTop === 900);
+    resolveMsg({ ok: true }); await p1; await new Promise(r => setTimeout(r, 15));
+    assert.ok(getHtml().includes('data-v5-prompt-id="srv-99"') && !getHtml().includes('Sending…'));
+    const p2 = (async () => { for (const fn of listeners.get('submit') || []) await fn({ preventDefault() {}, target: mkForm('Failing prompt') }); })();
+    assert.ok(getHtml().includes('Failing prompt') && getHtml().includes('Sending…'));
+    rejectMsg(new Error('Network down')); await p2;
+    assert.ok(!getHtml().includes('Sending…') && !getHtml().includes('is-optimistic') && !getHtml().slice(0, getHtml().indexOf('v5-composer-dock')).includes('Failing prompt'));
+  });
+});
+
+test('#4663 Prompt Timeline always opens scrolled to latest on open, project/tab switch & new prompt, while preserving scroll on beforeAt > 0 and manual scroll-up', async () => {
+  await withFakeDom(async ({ clickAttr, getHtml }) => {
+    const now = 1_769_800_000_000, fakeScroll = { scrollTop: 0, scrollHeight: 1200, clientHeight: 400 };
+    let hivePolls = 0;
+    const st = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      projects: [
+        { slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 },
+        { slug: 'alpha', name: 'Alpha', path: '/Users/you/alpha', has_folder: true, lead_agent_id: 20, lead_task_id: 2 },
+      ],
+      tasks: [
+        { id: 1, agent_id: 10, project: 'hive', title: 'Hive task', status: 'done', mode: 'checklist', updated: now - 1000 },
+        { id: 2, agent_id: 20, project: 'alpha', title: 'Alpha task', status: 'done', mode: 'checklist', updated: now - 500 },
+      ],
+    };
+    globalThis.document.getElementById('v5-root').querySelector = sel => (sel === '.v5-agent-scroll' ? fakeScroll : null);
+    const ctl = createCalmRailV5Controller({
+      api: async url => {
+        if (url === '/api/projects/hive/timeline') {
+          hivePolls += 1;
+          const prompts = [{ id: 'p-10', at: now - 5000, text: 'Latest 10', who: 'owner', tasks: [], trace_summary: { has_trace: false } }];
+          if (hivePolls >= 2) prompts.push({ id: 'p-11', at: now - 2000, text: 'Arrived 11', who: 'owner', tasks: [], trace_summary: { has_trace: false } });
+          if (hivePolls >= 3) prompts.push({ id: 'p-12', at: now - 1000, text: 'Arrived 12', who: 'owner', tasks: [], trace_summary: { has_trace: false } });
+          return { project: 'hive', has_more: true, next_before_at: now - 10000, prompts };
+        }
+        if (url.startsWith('/api/projects/hive/timeline?before_at=')) {
+          return { project: 'hive', has_more: false, next_before_at: 0, prompts: [{ id: 'p-1', at: now - 50000, text: 'Older 1', who: 'owner', tasks: [], trace_summary: { has_trace: false } }] };
+        }
+        if (url === '/api/projects/alpha/timeline') {
+          return { project: 'alpha', has_more: false, next_before_at: 0, prompts: [{ id: 'a-1', at: now - 3000, text: 'Alpha prompt', who: 'owner', tasks: [], trace_summary: { has_trace: false } }] };
+        }
+        return { ok: true, log: [], subagents: [] };
+      },
+      esc, byId: () => new Map(st.tasks.map(t => [t.id, t])), getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+
+    // 1. Initial open of Prompts tab scrolls to latest (bottom)
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fakeScroll.scrollTop, 1200, 'initial open of Prompts tab must scroll to bottom');
+
+    // 2. New prompt arrival when near bottom snaps to new scrollHeight
+    fakeScroll.scrollHeight = 1450;
+    fakeScroll.scrollTop = 1000; // dist = 1450 - 1000 - 400 = 50 <= 160
+    ctl.sync();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fakeScroll.scrollTop, 1450, 'new prompt arrival while near bottom must scroll to latest');
+
+    // 3. Manual scroll-up prevents snapping when new prompt arrives AND when loading older prompts (beforeAt > 0)
+    fakeScroll.scrollTop = 120; // dist = 1450 - 120 - 400 = 930 > 160
+    ctl.sync();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(fakeScroll.scrollTop, 120, 'new prompt arrival while scrolled up must NOT yank user to bottom');
+    await clickAttr({ v5TlMore: '1' });
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(getHtml().includes('Older 1') && fakeScroll.scrollTop === 120, 'beforeAt > 0 older prompt fetch must NOT snap to bottom');
+
+    // 4. Switching to Done tab and back to Prompts snaps to bottom
+    await clickAttr({ v5Atfilt: 'done' });
+    fakeScroll.scrollTop = 0;
+    await clickAttr({ v5Atfilt: 'prompts' });
+    assert.equal(fakeScroll.scrollTop, 1450, 'switching back to Prompts tab must scroll to latest');
+
+    // 5. Switching projects scrolls the new project timeline to bottom
+    fakeScroll.scrollTop = 0;
+    fakeScroll.scrollHeight = 980;
+    ctl.openProject('alpha');
+    await new Promise(r => setTimeout(r, 10));
+    assert.ok(getHtml().includes('Alpha prompt') && fakeScroll.scrollTop === 980, 'switching projects must scroll timeline to latest');
+  });
+});
+
+test('#4666 Right Side Panel New Tab combines Subagents section (working only + View more, no duplicate top launcher row)', async () => {
+  await withFakeDom(async ({ clickAttr, getHtml }) => {
+    const now = 1_769_850_000_000;
+    const st = {
+      now, approvals: [], apps: [], always_on_agents: [], objects: [], nodes: [],
+      projects: [{ slug: 'hive', name: 'Hive', path: '/Users/you/hive', has_folder: true, lead_agent_id: 10, lead_task_id: 1 }],
+      tasks: [{ id: 1, agent_id: 10, project: 'hive', title: 'Main', status: 'working', updated: now }],
+    };
+    const subs = [
+      { id: 's-run', task_id: 11, name: 'Active Auditor', status: 'working', activity: 'Scanning DOM' },
+      { id: 's-done', task_id: 12, name: 'Finished Helper', status: 'done', summary: 'All done' },
+      { id: 's-wait', task_id: 13, name: 'Paused Helper', status: 'needs', human_required: true },
+    ];
+    const ctl = createCalmRailV5Controller({
+      api: async () => ({ ok: true, log: [], subagents: subs }),
+      esc, byId: () => new Map(st.tasks.map(t => [t.id, t])), getState: () => st,
+      renderSessionLogs: () => '', renderTaskOutcome: () => '', renderApprovals: () => '', renderSettingsBody: () => '',
+    });
+    ctl.openProject('hive');
+    await new Promise(r => setTimeout(r, 10));
+    ctl.openRightPanel();
+    const h = getHtml();
+    const launchList = h.slice(h.indexOf('class="v5-rp-launch-list"'), h.indexOf('class="v5-rp-sec-hd"'));
+    assert.ok(launchList.includes('Open File') && launchList.includes('Terminal') && launchList.includes('Browser') && launchList.includes('Review Changes') && !launchList.includes('Subagents'), 'top launcher list must not repeat Subagents row');
+    const secIdx = h.indexOf('class="v5-rp-sec-hd"'), subSec = h.slice(secIdx, h.indexOf('</aside>', secIdx));
+    assert.ok(subSec.includes('>Subagents<') && subSec.includes('>1<') && subSec.includes('Active Auditor') && !subSec.includes('Finished Helper') && !subSec.includes('Paused Helper'));
+    assert.ok(subSec.includes('data-v5-rp-launch="subagents"') && subSec.includes('View more (2)'));
+    await clickAttr({ v5RpLaunch: 'subagents', v5LauncherTab: 'empty:1' });
+    assert.ok(ctl.getRightPanelTabs().some(t => t.kind === 'subagents') && getHtml().includes('Finished Helper') && getHtml().includes('Paused Helper'));
   });
 });

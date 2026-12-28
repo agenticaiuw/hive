@@ -884,3 +884,75 @@ fn prompt_timeline_backfills_aliases_prevents_id_collisions_and_parses_agy_think
     assert_eq!(s(&leg_tl["prompts"][0]["id"]), format!("task:{legacy_t}"));
     std::fs::remove_dir_all(state_dir).ok();
 }
+
+#[test]
+fn prompt_timeline_surfaces_lead_replies_followup_links_images_real_senders_and_coalesces_steps() {
+    let (hive, state_dir) = test_hive("timeline-polish-4610", false);
+    let auth = format!("Bearer {}", new_token(&hive, "test"));
+    let get = |path: &str, q: &[(&str, &str)]| -> Value {
+        let r = handle(&hive, req("GET", path, q, &[("authorization", &auth)], &[], "127.0.0.1"));
+        assert_eq!(r.status, 200, "GET {path} failed: {}", String::from_utf8_lossy(&r.body));
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let ts = now();
+    hive.db.run("insert into projects(slug,title,path,node,updated) values('lead-tl','Lead Timeline','/Users/you/LeadTL','mac',?)", args!(ts));
+    let aid = hive.db.run("insert into agents(task_id,kind,role,name,status,model,effort,at,updated) values(0,'agy','worker','LeadTL','working','gemini-4-neon','high',?,?)", args!(ts, ts));
+
+    // (a) Long-lived Lead session: req1 is copied onto later add_tasks checklist tasks + stale logs.
+    let req1 = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Set up initial API',?,'done')", args!(ts - 30_000, json!({"project":"lead-tl"}).to_string()));
+    let t1 = hive.db.run("insert into tasks(request_id,project,title,quote,status,outcome,agent_id,mode,at,updated) values(?,'lead-tl','Initial API setup','Set up initial API','done','Ready',?,'checklist',?,?)", args!(req1, aid, ts - 28_000, ts - 25_000));
+    let req2 = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','','Add timeline filters and polish',?,'done')", args!(ts - 10_000, json!({"project":"lead-tl"}).to_string()));
+    let t2 = hive.db.run("insert into tasks(request_id,project,title,quote,status,agent_id,mode,at,updated) values(?,'lead-tl','Add timeline filters','Implement filters','working',?,'checklist',?,?)", args!(req1, aid, ts - 8_000, ts - 7_000));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'agent','Filters and polish are live.')", args!(ts - 7_000, aid, t2, req1));
+
+    // (b) Follow-up link + (c) Image attachment + raw-vs-stripped dedupe.
+    let req3 = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'done')", args!(ts - 5_000, "> Follow up on “Add timeline filters”\nPlease add edge-case coverage", json!({"project":"lead-tl"}).to_string()));
+    let req4 = hive.db.run("insert into requests(at,node,agent,text,context,status) values(?,'mac','',?,?,'done')", args!(ts - 3_000, "Check header alignment\nAttachment: /var/lib/hive/files/123-shot.png\n[Image 1: shot.png]", json!({"project":"lead-tl"}).to_string()));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'owner','Check header alignment')", args!(ts - 2_900, aid, t2));
+
+    // (d) Real subagent sender name stripped of #N, plus chatter and orchestrator suppression.
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','[handoff] Subagent #999 (Specific Worker): Done')", args!(ts - 2_000, aid, t2));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,0,'handoff','[handoff] Dropped prerequisite #12 was automatically cleared from #34 — reconcile autonomously')", args!(ts - 1_500, aid, t2));
+    hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,'orchestrator','Internal orchestrator routing note')", args!(ts - 1_400, aid, t2, req2));
+
+    // (e) Bookkeeping step suppression + running->done coalescing (by call_id with stale req1, and by label within 15s).
+    for (dt, rid, who, text) in [
+        (7_800, req1, "tool-item", json!({"tool":"mcp__hive_hive__add_tasks","label":"mcp__hive_hive__add_tasks","status":"done"}).to_string()),
+        (7_700, req2, "tool", format!("Created task: #{t2} Add timeline filters")),
+        (7_600, req2, "tool-item", json!({"tool":"hive:start_tasks","label":"start_tasks","status":"done"}).to_string()),
+        (7_550, req2, "tool-item", json!({"tool":"mcp__hive__report_progress","label":"report_progress","status":"done"}).to_string()),
+        (7_520, req2, "tool", "Progress working — updating filters".to_string()),
+        (7_500, req1, "tool-item", json!({"call_id":"call_p2","tool":"edit","label":"Edit timeline.rs","status":"running"}).to_string()),
+        (7_200, req1, "tool-item", json!({"call_id":"call_p2","tool":"edit","label":"Edit timeline.rs","status":"done","output":"updated"}).to_string()),
+        (7_000, req2, "tool-item", json!({"tool":"bash","label":"cargo test timeline","status":"running"}).to_string()),
+        (6_500, req2, "tool-item", json!({"tool":"bash","label":"cargo test timeline","status":"done","output":"pass"}).to_string()),
+        (6_400, req2, "orchestrator", "Orchestrator trace noise".to_string()),
+    ] {
+        hive.db.run("insert into log(at,agent_id,task_id,request_id,who,text) values(?,?,?,?,?,?)", args!(ts - dt, aid, t2, rid, who, text));
+    }
+
+    let tl = get("/api/projects/lead-tl/timeline", &[]);
+    let prompts = tl["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 5, "expected 5 prompts (req1..req4 + handoff), got: {prompts:?}");
+    let by_id = |id: String| prompts.iter().find(|p| s(&p["id"]) == id).unwrap().clone();
+    let (p1, p2, p3, p4, p5) = (by_id(format!("req:{req1}")), by_id(format!("req:{req2}")), by_id(format!("req:{req3}")), by_id(format!("req:{req4}")), prompts[4].clone());
+
+    assert_eq!(p1["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![t1]);
+    assert!(p1["replies"].as_array().unwrap().is_empty());
+    assert_eq!(p2["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![t2]);
+    assert_eq!(s(&p2["replies"][0]["text"]), "Filters and polish are live.");
+
+    assert_eq!((p3["followup_task_id"].as_i64(), s(&p3["followup_task_title"]).as_str(), s(&p3["text"]).as_str()), (Some(t2), "Add timeline filters", "Please add edge-case coverage"));
+    assert_eq!(s(&p4["text"]), "Check header alignment");
+    assert_eq!((p4["attachments"].as_array().unwrap().len(), s(&p4["attachments"][0]["url"]).as_str(), p4["attachments"][0]["is_image"].as_bool()), (1, "/api/files/123-shot.png", Some(true)));
+    assert_eq!((s(&p5["who"]).as_str(), s(&p5["sender_name"]).as_str(), s(&p5["text"]).as_str()), ("handoff", "Specific Worker", "Done"));
+
+    let tr1 = get(&format!("/api/prompts/req:{req1}/trace"), &[]);
+    assert!(tr1["steps"].as_array().unwrap().is_empty(), "stale req1 steps must not leak onto Prompt 1: {tr1:?}");
+    let tr2 = get(&format!("/api/prompts/req:{req2}/trace"), &[]);
+    let steps = tr2["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "expected 2 coalesced steps, got: {steps:?}");
+    assert_eq!((s(&steps[0]["label"]).as_str(), s(&steps[0]["status"]).as_str(), s(&steps[0]["output"]).as_str()), ("Edit timeline.rs", "done", "updated"));
+    assert_eq!((s(&steps[1]["label"]).as_str(), s(&steps[1]["status"]).as_str(), s(&steps[1]["output"]).as_str()), ("cargo test timeline", "done", "pass"));
+    std::fs::remove_dir_all(state_dir).ok();
+}

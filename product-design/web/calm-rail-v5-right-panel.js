@@ -570,20 +570,17 @@ function renderEmptyLauncherPane({ tabId = 'empty:1', subagents = [], esc }) {
     ['terminal', 'Terminal', RP_IC.terminal],
     ['browser', 'Browser', RP_IC.browser],
     ['changes', 'Review Changes', RP_IC.changes],
-    ['subagents', 'Subagents', RP_IC.subagents],
   ];
   const actHtml = actions.map(([kind, label, icon]) => `<button type="button" class="v5-rp-launch-row" data-v5-launcher-act="${kind}" data-v5-launcher-tab="${esc(tabId)}" title="${esc(label)}"><span class="v5-rp-launch-ic">${icon}</span><span class="v5-trunc">${esc(label)}</span><span class="v5-chev">${CHEV}</span></button>`).join('');
-  const activeSubs = sortSessionSubagents((subagents || []).filter(s => isSubWorking(s) || isSubOwnerWaiting(s) || s?.status === 'needs'));
+  const allSubs = Array.isArray(subagents) ? subagents : [], activeSubs = sortSessionSubagents(allSubs.filter(isSubWorking)), pastCount = Math.max(0, allSubs.length - activeSubs.length);
   const subRowsHtml = activeSubs.length
     ? activeSubs.map(s => {
-        const isWork = isSubWorking(s), isErr = isSubError(s), isWait = isSubOwnerWaiting(s);
-        const lead = statusIconHtml(isWork ? 'running' : (isErr ? 'error' : (isWait ? 'waiting' : 'dependency')));
-        const stLbl = isWork ? 'Running' : (subNeedsLabel(s) || 'Waiting');
         const snip = String(s.activity || s.summary || '').trim();
-        return `<button type="button" class="v5-rp-launch-sub" data-v5-launcher-sub="${esc(s.id)}" data-v5-launcher-tab="${esc(tabId)}" title="${esc([s.name || 'Subagent', snip].filter(Boolean).join(' — '))}"><span class="v5-rp-launch-sub-top">${lead}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="${isWait || isErr ? `v5-exc${isErr ? ' alert' : ''}` : 'v5-meta'}">${esc(stLbl)}</span><span class="v5-chev">${CHEV}</span></span>${snip ? `<span class="v5-rp-launch-snip" title="${esc(snip)}">${esc(snip)}</span>` : ''}</button>`;
+        return `<button type="button" class="v5-rp-launch-sub" data-v5-launcher-sub="${esc(s.id)}" data-v5-launcher-tab="${esc(tabId)}" title="${esc([s.name || 'Subagent', snip].filter(Boolean).join(' — '))}"><span class="v5-rp-launch-sub-top">${statusIconHtml('running')}<span class="v5-trunc">${esc(cleanLabel(s.name || 'Subagent'))}</span><span class="v5-meta">Running</span><span class="v5-chev">${CHEV}</span></span>${snip ? `<span class="v5-rp-launch-snip" title="${esc(snip)}">${esc(snip)}</span>` : ''}</button>`;
       }).join('')
-    : `<div class="v5-rp-empty v5-rp-launch-empty">No active subagents right now.${(subagents || []).length ? ` <button type="button" class="v5-link" data-v5-launcher-act="subagents" data-v5-launcher-tab="${esc(tabId)}">View all ${subagents.length}</button>` : ''}</div>`;
-  return `<div class="v5-rp-scroll"><div class="v5-rp-launcher"><div class="v5-rp-launch-list" role="list" aria-label="Open in panel">${actHtml}</div><div class="v5-rp-sec-hd"><span class="v5-meta">Active Subagents</span>${activeSubs.length ? `<span class="v5-meta">${activeSubs.length}</span>` : ''}</div><div class="v5-rp-launch-subs">${subRowsHtml}</div></div></div>`;
+    : '<div class="v5-rp-empty v5-rp-launch-empty">No active subagents</div>';
+  const moreHtml = pastCount > 0 ? `<button type="button" class="v5-flat-row v5-flat-more" style="padding:8px 14px;min-height:38px" data-v5-rp-launch="subagents" data-v5-launcher-tab="${esc(tabId)}">View more (${pastCount})</button>` : '';
+  return `<div class="v5-rp-scroll"><div class="v5-rp-launcher"><div class="v5-rp-launch-list" role="list" aria-label="Open in panel">${actHtml}</div><div class="v5-rp-sec-hd"><span class="v5-meta">Subagents</span>${activeSubs.length ? `<span class="v5-meta">${activeSubs.length}</span>` : ''}</div><div class="v5-rp-launch-subs">${subRowsHtml}${moreHtml}</div></div></div>`;
 }
 
 function renderTerminalPane({ tabId = 'terminal', terminalState = {}, projectSlug = '', esc }) {
@@ -827,15 +824,15 @@ export function createRightPanelController({
     return closeTab(tid);
   };
   const handleClick = async e => {
-    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
+    const b = e.target?.closest?.('[data-v5-rp-toggle],[data-v5-rpanel-toggle],[data-v5-rpanel-full],[data-v5-rpanel-close],[data-v5-rp-add],[data-v5-launcher-act],[data-v5-rp-launch],[data-v5-launcher-sub],[data-v5-term-clear],[data-v5-rp-close-tab],[data-v5-rp-tab-id],[data-v5-rptab],[data-v5-dir-toggle],[data-v5-crumb-dir],[data-v5-file-reveal],[data-v5-file-browse],[data-v5-file-mode],[data-v5-file-copy],[data-v5-file-find-toggle],[data-v5-file-lightbox],[data-v5-open-file],[data-v5-files-refresh],[data-v5-changes-refresh],[data-v5-changes-back],[data-v5-change-file],[data-v5-quote-path],[data-v5-send-console-errors],[data-v5-browser-back],[data-v5-browser-fwd],[data-v5-browser-reload],[data-v5-browser-save],[data-v5-browser-pick],[data-v5-browser-open-url],[data-v5-browser-pin-link],[data-v5-browser-rm-link]');
     if (!b) return false;
     const d = b.dataset;
     if (d.v5RpToggle || d.v5RpanelToggle) { setOpen(!open); return true; }
     if (d.v5RpanelFull) { setFullscreen(!fullscreen); return true; }
     if (d.v5RpanelClose) { if (d.v5RpanelClose === 'backdrop' && e.target !== b) return true; setOpen(false); return true; }
     if (d.v5RpAdd) { openEmptyTab(); return true; }
-    if (d.v5LauncherAct) {
-      const act = d.v5LauncherAct, tid = d.v5LauncherTab || tabStore.getActiveTabId();
+    if (d.v5LauncherAct || d.v5RpLaunch) {
+      const act = d.v5LauncherAct || d.v5RpLaunch, tid = d.v5LauncherTab || tabStore.getActiveTabId();
       replaceTab(tid, { kind: act });
       if (act === 'files') setTimeout(() => globalThis.document?.getElementById?.('v5-files-q')?.focus?.(), 0);
       else if (act === 'terminal') setTimeout(() => globalThis.document?.getElementById?.('v5-term-inp')?.focus?.(), 0);
@@ -969,6 +966,8 @@ const IC = {
   panel: ico('<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>', 14, 1.7),
   gear: ico('<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/>'),
   send: ico('<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>', 14, 1.9),
+  cloud: ico('<path d="M17.5 19H9a5 5 0 1 1 .9-9.9A6 6 0 0 1 21 11a4.5 4.5 0 0 1-3.5 8z"/>', 12, 1.8),
+  laptop: ico('<rect x="3" y="4" width="18" height="12" rx="2"/><line x1="2" y1="20" x2="22" y2="20"/>', 12, 1.8),
 };
 const fmtDay = now => { try { return new Date(now || Date.now()).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' }); } catch { return 'Today'; } };
 const v5Tabs = (items, cur, attr, esc) => `<div class="v5-tabs" role="tablist">${items.map(([id, lbl]) => `<button type="button" class="v5-tbtn${cur === id ? ' on' : ''}" ${attr}="${esc(id)}">${esc(lbl)}</button>`).join('')}</div>`;
@@ -989,7 +988,7 @@ export function renderCalmRailShellHtml({
   overlayOutcomeHtml = null, overlayApprovalHtml = '', overlayErrorRecoveryHtml = '',
   overlayFollowUps = null, overlayQuotes = null, overlayElements = null, overlayAttachments = null, overlayMentions = null, overlayDraft = null, unreadNav = null,
   taskChoicesChip = null, expandedThreads = null, collapsedThreads = null,
-  promptTimeline = null, promptTimelineLoading = false, promptTimelineLoadingOlder = false, expandedTraces = null, expandedSteps = null, traceCache = null, sessionLogsRows = [],
+  promptTimeline = null, promptTimelineLoading = false, promptTimelineLoadingOlder = false, expandedTraces = null, expandedSteps = null, traceCache = null, sessionLogsRows = [], optimisticPrompts = [],
   homeAttachments = [], homeMentions = [], homeDraft = '', leadAttachments = [], leadMentions = [], leadDraft = '', quickOpenHtml = '', esc,
 }) {
   const now = state?.now || Date.now(), tasks = state?.tasks || [], aps = state?.approvals || [], apps = state?.apps || [], alwaysOn = state?.always_on_agents || [], regProjs = state?.projects || [];
@@ -1014,13 +1013,15 @@ export function renderCalmRailShellHtml({
     const pLead = isNamedProject(p.slug) ? deriveProjectLead(p.slug, state).leadAgent : null;
     const pRt = sessionRuntimeStatus(isNamedProject(p.slug) ? (pLead?.rep || null) : p.rep, (isNamedProject(p.slug) ? (pLead?.tasks || []) : (p.tasks || [])).filter(t => t.assignee !== 'owner'), { vmConnected, defaultNodes: p.defaultNodes });
     const tipParts = [pRt.location || '', p.unreadDone > 0 ? `${p.unreadDone} unread` : '', actCnt > 0 ? `${actCnt} running` : ''].filter(Boolean);
-    return `<button type="button" class="v5-rbtn${['project', 'agent', 'task'].includes(ui.route) && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(p.label)}</span>${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    const locIco = `<span class="v5-rail-loc" aria-hidden="true">${pRt.isCloud ? IC.cloud : IC.laptop}</span>`;
+    return `<button type="button" class="v5-rbtn${['project', 'agent', 'task'].includes(ui.route) && activeProjSlug === p.slug ? ' on' : ''}" data-v5-proj="${esc(p.slug)}" title="${esc(tipParts.length ? `${p.label} (${tipParts.join(', ')})` : p.label)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(p.label)}</span>${locIco}${sm.text !== '' ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
   const sBtn = s => {
     const sm = sidebarRowMeta({ waiting: s.waiting, unreadDone: s.unreadDone, hasError: s.hasError }), sRt = sessionRuntimeStatus(s.rep, s.tasks, { vmConnected });
     const tipParts = [sRt.location || '', s.unreadDone > 0 ? `${s.unreadDone} unread` : '', s.working > 0 ? `${s.working} running` : ''].filter(Boolean);
     const isOn = ['agent', 'task'].includes(ui.route) && activeAgentKey === s.key;
-    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(s.title)}</span>${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
+    const locIco = `<span class="v5-rail-loc" aria-hidden="true">${sRt.isCloud ? IC.cloud : IC.laptop}</span>`;
+    return `<button type="button" class="v5-rbtn${isOn ? ' on' : ''}" data-v5-session="${esc(s.key)}" data-v5-session-task="${s.rep?.id || 0}" title="${esc(tipParts.length ? `${s.title} (${tipParts.join(', ')})` : s.title)}"><span class="v5-dot${sm.dotCls}"></span><span class="v5-trunc">${esc(s.title)}</span>${locIco}${sm.text ? `<span class="v5-meta${sm.metaCls}">${esc(sm.text)}</span>` : ''}</button>`;
   };
   const primP = fProjects.slice(0, 6), quietP = fProjects.slice(6), primS = sSessions.slice(0, 10), quietS = sSessions.slice(10);
   const listHtml = railTab === 'projects'
@@ -1118,8 +1119,8 @@ export function renderCalmRailShellHtml({
     const projDefaultNodes = projMeta?.default_nodes ?? projMeta?.defaultNodes ?? [], gitBranch = String(rightPanel?.changesState?.branch || projMeta?.branch || '').trim();
     if (!agent && namedSlug) {
       const rt = sessionRuntimeStatus(null, [], { vmConnected, defaultNodes: projDefaultNodes });
-      const subLbl = gitBranch || rt.location || rt.label;
-      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(projLabel)}">${esc(projLabel)}</span>${subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" title="${esc(rt.label)}">${esc(subLbl)}</button>` : ''}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2></div><div class="v5-flat-empty"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section></div></div>${renderStartComposer({ slug: namedSlug, label: projLabel })}</div>`;
+      const subLbl = rt.location || gitBranch || rt.label, rtIco = rt.isCloud ? IC.cloud : IC.laptop;
+      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(projLabel)}">${esc(projLabel)}</span>${subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" title="${esc(rt.label)}">${rtIco}<span>${esc(subLbl)}</span></button>` : ''}</div><div class="v5-acts">${rpToggleBtn(0)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px"><section class="v5-grp"><div class="v5-grp-hd v5-flex-sb"><h2 class="v5-h2">Agent tasks</h2></div><div class="v5-flat-empty"><span class="v5-muted">No agent tasks in ${esc(projLabel)} yet.</span></div></section></div></div>${renderStartComposer({ slug: namedSlug, label: projLabel })}</div>`;
     } else if (!agent) {
       main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title">Agent session</span></div></div><div class="v5-canvas"><div class="v5-flat-empty"><span class="v5-muted">Agent session not found.</span></div></div>`;
     } else {
@@ -1132,7 +1133,7 @@ export function renderCalmRailShellHtml({
       const txBanner = isTransferring ? `<div class="v5-tx-banner" role="status" aria-live="polite"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></div>` : '';
       const taskCtx = taskCtxFor(sortedSubs), visibleAgentTasks = filterVisibleSessionTasks(agentTasks, taskCtx), buckets = countTaskFilterBuckets(visibleAgentTasks, taskCtx);
       const unreadDoneTasks = visibleAgentTasks.filter(isTaskUnreadDone), unreadDoneCount = Math.max(buckets.unread, Number(agent.unreadDone || 0), namedSlug ? Number(projMeta?.unread_done_count || 0) : 0);
-      const filterTabs = buildTaskFilterTabs({ ...buckets, prompts: promptTimeline?.prompts?.length || (visibleAgentTasks.length > 0 ? 1 : 0) }), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
+      const filterTabs = buildTaskFilterTabs({ ...buckets, prompts: optimisticPrompts.length + (promptTimeline?.prompts?.length || (visibleAgentTasks.length > 0 ? 1 : 0)) }), atf = effectiveTaskFilter(ui.agentTaskFilter, filterTabs);
       const filteredTasks = visibleAgentTasks.filter(t => matchesTaskFilter(t, atf, taskCtx)), orderedTasks = atf === 'done' ? sortDoneTasks(filteredTasks) : filteredTasks;
       const threadGroups = groupFollowUpThreads(orderedTasks, { allTasks: tasks, subagents: sortedSubs, projects: regProjs, expandedSet: expandedThreads, collapsedSet: collapsedThreads }), visGroups = threadGroups.slice(0, taskLimit);
       const filterCtrl = filterTabs.length ? v5FilterTabs(filterTabs, atf, 'data-v5-atfilt', esc, unreadDoneCount) : `<span class="v5-meta">${visibleAgentTasks.length}</span>`;
@@ -1145,15 +1146,16 @@ export function renderCalmRailShellHtml({
         return `<div class="v5-thread-grp" data-v5-thread="${g.rootKey}">${taskRowHtml(g.parent, { ctx: taskCtx, leadHtml: statusIconHtml(g.rolledStatusKind), threadBtnHtml: tBtn })}${g.expanded ? `<div class="v5-thread-kids">${g.children.map(c => taskRowHtml(c, { ctx: taskCtx, isChild: true })).join('')}</div>` : ''}</div>`;
       };
       const mainListHtml = atf === 'prompts'
-        ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, projectSlug: projSlug, expandedTraces, expandedSteps, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, esc })}`
+        ? `${subWaitRowHtml ? `<div class="v5-flat-list" style="margin-bottom:14px">${subWaitRowHtml}</div>` : ''}${renderPromptTimelineHtml({ timeline: promptTimeline, tasks: visibleAgentTasks, allTasks: tasks, subagents: sortedSubs, projects: regProjs, fallbackLogs: sessionLogsRows, optimisticPrompts, projectSlug: projSlug, expandedTraces, expandedSteps, traceCache, loading: promptTimelineLoading, loadingOlder: promptTimelineLoadingOlder, now, renderMd, esc })}`
         : `<div class="v5-flat-list">${subWaitRowHtml}${visGroups.length ? `${visGroups.map(renderGroupHtml).join('')}${moreTasksBtn(threadGroups.length - visGroups.length)}` : (!subWaitRowHtml ? `<div class="v5-flat-empty"><span class="v5-muted">${esc(taskFilterEmptyText(atf))}</span></div>` : '')}</div>`;
-      const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp"><div class="v5-grp-hd v5-flex-sb">${filterCtrl}${markAllBtn ? `<div class="v5-acts">${markAllBtn}</div>` : ''}</div>${mainListHtml}</section>`;
-      const hdrTitle = namedSlug ? projLabel : agent.title;
-      const subLbl = (namedSlug && gitBranch) ? gitBranch : (rt.location || rt.label);
-      const subBtn = subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" data-v5-runtime-task="${agent.rep?.id || 0}" title="${esc(rt.label)}">${esc(subLbl)}</button>` : '';
+      const body = `${txBanner}${approvalBannerHtml ? `<div style="margin-bottom:16px">${approvalBannerHtml}</div>` : ''}<section class="v5-grp">${mainListHtml}</section>`;
+      const rtIco = rt.isCloud ? IC.cloud : IC.laptop, subLbl = rt.location || gitBranch || rt.label;
+      const subTitle = gitBranch && subLbl !== gitBranch ? `${rt.label} (${gitBranch})` : rt.label;
+      const subBtn = subLbl ? `<button type="button" class="v5-hdr-sub" data-v5-runtime-menu="1" data-v5-runtime="${esc(rt.location || 'unknown')}" data-v5-runtime-task="${agent.rep?.id || 0}" title="${esc(subTitle)}">${rtIco}<span>${esc(subLbl)}</span></button>` : '';
       const txBusyBtn = isTransferring ? `<button type="button" class="v5-qbtn on v5-tx-busy" data-v5-transfer="${+ui.transferringTaskId}" data-v5-target="hive" disabled aria-busy="true"><i class="spin" aria-hidden="true"></i><span>${esc(txStatus)}</span></button>` : '';
+      const hdrLeft = namedSlug ? filterCtrl : `<span class="v5-hdr-title" title="${esc(agent.title)}">${esc(agent.title)}</span>${filterCtrl}`;
       const composer = renderSessComposer({ active: !hasOverlay, scopeKey: `sess:${agent.key}`, dockClean: true });
-      main = `<div class="v5-sub-bar"><div class="v5-hdr-left"><span class="v5-hdr-title" title="${esc(hdrTitle)}">${esc(hdrTitle)}</span>${subBtn}</div><div class="v5-acts">${txBusyBtn}${rpToggleBtn(waitSubBadgeCnt)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
+      main = `<div class="v5-sub-bar"><div class="v5-hdr-left">${hdrLeft}</div><div class="v5-acts">${markAllBtn}${txBusyBtn}${subBtn}${rpToggleBtn(waitSubBadgeCnt)}</div></div><div class="v5-agent-wrap"><div class="v5-agent-scroll"><div class="v5-canvas" style="padding-bottom:28px">${body}</div></div>${composer}</div>`;
     }
   } else if (ui.route === 'task') {
     const t = tasks.find(x => +x.id === +ui.taskId), agent = resolvedAgent;
