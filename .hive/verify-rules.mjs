@@ -252,7 +252,11 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--install-hooks')) {
     execSync('git config core.hooksPath .githooks', { cwd: ROOT, stdio: 'inherit' });
-    console.log('Configured git core.hooksPath -> .githooks');
+    for (const h of ['.githooks/pre-commit', '.githooks/pre-push', 'scripts/verify-ci.sh']) {
+      const p = path.join(ROOT, h);
+      if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+    }
+    console.log('Configured git core.hooksPath -> .githooks (pre-commit + pre-push active)');
     return;
   }
   const doc = loadRules();

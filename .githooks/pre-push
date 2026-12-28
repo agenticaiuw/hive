@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+# Mechanical pre-push CI gate (R588 / #4226): blocks pushing broken commits to origin/main.
+set -eu
+if [ "${HIVE_SKIP_PRE_PUSH:-0}" = "1" ]; then
+  exit 0
+fi
+ROOT="$(git rev-parse --show-toplevel)"
+exec bash "$ROOT/scripts/verify-ci.sh" origin/main

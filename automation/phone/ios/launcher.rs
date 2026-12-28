@@ -34,6 +34,7 @@ pub enum Failure {
     Mount = 8,
     Timeout = 9,
     Runtime = 10,
+    LocalNetworkDenied = 11,
 }
 
 pub async fn ensure_mounted(port: u16, identity: &Path, assets: &Path, cryptex: bool) -> Result<(), Failure> {
@@ -225,7 +226,7 @@ mod pair {
         let mut host = PairableHostInfo::generate("Hive", "Mac17,7");
         host.allows_pinless_pairing = true;
         let txt = txt(&host.mdns_txt_records(&id.identifier)).ok_or(Failure::Discovery)?;
-        let _ad = bonjour::Advert::new(&id.identifier, port, &txt).ok_or(Failure::Discovery)?;
+        let _ad = bonjour::Advert::new(&id.identifier, port, &txt)?;
         loop {
             let (stream, peer) = match &v6 {
                 Some(l6) => tokio::select! {
@@ -292,11 +293,11 @@ mod pair {
         }
         pub struct Advert(*mut Service);
         impl Advert {
-            pub fn new(name: &str, port: u16, txt: &[u8]) -> Option<Self> {
+            pub fn new(name: &str, port: u16, txt: &[u8]) -> Result<Self, Failure> {
                 let (n, k, mut svc) = (
-                    CString::new(name).ok()?,
+                    CString::new(name).map_err(|_| Failure::Discovery)?,
                     CString::new(idevice::remote_pairing::PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches(".local."))
-                        .ok()?,
+                        .map_err(|_| Failure::Discovery)?,
                     std::ptr::null_mut(),
                 );
                 let err = unsafe {
@@ -309,13 +310,17 @@ mod pair {
                         std::ptr::null(),
                         std::ptr::null(),
                         port.to_be(),
-                        u16::try_from(txt.len()).ok()?,
+                        u16::try_from(txt.len()).map_err(|_| Failure::Discovery)?,
                         txt.as_ptr().cast(),
                         std::ptr::null(),
                         std::ptr::null_mut(),
                     )
                 };
-                (err == 0 && !svc.is_null()).then_some(Self(svc))
+                if err == 0 && !svc.is_null() {
+                    Ok(Self(svc))
+                } else {
+                    Err(super::bonjour_error_to_failure(err))
+                }
             }
         }
         impl Drop for Advert {
@@ -326,12 +331,19 @@ mod pair {
     }
     #[cfg(not(target_vendor = "apple"))]
     mod bonjour {
+        use crate::Failure;
         pub struct Advert;
         impl Advert {
-            pub fn new(_: &str, _: u16, _: &[u8]) -> Option<Self> {
-                None
+            pub fn new(_: &str, _: u16, _: &[u8]) -> Result<Self, Failure> {
+                Err(Failure::Discovery)
             }
         }
+    }
+
+    // kDNSServiceErr_PolicyDenied (-65570) fires when iOS Local Network permission is denied or missing NSBonjourServices.
+    #[cfg(any(target_vendor = "apple", test))]
+    fn bonjour_error_to_failure(err: i32) -> Failure {
+        if err == -65570 { Failure::LocalNetworkDenied } else { Failure::Discovery }
     }
 
     #[cfg(test)]
@@ -351,6 +363,11 @@ mod pair {
                 !same_device(ip("192.168.1.21"), ip("192.168.1.20"))
                     && !same_device(ip("::ffff:192.168.1.21"), ip("::ffff:192.168.1.20"))
             );
+        }
+        #[test]
+        fn maps_local_network_policy_denial() {
+            assert_eq!(bonjour_error_to_failure(-65570), Failure::LocalNetworkDenied);
+            assert_eq!(bonjour_error_to_failure(-65537), Failure::Discovery);
         }
         #[test]
         fn txt_record_is_length_prefixed() {

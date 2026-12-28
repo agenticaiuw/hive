@@ -266,10 +266,56 @@ extension IdeStore {
         return "sleep 0.6; for _ in $(seq 1 60); do pgrep -x HiveIDE >/dev/null || break; sleep 0.1; done; pgrep -x HiveIDE >/dev/null && exit 3; \(trustCheck); staged=\"/Applications/.Hive.app.staging.$$\"; old=\"/Applications/.Hive.app.old.$$\"; rm -rf \"$staged\" \"$old\"; /usr/bin/ditto --noqtn \"$1\" \"$staged\" || exit 1; ([ ! -d /Applications/Hive.app ] || mv /Applications/Hive.app \"$old\") && mv \"$staged\" /Applications/Hive.app || { [ -d \"$old\" ] && [ ! -d /Applications/Hive.app ] && mv \"$old\" /Applications/Hive.app; rm -rf \"$staged\"; exit 1; }; \"\(lsreg)\" -u /Applications/Hive.app.new >/dev/null 2>&1 || true; \"\(lsreg)\" -u \"$1\" >/dev/null 2>&1 || true; rm -rf \"$old\" /Applications/Hive.app.new /Applications/.Hive.app.* \"$HOME/.config/hive/pending-update\"; \"\(lsreg)\" -f /Applications/Hive.app >/dev/null 2>&1 || true; \(pruneSafari); \(regSafari); \(reopenCmd)launchctl kickstart -k \"gui/$(id -u)/app.hive.daemon\" >/dev/null 2>&1 || true"
     }
 
-    nonisolated private static func runLocalFastBuild(home: String, pkg: String, pending: String, minDate: Date) -> String? {
+    nonisolated private static func parseBuildPhaseLine(_ line: String) -> String? {
+        let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix("[phase "), let end = t.firstIndex(of: "]") else { return nil }
+        let msg = t[t.index(after: end)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        return msg.isEmpty ? nil : "\(t[...end]) \(msg)"
+    }
+
+    nonisolated private final class BuildLineState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buf = ""
+        private var lastLine = "failed"
+        func append(_ text: String, parse: (String) -> String?) -> [String] {
+            var emit: [String] = []
+            lock.lock()
+            buf += text
+            let parts = buf.components(separatedBy: .newlines)
+            buf = parts.last ?? ""
+            for raw in parts.dropLast() {
+                let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { lastLine = s; if let ph = parse(s) { emit.append(ph) } }
+            }
+            lock.unlock()
+            return emit
+        }
+        func finish(_ tail: String) -> String {
+            lock.lock()
+            let rem = (buf + tail).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rem.isEmpty, let last = rem.split(whereSeparator: \.isNewline).last { lastLine = String(last) }
+            let out = lastLine
+            lock.unlock()
+            return out
+        }
+    }
+
+    nonisolated private static func runLocalFastBuild(home: String, pkg: String, pending: String, minDate: Date, onProgress: @escaping @Sendable (String) -> Void) -> String? {
         let buildPath = "\(home)/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\(ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")"
-        let res = runSync("/bin/sh", [pkg, "mac-fast"], cwd: home, pathEnv: buildPath)
-        guard res.0 else { return "Local build failed: \((res.1.split(whereSeparator: \.isNewline).last.map(String.init) ?? "failed").prefix(120))" }
+        let p = Process(), pipe = Pipe(), state = BuildLineState()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh"); p.arguments = [pkg, "mac-fast"]
+        p.currentDirectoryURL = URL(fileURLWithPath: home)
+        p.environment = ProcessInfo.processInfo.environment.merging(["PATH": buildPath]) { _, n in n }
+        p.standardOutput = pipe; p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { h in
+            let chunk = h.availableData; guard !chunk.isEmpty else { return }
+            for ph in state.append(String(decoding: chunk, as: UTF8.self), parse: Self.parseBuildPhaseLine) { onProgress(ph) }
+        }
+        do { try p.run() } catch { return "Local build failed: \(error.localizedDescription)" }
+        p.waitUntilExit()
+        pipe.fileHandleForReading.readabilityHandler = nil
+        let finalLine = state.finish(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        guard p.terminationStatus == 0 else { return "Local build failed: \(finalLine.prefix(120))" }
         guard FileManager.default.fileExists(atPath: pending) else { return "Local build finished but no staged bundle was found" }
         guard isNotarizedAndStapled(at: pending) else { return "Local build failed notarization/stapler verification" }
         ensureMinExeDate(at: pending, minDate: minDate)
@@ -295,7 +341,7 @@ extension IdeStore {
         let source = repoDir + "/target/Hive.app", pending = Self.pendingUpdateBundlePath
         let minDate = max(Date(), state.baselineDate.addingTimeInterval(10)), readySha = state.effectiveReadySha ?? state.runSha
         setUpdateInstalling(true); flash(forceLocalBuild ? "Building and notarizing local Hive update in background (Hive will stay open)…" : "Checking for newest Hive version…")
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             let fm = FileManager.default, hasGit = fm.fileExists(atPath: repoDir + "/.git"), hasPkg = fm.fileExists(atPath: pkg)
             let choice: InstallSourceChoice
             if forceLocalBuild {
@@ -319,7 +365,14 @@ extension IdeStore {
             }
             let errMsg: String?
             switch choice {
-            case .buildLocal: errMsg = Self.runLocalFastBuild(home: home, pkg: pkg, pending: pending, minDate: minDate)
+            case .buildLocal:
+                errMsg = Self.runLocalFastBuild(home: home, pkg: pkg, pending: pending, minDate: minDate) { phase in
+                    Task { @MainActor [weak self] in
+                        self?.macUpdateDetail = phase
+                        self?.flash(phase)
+                        NotificationCenter.default.post(name: Notification.Name("app.hive.mac.updateState"), object: nil)
+                    }
+                }
             case .stageLocalApp: errMsg = Self.stageNotarizedApp(from: source, to: pending, minExeDate: minDate, unnotarizedError: "Can’t install unnotarized or unstapled build — run package.sh mac-fast or mac first")
             case .downloadRemote(let rem):
                 let dlDir = NSTemporaryDirectory() + "hive-release-\(UUID().uuidString)", zipPath = dlDir + "/Hive-Mac.zip", unpackDir = dlDir + "/unpacked"
@@ -503,7 +556,7 @@ extension IdeStore {
         ttsInstallingLocal = true
         flash(repairing ? "Updating Kokoro TTS lexicon (~6 MB)…" : "Downloading Kokoro TTS (~310 MB, one-time)…")
         let bin = Self.hiveBin
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             let res = Self.runSync(bin, ["addon", "install", "kokoro-tts"], cwd: NSHomeDirectory(), pathEnv: "", mergeStderr: true)
             await MainActor.run { [weak self] in
                 guard let self else { return }

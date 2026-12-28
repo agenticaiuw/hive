@@ -172,14 +172,28 @@ static uint16_t pairingPort(void) {
 }
 
 #if !TARGET_OS_SIMULATOR
+static NSString *hivePairingFailureMessage(int rc) {
+    switch (rc) {
+        case 11: return @"Local Network access is blocked for Hive. Open Settings → Apps → Hive, turn on Local Network (keep Wi-Fi on), then tap Retry Phone Control.";
+        case 6:  return @"Couldn’t advertise Hive for Developer Mode pairing. Keep Wi-Fi on, allow Local Network in Settings → Apps → Hive, or plug into your Mac once with Hive open.";
+        case 3:  return @"Couldn’t open the local pairing listener (code 3). Tap Retry Phone Control, or plug into your Mac once with Hive open.";
+        case 4:  return @"Pairing verification didn’t finish (code 4). Return to Hive and tap Retry Phone Control, or plug into your Mac once with Hive open.";
+        case 2:  return @"Couldn’t save developer-pairing.plist (code 2). Check device storage and tap Retry Phone Control.";
+        default: return [NSString stringWithFormat:@"On-device pairing paused (code %d) — allow Local Network in Settings → Apps → Hive, keep Wi-Fi on, or plug into your Mac once with Hive open.", rc];
+    }
+}
+
 - (void)pairOnDevice:(NSURL *)idURL {
     if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27, 0, 0}]) {
-        HiveLink.shared.control = @"Plug iPhone into a computer running Hive once and tap Trust (iOS 27+ pairs on-device)."; return;
+        HiveLink.shared.control = @"Plug iPhone into a computer running Hive once and tap Trust (iOS 27+ supports on-device pairing)."; return;
     }
-    if (self.pairing) return;
+    if (self.pairing) {
+        HiveLink.shared.control = @"Still waiting for pairing. Open Settings → Privacy & Security → tap Developer Mode (row with >), then tap Pair with Hive. If no Hive row appears, allow Local Network in Settings → Apps → Hive or plug into your Mac once.";
+        return;
+    }
     self.pairing = YES;
     [HiveLink.shared setPairingKeepAlive:YES];
-    HiveLink.shared.control = @"Keep Developer Mode ON, then open Settings → Privacy & Security → Developer Mode and tap Hive (code 000000 if asked), or plug into your Mac once with Hive open.";
+    HiveLink.shared.control = @"Keep Developer Mode ON, tap into the Developer Mode row (Settings → Privacy & Security → Developer Mode >), then tap Pair with Hive. If no Hive row appears, enable Local Network in Settings → Apps → Hive (Wi-Fi on) or plug into your Mac once with Hive open.";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char dev[128] = {0};
         int rc = hive_pair_on_device(idURL.path.fileSystemRepresentation, dev, sizeof dev);
@@ -187,7 +201,7 @@ static uint16_t pairingPort(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [HiveLink.shared setPairingKeepAlive:NO];
             if (udid) { self.pairing = NO; [HiveLink.shared saveDeveloperIdentity:udid]; [self start]; return; }
-            HiveLink.shared.control = [NSString stringWithFormat:@"On-device pairing paused (code %d) — allow Local Network in Settings → Apps → Hive, or plug into your Mac once with Hive open.", rc];
+            HiveLink.shared.control = hivePairingFailureMessage(rc);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ self.pairing = NO; });
         });
     });

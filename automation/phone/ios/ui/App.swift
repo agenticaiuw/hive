@@ -1030,8 +1030,8 @@ private struct PhoneControlSheet: View {
                     Button("Done", action: onDismiss).font(HiveTheme.bodyFont(.medium)).foregroundStyle(HiveTheme.muted)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(HiveTheme.bodyFont(.semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted)
-                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text(active ? "Active for this session" : (starting ? (Link.shared.control.isEmpty ? "Starting…" : Link.shared.control) : "Off by default")).font(HiveTheme.bodyFont(.semibold)).foregroundStyle(active ? HiveTheme.accent : HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
+                    Text("Phone automation stays off when you open Hive to check tasks or projects. Start it only when you want an agent to control your screen — here, via the Start Phone Control Shortcut, or via hive://phone-control. Developer Mode ON alone does not pair this iPhone: tap into Developer Mode > to approve Pair with Hive (Local Network + Wi-Fi on), or connect once to your Mac over USB.").font(HiveTheme.bodyFont()).foregroundStyle(HiveTheme.muted).fixedSize(horizontal: false, vertical: true)
                     if !active {
                         Button(action: onStart) {
                             HStack {

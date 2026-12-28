@@ -197,15 +197,71 @@ bin_matches_arch() {
   if command -v lipo >/dev/null 2>&1; then lipo -archs "$1" 2>/dev/null | tr ' ' '\n' | grep -qx "$2"
   else file "$1" 2>/dev/null | grep -q "$2"; fi
 }
-rust_status="provided"; safari_status="rebuilt"
+hash_stream() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
+  else cksum | awk '{print $1":"$2}'; fi
+}
+hash_files() {
+  {
+    for f in "$@"; do
+      [ -f "$f" ] || continue
+      printf '%s\n' "$f"
+      hash_stream < "$f"
+    done
+  } | hash_stream
+}
+rust_input_hash() {
+  hash_files \
+    Cargo.toml Cargo.lock automation/desktop/Cargo.toml cloud/Cargo.toml cloud/server/Cargo.toml \
+    $(find automation/desktop -maxdepth 1 -name '*.rs' 2>/dev/null | sort) \
+    $(find automation/desktop/harness cloud/src cloud/rules cloud/server -name '*.rs' 2>/dev/null | sort) \
+    $(find cloud/prompts -type f 2>/dev/null | sort) \
+    $(find product-design/web -maxdepth 1 \( -name '*.html' -o -name '*.js' -o -name '*.css' \) 2>/dev/null | sort) \
+    product-design/icon.png product-design/inter.woff2 product-design/tokens.json
+}
+bundle_sign_hash() {
+  bdir="$1"
+  {
+    printf 'notarize-v1\n'
+    for rel in Contents/Info.plist Contents/MacOS/HiveIDE Contents/MacOS/hive Contents/MacOS/hive-server Contents/PlugIns/Safari.appex/Contents/Info.plist Contents/PlugIns/Safari.appex/Contents/MacOS/HiveSafari; do
+      [ -f "$bdir/$rel" ] || continue
+      printf '%s\n' "$rel"
+      hash_stream < "$bdir/$rel"
+    done
+    [ -d "$bdir/Contents/PlugIns/Safari.appex/Contents/Resources" ] && find "$bdir/Contents/PlugIns/Safari.appex/Contents/Resources" -type f | sort | while IFS= read -r rf; do
+      printf '%s\n' "$rf"
+      hash_stream < "$rf"
+    done
+  } | hash_stream
+}
+emit_phase() {
+  [ "$fast_mode" = "1" ] && printf '[phase %s] %s\n' "$1" "$2"
+  return 0
+}
+rust_status="provided"; safari_status="rebuilt"; swift_status="rebuilt"; notarize_status="skipped"
+rust_stamp="target/release/.hive-rust-inputs.sha256"
 if [ "$fast_mode" = "1" ]; then
+  emit_phase "1/4" "Checking Rust binaries…"
   if bin_matches_arch "$inst_app/Contents/MacOS/hive" "$host_arch" && bin_matches_arch "$inst_app/Contents/MacOS/hive-server" "$host_arch" \
     && ! has_changes_since "$inst_sha" 'automation/desktop/*.rs' 'automation/desktop/Cargo.toml' 'automation/desktop/harness' 'cloud' 'Cargo.toml' 'Cargo.lock'; then
     bin="$inst_app/Contents/MacOS/hive"; server="$inst_app/Contents/MacOS/hive-server"; rust_status="reused"
+    emit_phase "1/4" "Rust binaries reused from installed Hive.app"
   else
-    echo "Building native-arch Rust binaries (hive, hive-server)..."
-    cargo build --release -p hive -p hive-server
-    bin="target/release/hive"; server="target/release/hive-server"; rust_status="rebuilt"
+    cur_rust_hash=$(rust_input_hash)
+    prev_rust_hash=$(cat "$rust_stamp" 2>/dev/null || true)
+    if [ -n "$cur_rust_hash" ] && [ "$cur_rust_hash" = "$prev_rust_hash" ] \
+      && bin_matches_arch "target/release/hive" "$host_arch" && bin_matches_arch "target/release/hive-server" "$host_arch"; then
+      bin="target/release/hive"; server="target/release/hive-server"; rust_status="cached"
+      emit_phase "1/4" "Rust binaries unchanged (content hash cache hit)"
+    else
+      t_r=$(date +%s)
+      emit_phase "1/4" "Building Rust binaries (hive, hive-server)…"
+      cargo build --release -p hive -p hive-server
+      bin="target/release/hive"; server="target/release/hive-server"; rust_status="rebuilt"
+      mkdir -p target/release && printf '%s\n' "$cur_rust_hash" > "$rust_stamp"
+      emit_phase "1/4" "Rust binaries built in $(( $(date +%s) - t_r ))s"
+    fi
   fi
 fi
 new="$out.new"; ext="$out.new/Contents/PlugIns/Safari.appex"; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT INT TERM
@@ -231,6 +287,55 @@ cp "$bin" "$new/Contents/MacOS/hive"; cp "$server" "$new/Contents/MacOS/hive-ser
 if [ -n "$CI" ] && [ "$fast_mode" != "1" ]; then
   for a in arm64 x86_64; do swiftc -O -parse-as-library -target $a-apple-macos14 automation/desktop/mac/*.swift -o "$tmp/ide-$a"; done
   lipo -create -output "$new/Contents/MacOS/HiveIDE" "$tmp/ide-arm64" "$tmp/ide-x86_64"
+elif [ "$fast_mode" = "1" ]; then
+  t_sw=$(date +%s)
+  swift_cache="target/swift-build/$host_arch"
+  swift_files=$(find automation/desktop/mac -maxdepth 1 -name '*.swift' | sort)
+  swift_ver=$(swiftc --version 2>/dev/null | head -n 1 || echo "unknown")
+  swift_sdk=$(xcrun --show-sdk-version 2>/dev/null || echo "unknown")
+  swift_key=$(printf '%s|%s|%s|%s\n%s\n' "$swift_ver" "$swift_sdk" "$host_arch-apple-macos14" "-O -parse-as-library" "$swift_files" | hash_stream)
+  swift_src_hash=$( { printf '%s\n' "$swift_key"; hash_files $swift_files; } | hash_stream )
+  prev_swift_key=$(cat "$swift_cache/cache.key" 2>/dev/null || true)
+  prev_swift_src=$(cat "$swift_cache/binary.stamp" 2>/dev/null || true)
+  if [ -n "$swift_src_hash" ] && [ "$swift_src_hash" = "$prev_swift_src" ] && [ -x "$swift_cache/HiveIDE" ]; then
+    cp "$swift_cache/HiveIDE" "$new/Contents/MacOS/HiveIDE"
+    swift_status="cached"
+    emit_phase "2/4" "Swift UI unchanged (cache hit)"
+  else
+    if [ "$swift_key" != "$prev_swift_key" ]; then rm -rf "$swift_cache"; fi
+    mkdir -p "$swift_cache"
+    printf '%s\n' "$swift_key" > "$swift_cache/cache.key"
+    python3 - "$swift_cache" "$PWD" $swift_files <<'PYMAP'
+import json, pathlib, sys
+cache, root, files = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3:]
+m = {"": {"swift-dependencies": str((root / cache / "master.swiftdeps").resolve())}}
+for rel in files:
+    abs_p = str((root / rel).resolve())
+    stem = pathlib.Path(rel).stem
+    m[abs_p] = {
+        "object": str((root / cache / f"{stem}.o").resolve()),
+        "swift-dependencies": str((root / cache / f"{stem}.swiftdeps").resolve()),
+    }
+(cache / "output-file-map.json").write_text(json.dumps(m, indent=2) + "\n", "utf-8")
+PYMAP
+    ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+    emit_phase "2/4" "Building Swift UI (incremental)…"
+    if swiftc -O -parse-as-library -incremental -enable-batch-mode -num-threads "$ncpu" -module-name HiveIDE \
+      -output-file-map "$swift_cache/output-file-map.json" -target "$host_arch-apple-macos14" \
+      $(printf '%s\n' "$swift_files" | while IFS= read -r sf; do printf '%s ' "$PWD/$sf"; done) \
+      -o "$swift_cache/HiveIDE"; then
+      swift_status="incremental"
+    else
+      emit_phase "2/4" "Incremental Swift build failed; running clean fallback…"
+      rm -rf "$swift_cache" && mkdir -p "$swift_cache"
+      printf '%s\n' "$swift_key" > "$swift_cache/cache.key"
+      swiftc -O -parse-as-library -target "$host_arch-apple-macos14" automation/desktop/mac/*.swift -o "$swift_cache/HiveIDE"
+      swift_status="rebuilt"
+    fi
+    cp "$swift_cache/HiveIDE" "$new/Contents/MacOS/HiveIDE"
+    printf '%s\n' "$swift_src_hash" > "$swift_cache/binary.stamp"
+    emit_phase "2/4" "Swift UI built ($swift_status) in $(( $(date +%s) - t_sw ))s"
+  fi
 else
   swiftc -O -parse-as-library -target "$host_arch-apple-macos14" automation/desktop/mac/*.swift -o "$new/Contents/MacOS/HiveIDE"
 fi
@@ -273,10 +378,13 @@ pick_signing_id() {
 }
 id=$(pick_signing_id)
 sign() { if [ -n "$id" ]; then codesign -f -s "$id" -o runtime --timestamp "$@" || { [ -z "$CI" ] && codesign -f -s "$id" -o runtime --timestamp=none "$@"; }; else codesign -f -s - "$@"; fi; }
+emit_phase "3/4" "Packaging & signing Safari extension…"
 sign --entitlements "$tmp/app.plist" "$new/Contents/MacOS/hive"; sign "$new/Contents/MacOS/hive-server"
 sign --entitlements "$tmp/sandbox.plist" "$ext"
 sign --entitlements "$tmp/app.plist" "$new"
 notarize_status="skipped"
+notary_stamp="${out%/*}/.hive-notarized-bundle.sha256"
+[ "$notary_stamp" = "/.hive-notarized-bundle.sha256" ] && notary_stamp="target/.hive-notarized-bundle.sha256"
 if [ "$do_notarize" = "1" ]; then
   if [ -z "$id" ] || ! xcrun notarytool history --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" >/dev/null 2>&1; then
     if [ "$fast_mode" = "1" ]; then
@@ -285,18 +393,32 @@ if [ "$do_notarize" = "1" ]; then
       exit 1
     fi
   else
-    ditto -c -k --keepParent "$new" "$tmp/app.zip"
-    ok=0
-    for try in 1 2 3; do
-      if xcrun notarytool submit "$tmp/app.zip" --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" --wait >"$tmp/notary.log" 2>&1 && grep -q "status: Accepted" "$tmp/notary.log"; then
-        cat "$tmp/notary.log"; ok=1; break
-      fi
-      cat "$tmp/notary.log" >&2
-      [ "$try" -lt 3 ] && sleep 5
-    done
-    if [ "$ok" != "1" ]; then rm -rf "$new" "$tmp"; echo "Notarization failed after 3 attempts; preserving existing $out" >&2; exit 1; fi
-    xcrun stapler staple "$new" && xcrun stapler validate "$new" && spctl -a -t exec -vv "$new"
-    notarize_status="notarized"
+    cur_bundle_hash=$(bundle_sign_hash "$new")
+    prev_bundle_hash=$(cat "$notary_stamp" 2>/dev/null || true)
+    # R572: Only reuse notarization when the exact signed bundle (HiveIDE, hive, hive-server, Safari.appex, Info.plist) matches an already-notarized & stapled bundle.
+    if [ "$fast_mode" = "1" ] && [ -n "$cur_bundle_hash" ] && [ "$cur_bundle_hash" = "$prev_bundle_hash" ] \
+      && [ -d "$out" ] && xcrun stapler validate "$out" >/dev/null 2>&1 && spctl -a -t exec -vv "$out" >/dev/null 2>&1; then
+      rm -rf "$new" && ditto --noqtn "$out" "$new"
+      notarize_status="notarized"
+      emit_phase "4/4" "Notarization reused (exact signed bundle already notarized & stapled)"
+    else
+      t_n=$(date +%s)
+      emit_phase "4/4" "Notarizing & stapling with Apple…"
+      ditto -c -k --keepParent "$new" "$tmp/app.zip"
+      ok=0
+      for try in 1 2 3; do
+        if xcrun notarytool submit "$tmp/app.zip" --keychain-profile "${HIVE_NOTARY_PROFILE:-hive}" --wait >"$tmp/notary.log" 2>&1 && grep -q "status: Accepted" "$tmp/notary.log"; then
+          cat "$tmp/notary.log"; ok=1; break
+        fi
+        cat "$tmp/notary.log" >&2
+        [ "$try" -lt 3 ] && sleep 5
+      done
+      if [ "$ok" != "1" ]; then rm -rf "$new" "$tmp"; echo "Notarization failed after 3 attempts; preserving existing $out" >&2; exit 1; fi
+      xcrun stapler staple "$new" && xcrun stapler validate "$new" && spctl -a -t exec -vv "$new"
+      mkdir -p "$(dirname "$notary_stamp")" && printf '%s\n' "$cur_bundle_hash" > "$notary_stamp"
+      notarize_status="notarized"
+      emit_phase "4/4" "Notarized & stapled in $(( $(date +%s) - t_n ))s"
+    fi
   fi
 fi
 [ -e "$out" ] && mv "$out" "$out.old"; mv "$new" "$out"; rm -rf "$out.old"
@@ -313,7 +435,7 @@ if [ "$fast_mode" = "1" ] && [ "$do_stage" = "1" ]; then
   fi
 fi
 elapsed=$(( $(date +%s) - t_start ))
-[ "$fast_mode" = "1" ] && echo "Built $out in ${elapsed}s (ver=$ver, sha=$sha, rust=$rust_status, safari=$safari_status, staged=$stage_status, notarized=$notarize_status)" || echo "$out"
+[ "$fast_mode" = "1" ] && echo "Built $out in ${elapsed}s (ver=$ver, sha=$sha, rust=$rust_status, swift=$swift_status, safari=$safari_status, staged=$stage_status, notarized=$notarize_status)" || echo "$out"
 if [ "$fast_mode" = "1" ] && [ "$do_install" = "1" ]; then
   install_src="$out"; [ "$stage_status" = "yes" ] && install_src="$pending_app"
   sh automation/desktop/package.sh mac-install "$install_src"
